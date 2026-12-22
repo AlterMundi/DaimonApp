@@ -785,6 +785,11 @@ class Sessions2:
             self.flag('exported', h['id'], json.load(fh)['sha256'])
         self.flag('positioned', h['id'])
         core = cli(BRIDGE, 'to-core', base, key, 'reference', 'test-being', 'test-body')
+        # What the import itself brought in uncertain (answered only with a
+        # proof, #1883): the one exception a later check may allow.
+        self.imported_uncertain = getattr(self, 'imported_uncertain', {})
+        self.imported_uncertain[key] = {i for i, o in core['docs'].get('original', {}).items()
+                                        if o['phase']['phase'] == 'uncertain'}
         assert self.new.request('POST', '/v1/handover/import', core).get('hold'), 'import refused'
         self.flag('imported', h['id'])
         assert self.new.request('POST', '/v1/handover/verify', core)['clean']
@@ -945,14 +950,15 @@ class Sessions2:
 # or a stop, and where Alpha is when the result arrives. The oracle follows
 # the event id to the text Alpha's harness received, on either engine, and
 # counts it: one return per result, never lost, never doubled.
-def alpha_answered(observed, alpha):
-    """Every original of Alpha is answered, but one the import brought in
-    uncertain: an instruction the old engine accepted with no completed turn
-    at the export (#1883: answered only with a proof). The new core never
-    replays it, and R3 leaves its old row as it was."""
+def alpha_answered(observed, alpha, imported_uncertain):
+    """Every original of Alpha is answered, but one the import itself
+    brought in uncertain and that is still uncertain: an instruction the old
+    engine accepted with no completed turn at the export (#1883: answered
+    only with a proof). The new core never replays it, and R3 leaves its old
+    row as it was. Anything uncertain after the import still fails."""
     return all(o['outcome'] == 'settled' for o in observed['originals']
                if o['conversation'] == alpha
-               and not (o['id'].startswith('o-instr-') and o['outcome'] == 'uncertain'))
+               and not (o['id'] in imported_uncertain and o['outcome'] == 'uncertain'))
 
 
 CROSS_ROWS = [
@@ -1071,7 +1077,7 @@ def cross_request(row):
             x.r2(x.alpha, before_export=x.receipt_fails.unlink)
         if g('fault') == 'new':
             wait('the new core applied it', lambda: any(x.new_received(e['event_id']) == 1 for e in x.events(request)), 30)
-            x.new.wait('Alpha answered it', lambda o: alpha_answered(o, x.alpha), timeout=30)
+            x.new.wait('Alpha answered it', lambda o: alpha_answered(o, x.alpha, x.imported_uncertain.get(x.alpha, set())), timeout=30)
             assert not any(e['receipt'] for e in x.events(request))
             x.r3(x.alpha, after_begin=x.receipt_fails.unlink)
         wait('the result reaches Alpha', lambda: any(e['receipt'] for e in x.events(request)), 40)
@@ -1107,7 +1113,7 @@ def cross_request(row):
             # Received on the new core, read there; Alpha back finds it.
             assert new_ids == [receipt] and event['delivered_by'] == 'new', (new_ids, event)
             wait('Alpha\'s harness read it on the new core', lambda: x.new_received(event_id) == 1, 30)
-            x.new.wait('Alpha answered it', lambda o: alpha_answered(o, x.alpha), timeout=30)
+            x.new.wait('Alpha answered it', lambda o: alpha_answered(o, x.alpha, x.imported_uncertain.get(x.alpha, set())), timeout=30)
             x.r3(x.alpha)
         elif g('alpha') == 'held':
             assert new_ids == [receipt] and x.new_received(event_id) == 0, (new_ids, event)

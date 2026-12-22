@@ -34,11 +34,15 @@
 
 use std::path::{Path, PathBuf};
 
-use daimon_continuity_bridge::{Target, old_to_core, read_m1, write_carried_files};
+use daimon_continuity_bridge::{
+    Target, closing_message, old_to_core, read_m1, write_carried_files,
+};
 use daimon_core::Core;
 use daimon_core::engine::ConversationBundle;
+use daimon_core::ids::DeliveryId;
 use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_core::model::Embodiment;
+use daimon_core::model::{Audience, Delivery, DeliveryKind, DeliveryState, ReturnAddress, Surface};
 use daimon_engine_flag::{ConversationKey, Engine, FlagError, Handover, Step};
 use serde::Deserialize;
 
@@ -61,6 +65,14 @@ pub(crate) struct HandoverConfig {
     /// it. Without it the bridge's seed alone is given.
     #[serde(default)]
     pub seed_file: Option<PathBuf>,
+    /// Tell the human, once the move ends, what did not end well in the
+    /// old engine (`daimon_continuity_bridge::closing_message`): a notice
+    /// imported with the conversation, published by this core on Telegram
+    /// in the conversation's thread; its published receipt closes the move
+    /// (runbook). Sessions' and modules' requests are counted in it, their
+    /// list kept apart in `handover/ID.closed-from-sessions.txt` (0600).
+    #[serde(default)]
+    pub closing_notice: bool,
 }
 
 /// How a held start ended.
@@ -186,6 +198,81 @@ pub(crate) fn no_goal(m1: &serde_json::Value) -> Result<(), String> {
     }
 }
 
+/// Only a conversation with nothing pending in the old store moves
+/// (`SabioFable`'s ruling on #1883): the engine that started the work
+/// finishes it, or the closing act closes it before the export. Pending is
+/// the old store's own: kept unsent, queued, held, or a turn still running.
+/// Uncertain and interrupted are history and move as such.
+pub(crate) fn no_pending(m1: &serde_json::Value) -> Result<(), String> {
+    let pending = daimon_continuity_bridge::pending(m1);
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<String> = pending
+        .iter()
+        .map(|p| {
+            format!(
+                "{} {} ({}, {})",
+                p["table"].as_str().unwrap_or("?"),
+                p["key"],
+                p["state"].as_str().unwrap_or("?"),
+                p["label"].as_str().unwrap_or("no author")
+            )
+        })
+        .collect();
+    Err(format!(
+        "not moved: {} item(s) still pending in the old store: {}. Check the flag first \
+         (daimon-engine-flag STORE handover KEY) and abort the handover if it is still in \
+         progress; close them with the closing act (scripts/continuity_close.py close, from \
+         daimon-continuity-bridge pending of a fresh export), export again and begin a new handover",
+        pending.len(),
+        named.join("; ")
+    ))
+}
+
+/// The bundle with the closing notice: one notice on Telegram in the
+/// conversation's thread, pending until this core publishes it, under an id
+/// of the handover (imported once, verified with the rest).
+pub(crate) fn with_closing_notice(
+    bundle: ConversationBundle,
+    conversation: &str,
+    handover: &str,
+    text: String,
+) -> ConversationBundle {
+    let ConversationBundle {
+        conversation: id,
+        mut docs,
+        ..
+    } = bundle;
+    let notice = Delivery {
+        id: DeliveryId::new(format!("d-move-closing-{handover}")),
+        conversation: Some(id.clone()),
+        turn: None,
+        covers: Vec::new(),
+        destination: ReturnAddress {
+            surface: Surface::Telegram,
+            conversation: conversation.to_string(),
+            message: None,
+        },
+        audience: Audience::Everyone,
+        part: 0,
+        parts: 1,
+        kind: DeliveryKind::Notice,
+        text,
+        file: None,
+        state: DeliveryState::Pending,
+        created_at: Timestamp::now(),
+        late: None,
+        said: None,
+    };
+    if let Ok(v) = serde_json::to_value(&notice) {
+        docs.entry("delivery".into())
+            .or_default()
+            .insert(notice.id.0.clone(), v);
+    }
+    ConversationBundle::new(id, docs)
+}
+
 /// No goal in what is actually imported (fresh or kept translation): any
 /// goal document of the conversation that is not ended refuses.
 pub(crate) fn no_goal_imported(bundle: &ConversationBundle) -> Result<(), String> {
@@ -256,6 +343,7 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
         ));
     }
     no_goal(&m1)?;
+    no_pending(&m1)?;
     let target = Target {
         conversation: config.conversation.id.clone(),
         harness: config.conversation.harness.clone(),
@@ -269,6 +357,12 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
     if let Some(path) = &source.seed_file {
         let prepared = crate::operator::seed_file(&path.display().to_string())?;
         bundle = with_prepared_seed(bundle, &prepared)?;
+    }
+    if source.closing_notice {
+        let list = files(config).join(format!("{}.closed-from-sessions.txt", h.id));
+        let closing = closing_message(&m1, &list.display().to_string());
+        write_whole(&list, closing.internal.as_bytes())?;
+        bundle = with_closing_notice(bundle, &config.conversation.id, &h.id, closing.text);
     }
     write_carried_files(&m1, &config.attachments())?;
     write_whole(
@@ -604,6 +698,54 @@ mod tests {
             );
             assert!(!events.iter().any(|e| e == "aborted"), "{events:?}");
         }
+    }
+
+    /// Only a conversation with nothing pending in the old store moves (the
+    /// ruling on #1883): each pending row is named; uncertain, interrupted
+    /// and closed-by-the-move rows are history.
+    #[test]
+    fn a_conversation_with_pending_work_is_not_moved() {
+        use serde_json::json;
+        let m1 = |phase: &str| {
+            json!({"conversation": {"chat": 100, "thread": 7, "human": 100},
+                   "tables": {"interaction_instructions": {
+                       "columns": ["id", "input_id", "session_id", "sequence", "phase", "doc", "instance_id"],
+                       "rows": [["i1", "s1", 1, 1, phase, "{\"text\": \"hola\"}", "x"]]}}})
+        };
+        for phase in ["retained_unsent", "queued"] {
+            let refused = no_pending(&m1(phase)).unwrap_err();
+            assert!(
+                refused.contains("interaction_instructions \"i1\""),
+                "{refused}"
+            );
+            assert!(refused.contains("closing act"), "{refused}");
+        }
+        for phase in ["uncertain", "cancelled", "accepted", "closed_by_move"] {
+            assert!(no_pending(&m1(phase)).is_ok(), "{phase}");
+        }
+    }
+
+    /// The closing notice is imported with the conversation and published
+    /// on Telegram in its thread by this core once it serves it: once.
+    #[test]
+    fn the_closing_notice_is_published_once_after_the_move() {
+        let r = rig("closing");
+        let bundle = with_closing_notice(r.bundle.clone(), KEY, "h1", "cerrados".into());
+        assert!(bundle.intact());
+        let mut core = r.core();
+        ok(core.import_conversation(Timestamp::now(), &bundle));
+        ok(core.import_conversation(Timestamp::now(), &bundle));
+        assert!(ok(core.verify_conversation(&bundle)).is_empty());
+        ok(core.activate_conversation(Timestamp::now(), &ConversationId::new(KEY), LOCAL));
+        let notices: Vec<_> = core
+            .pending_deliveries(Surface::Telegram)
+            .into_iter()
+            .filter(|d| d.id.0 == "d-move-closing-h1")
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].text, "cerrados");
+        assert_eq!(notices[0].destination.conversation, KEY);
+        assert_eq!(notices[0].kind, DeliveryKind::Notice);
     }
 
     /// The operator's prepared seed goes first in the one seeded session,

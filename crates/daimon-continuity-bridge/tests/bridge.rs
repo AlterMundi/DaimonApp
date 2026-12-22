@@ -9,14 +9,6 @@ use daimon_core::model::Embodiment;
 use daimon_core::{Core, CoreConfig, Store};
 use serde_json::{Value, json};
 
-/// A human original carried to run, with no recorded time, as the import
-/// heads it (`mark_carried`).
-fn carried_human(text: &str) -> String {
-    format!(
-        "[Carried over from the old engine: written at a time the old engine did not record, before this session began, and not answered there.]\n\n{text}"
-    )
-}
-
 fn update(id: i64, text: &str) -> String {
     json!({"update_id": id, "message": {"message_id": id, "message_thread_id": 7, "from": {"id": 100, "is_bot": false},
         "chat": {"id": 100, "type": "private"}, "text": text}, "callback_query": null}).to_string()
@@ -99,7 +91,7 @@ fn old_to_core_keeps_each_original_once_with_its_outcome_and_the_core_verifies_i
     );
     assert_eq!(originals["o-tg1"]["phase"]["phase"], "answered");
     assert_eq!(originals["o-tg2"]["phase"]["phase"], "queued");
-    assert_eq!(originals["o-tg2"]["text"], carried_human("waiting"));
+    assert_eq!(originals["o-tg2"]["text"], "waiting");
     assert_eq!(
         core_bundle.docs["goal"]["100:7"]["objective"],
         "Keep the report current"
@@ -252,10 +244,9 @@ fn everything_the_contract_names_is_carried_both_ways() {
     assert_eq!(o["o-web-w1"]["surface"], "web");
     assert_eq!(o["o-web-w1"]["attachments"][0]["digest"], "sha256:aa");
     assert_eq!(o["o-web-w2"]["kind"]["kind"], "voice_transcript");
-    assert_eq!(o["o-web-w2"]["text"], carried_human("the transcript"));
+    assert_eq!(o["o-web-w2"]["text"], "the transcript");
     assert_eq!(
-        o["o-tg2"]["text"],
-        carried_human("spoken words"),
+        o["o-tg2"]["text"], "spoken words",
         "a voice clip's attributed transcript"
     );
     assert_eq!(o["o-instr-in1"]["dedup"], "instruction:in1");
@@ -873,8 +864,10 @@ fn authorship_comes_from_the_store_and_a_human_quote_stays_literal() {
         seed.contains("- session_request from 100:7: please check the result"),
         "{seed}"
     );
+    // A turn no original of the store is bound to has no proven author:
+    // unknown, never "human" (the ruling on #1883); its words stay literal.
     assert!(
-        seed.contains("- human: [from meeting notes] pending"),
+        seed.contains("- author unknown: [from meeting notes] pending"),
         "{seed}"
     );
     assert!(!seed.contains("- human: please check the result"), "{seed}");
@@ -1584,75 +1577,6 @@ fn a_retained_human_message_is_answered_in_its_topic() {
     assert_eq!(o["o-instr-in1"]["return_address"]["surface"], "internal");
 }
 
-/// An original carried to run in the new native session says at its head
-/// that it was carried and when it was written: the human's as not answered
-/// there, every other one to be checked before acting. One already answered
-/// is history and is left as it was.
-#[test]
-fn a_carried_original_says_it_is_old_and_when_it_was_written() {
-    let mut base = rich();
-    {
-        let rows = base["tables"]["interaction_instructions"]["rows"]
-            .as_array_mut()
-            .unwrap();
-        let doc = json!({"text": "are you there?", "origin": {"chat_id": 100, "thread_id": 7, "message_id": 4242}});
-        rows.push(json!([
-            "in-h",
-            "s-h",
-            1,
-            rows.len() + 1,
-            "retained_unsent",
-            doc.to_string(),
-            "i"
-        ]));
-    }
-    let r = base["tables"]["engine_flag_returns"]["rows"]
-        .as_array_mut()
-        .unwrap();
-    r.push(json!([
-        "ret:old",
-        100,
-        7,
-        1,
-        "the result you asked for",
-        "retained",
-        "2026-12-20T10:15:00.5+00:00"
-    ]));
-    source(
-        &mut base,
-        "s-h",
-        "telegram:1797085806",
-        100,
-        (100, 7, Some(4242)),
-    );
-    stamp(&mut base);
-    let core_bundle = old_to_core(&base, &target()).unwrap();
-    let o = &core_bundle.docs["original"];
-    let human = o["o-instr-in-h"]["text"].as_str().unwrap();
-    assert!(
-        human.starts_with("[Carried over from the old engine: written ")
-            && human
-                .contains("before this session began, and not answered there.]\n\nare you there?"),
-        "{human}"
-    );
-    assert_eq!(
-        o["o-ret-ret-old"]["text"],
-        "[Carried over from the old engine: written on 2026-12-20 10:15 UTC, before this session began. It may no longer apply: verify it still applies before acting on it.]\n\nthe result you asked for"
-    );
-    for (id, doc) in o {
-        let settled = doc["phase"] == "answered" || doc["phase"]["phase"] == "answered";
-        if settled {
-            assert!(
-                !doc["text"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .starts_with("[Carried"),
-                "{id} is history"
-            );
-        }
-    }
-}
-
 /// The import's whole mapping, one case per (origin, old state, proof): the
 /// phase the imported original gets, "absent" when it is not imported (the
 /// journal owns it), or "refused" when the move stops. "Answered" only with
@@ -1741,37 +1665,6 @@ mod mapping {
             b["tables"]["stop_operations"] = stop_op("stopped");
         }
         phase(&mut b, &format!("o-tg{ID}"))
-    }
-
-    /// A carried Telegram message says when Telegram says it was sent, not
-    /// when the old engine last touched its row (`SabioAstra` on #1883).
-    #[test]
-    fn a_carried_message_is_dated_by_telegram() {
-        let mut b = base();
-        let mut payload: Value = serde_json::from_str(&update(ID, "a message")).unwrap();
-        payload["message"]["date"] = json!(1_797_085_806);
-        push(
-            &mut b,
-            "incoming_updates",
-            json!([
-                ID,
-                payload.to_string(),
-                "queued",
-                "i",
-                "2026-12-21T23:45:56Z",
-                null
-            ]),
-        );
-        stamp(&mut b);
-        let core = old_to_core(&b, &target()).unwrap();
-        let text = core.docs["original"][&format!("o-tg{ID}")]["text"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(
-            text.starts_with("[Carried over from the old engine: written on 2026-12-12 14:30 UTC,"),
-            "{text}"
-        );
     }
 
     #[test]
@@ -2026,17 +1919,18 @@ mod mapping {
             (ret["surface"].as_str(), ret["message"].as_str()),
             (Some("telegram"), Some("4242"))
         );
-        // Same thread, another chat (SabioAstra's 999:7): no return here, and
-        // a human message still owed an answer stops the move.
-        assert_eq!(
-            instruction(
-                "retained_unsent",
-                told(999, 200, None),
-                Some(("telegram:1", 999, 200))
-            )
-            .0,
-            "refused"
+        // Same thread, another chat (SabioAstra's 999:7): another person, no
+        // return here (the move itself refuses while it is pending:
+        // `pending_refuses_and_names_each_one`).
+        let (p, o) = instruction(
+            "retained_unsent",
+            told(999, 200, None),
+            Some(("telegram:1", 999, 200)),
         );
+        assert_eq!(p, "retained_unsent");
+        let (author, ret) = surface(&o).unwrap();
+        assert_eq!(author["id"], "200");
+        assert_eq!(ret["surface"], "internal");
         let (_, o) = instruction(
             "accepted",
             told(999, 200, Some(1)),
@@ -2048,9 +1942,8 @@ mod mapping {
             "its own recorded human, never the target's"
         );
         assert_eq!(ret["surface"], "internal");
-        // A session's (or module's) request keeps that author before any
-        // human of its source, and its answer stays internal: no human is
-        // owed it in a chat, so it does not stop the move.
+        // A session's record beside a person's channel contradicts it:
+        // unknown, never chosen between (the ruling on #1883).
         let mut b = base();
         push(
             &mut b,
@@ -2082,9 +1975,56 @@ mod mapping {
         stamp(&mut b);
         let core = old_to_core(&b, &target()).unwrap();
         let o = &core.docs["original"]["o-instr-j"];
+        assert_eq!(
+            o["author"]["name"],
+            daimon_continuity_bridge::UNKNOWN_AUTHOR
+        );
+        assert_eq!(o["return_address"]["surface"], "internal");
+        // The same record with a local producer's channel: that session.
+        let mut b = base();
+        push(
+            &mut b,
+            "interaction_sources",
+            json!([
+                "src",
+                100,
+                null,
+                "local-session",
+                "e",
+                100,
+                7,
+                null,
+                "{}",
+                "t"
+            ]),
+        );
+        push(
+            &mut b,
+            "interaction_session_authors",
+            json!([
+                "src",
+                json!({"kind": "session_request", "session": {"chat_id": 100, "thread_id": 9}})
+                    .to_string()
+            ]),
+        );
+        push(
+            &mut b,
+            "interaction_instructions",
+            json!([
+                "j",
+                "src",
+                1,
+                1,
+                "accepted",
+                told(100, 100, Some(1)).to_string(),
+                "i"
+            ]),
+        );
+        stamp(&mut b);
+        let core = old_to_core(&b, &target()).unwrap();
+        let o = &core.docs["original"]["o-instr-j"];
         assert_eq!(o["author"]["name"], "session_request from 100:9");
         assert_eq!(o["return_address"]["surface"], "internal");
-        assert_eq!(o["phase"]["phase"], "retained_unsent");
         // The document and the source disagree on the human: unknown.
         let (_, o) = instruction(
             "accepted",
@@ -2290,6 +2230,346 @@ mod mapping {
                 .filter(|o| o.dedup.as_deref() == Some("instruction:j"))
                 .count(),
             1
+        );
+    }
+
+    /// One instruction of 100:7 with its source (channel, chat, human) or
+    /// none, and an optional session record, as a bundle.
+    fn one(state: &str, doc: &Value, source: Option<(&str, i64, i64)>, record: bool) -> Value {
+        let mut b = base();
+        if let Some((channel, chat, human)) = source {
+            push(
+                &mut b,
+                "interaction_sources",
+                json!([
+                    "src",
+                    human,
+                    null,
+                    channel,
+                    "e",
+                    chat,
+                    7,
+                    doc["origin"]["message_id"],
+                    "{}",
+                    "2026-12-20T10:15:00Z"
+                ]),
+            );
+        }
+        if record {
+            push(
+                &mut b,
+                "interaction_session_authors",
+                json!([
+                    "src",
+                    json!({"kind": "session_request", "session": {"chat_id": 100, "thread_id": 9}})
+                        .to_string()
+                ]),
+            );
+        }
+        push(
+            &mut b,
+            "interaction_instructions",
+            json!(["j", "src", 1, 1, state, doc.to_string(), "i"]),
+        );
+        stamp(&mut b);
+        b
+    }
+
+    fn seed_of(b: &Value) -> String {
+        old_to_core(b, &target()).unwrap().docs["session"]
+            .values()
+            .find_map(|s| s["seed"].as_str().map(str::to_owned))
+            .unwrap()
+    }
+
+    /// The ruling on #1883: `SabioAstra`'s five synthetic cases end in a
+    /// refusal (pending) or in "author unknown", never in `human`.
+    #[test]
+    fn sabioastras_five_cases_refuse_or_stay_unknown() {
+        let pending = |b: &Value| !daimon_continuity_bridge::pending(b).is_empty();
+        // 1. The seed: an instruction with no source row, answered in turn 1.
+        let b = one("accepted", &told(100, 100, Some(1)), None, false);
+        let seed = seed_of(&b);
+        assert!(seed.contains("- author unknown: p"), "{seed}");
+        assert!(!seed.contains("- human:"), "{seed}");
+        // 2. The seed: a local module's instruction is that module.
+        let b = one(
+            "accepted",
+            &told(100, 100, Some(1)),
+            Some(("local-late-originals", 100, 100)),
+            false,
+        );
+        let seed = seed_of(&b);
+        assert!(seed.contains("- local-late-originals: p"), "{seed}");
+        assert!(!seed.contains("- human:"), "{seed}");
+        // 3. A pending Telegram instruction whose source and document name
+        //    different humans: pending (the move refuses), and unknown.
+        let b = one(
+            "retained_unsent",
+            &told(100, 100, None),
+            Some(("telegram:1", 100, 300)),
+            false,
+        );
+        assert!(pending(&b));
+        assert_eq!(
+            daimon_continuity_bridge::pending(&b)[0]["label"],
+            "author unknown"
+        );
+        // 4. A pending Telegram instruction with no source row: the same.
+        let b = one("retained_unsent", &told(100, 100, None), None, false);
+        assert!(pending(&b));
+        assert_eq!(
+            daimon_continuity_bridge::pending(&b)[0]["label"],
+            "author unknown"
+        );
+        // 5. A session's record beside a person's channel, pending: refused,
+        //    and unknown (a contradiction is never chosen between).
+        let b = one(
+            "queued",
+            &told(100, 100, None),
+            Some(("telegram:1", 100, 100)),
+            true,
+        );
+        assert!(pending(&b));
+        assert_eq!(
+            daimon_continuity_bridge::pending(&b)[0]["label"],
+            "author unknown"
+        );
+    }
+
+    /// Pending is the old store's own: kept unsent, queued, held, and a turn
+    /// still running; uncertain and interrupted are history. Each is named.
+    /// Closed by the closing act, it arrives as history, never run.
+    #[test]
+    fn pending_refuses_and_names_each_one_until_closed() {
+        for (state, pending) in [
+            ("retained_unsent", true),
+            ("queued", true),
+            ("uncertain", false),
+            ("submitting", false),
+            ("cancelled", false),
+            ("rejected", false),
+            ("accepted", false),
+        ] {
+            let b = one(
+                state,
+                &told(100, 100, None),
+                Some(("telegram:1", 100, 100)),
+                false,
+            );
+            let named = daimon_continuity_bridge::pending(&b);
+            assert_eq!(!named.is_empty(), pending, "{state}");
+            if pending {
+                assert_eq!(named[0]["table"], "interaction_instructions");
+                assert_eq!(named[0]["key"], "j");
+                assert_eq!(named[0]["column"], "phase");
+                assert_eq!(named[0]["state"], state);
+            }
+        }
+        // Held by a stop, queued updates, kept app inputs, retained returns and
+        // general deliveries, a running turn: pending too.
+        let mut b = base();
+        push(
+            &mut b,
+            "incoming_updates",
+            json!([ID, update(ID, "a message"), "stop_held", "i", "t", null]),
+        );
+        push(
+            &mut b,
+            "conversation_inputs",
+            json!(["w", 100, 1, "n", "retained_unsent", null, 0, "{}", "i", "t"]),
+        );
+        push(
+            &mut b,
+            "general_deliveries",
+            json!(["g", "alert", "s", "an alert", "queued", null, "t"]),
+        );
+        push(
+            &mut b,
+            "engine_flag_returns",
+            json!(["ret:1", 100, 7, 100, "a result", "retained", "t"]),
+        );
+        push(
+            &mut b,
+            "turns",
+            json!([3, 1, "p", null, "running", "claude"]),
+        );
+        stamp(&mut b);
+        let named: Vec<String> = daimon_continuity_bridge::pending(&b)
+            .iter()
+            .map(|p| format!("{}={}", p["table"].as_str().unwrap(), p["key"]))
+            .collect();
+        assert_eq!(named.len(), 5, "{named:?}");
+        for t in [
+            "incoming_updates",
+            "conversation_inputs",
+            "general_deliveries",
+            "engine_flag_returns",
+            "turns",
+        ] {
+            assert!(named.iter().any(|n| n.starts_with(t)), "{t} in {named:?}");
+        }
+        // Closed by the move: no longer pending, history (interrupted).
+        let b = one(
+            daimon_continuity_bridge::CLOSED_BY_MOVE,
+            &told(100, 100, None),
+            Some(("telegram:1", 100, 100)),
+            false,
+        );
+        assert!(daimon_continuity_bridge::pending(&b).is_empty());
+        let core = old_to_core(&b, &target()).unwrap();
+        assert_eq!(
+            core.docs["original"]["o-instr-j"]["phase"]["phase"],
+            "interrupted"
+        );
+    }
+
+    /// Each original gets exactly one label, and none is `human` without a
+    /// proof (the census counts them).
+    #[test]
+    fn every_original_has_one_label_and_no_human_without_proof() {
+        let mut b = base();
+        push(
+            &mut b,
+            "incoming_updates",
+            json!([ID, update(ID, "mine"), "settled", "i", "t", 1]),
+        );
+        let mut nobody: Value = serde_json::from_str(&update(ID + 1, "who?")).unwrap();
+        nobody["message"]["from"] = json!({"is_bot": false});
+        push(
+            &mut b,
+            "incoming_updates",
+            json!([ID + 1, nobody.to_string(), "settled", "i", "t", 1]),
+        );
+        push(
+            &mut b,
+            "conversation_inputs",
+            json!(["w", 200, 1, "n", "claude_replied", null, 0, "{}", "i", "t"]),
+        );
+        push(
+            &mut b,
+            "general_deliveries",
+            json!(["g", "alert", "s", "an alert", "delivered", 1, "t"]),
+        );
+        stamp(&mut b);
+        let census = daimon_continuity_bridge::census(&b);
+        let core = old_to_core(&b, &target()).unwrap();
+        let originals = &core.docs["original"];
+        let labels: usize = census
+            .iter()
+            .filter(|(k, _)| k.starts_with("label | "))
+            .map(|(_, n)| n)
+            .sum();
+        assert_eq!(labels, originals.len());
+        assert_eq!(census["originals"], originals.len());
+        assert_eq!(census["label | paired human"], 1);
+        assert_eq!(census["label | other person"], 1);
+        assert_eq!(census["label | author unknown"], 1);
+        assert_eq!(census["label | session or module"], 1);
+        let inv = daimon_continuity_bridge::inventory(&b);
+        for (id, o) in originals {
+            let human = o["author"]["kind"] == "human";
+            assert_eq!(human, inv.entries[id].label.is_person(), "{id}");
+        }
+    }
+
+    /// The closing message: a person's Telegram message closed unanswered
+    /// first, with its words; each person's request that did not end well
+    /// (Córdoba time, who, one line, plainly); sessions and modules counted,
+    /// listed apart. "cerrados", never "entregados".
+    #[test]
+    fn the_closing_message_says_what_did_not_end_well() {
+        let mut b = base();
+        let closed = daimon_continuity_bridge::CLOSED_BY_MOVE;
+        let mut doc = told(100, 100, None);
+        doc["text"] = json!("are you there?\nsecond line");
+        push(
+            &mut b,
+            "interaction_sources",
+            json!([
+                "s1",
+                100,
+                null,
+                "telegram:1",
+                "e",
+                100,
+                7,
+                ID,
+                "{}",
+                "2026-12-21T23:45:56Z"
+            ]),
+        );
+        push(
+            &mut b,
+            "interaction_instructions",
+            json!(["h", "s1", 1, 1, closed, doc.to_string(), "i"]),
+        );
+        push(
+            &mut b,
+            "interaction_sources",
+            json!([
+                "s2",
+                100,
+                null,
+                "local-session-result",
+                "e",
+                100,
+                7,
+                null,
+                "{}",
+                "2026-12-19T23:45:00Z"
+            ]),
+        );
+        push(
+            &mut b,
+            "interaction_instructions",
+            json!([
+                "m",
+                "s2",
+                1,
+                2,
+                closed,
+                json!({"text": "a result"}).to_string(),
+                "i"
+            ]),
+        );
+        let mut late: Value = serde_json::from_str(&update(ID + 1, "did it work?")).unwrap();
+        late["message"]["date"] = json!(1_797_085_806);
+        push(
+            &mut b,
+            "incoming_updates",
+            json!([ID + 1, late.to_string(), "undetermined", "i", "t", null]),
+        );
+        push(
+            &mut b,
+            "incoming_updates",
+            json!([ID + 2, update(ID + 2, "fine"), "settled", "i", "t", 1]),
+        );
+        stamp(&mut b);
+        let c = daimon_continuity_bridge::closing_message(&b, "/list.txt");
+        let t = &c.text;
+        let first = t
+            .find("Mensaje que quedó sin responder (21/12/2026 20:45, vos)")
+            .expect(t);
+        assert!(t.contains("«are you there?\nsecond line»"), "{t}");
+        let person = t
+            .find("- 12/12/2026 11:30, vos: did it work? — no sé si se hizo.")
+            .expect(t);
+        assert!(first < person, "{t}");
+        assert!(t.contains("Pedidos de sesiones y módulos que no terminaron con una respuesta: 1 (1 cerrados por la mudanza, sin procesar). La lista está aparte, en /list.txt."), "{t}");
+        assert!(
+            t.contains("de 4 registros: 1 cerrados con respuesta registrada"),
+            "{t}"
+        );
+        assert!(!t.contains("entregad"), "{t}");
+        assert!(!t.contains("fine"), "an answered one is only counted: {t}");
+        assert_eq!(c.internal.lines().count(), 1);
+        assert!(
+            c.internal.contains(
+                "local-session-result | se cortó: cerrado por la mudanza, sin procesar | a result"
+            ),
+            "{}",
+            c.internal
         );
     }
 }
