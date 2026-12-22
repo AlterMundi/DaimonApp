@@ -1253,6 +1253,10 @@ pub struct Commission {
     /// over its whole life.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub checks: u32,
+    /// When the last of them came due, for whoever asked: a reminder sent from
+    /// outside the core belongs to that date and to no later moment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<Timestamp>,
     /// The next check, on an original (a consultation's is its `deadline`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_at: Option<Timestamp>,

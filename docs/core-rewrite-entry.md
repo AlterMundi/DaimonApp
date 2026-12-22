@@ -1599,11 +1599,18 @@ somebody closes it.
   check date it is asked once more under its own key (`<consultation>~<n>`).
   That reminder goes to the conversation that took the question, by its topic
   id, never to whoever has the title now; if the ledger does not name one,
-  nothing is sent and the checks run out. It is sent only once the last
-  question was answered: by the last event of that question's own obligation,
-  and never by the old Gateway's notice that the request or its answer still
-  waits there. The asker reads such a notice, and it is no return of the
-  commission.
+  nothing is sent and the checks run out. Each check date allows one
+  reminder at most, and only if the last question had been answered when the
+  date came. A date that finds the answer still awaited is spent with no
+  reminder, and an answer that comes later sends none by itself. The date
+  that reaches the limit blocks the commission instead of asking, so there are
+  at most `commission_checks` - 1 reminders. An answer that comes after that is
+  read by whoever asked and leaves the commission `answered` (or `progress`,
+  or closed, as it says): nobody is asked again, and if it is still open at one
+  more date it is `blocked` again and shown again. A question is answered by the
+  last event of its own obligation, and never by the old Gateway's notice that
+  the request or its answer still waits there. The asker reads such a notice,
+  and it is no return of the commission.
 - **A handover** carries every result still to be read, not only the last one.
   A return has one id for good, that of the original it was born as: every
   copy of it is an original with that id, and the package of either side names

@@ -199,6 +199,7 @@ impl Core {
             return self.put_consultation(c);
         }
         m.checks += 1;
+        m.checked_at = Some(self.now);
         let (checks, state) = (m.checks, m.state);
         if checks >= self.config.commission_checks {
             m.state = CommissionState::Blocked;

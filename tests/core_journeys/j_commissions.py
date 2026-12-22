@@ -166,7 +166,8 @@ def journey_d():
         wait('"not yet" at Alpha', lambda: told(alpha, 'Not yet, tests running'), 40)
         assert stands(commissions(alpha)[cid]) == ('answered', True), commissions(alpha)
         [again] = wait('the question once more, at the check date', pending, 40)
-        assert again == f'{cid}~1', again
+        # The number of the check date, the second one where the answer was slow.
+        assert again.rpartition('~')[0] == cid, again
         old_answers(flag, again, 'q2', 'completed', 'All pass')
         [o] = wait('the verdict', lambda: told(alpha, 'All pass'), 40)
         c = commissions(alpha)[cid]

@@ -172,18 +172,21 @@ fn asked_as(key: &str) -> (&str, u32) {
         .unwrap_or((key, 0))
 }
 
-/// The reminder a consultation of the old engine is due now, if any: it was
-/// answered, not closed, and its check date came. The old engine checks
-/// nothing, so its conversation is asked once more, at that check and only
-/// once the last question was answered ([`answered`]).
-fn reminder(c: &Consultation) -> Option<u32> {
+/// The reminder a consultation of the old engine may get, if any: which one,
+/// and the check date it belongs to. The old engine checks nothing, so its
+/// conversation is asked once more, for a date that found the last question
+/// answered ([`answered`]). A date that came while that answer was awaited is
+/// spent: the answer asks nothing by itself. At the limit nobody is asked,
+/// also when an answer that came later reopened it.
+fn reminder(c: &Consultation, limit: u32) -> Option<(u32, Timestamp)> {
     let m = c.commission.as_ref()?;
     let open = c.state == ConsultationState::Open
         && matches!(
             m.state,
             CommissionState::Answered | CommissionState::Progress
         );
-    (open && m.checks > 0).then_some(m.checks)
+    let due = m.checked_at.filter(|_| open && m.checks < limit)?;
+    Some((m.checks, due))
 }
 
 /// The old engine's word that a request, or its answer, still waits there: no
@@ -192,18 +195,24 @@ fn waits(e: &ObligationEvent) -> bool {
     e.kind == EventKind::Progress && e.body["notice"] == true
 }
 
-/// Whether the question under this key of the ledger was answered: the last
-/// event of its own obligation reached whoever asked and says something else
+/// When the question under this key of the ledger was answered: the last event
+/// of its own obligation reached whoever asked then, and says something else
 /// than that it waits.
-fn answered(events: &[ObligationEvent], requester: &ConversationKey, key: &str) -> bool {
+fn answered(
+    events: &[ObligationEvent],
+    requester: &ConversationKey,
+    key: &str,
+    view: &Observation,
+) -> Option<Timestamp> {
     let of = |e: &&ObligationEvent| {
         &e.obligation.requester == requester
             && e.obligation.author["consultation"].as_str() == Some(key)
     };
-    events.iter().rfind(of).is_some_and(|e| {
-        let given = e.receipt.as_deref();
-        !waits(e) && given.is_some_and(|r| !r.starts_with("suppressed:"))
-    })
+    let last = events.iter().rfind(of).filter(|e| !waits(e))?;
+    // A suppressed one names no original.
+    let given = last.receipt.as_deref()?;
+    let read = view.originals.iter().find(|o| o.id.as_str() == given)?;
+    Some(read.receipts.reception)
 }
 
 /// The obligation of a consultation asked directly (#1778): stable ids,
@@ -420,7 +429,8 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
         let key = (&request.requester, request.consultation.as_str());
         match flag.with(|s| s.requests(None, Some(key))) {
             Some(Ok(held)) if !held.is_empty() => {
-                all &= admitted(core, now, view, home, c, &held) && remind(c, view, flag);
+                all &= admitted(core, now, view, home, c, &held)
+                    && remind(c, core.config().commission_checks, view, flag);
                 continue;
             }
             Some(Ok(_)) => {}
@@ -467,10 +477,10 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
 }
 
 /// Asks the old engine once more for a consultation its conversation answered
-/// without closing it, when its check date came ([`reminder`]). A
+/// without closing it, for the check date that came ([`reminder`]). A
 /// conversation of this engine checks what it serves by itself.
-fn remind(c: &Consultation, view: &Observation, flag: &Flag) -> bool {
-    let Some(n) = reminder(c) else {
+fn remind(c: &Consultation, limit: u32, view: &Observation, flag: &Flag) -> bool {
+    let Some((n, date)) = reminder(c, limit) else {
         return true;
     };
     let key = ConversationKey::new(c.from.as_str());
@@ -499,7 +509,8 @@ fn remind(c: &Consultation, view: &Observation, flag: &Flag) -> bool {
     // The last question somebody took, or may take: one refused asks nobody.
     let last = sent.iter().filter(|n| !refused.contains(n)).max();
     let last = last.map(|n| request_as(c, *n, view).consultation);
-    let due = !direct && !sent.contains(&n) && last.is_some_and(|q| answered(&events, &key, &q));
+    let given = last.and_then(|q| answered(&events, &key, &q, view));
+    let due = !direct && !sent.contains(&n) && given.is_some_and(|at| at < date);
     match due.then_some(n) {
         Some(n) => {
             // To whoever took it, never to whoever has that title now: the
@@ -1150,9 +1161,17 @@ mod tests {
     }
 
     fn asking_to(store: daimon_core::Store, to: &str) -> (sim::Sim, ConsultationId) {
+        asking_with(store, to, sim::config())
+    }
+
+    fn asking_with(
+        store: daimon_core::Store,
+        to: &str,
+        config: daimon_core::CoreConfig,
+    ) -> (sim::Sim, ConsultationId) {
         let config = daimon_core::CoreConfig {
             outside_consult: true,
-            ..sim::config()
+            ..config
         };
         let mut s = sim::Sim::with(config, store, sim::caps());
         let sid = s.conversation("100:8", "h");
@@ -1200,12 +1219,17 @@ mod tests {
 
     /// The old engine resolved the question and gave it to a conversation.
     fn taken_by(flag: &Flag, cid: &ConsultationId, executor: &str) {
+        taken_as(flag, cid.as_str(), "o1", executor);
+    }
+
+    /// The same for one key of the ledger, under an obligation of its own.
+    fn taken_as(flag: &Flag, key: &str, id: &str, executor: &str) {
         let o = Obligation {
-            id: "o1".into(),
+            id: id.into(),
             requester: ConversationKey::new("100:8"),
             executor: ConversationKey::new(executor),
-            instruction: "i1".into(),
-            author: json!({"kind": "session_request", "consultation": cid.as_str()}),
+            instruction: format!("i-{id}"),
+            author: json!({"kind": "session_request", "consultation": key}),
             state: "open".into(),
             epoch: String::new(),
         };
@@ -1726,6 +1750,181 @@ mod tests {
         ];
         for checks in [1, 2] {
             assert_eq!(reminded(&events, checks).0, ["1"], "{checks} checks");
+        }
+    }
+
+    /// What happens to a commission of the old engine.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Op {
+        /// Its check date comes (a day passes, once it has none).
+        Due,
+        /// The last question asked is answered, without closing it.
+        Answer,
+        /// The old Gateway says that the last question still waits there.
+        Notice,
+        /// Its executor says that it is blocked.
+        Blocked,
+    }
+
+    /// The commission through `ops`, its asker reading all it is told: the
+    /// reminders sent after each one, and the commission at the end.
+    fn through(ops: &[Op], limit: u32) -> (Vec<Vec<u32>>, Consultation) {
+        let ledger = flag();
+        ledger.with(|s| s.assign(&ConversationKey::new("100:8"), Engine::New, 1));
+        let memory = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+        let config = daimon_core::CoreConfig {
+            commission_checks: limit,
+            ..sim::config()
+        };
+        let (mut s, cid) = asking_with(memory, "Alpha", config);
+        let sid = s.obs().conversations[0].session.clone();
+        let sid = sid.unwrap_or_else(|| panic!("no session"));
+        let mut turn = Some(s.obs().turns[0].id.clone());
+        let mut pass = |s: &mut sim::Sim| -> Vec<u32> {
+            // The asker reads what came, so that no check is put off for it.
+            loop {
+                let prepare = |(_, r): &(_, daimon_core::contract::Request)| {
+                    matches!(r, daimon_core::contract::Request::Prepare { .. })
+                };
+                let next = turn.take();
+                let Some(t) = next.or_else(|| s.sent.iter().any(prepare).then(|| s.start(&sid).0))
+                else {
+                    break;
+                };
+                s.complete(&sid, &t, "read");
+            }
+            let (t, view) = (s.t(), s.obs());
+            assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
+            s.drain();
+            for r in pending_for_the_old_engine(&ledger) {
+                let n = asked_as(&r.consultation).1;
+                taken_as(&ledger, &r.consultation, &format!("o{n}"), "100:9");
+            }
+            let all = ledger.with(|s| s.requests(None, None));
+            let all = all.and_then(Result::ok).unwrap_or_default();
+            let mut sent: Vec<u32> = all.iter().map(|r| asked_as(&r.consultation).1).collect();
+            sent.sort_unstable();
+            sent.retain(|n| *n > 0);
+            sent
+        };
+        let mut sent = pass(&mut s);
+        let mut seen = Vec::new();
+        for (i, op) in (1..).zip(ops) {
+            if *op == Op::Due {
+                let c = s.obs().consultations.remove(0);
+                let day = 24 * 60 * 60 * 1000;
+                let left = c.deadline.0.checked_sub(s.now).unwrap_or(day);
+                s.advance(left + 20);
+            } else {
+                let last = sent.last().copied().unwrap_or(0);
+                let key = if last == 0 {
+                    cid.0.clone()
+                } else {
+                    format!("{cid}~{last}")
+                };
+                let kind = match op {
+                    Op::Answer => EventKind::FinalUnconfirmed,
+                    _ => EventKind::Progress,
+                };
+                let mut e = answer(&ConsultationId::new(key), i, kind, &format!("event {i}"));
+                e.event_id = format!("{cid}:event:{i}");
+                match op {
+                    Op::Notice => e.body["notice"] = json!(true),
+                    Op::Blocked => e.body["report"] = json!({"state": "blocked"}),
+                    _ => {}
+                }
+                let t = s.t();
+                let r = receive_event(&mut s.core, t, &e, None, None);
+                s.drain();
+                let r = r.unwrap_or_else(|e| panic!("{e}"));
+                recorded(&ledger, &format!("o{last}"), &e, &r);
+                let view = s.obs();
+                let told = view.originals.iter().any(|o| o.id.as_str() == r);
+                assert!(told, "{ops:?}: {op:?} was not told to the asker");
+            }
+            sent = pass(&mut s);
+            assert_eq!(sent, pass(&mut s), "{ops:?}: another pass asks nothing");
+            seen.push(sent.clone());
+        }
+        (seen, s.obs().consultations.remove(0))
+    }
+
+    /// The reminders after a sequence, one digit each, and where it stands.
+    fn at_the_end(ops: &[Op], limit: u32) -> (Vec<u32>, CommissionState) {
+        let (mut seen, c) = through(ops, limit);
+        (seen.pop().unwrap_or_default(), c.stand())
+    }
+
+    /// Review of #1887, round 3: a check date that found the answer still
+    /// awaited is spent, and a late answer asks nothing by itself, neither
+    /// before the next date nor past the limit, where the commission stands as
+    /// the answer says until one more date blocks it again.
+    #[test]
+    fn a_late_answer_asks_nothing_by_itself() {
+        use CommissionState as Is;
+        use Op::{Answer, Due};
+        let cases: [(&[Op], &[u32], Is); 6] = [
+            (&[Due, Answer], &[], Is::Answered),
+            (&[Due, Answer, Due], &[2], Is::Answered),
+            (&[Answer, Due, Due, Answer], &[1], Is::Answered),
+            (
+                &[Answer, Due, Answer, Due, Answer, Due, Due],
+                &[1, 2, 3],
+                Is::Blocked,
+            ),
+            (
+                &[Answer, Due, Answer, Due, Answer, Due, Due, Answer],
+                &[1, 2, 3],
+                Is::Answered,
+            ),
+            (
+                &[Answer, Due, Answer, Due, Answer, Due, Due, Answer, Due],
+                &[1, 2, 3],
+                Is::Blocked,
+            ),
+        ];
+        let limit = sim::config().commission_checks;
+        let wrong: Vec<_> = cases
+            .iter()
+            .map(|(ops, sent, stands)| (ops, at_the_end(ops, limit), (sent.to_vec(), *stands)))
+            .filter(|(_, got, expected)| got != expected)
+            .collect();
+        assert!(wrong.is_empty(), "(sequence, got, expected): {wrong:#?}");
+    }
+
+    /// Every sequence of five: a reminder goes out only at a check date, one at
+    /// most for each, only where the last question had its answer, and never
+    /// more than the limit allows.
+    #[test]
+    fn a_reminder_belongs_to_one_check_date() {
+        const LIMIT: u32 = 3;
+        const OPS: [Op; 4] = [Op::Due, Op::Answer, Op::Notice, Op::Blocked];
+        for n in 0..OPS.len().pow(5) {
+            let ops: Vec<Op> = (0..5)
+                .map(|i| OPS[n / OPS.len().pow(i) % OPS.len()])
+                .collect();
+            let (seen, _) = through(&ops, LIMIT);
+            let (mut expected, mut dates) = (Vec::new(), 0);
+            let (mut answered, mut blocked) = (false, false);
+            for (i, op) in ops.iter().enumerate() {
+                match op {
+                    Op::Answer => (answered, blocked) = (true, false),
+                    Op::Notice => answered = false,
+                    Op::Blocked => (answered, blocked) = (true, true),
+                    // Nobody checks a blocked one.
+                    Op::Due if blocked => {}
+                    Op::Due => {
+                        dates += 1;
+                        blocked = dates >= LIMIT;
+                        if answered && !blocked {
+                            expected.push(dates);
+                            answered = false;
+                        }
+                    }
+                }
+                assert_eq!(seen[i], expected, "after {} of {ops:?}", i + 1);
+            }
+            assert!(expected.len() < LIMIT as usize, "{ops:?}");
         }
     }
 
