@@ -3155,7 +3155,11 @@ fn missing_resume_scope(outcome: &Value) -> Option<&str> {
 #[cfg(target_os = "linux")]
 fn claude_writer_recovery_source(author: Option<&Value>, human: i64) -> bool {
     author.is_none_or(|author| {
-        author["kind"] == "session_request" && author["authorized_human"].as_i64() == Some(human)
+        // One a conversation of the new engine asked on its own names no
+        // human; its source, read under `human`, says whose topic it is.
+        author["kind"] == "session_request"
+            && (author["authorized_human"].as_i64() == Some(human)
+                || (author["asked_by"].is_object() && author.get("authorized_human").is_none()))
     })
 }
 
@@ -3166,6 +3170,9 @@ fn claude_writer_recovery_accepts_an_owned_handoff_not_a_return() {
     let handoff = json!({"kind":"session_request","authorized_human":100});
     assert!(claude_writer_recovery_source(Some(&handoff), 100));
     assert!(!claude_writer_recovery_source(Some(&handoff), 101));
+    let own =
+        json!({"kind":"session_request","asked_by":{"conversation":"100:20"},"on_behalf_of":null});
+    assert!(claude_writer_recovery_source(Some(&own), 100));
     let returned = json!({"kind":"session_result","authorized_human":100});
     assert!(!claude_writer_recovery_source(Some(&returned), 100));
 }

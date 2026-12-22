@@ -223,6 +223,7 @@ fn admit_selected_with_origin_on(
                     | "local-rollout-continuation"
                     | super::FLAG_RETURN_CHANNEL
                     | super::session_requests::GENERAL_DELIVERY_CHANNEL
+                    | super::session_requests::NEW_ENGINE_CHANNEL
             ))
         || source.update_id.is_some_and(|id| id < 0)
         || relation.requests().len() > 64
@@ -1169,7 +1170,10 @@ impl Store {
                 WHERE i.session_id=t.session_id AND json_extract(i.doc,'$.local_turn')=t.id
                   AND src.human_id=?4
                   AND (author.input_id IS NULL
-                    OR json_extract(author.doc,'$.authorized_human')=?4)
+                    OR json_extract(author.doc,'$.authorized_human')=?4
+                    -- Asked by a conversation of the new engine on its own:
+                    -- it names no human, and the source says whose topic.
+                    OR json_type(author.doc,'$.asked_by') IS NOT NULL)
              ))",
             params![local, key.chat_id, key.thread_id, human],
         )?;
