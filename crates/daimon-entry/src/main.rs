@@ -59,7 +59,7 @@ mod stream;
 mod switch;
 mod telegram;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -269,15 +269,18 @@ fn lease_check() -> u64 {
     600_000
 }
 
-/// Where the adapters keep their state, and what their workers started.
+/// Where an adapter keeps its state, and what its workers started, unless its
+/// own arguments say otherwise ([`state_dir`]).
 fn adapter_state(config: &Config) -> PathBuf {
     config.dir.join("adapter")
 }
 
 /// Ends, now and then, what the workers left.
-fn reap(handle: &HostHandle, config: &Config) {
+fn reap(handle: &HostHandle, config: &Config, states: &BTreeSet<PathBuf>) {
     while call(handle, |_, _| ()).is_some() {
-        daimon_core::lease::reap(&adapter_state(config));
+        for state in states {
+            daimon_core::lease::reap(state);
+        }
         std::thread::sleep(Duration::from_millis(config.lease_check_ms));
     }
 }
@@ -359,10 +362,39 @@ struct EntryLauncher {
     adapters: BTreeMap<String, AdapterFile>,
     state_dir: PathBuf,
     attachments: PathBuf,
+    /// The harness whose adapter was started last.
+    running: Arc<Mutex<Option<String>>>,
 }
 
 impl Launcher for EntryLauncher {
     fn command(&self, _session: &SessionId, harness: &HarnessName) -> Option<Command> {
+        let cmd = self.adapter_command(harness)?;
+        if let Ok(mut running) = self.running.lock() {
+            *running = Some(harness.as_str().to_string());
+        }
+        Some(cmd)
+    }
+}
+
+/// The state directory an adapter started with this command takes: the last
+/// it is given, as the adapter reads its arguments (`adapters/kit`, `args`).
+fn state_dir(cmd: &Command) -> Option<PathBuf> {
+    let mut args = cmd.get_args();
+    let mut dir = None;
+    while let Some(arg) = args.next() {
+        if arg == "--test-faults" || arg == "--check-config" {
+            continue;
+        }
+        let value = args.next();
+        if arg == "--state-dir" {
+            dir = value.map(PathBuf::from);
+        }
+    }
+    dir
+}
+
+impl EntryLauncher {
+    fn adapter_command(&self, harness: &HarnessName) -> Option<Command> {
         let adapter = self.adapters.get(harness.as_str())?;
         let mut cmd = Command::new(&adapter.program);
         cmd.arg("--harness")
@@ -383,9 +415,7 @@ impl Launcher for EntryLauncher {
         }
         Some(cmd)
     }
-}
 
-impl EntryLauncher {
     /// With an owner's MCP list or plugins, every adapter checks its
     /// configuration before anything starts: a malformed one refuses the
     /// start (also one for a harness the conversation is not on now, which
@@ -396,7 +426,7 @@ impl EntryLauncher {
                 continue;
             }
             let out = self
-                .command(&SessionId::new("check"), &HarnessName::new(harness))
+                .adapter_command(&HarnessName::new(harness))
                 .ok_or("no adapter")?
                 .arg("--check-config")
                 .stdin(std::process::Stdio::null())
@@ -417,19 +447,81 @@ impl EntryLauncher {
         self.adapters.keys().cloned().collect()
     }
 
-    /// Where the adapter reports, at each native start, which of the owner's
-    /// MCP servers and plugins it configured and why it left others out, by
-    /// their name in the health (the adapter of the session that started
-    /// last writes them).
+    /// Where each adapter reports what its harness runs with.
     fn reports(&self) -> Reports {
-        let mut reports = Vec::new();
-        if self.adapters.values().any(|a| a.mcp_servers.is_some()) {
-            reports.push(("mcp_servers", self.state_dir.join("mcp-servers.json")));
+        let of = |(harness, adapter): (&String, &AdapterFile)| {
+            let cmd = self.adapter_command(&HarnessName::new(harness))?;
+            let reporter = Reporter {
+                state: state_dir(&cmd)?,
+                servers: adapter.mcp_servers.is_some(),
+                plugins: !adapter.plugins.is_empty(),
+            };
+            Some((harness.clone(), reporter))
+        };
+        Reports {
+            adapters: self.adapters.iter().filter_map(of).collect(),
+            running: self.running.clone(),
         }
-        if self.adapters.values().any(|a| !a.plugins.is_empty()) {
-            reports.push(("plugins", self.state_dir.join("plugins.json")));
+    }
+}
+
+/// What one adapter reports, and where.
+struct Reporter {
+    state: PathBuf,
+    /// It has an owner's MCP list.
+    servers: bool,
+    /// It has the owner's plugins.
+    plugins: bool,
+}
+
+/// What the adapters write, at each native start, in their own state
+/// directories: which of the owner's MCP servers and plugins the harness got
+/// and why others were left out, and the skills the harness itself lists.
+struct Reports {
+    adapters: BTreeMap<String, Reporter>,
+    running: Arc<Mutex<Option<String>>>,
+}
+
+impl Reports {
+    /// Every adapter's state directory, once.
+    fn states(&self) -> BTreeSet<PathBuf> {
+        self.adapters.values().map(|a| a.state.clone()).collect()
+    }
+
+    /// What an earlier entry's adapters reported is not of this one's.
+    fn forget(&self) {
+        for state in self.states() {
+            for name in ["mcp-servers.json", "plugins.json", "skills.json"] {
+                let _ = std::fs::remove_file(state.join(name));
+            }
         }
-        reports
+    }
+
+    /// Adds to the health what the adapter started last reported.
+    fn add(&self, health: &mut serde_json::Value) {
+        let running = self.running.lock().ok().and_then(|r| r.clone());
+        let adapter = running.as_ref().and_then(|h| self.adapters.get(h));
+        let expected = |has: fn(&Reporter) -> bool| match adapter {
+            Some(a) => has(a),
+            None => self.adapters.values().any(has),
+        };
+        for (field, file, expected) in [
+            ("mcp_servers", "mcp-servers.json", expected(|a| a.servers)),
+            ("plugins", "plugins.json", expected(|a| a.plugins)),
+            // Only an adapter whose harness lists its skills writes it.
+            ("skills", "skills.json", false),
+        ] {
+            let report = adapter
+                .and_then(|a| std::fs::read(a.state.join(file)).ok())
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                // Another harness's, where two adapters share a directory.
+                .filter(|r| r["harness"].is_null() || r["harness"].as_str() == running.as_deref());
+            if let Some(report) = report {
+                health[field] = report;
+            } else if expected {
+                health[field] = json!("not reported by the adapter");
+            }
+        }
     }
 }
 
@@ -457,8 +549,6 @@ fn bound_harness_served(core: &Core, config: &Config, harnesses: &[String]) -> R
         _ => Ok(()),
     }
 }
-
-type Reports = Vec<(&'static str, PathBuf)>;
 
 /// The flag store as this entry uses it (one connection, serialized).
 pub(crate) struct Flag(Mutex<FlagStore>);
@@ -742,6 +832,7 @@ fn run(config: Config) -> Result<(), String> {
         adapters: config.harness_adapters()?,
         state_dir: adapter_state(&config),
         attachments: config.attachments(),
+        running: Arc::default(),
     };
     launcher.check()?;
     if let Some(file) = &config.relay_secret {
@@ -836,9 +927,7 @@ fn run(config: Config) -> Result<(), String> {
     let harnesses = launcher.harnesses();
     bound_harness_served(&core, &config, &harnesses)?;
     let reports = launcher.reports();
-    for (_, stale) in &reports {
-        let _ = std::fs::remove_file(stale);
-    }
+    reports.forget();
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
     let config = Arc::new(config);
@@ -850,8 +939,8 @@ fn run(config: Config) -> Result<(), String> {
         std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate));
     }
     {
-        let (handle, config) = (handle.clone(), config.clone());
-        std::thread::spawn(move || reap(&handle, &config));
+        let (handle, config, states) = (handle.clone(), config.clone(), reports.states());
+        std::thread::spawn(move || reap(&handle, &config, &states));
     }
     {
         let (handle, config, flag, gate) =
@@ -919,7 +1008,7 @@ fn run(config: Config) -> Result<(), String> {
     let listener = TcpListener::bind(&config.status).map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     {
-        let (handle, state) = (handle.clone(), adapter_state(&config));
+        let handle = handle.clone();
         let home = config.conversation.id.clone();
         let role = config.role.clone();
         let switching = switch::Switching {
@@ -931,14 +1020,7 @@ fn run(config: Config) -> Result<(), String> {
                 operator::serve(&handle, &home, control.as_deref(), req)
                     .or_else(|| switch::serve(&handle, &switching, control.as_deref(), req))
                     .unwrap_or_else(|| {
-                        status(
-                            &handle,
-                            &state,
-                            &reports,
-                            standing.as_deref(),
-                            role.as_ref(),
-                            req,
-                        )
+                        status(&handle, &reports, standing.as_deref(), role.as_ref(), req)
                     })
             });
         });
@@ -955,38 +1037,33 @@ fn run(config: Config) -> Result<(), String> {
 /// The entry serves with or without the owner's MCP servers and plugins: one
 /// left out is named here with its reason and `ok` stays true.
 fn health(
-    state: &std::path::Path,
-    reports: &[(&'static str, PathBuf)],
+    reports: &Reports,
     standing: Option<&identity::Identity>,
     role: Option<&role::Role>,
 ) -> serde_json::Value {
-    let mut health = json!({ "ok": true, "processes": daimon_core::lease::alive(state) });
+    let states = reports.states();
+    let alive = states.iter().flat_map(|s| daimon_core::lease::alive(s));
+    let mut health = json!({ "ok": true, "processes": alive.collect::<Vec<_>>() });
     if let Some(identity) = standing {
         health["standing_identity"] = identity.health();
     }
     if let Some(role) = role {
         health["role"] = role.health();
     }
-    for (name, path) in reports {
-        health[*name] = std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_else(|| json!("not reported by the adapter"));
-    }
+    reports.add(&mut health);
     health
 }
 
 fn status(
     handle: &HostHandle,
-    state: &std::path::Path,
-    reports: &[(&'static str, PathBuf)],
+    reports: &Reports,
     standing: Option<&identity::Identity>,
     role: Option<&role::Role>,
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/health") => {
-            let mut h = health(state, reports, standing, role);
+            let mut h = health(reports, standing, role);
             // The rollback gate (#1823): a binary without the wake class would
             // resume these goals earlier; hold or pause them before a
             // downgrade. Only an explicit `safe: true` clears one: a core
@@ -1062,6 +1139,7 @@ mod tests {
             adapters: c.harness_adapters().unwrap_or_else(|e| panic!("{e}")),
             state_dir: "/s".into(),
             attachments: "/a".into(),
+            running: Arc::default(),
         };
         assert_eq!(launcher.harnesses(), ["h", "other"]);
         let argv = |harness: &str| {
@@ -1088,11 +1166,95 @@ mod tests {
         assert_eq!(home[0], "a");
         assert!(!home.iter().any(|a| a == "--mcp-servers"), "{home:?}");
         assert!(argv("unknown").is_none());
-        assert_eq!(launcher.reports().len(), 1);
         c.adapters.insert("h".into(), c.adapter.clone());
         assert!(
             c.harness_adapters().is_err(),
             "two adapters for one harness"
+        );
+    }
+
+    /// The health reads what the adapter started last wrote in the state
+    /// directory its own arguments give it, never another adapter's.
+    #[test]
+    fn the_health_reads_the_report_of_the_adapter_that_runs() {
+        let root = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (shared, own) = (root.path().join("adapter"), root.path().join("own"));
+        for (dir, name, body) in [
+            (
+                &shared,
+                "mcp-servers.json",
+                json!({"harness": "h", "servers": []}),
+            ),
+            (&shared, "plugins.json", json!({"plugins": []})),
+            (
+                &own,
+                "mcp-servers.json",
+                json!({"harness": "other", "servers": ["s"]}),
+            ),
+            (
+                &own,
+                "skills.json",
+                json!({"harness": "other", "skills": ["k"]}),
+            ),
+        ] {
+            std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{e}"));
+            std::fs::write(dir.join(name), body.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let mut c = config();
+        c.adapter.mcp_servers = Some("/m.json".into());
+        c.adapter.plugins = vec!["/p".into()];
+        // The word as another option's value is not the option.
+        let args = json!([
+            "--native-arg",
+            "--state-dir",
+            "--state-dir",
+            own,
+            "--native-arg",
+            "x"
+        ]);
+        let other = json!({"program": "o", "profile": "p", "mcp_servers": "/m.json", "args": args});
+        let other = serde_json::from_value(other).unwrap_or_else(|e| panic!("{e}"));
+        c.adapters.insert("other".into(), other);
+        let launcher = EntryLauncher {
+            adapters: c.harness_adapters().unwrap_or_else(|e| panic!("{e}")),
+            state_dir: shared.clone(),
+            attachments: "/a".into(),
+            running: Arc::default(),
+        };
+        let reports = launcher.reports();
+        assert_eq!(
+            reports.states(),
+            BTreeSet::from([shared.clone(), own.clone()])
+        );
+        let health = || {
+            let mut health = json!({});
+            reports.add(&mut health);
+            health
+        };
+        let unknown = "not reported by the adapter";
+        assert_eq!(
+            health(),
+            json!({"mcp_servers": unknown, "plugins": unknown})
+        );
+        let start = |h: &str| launcher.command(&SessionId::new("x"), &HarnessName::new(h));
+        assert!(start("other").is_some());
+        assert_eq!(
+            health(),
+            json!({"mcp_servers": {"harness": "other", "servers": ["s"]},
+                "skills": {"harness": "other", "skills": ["k"]}})
+        );
+        assert!(start("h").is_some());
+        let home =
+            json!({"mcp_servers": {"harness": "h", "servers": []}, "plugins": {"plugins": []}});
+        assert_eq!(health(), home);
+        // In one directory, what another harness wrote is not this one's.
+        std::fs::copy(own.join("skills.json"), shared.join("skills.json"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(health(), home);
+        reports.forget();
+        assert_eq!(
+            health(),
+            json!({"mcp_servers": unknown, "plugins": unknown})
         );
     }
 

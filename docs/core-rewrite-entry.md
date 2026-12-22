@@ -671,13 +671,21 @@ fields and positions, never a configured value. `GET /v1/health` gives in
 `mcp_servers` what the running harness was started with (the adapter writes it
 to `mcp-servers.json` in its state directory): `configured`, `left_out` with
 its `reason`, or `not_selected` for this harness or conversation. `configured`
-means the harness was given the server, not that it loaded it.
+means the harness was given the server, not that it loaded it; with
+`provided_by: harness` it is the harness's own definition of that same server
+that runs (Codex, below). The entry reads the reports of the adapter it started
+last, in the state directory that adapter's arguments give it, and looks for
+processes in those of all its adapters. For Codex `skills` is what the harness
+itself listed (`skills/list`) for the thread's workspace at its latest start:
+name, scope and whether it is enabled, or the `error` it answered.
 
 **Codex** merges a thread's servers into those of its profile and project. With
 a list, even an empty one, the adapter reads that configuration before it
 starts or resumes a thread and turns every server of it off, and the plugins
-and apps with them. A listed server whose name Codex's configuration also
-defines is left out (the two would be merged); the controller's name there
+and apps with them. A listed server that Codex's configuration defines too, with the
+same command, arguments and variables and nothing else, runs once: Codex's stays
+on, with the owner's approval, and the health says so. Any other listed server
+whose name Codex's configuration also defines is left out (the two would be merged); the controller's name there
 refuses the start. Without a list nothing changes. The owner's selection also
 approves the listed tools (`approval_mode`): under `never`, the default, stock
 Codex refuses every tool that declares no annotations (#1633).

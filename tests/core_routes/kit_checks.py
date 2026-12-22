@@ -1154,13 +1154,18 @@ def entry_health(root, cmd, field):
 
 
 def k11():
-    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k11-'))
-    try:
-        health = entry_health(root, entry_config(root, listed(root)), 'mcp_servers')
-        left = {s['name'] for s in health['mcp_servers']['servers'] if s['state'] == 'left_out'}
-        assert health['ok'] and 'plugins' not in health and left == {'exposed', 'secretless', 'stuck', 'gone'}, health
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
+    # Also when the adapter's own arguments give it another state directory.
+    for own in (False, True):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k11-'))
+        try:
+            more = {'args': [*adapter_args('codex'), '--state-dir', str(root / 'own')]} if own else {}
+            health = entry_health(root, entry_config(root, listed(root), **more), 'skills')
+            left = {s['name'] for s in health['mcp_servers']['servers'] if s['state'] == 'left_out'}
+            assert health['ok'] and 'plugins' not in health and left == {'exposed', 'secretless', 'stuck', 'gone'}, health
+            assert [s['name'] for s in health['skills']['skills']] == ['fixture-skill'], health
+            assert len(health['processes']) == 1 and (root / 'own').exists() == own, health
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 def runs(w, tid, text='Hello'):
@@ -1222,6 +1227,30 @@ def k12():
         finally:
             w.close()
             shutil.rmtree(root, ignore_errors=True)
+
+
+def k12c():
+    """The owner's server that Codex's own configuration defines too, the very
+    same, runs once: Codex's, with the owner's approval."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k12c-'))
+    state, ws = root / 'state', root / 'ws'
+    state.mkdir(), ws.mkdir()
+    own = {'drive': {'command': sys.executable, 'args': [MCP_SERVER], 'env': {'MARK': str(root / 'mark')}}}
+    (state / 'codex-ambient.json').write_text(json.dumps({'user': own}))
+    same = {'name': 'drive', 'command': '/usr/bin/env', 'args': [f"MARK={root / 'mark'}", sys.executable, MCP_SERVER]}
+    w = Worker('codex', str(state), 'codex', ['--mcp-servers', owner_list(root, [same])])
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        runs(w, 't1')
+        used = json.loads((state / 'mcp-used.json').read_text())
+        assert set(used) == {'daimon', 'drive'} and used['drive']['command'] == [sys.executable, MCP_SERVER], used
+        assert used['drive']['runs'] == ['digest', 'other'] and (root / 'mark').exists(), used
+        report = json.loads((state / 'mcp-servers.json').read_text())['servers']
+        assert report == [{'name': 'drive', 'state': 'configured', 'provided_by': 'harness'}], report
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def native_killed(state):
@@ -4265,6 +4294,7 @@ def main():
                      ('K10 a malformed MCP server list refuses the start', k10),
                      ('K11 the entry\'s health names the MCP servers left out', k11),
                      ('K12 with an owner\'s list Codex starts no MCP server of its own', k12),
+                     ('K12c the same server in Codex\'s configuration and the owner\'s list runs once', k12c),
                      ('K12b what Codex leaves out of the owner\'s list is not told to the body', k12b),
                      ('K13 a topic gets its own Home grant only', k13),
                      ('K14 a silent tool keeps its turn alive, silence alone does not', k14),
