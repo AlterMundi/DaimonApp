@@ -224,8 +224,9 @@ pub(crate) fn no_pending(m1: &serde_json::Value) -> Result<(), String> {
     Err(format!(
         "not moved: {} item(s) still pending in the old store: {}. Check the flag first \
          (daimon-engine-flag STORE handover KEY) and abort the handover if it is still in \
-         progress; close them with the closing act (scripts/continuity_close.py close, from \
-         daimon-continuity-bridge pending of a fresh export), export again and begin a new handover",
+         progress; then begin again and, once at rest with the writer recorded, close them with \
+         the closing act (scripts/continuity_close.py close, from daimon-continuity-bridge \
+         pending of a fresh export) before the base export",
         pending.len(),
         named.join("; ")
     ))
@@ -751,7 +752,7 @@ mod tests {
             );
             assert!(refused.contains("closing act"), "{refused}");
         }
-        for phase in ["uncertain", "cancelled", "accepted", "closed_by_move"] {
+        for phase in ["uncertain", "cancelled", "accepted"] {
             assert!(no_pending(&m1(phase)).is_ok(), "{phase}");
         }
     }

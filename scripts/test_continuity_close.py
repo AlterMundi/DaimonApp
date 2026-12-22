@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""The move's closing act (scripts/continuity_close.py) on a scratch store:
-a dry run writes nothing; close writes `closed_by_move` with its reason and
-the previous state, exactly for the listed rows, recorded in a 0600 file;
-a row that changed since the export refuses the whole act; reopen restores
-before the flip and refuses after it."""
+"""The move's closing act (scripts/continuity_close.py) on scratch stores.
+
+Close checks every row inside its transaction (state, session, chat and
+thread, the exact exported document, no exposure, no open session request)
+and writes the old engine's own terminal form (`cancelled` with an
+`owner_retirement` receipt carrying the act's id). Reopen undoes exactly one
+act on exactly one store, only while the old engine owns the conversation
+and no handover is in progress, holding the flag store's write lock until
+the old store commits (SabioAstra's r3 counterexamples on #1883, each a
+case below). That the old Gateway reads a closed row and never runs it is
+proven by its own test (src/store/original_delivery.rs
+`the_moves_closing_act_leaves_a_row_this_engine_reads_and_never_runs`)."""
+import hashlib
 import json
 import os
 import pathlib
@@ -12,9 +20,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 CLOSE = HERE / 'continuity_close.py'
+KEY = '100:7'
+FAR = 2 ** 62
 
 
 def run(*args, ok=True):
@@ -24,95 +35,214 @@ def run(*args, ok=True):
     return out
 
 
-def store(path):
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+DOC_A = '{"text":"hola","phase":"retained_unsent","local_turn":null,"native_turn":null}'
+DOC_B = '{"text":"un resultado","phase":"retained_unsent","native_turn":null}'
+
+
+def old_store(path):
     c = sqlite3.connect(path)
-    c.executescript('''
+    c.executescript(f'''
+        CREATE TABLE sessions(id INTEGER PRIMARY KEY, chat_id INTEGER, thread_id INTEGER);
+        CREATE TABLE interaction_sources(id TEXT PRIMARY KEY, update_id INTEGER);
         CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY, input_id TEXT, session_id INTEGER, sequence INTEGER,
             phase TEXT NOT NULL, doc TEXT NOT NULL, instance_id TEXT);
-        CREATE TABLE incoming_updates(update_id INTEGER PRIMARY KEY, payload_json TEXT, status TEXT NOT NULL,
-            instance_id TEXT, turn_id INTEGER, updated_at TEXT);
+        CREATE TABLE native_input_receipts(update_id INTEGER);
         CREATE TABLE turns(id INTEGER PRIMARY KEY, status TEXT NOT NULL);
-        INSERT INTO interaction_instructions VALUES('a','s',15,1,'retained_unsent','{"text":"hola","phase":"retained_unsent"}','x');
-        INSERT INTO interaction_instructions VALUES('b','s2',15,2,'accepted','{"text":"done"}','x');
-        INSERT INTO incoming_updates VALUES(7,'{}','stop_held','x',NULL,'t');
-        INSERT INTO turns VALUES(3,'running');
+        CREATE TABLE interaction_session_requests(id TEXT PRIMARY KEY, caller_chat INTEGER, caller_topic INTEGER,
+            target_instruction TEXT, phase TEXT);
+        INSERT INTO sessions VALUES(15,100,7),(16,100,8);
+        INSERT INTO interaction_sources VALUES('sa',55),('sb',NULL),('sc',NULL);
+        INSERT INTO interaction_instructions VALUES('a','sa',15,1,'retained_unsent','{DOC_A}','x');
+        INSERT INTO interaction_instructions VALUES('b','sb',15,2,'retained_unsent','{DOC_B}','x');
+        INSERT INTO interaction_instructions VALUES('c','sc',15,3,'accepted','{{"text":"done"}}','x');
     ''')
     c.commit()
     return c
 
 
-def rows(c):
-    return {
-        'a': c.execute("SELECT phase, doc FROM interaction_instructions WHERE id='a'").fetchone(),
-        'b': c.execute("SELECT phase FROM interaction_instructions WHERE id='b'").fetchone()[0],
-        'u': c.execute('SELECT status FROM incoming_updates WHERE update_id=7').fetchone()[0],
-        't': c.execute('SELECT status FROM turns WHERE id=3').fetchone()[0],
-    }
+def flag_store(path, engine='old', step='writer_yielded'):
+    f = sqlite3.connect(path)
+    f.executescript('''
+        CREATE TABLE owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL, revision INTEGER NOT NULL,
+            position INTEGER NOT NULL, changed_at INTEGER NOT NULL);
+        CREATE TABLE handovers(id TEXT NOT NULL UNIQUE, conversation TEXT PRIMARY KEY, from_engine TEXT NOT NULL,
+            to_engine TEXT NOT NULL, expected_revision INTEGER NOT NULL, step TEXT NOT NULL, position INTEGER,
+            bundle TEXT, writer TEXT, lease_until INTEGER NOT NULL, started_at INTEGER NOT NULL);
+    ''')
+    if engine != 'old':
+        f.execute('INSERT INTO owners VALUES(?,?,1,0,0)', (KEY, engine))
+    if step:
+        f.execute("INSERT INTO handovers VALUES('h1',?,'old','new',0,?,NULL,NULL,NULL,?,0)", (KEY, step, FAR))
+    f.commit()
+    return f
 
 
-def flag(dir, engine):
-    p = pathlib.Path(dir) / f'flag-{engine}'
-    p.write_text(f'#!/bin/sh\necho \'{{"engine":"{engine}","revision":1}}\'\n')
-    p.chmod(0o700)
+def item(key, doc, session=15, state='retained_unsent'):
+    return {'original': f'o-instr-{key}', 'table': 'interaction_instructions', 'key_column': 'id', 'key': key,
+            'column': 'phase', 'state': state, 'session': session, 'doc_sha256': sha(doc), 'label': 'x', 'line': ''}
+
+
+def pending(d, *items, name='pending.json'):
+    p = os.path.join(d, name)
+    pathlib.Path(p).write_text(json.dumps({'key': KEY, 'chat': 100, 'thread': 7, 'pending': list(items)}))
     return p
+
+
+def rows(c):
+    return {k: c.execute('SELECT phase, doc FROM interaction_instructions WHERE id=?', (k,)).fetchone()
+            for k in ('a', 'b', 'c')}
 
 
 def main():
     with tempfile.TemporaryDirectory() as d:
-        db = os.path.join(d, 'old.sqlite3')
-        c = store(db)
-        pending = {'key': '100:7', 'pending': [
-            {'original': 'o-instr-a', 'table': 'interaction_instructions', 'key_column': 'id', 'key': 'a',
-             'column': 'phase', 'state': 'retained_unsent', 'label': 'paired human', 'line': 'hola'},
-            {'original': 'o-tg7', 'table': 'incoming_updates', 'key_column': 'update_id', 'key': 7,
-             'column': 'status', 'state': 'stop_held', 'label': 'paired human', 'line': ''},
-            {'original': None, 'table': 'turns', 'key_column': 'id', 'key': 3, 'column': 'status',
-             'state': 'running', 'label': None, 'line': ''},
-        ]}
-        p = os.path.join(d, 'pending.json')
-        pathlib.Path(p).write_text(json.dumps(pending))
-        record = os.path.join(d, 'closed.json')
+        db, fl = os.path.join(d, 'old.sqlite3'), os.path.join(d, 'flag.sqlite')
+        c, f = old_store(db), flag_store(fl)
+        both = pending(d, item('a', DOC_A), item('b', DOC_B))
+        rec = lambda n: os.path.join(d, f'closed-{n}.json')  # noqa: E731
         before = rows(c)
+
         # A dry run lists and writes nothing.
-        out = run('close', db, p, record, '--dry-run')
-        assert out['dry_run'] and out['closed'] == 3, out
-        assert rows(c) == before and not os.path.exists(record)
-        # A table the act does not close, or a column it does not write: refused whole.
-        bad = dict(pending, pending=pending['pending'] + [dict(pending['pending'][0], table='sessions')])
-        pathlib.Path(p).write_text(json.dumps(bad))
-        run('close', db, p, record, ok=False)
-        assert rows(c) == before and not os.path.exists(record)
-        # A row that changed since the export: refused whole.
-        changed = dict(pending, pending=[dict(pending['pending'][0], state='queued'), *pending['pending'][1:]])
-        pathlib.Path(p).write_text(json.dumps(changed))
-        run('close', db, p, record, ok=False)
+        out = run('close', db, both, rec(0), fl, '--dry-run')
+        assert out['dry_run'] and out['closed'] == 2, out
+        assert rows(c) == before and not os.path.exists(rec(0))
+
+        # Anything but an original instruction (a turn still running) is
+        # refused by name: the old engine finishes it.
+        turn = {'original': None, 'table': 'turns', 'key_column': 'id', 'key': 3, 'column': 'status',
+                'state': 'observing'}
+        out = run('close', db, pending(d, item('a', DOC_A), turn, name='t.json'), rec(0), fl, ok=False)
+        assert 'turn 3 (observing)' in out['error'], out
         assert rows(c) == before
-        # Close: exactly those rows, with the reason and the previous state.
-        pathlib.Path(p).write_text(json.dumps(pending))
-        out = run('close', db, p, record)
-        assert out['closed'] == 3, out
+
+        # r3 1: the same pending, not only the same key and state. Its text
+        # changed (state kept), or it moved to another session: refused whole.
+        c.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.text','otro') WHERE id='b'")
+        c.commit()
+        out = run('close', db, both, rec(0), fl, ok=False)
+        assert 'document changed' in out['error'], out
+        c.execute('UPDATE interaction_instructions SET doc=? WHERE id=?', (DOC_B, 'b'))
+        c.execute("UPDATE interaction_instructions SET session_id=16 WHERE id='b'")
+        c.commit()
+        out = run('close', db, both, rec(0), fl, ok=False)
+        assert 'session 16' in out['error'], out
+        # Moved to another thread of the same session number, as exported.
+        out = run('close', db, pending(d, item('b', DOC_B, session=16), name='s.json'), rec(0), fl, ok=False)
+        assert 'not of this conversation' in out['error'], out
+        c.execute("UPDATE interaction_instructions SET session_id=15 WHERE id='b'")
+        c.commit()
+        assert rows(c) == before
+
+        # Exposure, a running turn, an open request, a receipt: refused.
+        for change, why in [
+            ("UPDATE interaction_instructions SET doc=json_set(doc,'$.native_input_accepted',json('true')) WHERE id='a'",
+             'exposure evidence'),
+            ("INSERT INTO native_input_receipts VALUES(55)", 'native input receipt'),
+            ("INSERT INTO interaction_session_requests VALUES('r1',100,9,'a','requested')", 'still requested'),
+        ]:
+            c.execute(change)
+            c.commit()
+            doc = c.execute("SELECT doc FROM interaction_instructions WHERE id='a'").fetchone()[0]
+            out = run('close', db, pending(d, item('a', doc), name='e.json'), rec(0), fl, ok=False)
+            assert why in out['error'], (why, out)
+            c.execute('UPDATE interaction_instructions SET doc=? WHERE id=?', (DOC_A, 'a'))
+            c.execute('DELETE FROM native_input_receipts')
+            c.execute("UPDATE interaction_session_requests SET phase='withdrawn'")
+            c.commit()
+        assert rows(c) == before
+
+        # Only under a handover at rest, while the old engine owns it.
+        for engine, step, why in [('old', None, 'no handover'), ('old', 'exported', 'no handover'),
+                                  ('new', None, 'new engine owns')]:
+            other = os.path.join(d, f'flag-{engine}-{step}.sqlite')
+            flag_store(other, engine, step).close()
+            out = run('close', db, both, rec(0), other, ok=False)
+            assert why in out['error'], (engine, step, out)
+        assert rows(c) == before
+
+        # Close: the old engine's own terminal form, with the act's id.
+        out = run('close', db, both, rec(1), fl)
+        act1 = out['act']
+        assert out['closed'] == 2 and act1, out
         after = rows(c)
-        assert after['a'][0] == 'closed_by_move' and after['u'] == 'closed_by_move' and after['t'] == 'closed_by_move', after
-        assert after['b'] == 'accepted', after
-        doc = json.loads(after['a'][1])
-        assert doc['phase'] == 'closed_by_move' and doc['text'] == 'hola', doc
-        assert doc['closed_by_move']['reason'] == 'closed by the move, not processed'
-        assert doc['closed_by_move']['previous'] == 'retained_unsent'
-        assert stat.S_IMODE(os.stat(record).st_mode) == 0o600
-        rec = json.load(open(record))
-        assert [r['previous'] for r in rec['rows']] == ['retained_unsent', 'stop_held', 'running'], rec
+        for k in ('a', 'b'):
+            phase, doc = after[k]
+            doc = json.loads(doc)
+            assert phase == 'cancelled' and doc['phase'] == 'cancelled', after[k]
+            r = doc['owner_retirement']
+            assert r['kind'] == 'closed_by_move' and r['act'] == act1 and r['previous_phase'] == 'retained_unsent', r
+            assert r['reason'] == 'closed by the move, not processed', r
+        assert after['c'] == before['c']
+        assert stat.S_IMODE(os.stat(rec(1)).st_mode) == 0o600
+        record = json.loads(pathlib.Path(rec(1)).read_text())
+        assert record['act'] == act1 and [r['previous_doc'] for r in record['rows']] == [DOC_A, DOC_B], record
         # Recorded once: a second close into the same record is refused.
-        run('close', db, p, record, ok=False)
-        # Reopen after the flip: refused, nothing changes.
-        run('reopen', db, record, flag(d, 'new'), os.path.join(d, 'flag.sqlite'), ok=False)
-        assert rows(c) == after
-        # Reopen before the flip: a dry run first, then each row as it was.
-        out = run('reopen', db, record, flag(d, 'old'), os.path.join(d, 'flag.sqlite'), '--dry-run')
-        assert out['reopened'] == 3 and rows(c) == after, out
-        run('reopen', db, record, flag(d, 'old'), os.path.join(d, 'flag.sqlite'))
-        again = rows(c)
-        assert again['u'] == 'stop_held' and again['t'] == 'running' and again['a'][0] == 'retained_unsent', again
-        assert json.loads(again['a'][1]) == {'text': 'hola', 'phase': 'retained_unsent'}, again
+        run('close', db, both, rec(1), fl, ok=False)
+
+        # Reopen needs the handover aborted, the old engine owning it.
+        out = run('reopen', db, rec(1), fl, ok=False)
+        assert 'in progress' in out['error'], out
+        f.execute('DELETE FROM handovers')
+        f.commit()
+        # Another store: refused (the act is of exactly that store).
+        copy = os.path.join(d, 'copy.sqlite3')
+        sqlite3.connect(db).backup(sqlite3.connect(copy))
+        out = run('reopen', copy, rec(1), fl, ok=False)
+        assert 'not of' in out['error'], out
+        out = run('reopen', db, rec(1), fl, '--dry-run')
+        assert out['reopened'] == 2 and rows(c) == after, out
+        out = run('reopen', db, rec(1), fl)
+        assert out['reopened'] == 2 and rows(c) == before, (out, rows(c))
+
+        # r3 2b: close A, reopen A, close B; reopening with A's record
+        # leaves B's rows alone.
+        f.execute("INSERT INTO handovers VALUES('h2',?,'old','new',0,'at_rest',NULL,NULL,NULL,?,0)", (KEY, FAR))
+        f.commit()
+        act2 = run('close', db, both, rec(2), fl)['act']
+        assert act2 != act1
+        closed_b = rows(c)
+        f.execute('DELETE FROM handovers')
+        f.commit()
+        out = run('reopen', db, rec(1), fl)
+        assert out['reopened'] == 0 and sorted(out['left_alone']) == ['a', 'b'], out
+        assert rows(c) == closed_b
+
+        # r3 2a: reopen after the flip is refused, and reopen serializes with
+        # the owner change: while it waits for the old store, it holds the
+        # flag store's write lock, so the flip cannot happen in between.
+        hold = sqlite3.connect(db, isolation_level=None)
+        hold.execute('BEGIN IMMEDIATE')
+        proc = subprocess.Popen([sys.executable, '-B', str(CLOSE), 'reopen', db, rec(2), fl],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(1.5)
+        flip = sqlite3.connect(fl, timeout=0.5, isolation_level=None)
+        try:
+            flip.execute('BEGIN IMMEDIATE')
+            raise AssertionError('the owner changed while reopen held the old engine\'s ownership')
+        except sqlite3.OperationalError as e:
+            assert 'locked' in str(e), e
+        hold.execute('ROLLBACK')
+        stdout, _ = proc.communicate(timeout=60)
+        assert proc.returncode == 0 and json.loads(stdout)['reopened'] == 2, stdout
+        assert rows(c) == before
+        flip.execute('BEGIN IMMEDIATE')
+        flip.execute("INSERT INTO owners VALUES(?, 'new', 1, 0, 0)", (KEY,))
+        flip.execute('COMMIT')
+        # After the flip: nothing is reopened (a third act to try it on).
+        f.execute('DELETE FROM owners')
+        f.execute("INSERT INTO handovers VALUES('h3',?,'old','new',0,'at_rest',NULL,NULL,NULL,?,0)", (KEY, FAR))
+        f.commit()
+        run('close', db, both, rec(3), fl)
+        closed3 = rows(c)
+        f.execute('DELETE FROM handovers')
+        f.execute("INSERT INTO owners VALUES(?, 'new', 1, 0, 0)", (KEY,))
+        f.commit()
+        out = run('reopen', db, rec(3), fl, ok=False)
+        assert 'after the flip' in out['error'], out
+        assert rows(c) == closed3
     print('continuity_close: all cases passed')
 
 

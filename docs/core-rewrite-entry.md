@@ -84,15 +84,29 @@ it). Pending is the old store's own: kept unsent, queued, held by a stop, or
 a turn still running; uncertain and interrupted are history. The held start
 refuses a bundle with anything pending and names each row
 (`daimon-continuity-bridge pending BUNDLE.json.gz` lists them). Since the old
-engine may no longer be able to finish them, the closing act closes them
-instead, before the export, with no working old engine:
+engine may no longer be able to finish them, the closing act closes
+the original instructions among them (kept unsent or queued, never
+exposed) before the base export, with no working old engine:
 `scripts/continuity_close.py close STORE PENDING.json RECORD.json
-[--dry-run]` writes `closed_by_move` in exactly those rows (with the reason
-"closed by the move, not processed" and the previous state in a row's
-document), refuses whole when a row changed since the export, and records
-every previous state in a 0600 file; `reopen STORE RECORD.json FLAG
-FLAG_STORE` undoes it while the old engine still owns the conversation. A
-closed row moves as history (interrupted) and never runs.
+FLAG_STORE [--dry-run]`. It writes the old engine's own terminal form for
+them, the owner's retirement (`cancelled` with an `owner_retirement`
+receipt: reason "closed by the move, not processed", kind `closed_by_move`,
+the act's id, the previous phase), which every delivery, recovery and
+late-packet path of the old Gateway leaves alone and its deserializer reads
+(test `the_moves_closing_act_leaves_a_row_this_engine_reads_and_never_runs`
+in `src/store/original_delivery.rs`). Inside its transaction every row must
+still have the exported state, session, chat and thread and document
+(SHA-256), with no exposure evidence, no running turn and no session request
+still requested; else nothing is closed. Anything else pending (another
+table, a turn still queued, running or observing) is refused by name. Each
+act has an id and a 0600 record with every row's previous phase and
+document; `reopen STORE RECORD.json FLAG_STORE` restores exactly the rows
+that still carry that act's id and the document it wrote. Lock order, in
+both: the flag store's write lock first, held from reading the owner until
+the old store commits, then the old store's; `close` needs the old engine
+owning the conversation and a handover at `at_rest` or `writer_yielded`,
+`reopen` the old engine owning it and no handover in progress. A closed row
+moves as history (interrupted) and never runs.
 
 What the import maps, and what proves it (SabioAstra on #1883). An original
 is answered only with a proof of its answer in the export; without the proof
@@ -134,8 +148,8 @@ still represents them, for R3 and the test engine's moves.
 | Engine-flag return | `submitting`, `uncertain`, `submitted` | uncertain | | |
 | Engine-flag return | `routed` | answered | the route's authorship row names it | uncertain |
 | Engine-flag return | `refused` | pending (kept unsent) | | |
-| Any of them | `closed_by_move` (the closing act) | interrupted: closed by the move, not processed | | |
-| Turn | `queued`, `running`, `observing` | pending | | |
+| Instruction | `cancelled` with the closing act's `owner_retirement` (kind `closed_by_move`) | interrupted: closed by the move, not processed | | |
+| Turn | `queued`, `running`, `observing` | pending, with that state (the closing act does not close it) | | |
 
 Authorship: one label per original, written once by the bridge's
 inventory (`daimon_continuity_bridge::inventory`) and read by the
@@ -149,7 +163,12 @@ local producer's channel is "session or module"; such a record beside a
 person's channel is a contradiction. A contradiction, or a missing source
 row, is "author unknown": never chosen between, never shown as `human` (also
 not in the seed), with no human's authority. A turn of the seed no original
-is bound to is "author unknown" too. An instruction is answered where a
+is bound to is "author unknown" too. Evidence is reconciled before anything is
+labelled: every record of the same words (the Telegram update, the app input,
+and each instruction whose source is that update or input) must agree, or
+each of them is "author unknown"; a turn takes the label its bound originals
+share, and is "author unknown" when they differ. Seed, notice and translation
+read these reconciled labels. An instruction is answered where a
 person wrote only when its source row is of this conversation's own chat and
 thread and of the same origin (a Telegram message, or the app conversation
 and input); otherwise internally.

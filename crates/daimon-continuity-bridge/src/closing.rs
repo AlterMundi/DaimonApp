@@ -256,11 +256,25 @@ pub fn closing_message(m1: &Value) -> Closing {
         );
     }
     let n = |k: &str| counts.get(k).copied().unwrap_or(0);
+    // Closed with its answer recorded, or only closed: an update the old
+    // engine `handled` (dispatched) or an input or return it `routed` has
+    // no answer of its own recorded here (`SabioAstra`'s r3).
+    let routed = inv
+        .entries
+        .values()
+        .filter(|e| e.state == "settled" && matches!(e.old_state.as_str(), "handled" | "routed"))
+        .count();
+    let answered = n("settled") - routed;
     let _ = write!(
         text,
-        "\n\nEn total, de {} registros: {} cerrados con respuesta registrada en el motor viejo, {} que no sé si se hicieron, {} que se cortaron y {} cerrados por la mudanza sin procesar.",
+        "\n\nEn total, de {} registros: {} cerrados con respuesta registrada en el motor viejo, {}{} que no sé si se hicieron, {} que se cortaron y {} cerrados por la mudanza sin procesar.",
         inv.entries.len() - repeated.len(),
-        n("settled"),
+        answered,
+        if routed > 0 {
+            format!("{routed} cerrados, ")
+        } else {
+            String::new()
+        },
         n("uncertain"),
         n("interrupted") + n("refused"),
         n("closed")

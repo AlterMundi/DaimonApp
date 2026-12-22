@@ -1584,6 +1584,8 @@ fn a_retained_human_message_is_answered_in_its_topic() {
 /// never silently closed (`SabioAstra` on #1883, finding 3).
 mod mapping {
     use super::*;
+    use daimon_continuity_bridge::Label;
+    use sha2::Digest as _;
 
     const ID: i64 = 4242;
 
@@ -2275,6 +2277,16 @@ mod mapping {
         b
     }
 
+    /// A document as the closing act leaves it: the old engine's owner
+    /// retirement (`cancelled`), of the move's kind.
+    fn closed_doc(mut doc: Value) -> String {
+        doc["phase"] = json!("cancelled");
+        doc["owner_retirement"] = json!({"reason": "closed by the move, not processed",
+            "kind": daimon_continuity_bridge::CLOSED_BY_MOVE, "act": "a1",
+            "previous_phase": "retained_unsent", "retired_at": "2026-12-22T00:00:00Z"});
+        doc.to_string()
+    }
+
     fn seed_of(b: &Value) -> String {
         old_to_core(b, &target()).unwrap().docs["session"]
             .values()
@@ -2335,6 +2347,60 @@ mod mapping {
             daimon_continuity_bridge::pending(&b)[0]["label"],
             "author unknown"
         );
+        // r3 4: every record of the same words is reconciled first. The
+        // human's Telegram message (proven by its sender) and the instruction
+        // made of it, whose source names another human, answered in one
+        // turn: the turn, the seed and both originals are the author
+        // unknown's.
+        let mut b = base();
+        push(
+            &mut b,
+            "interaction_sources",
+            json!([
+                "src",
+                300,
+                ID + 9,
+                "telegram:1",
+                "e",
+                100,
+                7,
+                ID + 9,
+                "{}",
+                "t"
+            ]),
+        );
+        push(
+            &mut b,
+            "interaction_instructions",
+            json!([
+                "j",
+                "src",
+                1,
+                1,
+                "accepted",
+                told(100, 100, Some(1)).to_string(),
+                "i"
+            ]),
+        );
+        push(
+            &mut b,
+            "incoming_updates",
+            json!([ID + 9, update(ID + 9, "p"), "handled", "i", "t", 1]),
+        );
+        stamp(&mut b);
+        let inv = daimon_continuity_bridge::inventory(&b);
+        assert!(
+            inv.entries.values().all(|e| e.label == Label::Unknown),
+            "{:?}",
+            inv.entries.values().map(|e| &e.label).collect::<Vec<_>>()
+        );
+        let seed = seed_of(&b);
+        assert!(seed.contains("- author unknown: p"), "{seed}");
+        assert!(!seed.contains("- human:"), "{seed}");
+        let core = old_to_core(&b, &target()).unwrap();
+        for o in core.docs["original"].values() {
+            assert_ne!(o["author"]["kind"], "human", "{o}");
+        }
     }
 
     /// Pending is the old store's own: kept unsent, queued, held, and a turn
@@ -2409,14 +2475,68 @@ mod mapping {
         ] {
             assert!(named.iter().any(|n| n.starts_with(t)), "{t} in {named:?}");
         }
-        // Closed by the move: no longer pending, history (interrupted).
+        // Each pending instruction carries what the closing act checks: its
+        // session and the SHA-256 of its exported document. A turn keeps its
+        // exact state.
         let b = one(
-            daimon_continuity_bridge::CLOSED_BY_MOVE,
+            "retained_unsent",
             &told(100, 100, None),
             Some(("telegram:1", 100, 100)),
             false,
         );
+        let named = daimon_continuity_bridge::pending(&b);
+        let doc = b["tables"]["interaction_instructions"]["rows"][0][5]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(named[0]["session"], 1);
+        assert_eq!(
+            named[0]["doc_sha256"],
+            format!("{:x}", sha2::Sha256::digest(doc.as_bytes()))
+        );
+        let mut b = base();
+        push(
+            &mut b,
+            "turns",
+            json!([4, 1, "p", null, "observing", "claude"]),
+        );
+        push(
+            &mut b,
+            "turns",
+            json!([5, 1, "p", null, "queued", "claude"]),
+        );
+        stamp(&mut b);
+        let states: Vec<String> = daimon_continuity_bridge::pending(&b)
+            .iter()
+            .map(|p| p["state"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(states, ["observing", "queued"]);
+        // Closed by the move (the old engine's owner retirement, of the
+        // move's kind): no longer pending, history (interrupted). Another
+        // retirement, or a plain cancellation, is interrupted too.
+        let mut b = base();
+        push(
+            &mut b,
+            "interaction_sources",
+            json!(["src", 100, null, "telegram:1", "e", 100, 7, ID, "{}", "t"]),
+        );
+        push(
+            &mut b,
+            "interaction_instructions",
+            json!([
+                "j",
+                "src",
+                1,
+                1,
+                "cancelled",
+                closed_doc(told(100, 100, None)),
+                "i"
+            ]),
+        );
+        stamp(&mut b);
         assert!(daimon_continuity_bridge::pending(&b).is_empty());
+        let inv = daimon_continuity_bridge::inventory(&b);
+        assert_eq!(inv.entries["o-instr-j"].state, "closed");
         let core = old_to_core(&b, &target()).unwrap();
         assert_eq!(
             core.docs["original"]["o-instr-j"]["phase"]["phase"],
@@ -2449,7 +2569,7 @@ mod mapping {
         push(
             &mut b,
             "general_deliveries",
-            json!(["g", "alert", "s", "an alert", "delivered", 1, "t"]),
+            json!(["g", "alert", "s", "an alert", "delivered", 2, "t"]),
         );
         stamp(&mut b);
         let census = daimon_continuity_bridge::census(&b);
@@ -2480,7 +2600,6 @@ mod mapping {
     #[test]
     fn the_closing_message_says_what_did_not_end_well() {
         let mut b = base();
-        let closed = daimon_continuity_bridge::CLOSED_BY_MOVE;
         let mut doc = told(100, 100, None);
         doc["text"] = json!("are you there?\nsecond line");
         push(
@@ -2502,7 +2621,7 @@ mod mapping {
         push(
             &mut b,
             "interaction_instructions",
-            json!(["h", "s1", 1, 1, closed, doc.to_string(), "i"]),
+            json!(["h", "s1", 1, 1, "cancelled", closed_doc(doc), "i"]),
         );
         push(
             &mut b,
@@ -2528,8 +2647,8 @@ mod mapping {
                 "s2",
                 1,
                 2,
-                closed,
-                json!({"text": "a result"}).to_string(),
+                "cancelled",
+                closed_doc(json!({"text": "a result"})),
                 "i"
             ]),
         );
@@ -2571,8 +2690,8 @@ mod mapping {
                 "s3",
                 1,
                 3,
-                closed,
-                json!({"text": "[late packet]\nare you there?\nsecond line"}).to_string(),
+                "cancelled",
+                closed_doc(json!({"text": "[late packet]\nare you there?\nsecond line"})),
                 "i"
             ]),
         );

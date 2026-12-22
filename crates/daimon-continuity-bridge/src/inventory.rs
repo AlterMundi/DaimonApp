@@ -31,8 +31,9 @@ use super::{
     return_outcome, table_rows, text, update_outcome,
 };
 
-/// The value the closing act writes in a pending row's state column: closed
-/// by the move, not processed. Every state map below reads it as `closed`.
+/// The kind of the owner retirement the closing act writes on a pending
+/// instruction (`cancelled`, `owner_retirement.kind`): closed by the move,
+/// not processed. The instruction map reads it as `closed`.
 pub const CLOSED_BY_MOVE: &str = "closed_by_move";
 
 /// Who wrote an original, as the old store proves it.
@@ -173,20 +174,32 @@ impl Entry {
 pub struct Inventory {
     /// By original id.
     pub entries: BTreeMap<String, Entry>,
-    /// The original bound to each turn of the history.
-    pub turns: BTreeMap<i64, String>,
-    /// Turns still queued or running in the old store.
-    pub running: Vec<Row>,
+    /// Every original bound to each turn of the history: a turn whose
+    /// originals disagree is the author unknown's (`SabioAstra`'s r3).
+    pub turns: BTreeMap<i64, Vec<String>>,
+    /// Turns still queued, running or observing in the old store, with that
+    /// state.
+    pub running: Vec<(Row, String)>,
 }
 
 impl Inventory {
-    /// The label of a turn's author: the original bound to it, else unknown.
+    /// The label of a turn's author, from every original bound to it (each
+    /// already reconciled with the other records of its words): theirs when
+    /// they all agree; unknown when they disagree or none is bound.
     #[must_use]
     pub fn turn_label(&self, turn: Option<&Value>) -> Label {
-        turn.and_then(Value::as_i64)
+        let labels: Vec<&Label> = turn
+            .and_then(Value::as_i64)
             .and_then(|t| self.turns.get(&t))
-            .and_then(|id| self.entries.get(id))
-            .map_or(Label::Unknown, |e| e.label.clone())
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.entries.get(id))
+            .map(|e| &e.label)
+            .collect();
+        match labels.split_first() {
+            Some((first, rest)) if rest.iter().all(|l| l == first) => (*first).clone(),
+            _ => Label::Unknown,
+        }
     }
 
     /// What is still to be done in the old store: the move refuses while
@@ -261,9 +274,16 @@ pub fn inventory(m1: &Value) -> Inventory {
     );
     let conv = ConversationId::new(format!("{chat}:{thread}"));
     let mut inv = Inventory::default();
+    // The records of the same words (a Telegram message and the instruction
+    // the old engine made of it; an app input and its instruction), by the
+    // first record: reconciled before anything is labelled.
+    let mut words: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let bind = |inv: &mut Inventory, turn: Option<&Value>, id: &str| {
         if let Some(t) = turn.and_then(Value::as_i64) {
-            inv.turns.entry(t).or_insert_with(|| id.to_string());
+            let ids = inv.turns.entry(t).or_default();
+            if !ids.iter().any(|i| i == id) {
+                ids.push(id.to_string());
+            }
         }
     };
     let updates = table_rows(m1, "incoming_updates");
@@ -273,6 +293,10 @@ pub fn inventory(m1: &Value) -> Inventory {
         let update = u.get("update_id").and_then(Value::as_i64).unwrap_or(0);
         let id = format!("o-tg{update}");
         bind(&mut inv, u.get("turn_id"), &id);
+        words
+            .entry(format!("tg:{update}"))
+            .or_default()
+            .push(id.clone());
         let transcript = table_rows(m1, "interaction_voice_inputs")
             .into_iter()
             .find(|v| v.get("update_id").and_then(Value::as_i64) == Some(update))
@@ -320,6 +344,10 @@ pub fn inventory(m1: &Value) -> Inventory {
         }
         let key = text(input.get("id"));
         let id = format!("o-web-{key}");
+        words
+            .entry(format!("web:{key}"))
+            .or_default()
+            .push(id.clone());
         bind(&mut inv, input.get("local_turn"), &id);
         let doc = parsed(input.get("doc"));
         inv.entries.insert(
@@ -354,6 +382,22 @@ pub fn inventory(m1: &Value) -> Inventory {
         }
         let key = text(i.get("id"));
         let id = format!("o-instr-{key}");
+        if let Some(s) = sources
+            .iter()
+            .find(|s| text(s.get("id")) == text(i.get("input_id")))
+        {
+            let first = match (
+                channel_kind(&text(s.get("channel"))),
+                s.get("update_id").and_then(Value::as_i64),
+            ) {
+                ("telegram", Some(u)) => Some(format!("tg:{u}")),
+                ("conversation", _) => Some(format!("web:{}", text(s.get("event_id")))),
+                _ => None,
+            };
+            if let Some(first) = first {
+                words.entry(first).or_default().push(id.clone());
+            }
+        }
         let doc = parsed(i.get("doc"));
         bind(&mut inv, doc.get("local_turn"), &id);
         let input = text(i.get("input_id"));
@@ -528,19 +572,49 @@ pub fn inventory(m1: &Value) -> Inventory {
         );
     }
     for t in table_rows(m1, "turns") {
-        if matches!(
-            t.get("status").and_then(Value::as_str),
-            Some("queued" | "running" | "observing")
-        ) {
-            inv.running.push(Row {
-                table: "turns",
-                key_column: "id",
-                key: t.get("id").cloned().unwrap_or(Value::Null),
-                column: "status",
-            });
+        if let Some(status @ ("queued" | "running" | "observing")) =
+            t.get("status").and_then(Value::as_str)
+        {
+            inv.running.push((
+                Row {
+                    table: "turns",
+                    key_column: "id",
+                    key: t.get("id").cloned().unwrap_or(Value::Null),
+                    column: "status",
+                },
+                status.to_string(),
+            ));
         }
     }
+    reconcile(&mut inv, &words);
     inv
+}
+
+/// Every record of the same words is reconciled before anything is
+/// labelled: when they disagree on who wrote (a Telegram message proven by
+/// its sender and the instruction made of it with a contradicting source),
+/// each of them is the author unknown's, never chosen between, with no
+/// return to a person (`SabioAstra`'s r3: contradiction anywhere). A turn
+/// is labelled after this, from all its originals ([`Inventory::turn_label`]).
+fn reconcile(inv: &mut Inventory, words: &BTreeMap<String, Vec<String>>) {
+    for ids in words.values() {
+        let agree = ids
+            .iter()
+            .filter_map(|id| inv.entries.get(id))
+            .map(|e| &e.label)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .all(|w| w[0] == w[1]);
+        if agree {
+            continue;
+        }
+        for id in ids {
+            if let Some(e) = inv.entries.get_mut(id) {
+                e.label = Label::Unknown;
+                e.ret = None;
+            }
+        }
+    }
 }
 
 /// Where a person reads the answer to an instruction, where the record

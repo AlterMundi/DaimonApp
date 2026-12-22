@@ -80,6 +80,7 @@ fn run(args: &[String]) -> Result<Value, String> {
             let m1 = read_m1(arg(args, 1)?)?;
             Ok(
                 json!({"key": format!("{}:{}", m1["conversation"]["chat"], m1["conversation"]["thread"]),
+                      "chat": m1["conversation"]["chat"], "thread": m1["conversation"]["thread"],
                       "pending": daimon_continuity_bridge::pending(&m1)}),
             )
         }

@@ -205,7 +205,9 @@ fn proven(proof: bool) -> &'static str {
 ///   (`local_turn`) completed, else uncertain.
 /// - `cancelled` with `new_core_journal` (#1785): handed to the new core's
 ///   journal, which owns it and delivers it under its key: `journaled`, not
-///   imported. Any other `cancelled` (an interrupt the native session
+///   imported. `cancelled` with the closing act's `owner_retirement`
+///   (kind `closed_by_move`): closed by the move, not processed. Any other
+///   `cancelled` (an interrupt the native session
 ///   confirmed, or a withdrawal before the submission fence) ended without
 ///   an answer and is never run again: interrupted.
 /// - `rejected`: refused by the native side before work: refused.
@@ -214,8 +216,10 @@ fn proven(proof: bool) -> &'static str {
 fn instruction_outcome(i: &Map<String, Value>, proofs: &Proofs) -> &'static str {
     let doc = parsed(i.get("doc"));
     match i.get("phase").and_then(Value::as_str).unwrap_or_default() {
-        CLOSED_BY_MOVE => "closed",
         "accepted" => proven(proofs.completed(doc.get("local_turn"))),
+        // The closing act's form: the old engine's own owner retirement,
+        // with the move's kind (scripts/continuity_close.py).
+        "cancelled" if doc["owner_retirement"]["kind"] == CLOSED_BY_MOVE => "closed",
         "cancelled" if !doc["new_core_journal"].is_null() => "journaled",
         "cancelled" => "interrupted",
         "rejected" => "refused",
@@ -236,7 +240,6 @@ fn instruction_outcome(i: &Map<String, Value>, proofs: &Proofs) -> &'static str 
 fn update_outcome(u: &Map<String, Value>, proofs: &Proofs) -> &'static str {
     let update = u.get("update_id").and_then(Value::as_i64).unwrap_or(0);
     match u.get("status").and_then(Value::as_str).unwrap_or_default() {
-        CLOSED_BY_MOVE => "closed",
         "settled" => proven(proofs.completed(u.get("turn_id"))),
         "handled" => proven(proofs.source_of_update.contains_key(&update)),
         "journaled" => "journaled",
@@ -262,7 +265,6 @@ fn input_outcome(input: &Map<String, Value>, proofs: &Proofs) -> &'static str {
         .and_then(Value::as_str)
         .unwrap_or_default()
     {
-        CLOSED_BY_MOVE => "closed",
         "claude_replied" | "matrix_replied" | "answered" => "settled",
         "accepted" | "foreground" | "settled" => proven(proofs.completed(input.get("local_turn"))),
         "routed" => proven(proofs.source_of_input.contains_key(&id)),
@@ -294,7 +296,6 @@ fn input_outcome(input: &Map<String, Value>, proofs: &Proofs) -> &'static str {
 /// - `refused` by the route before any work: kept unsent, retried (#1576).
 fn return_outcome(phase: &str, routed: bool) -> &'static str {
     match phase {
-        CLOSED_BY_MOVE => "closed",
         "retained" | "handing" | "queued" => "queued",
         "submitting" | "uncertain" | "submitted" => "uncertain",
         "routed" => proven(routed),
@@ -328,8 +329,8 @@ pub fn census(m1: &Value) -> BTreeMap<String, usize> {
         }
     }
     *out.entry("originals".into()).or_insert(0) += inv.entries.len();
-    if !inv.running.is_empty() {
-        out.insert("PENDING | turn running".into(), inv.running.len());
+    for (_, status) in &inv.running {
+        *out.entry(format!("PENDING | turn {status}")).or_insert(0) += 1;
     }
     out
 }
@@ -340,19 +341,31 @@ pub fn census(m1: &Value) -> BTreeMap<String, usize> {
 #[must_use]
 pub fn pending(m1: &Value) -> Vec<Value> {
     let inv = inventory(m1);
+    let instructions = table_rows(m1, "interaction_instructions");
     let mut out: Vec<Value> = inv
         .pending()
         .into_iter()
         .map(|(id, e)| {
+            // The row as exported, so the closing act closes exactly it: its
+            // session and the SHA-256 of its document.
+            let row = (e.row.table == "interaction_instructions")
+                .then(|| instructions.iter().find(|i| i.get("id") == Some(&e.row.key)))
+                .flatten();
+            let session = row.and_then(|i| i.get("session_id")).cloned().unwrap_or(Value::Null);
+            let doc = row.and_then(|i| i.get("doc")).and_then(Value::as_str).map_or(Value::Null, |d| {
+                Value::String(format!("{:x}", Sha256::digest(d.as_bytes())))
+            });
             json!({"original": id, "origin": e.origin, "table": e.row.table,
                    "key_column": e.row.key_column, "key": e.row.key, "column": e.row.column,
-                   "state": e.old_state, "label": e.label.kind(), "written": e.written,
+                   "state": e.old_state, "session": session, "doc_sha256": doc,
+                   "label": e.label.kind(), "written": e.written,
                    "line": e.text.lines().next().unwrap_or_default().chars().take(100).collect::<String>()})
         })
         .collect();
-    out.extend(inv.running.iter().map(|r| {
+    out.extend(inv.running.iter().map(|(r, status)| {
         json!({"original": null, "origin": "turn", "table": r.table, "key_column": r.key_column,
-               "key": r.key, "column": r.column, "state": "running", "label": null, "written": 0, "line": ""})
+               "key": r.key, "column": r.column, "state": status, "session": null, "doc_sha256": null,
+               "label": null, "written": 0, "line": ""})
     }));
     out
 }
@@ -362,7 +375,6 @@ pub fn pending(m1: &Value) -> Vec<Value> {
 /// (`local_turn`) completed, else uncertain.
 fn general_outcome(g: &Map<String, Value>, proofs: &Proofs) -> &'static str {
     match g.get("phase").and_then(Value::as_str).unwrap_or_default() {
-        CLOSED_BY_MOVE => "closed",
         "delivered" => proven(proofs.completed(g.get("local_turn"))),
         "retained_unsent" => "retained_unsent",
         "received" | "queued" | "pending" | "retained" => "queued",
