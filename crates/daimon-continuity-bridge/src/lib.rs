@@ -2300,6 +2300,20 @@ fn carry_back(
             // too, with the topic's stop (`stop_back`); the old engine keeps
             // it unsent while that stop holds the topic and runs it once the
             // human lifts it.
+            // Accepted in the old store with no proof of its answer, so
+            // imported uncertain, and not touched here since (never offered
+            // to the harness, never answered): the old store's row stays as
+            // it is, with no outcome to reconcile.
+            let untouched = phase == "uncertain"
+                && o["attempts"].as_array().is_none_or(Vec::is_empty)
+                && answer_of(core, o["id"].as_str().unwrap_or_default()).is_empty();
+            if untouched
+                && table_rows(base, "interaction_instructions")
+                    .iter()
+                    .any(|r| text(r.get("id")) == id && text(r.get("phase")) == "accepted")
+            {
+                continue;
+            }
             let (back, turn) = back_of_instruction(core, bundle, o, &session, human, now)?;
             if let Some(back) = back {
                 let mut outcome = json!({"id": id, "phase": back, "turn": turn});

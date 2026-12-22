@@ -89,7 +89,9 @@ person wrote that merely start the same way stay as written.
 What the import maps, and what proves it (SabioAstra on #1883). An original
 is answered only with a proof of its answer in the export; without the proof
 it is uncertain (visible, never replayed) or still open, never silently
-closed. An unknown state stops the move.
+closed. An unknown state stops the move. An instruction accepted in the old
+store with no proof of its answer, which the new core then never offered or
+answered, goes back (R3) as it was: its row is left unchanged.
 
 | Origin | Old state | New state | Proof | Without the proof |
 |---|---|---|---|---|

@@ -1969,6 +1969,44 @@ mod mapping {
         assert_eq!(instruction("cancelled", journaled, mine).0, "absent");
     }
 
+    /// Accepted with no proof of its answer: uncertain in the new core,
+    /// never replayed there; untouched there, a move back leaves the old
+    /// store's row as it was (no outcome, nothing run again).
+    #[test]
+    fn an_unproven_accepted_instruction_goes_back_as_it_was() {
+        let mut b = base();
+        push(
+            &mut b,
+            "interaction_instructions",
+            json!([
+                "j",
+                "src",
+                1,
+                1,
+                "accepted",
+                told(100, 100, Some(2)).to_string(),
+                "i"
+            ]),
+        );
+        stamp(&mut b);
+        let core = old_to_core(&b, &target()).unwrap();
+        assert_eq!(
+            core.docs["original"]["o-instr-j"]["phase"]["phase"],
+            "uncertain"
+        );
+        let back = core_to_old(&core, &b, "@1797085806").unwrap();
+        assert!(
+            !back.bundle["instruction_outcomes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|o| o["id"] == "j"),
+            "{:?}",
+            back.bundle["instruction_outcomes"]
+        );
+        assert!(!back.carry_instructions.contains(&json!("j")));
+    }
+
     #[test]
     fn instruction_authorship_and_return() {
         let surface = |o: &Option<Value>| {
