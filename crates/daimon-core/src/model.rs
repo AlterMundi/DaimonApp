@@ -5,6 +5,8 @@
 //! [`crate::engine`]; this module only says what each object is.
 
 use schemars::JsonSchema;
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
