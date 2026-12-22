@@ -177,7 +177,9 @@ class Topic(Rig):
         return list((self.root / 'entry').rglob('native-*.json'))
 
     def answered(self, *texts):
-        """The person's messages, each answered once and in this order."""
+        """The person's messages, each answered once and in this order. An
+        answer not yet sent as the topic leaves is sent by the next process."""
+        wait(f'the answers to {texts}', lambda: all(self.texts(t) for t in texts))
         with self.bot.lock:
             said = [m.get('text', '') for m in self.bot.sent]
         at = []
