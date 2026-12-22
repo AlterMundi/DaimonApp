@@ -225,6 +225,7 @@ fn quiet_for_a_handover() -> (Ctx, ConversationId, daimon_core::ids::SessionId) 
     let c1 = ConversationId::new("c1");
     let id = x.say("c1", "Before the handover").expect("say");
     x.wait_outcome(&id, "settled").expect("settled");
+    x.publish_all().expect("published");
     x.core()
         .hold_for_handover(Timestamp::now(), &c1, "h1")
         .expect("hold");
