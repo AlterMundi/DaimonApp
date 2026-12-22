@@ -628,6 +628,8 @@ jobs:
           if-no-files-found: error
       - name: The M5 driver's old-engine steps against an isolated Gateway (M5 review r3)
         run: python3 -B scripts/m5/test_m5_move.py target/release/telecodex target/debug/daimon-engine-flag
+      - name: The move's closing act on a scratch store (#1883)
+        run: python3 -B scripts/test_continuity_close.py
   # The reverse door (#1728): four rigs of the real old engine and the
   # production entry, about 25 minutes on its own; its own job so it does
   # not crowd the conversation journeys' timeout.
