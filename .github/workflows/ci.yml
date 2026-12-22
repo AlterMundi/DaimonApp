@@ -1081,6 +1081,11 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" run_all
+      - name: One update for every topic, the entry follows `current` and leaves at rest (three adapters, then the command on a real systemd)
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/topics_follow.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" topics_follow
+          python3 -B tests/core_routes/topics_update.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" topics_update
       - name: Conformance suite on every production adapter route (A.4, R4, M3 gate)
         run: |
           set -o pipefail

@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""scripts/core/core_topics.py with the production entry on a real systemd: a
+private user manager with its own home, units, releases and two topics (the
+reference and the Codex adapter), each behind its relay. Nothing of the host's
+own units, configuration or releases is read or written.
+
+T1. `update` checks both topics and names the release in `current`; each
+    crosses by itself at rest, a turn and work in the background are not cut
+    and `status` names them meanwhile; `rollback` comes back.
+T2. nothing changes when one topic cannot run the release, when a unit would
+    not follow it or could cut a turn, when a file of either release is not
+    what it was, or when a topic changed while it was checked.
+T3. a release that passes the check and does not start is left with one
+    `rollback`, which starts the topics that systemd had given up.
+
+usage: topics_update.py <daimon-test-entry> <daimon-reference-adapter>
+needs systemd, and a user manager or passwordless sudo
+"""
+import contextlib
+import hashlib
+import json
+import os
+import pathlib
+import subprocess
+import tempfile
+import time
+
+from topics_follow import Topic, run, wait
+
+SCRIPT = pathlib.Path(__file__).resolve().parents[2] / 'scripts/core/core_topics.py'
+
+
+class Manager:
+    """A private systemd user manager, in a unit of its own of the real one."""
+
+    def __init__(self, root):
+        self.home, self.run = root / 'home', root / 'run'
+        (self.home / '.config/systemd/user').mkdir(parents=True)
+        self.run.mkdir(mode=0o700)
+        self.env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.home), 'XDG_RUNTIME_DIR': str(self.run)}
+        self.unit = f'core-topics-test-{os.getpid()}-{time.time_ns()}'
+        self.real = {**os.environ, 'XDG_RUNTIME_DIR': f'/run/user/{os.getuid()}'}
+        self.real.pop('DBUS_SESSION_BUS_ADDRESS', None)
+        there = subprocess.run(['systemctl', '--user', 'show', '-p', 'Version'], env=self.real, capture_output=True)
+        self.tool = (['systemd-run', '--user'], ['systemctl', '--user']) if there.returncode == 0 else (
+            ['sudo', '-n', 'systemd-run', f'--uid={os.getuid()}', f'--gid={os.getgid()}'], ['sudo', '-n', 'systemctl'])
+        subprocess.run([*self.tool[0], '--quiet', f'--unit={self.unit}', '--property=Delegate=yes', '--', '/usr/bin/env',
+                        '-i', *(f'{k}={v}' for k, v in self.env.items()), '/usr/lib/systemd/systemd', '--user',
+                        '--unit=basic.target'], check=True, env=self.real)
+        wait('the private manager', lambda: self.ctl('is-system-running', ok=False) in ('running', 'degraded'))
+
+    def ctl(self, *args, ok=True):
+        ran = subprocess.run(['systemctl', '--user', *args], env=self.env, capture_output=True, text=True)
+        assert not ok or ran.returncode == 0, ran.stderr
+        return ran.stdout.strip()
+
+    def close(self):
+        subprocess.run([*self.tool[1], 'stop', self.unit], env=self.real, check=True)
+
+
+class Unit(Topic):
+    """A topic that a systemd unit starts, on releases it shares."""
+
+    def __init__(self, host, name, thread, harness):
+        self.host, self.unit_name = host, f'daimon-{name}.service'
+        super().__init__(harness)
+        self.thread, self.key = thread, f'-1001:{thread}'
+
+    def adapter(self, root):
+        (root / 'releases').symlink_to(self.host.releases)
+        out = super().adapter(self.host.root)
+        return out
+
+    def release(self, name):
+        pass  # the host made them
+
+    def name(self, release):
+        pass
+
+    def install(self, start='current', kill='process'):
+        (self.host.manager.home / '.config/systemd/user' / self.unit_name).write_text(
+            f'[Service]\nExecStart={self.host.releases}/{start}/bin/daimon-entry {self.root}/entry.json\n'
+            f'Restart=on-failure\nKillMode={kill}\n')
+        self.host.manager.ctl('daemon-reload')
+
+    def start(self, program=None):
+        self.install()
+        self.host.manager.ctl('start', self.unit_name)
+        wait('the entry', self.ready)
+
+    def main_pid(self):
+        return int(self.host.manager.ctl('show', '-p', 'MainPID', '--value', self.unit_name))
+
+
+class Host:
+    def __init__(self, root):
+        self.root, self.releases = root, root / 'releases'
+        for name in ('one', 'two'):
+            self.release(name)
+        (self.releases / 'current').symlink_to('one')
+        self.manager = Manager(root)
+
+    def release(self, name, entry=None, without=()):
+        made = Topic('reference')
+        made.root = self.root
+        made.release(name)
+        base = self.releases / name
+        made.harness, made.root = 'codex', self.root / 'more'
+        made.release(name)
+        for b in (made.root / 'releases' / name / 'bin').iterdir():
+            if not (base / 'bin' / b.name).exists():
+                b.rename(base / 'bin' / b.name)
+        if entry:
+            (base / 'bin/daimon-entry').rename(base / 'bin/real-entry')
+            (base / 'bin/daimon-entry').write_text(entry)
+            (base / 'bin/daimon-entry').chmod(0o755)
+        for b in without:
+            (base / 'bin' / b).unlink()
+        (base / 'scripts/core_topics.py').write_text(SCRIPT.read_text())
+        files = [f for f in sorted(base.rglob('*')) if f.is_file()]
+        (base / 'release.sha256').write_text(''.join(
+            f'{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(base)}\n' for f in files))
+
+    def topics(self, *args, code=0):
+        ran = subprocess.run(['/usr/bin/python3', '-I', self.releases / 'one/scripts/core_topics.py', *args],
+                             env=self.manager.env, capture_output=True, text=True, timeout=120)
+        assert ran.returncode == code, (args, ran.returncode, ran.stdout + ran.stderr)
+        return ran.stdout + ran.stderr
+
+    def current(self):
+        return os.readlink(self.releases / 'current')
+
+
+@contextlib.contextmanager
+def host():
+    with tempfile.TemporaryDirectory(prefix='topics-', ignore_cleanup_errors=True) as root:
+        h = Host(pathlib.Path(root))
+        try:
+            with Unit(h, 'alpha', 8, 'reference') as a, Unit(h, 'beta-two', 9, 'codex') as b:
+                yield h, a, b
+        finally:
+            h.manager.close()
+
+
+def one_act():
+    with host() as (h, a, b):
+        assert h.topics('status') == 'current: one\n  alpha: one\n  beta-two: one\n'
+        before = a.main_pid(), b.main_pid()
+        a.say('Long work [fixture:slow=6000]')
+        b.say('Leave it [fixture:background=7000]')
+        wait('the turn', lambda: [t for t in a.observe()['turns'] if not t['result']])
+        wait('the answer', lambda: b.texts('Leave it'))
+        assert 'alpha: ok' in h.topics('check', 'two') and h.current() == 'one'
+        h.topics('update', 'two')
+        assert h.current() == 'two' and (a.main_pid(), b.main_pid()) == before
+        a.held('turn')
+        b.held('sleep 600')
+        said = h.topics('status', code=3)
+        assert 'alpha: one  a turn runs' in said and 'beta-two: one  in the background: sleep 600 (for ' in said, said
+        a.crossed('two')
+        b.crossed('two')
+        a.answered('Long work')
+        assert h.topics('status') == 'current: two\n  alpha: two\n  beta-two: two\n'
+        assert a.main_pid() != before[0] and b.main_pid() != before[1]
+        h.topics('rollback')
+        assert h.current() == 'one'
+        for x in (a, b):
+            x.crossed('one')
+            x.say('Back again')
+            wait('the answer', lambda x=x: x.texts('Back again'))
+        kept = [(r['from'], r['to']) for r in json.loads((h.releases / 'updates.json').read_text())]
+        assert kept == [('one', 'two'), ('two', 'one')], kept
+
+
+def nothing_changes():
+    with host() as (h, a, b):
+        before = a.main_pid(), b.main_pid()
+
+        def refused(release, *words):
+            said = h.topics('update', release, code=1)
+            assert all(w in said for w in ('nothing was changed', *words)), said
+            assert h.current() == 'one' and (a.main_pid(), b.main_pid()) == before
+            assert not (h.releases / 'updates.json').exists()
+
+        h.release('lacks', without=['daimon-codex-adapter'])
+        refused('lacks', 'alpha: ok', 'beta-two: lacks: ', 'daimon-codex-adapter')
+        h.release('old', entry='#!/bin/sh\necho bad config >&2\nexit 2\n')
+        refused('old', 'alpha: old cannot check it')
+        b.install(kill='control-group')
+        refused('two', 'beta-two: KillMode=control-group')
+        b.install(start='one')
+        refused('two', 'beta-two: its unit does not start')
+        b.install()
+        # The way back is part of the check.
+        edited = h.releases / 'one/scripts/server.py'
+        text = edited.read_text()
+        edited.write_text(text + '\n')
+        refused('two', 'one: scripts/server.py is not the file')
+        edited.write_text(text)
+        h.release('slow', entry=f'#!/bin/sh\n[ "$1" = check ] && echo >> {b.root}/entry.json\n'
+                                f'exec {h.releases}/slow/bin/real-entry "$@"\n')
+        refused('slow', 'a Topic changed while it was checked')
+        assert 'is not a release' in h.topics('update', 'current', code=1)
+        assert 'no update to one is on record' in h.topics('rollback', code=1)
+        assert h.topics('status') == 'current: one\n  alpha: one\n  beta-two: one\n'
+
+
+def comes_back():
+    with host() as (h, a, b):
+        a.say('Hello')
+        wait('the answer', lambda: a.texts('Hello'))
+        h.release('bad', entry=f'#!/bin/sh\n[ "$1" = check ] || exit 1\nexec {h.releases}/bad/bin/real-entry "$@"\n')
+        h.topics('update', 'bad')
+        wait('both to fail', lambda: h.topics('status', code=3).count('not running: failed') == 2, 60)
+        a.say('Written meanwhile')
+        said = h.topics('rollback')
+        assert said.count('had failed; started again') == 2, said
+        for x in (a, b):
+            x.crossed('one')
+        wait('the answer', lambda: a.texts('Written meanwhile'))
+        a.answered('Hello', 'Written meanwhile')
+        assert h.topics('status') == 'current: one\n  alpha: one\n  beta-two: one\n'
+
+
+if __name__ == '__main__':
+    run([('T1 one act moves every topic, cuts nothing, and comes back', one_act),
+         ('T2 nothing changes when one topic could not follow', nothing_changes),
+         ('T3 a release that does not start is left with one rollback', comes_back)])

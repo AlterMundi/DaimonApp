@@ -53,6 +53,7 @@ mod ledger;
 mod media;
 mod operator;
 mod publication;
+mod release;
 mod role;
 mod rollback;
 mod stream;
@@ -688,26 +689,40 @@ fn main() {
     if args.first().map(String::as_str) == Some("publication-hold") {
         std::process::exit(publication::hold_cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("check") {
+        std::process::exit(release::check_cli(&args[1..]));
+    }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | rollback-check <config.json> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | check <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | rollback-check <config.json> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
-    let config: Config = match std::fs::read(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-    {
+    let path = PathBuf::from(path);
+    let release = release::Release::here();
+    let config = match release::load(&path, release.as_ref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("bad config: {e}");
             std::process::exit(2);
         }
     };
-    if let Err(e) = run(config) {
-        eprintln!("daimon-entry failed: {e}");
-        std::process::exit(1);
+    match run(config, &path, release) {
+        Ok(Ended::Done) => {}
+        Ok(Ended::Crossed) => std::process::exit(release::CROSSED),
+        Err(e) => {
+            eprintln!("daimon-entry failed: {e}");
+            std::process::exit(1);
+        }
     }
+}
+
+/// Why the entry ended.
+enum Ended {
+    /// It serves nothing (a handover that was aborted).
+    Done,
+    /// It left at rest for the release that `current` names.
+    Crossed,
 }
 
 pub(crate) fn core_config(config: &Config) -> CoreConfig {
@@ -847,8 +862,21 @@ fn writer_lock(
     }
 }
 
-fn run(config: Config) -> Result<(), String> {
+fn run(
+    mut config: Config,
+    path: &std::path::Path,
+    release: Option<release::Release>,
+) -> Result<Ended, String> {
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
+    // The lists are this release's while it runs, whatever `current` names.
+    let follower = match release {
+        Some(release) => {
+            let dir = config.dir.join("run");
+            let lists = release::lists(&mut config, &release, &dir)?;
+            Some(Arc::new(release::Follower::new(release, path, lists)))
+        }
+        None => None,
+    };
     let launcher = EntryLauncher {
         adapters: config.harness_adapters()?,
         state_dir: adapter_state(&config),
@@ -931,7 +959,7 @@ fn run(config: Config) -> Result<(), String> {
         if let handover::Held::Aborted(reason) = ended {
             // The old engine keeps the conversation; nothing was served here.
             eprintln!("daimon-entry: not serving {key}: {reason}");
-            return Ok(());
+            return Ok(Ended::Done);
         }
     }
     // A copy a handover imported runs here once the flag released it (also
@@ -1038,8 +1066,19 @@ fn run(config: Config) -> Result<(), String> {
             home: home.clone(),
             harnesses,
         };
+        let follower = follower.clone();
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
+                if (req.method.as_str(), req.path.as_str()) == ("GET", "/v1/release") {
+                    return match follower.as_ref().map(|f| f.status(&handle)) {
+                        Some(Some(v)) => (200, v.to_string()),
+                        Some(None) => (500, json!({ "error": "no answer" }).to_string()),
+                        None => (
+                            404,
+                            json!({ "error": "not run from a release" }).to_string(),
+                        ),
+                    };
+                }
                 operator::serve(&handle, &home, control.as_deref(), req)
                     .or_else(|| switch::serve(&handle, &switching, control.as_deref(), req))
                     .unwrap_or_else(|| {
@@ -1054,7 +1093,19 @@ fn run(config: Config) -> Result<(), String> {
         "{}",
         json!({ "status": addr.to_string(), "pid": std::process::id() })
     );
-    host.run(|| false).map_err(|e| e.to_string())
+    if let Some(follower) = &follower {
+        let (follower, handle) = (follower.clone(), handle.clone());
+        std::thread::spawn(move || follower.run(&handle));
+    }
+    loop {
+        host.step(Duration::from_millis(25))
+            .map_err(|e| e.to_string())?;
+        if host.core.crossed() && follower.as_ref().is_some_and(|f| f.may_leave(&mut host)) {
+            eprintln!("daimon-entry: at rest; leaving for the current release");
+            host.shutdown();
+            return Ok(Ended::Crossed);
+        }
+    }
 }
 
 /// The entry serves with or without the owner's MCP servers and plugins: one

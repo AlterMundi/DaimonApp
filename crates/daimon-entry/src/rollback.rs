@@ -189,7 +189,7 @@ fn there(path: &Path) -> Result<bool, String> {
 
 /// A directory made for this check alone, for this user only: never one that
 /// was there before.
-fn private_dir() -> Result<PathBuf, String> {
+pub(crate) fn private_dir() -> Result<PathBuf, String> {
     let base = std::env::temp_dir();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -379,6 +379,12 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             .and_then(|c| c.harness);
         Ok((kept.collect(), applied.collect::<Result<_, _>>()?, bound))
     })
+}
+
+/// The harness the conversation is on, by a copy of its store that this
+/// release opened; none before its first start.
+pub(crate) fn bound_harness(config: &Config) -> Result<Option<String>, String> {
+    core_view(config, &[]).map(|(_, _, bound)| bound)
 }
 
 #[cfg(test)]
