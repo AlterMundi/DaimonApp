@@ -505,7 +505,8 @@ def j2_refused():
         e.wait('some refusals', lambda: int(held.read_text() or 1000) < 997)
         e.wait('it kept', lambda: e.outcome(stuck) == 'retained_unsent')
         assert received(e, 'Stuck') == 0 and [r['id'] for r in records(e)] == [thread], 'a silent new thread'
-        assert any('Your message is kept' in m['text'] for m in list(e.bot.sent)), e.bot.sent
+        kept_told = [m['text'] for m in list(e.bot.sent) if 'Your message is kept' in m['text']]
+        assert kept_told and all('/renew' in text for text in kept_told), e.bot.sent
         assert not any('cannot confirm' in m['text'] for m in list(e.bot.sent)), e.bot.sent
         e.say('/renew', x_control={'command': '/renew', 'args': ''})
         e.wait('it served by the new session', lambda: e.outcome(stuck) == 'settled')
