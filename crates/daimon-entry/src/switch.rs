@@ -6,9 +6,12 @@
 //!   `{harness, reason, seed_file?, session?, send_again?}`
 //!   with `Authorization: Bearer <secret>`:
 //!   [`daimon_core::host::Host::switch_harness`] when the conversation is
-//!   wholly at rest and its goal is not active: the previous session's worker
-//!   is ended and its end observed before the new session opens or anything
-//!   is offered or sent again; when it is not observed nothing is switched. `harness` must be one this entry has
+//!   wholly at rest: the previous session's worker is ended and its end
+//!   observed before the new session opens or anything is offered or sent
+//!   again; when it is not observed nothing is switched. An active goal is
+//!   carried across, and goes on only once nothing of the conversation waits
+//!   in the journal (a human's message, a voice still being written down, a
+//!   Stop: `Core::ingress_accounted`). `harness` must be one this entry has
 //!   an adapter for (`adapter` with `conversation.harness`, or `adapters`):
 //!   the new session's worker runs that adapter, the old session's worker is
 //!   ended and the session archived read-only. `session`: the session the

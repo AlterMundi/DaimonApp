@@ -15,12 +15,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use daimon_core::CoreError;
-use daimon_core::host::HostHandle;
+use daimon_core::host::{Host, HostHandle};
 use daimon_core::ids::{ConversationId, SessionId};
 use daimon_core::model::Author;
 use serde_json::{Value, json};
 
-use crate::{Config, call, http, media};
+use crate::{Config, http, media};
 
 /// Who renews through the operator's control: the body's operator, which the
 /// secret authenticates (never a human of the conversation).
@@ -76,9 +76,8 @@ pub(crate) fn serve(
     let seed = body["seed"].as_str().map(str::to_string);
     let expected = body["session"].as_str().map(SessionId::new);
     let conv = ConversationId::new(conversation);
-    let got = call(handle, move |core, now| {
-        renew(core, now, &conv, reason, seed, expected.as_ref())
-    });
+    let got =
+        handle.call(move |host: &mut Host| renew(host, &conv, reason, seed, expected.as_ref()));
     Some(match got {
         Some(Ok(renewed)) => (200, renewed.to_string()),
         Some(Err(e)) => answer(status_of(&e), &e.to_string()),
@@ -87,16 +86,17 @@ pub(crate) fn serve(
 }
 
 /// Renews the session if it is still the one expected, in one operation of
-/// the host's thread: what the core answers, with the sessions.
+/// the host's thread (its worker seen to end first, `Host::renew_session`):
+/// what the core answers, with the sessions.
 fn renew(
-    core: &mut daimon_core::Core,
-    now: daimon_core::ids::Timestamp,
+    host: &mut Host,
     conv: &ConversationId,
     reason: String,
     seed: Option<String>,
     expected: Option<&SessionId>,
 ) -> Result<Value, CoreError> {
-    let current = core
+    let current = host
+        .core
         .observe()
         .conversations
         .into_iter()
@@ -110,7 +110,7 @@ fn renew(
             current.map_or_else(|| "none".into(), |s| s.0)
         )));
     }
-    let session = core.renew_session(now, conv, operator(), reason, seed)?;
+    let session = host.renew_session(conv, operator(), reason, seed)?;
     Ok(json!({ "previous": current, "session": session }))
 }
 

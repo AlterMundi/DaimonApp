@@ -9,6 +9,7 @@
 //! a transient failure the conversation's later items wait: two human
 //! decisions are never inverted by a retry.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use daimon_core::CoreError;
@@ -60,7 +61,7 @@ fn unavailable(command: &str) -> Item {
 
 /// The loop: unapplied items first (a crash after the reservation), then
 /// new ones; the ledger's work after each pass.
-pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &StartGate) {
+pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Arc<Flag>, gate: &StartGate) {
     let mut media = Media::new(handle, config);
     let mut read = None;
     loop {
@@ -87,6 +88,9 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &Star
             .map(|(e, _)| e.seq)
             .collect();
         let mut asked = asked.into_iter();
+        // Whether every item of the pass was applied (none waits, as a
+        // voice being written down does).
+        let mut whole = true;
         while let Some((e, mut what)) = asked.next() {
             if let Item::Media(message, brought) = what {
                 let conv = ConversationId::new(&config.conversation.id);
@@ -120,12 +124,16 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &Star
                     Some(Ok((_, false))) => media.take(e.seq, &brought),
                     _ => None,
                 };
-                let Some(got) = got else { break };
+                let Some(got) = got else {
+                    whole = false;
+                    break;
+                };
                 let (message, told) = media::finish(*message, &brought, got);
                 what = Item::Read(Box::new(message), told);
             }
             // The items after one that waits do too.
             if !apply(handle, config, e, what) {
+                whole = false;
                 break;
             }
             settle(flag, &media, e.seq);
@@ -136,9 +144,36 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, gate: &Star
         if drained && stops.is_empty() && !gate.is_open() {
             gate.open();
         }
+        if drained && whole {
+            accounted(handle, config, flag);
+        }
         ledger::pass(handle, config, flag, &mut read);
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Lets the goal a session change carried, or a restart recovered, go on
+/// once nothing of the conversation waits in the journal
+/// ([`daimon_core::Core::ingress_accounted`]): the journal is read on the
+/// host's thread, in the same operation, so a human message (also one whose
+/// voice is still being written down) or a Stop journaled before it is
+/// never overtaken by that continuation.
+fn accounted(handle: &HostHandle, config: &Config, flag: &Arc<Flag>) {
+    let conv = ConversationId::new(&config.conversation.id);
+    let key = ConversationKey::new(&config.conversation.id);
+    let flag = flag.clone();
+    let _ = handle.call(move |host: &mut daimon_core::host::Host| {
+        if !host.core.ingress_owed(&conv) {
+            return;
+        }
+        let quiet = flag.with(|s| s.waiting_conversation(Engine::New, &key));
+        if matches!(quiet, Some(Ok(waiting)) if waiting.is_empty()) {
+            let now = host.now();
+            if let Err(e) = host.core.ingress_accounted(now, &conv) {
+                eprintln!("daimon-entry: the carried goal stays held: {e}");
+            }
+        }
+    });
 }
 
 /// Marks an applied item as done in the journal. Until it is, the receipt of its

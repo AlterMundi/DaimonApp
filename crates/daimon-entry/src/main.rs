@@ -615,6 +615,9 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
         },
         // Ids never collide with the old engine's or a test entry's.
         id_space: "e".into(),
+        // Its journal holds what the core has not seen yet (a voice being
+        // written down, a Stop): a carried goal waits for it.
+        ingress_gate: true,
         ..d
     }
 }

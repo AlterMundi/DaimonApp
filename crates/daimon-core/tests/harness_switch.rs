@@ -1,5 +1,6 @@
 //! #1870 review, round 1: a harness switch never runs beside the previous
-//! session's worker, and never strands an active goal's continuation.
+//! session's worker, and never strands an active goal's continuation (it
+//! carries it across: `session_change.rs` for the renewal).
 //! The switch, the queue it carries and the return are in `invariants.rs`
 //! (`harness_switch_*`).
 
@@ -9,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{Sim, c, caps, config, human};
-use daimon_core::contract::Capabilities;
+use daimon_core::contract::{Capabilities, continuation_prompt};
 use daimon_core::host::{Host, Launcher};
 use daimon_core::ids::{HarnessName, OriginalId, SessionId, SystemClock, Timestamp};
 use daimon_core::model::{Author, GoalStatus};
@@ -45,11 +46,13 @@ fn place(s: &Sim) -> (u64, Option<SessionId>) {
     )
 }
 
-/// An active goal is not switched: the switch does not carry its next
-/// continuation yet, so it is paused first. Paused, it moves and stays
-/// paused on the new session.
+/// An active goal is switched with its next continuation (the shared
+/// session-change path, after #1870 refused it): it moves, active, to the
+/// new session at a new revision, and the core takes it up there once the
+/// new worker opened, since the previous worker's stop hook went with it.
+/// Nothing more goes to the archived session.
 #[test]
-fn a_harness_switch_is_refused_while_the_goal_is_active() {
+fn a_harness_switch_carries_an_active_goal_and_its_next_continuation() {
     let mut s = Sim::new();
     let first = s.conversation("c1", "alpha");
     s.say("c1", "start");
@@ -59,20 +62,25 @@ fn a_harness_switch_is_refused_while_the_goal_is_active() {
         .set_goal(t, &c("c1"), "keep going".into(), human())
         .unwrap();
     s.drain();
+    let before = s.obs().goals[0].revision;
     s.exit(&first);
-    let refused = switch(&mut s, "beta", Vec::new());
-    assert!(
-        matches!(&refused, Err(CoreError::Rejected(why)) if why.contains("goal is active")),
-        "{refused:?}"
-    );
-    assert_eq!(place(&s), (1, Some(first.clone())));
-    let t = s.t();
-    s.core.pause_goal(t, &c("c1"), &human()).unwrap();
-    s.drain();
     let second = switch(&mut s, "beta", Vec::new()).unwrap();
+    assert_eq!(place(&s), (2, Some(second.clone())));
     let o = s.obs();
     assert_eq!(o.goals[0].session, second);
-    assert_eq!(o.goals[0].status, GoalStatus::Paused);
+    assert_eq!(o.goals[0].status, GoalStatus::Active);
+    assert_eq!(o.goals[0].revision, before + 1);
+    s.boot(&second);
+    let (turn, inputs) = s.take_prepare(&second).expect("the goal goes on");
+    assert_eq!(
+        inputs.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+        [continuation_prompt("keep going").as_str()]
+    );
+    assert!(
+        s.obs().turns.iter().any(|t| t.id == turn && t.continuation),
+        "not a continuation"
+    );
+    assert!(s.take_prepare(&first).is_none());
 }
 
 /// The previous worker is seen to end before the new session opens or
