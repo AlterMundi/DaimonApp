@@ -1047,7 +1047,7 @@ ConditionPathExists=%h/.local/state/daimon-N/entry.json
 [Service]
 Slice=work.slice
 WorkingDirectory=%h
-ExecStart=/srv/development/debian/releases/daimon-core/current/bin/daimon-entry %h/.local/state/daimon-N/entry.json
+ExecStart=/usr/bin/python3 -I /srv/development/debian/releases/daimon-core/current/scripts/core_topics.py start %h/.local/state/daimon-N/entry.json
 Restart=on-failure
 KillMode=process
 
@@ -1072,6 +1072,10 @@ RestartSec=2
 [Install]
 WantedBy=default.target
 ```
+
+`entry.json` and the MCP lists name `current` too, never a release. `start` resolves it once and gives the entry
+that release's paths, so an entry that outlives a move of `current` keeps its own adapters. Every Topic is updated by one
+command: [One update for every Topic](core-topics-update.md).
 
 Neither unit sets a memory limit: no `MemoryHigh` and no `MemoryMax` per
 topic. The harness and every command of its turns (builds, tests, media

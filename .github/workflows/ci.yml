@@ -184,6 +184,12 @@ jobs:
           name: v1-ran-deploy-tool
           path: ${{ runner.temp }}/v1-ran-deploy-tool.txt
           if-no-files-found: error
+  core-topics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: python3 -B scripts/core/core_topics_test.py -v
   speech-rendering:
     runs-on: ubuntu-latest
     timeout-minutes: 15
