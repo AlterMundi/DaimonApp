@@ -1,0 +1,634 @@
+//! Leaving for another version of the core at rest: the adapter says whether
+//! it is, no answer is not rest, and the goal's continuation the harness is
+//! refused meanwhile has one owner, the goal's stored wake: one turn takes
+//! it, here or in the next process, a person's message first and never under
+//! a Stop, a pause, a wait or the brake.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::{Sim, c, caps, config, human};
+use daimon_core::contract::{
+    AdapterEvent, Capabilities, CloseAnswer, ContinuationDecision, ControllerOp, ControllerReply,
+    RecoveredTurn, Request, WaitCondition,
+};
+use daimon_core::ids::{RequestId, SessionId, Timestamp, TurnId};
+use daimon_core::model::{Phase, ResultPart, TurnResult};
+use daimon_core::{CoreConfig, CoreError, Store};
+
+const LIMIT: u32 = 3;
+
+fn leaves() -> Capabilities {
+    Capabilities {
+        close_at_rest: true,
+        // A message that comes while a turn runs waits for its own.
+        steer: false,
+        ..caps()
+    }
+}
+
+fn gated() -> CoreConfig {
+    CoreConfig {
+        automatic_limit: LIMIT,
+        human_goal_limit: LIMIT,
+        turn_deadline_ms: 600_000,
+        ingress_gate: true,
+        ..config()
+    }
+}
+
+fn update(s: &mut Sim, to: Option<&str>) {
+    let t = s.t();
+    s.core.update_to(t, to.map(String::from)).unwrap();
+    s.drain();
+}
+
+fn asked(s: &mut Sim, sid: &SessionId) -> bool {
+    s.take_request(sid, |r| *r == Request::CloseAtRest)
+        .is_some()
+}
+
+fn answer(s: &mut Sim, sid: &SessionId, answer: CloseAnswer) {
+    s.event(sid, AdapterEvent::Close { answer });
+}
+
+fn stays(why: &str) -> CloseAnswer {
+    CloseAnswer::Stays { why: why.into() }
+}
+
+fn why(s: &Sim) -> String {
+    s.core.crossing().unwrap().why.unwrap_or_default()
+}
+
+/// One conversation, idle, whose adapter can leave.
+fn idle() -> (Sim, SessionId) {
+    let mut s = Sim::with(config(), Store::memory().unwrap(), leaves());
+    let sid = s.conversation("c1", "alpha");
+    (s, sid)
+}
+
+#[test]
+fn it_leaves_only_once_the_adapter_says_it_is_at_rest() {
+    let (mut s, sid) = idle();
+    assert!(!s.core.crossed());
+    update(&mut s, Some("v2"));
+    assert!(asked(&mut s, &sid));
+    assert!(!s.core.crossed());
+    answer(&mut s, &sid, stays("1 task in the background: a build"));
+    assert!(!s.core.crossed());
+    assert_eq!(why(&s), "1 task in the background: a build");
+    // It serves meanwhile, and a turn's end is a moment to ask again.
+    s.say("c1", "hi");
+    let (turn, _) = s.start(&sid);
+    assert!(!asked(&mut s, &sid));
+    s.advance(20_000);
+    assert!(!asked(&mut s, &sid), "never with a turn running");
+    assert!(why(&s).starts_with("a turn runs"), "{}", why(&s));
+    s.complete(&sid, &turn, "hello");
+    assert!(asked(&mut s, &sid));
+    answer(&mut s, &sid, CloseAnswer::Closing);
+    assert!(!s.core.crossed(), "it accepted; it has not ended");
+    // What arrives now waits for the next version.
+    let waits = s.say("c1", "are you there?");
+    assert!(s.take_prepare(&sid).is_none());
+    answer(&mut s, &sid, CloseAnswer::Closed);
+    s.started.clear();
+    s.exit(&sid);
+    assert!(s.started.is_empty(), "no worker of this version again");
+    assert_eq!(s.original(&waits).phase, Phase::Queued);
+}
+
+/// What was handed to Telegram and has no receipt keeps the process; one
+/// whose fate nobody knows does not keep it for ever.
+#[test]
+fn only_a_delivery_on_its_way_keeps_it() {
+    let (mut s, sid) = idle();
+    s.say("c1", "hi");
+    s.serve(&sid, "hello");
+    let delivery = s.obs().deliveries[0].id.clone();
+    let t = s.t();
+    s.core.delivery_sending(t, &delivery).unwrap();
+    s.drain();
+    update(&mut s, Some("v2"));
+    assert!(asked(&mut s, &sid));
+    answer(&mut s, &sid, CloseAnswer::Closed);
+    assert!(!s.core.crossed());
+    assert_eq!(why(&s), "a message is being sent");
+    let t = s.t();
+    s.core.delivery_unacknowledged(t, &delivery).unwrap();
+    assert!(s.core.crossed());
+}
+
+#[test]
+fn no_answer_and_no_capability_are_not_rest() {
+    let (mut s, sid) = idle();
+    update(&mut s, Some("v2"));
+    assert!(asked(&mut s, &sid));
+    s.say("c1", "hi");
+    s.advance(29_000);
+    assert!(s.take_prepare(&sid).is_none());
+    s.advance(2_000);
+    assert!(s.take_prepare(&sid).is_some(), "it goes on");
+    assert!(!s.core.crossed());
+
+    let mut s = Sim::with(config(), Store::memory().unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    update(&mut s, Some("v2"));
+    s.advance(60_000);
+    assert!(!asked(&mut s, &sid));
+    assert!(!s.core.crossed());
+    assert_eq!(why(&s), "its adapter cannot say whether it is at rest");
+}
+
+/// The version is current again before the process left: it goes on here.
+#[test]
+fn a_withdrawn_update_serves_again() {
+    let (mut s, sid) = idle();
+    update(&mut s, Some("v2"));
+    assert!(asked(&mut s, &sid));
+    answer(&mut s, &sid, CloseAnswer::Closed);
+    s.exit(&sid);
+    s.say("c1", "hi");
+    s.started.clear();
+    update(&mut s, None);
+    assert_eq!(s.started.len(), 1);
+    s.boot(&sid);
+    s.serve(&sid, "hello");
+
+    // The worker accepts after that: nothing more is given to it.
+    update(&mut s, Some("v2"));
+    assert!(asked(&mut s, &sid));
+    update(&mut s, None);
+    answer(&mut s, &sid, CloseAnswer::Closing);
+    s.say("c1", "and now?");
+    assert!(s.take_prepare(&sid).is_none());
+    s.exit(&sid);
+    s.boot(&sid);
+    s.serve(&sid, "yes");
+}
+
+/// One that accepted and neither leaves nor says anything is replaced.
+#[test]
+fn a_worker_that_accepted_and_went_silent_is_ended() {
+    let (mut s, sid) = idle();
+    update(&mut s, Some("v2"));
+    assert!(asked(&mut s, &sid));
+    answer(&mut s, &sid, CloseAnswer::Closing);
+    s.advance(50_000);
+    answer(&mut s, &sid, CloseAnswer::Closing);
+    s.advance(50_000);
+    assert!(s.ended.is_empty(), "it said so again");
+    s.advance(20_000);
+    assert_eq!(s.ended, std::slice::from_ref(&sid));
+    s.exit(&sid);
+    s.boot(&sid);
+    s.advance(20_000);
+    assert!(asked(&mut s, &sid), "the next one is asked");
+}
+
+// ---- the continuation refused while the adapter is asked -----------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Adapter {
+    Accepts,
+    Refuses,
+    Silent,
+    /// It dies at the first question; the next worker accepts.
+    Dies,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Message {
+    Never,
+    Before,
+    During,
+    After,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Control {
+    Nothing,
+    Stop,
+    Pause,
+    Wait,
+    Brake,
+}
+
+fn done(turn: &TurnId) -> TurnResult {
+    TurnResult::Completed {
+        parts: vec![ResultPart {
+            text: format!("done with {turn}"),
+            audience: None,
+        }],
+        files: Vec::new(),
+    }
+}
+
+/// The entry, the host and the harness around the core: an operation of the
+/// entry that fails is tried again; an event of the harness that fails costs
+/// it its worker, and another opens.
+struct Run {
+    s: Sim,
+    sid: SessionId,
+    path: PathBuf,
+    adapter: Adapter,
+    message: Message,
+    control: Control,
+    /// The operation whose write fails, counted from the start.
+    fails: Option<usize>,
+    ops: usize,
+    questions: usize,
+    restarts: usize,
+    /// A message was said and no turn has it yet.
+    unserved: bool,
+    /// The turn whose end the harness holds until a core has taken it.
+    ending: Option<TurnId>,
+    held: bool,
+    accounted: bool,
+    continued: usize,
+    wrong: Vec<String>,
+}
+
+impl Run {
+    fn new(
+        dir: &Path,
+        adapter: Adapter,
+        message: Message,
+        control: Control,
+        fails: Option<usize>,
+    ) -> Self {
+        let path = dir.join("core.db");
+        let _ = std::fs::remove_file(&path);
+        let mut s = Sim::with(gated(), Store::open(&path).unwrap(), leaves());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "start");
+        s.serve(&sid, "started");
+        let t = s.t();
+        s.core
+            .set_goal(t, &c("c1"), "write".into(), human())
+            .unwrap();
+        s.drain();
+        let mut run = Self {
+            s,
+            sid,
+            path,
+            adapter,
+            message,
+            control,
+            fails,
+            ops: 0,
+            questions: 0,
+            restarts: 0,
+            unserved: false,
+            ending: None,
+            held: false,
+            accounted: true,
+            continued: 0,
+            wrong: Vec::new(),
+        };
+        let steps = if control == Control::Brake { LIMIT } else { 1 };
+        for i in 1..=steps {
+            let sid = run.sid.clone();
+            let turn = match run.s.take_core_continuation(&sid) {
+                Some(turn) => turn,
+                None => run.granted().expect("the goal continues"),
+            };
+            if i == steps {
+                update(&mut run.s, Some("v2"));
+                if message == Message::Before {
+                    run.say();
+                }
+                if control == Control::Wait {
+                    run.wait();
+                }
+                run.end(&turn);
+            } else {
+                run.s.complete(&sid, &turn, "step");
+            }
+        }
+        if control == Control::Brake {
+            run.held = message != Message::Before;
+        }
+        run
+    }
+
+    /// The harness's request, granted: only while the scene is set.
+    fn granted(&mut self) -> Option<TurnId> {
+        let goal_revision = self.s.obs().goals[0].revision;
+        let request = RequestId::new("r");
+        let sid = self.sid.clone();
+        self.s.event(
+            &sid,
+            AdapterEvent::ContinuationRequest {
+                request,
+                goal_revision,
+            },
+        );
+        match self
+            .s
+            .take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+        {
+            Some(Request::Continuation {
+                decision: ContinuationDecision::Continue { turn, .. },
+                ..
+            }) => Some(turn),
+            _ => None,
+        }
+    }
+
+    fn arm(&mut self) {
+        let fails = self.fails == Some(self.ops);
+        self.ops += 1;
+        self.s.core.inject_commit_failures(u32::from(fails));
+    }
+
+    fn entry(&mut self, f: impl Fn(&mut Sim, Timestamp) -> Result<(), CoreError>) {
+        self.arm();
+        let t = self.s.t();
+        if f(&mut self.s, t).is_err() {
+            self.s.core.inject_commit_failures(0);
+            self.s.drain();
+            let t = self.s.t();
+            f(&mut self.s, t).unwrap();
+        }
+        self.s.core.inject_commit_failures(0);
+        self.s.drain();
+    }
+
+    /// False when it cost the harness its worker.
+    fn harness(&mut self, event: AdapterEvent) -> bool {
+        self.arm();
+        let t = self.s.t();
+        let told = self.s.core.on_adapter(t, &self.sid, event).is_ok();
+        self.s.core.inject_commit_failures(0);
+        self.s.drain();
+        if !told {
+            self.worker_lost();
+        }
+        told
+    }
+
+    fn worker_lost(&mut self) {
+        self.s.sent.clear();
+        self.s.started.clear();
+        let sid = self.sid.clone();
+        self.s.exit(&sid);
+        if !self.s.started.is_empty() {
+            let recovered = self.ending.iter().map(|turn| RecoveredTurn {
+                turn: turn.clone(),
+                attempts: Vec::new(),
+                outcome: Some(done(turn)),
+                stopped_early: None,
+                given: None,
+            });
+            self.s.boot_with(&sid, recovered.collect());
+        }
+    }
+
+    fn say(&mut self) {
+        // A person's message ends a wait and lets a braked goal go on.
+        if matches!(self.control, Control::Wait | Control::Brake) {
+            self.held = false;
+        }
+        // What was given before it came goes before it.
+        self.unserved = !self
+            .s
+            .sent
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Prepare { .. }));
+        self.arm();
+        // Its receipt is tried again by the entry's journal.
+        let failed = self.fails == Some(self.ops - 1);
+        if failed {
+            let t = self.s.t();
+            assert!(self.s.core.pause_goal(t, &c("nobody"), &human()).is_err());
+            self.s.core.inject_commit_failures(0);
+        }
+        self.s.say("c1", "and this?");
+        self.s.core.inject_commit_failures(0);
+    }
+
+    fn wait(&mut self) {
+        let token = self.s.core.controller_token(&c("c1")).unwrap();
+        let t = self.s.t();
+        let op = ControllerOp::GoalWait {
+            reason: "a person answers".into(),
+            on: WaitCondition::Message,
+            deadline_ms: None,
+            every_ms: None,
+        };
+        let reply = self.s.core.controller(t, &token, op).unwrap();
+        assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+        self.s.drain();
+        self.held = true;
+    }
+
+    /// The turn ends and its stop hook asks.
+    fn end(&mut self, turn: &TurnId) {
+        self.ending = Some(turn.clone());
+        let told = self.harness(AdapterEvent::Outcome {
+            turn: turn.clone(),
+            result: done(turn),
+            ran_tool: Some(true),
+            stopped_early: None,
+        });
+        self.ending = None;
+        if !told {
+            return; // its hook went with the worker
+        }
+        let goal_revision = self.s.obs().goals[0].revision;
+        self.harness(AdapterEvent::ContinuationRequest {
+            request: RequestId::new("r"),
+            goal_revision,
+        });
+    }
+
+    fn goes_on(&mut self) {
+        self.continued += 1;
+        if self.held {
+            self.wrong.push("continued under a control".into());
+        }
+        if self.unserved {
+            self.wrong.push("continued before the message".into());
+        }
+        if !self.accounted {
+            self.wrong.push("continued before the journal".into());
+        }
+    }
+
+    fn question(&mut self) {
+        self.questions += 1;
+        if self.questions == 1 {
+            if self.message == Message::During {
+                self.say();
+            }
+            match self.control {
+                Control::Stop => {
+                    self.entry(|s, t| s.core.stop(t, &c("c1"), &human()));
+                    self.held = true;
+                }
+                Control::Pause => {
+                    self.entry(|s, t| s.core.pause_goal(t, &c("c1"), &human()));
+                    self.held = true;
+                }
+                _ => {}
+            }
+            if self.s.take_prepare(&self.sid).is_some() {
+                self.wrong.push("something was given while asked".into());
+            }
+        }
+        match self.adapter {
+            Adapter::Refuses => {
+                self.harness(AdapterEvent::Close {
+                    answer: stays("a task runs"),
+                });
+            }
+            Adapter::Silent => {}
+            Adapter::Dies if self.questions == 1 => self.worker_lost(),
+            Adapter::Accepts | Adapter::Dies => {
+                for answer in [CloseAnswer::Closing, CloseAnswer::Closed] {
+                    if !self.harness(AdapterEvent::Close { answer }) {
+                        break;
+                    }
+                }
+            }
+        }
+        if self.questions == 1 && self.message == Message::After && !self.s.core.crossed() {
+            self.say();
+        }
+    }
+
+    /// The next process, on the version it left for.
+    fn restart(&mut self) {
+        self.restarts += 1;
+        let now = self.s.now + 10;
+        self.s = Sim::reopen(&self.path, gated(), leaves(), now);
+        let sid = self.sid.clone();
+        self.s.boot(&sid);
+        self.accounted = false;
+        if self.message == Message::After && !self.unserved {
+            self.message = Message::Never;
+            self.say();
+        }
+    }
+
+    /// Two minutes, or until the goal went on.
+    fn settle(&mut self) {
+        for _ in 0..120 {
+            if self.s.core.crossed() {
+                self.restart();
+            }
+            while let Some((_, request)) = (!self.s.sent.is_empty()).then(|| self.s.sent.remove(0))
+            {
+                match request {
+                    Request::CloseAtRest => self.question(),
+                    Request::Prepare { turn, inputs, .. } => {
+                        if !self.harness(AdapterEvent::Prepared { turn: turn.clone() }) {
+                            continue;
+                        }
+                        if inputs.iter().any(|i| i.author == "core") {
+                            self.goes_on();
+                            return;
+                        }
+                        self.unserved = false;
+                        self.end(&turn);
+                    }
+                    Request::Continuation {
+                        decision: ContinuationDecision::Continue { .. },
+                        ..
+                    } => {
+                        self.goes_on();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if !self.accounted && !self.s.core.crossed() {
+                self.entry(|s, t| s.core.ingress_accounted(t, &c("c1")));
+                self.accounted = true;
+                continue;
+            }
+            self.s.now += 1_000;
+            self.entry(|s, t| s.core.tick(t));
+        }
+    }
+
+    fn check(mut self) -> Option<String> {
+        self.settle();
+        if self.held {
+            if self.continued != 0 {
+                self.wrong.push("went on before it was lifted".into());
+            }
+            self.held = false;
+            let control = self.control;
+            self.entry(|s, t| match control {
+                Control::Stop => s.core.resume(t, &c("c1")),
+                _ => s.core.resume_goal(t, &c("c1"), human()),
+            });
+            self.settle();
+        }
+        if self.continued != 1 {
+            self.wrong.push(format!("went on {} times", self.continued));
+        }
+        // No other is stored for later: the one that runs is the only one.
+        if self.s.take_core_continuation(&self.sid).is_some() {
+            self.wrong.push("a second one was started".into());
+        }
+        let leaves = matches!(self.adapter, Adapter::Accepts | Adapter::Dies);
+        if self.restarts > 1 || (!leaves && self.restarts > 0) {
+            self.wrong.push(format!("{} restarts", self.restarts));
+        }
+        if leaves && self.fails.is_none() && self.control == Control::Nothing && self.restarts != 1
+        {
+            self.wrong.push("it never left".into());
+        }
+        (!self.wrong.is_empty()).then(|| format!("{:?}", self.wrong))
+    }
+}
+
+/// Every answer of the adapter, with a person's message at every moment, a
+/// Stop or a pause during the question (a wait and the brake from before),
+/// and each single write failing once.
+#[test]
+fn a_continuation_refused_for_the_question_goes_on_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut runs, mut wrong) = (0, Vec::new());
+    for adapter in [
+        Adapter::Accepts,
+        Adapter::Refuses,
+        Adapter::Silent,
+        Adapter::Dies,
+    ] {
+        for message in [
+            Message::Never,
+            Message::Before,
+            Message::During,
+            Message::After,
+        ] {
+            for control in [
+                Control::Nothing,
+                Control::Stop,
+                Control::Pause,
+                Control::Wait,
+                Control::Brake,
+            ] {
+                for fails in (0..14).map(Some).chain([None]) {
+                    runs += 1;
+                    let run = Run::new(dir.path(), adapter, message, control, fails);
+                    if let Some(what) = run.check() {
+                        wrong.push(format!(
+                            "{adapter:?} message {message:?} {control:?} fails {fails:?}: {what}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {runs}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}

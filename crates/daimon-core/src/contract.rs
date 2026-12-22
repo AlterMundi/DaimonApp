@@ -28,7 +28,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 13,
+    minor: 14,
 };
 
 impl ContractVersion {
@@ -102,6 +102,11 @@ pub struct Capabilities {
     /// [`DURING_TURN`].
     #[serde(default)]
     pub interrupt_at_rest: bool,
+    /// The adapter can say whether its session is at rest, and leave then
+    /// (1.14): [`Request::CloseAtRest`]. Without it the core never takes the
+    /// session for one at rest, and an update waits.
+    #[serde(default)]
+    pub close_at_rest: bool,
 }
 
 /// Returned by the adapter when it starts, versioned.
@@ -675,6 +680,12 @@ pub enum Request {
         /// Turn.
         turn: TurnId,
     },
+    /// Contract 1.14, where `close_at_rest` is declared, with no turn of the
+    /// core's running: end this worker if nothing would be cut by it, neither
+    /// a turn (also one the harness opened by itself) nor work in the
+    /// background. Answered by [`AdapterEvent::Close`]. The adapter that
+    /// accepts takes nothing more; one that cannot tell stays.
+    CloseAtRest,
     /// Mirror the core goal.
     GoalSync {
         /// Goal.
@@ -712,6 +723,23 @@ pub enum Request {
         /// Reply.
         reply: ControllerReply,
     },
+}
+
+/// What an adapter asked to end at rest answers (1.14).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CloseAnswer {
+    /// It is not at rest, or cannot tell: the session goes on as it was.
+    Stays {
+        /// What runs, by name, or what it cannot tell; for a person.
+        why: String,
+    },
+    /// It is at rest, takes nothing more and leaves once its harness ended.
+    /// Said again every few seconds until then: what the harness began just
+    /// before is finished, not cut.
+    Closing,
+    /// Its harness ended and everything is written: the process leaves.
+    Closed,
 }
 
 /// Adapter → Gateway.
@@ -844,6 +872,11 @@ pub enum AdapterEvent {
     SteerRead {
         /// Attempt.
         attempt: AttemptId,
+    },
+    /// Answer to [`Request::CloseAtRest`] (1.14).
+    Close {
+        /// Answer.
+        answer: CloseAnswer,
     },
     /// The goal was mirrored.
     GoalSynced {

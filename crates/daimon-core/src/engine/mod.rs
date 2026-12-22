@@ -14,6 +14,7 @@
 mod brake;
 pub mod continuity;
 mod control;
+mod crossing;
 mod deadline;
 mod files;
 mod handover;
@@ -47,6 +48,7 @@ use crate::wake::Wake;
 pub use control::{
     ControllerToken, GoalChange, GoalReport, HumanGoal, NewConversation, human_renew_reason,
 };
+pub use crossing::CrossingView;
 pub use handover::{
     BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
     WriterYield,
@@ -355,6 +357,8 @@ pub(crate) struct Link {
     /// When the core asked the host to end this worker, whose end it has not
     /// observed yet.
     pub ending: Option<Timestamp>,
+    /// It said that it is at rest and leaves (1.14): it takes nothing more.
+    pub closing: bool,
     /// It did not open, and says that all an earlier one ran has ended.
     pub alone: bool,
     /// Its process, once the host tried to end it and could not see that it
@@ -445,6 +449,9 @@ pub struct Core {
     /// The checks and wake prompts of waiting goals (not stored: derived
     /// from the goals' durable waits).
     pub(crate) waits: wait::Waits,
+    /// Another version of the core is current, and this one leaves for it at
+    /// rest (not stored: the next process is that version).
+    pub(crate) crossing: Option<crossing::Crossing>,
     effects: Vec<Effect>,
     events: Vec<CoreEvent>,
     dirty: BTreeSet<(&'static str, String)>,
@@ -614,6 +621,7 @@ impl Core {
             resume: BTreeMap::new(),
             ingress_owed: BTreeSet::new(),
             waits: wait::Waits::default(),
+            crossing: None,
             effects: Vec::new(),
             events: Vec::new(),
             dirty: BTreeSet::new(),
@@ -705,6 +713,7 @@ impl Core {
         let resume = self.resume.clone();
         let waits = self.waits.clone();
         let owed = self.ingress_owed.clone();
+        let crossing = self.crossing.clone();
         self.depth = 1;
         let outcome = f(self).and_then(|value| {
             self.pump();
@@ -737,6 +746,7 @@ impl Core {
             self.resume = resume;
             self.waits = waits;
             self.ingress_owed = owed;
+            self.crossing = crossing;
             self.state = State::load(&self.store)?;
         }
         outcome

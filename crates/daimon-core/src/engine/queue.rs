@@ -301,6 +301,9 @@ impl Core {
         let Some(conv) = self.state.conversations.get(id).cloned() else {
             return;
         };
+        if self.crossing_holds(id) {
+            return;
+        }
         let Some(sid) = conv.session.clone() else {
             return; // No harness selected: originals wait (no default, F9).
         };
@@ -314,7 +317,7 @@ impl Core {
         // on until it is gone, also where nobody asked for a stop (a deadline).
         // So may a steer that has no answer yet.
         let link = self.link(&sid);
-        let busy = link.leaving().is_some() || link.steers_due.is_some();
+        let busy = link.leaving().is_some() || link.closing || link.steers_due.is_some();
         if session.state != SessionState::Open || !link.opened || busy {
             return;
         }

@@ -978,6 +978,21 @@ lost:
   worker, when the revision changes and after a compaction; otherwise a short
   reference to the revision and `goal_get`.
 
+### Leaving at rest for another release (contract 1.14)
+
+Rest is what the adapter declares, never what the core infers. When another
+release is current (`Core::update_to`), the core asks each session with no
+turn of its own to end its worker if nothing would be cut (`close_at_rest`,
+only where that capability is declared). The adapter answers `close` with
+`stays {why}`, or `closing` and, once its harness ended and everything is
+written, `closed`. A turn the harness opened by itself and work in the
+background are not rest; neither is what an adapter cannot tell, nor no answer
+in 30 s. While the question is out the session is given nothing, and a
+continuation its stop hook asks for is refused and stored as the goal's one
+wake in the same write: exactly one turn takes it, here or in the next process,
+after a person's messages. The entry ends once every session closed and
+nothing is being sent: [One update for every Topic](core-topics-update.md).
+
 ### A.4 Minimal reference harness and conformance suite
 
 The base adapter is a *minimal reference harness*, and the new core is tested against it
