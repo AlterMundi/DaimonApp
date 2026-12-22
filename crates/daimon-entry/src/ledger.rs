@@ -809,7 +809,7 @@ fn deliver(handle: &HostHandle, config: &Config, flag: &Flag) {
 fn apply_event(handle: &HostHandle, flag: &Flag, e: &ObligationEvent) -> Applied {
     // What the ledger says now (a stop may have come after the event was
     // listed, or after the obligation returned).
-    let withdrawn = match flag.with(|s| s.revoked(&e.obligation.id)) {
+    let revoked = match flag.with(|s| s.revoked(&e.obligation.id)) {
         Some(Ok(revoked)) => revoked,
         Some(Err(err)) => return Applied::Pending(err.to_string()),
         None => return Applied::Pending("engine flag store poisoned".into()),
@@ -824,7 +824,7 @@ fn apply_event(handle: &HostHandle, flag: &Flag, e: &ObligationEvent) -> Applied
     };
     let e = e.clone();
     let r = call(handle, move |core, now| {
-        receive_event(core, now, &e, withdrawn, held.as_deref())
+        receive_event(core, now, &e, revoked.as_deref(), held.as_deref())
     });
     match r {
         Some(Ok(receipt)) => Applied::Receipt(receipt),
@@ -840,12 +840,12 @@ fn receive_event(
     core: &mut Core,
     now: Timestamp,
     e: &ObligationEvent,
-    withdrawn: bool,
+    revoked: Option<&str>,
     held: Option<&[Request]>,
 ) -> Result<String, CoreError> {
     // An answer to a consultation reaches only the request it was made for.
     let foreign = held.is_some_and(|h| !h.first().is_some_and(|h| ours(h, &core.observe())));
-    let why = (withdrawn.then_some("request withdrawn")).or(foreign.then_some("another request"));
+    let why = revoked.or(foreign.then_some("another request"));
     let text = e.body["text"].as_str().unwrap_or_default().to_string();
     // The one meaning of what its executor said, in either engine's words.
     let state = said(e);
@@ -1411,17 +1411,17 @@ mod tests {
         let (mut s, cid) = asking(store);
         let view = s.obs();
         let held = [request_of(&view.consultations[0], &view)];
-        let take = |s: &mut sim::Sim, e: &ObligationEvent, withdrawn: bool| {
+        let take = |s: &mut sim::Sim, e: &ObligationEvent, revoked: Option<&str>| {
             let t = s.t();
-            let r = receive_event(&mut s.core, t, e, withdrawn, Some(&held));
+            let r = receive_event(&mut s.core, t, e, revoked, Some(&held));
             let r = r.unwrap_or_else(|e| panic!("{e}"));
             s.drain();
             (r, s.obs().consultations[0].state.clone())
         };
-        let (_, state) = take(&mut s, &answer(&cid, 1, EventKind::Progress, "half"), false);
+        let (_, state) = take(&mut s, &answer(&cid, 1, EventKind::Progress, "half"), None);
         assert_eq!(state, ConsultationState::Open);
         let unsure = answer(&cid, 6, EventKind::FinalUnconfirmed, "tests run");
-        let (given, state) = take(&mut s, &unsure, false);
+        let (given, state) = take(&mut s, &unsure, None);
         assert_eq!(state, ConsultationState::Open);
         let view = s.obs();
         let c = &view.consultations[0];
@@ -1431,33 +1431,33 @@ mod tests {
             Some(given.as_str())
         );
         let last = answer(&cid, 2, EventKind::Completed, "whole");
-        let (first, state) = take(&mut s, &last, false);
+        let (first, state) = take(&mut s, &last, None);
         assert_eq!(
             state,
             ConsultationState::Returned {
                 original: daimon_core::ids::OriginalId::new(&first)
             }
         );
-        assert_eq!(take(&mut s, &last, false).0, first);
+        assert_eq!(take(&mut s, &last, None).0, first);
         // Another event with the very same text is another result.
         let later = answer(&cid, 3, EventKind::Completed, "whole");
-        let (result, _) = take(&mut s, &later, false);
+        let (result, _) = take(&mut s, &later, None);
         assert_ne!(result, first);
         let view = s.obs();
         let o = view.originals.iter().find(|o| o.id.as_str() == result);
         let o = o.unwrap_or_else(|| panic!("no session result"));
         assert!(matches!(&o.author, Author::Module { name } if name.starts_with("session_result")));
         let withdrawn = answer(&cid, 4, EventKind::Completed, "too late");
-        assert_eq!(
-            take(&mut s, &withdrawn, true).0,
-            "suppressed:request withdrawn"
-        );
+        for why in ["request withdrawn", "request refused"] {
+            let (receipt, _) = take(&mut s, &withdrawn, Some(why));
+            assert_eq!(receipt, format!("suppressed:{why}"));
+        }
         // An answer to another request under the same key is not read.
         let mut other = held[0].clone();
         other.body["text"] = json!("another question");
         let t = s.t();
         let foreign = answer(&cid, 5, EventKind::Completed, "not for you");
-        let r = receive_event(&mut s.core, t, &foreign, false, Some(&[other]));
+        let r = receive_event(&mut s.core, t, &foreign, None, Some(&[other]));
         assert_eq!(r.ok().as_deref(), Some("suppressed:another request"));
     }
 
@@ -1592,7 +1592,7 @@ mod tests {
                 .unwrap_or_default();
             let e = answer(&ConsultationId::new(key), n, kind, text);
             let t = s.t();
-            let r = receive_event(&mut s.core, t, &e, false, Some(&held));
+            let r = receive_event(&mut s.core, t, &e, None, Some(&held));
             s.drain();
             r.unwrap_or_else(|e| panic!("{e}"))
         };
@@ -1647,7 +1647,7 @@ mod tests {
             }
             let e = answer(&cid, 1, EventKind::FinalUnconfirmed, "Not yet.");
             let t = s.t();
-            assert!(receive_event(&mut s.core, t, &e, false, None).is_ok());
+            assert!(receive_event(&mut s.core, t, &e, None, None).is_ok());
             s.advance(sim::config().consultation_deadline_ms + 20);
             let (t, view) = (s.t(), s.obs());
             assert!(publish(&mut s.core, t, &view, "100:8", &ledger));

@@ -1441,7 +1441,7 @@ items wait (order kept).
   of #Rewrite; the receipt is the return original. A redelivery after a lost
   receipt finds the same return. A stop withdraws the obligation first; a
   later answer is receipted `suppressed:request withdrawn` and never read,
-  also after resume.
+  also after resume (`suppressed:request refused` when the request was refused).
 
 ### A request of the new core in the old Gateway: its states
 
