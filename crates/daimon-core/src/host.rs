@@ -452,7 +452,11 @@ impl Host {
             };
             if !reaped {
                 self.unreaped.push(killed);
-            } else if killed.report {
+            } else if killed.report
+                || self
+                    .core
+                    .on_adapter_end_seen(&killed.session, killed.worker.child.id())
+            {
                 observed.push(killed.session);
             }
         }

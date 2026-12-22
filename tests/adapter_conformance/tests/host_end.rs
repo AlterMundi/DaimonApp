@@ -261,6 +261,10 @@ fn a_handover_reaches_rest_once_a_late_end_is_observed() {
         let rest = x.core().rest(&c1).expect("rest");
         assert!(rest.worker && !rest.at_rest(), "its end was not seen");
     }
+    // Asked again, it does not forget the worker that may still run.
+    assert!(x.core().end_writer(Timestamp::now(), &c1).is_err());
+    x.apply();
+    assert!(!x.core().rest(&c1).expect("rest").at_rest());
     x.host().inject_wait_failures(0);
     for _ in 0..200 {
         if x.core().rest(&c1).expect("rest").at_rest() {
