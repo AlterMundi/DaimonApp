@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use daimon_core::ids::SessionId;
-use daimon_core::lease::{Lease, Place, alive, reap};
+use daimon_core::lease::{Lease, Place, alive, end_left, reap};
 use daimon_core::process::ProcessId;
 
 struct Dir(PathBuf);
@@ -117,6 +117,14 @@ fn copied(from: &Path, to: &Path) {
     }
 }
 
+/// The record as an earlier release wrote it.
+fn earlier(lease: &Lease, at: &Path) {
+    let mut said = serde_json::to_value(lease).unwrap();
+    said.as_object_mut().unwrap().remove("place").unwrap();
+    let _ = std::fs::remove_file(at);
+    std::fs::write(at, said.to_string()).unwrap();
+}
+
 /// #1893: a record proves nothing in a copy of its directory, wherever the
 /// copy is, nor once the directory was moved.
 #[test]
@@ -147,11 +155,7 @@ fn only_the_directory_a_record_was_written_in_ends_what_it_names() {
     assert_eq!(shown(&original), [(pid, true)]);
 
     // An earlier release did not write where it was.
-    let mut said = serde_json::to_value(&lease).unwrap();
-    for new in ["place", "unproven"] {
-        said.as_object_mut().unwrap().remove(new);
-    }
-    std::fs::write(original.join("adapter-x.owner"), said.to_string()).unwrap();
+    earlier(&lease, &original.join("adapter-x.owner"));
     reap(&original);
     assert!(runs(&mut child), "ended by a record that proves nothing");
     assert_eq!(shown(&original), [(pid, true)]);
@@ -165,10 +169,93 @@ fn only_the_directory_a_record_was_written_in_ends_what_it_names() {
     assert!(shown(&original).is_empty() && !original.join("adapter-x.owner").exists());
 }
 
-/// A free lock does not say that the worker ended (its file may have been
-/// replaced); what an earlier record left unproven keeps the record there.
+/// A record of an earlier release is proven by the file its process writes in
+/// this directory, whatever name or link another directory has for it, and
+/// never against a record that names another directory.
 #[test]
-fn what_a_running_worker_or_an_unproven_record_names_is_not_ended() {
+fn a_process_that_writes_here_proves_the_record_of_an_earlier_release() {
+    let root = Dir::new("earlier");
+    let [original, copy, moved] = ["original", "copy", "moved"].map(|n| root.0.join(n));
+    let files = ["adapter-x.lock", "adapter-x.owner", "native-stderr.log"];
+    let linked = |from: &Path, to: &Path| {
+        std::fs::create_dir_all(to).unwrap();
+        for name in files {
+            std::fs::hard_link(from.join(name), to.join(name)).unwrap();
+        }
+    };
+    std::fs::create_dir_all(&original).unwrap();
+    std::fs::write(original.join(files[0]), "").unwrap();
+    let log = File::create(original.join(files[2])).unwrap();
+    let mut child = Command::new("sleep").arg("60").stderr(log).spawn().unwrap();
+    let lease = Lease {
+        natives: ProcessId::of(child.id()).unwrap().into_iter().collect(),
+        place: Some(Place::of(&root.0).unwrap()),
+        ..Lease::default()
+    };
+    let pid = u64::from(child.id());
+    lease.write(&original.join(files[1])).unwrap();
+    reap(&original);
+    assert!(runs(&mut child), "ended against its record");
+    assert_eq!(shown(&original), [(pid, true)]);
+
+    earlier(&lease, &original.join(files[1]));
+    assert_eq!(shown(&original), [(pid, false)]);
+    linked(&original, &copy);
+    std::fs::rename(&original, &moved).unwrap();
+    linked(&moved, &original);
+    for other in [&copy, &original] {
+        reap(other);
+        assert!(runs(&mut child), "ended from {}", other.display());
+        assert_eq!(shown(other), [(pid, true)]);
+    }
+
+    let reaper = std::thread::spawn(move || child.wait().unwrap());
+    reap(&moved);
+    assert!(!reaper.join().unwrap().success());
+    assert!(shown(&moved).is_empty());
+}
+
+/// The explicit way out ends the one process it names, and only that.
+#[test]
+fn a_leftover_is_ended_by_its_name_only() {
+    let dir = Dir::new("named");
+    let (mut child, mut lease) = started(&dir.0);
+    let (mut other, more) = started(&dir.0);
+    lease.natives.extend(more.natives);
+    lease.place = None;
+    dir.lock();
+    lease.write(&dir.record()).unwrap();
+    let (pid, start) = (lease.natives[0].pid, lease.natives[0].start);
+    assert_eq!(end_left(&dir.0, "other", pid, start), Ok(false));
+    assert_eq!(end_left(&dir.0, "gone", pid, start + 1), Ok(false));
+    assert!(runs(&mut child));
+    let reaper = std::thread::spawn(move || child.wait().unwrap());
+    assert_eq!(end_left(&dir.0, "gone", pid, start), Ok(true));
+    assert!(!reaper.join().unwrap().success() && runs(&mut other));
+    assert_eq!(end_left(&dir.0, "gone", pid, start), Ok(false));
+
+    // The worker that has the session now is no leftover, nor is its harness.
+    let lock = File::create(dir.0.join("adapter-x.lock")).unwrap();
+    let mut worker = Command::new("sleep")
+        .arg("60")
+        .stdout(lock)
+        .spawn()
+        .unwrap();
+    lease.worker = ProcessId::of(worker.id()).unwrap();
+    lease.place = Some(Place::of(&dir.0).unwrap());
+    lease.write(&dir.record()).unwrap();
+    let (pid, start) = (lease.natives[1].pid, lease.natives[1].start);
+    assert!(end_left(&dir.0, "gone", pid, start).is_err() && runs(&mut other));
+    for c in [&mut other, &mut worker] {
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+}
+
+/// A free lock does not say that the worker ended (its file may have been
+/// replaced).
+#[test]
+fn what_a_running_worker_names_is_not_ended() {
     let dir = Dir::new("worker");
     dir.lock();
     let (mut child, mut lease) = started(&dir.0);
@@ -177,16 +264,9 @@ fn what_a_running_worker_or_an_unproven_record_names_is_not_ended() {
     lease.write(&dir.record()).unwrap();
     reap(&dir.0);
     assert!(runs(&mut child) && runs(&mut worker) && dir.record().exists());
-
-    (lease.worker, lease.unproven) = (None, lease.natives.split_off(0));
-    lease.write(&dir.record()).unwrap();
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    let reaper = std::thread::spawn(move || child.wait().unwrap());
     reap(&dir.0);
-    assert!(runs(&mut child) && dir.record().exists());
-    assert_eq!(shown(&dir.0), [(u64::from(child.id()), true)]);
-    for c in [&mut child, &mut worker] {
-        c.kill().unwrap();
-        c.wait().unwrap();
-    }
-    reap(&dir.0);
-    assert!(!dir.record().exists());
+    assert!(!reaper.join().unwrap().success() && !dir.record().exists());
 }

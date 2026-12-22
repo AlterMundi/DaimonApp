@@ -1800,30 +1800,78 @@ def k22():
         left_turn(route, 'Work [fixture:slow=8000,soak=unknown]', unknown)
 
 
+def said_of(state):
+    """The record of the one session of a state directory."""
+    [path] = pathlib.Path(state).glob('adapter-*.owner')
+    return path, json.loads(path.read_text())
+
+
 def k22_copy():
-    """#1893: a worker on a copy of a state directory, or on one that was put
-    in its place, opens, and leaves what the record of the original names."""
-    for in_place in (False, True):
-        def body(a, following, state, in_place=in_place):
-            tree, state = below(a.p.pid), pathlib.Path(state)
-            copy, moved = state.with_name('copy'), state.with_name('moved')
-            if in_place:
-                state.rename(moved)
-                copy = state
-            shutil.copytree(moved if in_place else state, copy, ignore=lambda d, names: [n for n in names if n.endswith('.sock')])
-            native = json.loads(next(copy.glob('adapter-*.json')).read_text())['native']
-            b = Worker('claude-agent-sdk', str(copy), 'h')
-            try:
-                b.send({**open_req(str(state.with_name('ws')), native), 'recovering': ['t1']})
-                assert b.wait('opened', 15), 'a copy blocks its session'
-                assert a.p.poll() is None and left(tree) == [pid for pid, _ in tree], 'the original was touched'
-                [record] = copy.glob('adapter-*.owner')
-                unproven = [str(p['pid']) for p in json.loads(record.read_text())['unproven']]
-                assert unproven and set(unproven) <= {pid for pid, _ in tree}, (unproven, tree)
-            finally:
-                b.close()
-            assert a.p.poll() is None and left(tree) == [pid for pid, _ in tree], 'the original was touched at the end'
-        left_turn('claude-agent-sdk', 'Work [fixture:slow=60000,soak=copied]', body)
+    """#1893: on a copy of a state directory, wherever it is and however it was
+    made, a worker neither ends what the record of the original names nor
+    opens the session beside it: it says so, and opens once that is gone."""
+    def body(a, following, state, where, linked):
+        tree, state = below(a.p.pid), pathlib.Path(state)
+        copy, original = state.with_name('copy'), state
+        if where == 'in its place':
+            original, copy = state.with_name('moved'), state
+            state.rename(original)
+        shutil.copytree(original, copy, ignore=lambda d, names: [n for n in names if n.endswith('.sock')],
+                        copy_function=os.link if linked else shutil.copy2)
+        native = json.loads(next(copy.glob('adapter-*.json')).read_text())['native']
+        a.p.send_signal(signal.SIGSTOP)
+        b = Worker('claude-agent-sdk', str(copy), 'h')
+        try:
+            b.send({**open_req(str(state.with_name('ws')), native), 'recovering': ['t1']})
+            b.send({'op': 'interrupt', 'turn': 't1'})
+            seen = []
+            why = b.wait('open_failed', 10, seen)
+            assert why and f'process {a.p.pid} (start {started_at(a.p.pid)})' in why['reason'], (why, a.p.pid)
+            assert len(why['reason']) <= 200, 'the notice would cut it'
+            assert b.wait('opened', 8, seen) is None, 'opened beside the original'
+            assert [m.get('event') for m in seen].count('open_failed') == 1, seen
+            assert a.p.poll() is None and left(tree) == [pid for pid, _ in tree], 'the original was touched'
+            a.p.kill()
+            a.p.wait()
+            for pid in left(tree):
+                os.kill(int(pid), signal.SIGKILL)
+            assert b.wait('opened', 10), 'did not open once the original was gone'
+        finally:
+            b.close()
+    for where in ('elsewhere', 'in its place'):
+        for linked in (False, True):
+            left_turn('claude-agent-sdk', 'Work [fixture:slow=60000,soak=copied]',
+                      lambda *given, w=where, l=linked: body(*given, w, l))
+
+
+def k22_earlier():
+    """#1893: the record of an earlier release does not say where it was
+    written. The harness shows it, by its log in this directory: it is ended.
+    One that shows nothing goes on alone, and the session opens after it."""
+    def body(a, following, state, shows):
+        tree = below(a.p.pid)
+        path, record = said_of(state)
+        del record['place']
+        if not shows:
+            other = subprocess.Popen(['sleep', '6'])
+            record['natives'] = [{**record['natives'][0], 'pid': other.pid, 'start': int(started_at(other.pid))}]
+        a.p.kill()
+        a.p.wait()
+        path.write_text(json.dumps(record))
+        started = time.time()
+        b = following(['t1'])
+        if shows:
+            assert b.wait('opened', 10), 'did not open'
+            assert not left(tree), f'opened beside the harness of an earlier release: {left(tree)}'
+            time.sleep(5)
+            assert not ends(state), 'the turn of a dead worker went on'
+            return
+        seen = []
+        assert b.wait('opened', 15, seen), 'did not open by itself'
+        assert time.time() - started > 5 and other.wait(1) == 0, f'opened beside it, or ended it: {other.poll()}'
+        assert [m.get('event') for m in seen].count('open_failed') == 1, seen
+    for shows in (True, False):
+        left_turn('claude-agent-sdk', 'Work [fixture:slow=5000,soak=earlier,deaf]', lambda *given, s=shows: body(*given, s))
 
 
 def k23():
@@ -4389,7 +4437,8 @@ def main():
                      ('K20 a thread its last app-server still holds is waited for', k20),
                      ('K21 a frozen owner is ended before its session opens again, a live one never', k21),
                      ('K22 nothing a dead worker or core left works beside the next worker', k22),
-                     ('K22 a copy of a state directory leaves the processes of the original', k22_copy),
+                     ('K22 a copy of a state directory waits for the processes of the original', k22_copy),
+                     ('K22 the record of an earlier release: a proven harness is ended, another is waited for', k22_earlier),
                      ('K23 a Codex approval request is declined', k23),
                      ('K98 only a Codex session\'s own thread speaks, never its subagent\'s', k98),
                      ('K24 a turn whose core died is refused no tool and asked for no words', k24),

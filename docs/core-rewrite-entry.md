@@ -1293,15 +1293,41 @@ which processes it started (number, start time and boot), for which session and
 conversation, before it gives them work (`daimon_core::lease`). At its start and
 every 10 min (`lease_check_ms`) the entry looks at the records whose lock
 nobody holds, and ends the processes there, which no worker can follow. A
-process that is not the one written down is not touched. The record also says
-in which directory it was written (path, device and inode). In a copy of the
-directory, once it was moved, or in the record of a release before #1893, it
-proves nothing: neither the entry nor the next worker of the session ends what
-it names. The session opens beside it, the next record keeps it as `unproven`,
-and `processes` shows it with `left` until it ends; the operator decides. The
-holder of a held lock is asked, stopped or ended only when it has that very
-lock file open. `GET /v1/health` lists
-in `processes` what is alive: conversation, number and worker.
+process that is not the one written down is not touched. `GET /v1/health` lists
+in `processes` what is alive: conversation, session, number, start and worker.
+
+One rule holds for what a record names, for the entry and for the next worker
+of the session:
+
+| What it names | What happens |
+|---|---|
+| Runs, and is proven to be of this state directory | It is ended, and the session opens |
+| Runs, and is not proven | It is not signalled. The session does not open beside it, as both would write it; the entry and its other sessions go on |
+| Is gone | The session opens |
+
+The proof is the directory the record says it was written in (path, device and
+inode). A copy of the directory, or one that was moved, has another. The record
+of a release before #1893 does not say it: there the process itself must write
+a file directly in this directory, as the kernel shows it (`/proc/PID/fd`; a
+harness has its log there). A path in its arguments, a file linked from another
+directory and the socket's name prove nothing, and nothing makes up for a
+record that names another directory. The holder of a held lock is asked,
+stopped or ended only with that proof and with that very lock open. A process
+that no record of this directory names cannot be known here: do not run two
+copies of one state directory.
+
+A session that waits this way has three ways on:
+
+- By itself: its worker looks at the process four times a second, with no
+  model, and opens the session when it ends.
+- Meanwhile what is written waits, unsent. The conversation gets the notice of
+  any session that does not open, once, with the process and its start, and
+  `processes` shows it with `left`.
+- Whoever sees that the process may be ended does it by name, with the three
+  values of `processes`; the entry may be running or not:
+  `daimon-entry end-leftover <config.json> --session ID --pid N --start N`.
+  It ends that process, with all below it, and nothing else, and refuses the
+  worker that has the session now.
 
 A record that is there and cannot be read names somebody unknown. The session
 does not open and says which file it is, the entry ends nothing of it, and

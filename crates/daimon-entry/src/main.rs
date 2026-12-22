@@ -50,6 +50,7 @@ mod identity;
 mod ingress;
 mod labels;
 mod ledger;
+mod leftover;
 mod media;
 mod operator;
 mod publication;
@@ -396,6 +397,15 @@ fn state_dir(cmd: &Command) -> Option<PathBuf> {
 }
 
 impl EntryLauncher {
+    fn of(config: &Config) -> Result<Self, String> {
+        Ok(Self {
+            adapters: config.harness_adapters()?,
+            state_dir: adapter_state(config),
+            attachments: config.attachments(),
+            running: Arc::default(),
+        })
+    }
+
     fn adapter_command(&self, harness: &HarnessName) -> Option<Command> {
         let adapter = self.adapters.get(harness.as_str())?;
         let mut cmd = Command::new(&adapter.program);
@@ -670,6 +680,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("switch-harness") {
         std::process::exit(switch::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("end-leftover") {
+        std::process::exit(leftover::cli(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("rollback-check") {
         std::process::exit(rollback::cli(&args[1..]));
     }
@@ -678,7 +691,7 @@ fn main() {
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | rollback-check <config.json> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
@@ -837,12 +850,7 @@ fn writer_lock(
 
 fn run(config: Config) -> Result<(), String> {
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
-    let launcher = EntryLauncher {
-        adapters: config.harness_adapters()?,
-        state_dir: adapter_state(&config),
-        attachments: config.attachments(),
-        running: Arc::default(),
-    };
+    let launcher = EntryLauncher::of(&config)?;
     launcher.check()?;
     if let Some(file) = &config.relay_secret {
         media::secret(file)?;

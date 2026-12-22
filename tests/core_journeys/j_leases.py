@@ -8,7 +8,8 @@ L1. at its start the entry ends the processes of a worker that is gone, whatever
 L2. the same for what is left later, with no restart.
 L3. not touched: anything under a lock that is held; a process that is not the
     one written down; another running entry's; what a record that cannot be read
-    may name; what a record copied from another directory names (#1893).
+    may name; what a record copied from another directory names, or one of an
+    earlier release that nothing proves (#1893).
 L4. GET /v1/health names those that are alive, and the records it cannot read.
 
 usage: j_leases.py <daimon-test-entry> <daimon-reference-adapter>

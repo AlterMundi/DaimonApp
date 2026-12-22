@@ -27,7 +27,8 @@ const STOP_WAIT: Duration = Duration::from_secs(4);
 const ASK: Duration = Duration::from_millis(500);
 /// An owner that answers nothing for this long after a stop is ended.
 const UNANSWERED: Duration = Duration::from_secs(2);
-/// What an owner that answers has beyond its own wait, to leave in order.
+/// What an owner that answers has beyond its own wait, to leave in order; and
+/// how long whoever stands in the way of a session has before that is said.
 const LEAVE: Duration = Duration::from_secs(3);
 /// A turn that shows nothing for this long, with no core asking for it, is
 /// stopped: no deadline but this one applies to it (the core's default).
@@ -51,6 +52,19 @@ impl Lock {
         self.stale = false;
         Ok(())
     }
+}
+
+/// Why a session does not open beside a process, short enough for a notice.
+fn in_the_way(p: &ProcessId, proven: bool) -> String {
+    let why = if proven {
+        "has not ended"
+    } else {
+        "is not proven to be mine to end"
+    };
+    format!(
+        "process {} (start {}) may still write it and {why}; it opens when that ends, or once `daimon-entry end-leftover` ends it",
+        p.pid, p.start
+    )
 }
 
 impl<B: Backend> Driver<B> {
@@ -77,46 +91,42 @@ impl<B: Backend> Driver<B> {
         let mut kept = VecDeque::new();
         // Of the state directory, before it can be moved or replaced.
         let place = Place::of(&state)?;
-        let mut unproven: Vec<ProcessId> = Vec::new();
-        let mut leaving: Option<Instant> = None;
+        let started = Instant::now();
+        let mut said = false;
         let taken = loop {
+            // Who may still write this session, and is not followed or ended.
+            let blocked;
             match file.try_lock() {
                 // The owner is gone; a harness it left running is not a
-                // writer anyone can follow.
+                // writer anyone can follow. It ends, or it is waited for.
                 Ok(()) => {
                     let left = Lease::read(&path)?.unwrap_or_default();
-                    // It gives up the lock a moment before it is gone.
-                    let me = std::process::id();
-                    let runs = |w: &ProcessId| w.pid != me && w.runs();
-                    let there = left.worker.as_ref().is_some_and(runs);
-                    let ours = left.is_of(&state);
-                    if ours && there && leaving.get_or_insert_with(Instant::now).elapsed() < LEAVE {
-                        // Looked at again below.
-                    } else if ours && !there {
-                        if left.natives.iter().all(|p| p.terminate(END)) {
-                            unproven = left.unproven;
-                            break true;
-                        }
-                    } else {
-                        // A copied or moved directory, or one of an earlier
-                        // release: whose these are cannot be told, so they
-                        // are left, and the health shows them (#1893).
-                        unproven = left.natives;
-                        unproven.extend(left.unproven);
+                    let runs = left.settle(&state).into_iter().next();
+                    blocked = runs.map(|p| in_the_way(p, left.proves(&state, p)));
+                    if blocked.is_none() {
                         break true;
                     }
+                    // The lock file may be linked from the directory this one
+                    // was copied from, whose next worker needs it.
+                    file.unlock()?;
                 }
                 Err(TryLockError::WouldBlock) => {
                     // One that cannot be asked is waited for, and so is one
-                    // the record does not name: it must have this very lock
-                    // open, and have written the record for this directory (an
-                    // earlier release shows it by the socket's name).
-                    let named = |o: &Lease| {
-                        (o.is_of(&state) || o.socket == bridge::socket_path(&state, native))
-                            && file.metadata().is_ok_and(|lock| o.worker_has(&lock))
+                    // that is not proven to be of this directory with this
+                    // very lock: it is not asked, stopped or ended.
+                    let lock = path.with_extension("lock");
+                    let mut owner = Lease::default();
+                    blocked = match Lease::read(&path).map(Option::unwrap_or_default) {
+                        Ok(named) if named.holds(&state, &lock) => {
+                            owner = named;
+                            None
+                        }
+                        Ok(other) => Some(other.running().next().map_or_else(
+                            || "a process its record does not name has its lock".into(),
+                            |p| in_the_way(p, other.proves(&state, p)),
+                        )),
+                        Err(e) => Some(e.to_string()),
                     };
-                    let owner = Lease::read(&path).ok().flatten().filter(named);
-                    let owner = owner.unwrap_or_default();
                     let left = Journal::load(&Journal::path(&state, native)).ok().flatten();
                     let left = left.and_then(|j| j.busy);
                     if awaited.is_none() && (left.is_some() || unsaved) {
@@ -145,6 +155,11 @@ impl<B: Backend> Driver<B> {
                 }
                 Err(TryLockError::Error(e)) => return Err(e),
             }
+            // Said once; the session opens here as soon as nobody is in the way.
+            if let Some(why) = blocked.filter(|_| !said && started.elapsed() > LEAVE) {
+                said = true;
+                self.open_failed(why);
+            }
             if let Some(turn) = awaited {
                 self.alive(Some(turn));
             }
@@ -166,13 +181,6 @@ impl<B: Backend> Driver<B> {
         kept.append(&mut self.kit.backlog);
         self.kit.backlog = kept;
         if taken {
-            unproven.retain(ProcessId::runs);
-            for p in &unproven {
-                eprintln!(
-                    "process {} is not proven to be of this state directory: left running",
-                    p.pid
-                );
-            }
             let mut lock = Lock {
                 _file: file,
                 path,
@@ -181,7 +189,6 @@ impl<B: Backend> Driver<B> {
                     session: Some(req.session.clone()),
                     conversation: Some(req.conversation.clone()),
                     place: Some(place),
-                    unproven,
                     ..Lease::default()
                 },
                 stale: true,

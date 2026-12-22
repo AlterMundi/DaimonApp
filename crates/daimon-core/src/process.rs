@@ -3,9 +3,9 @@
 //! started in. Used to fence a writer of a native session that can no longer
 //! be asked to stop.
 
-use std::fs::Metadata;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use rustix::io::Errno;
@@ -108,15 +108,33 @@ impl ProcessId {
         self.seen().map_or(true, |s| s.is_some_and(|s| s.runs))
     }
 
-    /// Whether this very process has this file open (the same file, not one
-    /// that was copied from it); false where that cannot be seen.
+    /// The files directly in the directory at `dir` that this very process
+    /// has open to write, where the kernel says they are now: it follows a
+    /// directory that was moved, and a file that is only linked from here, or
+    /// was replaced here, is not one. Empty where that cannot be seen.
     #[must_use]
-    pub fn has_open(&self, file: &Metadata) -> bool {
-        let same = |m: &Metadata| m.dev() == file.dev() && m.ino() == file.ino();
+    pub fn writes_in(&self, dir: &Path) -> Vec<PathBuf> {
+        let Ok(dir) = std::fs::canonicalize(dir) else {
+            return Vec::new();
+        };
         let open = std::fs::read_dir(format!("/proc/{}/fd", self.pid));
-        let mut open = open.into_iter().flatten().flatten();
-        open.any(|fd| std::fs::metadata(fd.path()).is_ok_and(|m| same(&m)))
-            && matches!(self.seen(), Ok(Some(_)))
+        let found = open.into_iter().flatten().flatten().filter_map(|fd| {
+            let fd = fd.path();
+            // The link's own mode is how the file was opened.
+            let writes = std::fs::symlink_metadata(&fd).ok()?.mode() & 0o200 != 0;
+            let at = std::fs::read_link(&fd).ok()?;
+            if !writes || at.parent() != Some(&dir) {
+                return None;
+            }
+            let (open, there) = (std::fs::metadata(&fd).ok()?, std::fs::metadata(&at).ok()?);
+            (open.dev() == there.dev() && open.ino() == there.ino()).then_some(at)
+        });
+        let found = found.collect();
+        // The number is checked once all was read.
+        match self.seen() {
+            Ok(Some(_)) => found,
+            _ => Vec::new(),
+        }
     }
 
     /// Signals this very process, if it still is there: the number is checked
