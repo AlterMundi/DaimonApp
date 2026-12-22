@@ -17,7 +17,7 @@ use crate::contract::AdapterEvent;
 use crate::engine::{Core, Effect, Watch, look};
 use crate::error::CoreError;
 use crate::ids::{Clock, ConversationId, HarnessName, OriginalId, SessionId, Timestamp};
-use crate::model::{Author, SessionState, TurnState};
+use crate::model::{Author, ReturnAddress, SessionState, TurnState};
 use crate::process::ProcessId;
 use crate::report::{PendingReports, Report};
 
@@ -507,6 +507,48 @@ impl Host {
         let renewed = self.core.renew_session(now, conversation, by, reason, seed);
         self.apply();
         renewed
+    }
+
+    /// The paired human's `/renew` through the session-change path, applied
+    /// once under `key` (the entry's item): the previous session's worker
+    /// is ended and seen to end first ([`Host::end_previous`]), then
+    /// [`Core::renew_or_tell`]. When that end is not observed nothing is
+    /// renewed and the human is told so where they asked. A renewal the
+    /// core would refuse anyway ends nothing: the core tells why.
+    pub fn renew_or_tell(
+        &mut self,
+        key: &str,
+        conversation: &ConversationId,
+        by: Author,
+        reason: &str,
+        reply: ReturnAddress,
+    ) -> Result<(), CoreError> {
+        if self.core.applied(key)? {
+            return Ok(());
+        }
+        let now = self.now();
+        let checked = self
+            .core
+            .check_renew(conversation, &crate::engine::human_renew_reason(reason));
+        if let Ok(previous) = checked
+            && let Err(e) = self.end_previous(&previous, "renewed")
+        {
+            return self
+                .core
+                .apply_once(now, key, |core, now| {
+                    core.tell_not_renewed(now, conversation, reply, e)
+                })
+                .map(|_| ());
+        }
+        let now = self.now();
+        let told = self
+            .core
+            .apply_once(now, key, |core, now| {
+                core.renew_or_tell(now, conversation, by, reason, reply)
+            })
+            .map(|_| ());
+        self.apply();
+        told
     }
 
     /// The first step of every session change: the previous session's

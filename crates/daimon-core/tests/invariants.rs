@@ -1122,14 +1122,22 @@ fn harness_switch_is_refused_unless_at_rest() {
 
 /// The human's `/renew`: while a turn runs nothing changes and the human is
 /// told why; at rest it renews with the human's reason (or a default one).
+/// Every reply goes to the command's own address, once.
 #[test]
 fn the_humans_renew_is_told_when_it_cannot_run() {
+    let here = || daimon_core::model::ReturnAddress {
+        surface: daimon_core::model::Surface::Web,
+        conversation: "c1".into(),
+        message: Some("cmd".into()),
+    };
     let mut s = Sim::new();
     let sid = s.conversation("c1", "alpha");
     s.say("c1", "work");
     let (turn, _) = s.start(&sid);
     let t = s.t();
-    s.core.renew_or_tell(t, &c("c1"), human(), "stuck").unwrap();
+    s.core
+        .renew_or_tell(t, &c("c1"), human(), "stuck", here())
+        .unwrap();
     let o = s.obs();
     assert_eq!(o.conversations[0].session.as_ref(), Some(&sid));
     assert!(
@@ -1139,10 +1147,31 @@ fn the_humans_renew_is_told_when_it_cannot_run() {
         "the human was not told"
     );
     s.complete(&sid, &turn, "done");
+    // Its worker runs: the session does not change beside it (the host
+    // ends it first, `Host::renew_or_tell`).
     let t = s.t();
-    s.core.renew_or_tell(t, &c("c1"), human(), "stuck").unwrap();
+    s.core
+        .renew_or_tell(t, &c("c1"), human(), "stuck", here())
+        .unwrap();
+    assert_eq!(s.obs().conversations[0].session.as_ref(), Some(&sid));
+    assert!(
+        s.obs()
+            .deliveries
+            .iter()
+            .any(|d| d.text.starts_with("Not renewed: the worker of")),
+        "the human was not told"
+    );
+    s.exit(&sid);
     let t = s.t();
-    s.core.renew_or_tell(t, &c("c1"), human(), " ").unwrap();
+    s.core
+        .renew_or_tell(t, &c("c1"), human(), "stuck", here())
+        .unwrap();
+    let renewed = s.obs().conversations[0].session.clone().unwrap();
+    s.exit(&renewed);
+    let t = s.t();
+    s.core
+        .renew_or_tell(t, &c("c1"), human(), " ", here())
+        .unwrap();
     let o = s.obs();
     assert_eq!(o.conversations[0].revision, 3);
     let told: Vec<_> = o
@@ -1156,6 +1185,13 @@ fn the_humans_renew_is_told_when_it_cannot_run() {
             && told[0].ends_with("Reason: stuck")
             && told[1].ends_with("Reason: the human asked for it"),
         "{told:?}"
+    );
+    assert!(
+        o.deliveries
+            .iter()
+            .filter(|d| d.text.starts_with("Session renewed") || d.text.starts_with("Not renewed"))
+            .all(|d| d.destination == here()),
+        "a reply left the command's address"
     );
 }
 

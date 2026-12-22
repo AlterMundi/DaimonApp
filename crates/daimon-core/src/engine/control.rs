@@ -20,8 +20,8 @@ use crate::model::{
     Author, BindingState, ConsultScope, Consultation, ConsultationState, Conversation, Delivery,
     DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold, HoldScope, InputKind,
     InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, Receipts,
-    ResolveAction, Session, SessionState, Spend, StopRecord, Surface, Turn, TurnKind, TurnResult,
-    TurnState, WakeClass,
+    ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface, Turn,
+    TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -96,6 +96,14 @@ pub(crate) fn archived_seed(previous: &Session) -> String {
         None => format!(
             "Continuity seed: this conversation continues from native session {native} (archived read-only)."
         ),
+    }
+}
+
+/// The reason a human's `/renew` gives: theirs, or that they asked for it.
+pub fn human_renew_reason(reason: &str) -> String {
+    match reason.trim() {
+        "" => "the human asked for it".to_string(),
+        given => given.to_string(),
     }
 }
 
@@ -386,29 +394,7 @@ impl Core {
         seed: Option<String>,
     ) -> Result<SessionId, CoreError> {
         self.run(now, |core| {
-            let previous = core.check_renew(conversation, &reason)?;
-            core.previous_ended(&previous, "renewed")?;
-            let conv = core.conversation(conversation)?;
-            let harness = conv
-                .harness
-                .clone()
-                .ok_or_else(|| CoreError::NoHarness(conversation.clone()))?;
-            let sid = core.open_session(conv, harness, seed);
-            core.notice_home(
-                conversation,
-                Vec::new(),
-                format!(
-                    "Session renewed: this conversation continues in a new native session on the same harness; the previous one is archived read-only. Reason: {reason}"
-                ),
-            );
-            core.emit(EventKind::SessionRenewed {
-                conversation: conversation.clone(),
-                previous,
-                session: sid.clone(),
-                by,
-                reason,
-            });
-            Ok(sid)
+            core.renew_told(conversation, by, reason, seed, None)
         })
     }
 
@@ -437,46 +423,96 @@ impl Core {
         })
     }
 
-    /// The human's `/renew [REASON]`: the same renewal as
-    /// [`Core::renew_session`], asked by the human, with the core's
-    /// continuity seed. Only at rest, never queued: while a turn runs, a stop
-    /// still settles or no native session is bound yet, nothing changes and
-    /// the human is told why at the conversation's home (send it again then).
+    /// The renewal itself, inside an operation: told at the conversation's
+    /// home, or once at `reply` (where the human asked for it).
+    fn renew_told(
+        &mut self,
+        conversation: &ConversationId,
+        by: Author,
+        reason: String,
+        seed: Option<String>,
+        reply: Option<ReturnAddress>,
+    ) -> Result<SessionId, CoreError> {
+        let previous = self.check_renew(conversation, &reason)?;
+        self.previous_ended(&previous, "renewed")?;
+        let conv = self.conversation(conversation)?;
+        let harness = conv
+            .harness
+            .clone()
+            .ok_or_else(|| CoreError::NoHarness(conversation.clone()))?;
+        let sid = self.open_session(conv, harness, seed);
+        let text = format!(
+            "Session renewed: this conversation continues in a new native session on the same harness; the previous one is archived read-only. Reason: {reason}"
+        );
+        match reply {
+            Some(address) => self.notice(Some(conversation), address, Vec::new(), text),
+            None => {
+                self.notice_home(conversation, Vec::new(), text);
+            }
+        }
+        self.emit(EventKind::SessionRenewed {
+            conversation: conversation.clone(),
+            previous,
+            session: sid.clone(),
+            by,
+            reason,
+        });
+        Ok(sid)
+    }
+
+    /// The paired human's `/renew [REASON]` (the caller verified `by`): the
+    /// same renewal as [`Core::renew_session`], with the core's continuity
+    /// seed, through the same session-change path (`Host::renew_or_tell`
+    /// ends the previous worker first). Never queued: while it may not
+    /// change (a turn runs, a stop still settles, no native session is bound
+    /// yet, the previous worker may still run), nothing changes. Either way
+    /// exactly one reply goes to `reply`, where the command came from, and
+    /// nothing to the conversation's home.
     pub fn renew_or_tell(
         &mut self,
         now: Timestamp,
         conversation: &ConversationId,
         by: Author,
         reason: &str,
+        reply: ReturnAddress,
     ) -> Result<(), CoreError> {
-        let reason = match reason.trim() {
-            "" => "the human asked for it".to_string(),
-            given => given.to_string(),
+        let reason = human_renew_reason(reason);
+        self.run(now, |core| {
+            match core.renew_told(conversation, by, reason, None, Some(reply.clone())) {
+                Ok(_) => Ok(()),
+                Err(e) => core.tell_not_renewed(now, conversation, reply, e),
+            }
+        })
+    }
+
+    /// Tells the human, at `reply`, why their `/renew` changed nothing,
+    /// for a refusal of the session change (it may be sent again later);
+    /// any other error is returned as it is.
+    pub fn tell_not_renewed(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        reply: ReturnAddress,
+        error: CoreError,
+    ) -> Result<(), CoreError> {
+        let why = match &error {
+            CoreError::Busy(_) => {
+                "a turn is running; send /renew again once it has ended".to_string()
+            }
+            CoreError::StillStopping(_, why) => {
+                format!("{why}; send /renew again once it has stopped")
+            }
+            CoreError::NoHarness(_) => "this conversation has no native session yet".to_string(),
+            CoreError::Rejected(why) => {
+                let why = why.split(": nothing was renewed").next().unwrap_or(why);
+                format!("{why}; send /renew again once it has ended")
+            }
+            _ => return Err(error),
         };
         self.run(now, |core| {
-            match core.renew_session(now, conversation, by, reason, None) {
-                Ok(_) => Ok(()),
-                Err(e) => {
-                    let why = match &e {
-                        CoreError::Busy(_) => {
-                            "a turn is running; send /renew again once it has ended".to_string()
-                        }
-                        CoreError::StillStopping(_, why) => {
-                            format!("{why}; send /renew again once it has stopped")
-                        }
-                        CoreError::NoHarness(_) => {
-                            "this conversation has no native session yet".to_string()
-                        }
-                        _ => return Err(e),
-                    };
-                    let text = format!("Not renewed: {why}. Nothing was changed.");
-                    if core.notice_home(conversation, Vec::new(), text) {
-                        Ok(())
-                    } else {
-                        Err(e)
-                    }
-                }
-            }
+            let text = format!("Not renewed: {why}. Nothing was changed.");
+            core.notice(Some(conversation), reply, Vec::new(), text);
+            Ok(())
         })
     }
 
