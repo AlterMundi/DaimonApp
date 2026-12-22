@@ -9,6 +9,14 @@ use daimon_core::model::Embodiment;
 use daimon_core::{Core, CoreConfig, Store};
 use serde_json::{Value, json};
 
+/// A human original carried to run, with no recorded time, as the import
+/// heads it (`mark_carried`).
+fn carried_human(text: &str) -> String {
+    format!(
+        "[Carried over from the old engine: written at a time the old engine did not record, before this session began, and not answered there.]\n\n{text}"
+    )
+}
+
 fn update(id: i64, text: &str) -> String {
     json!({"update_id": id, "message": {"message_id": id, "message_thread_id": 7, "from": {"id": 100, "is_bot": false},
         "chat": {"id": 100, "type": "private"}, "text": text}, "callback_query": null}).to_string()
@@ -91,7 +99,7 @@ fn old_to_core_keeps_each_original_once_with_its_outcome_and_the_core_verifies_i
     );
     assert_eq!(originals["o-tg1"]["phase"]["phase"], "answered");
     assert_eq!(originals["o-tg2"]["phase"]["phase"], "queued");
-    assert_eq!(originals["o-tg2"]["text"], "waiting");
+    assert_eq!(originals["o-tg2"]["text"], carried_human("waiting"));
     assert_eq!(
         core_bundle.docs["goal"]["100:7"]["objective"],
         "Keep the report current"
@@ -223,9 +231,10 @@ fn everything_the_contract_names_is_carried_both_ways() {
     assert_eq!(o["o-web-w1"]["surface"], "web");
     assert_eq!(o["o-web-w1"]["attachments"][0]["digest"], "sha256:aa");
     assert_eq!(o["o-web-w2"]["kind"]["kind"], "voice_transcript");
-    assert_eq!(o["o-web-w2"]["text"], "the transcript");
+    assert_eq!(o["o-web-w2"]["text"], carried_human("the transcript"));
     assert_eq!(
-        o["o-tg2"]["text"], "spoken words",
+        o["o-tg2"]["text"],
+        carried_human("spoken words"),
         "a voice clip's attributed transcript"
     );
     assert_eq!(o["o-instr-in1"]["dedup"], "instruction:in1");
@@ -1539,4 +1548,66 @@ fn a_retained_human_message_is_answered_in_its_topic() {
     assert_eq!(o["o-instr-in-h"]["return_address"]["message"], "4242");
     assert_eq!(o["o-instr-in-x"]["return_address"]["surface"], "internal");
     assert_eq!(o["o-instr-in1"]["return_address"]["surface"], "internal");
+}
+
+/// An original carried to run in the new native session says at its head
+/// that it was carried and when it was written: the human's as not answered
+/// there, every other one to be checked before acting. One already answered
+/// is history and is left as it was.
+#[test]
+fn a_carried_original_says_it_is_old_and_when_it_was_written() {
+    let mut base = rich();
+    {
+        let rows = base["tables"]["interaction_instructions"]["rows"]
+            .as_array_mut()
+            .unwrap();
+        let doc = json!({"text": "are you there?", "origin": {"chat_id": 100, "thread_id": 7, "message_id": 4242}});
+        rows.push(json!([
+            "in-h",
+            "s-h",
+            1,
+            rows.len() + 1,
+            "retained_unsent",
+            doc.to_string(),
+            "i"
+        ]));
+    }
+    let r = base["tables"]["engine_flag_returns"]["rows"]
+        .as_array_mut()
+        .unwrap();
+    r.push(json!([
+        "ret:old",
+        100,
+        7,
+        1,
+        "the result you asked for",
+        "retained",
+        "2026-12-20T10:15:00.5+00:00"
+    ]));
+    stamp(&mut base);
+    let core_bundle = old_to_core(&base, &target()).unwrap();
+    let o = &core_bundle.docs["original"];
+    let human = o["o-instr-in-h"]["text"].as_str().unwrap();
+    assert!(
+        human.starts_with("[Carried over from the old engine: written ")
+            && human
+                .contains("before this session began, and not answered there.]\n\nare you there?"),
+        "{human}"
+    );
+    assert_eq!(
+        o["o-ret-ret-old"]["text"],
+        "[Carried over from the old engine: written on 2026-12-20 10:15 UTC, before this session began. It may no longer apply: verify it still applies before acting on it.]\n\nthe result you asked for"
+    );
+    for (id, doc) in o {
+        let settled = doc["phase"] == "answered" || doc["phase"]["phase"] == "answered";
+        if settled {
+            assert!(
+                !doc["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("[Carried"),
+                "{id} is history"
+            );
+        }
+    }
 }

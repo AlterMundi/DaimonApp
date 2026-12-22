@@ -77,6 +77,20 @@ the bridge's latest turns, so the first turn of the moved conversation, also
 one the import carried queued, starts from it. `conversation.seed_file` is
 not used for a moved conversation: the import binds its session.
 
+An original carried to run (queued, or kept unsent) begins with a head that
+says it was carried and when it was written (the old store's time, in UTC):
+the human's own as "not answered there", every other one (a result, another
+topic's request, a late packet) as "It may no longer apply: verify it still
+applies before acting on it". The human's goes first, as every human
+original does (`first_class`). A move back (R3) takes the head off again.
+
+No conversation with a goal moves, in any status (Nicolás, 2026-12-22: "No
+mudemos sesiones con objetivos"): the held start refuses to import a bundle
+whose contract lists a Gateway goal, a native goal the adapter read with a
+status other than none, or a native goal that was not read. The handover
+stays begun until the operator aborts it; the goal is cleared on the old
+engine (its text kept in the seed) and the move starts again.
+
 There is no way back (R3) from this entry: the migration is one-way
 (Nicolás, 2026-12-13). After the flip, recovery is a forward fix on the new
 core.

@@ -108,6 +108,49 @@ fn bare(digest: &str) -> &str {
     digest.strip_prefix("sha256:").unwrap_or(digest)
 }
 
+/// No conversation with a goal is moved (Nicolás, 2026-12-22: "No mudemos
+/// sesiones con objetivos"), whatever its status: a Gateway goal, a native
+/// goal the adapter read, or a native goal nobody read. The handover is not
+/// imported; the operator aborts it, clears the goal on the old engine and
+/// begins again.
+pub(crate) fn no_goal(m1: &serde_json::Value) -> Result<(), String> {
+    let goals = m1["contract"]["goals"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let found: Vec<String> = goals
+        .iter()
+        .filter_map(|g| {
+            match (
+                g["kind"].as_str(),
+                g["state"].as_str(),
+                g["status"].as_str(),
+            ) {
+                (Some("native"), Some("observed"), Some("none")) => None,
+                (Some("native"), Some("unknown"), _) => Some(format!(
+                    "the native goal of session {} was not read (export with --native-goals)",
+                    g["native_session"].as_str().unwrap_or("?")
+                )),
+                (kind, _, status) => Some(format!(
+                    "a {} goal ({})",
+                    kind.unwrap_or("?"),
+                    status.unwrap_or("status not recorded")
+                )),
+            }
+        })
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "not moved: {}. No conversation with a goal moves, in any status: abort this handover \
+         (daimon-engine-flag STORE abort ID REASON), clear the goal on the old engine (/goal clear \
+         in the topic, or the owner's goal clear), keep its text in the continuity seed, export \
+         again with --native-goals and begin a new handover",
+        found.join("; ")
+    ))
+}
+
 /// The bundle a held start imports for `h`: the translation kept from an
 /// earlier pass, or the old engine's M1 bundle translated now. The M1
 /// bundle must be the one the flag recorded at `exported` (its digest), and
@@ -149,6 +192,7 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
             source.bundle.display()
         ));
     }
+    no_goal(&m1)?;
     let target = Target {
         conversation: config.conversation.id.clone(),
         harness: config.conversation.harness.clone(),
@@ -501,6 +545,27 @@ mod tests {
     /// The operator's prepared seed goes first in the one seeded session,
     /// with the bridge's after it, and the bundle stays intact; a bundle
     /// with no seeded session, or more than one, is refused.
+    #[test]
+    fn a_conversation_with_a_goal_is_not_moved() {
+        use serde_json::json;
+        let none = json!({"contract": {"goals": [{"kind": "native", "state": "observed", "status": "none", "native_session": "n"}]}});
+        assert!(no_goal(&none).is_ok());
+        assert!(no_goal(&json!({"contract": {"goals": []}})).is_ok());
+        for goals in [
+            json!([{"kind": "gateway", "state": "observed", "status": "paused"}]),
+            json!([{"kind": "native", "state": "observed", "status": "active", "native_session": "n"}]),
+            json!([{"kind": "native", "state": "unknown", "native_session": "n"}]),
+        ] {
+            let refused = no_goal(&json!({"contract": {"goals": goals}}))
+                .err()
+                .unwrap_or_default();
+            assert!(
+                refused.starts_with("not moved: ") && refused.contains("clear the goal"),
+                "{refused}"
+            );
+        }
+    }
+
     #[test]
     fn a_prepared_seed_goes_first_in_the_seeded_session() {
         let r = rig("seed");

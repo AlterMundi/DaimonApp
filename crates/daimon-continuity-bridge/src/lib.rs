@@ -205,6 +205,66 @@ fn rfc3339_millis(s: &str) -> Option<i64> {
     Some((((days * 24 + h) * 60 + mi - offset) * 60 + se) * 1000 + ms)
 }
 
+/// A Unix time in milliseconds as `YYYY-MM-DD HH:MM UTC` (H. Hinnant's civil
+/// date from days); None for 0, the old store's "not recorded".
+fn utc_minute(ms: u64) -> Option<String> {
+    if ms == 0 {
+        return None;
+    }
+    let secs = i64::try_from(ms / 1000).ok()?;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    Some(format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60
+    ))
+}
+
+/// An original carried to run in the new native session (queued, or kept
+/// unsent and retried) says so at its head, with when it was written: the
+/// session is new and seeded, and it must not take a request of days ago as
+/// one of now. The human's own message is said to be carried and not
+/// answered; every other one is to be checked before it is acted on. The
+/// core already puts the human's first (`first_class`).
+fn mark_carried(o: &mut Original, written_ms: u64) {
+    if !matches!(o.phase, Phase::Queued | Phase::RetainedUnsent { .. }) {
+        return;
+    }
+    let when = utc_minute(written_ms).map_or_else(
+        || "at a time the old engine did not record".to_string(),
+        |t| format!("on {t}"),
+    );
+    let note = if o.author.is_human() {
+        format!("{CARRIED}written {when}, before this session began, and not answered there.]")
+    } else {
+        format!(
+            "{CARRIED}written {when}, before this session began. It may no longer apply: verify it still applies before acting on it.]"
+        )
+    };
+    o.text = format!("{note}\n\n{}", o.text);
+}
+
+/// The head `mark_carried` gave an original.
+const CARRIED: &str = "[Carried over from the old engine: ";
+
+/// An original's text as the old engine wrote it: without the head of
+/// `mark_carried`, so a move back (R3) leaves the old store's text as it was.
+fn uncarried(text: &Value) -> Value {
+    text.as_str()
+        .filter(|t| t.starts_with(CARRIED))
+        .and_then(|t| t.split_once("]\n\n"))
+        .map_or_else(|| text.clone(), |(_, rest)| Value::from(rest))
+}
+
 /// Old-engine stop operations that no longer hold their topics.
 const RELEASED: [&str; 4] = ["resumed", "resumed_with_failures", "released", "superseded"];
 
@@ -489,45 +549,42 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             Audience::Everyone
         };
         let id = OriginalId::new(format!("o-tg{update}"));
-        put(
-            &mut docs,
-            "original",
-            &id.0,
-            &Original {
-                id: id.clone(),
-                conversation: conv.clone(),
-                author: Author::Human {
-                    id: HumanId::new(
-                        m["from"]["id"]
-                            .as_i64()
-                            .map_or_else(|| human.clone(), |i| i.to_string()),
-                    ),
-                },
-                surface: Surface::Telegram,
-                kind,
-                text: body,
-                attachments: Vec::new(),
-                return_address: ReturnAddress {
-                    surface: Surface::Telegram,
-                    conversation: format!("{chat}:{thread}"),
-                    message: m["message_id"].as_i64().map(|i| i.to_string()),
-                },
-                audience: audience.clone(),
-                receipts: receipts.clone(),
-                obligation: Some(Obligation {
-                    owner: conv.clone(),
-                    state,
-                }),
-                refers_to: None,
-                consultation: None,
-                phase,
-                attempts: Vec::new(),
-                declined_by: Vec::new(),
-                wake: daimon_core::model::WakeClass::Evidence,
-                dedup: Some(format!("tg:{update}")),
-                envelope: Some(SurfaceEnvelope::telegram(&payload)),
+        let mut o = Original {
+            id: id.clone(),
+            conversation: conv.clone(),
+            author: Author::Human {
+                id: HumanId::new(
+                    m["from"]["id"]
+                        .as_i64()
+                        .map_or_else(|| human.clone(), |i| i.to_string()),
+                ),
             },
-        )?;
+            surface: Surface::Telegram,
+            kind,
+            text: body,
+            attachments: Vec::new(),
+            return_address: ReturnAddress {
+                surface: Surface::Telegram,
+                conversation: format!("{chat}:{thread}"),
+                message: m["message_id"].as_i64().map(|i| i.to_string()),
+            },
+            audience: audience.clone(),
+            receipts: receipts.clone(),
+            obligation: Some(Obligation {
+                owner: conv.clone(),
+                state,
+            }),
+            refers_to: None,
+            consultation: None,
+            phase,
+            attempts: Vec::new(),
+            declined_by: Vec::new(),
+            wake: daimon_core::model::WakeClass::Evidence,
+            dedup: Some(format!("tg:{update}")),
+            envelope: Some(SurfaceEnvelope::telegram(&payload)),
+        };
+        mark_carried(&mut o, receipts.reception.0);
+        put(&mut docs, "original", &id.0, &o)?;
     }
     let address = format!("{chat}:{thread}");
     carry_more(m1, &conv, &address, &human, &mut docs)?;
@@ -822,7 +879,7 @@ fn answer_turn(
     });
     // The words as written; who wrote them is kept apart, by the
     // instruction bound to this turn and its authorship (review r7).
-    let prompt = o["text"].clone();
+    let prompt = uncarried(&o["text"]);
     let turn = obj(
         &json!({"id": format!("core:{id}"), "session_id": session, "from_user_id": human,
         "prompt": prompt, "review_json": "null", "status": "completed", "assistant_text": answer,
@@ -1326,6 +1383,11 @@ fn carry_more(
             ),
             format!("web:{id}"),
         )?;
+        let mut o = o;
+        mark_carried(
+            &mut o,
+            millis(doc.get("created_at").or_else(|| input.get("created_at"))),
+        );
         put(docs, "original", &o.id.0.clone(), &o)?;
     }
     for i in table_rows(m1, "interaction_instructions") {
@@ -1344,6 +1406,16 @@ fn carry_more(
             .into_iter()
             .find(|r| text(r.get("target_instruction")) == id);
         // One with neither is the human's (crosscheck 7e: never a session's).
+        let sources = table_rows(m1, "interaction_sources");
+        let written = request.as_ref().map_or_else(
+            || {
+                sources
+                    .iter()
+                    .find(|src| text(src.get("id")) == text(i.get("input_id")))
+                    .map_or(0, |src| millis(src.get("created_at")))
+            },
+            |r| millis(r.get("requested_at")),
+        );
         let name = match request {
             Some(r) => Some(format!(
                 "session_request {} from {}:{}",
@@ -1403,6 +1475,8 @@ fn carry_more(
             instruction_outcome(&i),
             event.map_or_else(|| format!("instruction:{id}"), |e| format!("event:{e}")),
         )?;
+        let mut o = o;
+        mark_carried(&mut o, written);
         put(docs, "original", &o.id.0.clone(), &o)?;
     }
     // A module's return keeps its producer, id, phase and receipts as the
@@ -1470,6 +1544,7 @@ fn carry_more(
             o.receipts = serde_json::from_value(parsed(m.get("receipts")))?;
             o.obligation = serde_json::from_value(parsed(m.get("obligation")))?;
         }
+        mark_carried(&mut o, millis(r.get("updated_at")));
         put(docs, "original", &o.id.0.clone(), &o)?;
     }
     for g in table_rows(m1, "general_deliveries") {
@@ -1488,6 +1563,8 @@ fn carry_more(
             outcome(g.get("phase").and_then(Value::as_str).unwrap_or_default()),
             format!("general:{id}"),
         )?;
+        let mut o = o;
+        mark_carried(&mut o, millis(g.get("created_at")));
         put(docs, "original", &o.id.0.clone(), &o)?;
     }
     for c in table_rows(m1, "arbiter_consultations") {
@@ -1752,7 +1829,8 @@ fn carry_back(
                 Back::Held => "stop_held",
                 Back::Carry => "retained",
             };
-            let doc = json!({"binding": "core-m4", "id": id, "text": o["text"]}).to_string();
+            let doc =
+                json!({"binding": "core-m4", "id": id, "text": uncarried(&o["text"])}).to_string();
             let mut row = inputs.get(id).cloned().unwrap_or_else(|| {
                 obj(
                     &json!({"id": id, "human_id": human, "session_id": session, "native_thread": "",
@@ -1770,7 +1848,7 @@ fn carry_back(
             }
             if status == "retained" {
                 let doc = parsed(row.get("doc"));
-                let submit = json!({"binding": doc.get("binding").cloned().unwrap_or(json!("core-m4")), "id": id, "text": o["text"]});
+                let submit = json!({"binding": doc.get("binding").cloned().unwrap_or(json!("core-m4")), "id": id, "text": uncarried(&o["text"])});
                 carry_web.push(json!({"id": id, "submit": submit.to_string()}));
             }
         } else if let Some(id) = dedup.strip_prefix("instruction:") {
@@ -1806,7 +1884,7 @@ fn carry_back(
             let back = back.unwrap_or("retained_unsent");
             cross.push(json!({"event": event, "request": event.split(':').next(),
                 "completed": event.split(':').nth(1) == Some("completed"), "executor": o["author"]["name"],
-                "text": o["text"], "phase": back, "turn": turn}));
+                "text": uncarried(&o["text"]), "phase": back, "turn": turn}));
             if back == "retained_unsent" {
                 carry_instructions.push(json!(format!("cross:{event}")));
             }
@@ -1818,7 +1896,7 @@ fn carry_back(
             let state = ["submitted", "retained"][usize::from(retained)];
             let row = obj(
                 &json!({"dedup": dedup, "chat_id": chat, "thread_id": thread,
-                "human_id": human, "text": o["text"], "phase": state, "updated_at": old_time(now)}),
+                "human_id": human, "text": uncarried(&o["text"]), "phase": state, "updated_at": old_time(now)}),
             );
             if bundle["tables"]["engine_flag_returns"].is_null() {
                 bundle["tables"]["engine_flag_returns"] = json!({
