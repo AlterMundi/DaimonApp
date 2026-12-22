@@ -60,6 +60,22 @@ impl Core {
         self.links.entry(session.clone()).or_default().unended = Some((process, now));
     }
 
+    /// The end of a worker nobody was to be told of (it was ended for a
+    /// handover) is seen after all: the session has no worker any more. True
+    /// when one is wanted since ([`Core::release_handover`]), and the host then
+    /// says so by [`Core::on_adapter_exit`].
+    pub fn on_adapter_end_seen(&mut self, session: &SessionId, process: u32) -> bool {
+        let ended = |l: &&super::Link| l.unended.is_some_and(|(p, _)| p == process);
+        let Some(link) = self.links.get(session).filter(ended) else {
+            return false;
+        };
+        let wanted = link.ending.is_some();
+        if !wanted {
+            self.links.remove(session);
+        }
+        wanted
+    }
+
     #[allow(clippy::too_many_lines)]
     fn adapter_event(&mut self, sid: &SessionId, event: AdapterEvent) {
         let Some(session) = self.state.sessions.get(sid).cloned() else {
