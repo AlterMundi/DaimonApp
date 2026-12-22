@@ -886,8 +886,19 @@ add-text --help` and `update --help` first and refuses every write with
 entry only after its `dmk` reader runs such a release; the reader's per-harness
 binding does not depend on it and can be deployed alone.
 
-Every write carries `source_instance` = the binding's `body_ref` and
-`source_version` = `daimonapp-dmk-curate-mcp/1`, whatever the model sends;
+Every write carries `source_instance` = the body's label and `source_version` =
+`daimonapp-dmk-curate-mcp/1`, whatever the model sends. The label follows the
+same invariant as the DMK session harvest: `<being>.<harness>@<host>`
+(`compaii.claude@itaca`, daimon-matrix `docs/embodiment-labels.md`). `being`
+is the owner labels registry's name (`--labels`, `dm.labels.registry/v1`,
+owner-only, outside every repository) for the `being_ref` of the binding of
+the pool written; harness and host come from that binding's `body_ref`. The
+server reads both at every start, so the label always follows the custody a
+`select` set, of this being or another. Nothing on the command line names the
+being. A binding whose being the registry does not name starts no server, and
+`select` refuses it before changing the list (it reads the writer's options
+with the writer's own parser). The label is the form CompAII's DMK records
+already use for body-attributed experience;
 the model may add `subject`, `mode`, `reported_at`, `date_precision`,
 `evidence` and `correction_of`, and a correction keeps the record's earlier
 provenance. Writes go to the binding's one pool (`--pool NAME` when it has
@@ -908,6 +919,7 @@ binding, changes nothing:
 ```sh
 python3 -I -B scripts/core/topic_dmk.py curate --list $ST/mcp-servers.json \
   --script /srv/development/debian/releases/daimon-core/current/scripts/dmk_curate_mcp.py \
+  --labels /home/debian/.local/state/daimon-matrix/labels/registry.json \
   --backup .before-dmk-curation-$(date -u +%Y%m%d)
 ```
 

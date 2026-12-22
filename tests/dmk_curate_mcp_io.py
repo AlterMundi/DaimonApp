@@ -53,6 +53,11 @@ STAND_IN = textwrap.dedent('''
         u.add_argument(f)
     u.add_argument('--importance', type=float); u.add_argument('--event-ts', type=int)
     x = p.parse_args()
+    # DMK's native metadata fields (native_records.SOURCE_FIELDS).
+    if x.metadata_json and set(json.loads(x.metadata_json)) - {
+            'source_instance', 'source_event_id', 'source_version', 'source_uri', 'subject', 'actor', 'mode',
+            'reported_at', 'event_end_ts', 'date_precision', 'evidence', 'correction_of', 'selection_version'}:
+        sys.exit('ValueError: unsupported native source metadata')
     with open(db + '.argv', 'a') as log:
         log.write(json.dumps(sys.argv[1:]) + '\\n')
     con.execute('BEGIN IMMEDIATE')
@@ -125,8 +130,9 @@ def native_conditions(python, memoryctl, env):
 class Server:
     """One MCP server process kept open, to interleave calls with others."""
 
-    def __init__(self, memoryctl, binding, env):
-        self.proc = subprocess.Popen([PYTHON, '-B', str(SERVER), '--memoryctl', memoryctl, '--binding', str(binding)],
+    def __init__(self, memoryctl, binding, env, labels):
+        self.proc = subprocess.Popen([PYTHON, '-B', str(SERVER), '--memoryctl', memoryctl, '--binding', str(binding),
+                                      '--labels', str(labels)],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True, env=env)
         self.next = 1
@@ -172,27 +178,35 @@ class Curation(unittest.TestCase):
         self.native = native_conditions(PYTHON, self.memoryctl, env)
         self.env = {k: v for k, v in env.items() if k != 'HMK_DB_PATH'}
         self.binding = self.write_binding('codex:host:being')
+        self.labels = self.write_labels({'being': 'compaii', 'dm:being:v1:beta': 'beta'})
         name = self._testMethodName
         if not self.native and not name.startswith(('test_without_native', 'test_tools_are', 'test_invalid',
-                                                     'test_binding_must')):
+                                                     'test_binding_must', 'test_another_being')):
             self.skipTest('this DMK runtime has no create-if-absent or UID-conditional update')
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def write_binding(self, body, mode=0o600, name='binding.json', pools=None):
+    def write_labels(self, beings, mode=0o600, name='labels.json'):
         path = self.root / name
-        path.write_text(json.dumps({'schema': 'hmk.deep-recall.binding/v1', 'being_ref': 'being', 'body_ref': body,
+        path.write_text(json.dumps({'schema': 'dm.labels.registry/v1', 'beings': beings}))
+        path.chmod(mode)
+        return path
+
+    def write_binding(self, body, mode=0o600, name='binding.json', pools=None, being='being'):
+        path = self.root / name
+        path.write_text(json.dumps({'schema': 'hmk.deep-recall.binding/v1', 'being_ref': being, 'body_ref': body,
                                     'pools': pools or [{'name': 'main', 'database': str(self.db)}]}))
         path.chmod(mode)
         return path
 
-    def serve(self, *calls, binding=None, extra=()):
+    def serve(self, *calls, binding=None, extra=None):
         lines = [json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}})]
         lines += [json.dumps({'jsonrpc': '2.0', 'id': i, 'method': 'tools/call',
                               'params': {'name': n, 'arguments': a}}) for i, (n, a) in enumerate(calls, 2)]
         out = subprocess.run([PYTHON, '-B', str(SERVER), '--memoryctl', self.memoryctl,
-                              '--binding', str(binding or self.binding), *extra],
+                              '--binding', str(binding or self.binding),
+                              *(('--labels', str(self.labels)) if extra is None else extra)],
                              input='\n'.join(lines) + '\n', capture_output=True, text=True, env=self.env, timeout=120)
         return out, [json.loads(line) for line in out.stdout.splitlines()][1:]
 
@@ -208,7 +222,8 @@ class Curation(unittest.TestCase):
             con.close()
 
     def test_tools_are_writes_and_not_destructive(self):
-        out = subprocess.run([PYTHON, '-B', str(SERVER), '--memoryctl', self.memoryctl, '--binding', str(self.binding)],
+        out = subprocess.run([PYTHON, '-B', str(SERVER), '--memoryctl', self.memoryctl, '--binding', str(self.binding),
+                              '--labels', str(self.labels)],
                              input=json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}) + '\n',
                              capture_output=True, text=True, env=self.env, timeout=30)
         tools = {t['name']: t for t in json.loads(out.stdout)['result']['tools']}
@@ -231,13 +246,67 @@ class Curation(unittest.TestCase):
         self.assertEqual((answer['body_ref'], answer['revision'], answer['shelf']), ('codex:host:being', 1, 'library'))
         [(title, revision, meta, uid)] = self.rows()
         meta = json.loads(meta)
-        self.assertEqual(meta['source_instance'], 'codex:host:being', 'the model cannot choose the body')
+        self.assertEqual(meta['source_instance'], 'compaii.codex@host', 'the model cannot choose the body')
+        self.assertEqual(answer['source_instance'], 'compaii.codex@host')
         self.assertEqual((meta['mode'], meta['subject']), ('reported', 'project'))
         self.assertEqual(uid, answer['record_uid'])
         error, text = self.result(again)
         self.assertTrue(error)
         self.assertIn('already on the shelf', text)
         self.assertEqual([(t, r, u) for t, r, _, u in self.rows()], [(title, 1, uid)], 'revision 1 is intact')
+
+    def test_the_label_is_the_binding_being_and_body_whatever_the_model_asks(self):
+        """The #138/#1874 r3 invariant: <registry name of the binding's being>.<harness>@<host>."""
+        _, [added] = self.serve(
+            ('dmk_remember', {'shelf': 'library', 'title': 'Labelled', 'text': 'Written by a labelled body.',
+                              'source_instance': 'compaii.claude@elsewhere'}))
+        error, text = self.result(added)
+        self.assertFalse(error, text)
+        answer = json.loads(text)
+        self.assertEqual((answer['source_instance'], answer['body_ref']), ('compaii.codex@host', 'codex:host:being'))
+        [(_, _, meta, uid)] = self.rows()
+        self.assertEqual(json.loads(meta)['source_instance'], 'compaii.codex@host', 'the model cannot choose the body')
+        # A correction by another body of the being names that body.
+        _, [fixed] = self.serve(('dmk_correct', {'record_uid': uid, 'expected_revision': 1, 'text': 'Corrected.'}),
+                                binding=self.write_binding('antigravity:host:being', name='agy.json'))
+        self.assertFalse(self.result(fixed)[0], self.result(fixed)[1])
+        self.assertEqual(json.loads(self.rows()[0][2])['source_instance'], 'compaii.antigravity@host')
+
+    def test_another_being_s_binding_is_labelled_with_that_being_or_starts_no_server(self):
+        """SabioAstra #1874 r2: `--being-name=alpha` carried Alpha's label into Beta's pool. No
+        command-line name exists now: the label comes from the binding of the pool written."""
+        beta = self.write_binding('codex:host:beta', name='beta.json', being='dm:being:v1:beta',
+                                  pools=[{'name': 'main', 'database': str(self.db)}])
+        _, [added] = self.serve(('dmk_remember', {'shelf': 'library', 'title': 'Beta', 'text': 'By Beta.'}),
+                                binding=beta)
+        error, text = self.result(added)
+        self.assertFalse(error, text)
+        self.assertEqual(json.loads(text)['source_instance'], 'beta.codex@host')
+        self.assertEqual(json.loads(self.rows()[0][2])['source_instance'], 'beta.codex@host')
+        before = self.rows()
+        gamma = self.write_binding('codex:host:gamma', name='gamma.json', being='dm:being:v1:gamma')
+        cases = [
+            (gamma, ('--labels', str(self.labels))),                                   # the registry names no gamma
+            (beta, ('--labels', str(self.labels), '--being-name', 'compaii')),          # old option, two tokens
+            (beta, ('--labels', str(self.labels), '--being-name=compaii')),             # old option, one token
+            (beta, ('--labels', str(self.write_labels({'dm:being:v1:beta': 'beta'}, mode=0o666, name='shared.json')))),
+            (beta, ('--labels', str(self.write_labels({'being': 'x', 'dm:being:v1:beta': 'x'}, name='dup.json')))),
+            (beta, ()),                                                                # no registry at all
+            (self.write_binding('opaque-body', name='opaque.json'), ('--labels', str(self.labels))),
+        ]
+        for binding, extra in cases:
+            out, replies = self.serve(('dmk_remember', {'shelf': 'library', 'title': 'x', 'text': 'y'}),
+                                      binding=binding, extra=extra)
+            self.assertNotEqual(out.returncode, 0, extra)
+            self.assertEqual(replies, [], extra)
+        self.assertEqual(self.rows(), before)
+
+    def has_chapters(self):
+        con = sqlite3.connect(self.db)
+        try:
+            return con.execute("SELECT 1 FROM sqlite_master WHERE name='chapters'").fetchone() is not None
+        finally:
+            con.close()
 
     def test_correct_needs_the_revision_read_and_keeps_provenance(self):
         _, [added] = self.serve(('dmk_remember', {'shelf': 'episodes', 'title': 'A day', 'text': 'It rained.',
@@ -255,7 +324,7 @@ class Curation(unittest.TestCase):
         [(_, revision, meta, _)] = self.rows()
         meta = json.loads(meta)
         self.assertEqual(revision, 2)
-        self.assertEqual(meta['source_instance'], 'antigravity:host:being', 'the correcting body')
+        self.assertEqual(meta['source_instance'], 'compaii.antigravity@host', 'the correcting body')
         self.assertEqual(meta['mode'], 'observed', 'earlier provenance is kept')
         self.assertEqual(json.loads(text)['record_uid'], uid)
         for reply, reason in ((stale, 'revision conflict'), (empty, 'nothing to correct'), (unknown, 'no single record')):
@@ -297,7 +366,7 @@ class Curation(unittest.TestCase):
         pool, create the same title while DMK's writer lock is held; released
         together, one commits revision 1 and the other is a conflict."""
         claude = self.write_binding('claude:host:being', name='claude.json')
-        servers = [Server(self.memoryctl, b, self.env) for b in (self.binding, claude)]
+        servers = [Server(self.memoryctl, b, self.env, self.labels) for b in (self.binding, claude)]
         try:
             for s in servers:  # the runtime check happens before the race
                 s.call('dmk_remember', {'shelf': 'library'})
@@ -320,13 +389,13 @@ class Curation(unittest.TestCase):
         [(title, revision, meta, uid)] = self.rows()
         self.assertEqual((title, revision, uid), ('Same title', 1, done[0]['record_uid']))
         self.assertEqual(done[0]['revision'], 1)
-        self.assertEqual(json.loads(meta)['source_instance'], done[0]['body_ref'])
+        self.assertEqual(json.loads(meta)['source_instance'], done[0]['source_instance'])
 
     def test_correction_racing_maintenance_that_reuses_the_row_id_changes_nothing(self):
         """The reviewed interleaving: the correction has read First, native
         maintenance holds the writer lock, removes First and adds Second on the
         same row id; the correction then reaches DMK and is a conflict."""
-        server = Server(self.memoryctl, self.binding, self.env)
+        server = Server(self.memoryctl, self.binding, self.env, self.labels)
         try:
             server.call('dmk_remember', {'shelf': 'library', 'title': 'First', 'text': 'First text.'})
             error, text = server.read()
@@ -381,11 +450,12 @@ class Curation(unittest.TestCase):
         shared = self.write_binding('codex:host:being', mode=0o666, name='shared.json')
         two = self.write_binding('codex:host:being', name='two.json', pools=[
             {'name': 'main', 'database': str(self.db)}, {'name': 'other', 'database': str(self.root / 'o.db')}])
-        for binding, extra in ((shared, ()), (two, ())):
-            out, replies = self.serve(binding=binding, extra=extra)
+        for binding, reason in ((shared, 'not writable by others'), (two, 'name the one pool')):
+            out, replies = self.serve(binding=binding)
             self.assertNotEqual(out.returncode, 0)
+            self.assertIn(reason, out.stderr)
             self.assertEqual(replies, [])
-        out, _ = self.serve(binding=two, extra=('--pool', 'main'))
+        out, _ = self.serve(binding=two, extra=('--pool', 'main', '--labels', str(self.labels)))
         self.assertEqual(out.returncode, 0, out.stderr)
 
 
