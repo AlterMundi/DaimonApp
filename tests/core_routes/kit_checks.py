@@ -1137,13 +1137,14 @@ def k10():
 
 
 def entry_health(root, cmd, field):
-    """The health of an entry once its adapter reported `field`."""
+    """The health of an entry once its adapter reported `field` and its harness's
+    process, which it records after the reports, when it owns the session."""
     subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), str(root / 'flag.sqlite'), 'assign', '100:8', 'new'],
                    check=True, stdout=subprocess.DEVNULL)
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         end, health = time.time() + 30, {}
-        while not isinstance(health.get(field), dict) and time.time() < end:
+        while not (isinstance(health.get(field), dict) and health['processes']) and time.time() < end:
             time.sleep(0.1)
             if (root / 'ready.json').exists() and (root / 'ready.json').read_text().endswith('\n'):
                 url = 'http://' + json.loads((root / 'ready.json').read_text())['status'] + '/v1/health'
