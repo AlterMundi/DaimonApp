@@ -6238,7 +6238,7 @@ mod tests {
         let (_, helper, _) = ask("c-2", &of_human);
         let author = store.interaction_author(&helper.id, 100).unwrap().unwrap();
         assert!(author.get("asked_by").is_none(), "{author}");
-        assert_eq!(author["human_parent"]["channel"], "telegram");
+        assert_eq!(author["human_parent"]["channel"], "telegram:1");
         assert_eq!(author["session"], json!(born));
 
         // How it stands, and a Stop of the old engine's topics.
