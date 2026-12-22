@@ -31,6 +31,7 @@ import gzip
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -1165,7 +1166,10 @@ def cross_request(row):
                 again = x.root / 'again.json.gz'
                 export_old(x.j.root / 'state.sqlite', x.beta, again)
                 seeds = [s.get('seed') or '' for s in cli(BRIDGE, 'to-core', again, x.beta, 'reference', 'b', 'e')['docs']['session'].values()]
-                assert any(f'session_request from {x.alpha}: {text}' in s for s in seeds), seeds
+                # The seed reads the original's one label (SabioFable's
+                # ruling on #1883): the request and the session that asked.
+                said = re.compile(rf'session_request \S+ from {re.escape(x.alpha)}: {re.escape(text)}')
+                assert any(said.search(s) for s in seeds), seeds
         before = (x.request_row(request), x.old_returns(request), len(x.events(request)))
         x.restart_old()
         assert (x.request_row(request), x.old_returns(request), len(x.events(request))) == before, 'changed after a restart'
