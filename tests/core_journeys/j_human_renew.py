@@ -12,6 +12,13 @@ R2. /renew later is answered as unavailable (postponing belongs to the
 R3. once the conversation is at rest, /renew REASON opens a new native
     session at a new revision, the human is told with the reason, and the
     next message is served there, never in the archived session.
+R4. the human goes first (review of #1877): an active goal carried by the
+    renewal is not continued ahead of a voice message journaled after the
+    /renew and still being written down; that voice is the new session's
+    first work.
+R5. a Stop journaled after the renewal, with that voice still pending,
+    wins: no continuation is committed for the carried goal, which stays
+    paused, and the renewal is answered once.
 
 usage: j_human_renew.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -20,6 +27,7 @@ import contextlib
 import json
 import pathlib
 import tempfile
+import time
 
 from harness import FakeBot, run
 from j_direct import Node, flag_cli
@@ -114,5 +122,55 @@ def human_renews():
         assert last and last[-1]['session'] == renewed['session'], last[-1:]
 
 
+def topic(x):
+    return x.observe()['conversations'][0]
+
+
+def on(x, session):
+    return sorted((t for t in x.observe()['turns'] if t['session'] == session and t['state'] != 'withdrawn'),
+                  key=lambda t: (t['started_at'], t['id']))
+
+
+def renewed_with_a_voice_pending(x):
+    """An active goal whose old hook would ask only much later; /renew, then
+    a voice message the entry is still writing down once it renewed."""
+    x.say('Go [fixture:goal=Keep going,hook_delay=600000]')
+    wait('the goal', lambda: (x.observe()['goals'] or [{}])[0].get('status') == 'active')
+    wait('the first answer', lambda: x.texts('said "Go"'))
+    first = topic(x)
+    x.say('/renew', control={'command': '/renew', 'args': ''})
+    x.send('v1', b'what I said meanwhile|4')
+    wait('the renewal', lambda: topic(x)['session'] != first['session'])
+    wait('the transcriber', x.asked)
+    wait('the new session open', lambda: topic(x)['session_state'] == 'open')
+    return topic(x)
+
+
+def human_goes_first():
+    from j_files_in import In
+    with In() as x:
+        new = renewed_with_a_voice_pending(x)
+        time.sleep(1.5)
+        assert not on(x, new['session']), on(x, new['session'])
+        wait('the voice answered', lambda: x.texts('what I said meanwhile'), 30)
+        turns = wait('work in the new session', lambda: on(x, new['session']))
+        assert not turns[0]['continuation'] and turns[0]['originals'], turns
+
+
+def stop_goes_first():
+    from j_files_in import In
+    with In() as x:
+        new = renewed_with_a_voice_pending(x)
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        wait('the stop confirmed', lambda: topic(x)['stop_state'] == 'stopped', 30)
+        time.sleep(1.5)
+        assert x.observe()['goals'][0]['status'] == 'paused', x.observe()['goals']
+        assert not [t for t in x.observe()['turns'] if t['continuation'] and t['session'] == new['session']], \
+            on(x, new['session'])
+        assert len(x.texts('Session renewed')) == 1, x.texts('Session renewed')
+
+
 if __name__ == '__main__':
-    run([('R0-R3 the paired human renews the native session at rest, answered where asked', human_renews)])
+    run([('R0-R3 the paired human renews the native session at rest, answered where asked', human_renews),
+         ('R4 a voice still being written down after /renew goes before the carried goal', human_goes_first),
+         ('R5 a Stop after /renew, with that voice pending, leaves the carried goal paused', stop_goes_first)])
