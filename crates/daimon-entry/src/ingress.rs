@@ -569,6 +569,10 @@ fn heartbeat(config: &Config, p: &Value, text: &str) -> Item {
     Item::Original(Box::new(batch))
 }
 
+/// The owner's sleep harvest (DMK session harvest): the module that asks a
+/// conversation what it learned, through the owner socket entry point.
+pub(crate) const HARVEST: &str = "harvest";
+
 /// A return or routed instruction for the conversation, journaled under
 /// `dedup` (the key of an attention return whose payload names none).
 fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item {
@@ -581,26 +585,37 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
     }
     let Some(instruction) = p["instruction"].as_str() else {
         // An attention return (alert, inbox, mailbox) or another module's,
-        // attributed to the module that names itself (the core's alerts,
-        // #1824). Each is its own: one whose payload names no key keeps the
-        // journal's, never a shared one that would make later ones copies.
+        // attributed to the module that names itself, from a closed list:
+        // the core's alerts (#1824), and the owner's sleep harvest, only
+        // through the owner's own write path (the owner socket entry point:
+        // the flag store is the owner's file). Each is its own: one whose
+        // payload names no key keeps the journal's, never a shared one that
+        // would make later ones copies.
         let dedup = p["dedup"].as_str().unwrap_or(dedup).into();
+        let module = match (p["module"].as_str(), entry) {
+            (Some("alerts"), _) => "alerts",
+            (Some(HARVEST), EntryPoint::OwnerSocket) => HARVEST,
+            _ => "return",
+        };
         let author = Author::Module {
-            name: match p["module"].as_str() {
-                Some("alerts") => "alerts",
-                _ => "return",
-            }
-            .into(),
+            name: module.into(),
         };
         // A journaled alert, mailbox or heartbeat return is routine
         // attention (#1823, design §9.3): it runs as its own turn, and never
         // lifts a goal's brake or ends a goal's wait. Another conversation's
         // or agent's return stays evidence a goal may wait for.
+        //
+        // A harvest question is routine too, and its answer is for the
+        // harvest alone: an internal return address (never a person's
+        // surface), so the core publishes nothing to anyone and runs it as
+        // its own turn; the harvest reads the answer from the core's record.
         let mut incoming = original(config, author, Surface::Internal, text, None, dedup);
-        if matches!(
-            entry,
-            EntryPoint::Alert | EntryPoint::Mailbox | EntryPoint::Heartbeat
-        ) {
+        if module == HARVEST
+            || matches!(
+                entry,
+                EntryPoint::Alert | EntryPoint::Mailbox | EntryPoint::Heartbeat
+            )
+        {
             incoming.wake = WakeClass::Routine;
         }
         return Item::Original(Box::new(incoming));
