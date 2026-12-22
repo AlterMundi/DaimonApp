@@ -1339,6 +1339,19 @@ mod tests {
             None,
             None,
         )?;
+        // Also the carrier of a late packet (as Wiggle's packet is): due for
+        // redelivery until the act closes it.
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO late_original_packets(id,human_id,session_id,instruction,originals,mode,created_at)
+             VALUES('p1',100,?1,?2,'[]','m','t')",
+            params![session, held.id],
+        )?;
+        assert!(
+            store
+                .late_packets_unsent(100)?
+                .iter()
+                .any(|(id, _)| *id == held.id)
+        );
         let (doc, phase): (String, String) = store.conn.lock().unwrap().query_row(
             "SELECT doc, phase FROM interaction_instructions WHERE id=?1",
             [&held.id],
@@ -1413,6 +1426,8 @@ mod tests {
             assert!(store.late_original_sessions(100, late())?.is_empty());
             assert!(store.late_originals(100, session, late())?.is_empty());
             assert!(!store.original_delivery_requeue_conversation(&held.id, 100)?);
+            assert!(store.late_packets_unsent(100)?.is_empty());
+            assert!(!store.late_packet_requeue(&held.id, 100)?);
             assert!(!store.interaction_recover(&held.id, 100, None)?);
             assert!(!store.interaction_recover_telegram_owner(&held.id, 100)?);
             assert!(!store.interaction_cancel_unsent(&held.id, 100)?);

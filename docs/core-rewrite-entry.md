@@ -97,7 +97,11 @@ late-packet path of the old Gateway leaves alone and its deserializer reads
 in `src/store/original_delivery.rs`). Inside its transaction every row must
 still have the exported state, session, chat and thread and document
 (SHA-256), with no exposure evidence, no running turn and no session request
-still requested; else nothing is closed. Anything else pending (another
+still requested; else nothing is closed. An original the old engine packed
+into a late packet is closed only together with that packet's instruction,
+of the same session, in the same act (the packet was never sent, so neither
+was the original; the old engine's own `retire-unsent` refuses such an
+original alone). Anything else pending (another
 table, a turn still queued, running or observing) is refused by name. Each
 act has an id and a 0600 record with every row's previous phase and
 document; `reopen STORE RECORD.json FLAG_STORE` restores exactly the rows

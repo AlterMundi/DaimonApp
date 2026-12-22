@@ -54,6 +54,8 @@ def old_store(path):
         CREATE TABLE turns(id INTEGER PRIMARY KEY, status TEXT NOT NULL);
         CREATE TABLE interaction_session_requests(id TEXT PRIMARY KEY, caller_chat INTEGER, caller_topic INTEGER,
             target_instruction TEXT, phase TEXT);
+        CREATE TABLE late_original_packets(id TEXT PRIMARY KEY, human_id INTEGER, session_id INTEGER,
+            instruction TEXT, originals TEXT, mode TEXT, created_at TEXT);
         INSERT INTO sessions VALUES(15,100,7),(16,100,8);
         INSERT INTO interaction_sources VALUES('sa',55),('sb',NULL),('sc',NULL);
         INSERT INTO interaction_instructions VALUES('a','sa',15,1,'retained_unsent','{DOC_A}','x');
@@ -152,6 +154,32 @@ def main():
             c.execute('DELETE FROM native_input_receipts')
             c.execute("UPDATE interaction_session_requests SET phase='withdrawn'")
             c.commit()
+        assert rows(c) == before
+
+        # An original the old engine packed into a late packet (b, itself
+        # unsent): closed only together with its packet's instruction.
+        c.execute("INSERT INTO late_original_packets VALUES('p1',1,15,'b','[\"a\"]','m','t')")
+        c.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.late_context',"
+                  "json('{\"packet\":\"p1\",\"instruction\":\"b\",\"state\":\"delivered_as_late_context\"}'))"
+                  " WHERE id='a'")
+        c.commit()
+        packed = c.execute("SELECT doc FROM interaction_instructions WHERE id='a'").fetchone()[0]
+        out = run('close', db, pending(d, item('a', packed), name='l.json'), rec(0), fl, ok=False)
+        assert 'is not closed by this act' in out['error'], out
+        out = run('close', db, pending(d, item('a', packed), item('b', DOC_B), name='l.json'), rec(0), fl, '--dry-run')
+        assert out['closed'] == 2, out
+        c.execute("UPDATE late_original_packets SET session_id=16")
+        c.commit()
+        out = run('close', db, pending(d, item('a', packed), item('b', DOC_B), name='l.json'), rec(0), fl, ok=False)
+        assert 'not of this session' in out['error'], out
+        c.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.late_context.state','other') WHERE id='a'")
+        c.commit()
+        other = c.execute("SELECT doc FROM interaction_instructions WHERE id='a'").fetchone()[0]
+        out = run('close', db, pending(d, item('a', other), item('b', DOC_B), name='l.json'), rec(0), fl, ok=False)
+        assert 'exposure evidence' in out['error'], out
+        c.execute('UPDATE interaction_instructions SET doc=? WHERE id=?', (DOC_A, 'a'))
+        c.execute('DELETE FROM late_original_packets')
+        c.commit()
         assert rows(c) == before
 
         # Only under a handover at rest, while the old engine owns it.

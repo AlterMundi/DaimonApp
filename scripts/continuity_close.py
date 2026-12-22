@@ -27,7 +27,10 @@ Exactly the same row. Inside the transaction each row must still be in the
 state the export saw, in the same session, of this conversation's chat and
 thread, with the same document (SHA-256), and never exposed (no native turn
 or receipt, no exposure evidence, no running turn, not the target of a
-session request still requested). One row that is not: the whole act is
+session request still requested). An original the old engine packed into a
+late packet (`late_context`, delivered as late context) is closed only
+together with that packet's instruction, of the same session, in the same
+act: the packet was never sent, so neither was the original. One row that is not: the whole act is
 refused ("export again").
 
 The act. Each act has an id (uuid4), written in every row it closes and in
@@ -113,15 +116,31 @@ def exposure(doc):
     for k, v in doc.items():
         if (k.startswith('native_') or k.startswith('console_')) and k not in NEUTRAL and v not in (None, False):
             return k
-    if doc.get('late_context') not in (None, False):
-        return 'late_context'
     certainty = (doc.get('gateway_failure') or {}).get('certainty')
     if certainty not in (None, 'not_submitted'):
         return f'gateway_failure.certainty={certainty}'
     return None
 
 
-def check_row(conn, item, chat, thread):
+def late_packet(conn, key, doc, session, closing):
+    """An original the old engine packed into a late packet is exposed only as
+    far as its packet: accepted when the packet's instruction is closed by the
+    same act (so it was never sent either); anything else refuses."""
+    late = doc.get('late_context')
+    if late in (None, False):
+        return
+    if not isinstance(late, dict) or late.get('state') != 'delivered_as_late_context':
+        raise Refused(f'{key}: carries exposure evidence (late_context {late!r:.80})')
+    packet = conn.execute('SELECT session_id FROM late_original_packets WHERE id=? AND instruction=?',
+                          (late.get('packet'), late.get('instruction'))).fetchone()
+    if packet is None or packet[0] != session:
+        raise Refused(f'{key}: its late packet {late.get("packet")} is not of this session')
+    if late.get('instruction') not in closing:
+        raise Refused(f'{key}: packed into the late packet {late.get("packet")}, whose instruction '
+                      f'{late.get("instruction")} is not closed by this act: export again, or the move waits')
+
+
+def check_row(conn, item, chat, thread, closing):
     key = item['key']
     row = conn.execute(
         'SELECT i.phase, i.doc, i.session_id, i.input_id, s.chat_id, s.thread_id '
@@ -147,6 +166,7 @@ def check_row(conn, item, chat, thread):
     evidence = exposure(doc)
     if evidence:
         raise Refused(f'{key}: carries exposure evidence ({evidence})')
+    late_packet(conn, key, doc, session, closing)
     local = doc.get('local_turn')
     if phase == 'queued' and local is not None:
         raise Refused(f'{key}: queued with an execution ({local})')
@@ -193,8 +213,9 @@ def close(store, pending_path, record_path, flag_path, dry):
                  'begin, at-rest and writer first; close before the base export')
         conn.execute('BEGIN IMMEDIATE')
         try:
+            closing = {item['key'] for item in items}
             for item in items:
-                phase, before, doc = check_row(conn, item, chat, thread)
+                phase, before, doc = check_row(conn, item, chat, thread, closing)
                 receipt = {'reason': REASON, 'kind': KIND, 'act': act, 'previous_phase': phase, 'retired_at': at}
                 doc['phase'] = 'cancelled'
                 doc['owner_retirement'] = receipt
