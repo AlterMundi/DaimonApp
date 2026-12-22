@@ -676,9 +676,10 @@ means the harness was given the server, not that it loaded it; with
 that runs (Codex, below). The entry reads the reports and the processes of the
 adapter it started last, in the state directory that adapter's arguments give
 it; each report names its harness, and one of another harness or of an earlier
-entry is not shown. For Codex `skills` is what the harness
-itself listed (`skills/list`) for the thread's workspace at its latest start:
-name, scope and whether it is enabled, or that the question failed (`error`,
+start is not shown. The entry removes no report, and an adapter writes or
+removes only a file that is a report: an owner's list at that place stays. For
+Codex `skills` is what the harness itself listed (`skills/list`) for the
+thread's workspace at its latest start: name, scope and whether it is enabled, or that the question failed (`error`,
 with its code and none of Codex's words).
 
 **Codex** merges a thread's servers into those of its profile and project. With
@@ -1292,7 +1293,14 @@ which processes it started (number, start time and boot), for which session and
 conversation, before it gives them work (`daimon_core::lease`). At its start and
 every 10 min (`lease_check_ms`) the entry looks at the records whose lock
 nobody holds, and ends the processes there, which no worker can follow. A
-process that is not the one written down is not touched. `GET /v1/health` lists
+process that is not the one written down is not touched. The record also says
+in which directory it was written (path, device and inode). In a copy of the
+directory, once it was moved, or in the record of a release before #1893, it
+proves nothing: neither the entry nor the next worker of the session ends what
+it names. The session opens beside it, the next record keeps it as `unproven`,
+and `processes` shows it with `left` until it ends; the operator decides. The
+holder of a held lock is asked, stopped or ended only when it has that very
+lock file open. `GET /v1/health` lists
 in `processes` what is alive: conversation, number and worker.
 
 A record that is there and cannot be read names somebody unknown. The session

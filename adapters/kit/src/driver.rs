@@ -1668,6 +1668,9 @@ impl<B: Backend> Driver<B> {
         self.dispatch_left();
         let revived = self.b.revive(&mut self.kit);
         self.dispatch_left();
+        if revived.is_err() {
+            self.kit.withdraw_reports();
+        }
         revived?;
         self.b.attach(&mut self.kit, inputs)?;
         let seed = self.seed.clone().filter(|_| !self.journal.taken());
@@ -2223,6 +2226,7 @@ impl<B: Backend> Driver<B> {
                 self.b.kill(&mut self.kit);
                 if let Err(e) = self.b.revive(&mut self.kit) {
                     eprintln!("the continuation has no harness: {e}");
+                    self.kit.withdraw_reports();
                     let end = self.no_account();
                     return self.native(Native::Ended(end));
                 }

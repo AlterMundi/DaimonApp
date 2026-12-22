@@ -11,7 +11,7 @@
 
 use std::fs::{File, TryLockError};
 
-use daimon_core::lease::Lease;
+use daimon_core::lease::{Lease, Place};
 use daimon_core::process::ProcessId;
 
 use super::{
@@ -75,19 +75,48 @@ impl<B: Backend> Driver<B> {
         let mut answered: Option<Instant> = None;
         let mut unsaved = false;
         let mut kept = VecDeque::new();
+        // Of the state directory, before it can be moved or replaced.
+        let place = Place::of(&state)?;
+        let mut unproven: Vec<ProcessId> = Vec::new();
+        let mut leaving: Option<Instant> = None;
         let taken = loop {
             match file.try_lock() {
                 // The owner is gone; a harness it left running is not a
                 // writer anyone can follow.
                 Ok(()) => {
                     let left = Lease::read(&path)?.unwrap_or_default();
-                    if left.natives.iter().all(|p| p.terminate(END)) {
+                    // It gives up the lock a moment before it is gone.
+                    let me = std::process::id();
+                    let runs = |w: &ProcessId| w.pid != me && w.runs();
+                    let there = left.worker.as_ref().is_some_and(runs);
+                    let ours = left.is_of(&state);
+                    if ours && there && leaving.get_or_insert_with(Instant::now).elapsed() < LEAVE {
+                        // Looked at again below.
+                    } else if ours && !there {
+                        if left.natives.iter().all(|p| p.terminate(END)) {
+                            unproven = left.unproven;
+                            break true;
+                        }
+                    } else {
+                        // A copied or moved directory, or one of an earlier
+                        // release: whose these are cannot be told, so they
+                        // are left, and the health shows them (#1893).
+                        unproven = left.natives;
+                        unproven.extend(left.unproven);
                         break true;
                     }
                 }
                 Err(TryLockError::WouldBlock) => {
-                    // One that cannot be asked is waited for.
-                    let owner = Lease::read(&path).ok().flatten().unwrap_or_default();
+                    // One that cannot be asked is waited for, and so is one
+                    // the record does not name: it must have this very lock
+                    // open, and have written the record for this directory (an
+                    // earlier release shows it by the socket's name).
+                    let named = |o: &Lease| {
+                        (o.is_of(&state) || o.socket == bridge::socket_path(&state, native))
+                            && file.metadata().is_ok_and(|lock| o.worker_has(&lock))
+                    };
+                    let owner = Lease::read(&path).ok().flatten().filter(named);
+                    let owner = owner.unwrap_or_default();
                     let left = Journal::load(&Journal::path(&state, native)).ok().flatten();
                     let left = left.and_then(|j| j.busy);
                     if awaited.is_none() && (left.is_some() || unsaved) {
@@ -137,6 +166,13 @@ impl<B: Backend> Driver<B> {
         kept.append(&mut self.kit.backlog);
         self.kit.backlog = kept;
         if taken {
+            unproven.retain(ProcessId::runs);
+            for p in &unproven {
+                eprintln!(
+                    "process {} is not proven to be of this state directory: left running",
+                    p.pid
+                );
+            }
             let mut lock = Lock {
                 _file: file,
                 path,
@@ -144,6 +180,8 @@ impl<B: Backend> Driver<B> {
                     worker: ProcessId::of(std::process::id())?,
                     session: Some(req.session.clone()),
                     conversation: Some(req.conversation.clone()),
+                    place: Some(place),
+                    unproven,
                     ..Lease::default()
                 },
                 stale: true,

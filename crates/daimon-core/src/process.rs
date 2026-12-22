@@ -3,7 +3,9 @@
 //! started in. Used to fence a writer of a native session that can no longer
 //! be asked to stop.
 
+use std::fs::Metadata;
 use std::io::{self, ErrorKind};
+use std::os::unix::fs::MetadataExt as _;
 use std::time::{Duration, Instant, SystemTime};
 
 use rustix::io::Errno;
@@ -104,6 +106,17 @@ impl ProcessId {
     #[must_use]
     pub fn runs(&self) -> bool {
         self.seen().map_or(true, |s| s.is_some_and(|s| s.runs))
+    }
+
+    /// Whether this very process has this file open (the same file, not one
+    /// that was copied from it); false where that cannot be seen.
+    #[must_use]
+    pub fn has_open(&self, file: &Metadata) -> bool {
+        let same = |m: &Metadata| m.dev() == file.dev() && m.ino() == file.ino();
+        let open = std::fs::read_dir(format!("/proc/{}/fd", self.pid));
+        let mut open = open.into_iter().flatten().flatten();
+        open.any(|fd| std::fs::metadata(fd.path()).is_ok_and(|m| same(&m)))
+            && matches!(self.seen(), Ok(Some(_)))
     }
 
     /// Signals this very process, if it still is there: the number is checked

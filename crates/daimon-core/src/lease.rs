@@ -8,9 +8,15 @@
 //! Whoever ends or replaces what a record names holds the lock and has read
 //! the record. One that is there and cannot be read ([`Lease::read`]) names
 //! somebody unknown: the session is not taken over and nothing is ended.
+//!
+//! A record proves whose its processes are only in the state directory it was
+//! written in, at the path it had then ([`Place`], #1893): in a copy, or once
+//! the directory was moved, it names the processes of somebody else, or none
+//! that can be told. Those are never signalled; the health shows them.
 
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{Error, ErrorKind};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,7 +27,34 @@ use serde_json::{Value, json};
 use crate::ids::{ConversationId, SessionId};
 use crate::process::{self, ProcessId};
 
+/// Why the health shows a process nobody here ends.
+const UNPROVEN: &str = "not proven to be of this state directory: not ended";
 const END: Duration = Duration::from_secs(2);
+
+/// One state directory where it is: a copy is another directory, and a moved
+/// one has another path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl Place {
+    /// The directory at `dir` now.
+    ///
+    /// # Errors
+    /// It cannot be read.
+    pub fn of(dir: &Path) -> std::io::Result<Self> {
+        let path = std::fs::canonicalize(dir)?;
+        let at = std::fs::metadata(&path)?;
+        Ok(Self {
+            path,
+            device: at.dev(),
+            inode: at.ino(),
+        })
+    }
+}
 
 /// What the holder of a session's lock says of itself.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -36,6 +69,12 @@ pub struct Lease {
     pub session: Option<SessionId>,
     /// The conversation.
     pub conversation: Option<ConversationId>,
+    /// The state directory it was written in; none by an earlier release.
+    pub place: Option<Place>,
+    /// Processes an earlier record of this session named, not proven to be of
+    /// this state directory: only shown.
+    #[serde(default)]
+    pub unproven: Vec<ProcessId>,
 }
 
 impl Lease {
@@ -65,6 +104,19 @@ impl Lease {
         ))
     }
 
+    /// Whether this was written in the state directory at `dir`, there.
+    #[must_use]
+    pub fn is_of(&self, dir: &Path) -> bool {
+        self.place.is_some() && Place::of(dir).ok() == self.place
+    }
+
+    /// Whether its worker, by its own open files, is one that uses this very
+    /// lock file (not the one it was copied from).
+    #[must_use]
+    pub fn worker_has(&self, lock: &Metadata) -> bool {
+        self.worker.as_ref().is_some_and(|w| w.has_open(lock))
+    }
+
     /// Replaces the file whole: after a write that fails, even halfway, it
     /// still names its holder.
     pub fn write(&self, path: &Path) -> std::io::Result<()> {
@@ -85,7 +137,8 @@ fn all(dir: &Path) -> impl Iterator<Item = PathBuf> {
 
 /// Ends what the workers of a state directory left. A session whose lock is
 /// held is not touched, nor a process that is not the one written down, nor
-/// anything where that cannot be read.
+/// anything where that cannot be read, or where the record is not of this
+/// directory or its worker still runs.
 pub fn reap(dir: &Path) {
     for path in all(dir) {
         let Ok(lock) = File::options()
@@ -99,7 +152,7 @@ pub fn reap(dir: &Path) {
         }
         // The next worker waits for the lock meanwhile.
         match Lease::read(&path) {
-            Ok(Some(lease)) if !lease.natives.iter().all(|p| p.terminate(END)) => {}
+            Ok(Some(lease)) if !settled(&lease, dir) => {}
             Ok(_) => {
                 let _ = std::fs::remove_file(&path);
             }
@@ -108,8 +161,24 @@ pub fn reap(dir: &Path) {
     }
 }
 
+/// Whether nothing a record names runs any more, once what is proven to be of
+/// `dir` was ended.
+fn settled(lease: &Lease, dir: &Path) -> bool {
+    if lease.is_of(dir) && !lease.worker.as_ref().is_some_and(ProcessId::runs) {
+        lease.natives.iter().all(|p| p.terminate(END))
+            && !lease.unproven.iter().any(ProcessId::runs)
+    } else {
+        !lease
+            .natives
+            .iter()
+            .chain(&lease.unproven)
+            .any(ProcessId::runs)
+    }
+}
+
 /// The processes of a state directory that run now, for a health report, and
-/// the records that do not say which.
+/// the records that do not say which. One that is not proven to be of this
+/// directory says so (`left`): nobody here ends it.
 #[must_use]
 pub fn alive(dir: &Path) -> Vec<Value> {
     let mut found = Vec::new();
@@ -121,10 +190,20 @@ pub fn alive(dir: &Path) -> Vec<Value> {
                 continue;
             }
         };
+        let lock = std::fs::metadata(path.with_extension("lock"));
+        let ours = lease.is_of(dir) || lock.is_ok_and(|lock| lease.worker_has(&lock));
         let worker = lease.worker.filter(ProcessId::runs).map(|p| p.pid);
         for p in lease.natives.iter().filter(|p| p.runs()) {
+            let mut process =
+                json!({ "conversation": lease.conversation, "pid": p.pid, "worker": worker });
+            if !ours {
+                process["left"] = json!(UNPROVEN);
+            }
+            found.push(process);
+        }
+        for p in lease.unproven.iter().filter(|p| p.runs()) {
             found.push(
-                json!({ "conversation": lease.conversation, "pid": p.pid, "worker": worker }),
+                json!({ "conversation": lease.conversation, "pid": p.pid, "worker": null, "left": UNPROVEN }),
             );
         }
     }

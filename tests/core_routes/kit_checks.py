@@ -1169,6 +1169,57 @@ def k11():
             shutil.rmtree(root, ignore_errors=True)
 
 
+def k11_list():
+    """An owner's list where the report would be is neither removed nor
+    written over (#1893)."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k11-list-'))
+    try:
+        cmd = entry_config(root, [])
+        config = json.loads(pathlib.Path(cmd[1]).read_text())
+        mine = root / 'entry' / 'adapter' / 'mcp-servers.json'
+        mine.parent.mkdir(parents=True)
+        pathlib.Path(config['adapter']['mcp_servers']).rename(mine)
+        config['adapter']['mcp_servers'] = str(mine)
+        pathlib.Path(cmd[1]).write_text(json.dumps(config))
+        said = mine.read_bytes()
+        health = entry_health(root, cmd, 'skills')
+        assert mine.exists() and mine.read_bytes() == said, 'the owner lost the list'
+        assert health['ok'] and health['mcp_servers'] == 'not reported by the adapter', health
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k11_again():
+    """A harness that cannot start again does not leave the reports of the one
+    before as if it ran."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k11-again-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    reports = [state / 'mcp-servers.json', state / 'skills.json']
+    w = Worker('codex', str(state), 'codex', ['--mcp-servers', owner_list(root, [])])
+    try:
+        w.send(open_req(str(ws)))
+        native = w.wait('opened', 30)['native_session']
+        runs(w, 't1')
+        assert all(r.exists() for r in reports)
+        native_killed(state)
+        (state / 'writer-held').write_text('99')
+        for r in turn('t2', 'Again'):
+            w.send(r)
+        out = w.wait('outcome', 30)
+        assert out and out['result']['result'] != 'completed', out
+        assert not [r.name for r in reports if r.exists()], 'reports of a harness that is gone'
+        (state / 'writer-held').write_text('0')
+        w.close()
+        w = Worker('codex', str(state), 'codex', ['--mcp-servers', owner_list(root, [])])
+        w.send(open_req(str(ws), native))
+        assert w.wait('opened', 30), 'did not open again'
+        assert all(r.exists() for r in reports)
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def runs(w, tid, text='Hello'):
     for r in turn(tid, text):
         w.send(r)
@@ -1743,6 +1794,32 @@ def k22():
         assert not ends(state)
     for route in ('acp-antigravity', 'claude-agent-sdk'):
         left_turn(route, 'Work [fixture:slow=8000,soak=unknown]', unknown)
+
+
+def k22_copy():
+    """#1893: a worker on a copy of a state directory, or on one that was put
+    in its place, opens, and leaves what the record of the original names."""
+    for in_place in (False, True):
+        def body(a, following, state, in_place=in_place):
+            tree, state = below(a.p.pid), pathlib.Path(state)
+            copy, moved = state.with_name('copy'), state.with_name('moved')
+            if in_place:
+                state.rename(moved)
+                copy = state
+            shutil.copytree(moved if in_place else state, copy, ignore=lambda d, names: [n for n in names if n.endswith('.sock')])
+            native = json.loads(next(copy.glob('adapter-*.json')).read_text())['native']
+            b = Worker('claude-agent-sdk', str(copy), 'h')
+            try:
+                b.send({**open_req(str(state.with_name('ws')), native), 'recovering': ['t1']})
+                assert b.wait('opened', 15), 'a copy blocks its session'
+                assert a.p.poll() is None and left(tree) == [pid for pid, _ in tree], 'the original was touched'
+                [record] = copy.glob('adapter-*.owner')
+                unproven = [str(p['pid']) for p in json.loads(record.read_text())['unproven']]
+                assert unproven and set(unproven) <= {pid for pid, _ in tree}, (unproven, tree)
+            finally:
+                b.close()
+            assert a.p.poll() is None and left(tree) == [pid for pid, _ in tree], 'the original was touched at the end'
+        left_turn('claude-agent-sdk', 'Work [fixture:slow=60000,soak=copied]', body)
 
 
 def k23():
@@ -4294,6 +4371,8 @@ def main():
                      ('K9 every other profile refuses a list', k9_refused),
                      ('K10 a malformed MCP server list refuses the start', k10),
                      ('K11 the entry\'s health names the MCP servers left out', k11),
+                     ('K11 an owner\'s list at the place of a report is left alone', k11_list),
+                     ('K11 a harness that cannot start again takes its reports back', k11_again),
                      ('K12 with an owner\'s list Codex starts no MCP server of its own', k12),
                      ('K12c the same server in Codex\'s configuration and the owner\'s list runs once', k12c),
                      ('K12b what Codex leaves out of the owner\'s list is not told to the body', k12b),
@@ -4306,6 +4385,7 @@ def main():
                      ('K20 a thread its last app-server still holds is waited for', k20),
                      ('K21 a frozen owner is ended before its session opens again, a live one never', k21),
                      ('K22 nothing a dead worker or core left works beside the next worker', k22),
+                     ('K22 a copy of a state directory leaves the processes of the original', k22_copy),
                      ('K23 a Codex approval request is declined', k23),
                      ('K98 only a Codex session\'s own thread speaks, never its subagent\'s', k98),
                      ('K24 a turn whose core died is refused no tool and asked for no words', k24),
