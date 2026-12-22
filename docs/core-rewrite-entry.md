@@ -444,7 +444,15 @@ carries its speaker but no situation) begins, after the standing identity, with
 `[Now: TIME. Place: PLACE. This body: LABEL.]`: the time it was prepared, where
 its inputs' answers go and who reads them (or "each message names its own"),
 and the label of the harness it runs (without one, `not labelled`, with the
-display name said as such).
+display name said as such). The kit keeps no turn text: a turn keeps its facts
+(its inputs, attachments and pictures, the seed, the continuity block, what is
+told of the previous turn's end and the time it was prepared), and one
+function (`render::compose`) writes its text at each send, reading from the
+process that receives it then the label of that process's offer and whether
+the standing identity is still owed. A turn sent again (to another seat
+after a refusal before work, to a revived process, or a continuation in a
+new process) is told the body it reaches, with the same inputs, time and
+pictures. A goal continuation is a kind of content, composed the same way.
 
 Without the entry's base context (a raw open request) only 1 and 4 are given.
 With it, a turn that ended at a quota boundary after work, was stopped or has

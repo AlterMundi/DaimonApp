@@ -47,10 +47,15 @@ K12b A server of the owner's list that Codex leaves out (its own configuration
     defines the same name) takes with it what the body is told of it: the DMK
     recall server its embodiment label, the curation server its DMK write
     line; at start and when a later start of the same session (a workspace
-    change) gets another offer.
+    change, a revival) gets another offer. Each turn's head names the label
+    of the process it is sent to.
 K73b A later start of the same Claude session (another seat of the pool)
     whose offer no longer gives the DMK recall and curation servers is not
-    told the embodiment label nor the DMK write line.
+    told the embodiment label nor the DMK write line: neither in its standing
+    text nor in the head of the turn sent again to it (the turn is composed
+    at each send; its inputs, time and picture stay). A turn the core sends
+    again after a refusal, and a goal continuation in a new process, are told
+    from the offer of the process they reach.
 K13 A topic gets its own Home grant and never another topic's.
 K14 While one silent tool runs, each adapter keeps telling the core that the
     turn is at work; a turn silent without a tool is not vouched for (#1680).
@@ -885,11 +890,14 @@ def k73():
 
 
 def k73b():
-    from pool_checks import Pool, texts
+    from pool_checks import Pool, texts, turn as pool_turn
+    from claude_checks import goal
     label, write, none = 'embodiment label is being.claude@host', 'dmk_remember', 'cannot write memory'
+    picture = hashlib.sha256(b'a picture').hexdigest()
     for route in ('claude-sdk', 'claude-agent-sdk'):
-        p = Pool(TARGET, route, seats=('s1', 's2'))
+        p = Pool(TARGET, route, seats=('s1', 's2', 's3'))
         try:
+            (p.root / picture).write_bytes(b'a picture')
             binding = p.root / 'dmk.json'
             binding.write_text(json.dumps({'schema': 'hmk.deep-recall.binding/v1', 'being_ref': 'b',
                                            'body_ref': 'claude:host:being', 'pools': [{'name': 'main'}]}))
@@ -900,22 +908,70 @@ def k73b():
                        {'name': 'dmk_curate', 'command': sys.executable, 'args': [MCP_SERVER], 'tools': ['dmk_remember']}]
             base = {'engine': 'the new core', 'dmk_writer': '/opt/dmk',
                     'labels': {'claude': {'label': 'being.claude@host', 'being_ref': 'b', 'body_ref': 'claude:host:being'}}}
-            w = p.worker(extra=['--mcp-servers', owner_list(p.root, servers)],
+            w = p.worker(options=[*p.options(), f'attachments={p.root}'],
+                         extra=['--mcp-servers', owner_list(p.root, servers)],
                          config={'routes': [], 'placeholders': [], 'base_context': base})
             native = w.opened()
 
-            def told(what, given):
-                text = json.loads(next(w.state.glob('native-*.json')).read_text())['identity']
+            def standing():
+                return [json.loads(r.read_text())['identity'] for r in sorted(w.state.glob('native-*.json'), key=os.path.getmtime)]
+
+            def told(what, text, given):
                 assert (label in text) == given and (write in text) == given and (none in text) != given, \
                     f'{route}, {what}: {text}'
             texts(w.run('t1', 'First'))
             origin = p.pin(native)
-            told('first seat', True)
-            # The owner takes both back: the next seat's start does not get them.
+            told('first seat', standing()[-1], True)
+            # The owner takes both back; the seat refuses the next turn before
+            # any work: the same turn goes to a process on another seat.
             owner_list(p.root, [])
             p.limit(origin, 600)
-            assert texts(w.run('t2', 'Second [fixture:reply=Served]')) == ['Served'] and p.pin(native) != origin, 'it did not move'
-            told('second seat', False)
+            prepare, commit = pool_turn('t2', 'Second [fixture:reply=Served]')
+            prepare['inputs'][0]['attachments'] = [{'name': 'photo.jpg', 'media_type': 'image/jpeg', 'bytes': 9,
+                                                    'digest': f'sha256:{picture}'}]
+            w.send(prepare, commit)
+            assert texts(w.wait('outcome', 15, turn='t2')['result']) == ['Served']
+            target = p.pin(native)
+            assert target != origin, 'it did not move'
+            told('second seat', standing()[-1], False)
+            # Each send composed for the process that received it.
+            first, second = [h for h in w.history() if 'Second' in h]
+            assert 'This body: being.claude@host.' in first, f'{route}, first send: {first}'
+            assert 'This body: not labelled.' in second and 'being.claude@host' not in second, \
+                f'{route}, the replacement was told the label it lost: {second}'
+            now = [re.search(r'\[Now: (.*?)\.( Place:| This body:)', h).group(1) for h in (first, second)]
+            assert now[0] == now[1], f'{route}: the turn time changed: {now}'
+            assert first.split(']\n\n', 1)[1] == second.split(']\n\n', 1)[1], (first, second)
+            shown = [i for r in w.state.glob('native-*.json') for i in json.loads(r.read_text())['images'].values()]
+            assert shown == [[['image/jpeg', picture]]] * 2, f'{route}: a send lost the picture: {shown}'
+            # The servers given again; no seat takes the next turn, which is
+            # refused to the core, and the one the core sends after the reset
+            # names the label of the process it reaches.
+            owner_list(p.root, servers)
+            resets = [p.limit(s, 3) for s in ('s2', 's3') if s != origin] + [p.limit(origin, 600)]
+            refused = w.run('t3', 'Waits')
+            assert refused['result'] == 'refused_before_work' and refused['reason'] == 'quota', refused
+            time.sleep(max(0, min(resets) - time.time()) + 0.2)
+            texts(w.run('t4', 'Fourth'))
+            sent, = [h for h in w.history() if 'Fourth' in h]
+            labelled = label in standing()[-1]
+            assert ('This body: being.claude@host.' in sent) == labelled, (route, labelled, sent)
+            assert labelled or 'This body: not labelled.' in sent, (route, sent)
+            target = p.pin(native)
+            # A goal continuation in a new process (its seat out meanwhile):
+            # its standing text is told from its own offer, and the
+            # continuation carries no earlier header.
+            w.send(goal(1))
+            assert w.wait('goal_synced', 5)
+            texts(w.run('t3', 'Third'))
+            ask = w.wait('continuation_request', 5)
+            p.old_engine_saw(target, int(time.time()) + 600)
+            w.send({'op': 'continuation', 'request': ask['request'], 'decision': {'decision': 'continue', 'turn': 'tc'}})
+            assert w.wait('outcome', 20, turn='tc')['result']['result'] == 'completed'
+            assert p.pin(native) not in (origin, target), 'the continuation did not move'
+            told('continuation seat', standing()[-1], True)
+            report, = [h for h in w.history() if 'Write the report' in h]
+            assert 'This body:' not in report, f'{route}, continuation: {report}'
         finally:
             p.done()
 
@@ -1168,6 +1224,28 @@ def k12():
             shutil.rmtree(root, ignore_errors=True)
 
 
+def native_killed(state):
+    """Kills the fixture harness that runs for this state directory (its
+    arguments name it; the adapter's name it after `--state-dir`)."""
+    for d in pathlib.Path('/proc').iterdir():
+        try:
+            args = (d / 'cmdline').read_bytes().split(b'\0') if d.name.isdigit() else []
+        except OSError:
+            continue
+        if str(state).encode() in args and b'--state-dir' not in args:
+            with contextlib.suppress(OSError):
+                os.kill(int(d.name), signal.SIGKILL)
+
+            def gone(d=d):
+                try:
+                    return (d / 'stat').read_text().rsplit(')', 1)[1].split()[0] in 'ZX'
+                except OSError:
+                    return True
+            end = time.time() + 5
+            while not gone() and time.time() < end:
+                time.sleep(0.02)
+
+
 def k12b():
     def standing(state):
         return json.loads(next(pathlib.Path(state).glob('native-*.json')).read_text())['identity']
@@ -1200,6 +1278,11 @@ def k12b():
             text = standing(state)
             assert (label in text) == labelled, f'{what}: label {labelled} expected: {text}'
             assert (write in text) == writes and (none in text) != writes, f'{what}: write {writes} expected: {text}'
+        def header(what, words, labelled):
+            history = [h['text'] for r in state.glob('native-*.json') for h in json.loads(r.read_text())['history']]
+            sent = [h for h in history if words in h][-1]
+            want = 'This body: being.codex@host.' if labelled else 'This body: not labelled.'
+            assert want in sent and (labelled or 'being.codex@host' not in sent), f'{what}: {sent}'
         ambient(taken)
         w = Worker('codex', str(state), 'codex', ['--mcp-servers', owner_list(root, servers)])
         try:
@@ -1207,6 +1290,7 @@ def k12b():
             assert w.wait('opened', 30), f'{taken}: did not open'
             runs(w, 't1')
             told(f'start, {taken} ambient', labelled, writes)
+            header(f'start, {taken} ambient', 'Hello', labelled)
             assert states(state) == {'dmk': 'configured' if labelled else 'left_out',
                                      'dmk_curate': 'configured' if writes else 'left_out'}, states(state)
             # The same session started again with the other name ambient now.
@@ -1216,6 +1300,16 @@ def k12b():
             assert w.wait('relocated', 20), 'did not move'
             runs(w, 't2')
             told(f'workspace change, {later} ambient', later != 'dmk', later != 'dmk_curate')
+            header(f'workspace change, {later} ambient', 'Hello', later != 'dmk')
+            # Its app-server dies; the next turn revives it with the other
+            # name ambient now.
+            again = None if later == 'dmk' else 'dmk'
+            ambient(again)
+            native_killed(state)
+            time.sleep(0.5)  # the adapter has seen its harness end
+            runs(w, 't3', 'Third')
+            told(f'revival, {again} ambient', again != 'dmk', True)
+            header(f'revival, {again} ambient', 'Third', again != 'dmk')
         finally:
             w.close()
             shutil.rmtree(root, ignore_errors=True)

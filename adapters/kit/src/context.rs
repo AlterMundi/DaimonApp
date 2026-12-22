@@ -428,7 +428,7 @@ impl Composer {
     #[must_use]
     pub fn standing(&mut self, offer: &crate::servers::Offer) -> String {
         let body = self.body(offer);
-        crate::driver::compose_standing(&self.identity, body.as_deref(), self.rule)
+        compose_standing(&self.identity, body.as_deref(), self.rule)
     }
 
     /// The base context as the latest start serves it: the label only for
@@ -790,6 +790,53 @@ pub fn compose_first(harness: &str, standing: &str, appendix: &Appendix) -> Stri
         text = format!("{text}\n\n{CLAUDE_OPERATING_GUIDANCE}");
     }
     text
+}
+
+/// The standing text: the identity first, the body block, the file rule and
+/// a profile's own rule.
+pub fn compose_standing(identity: &str, body: Option<&str>, rule: Option<&str>) -> String {
+    let mut standing = identity.trim_end().to_string();
+    if let Some(body) = body {
+        standing = format!("{standing}\n\n{body}");
+    }
+    standing = format!("{standing}\n\n{}", crate::files::RULE);
+    if let Some(rule) = rule {
+        standing = format!("{standing}\n\n{rule}");
+    }
+    standing
+}
+
+/// What a turn tells of the previous one's end: one that did not end in
+/// order (the old engine's quota-boundary and interruption context); one
+/// ended at rest for a message that came during it (1.11) was not cut, and
+/// that message says so itself.
+#[must_use]
+pub fn note(
+    previous: Option<&daimon_core::model::TurnResult>,
+    inputs: &[daimon_core::contract::TurnInput],
+) -> Option<&'static str> {
+    let during = inputs
+        .iter()
+        .any(|i| i.text.starts_with(daimon_core::contract::DURING_TURN));
+    previous
+        .and_then(after)
+        .filter(|note| !(during && *note == INTERRUPTED))
+}
+
+impl crate::driver::Kit {
+    /// The standing text of a start that runs with `offer`, the final one
+    /// (what the harness left out taken out): its embodiment label and its
+    /// DMK write line follow that offer. None before a session opened.
+    #[must_use]
+    pub fn standing_for(&mut self, offer: &crate::servers::Offer) -> Option<String> {
+        self.composer.as_mut().map(|c| c.standing(offer))
+    }
+
+    /// The base context as the harness's latest start serves it: the label
+    /// only for a DMK binding that start runs with.
+    pub(crate) fn served(&self) -> Option<BaseContext> {
+        self.composer.as_ref().and_then(Composer::served)
+    }
 }
 
 #[cfg(test)]

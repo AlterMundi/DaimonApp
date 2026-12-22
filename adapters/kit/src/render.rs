@@ -183,6 +183,78 @@ pub fn prompt(
     out
 }
 
+/// What a turn gives the harness, kept as facts of the turn: its text is
+/// composed only where it is sent ([`compose`]), with the facts of the
+/// process that receives it then (#1879, the rumbo: turn facts are stored,
+/// process facts are read at send time).
+#[derive(Debug, Clone)]
+pub enum Content {
+    /// A turn of the core's inputs (kept beside it, in the active turn).
+    Turn {
+        /// The continuity seed of a new native session.
+        seed: Option<String>,
+        /// What the harness lost when it compacted.
+        continuity: Option<String>,
+        /// What is told of the previous turn's end.
+        note: Option<&'static str>,
+        /// When the turn was given: a fact of the turn, never recomposed.
+        at: String,
+        /// The pictures of its files.
+        pictures: Vec<crate::files::Picture>,
+    },
+    /// A goal continuation the core allowed, as [`continuation`] wrote it.
+    Continuation(String),
+}
+
+impl Default for Content {
+    fn default() -> Self {
+        Self::Continuation(String::new())
+    }
+}
+
+/// What the process that receives a send is, read at that send.
+pub struct Receiver<'a> {
+    /// Its harness.
+    pub harness: &'a str,
+    /// The standing identity, where it is still owed in the prompt.
+    pub identity: Option<&'a str>,
+    /// The base context as its start serves it (the label of its offer).
+    pub base: Option<&'a daimon_core::contract::BaseContext>,
+}
+
+/// The one composition of what is sent: the text of `content` for the
+/// process `to`, with its pictures. Every submit and every answer to a stop
+/// that carries text is composed here, at the send.
+#[must_use]
+pub fn compose(
+    content: &Content,
+    turn: &[TurnInput],
+    to: &Receiver<'_>,
+) -> (String, Vec<crate::files::Picture>) {
+    match content {
+        Content::Continuation(text) => (text.clone(), Vec::new()),
+        Content::Turn {
+            seed,
+            continuity,
+            note,
+            at,
+            pictures,
+        } => {
+            let situation = to
+                .base
+                .map(|base| crate::context::situation(base, to.harness, at, turn, *note));
+            let text = prompt(
+                turn,
+                seed.as_deref(),
+                to.identity,
+                continuity.as_deref(),
+                situation.as_deref(),
+            );
+            (text, pictures.clone())
+        }
+    }
+}
+
 /// The continuity block the core gave after a compaction, framed as the
 /// Gateway's and not as anybody's message.
 pub fn compacted(block: &str) -> String {
