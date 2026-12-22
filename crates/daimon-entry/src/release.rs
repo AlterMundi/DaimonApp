@@ -97,16 +97,43 @@ impl Release {
             _ => {}
         }
     }
+
+    /// What `value`, resolved, names of this release that it does not have.
+    /// A program or a script that is not there would be left out by the
+    /// harness, and told only once this release runs.
+    fn missing(&self, value: &Value, found: &mut Vec<String>) {
+        match value {
+            Value::String(s) => {
+                let own = format!("{}/{}/", self.root.display(), self.name);
+                for (at, _) in s.match_indices(&own) {
+                    let rest = &s[at..];
+                    let ends = |c: char| c.is_whitespace() || ":,;'\"".contains(c);
+                    let path = &rest[..rest.find(ends).unwrap_or(rest.len())];
+                    if !Path::new(path).exists() {
+                        found.push(format!("{path}: this release does not have it"));
+                    }
+                }
+            }
+            Value::Array(all) => all.iter().for_each(|v| self.missing(v, found)),
+            Value::Object(all) => all.values().for_each(|v| self.missing(v, found)),
+            _ => {}
+        }
+    }
 }
 
 /// The configuration as this process runs it.
 pub(crate) fn load(path: &Path, release: Option<&Release>) -> Result<Config, String> {
+    let raw = resolved(path, release)?;
+    serde_json::from_value(raw).map_err(|e| e.to_string())
+}
+
+fn resolved(path: &Path, release: Option<&Release>) -> Result<Value, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let mut raw: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if let Some(release) = release {
         release.resolve(&mut raw);
     }
-    serde_json::from_value(raw).map_err(|e| e.to_string())
+    Ok(raw)
 }
 
 /// The harnesses' MCP server lists as this release reads them: each is
@@ -210,10 +237,22 @@ fn check(path: &Path, release: Option<&Release>) -> Vec<String> {
         Err(e) => return vec![e],
     };
     let mut problems = Vec::new();
-    let mut need = |found: Result<(), String>| problems.extend(found.err());
     if let Some(release) = release {
-        need(lists(&mut config, release, &dir).map(|_| ()));
+        match lists(&mut config, release, &dir) {
+            Ok(lists) => {
+                let copies = lists.0.iter().map(|(_, copy)| copy.as_path());
+                for file in std::iter::once(path).chain(copies) {
+                    match resolved(file, Some(release)) {
+                        Ok(v) => release.missing(&v, &mut problems),
+                        Err(e) => problems.push(format!("{}: {e}", file.display())),
+                    }
+                }
+            }
+            Err(e) => problems.push(e),
+        }
     }
+    problems.dedup();
+    let mut need = |found: Result<(), String>| problems.extend(found.err());
     match config.harness_adapters() {
         Ok(adapters) => {
             for adapter in adapters.values() {

@@ -357,16 +357,23 @@ def unmixed():
         return json.loads(path.read_text())['tool']['tools']
 
     with Topic('claude', servers) as x:
-        x.say('Start [fixture:background=7000]')
+        x.say('Start [fixture:background=12000]')
         wait('the answer', lambda: x.texts('Start'))
         assert any('digest_one' in t for t in used(x)), used(x)
+        x.name('two')
+        x.held('work (local_bash)')
+        # A release without a script that a list names cannot serve it.
+        x.release('partial')
+        (x.root / 'releases/partial/scripts/server.py').unlink()
+        x.name('partial')
+        x.held('partial cannot serve this topic', 'scripts/server.py: this release does not have it')
         x.name('two')
         x.held('work (local_bash)')
         # The owner edits the list in the window: the running release follows
         # the edit with its own files, never with the other's.
         path = x.root / 'mcp.json'
         new = path.with_suffix('.edit')
-        new.write_text(json.dumps({'servers': servers(x.root / 'releases/current') * 1 + [
+        new.write_text(json.dumps({'servers': servers(x.root / 'releases/current') + [
             {'name': 'second', 'command': sys.executable, 'args': [str(x.root / 'releases/current/scripts/server.py')]}]}))
         new.chmod(0o600)
         os.replace(new, path)

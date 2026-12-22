@@ -43,7 +43,7 @@ does not do.
 - the files of the new release and of the one that runs are what their `release.sha256` names;
 - both releases' own `daimon-entry check CONFIG` accept it: the configuration with their paths, every adapter's
   program and its `--check-config`, the MCP lists, the secrets' custody, the store (a private copy) and the harness the
-  conversation is on. So the way back is checked before leaving;
+  conversation is on; and every file of the release that the configuration or a list names is there. So the way back is checked before leaving;
 - systemd's effective unit starts `current/bin/daimon-entry`, with `KillMode=process` and a `Restart` that brings
   it back;
 - a running entry was started through `current`;
@@ -66,7 +66,7 @@ work in the background ends, and every 10 s.
 | --- | --- | --- |
 | Claude (`sdk`, `agent-sdk`) | its own `session_state_changed` and its list of background work | a turn, also one that ended work woke; a background command or subagent, by name. A Claude Code that does not say that it is idle stays |
 | Codex | at that moment, over every thread it has loaded: the thread's status and its background terminals | a turn, a subagent, a command left running |
-| Antigravity, Muse, Goose (ACP) | nothing yet | **always**: `its adapter cannot say whether it is at rest`. In this version these Topics cross only when a person restarts them at rest |
+| Antigravity (its SDK and ACP), Muse, Goose | nothing yet | **always**: `its adapter cannot say whether it is at rest`. In this version these Topics cross only when a person restarts them at rest |
 
 While it is asked, nothing is given to the session. Messages wait in the store and are served next, a person's first. A
 continuation that a goal's harness asks for in that moment becomes the goal's one stored wake: one turn takes it, here
