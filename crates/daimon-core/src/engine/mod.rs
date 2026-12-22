@@ -135,6 +135,13 @@ pub struct CoreConfig {
     /// checked again then, whatever the harness reported (a process that
     /// died without its worker reports nothing more).
     pub wait_background_max_ms: u64,
+    /// An entry that journals what arrives for the conversation (its human's
+    /// messages, also one whose voice is still being written down, and a
+    /// Stop) before the core sees it: the goal a session change carried is
+    /// not continued until the entry says that nothing of the conversation
+    /// waits there ([`Core::ingress_accounted`]), so neither the human nor a
+    /// Stop is overtaken by it. False (no journal): it goes on at once.
+    pub ingress_gate: bool,
 }
 
 impl Default for CoreConfig {
@@ -165,6 +172,7 @@ impl Default for CoreConfig {
             wait_backoff_max_ms: 30 * 60 * 1000,
             wait_background_grace_ms: 10 * 60 * 1000,
             wait_background_max_ms: 2 * 60 * 60 * 1000,
+            ingress_gate: false,
         }
     }
 }
@@ -421,6 +429,10 @@ pub struct Core {
     /// Goals the core continues by itself once their conversation is idle
     /// (not stored: `recover` derives them again).
     pub(crate) resume: BTreeMap<ConversationId, Resume>,
+    /// Conversations whose carried goal waits for the entry to account for
+    /// what its journal holds ([`CoreConfig::ingress_gate`]; not stored: a
+    /// restart resumes goals as it always does).
+    pub(crate) ingress_owed: BTreeSet<ConversationId>,
     /// The checks and wake prompts of waiting goals (not stored: derived
     /// from the goals' durable waits).
     pub(crate) waits: wait::Waits,
@@ -590,6 +602,7 @@ impl Core {
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
             resume: BTreeMap::new(),
+            ingress_owed: BTreeSet::new(),
             waits: wait::Waits::default(),
             effects: Vec::new(),
             events: Vec::new(),
@@ -681,6 +694,7 @@ impl Core {
         let requested = self.yield_requested.clone();
         let resume = self.resume.clone();
         let waits = self.waits.clone();
+        let owed = self.ingress_owed.clone();
         self.depth = 1;
         let outcome = f(self).and_then(|value| {
             self.pump();
@@ -712,6 +726,7 @@ impl Core {
             self.yield_requested = requested;
             self.resume = resume;
             self.waits = waits;
+            self.ingress_owed = owed;
             self.state = State::load(&self.store)?;
         }
         outcome

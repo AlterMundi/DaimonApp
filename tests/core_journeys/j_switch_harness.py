@@ -22,6 +22,12 @@ S1. refused while a turn runs; once the stop settled, the switch to beta
 S3. an active goal is switched with its next continuation (no Stop, no
     pause first): it moves, active, to the beta session, and the goal goes
     on there without a human message, never on the archived session.
+S4. the human goes first (review of #1877): a voice message the entry is
+    still writing down when the switch carries an active goal is the beta
+    session's first work; the goal is not continued ahead of it.
+S5. a Stop journaled after such a switch, while that voice is still being
+    written down, wins: no continuation is ever committed for the carried
+    goal, which stays paused.
 S2. a start whose configuration has no adapter for the harness the
     conversation is on is refused, naming it, and switches nothing;
     `rollback-check` names it too; with the adapter back, it starts.
@@ -34,6 +40,7 @@ import json
 import pathlib
 import secrets
 import subprocess
+import time
 
 from harness import run
 from j_files import ADAPTER, BIN, Rig, wait
@@ -174,6 +181,54 @@ def goal_carried_across():
             'a continuation on the archived session'
 
 
+def voice_rig():
+    from j_files_in import In
+    return In(control_secret=control_secret, adapters=beta_adapter)
+
+
+def switched_with_a_voice_pending(x):
+    """An active goal whose old hook would ask only much later, a voice
+    message being written down, and the switch to beta: beta opened."""
+    x.say('Go [fixture:goal=Keep going,hook_delay=600000]')
+    wait('the goal', lambda: (x.observe()['goals'] or [{}])[0].get('status') == 'active')
+    wait('the first answer', lambda: x.texts('said "Go"'))
+    first = topic(x)
+    x.send('v1', b'what I said meanwhile|4')
+    wait('the transcriber', x.asked)
+    code, out = switch(x, '--harness', 'beta', '--reason', REASON, '--session', first['session'])
+    assert code == 0, out
+    second = topic(x)
+    wait('beta open', lambda: topic(x)['session_state'] == 'open')
+    return first, second
+
+
+def on(x, session):
+    return sorted((t for t in x.observe()['turns'] if t['session'] == session and t['state'] != 'withdrawn'),
+                  key=lambda t: (t['started_at'], t['id']))
+
+
+def human_goes_first():
+    with voice_rig() as x:
+        _, second = switched_with_a_voice_pending(x)
+        # Long enough for a continuation to have started on beta.
+        time.sleep(1.5)
+        assert not on(x, second['session']), on(x, second['session'])
+        wait('the voice answered', lambda: x.texts('what I said meanwhile'), 30)
+        turns = wait('work on beta', lambda: on(x, second['session']))
+        assert not turns[0]['continuation'] and turns[0]['originals'], turns
+
+
+def stop_goes_first():
+    with voice_rig() as x:
+        _, second = switched_with_a_voice_pending(x)
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        wait('the stop confirmed', lambda: topic(x)['stop_state'] == 'stopped', 30)
+        time.sleep(1.5)
+        assert x.observe()['goals'][0]['status'] == 'paused', x.observe()['goals']
+        assert not [t for t in x.observe()['turns'] if t['continuation'] and t['session'] == second['session']], \
+            on(x, second['session'])
+
+
 def refused_without_its_adapter():
     with rig() as x:
         x.say('Hello [fixture:reply=Hi]')
@@ -202,4 +257,6 @@ if __name__ == '__main__':
     run([('S1 switched to another harness and back, attributed, at rest, once', switched_and_back),
          ('S2 a start with no adapter for the bound harness is refused and switches nothing',
           refused_without_its_adapter),
-         ('S3 an active goal is switched with its next continuation and goes on there', goal_carried_across)])
+         ('S3 an active goal is switched with its next continuation and goes on there', goal_carried_across),
+         ('S4 a voice still being written down at the switch goes before the carried goal', human_goes_first),
+         ('S5 a Stop after the switch, with that voice pending, leaves the carried goal paused', stop_goes_first)])

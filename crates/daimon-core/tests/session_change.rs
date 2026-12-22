@@ -246,6 +246,91 @@ fn a_renewal_keeps_a_pause_and_a_brake() {
     assert_eq!(paused, 1, "told once");
 }
 
+// ---- 3b: the human and a Stop the entry holds go first -------------------
+
+fn gated() -> CoreConfig {
+    CoreConfig {
+        ingress_gate: true,
+        ..config()
+    }
+}
+
+/// An entry with a journal may hold what the core has not seen (a human's
+/// voice still being written down, a Stop): the carried goal is not
+/// continued, by the core or by the new worker's hook, until the entry
+/// accounts for its journal. Then it goes on, once (review of #1877).
+#[test]
+fn a_carried_goal_waits_for_the_entry_to_account_for_its_journal() {
+    let (mut s, old) = with_goal(gated(), caps());
+    s.exit(&old);
+    let new = renew(&mut s).unwrap();
+    s.boot(&new);
+    assert!(s.core.ingress_owed(&c("c1")));
+    assert!(s.take_prepare(&new).is_none(), "continued past the journal");
+    assert_eq!(ask(&mut s, &new), Err(ContinuationRefusal::Held));
+    let t = s.t();
+    s.core.ingress_accounted(t, &c("c1")).unwrap();
+    s.drain();
+    assert!(!s.core.ingress_owed(&c("c1")));
+    let (turn, inputs) = s.take_prepare(&new).expect("the goal goes on");
+    assert_eq!(inputs[0].text, continuation_prompt("ship it"));
+    assert!(continuation(&s, &turn));
+    assert!(s.take_prepare(&new).is_none());
+}
+
+/// The human's message the entry applies before it accounts for its
+/// journal (a voice written down after the new session opened) is the new
+/// session's first work: no continuation runs ahead of it or beside it.
+#[test]
+fn the_humans_message_held_by_the_entry_goes_before_the_carried_goal() {
+    let (mut s, old) = with_goal(gated(), caps());
+    s.exit(&old);
+    let new = renew(&mut s).unwrap();
+    s.boot(&new);
+    assert!(s.take_prepare(&new).is_none());
+    let heard = s.say("c1", "what I said while it changed");
+    let (turn, inputs) = s.start(&new);
+    assert_eq!(
+        inputs.iter().map(|i| &i.original).collect::<Vec<_>>(),
+        [&heard]
+    );
+    assert!(!continuation(&s, &turn));
+    assert!(s.take_prepare(&new).is_none(), "a continuation beside it");
+    s.complete(&new, &turn, "answered");
+    assert!(
+        s.take_prepare(&new).is_none(),
+        "continued before the account"
+    );
+    assert!(
+        s.obs()
+            .turns
+            .iter()
+            .all(|t| !(t.continuation && t.session == new))
+    );
+}
+
+/// A Stop the entry applies before it accounts for its journal (one that
+/// arrived while the previous worker was being ended) wins: no continuation
+/// is ever committed for the carried goal, which stays paused, also after
+/// the account.
+#[test]
+fn a_stop_held_by_the_entry_leaves_the_carried_goal_paused() {
+    let (mut s, old) = with_goal(gated(), caps());
+    s.exit(&old);
+    let new = renew(&mut s).unwrap();
+    s.boot(&new);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    let t = s.t();
+    s.core.ingress_accounted(t, &c("c1")).unwrap();
+    s.drain();
+    s.advance(60_000);
+    assert!(s.take_prepare(&new).is_none(), "continued through the Stop");
+    assert_eq!(s.obs().goals[0].status, GoalStatus::Paused);
+    assert!(s.obs().turns.iter().all(|t| !t.continuation));
+}
+
 // ---- 4: the previous worker ends first -----------------------------------
 
 /// A renewal never opens the new session beside the previous worker: it
