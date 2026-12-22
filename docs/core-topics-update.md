@@ -88,8 +88,9 @@ a Claude turn or subagent silent for 6 h. `status` says how long ago a turn's la
 
 `/v1/health` `processes` is not used: it lists the harness itself, which is there while the Topic is at rest.
 
-A turn that begins in the instant between the last reading and the stop is not cut: its worker keeps it to its end
-and the next entry takes its outcome ([ADR 0009](adr/0009-production-adapters.md)). Limit: what runs inside
+A turn of the core that begins in the instant between the last reading and the stop is not cut: its worker keeps it to
+its end and the next entry takes its outcome ([ADR 0009](adr/0009-production-adapters.md)). Limits: that is not shown for
+a turn the harness opens by itself in that same instant; and what runs inside
 Antigravity's own process without a turn of the core is not seen.
 
 ### A goal that chains turns
