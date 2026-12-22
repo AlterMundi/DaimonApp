@@ -312,10 +312,11 @@ fn a_renewal_between_the_read_and_the_write_binds_the_new_session() {
         let by = Author::Human {
             id: daimon_core::ids::HumanId::new("100"),
         };
-        ok(ok(call(&handle, move |core, now| {
-            core.renew_session(now, &id, by, "between".into(), None)
-        })
-        .ok_or("host")));
+        ok(ok(handle
+            .call(move |host: &mut daimon_core::host::Host| {
+                host.renew_session(&id, by, "between".into(), None)
+            })
+            .ok_or("host")));
     });
     let raw = request(0, "Bound to the renewed session");
     let receipt = ok(s.run(&format!("commit {raw}")));

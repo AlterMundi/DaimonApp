@@ -527,6 +527,9 @@ fn a_renewal_seed_names_the_archived_transcript() {
     let operator = daimon_core::model::Author::Module {
         name: "operator".into(),
     };
+    // The previous worker is seen to end first (as `Host::renew_session`
+    // does).
+    s.exit(&old);
     let t = s.t();
     let new = s
         .core
@@ -556,13 +559,16 @@ fn session_renewal_keeps_continuity_on_the_same_harness() {
     s.core
         .set_goal(t, &c("c1"), "the objective".into(), human())
         .unwrap();
-    // A switch is refused while the goal is active (harness_switch.rs); a
-    // paused goal moves, paused.
+    // A paused goal moves, paused (an active one is carried across with its
+    // next continuation: session_change.rs).
     let t = s.t();
     s.core.pause_goal(t, &c("c1"), &human()).unwrap();
     let operator = daimon_core::model::Author::Module {
         name: "operator".into(),
     };
+    // The previous worker is seen to end first (as `Host::renew_session`
+    // does).
+    s.exit(&old);
     let t = s.t();
     let new = s
         .core
@@ -634,6 +640,7 @@ fn session_renewal_keeps_continuity_on_the_same_harness() {
     s.serve(&new, "answered");
     assert_eq!(s.outcome_of(&id), "settled");
     // A given seed replaces the continuity seed.
+    s.exit(&new);
     let t = s.t();
     let third = s
         .core
@@ -691,7 +698,9 @@ fn session_renewal_is_refused_unless_at_rest() {
         ),
         (1, Some(&sid))
     );
-    // Once at rest (the stop confirmed), it renews.
+    // Once at rest (the stop confirmed) and its worker seen to end, it
+    // renews.
+    s.exit(&sid);
     let new = renew(&mut s, "now at rest").unwrap();
     assert_ne!(new, sid);
     let t = s.t();
@@ -735,8 +744,8 @@ fn harness_switch_is_attributed_and_switches_back_to_a_new_session() {
     s.core
         .set_goal(t, &c("c1"), "the objective".into(), human())
         .unwrap();
-    // A switch is refused while the goal is active (harness_switch.rs); a
-    // paused goal moves, paused.
+    // A paused goal moves, paused (an active one is carried across with its
+    // next continuation: session_change.rs).
     let t = s.t();
     s.core.pause_goal(t, &c("c1"), &human()).unwrap();
     let operator = daimon_core::model::Author::Module {

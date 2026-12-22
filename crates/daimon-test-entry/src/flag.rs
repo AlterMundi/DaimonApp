@@ -487,7 +487,13 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only:
             let fail = std::env::var_os("DAIMON_TEST_FAIL_FIRST_CONTROL")
                 .map(std::path::PathBuf::from)
                 .filter(|m| !m.exists());
-            let done = call(handle, move |core, now| {
+            let done = handle.call(move |host: &mut daimon_core::host::Host| {
+                if host.core.applied(&key)? {
+                    return Ok(None);
+                }
+                crate::end_before(host, &id, &op, &arg)?;
+                let now = host.now();
+                let core = &mut host.core;
                 if let Some(marker) = fail {
                     let _ = std::fs::write(marker, b"failed once");
                     core.inject_commit_failures(1);

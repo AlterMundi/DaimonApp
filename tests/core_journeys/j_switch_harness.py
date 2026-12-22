@@ -19,6 +19,9 @@ S1. refused while a turn runs; once the stop settled, the switch to beta
     changes nothing; a restart resumes the beta session; switching back
     opens a third session on reference, seeded with the continuity seed of
     the beta native session, never the archived first one.
+S3. an active goal is switched with its next continuation (no Stop, no
+    pause first): it moves, active, to the beta session, and the goal goes
+    on there without a human message, never on the archived session.
 S2. a start whose configuration has no adapter for the harness the
     conversation is on is refused, naming it, and switches nothing;
     `rollback-check` names it too; with the adapter back, it starts.
@@ -151,6 +154,26 @@ def switched_and_back():
         assert x.observe()['goals'][0]['session'] == third['session']
 
 
+def goal_carried_across():
+    with rig() as x:
+        x.say('Go [fixture:goal=Keep going,hook_delay=600000]')
+        wait('the goal', lambda: (x.observe()['goals'] or [{}])[0].get('status') == 'active')
+        wait('the first answer', lambda: x.texts('said "Go"'))
+        first = topic(x)
+        code, out = switch(x, '--harness', 'beta', '--reason', REASON, '--session', first['session'])
+        assert code == 0, out
+        second = topic(x)
+        assert (second['harness'], second['revision']) == ('beta', 2), second
+        goal = x.observe()['goals'][0]
+        assert goal['status'] == 'active' and goal['session'] == second['session'], goal
+        # Nobody writes: the goal goes on in the beta session.
+        wait('the goal continued on beta', lambda: [
+            t for t in x.observe()['turns']
+            if t['continuation'] and t['session'] == second['session'] and t['state'] != 'withdrawn'])
+        assert not [t for t in x.observe()['turns'] if t['continuation'] and t['session'] == first['session']], \
+            'a continuation on the archived session'
+
+
 def refused_without_its_adapter():
     with rig() as x:
         x.say('Hello [fixture:reply=Hi]')
@@ -178,4 +201,5 @@ def refused_without_its_adapter():
 if __name__ == '__main__':
     run([('S1 switched to another harness and back, attributed, at rest, once', switched_and_back),
          ('S2 a start with no adapter for the bound harness is refused and switches nothing',
-          refused_without_its_adapter)])
+          refused_without_its_adapter),
+         ('S3 an active goal is switched with its next continuation and goes on there', goal_carried_across)])

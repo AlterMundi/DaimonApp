@@ -1,0 +1,367 @@
+//! The one session-change path a renewal and a harness switch share
+//! (review of #1872, conditions 3 and 4):
+//!
+//! - an active goal is carried across: it moves, active, to the new session
+//!   at a new revision, with what binds it at its revision (a wake no turn
+//!   took, a brake), and its next continuation is the new session's, after
+//!   what is queued and under the same check as any continuation;
+//! - the new session opens, and anything is offered or sent again, only once
+//!   the previous session's worker is seen to end; when its end cannot be
+//!   confirmed nothing changes, and that worker stays accounted for.
+//!
+//! The switch's own cases are in `harness_switch.rs`.
+
+mod common;
+use std::process::Command;
+use std::time::Duration;
+
+use common::{Sim, c, caps, config, human};
+use daimon_core::contract::{
+    AdapterEvent, Capabilities, ContinuationDecision, ContinuationRefusal, ControllerOp,
+    ControllerReply, Request, WaitCondition, continuation_prompt,
+};
+use daimon_core::host::{Host, Launcher};
+use daimon_core::ids::{HarnessName, RequestId, SessionId, SystemClock, Timestamp, TurnId};
+use daimon_core::model::{Author, GoalStatus, RefusalReason, TurnResult};
+use daimon_core::{Core, CoreConfig, CoreError, Store};
+
+fn operator() -> Author {
+    Author::Module {
+        name: "operator".into(),
+    }
+}
+
+/// Renews the session through the core, as the host does once the
+/// previous worker was seen to end.
+fn renew(s: &mut Sim) -> Result<SessionId, CoreError> {
+    let t = s.t();
+    let r = s.core.renew_session(
+        t,
+        &c("c1"),
+        operator(),
+        "the thread is refused".into(),
+        None,
+    );
+    s.drain();
+    r
+}
+
+/// Where the conversation is: its revision and session.
+fn place(s: &Sim) -> (u64, Option<SessionId>) {
+    let o = s.obs();
+    (
+        o.conversations[0].revision,
+        o.conversations[0].session.clone(),
+    )
+}
+
+/// A goal a human set, after one answered human message.
+fn with_goal(config: CoreConfig, caps: Capabilities) -> (Sim, SessionId) {
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps);
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "ship it".into(), human())
+        .unwrap();
+    s.drain();
+    (s, sid)
+}
+
+fn plain() -> Capabilities {
+    Capabilities {
+        native_goal: None,
+        ..caps()
+    }
+}
+
+fn continuation(s: &Sim, turn: &TurnId) -> bool {
+    s.obs()
+        .turns
+        .iter()
+        .any(|t| &t.id == turn && t.continuation)
+}
+
+/// The harness asks to continue the current goal: the turn, or the refusal.
+fn ask(s: &mut Sim, sid: &SessionId) -> Result<TurnId, ContinuationRefusal> {
+    let goal_revision = s.obs().goals[0].revision;
+    s.event(
+        sid,
+        AdapterEvent::ContinuationRequest {
+            request: RequestId::new("r"),
+            goal_revision,
+        },
+    );
+    match s.take_request(sid, |r| matches!(r, Request::Continuation { .. })) {
+        Some(Request::Continuation { decision, .. }) => match decision {
+            ContinuationDecision::Continue { turn, .. } => Ok(turn),
+            ContinuationDecision::Refuse { reason } => Err(reason),
+        },
+        other => panic!("no decision: {other:?}"),
+    }
+}
+
+// ---- 3: the goal is carried across ---------------------------------------
+
+/// An active goal moves, active, with its next continuation: the previous
+/// worker's stop hook went with it, so the core takes the goal up once the
+/// new session is idle, once, and nothing more goes to the archived one.
+#[test]
+fn a_renewal_carries_an_active_goal_and_its_next_continuation() {
+    let (mut s, old) = with_goal(config(), caps());
+    let before = s.obs().goals[0].revision;
+    s.exit(&old);
+    let new = renew(&mut s).unwrap();
+    assert_eq!(place(&s), (2, Some(new.clone())));
+    let g = &s.obs().goals[0];
+    assert_eq!(
+        (&g.session, g.status, g.revision),
+        (&new, GoalStatus::Active, before + 1)
+    );
+    s.boot(&new);
+    let (turn, inputs) = s.take_prepare(&new).expect("the goal goes on");
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].text, continuation_prompt("ship it"));
+    assert!(continuation(&s, &turn));
+    // Once: no second continuation beside it, none for the archived session.
+    assert!(s.take_prepare(&new).is_none());
+    assert!(s.take_prepare(&old).is_none());
+}
+
+/// What was queued goes first: the human's message is the new session's
+/// first turn, and no continuation runs beside it.
+#[test]
+fn a_renewal_serves_queued_input_before_the_goal() {
+    let (mut s, old) = with_goal(config(), caps());
+    s.exit(&old);
+    let asked = s.say("c1", "a question meanwhile");
+    let new = renew(&mut s).unwrap();
+    s.boot(&new);
+    let (turn, inputs) = s.start(&new);
+    assert_eq!(
+        inputs.iter().map(|i| &i.original).collect::<Vec<_>>(),
+        [&asked]
+    );
+    assert!(!continuation(&s, &turn));
+    assert!(s.take_prepare(&new).is_none(), "a continuation beside it");
+}
+
+/// A wake no turn took yet (the core's own continuation for it was refused
+/// before work) is still owed after the renewal, at the goal's new
+/// revision: it is carried by the new session's next turn, on a harness
+/// without a native goal too. Before, the new revision voided it and the
+/// goal stalled.
+#[test]
+fn a_renewal_carries_a_wake_no_turn_took() {
+    let cfg = CoreConfig {
+        wait_backoff_ms: 60_000,
+        wait_backoff_max_ms: 8 * 60_000,
+        ..config()
+    };
+    let (mut s, old) = with_goal(cfg, plain());
+    let token = s.core.controller_token(&c("c1")).unwrap();
+    let t = s.t();
+    let reply = s
+        .core
+        .controller(
+            t,
+            &token,
+            ControllerOp::GoalWait {
+                reason: "CI of the PR runs".into(),
+                on: WaitCondition::Time { after_ms: 5_000 },
+                deadline_ms: None,
+                every_ms: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    s.drain();
+    s.advance(6_000);
+    let (turn, _) = s.take_prepare(&old).expect("the wake's turn");
+    s.event(&old, AdapterEvent::Prepared { turn: turn.clone() });
+    assert!(
+        s.take_request(&old, |r| matches!(r, Request::Commit { .. }))
+            .is_some()
+    );
+    s.outcome(
+        &old,
+        &turn,
+        TurnResult::RefusedBeforeWork {
+            reason: RefusalReason::Busy,
+            reset: None,
+        },
+    );
+    assert!(s.obs().goals[0].woken.is_some(), "not taken");
+    s.exit(&old);
+    let new = renew(&mut s).unwrap();
+    s.boot(&new);
+    s.advance(10 * 60 * 1000);
+    assert!(s.obs().goals[0].woken.is_some(), "the wake was voided");
+    let (turn, inputs) = s.take_prepare(&new).expect("the wake is carried across");
+    assert!(
+        inputs[0].text.contains("its time came"),
+        "{}",
+        inputs[0].text
+    );
+    assert!(continuation(&s, &turn));
+}
+
+/// What stops a goal stays as it was: a paused goal moves paused and is
+/// not taken up, and a goal the loop brake stopped is not continued again
+/// by a renewal (its human is told once).
+#[test]
+fn a_renewal_keeps_a_pause_and_a_brake() {
+    let (mut s, old) = with_goal(config(), caps());
+    let t = s.t();
+    s.core.pause_goal(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    s.exit(&old);
+    let new = renew(&mut s).unwrap();
+    s.boot(&new);
+    assert_eq!(s.obs().goals[0].status, GoalStatus::Paused);
+    assert!(s.take_prepare(&new).is_none());
+
+    let limited = CoreConfig {
+        automatic_limit: 2,
+        human_goal_limit: 2,
+        ..config()
+    };
+    let (mut s, old) = with_goal(limited, caps());
+    for i in 0..2 {
+        let turn = ask(&mut s, &old).unwrap();
+        s.complete(&old, &turn, &format!("step {i}"));
+    }
+    assert_eq!(ask(&mut s, &old), Err(ContinuationRefusal::Braked));
+    s.exit(&old);
+    let new = renew(&mut s).unwrap();
+    s.boot(&new);
+    assert!(s.take_prepare(&new).is_none(), "continued past the brake");
+    let paused = s
+        .obs()
+        .deliveries
+        .iter()
+        .filter(|d| d.text.starts_with("Paused: "))
+        .count();
+    assert_eq!(paused, 1, "told once");
+}
+
+// ---- 4: the previous worker ends first -----------------------------------
+
+/// A renewal never opens the new session beside the previous worker: it
+/// is refused while the core knows that worker (it runs), and while a turn
+/// a lost worker left may still run in the harness (after a restart,
+/// before any new worker said all it started ended). A refused renewal
+/// changes nothing: no end, no start, nothing sent again.
+#[test]
+fn a_renewal_waits_for_the_previous_worker_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let lost = Capabilities {
+        resume: false,
+        ..caps()
+    };
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), lost.clone());
+    let first = s.conversation("c1", "alpha");
+    s.say("c1", "answered");
+    s.serve(&first, "done");
+    let (ended, started) = (s.ended.len(), s.started.len());
+    let refused = renew(&mut s);
+    assert!(
+        matches!(&refused, Err(CoreError::Rejected(why)) if why.contains("seen to end")),
+        "{refused:?}"
+    );
+    assert_eq!((s.ended.len(), s.started.len()), (ended, started));
+    assert_eq!(place(&s), (1, Some(first.clone())));
+
+    let unknown = s.say("c1", "exposed, then the worker was lost");
+    let _ = s.start(&first);
+    s.exit(&first);
+    assert_eq!(s.outcome_of(&unknown), "uncertain");
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), lost, now);
+    let refused = renew(&mut s);
+    assert!(
+        matches!(&refused, Err(CoreError::Rejected(why)) if why.contains("lost")),
+        "{refused:?}"
+    );
+    assert_eq!(place(&s), (1, Some(first.clone())));
+    assert!(!s.ended.contains(&first));
+
+    // A new worker opens (all the earlier one ran has ended) and is seen to
+    // end: the renewal goes, and what is of unknown outcome is not sent
+    // again by it.
+    s.boot(&first);
+    s.exit(&first);
+    let second = renew(&mut s).unwrap();
+    assert_eq!(place(&s), (2, Some(second)));
+    let phase = s.outcome_of(&unknown);
+    assert!(
+        ["uncertain", "reconciliation"].contains(&phase.as_str()),
+        "{phase}"
+    );
+}
+
+/// A worker that only sleeps: it never opens, and ends when killed.
+struct Sleeper;
+impl Launcher for Sleeper {
+    fn command(&self, _: &SessionId, _: &HarnessName) -> Option<Command> {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60");
+        Some(cmd)
+    }
+}
+
+/// Through the host, as every entry renews: the previous worker is ended
+/// and its end observed before the core renews. When that end is not
+/// observed (a failed wait) nothing is renewed, and the worker stays
+/// accounted for (the core refuses a session change until it ended); once
+/// it is reaped and its end reported, the renewal goes.
+#[test]
+fn the_host_renews_only_once_the_previous_worker_is_seen_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let first = s.conversation("c1", "alpha");
+    s.say("c1", "hello");
+    s.serve(&first, "answered");
+    let now = s.now + 10;
+    drop(s);
+    let core = Core::open(Store::open(&path).unwrap(), config(), Timestamp(now)).unwrap();
+    let mut host = Host::new(core, Box::new(Sleeper), Box::new(SystemClock));
+    host.apply();
+    let at = |host: &Host| {
+        let o = host.core.observe();
+        (
+            o.conversations[0].revision,
+            o.conversations[0].session.clone(),
+        )
+    };
+    assert_eq!(at(&host), (1, Some(first.clone())));
+    // Its end is not seen within the session change's wait.
+    host.set_switch_end_wait(Duration::from_millis(300));
+    host.inject_wait_failures(1_000);
+    let refused = host.renew_session(&c("c1"), operator(), "refused thread".into(), None);
+    assert!(
+        matches!(&refused, Err(CoreError::Rejected(why)) if why.contains("not observed")),
+        "{refused:?}"
+    );
+    assert_eq!(at(&host), (1, Some(first.clone())), "renewed beside it");
+    let accounted = host.core.check_renew(&c("c1"), "refused thread");
+    assert!(
+        matches!(&accounted, Err(CoreError::Rejected(why)) if why.contains("told to end")),
+        "{accounted:?}"
+    );
+    host.inject_wait_failures(0);
+    let reaped = host
+        .run_until(Duration::from_secs(10), |core| {
+            core.check_renew(&c("c1"), "r").is_ok()
+        })
+        .unwrap();
+    assert!(reaped, "{:?}", host.trace);
+    let second = host
+        .renew_session(&c("c1"), operator(), "refused thread".into(), None)
+        .unwrap();
+    assert_eq!(at(&host), (2, Some(second)));
+}
