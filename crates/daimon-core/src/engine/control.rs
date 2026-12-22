@@ -107,6 +107,15 @@ pub fn human_renew_reason(reason: &str) -> String {
     }
 }
 
+/// A goal that takes no next continuation for now ([`Core::rest_goal`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Rest {
+    pub until: Timestamp,
+    pub why: String,
+    /// A continuation was refused meanwhile: no stop hook will ask again.
+    pub refused: bool,
+}
+
 impl Core {
     /// Creates a conversation. It serves nothing until a harness is
     /// selected: there is no default harness (F9).
@@ -930,6 +939,53 @@ impl Core {
         }
     }
 
+    /// Until `until` (none: no longer) the conversation's active goal takes no
+    /// next continuation, so a restart its owner waits to make finds it at
+    /// rest. Nothing running is cut, a message is served as ever, and the
+    /// goal keeps its status and revision. It ends by itself: at `until`, or
+    /// with this process; a continuation refused meanwhile is then resumed.
+    pub fn rest_goal(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        until: Option<Timestamp>,
+        why: String,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            if let Some(until) = until.filter(|u| *u > now) {
+                let refused = core.resting.get(conversation).is_some_and(|r| r.refused);
+                let rest = Rest {
+                    until,
+                    why,
+                    refused,
+                };
+                core.resting.insert(conversation.clone(), rest);
+            } else {
+                core.end_rest(conversation);
+            }
+            Ok(())
+        })
+    }
+
+    fn end_rest(&mut self, conversation: &ConversationId) {
+        if self.resting.remove(conversation).is_some_and(|r| r.refused) {
+            self.arm_resume(conversation);
+        }
+    }
+
+    /// The rests that are over.
+    pub(crate) fn rest_tick(&mut self) {
+        let over: Vec<ConversationId> = self
+            .resting
+            .iter()
+            .filter(|(_, r)| r.until <= self.now)
+            .map(|(c, _)| c.clone())
+            .collect();
+        for conversation in over {
+            self.end_rest(&conversation);
+        }
+    }
+
     /// Resumes a goal that is paused, or that the loop brake stopped.
     pub fn resume_goal(
         &mut self,
@@ -1196,6 +1252,7 @@ impl Core {
             .ok_or(ContinuationRefusal::Held)?;
         if conv.stop.is_some()
             || self.ingress_owed.contains(&conv.id)
+            || self.resting.contains_key(&conv.id)
             || session.state != SessionState::Open
             || self.link(sid).leaving().is_some()
             || conv.session.as_ref() != Some(sid)
@@ -1314,6 +1371,11 @@ impl Core {
                 ContinuationDecision::Continue { turn, continuity }
             }
             Err(reason) => {
+                if let Some(s) = self.state.sessions.get(sid)
+                    && let Some(rest) = self.resting.get_mut(&s.conversation)
+                {
+                    rest.refused = true;
+                }
                 if reason == ContinuationRefusal::Braked
                     && let Some(s) = self.state.sessions.get(sid).cloned()
                 {

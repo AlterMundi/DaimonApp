@@ -605,8 +605,13 @@ impl Core {
                         .goals
                         .get(&c.id)
                         .filter(|g| g.status == crate::model::GoalStatus::Active)
-                        .and_then(|g| g.waiting.as_ref())
-                        .map(crate::model::GoalWait::describe),
+                        .and_then(|g| {
+                            let rest = self.resting.get(&c.id).map(|r| r.why.clone());
+                            g.waiting
+                                .as_ref()
+                                .map(crate::model::GoalWait::describe)
+                                .or(rest)
+                        }),
                     kept_texts: c.kept_texts.clone(),
                 }
             })

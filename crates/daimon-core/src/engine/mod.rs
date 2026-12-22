@@ -442,6 +442,9 @@ pub struct Core {
     /// restart rebuilds it for every active goal, since the entry replays
     /// its journal beside the recovered workers).
     pub(crate) ingress_owed: BTreeSet<ConversationId>,
+    /// Conversations whose goal takes no next continuation for now
+    /// ([`Core::rest_goal`]; not stored: a restart is what it waits for).
+    pub(crate) resting: BTreeMap<ConversationId, control::Rest>,
     /// The checks and wake prompts of waiting goals (not stored: derived
     /// from the goals' durable waits).
     pub(crate) waits: wait::Waits,
@@ -613,6 +616,7 @@ impl Core {
             hook_window: BTreeMap::new(),
             resume: BTreeMap::new(),
             ingress_owed: BTreeSet::new(),
+            resting: BTreeMap::new(),
             waits: wait::Waits::default(),
             effects: Vec::new(),
             events: Vec::new(),

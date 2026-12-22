@@ -282,6 +282,41 @@ fn reap(handle: &HostHandle, config: &Config) {
     }
 }
 
+/// The longest a rest file may ask for: who asks renews it while it waits.
+const REST_MS: u64 = 120_000;
+
+/// The end of the rest a `goal-rest.json` asks for, and why. None: no file,
+/// not one, over, or longer than it may be.
+fn rest(body: &[u8], now: u64) -> Option<(u64, String)> {
+    let asked: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let until = asked["until_ms"].as_u64()?;
+    let why = asked["why"].as_str()?.to_string();
+    (until > now && until <= now + REST_MS).then_some((until, why))
+}
+
+/// Lets the goal rest while `DIR/goal-rest.json` asks for it, so that an
+/// update of this entry finds an idle moment ([`Core::rest_goal`]).
+fn rest_goal(handle: &HostHandle, config: &Config) {
+    let file = config.dir.join("goal-rest.json");
+    let mut told = None;
+    loop {
+        let asked = std::fs::read(&file).ok().and_then(|b| rest(&b, now()));
+        if asked != told {
+            let home = ConversationId::new(&config.conversation.id);
+            let (until, why) = asked.clone().unzip();
+            let done = call(handle, move |core, now| {
+                core.rest_goal(now, &home, until.map(Timestamp), why.unwrap_or_default())
+            });
+            match done {
+                None => return,
+                Some(Err(e)) => eprintln!("daimon-entry: {}: {e}", file.display()),
+                Some(Ok(())) => told = asked,
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 fn pacing() -> u64 {
     1_000
 }
@@ -854,6 +889,10 @@ fn run(config: Config) -> Result<(), String> {
         std::thread::spawn(move || reap(&handle, &config));
     }
     {
+        let (handle, config) = (handle.clone(), config.clone());
+        std::thread::spawn(move || rest_goal(&handle, &config));
+    }
+    {
         let (handle, config, flag, gate) =
             (handle.clone(), config.clone(), flag.clone(), gate.clone());
         std::thread::spawn(move || {
@@ -1044,6 +1083,18 @@ mod tests {
             .into_iter()
             .filter(|e| matches!(e, Effect::Start { .. }))
             .count()
+    }
+
+    /// Only a rest its asker keeps renewing: nothing holds a goal for long.
+    #[test]
+    fn a_goal_rest_is_short_and_ends() {
+        let ask = |until: u64| json!({ "until_ms": until, "why": "an update" }).to_string();
+        let asked = |until| super::rest(ask(until).as_bytes(), 1_000);
+        assert_eq!(asked(31_000), Some((31_000, "an update".into())));
+        assert_eq!(asked(1_000), None);
+        assert_eq!(asked(1_001 + super::REST_MS), None);
+        assert_eq!(super::rest(b"{}", 1_000), None);
+        assert_eq!(super::rest(b"half", 1_000), None);
     }
 
     /// A session runs the adapter of its own harness; `adapters` may not

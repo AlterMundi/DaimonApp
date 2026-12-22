@@ -971,3 +971,70 @@ fn a_queued_routine_original_at_rest_is_named_for_a_rollback() {
     assert!(s.core.goals_waiting_behind_routine().is_empty());
     let _ = sid;
 }
+
+fn rest(s: &mut Sim, ms: u64) {
+    let (at, until) = (Timestamp(s.now), Timestamp(s.now + ms));
+    s.core
+        .rest_goal(at, &c("c1"), Some(until), "an update waits".into())
+        .unwrap();
+}
+
+fn waiting_for(s: &Sim) -> Option<String> {
+    s.obs().conversations[0].goal_waiting.clone()
+}
+
+/// An update waits for an idle moment of a goal that chains turns: the goal
+/// takes no next continuation, the turn that runs is not cut, and it goes on
+/// by itself once the rest is over.
+#[test]
+fn a_resting_goal_takes_no_continuation_and_goes_on_when_the_rest_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, sid) = with_goal(&dir.path().join("core.db"));
+    let turn = ask(&mut s, &sid).expect("the goal continues");
+    rest(&mut s, 60_000);
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Interrupt { .. }))
+            .is_none(),
+        "what runs is not cut"
+    );
+    s.complete(&sid, &turn, "step");
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Held));
+    assert_eq!(waiting_for(&s).as_deref(), Some("an update waits"));
+    // Renewed while the update waits, it still knows what it refused.
+    rest(&mut s, 60_000);
+    s.advance(50_000);
+    assert!(s.take_core_continuation(&sid).is_none(), "it rests");
+    s.advance(20_000);
+    assert!(
+        s.take_core_continuation(&sid).is_some(),
+        "it goes on by itself"
+    );
+    assert_eq!(waiting_for(&s), None);
+}
+
+/// A message is served while the goal rests.
+#[test]
+fn a_resting_goal_holds_no_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, sid) = with_goal(&dir.path().join("core.db"));
+    let turn = ask(&mut s, &sid).expect("the goal continues");
+    rest(&mut s, 60_000);
+    s.complete(&sid, &turn, "step");
+    s.say("c1", "and this?");
+    s.serve(&sid, "that too");
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Held));
+}
+
+/// The restart the rest was for ends it: it is not stored.
+#[test]
+fn a_rest_ends_with_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, sid) = with_goal(&path);
+    let turn = ask(&mut s, &sid).expect("the goal continues");
+    rest(&mut s, 100_000);
+    s.complete(&sid, &turn, "step");
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Held));
+    let mut s = restart(s, &path, &sid);
+    assert!(resumed(&mut s, &sid).is_some(), "the core resumes the goal");
+}
