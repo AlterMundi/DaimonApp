@@ -501,7 +501,8 @@ def j2_refused():
         held.write_text('1000')
         e.kill_harness()
         stuck = e.say('Stuck')
-        e.wait('some refusals', lambda: int(held.read_text()) < 997)
+        # Empty while the harness rewrites it.
+        e.wait('some refusals', lambda: int(held.read_text() or 1000) < 997)
         e.wait('it kept', lambda: e.outcome(stuck) == 'retained_unsent')
         assert received(e, 'Stuck') == 0 and [r['id'] for r in records(e)] == [thread], 'a silent new thread'
         assert any('Your message is kept' in m['text'] for m in list(e.bot.sent)), e.bot.sent
