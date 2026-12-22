@@ -87,9 +87,10 @@ def exposed(x, marker):
 
 
 def posted(x, marker):
-    """Posts that show the question; the goal's own replies in #Rewrite repeat
-    its objective, which is the question here."""
-    posts = [p for p in door.shown(x, marker) if not p.startswith('Continuing goal: ')]
+    """Posts that show the question; the goal's own announcement and replies in
+    #Rewrite repeat its objective, which is the question here."""
+    own = ('Continuing goal: ', 'The session set the goal (revision ')
+    posts = [p for p in door.shown(x, marker) if not p.startswith(own)]
     for post in posts:
         print('posted:', json.dumps(post))
     return len(posts)
