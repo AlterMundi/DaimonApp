@@ -55,6 +55,52 @@ fn the_agents_write_a_short_message_before_long_work() {
     );
 }
 
+/// Antigravity's ACP takes the standing text only at its system prompt's
+/// append slot (no replacement of its own prompt): the whole base context
+/// goes there, the identity first, on `session/new` and `session/load` alike
+/// (`session_params`). The longest the entry gives still fits.
+#[test]
+fn antigravity_takes_the_whole_base_context_at_system_rank() {
+    let base = daimon_core::contract::BaseContext {
+        engine: "the new core: daimon-entry".into(),
+        conversation_name: Some("Ratios".into()),
+        dmk_writer: None,
+        ..Default::default()
+    };
+    let facts = daimon_adapter_kit::context::Facts {
+        harness: "acp",
+        profile: "antigravity",
+        version: "1.6.1",
+        model: Some("gemini-4-neon-high"),
+        conversation: "160773344:1",
+        workspace: "/w",
+        ..Default::default()
+    };
+    let block = daimon_adapter_kit::context::block(&base, &facts);
+    let longest = format!(
+        "{}\n\n{}\n\n{}",
+        "x".repeat(16 * 1024),
+        "o".repeat(16 * 1024),
+        "d".repeat(16 * 1024)
+    );
+    let standing =
+        daimon_adapter_kit::driver::compose_standing(&longest, Some(&block), Some(SHORT_FIRST));
+    let init = json!({ "agentCapabilities": { "_meta": { "antigravity": { "systemPrompt": { "append": true } } } } });
+    let meta = antigravity::identity(&init, &standing).unwrap();
+    let given = meta["antigravity"]["systemPrompt"]["append"]
+        .as_str()
+        .unwrap();
+    assert!(given.starts_with("xxx"));
+    assert!(
+        given.contains(
+            "Harness: acp (antigravity profile), version 1.6.1. Model: gemini-4-neon-high."
+        )
+    );
+    assert!(given.ends_with(SHORT_FIRST));
+    let over = "x".repeat(daimon_adapter_kit::context::MAX_STANDING_BYTES + 3 + SHORT_FIRST.len());
+    assert!(antigravity::identity(&init, &over).is_err());
+}
+
 #[test]
 fn a_tool_call_closes_the_message_before_it() {
     let mut acp = prompting();

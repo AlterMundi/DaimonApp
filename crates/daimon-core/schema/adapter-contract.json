@@ -3,6 +3,17 @@
     "AdapterConfig": {
       "description": "Everything the adapter needs to reach its own services, given explicitly\n(never taken from the harness's ambient environment; F16).",
       "properties": {
+        "base_context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BaseContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the entry knows of the body the session serves, for the base\ncontext the adapter gives the harness after the standing identity.\nAbsent: the adapter gives the standing identity alone, as before."
+        },
         "outputs": {
           "description": "A directory of this session alone where the adapter keeps a copy of the\nfiles its turns made until the core has them (1.9, #1555). Absent: it\nnames them where they are, in the workspace.",
           "type": [
@@ -531,6 +542,24 @@
           "type": "object"
         },
         {
+          "description": "Where the harness keeps the native session's transcript, once it is\nknown and whenever it moves: a later session of the conversation names\nit in its continuity seed, so that the archived history can be read.",
+          "properties": {
+            "event": {
+              "const": "transcript",
+              "type": "string"
+            },
+            "path": {
+              "description": "Its path.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The harness is ready to continue its goal (for example from a stop\nhook); the core decides.",
           "properties": {
             "event": {
@@ -726,6 +755,54 @@
           "type": "object"
         }
       ]
+    },
+    "BaseContext": {
+      "description": "What the entry tells the adapter of the body a session serves, beside\nwhat the adapter knows itself (its harness, model and workspace and the\nconversation it opens). The adapter composes from it a short block after\nthe standing identity, on open and on resume.",
+      "properties": {
+        "conversation_name": {
+          "description": "The conversation's title, where it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display_name": {
+          "description": "The owner-configured display name of this body.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dmk_writer": {
+          "description": "The owner's DMK writer (a wrapper of `memoryctl.py`), where one is\nconfigured: shared DMK writes go through it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "engine": {
+          "description": "The engine that serves the conversation, as the harness is told it.",
+          "type": "string"
+        },
+        "human_name": {
+          "description": "How that human is named to the harness, where the owner chose a\nname; else only \"your paired human\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "paired_human": {
+          "description": "The author label of the human paired with this daimon, as prompts\nname it (`human:ID`), whom the entry authenticated.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "engine"
+      ],
+      "type": "object"
     },
     "Capabilities": {
       "description": "Declared capabilities (A.3 Descriptor).",

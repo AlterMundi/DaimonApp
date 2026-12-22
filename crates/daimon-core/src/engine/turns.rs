@@ -214,6 +214,13 @@ impl Core {
                 }
             }
             AdapterEvent::Probed { result } => self.on_probed(sid, &result),
+            AdapterEvent::Transcript { path } => {
+                let mut s = session;
+                if s.transcript.as_deref() != Some(path.as_str()) {
+                    s.transcript = Some(path);
+                    self.put_session(s);
+                }
+            }
             AdapterEvent::WriterYielded { handover, evidence } => {
                 let now = self.now;
                 if let Some(link) = self.links.get_mut(sid) {

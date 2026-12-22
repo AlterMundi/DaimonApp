@@ -334,6 +334,48 @@ any valid revision opens it before the refusal. Otherwise the incident is the
 notice and the health field. `--identity-check` and `--identity-write` of the old
 engine still validate the same file.
 
+### The base context and identity first
+
+Every harness gets one standing text, composed in the kit
+(`adapters/kit/src/context.rs`), the identity always first:
+
+1. the standing identity, then (only with one: a `body_orientation` or
+   `doctrine` without `standing_identity` refuses the start, and never stands in
+   for it) `body_orientation` (the being's orientation for
+   this body, for CompAII its `EMBODIMENT.md`) and `doctrine` (an owner-held
+   doctrine file), each validated as the identity is (16 KiB, last valid
+   revision served, an invalid one at start refuses the start), then a role's
+   duties;
+2. `# This body`: the display name (`display_name`), the engine, harness,
+   version and model, the conversation and workspace, the configured pairing
+   (`human`, named as `human_name` only where the owner sets one; described as
+   configuration, never as evidence of who wrote a message), the routed/peer-data and holds lines, a `daimon_status` hint only where
+   the owner's servers give it, the skills line where there are plugin
+   directories, the Telegram style for harnesses other than Claude, where
+   earlier sessions are (no history tool yet), the DMK writer (`dmk_writer`);
+3. the workspace's `CONTINUITY.md` (8 KiB, a regular file, framed as a
+   possibly stale project checkpoint);
+4. the file rule and a profile's own rule.
+
+Without the entry's base context (a raw open request) only 1 and 4 are given.
+With it, a turn that ended at a quota boundary after work, was stopped or has
+an unknown outcome is told in the next prompt. An adapter tells the core where
+the harness keeps the transcript (Claude Code's `.jsonl`, Codex's rollout), and
+the seed of the session that follows names that path.
+
+Identity first: Claude (`--system-prompt`, an unrecorded custom prompt through
+the Agent SDK bridge) and Codex (`baseInstructions`, on `thread/start` and
+`thread/resume`) take the standing text instead of their own base prompt,
+followed by the reviewed appendix of `adapters/{claude,codex}/identity-first/`
+(compiled into the adapters) for the installed version (and Codex model): the
+exact one, else the newest older, else the newest. Without one (an unknown
+version, a Codex model with no capture) the text keeps the append placement,
+said on the adapter's error output. `--option identity-first=off` is the
+rollback. Antigravity takes it at its system-prompt rank (agy-sdk replaces
+"You are Antigravity"; ACP appends). Check the appendices against an installed
+harness with `scripts/harness_identity_appendix.py` (copy it with
+`adapters/{claude,codex}/identity-first/` into the release, same layout).
+
 ## The conversation's role (#1785)
 
 `role` in the entry's configuration names the conversation's role in the

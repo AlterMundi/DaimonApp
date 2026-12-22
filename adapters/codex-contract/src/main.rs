@@ -24,8 +24,8 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
-    Backend, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc, SteerAnswer, Transport,
-    bridge,
+    Args, Backend, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc, SteerAnswer,
+    Transport, bridge,
 };
 use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -77,6 +77,11 @@ struct Codex {
     trust: Value,
     /// The thread was resumed, so it keeps the standing identity it has.
     resumed: bool,
+    /// Where Codex keeps the thread's rollout (`thread.path`), once known.
+    rollout: Option<String>,
+    /// The standing text replaced the base instructions (identity first), on
+    /// start or on resume: nothing more is added to a resumed thread's turns.
+    first: bool,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Picture>>,
 }
@@ -136,6 +141,46 @@ fn ambient(read: &Value) -> serde_json::Map<String, Value> {
         }
     }
     off
+}
+
+/// Places the standing text in a thread's parameters: as its base
+/// instructions where identity first applies (true), else at the start of its
+/// developer instructions.
+fn place_identity(
+    args: &Args,
+    version: &str,
+    identity: &str,
+    p: &mut Value,
+) -> Result<bool, String> {
+    if identity.is_empty() {
+        return Ok(false);
+    }
+    let first = daimon_adapter_kit::context::identity_first(args, version, "codex", identity)?;
+    if let Some(base) = first {
+        p["baseInstructions"] = json!(base);
+        Ok(true)
+    } else {
+        p["developerInstructions"] = json!(identity);
+        Ok(false)
+    }
+}
+
+/// What a turn of a resumed thread adds of the standing text: nothing where
+/// its base instructions carry it (`first`).
+fn resumed_context(resumed: bool, first: bool, identity: &str) -> Option<Value> {
+    if !resumed || first || identity.is_empty() {
+        return None;
+    }
+    let value = format!("This replaces any earlier standing identity:\n\n{identity}");
+    Some(json!({ "standing_identity": { "value": value, "kind": "application" } }))
+}
+
+/// The rollout path a `thread/start` or `thread/resume` answer gives.
+fn rollout(answer: &Value) -> Option<String> {
+    answer["thread"]["path"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
 }
 
 /// The text of a user item, as it was given (its pictures left out).
@@ -550,6 +595,14 @@ impl Codex {
             for s in offer.servers.clone() {
                 if servers.contains_key(&s.name) {
                     if offer.selected().contains(&s) {
+                        // Merged, the two would mix their commands and
+                        // variables: the owner's is left out, and said, so
+                        // that the clash is resolved (one of them renamed or
+                        // the other removed) rather than unseen.
+                        eprintln!(
+                            "MCP server {} of the owner's list is left out: {TAKEN} (even a disabled one); rename one of them or remove Codex's",
+                            s.name
+                        );
                         offer.leave_out(&s.name, TAKEN);
                     } else {
                         return Err(json!({ "message": format!("{}: {TAKEN}", s.name) }));
@@ -609,9 +662,14 @@ impl Codex {
         if !self.trust.is_null() {
             p["config"]["hooks.state"] = self.trust.clone();
         }
-        if !req.identity.is_empty() {
-            p["developerInstructions"] = json!(req.identity);
-        }
+        // Identity first (kit `context`): the standing text replaces Codex's
+        // base instructions ("You are Codex..."), followed by the reviewed
+        // appendix of this version and model, on start and on resume alike
+        // (Codex takes `baseInstructions` over a resumed thread's recorded
+        // ones). Without an appendix it leads the developer instructions,
+        // under Codex's own, as before.
+        self.first =
+            place_identity(&kit.args, &kit.version, &req.identity, &mut p).map_err(|e| json!(e))?;
         if let Some(m) = kit.args.option("model") {
             p["model"] = json!(m);
         }
@@ -652,8 +710,9 @@ impl Codex {
         let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
         let r = kit.rpc(&mut p, "thread/resume", &params, timeout);
         self.proc = Some(p);
-        r.map(|_| {
+        r.map(|r| {
             self.resumed = true;
+            self.rollout = rollout(&r).or(self.rollout.take());
             kit.mcp_applied(&offer);
         })
     }
@@ -671,6 +730,10 @@ impl Backend for Codex {
 
     fn takes_mcp_servers(&self, _profile: &str) -> bool {
         true
+    }
+
+    fn transcript(&self, _kit: &Kit) -> Option<String> {
+        self.rollout.clone()
     }
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {
         (profile == "app-server").then(|| Capabilities {
@@ -712,6 +775,7 @@ impl Backend for Codex {
             let r = kit.rpc(&mut p, "thread/start", &params, START);
             self.proc = Some(p);
             let r = r.map_err(|e| format!("thread/start: {e}"))?;
+            self.rollout = rollout(&r);
             self.thread = r["thread"]["id"]
                 .as_str()
                 .ok_or("thread/start returned no thread")?
@@ -759,10 +823,8 @@ impl Backend for Codex {
         // goes on with the old ones. It remembers this context by its key and
         // adds it to the thread only when it changed.
         let identity = self.open_req.as_ref().map_or("", |o| &o.identity);
-        if self.resumed && !identity.is_empty() {
-            let value = format!("This replaces any earlier standing identity:\n\n{identity}");
-            params["additionalContext"] =
-                json!({ "standing_identity": { "value": value, "kind": "application" } });
+        if let Some(context) = resumed_context(self.resumed, self.first, identity) {
+            params["additionalContext"] = context;
         }
         let sent = self.send("turn/start", &params, Some(Pending::Start));
         self.start_id = format!("a{}", self.seq);
@@ -910,6 +972,88 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Identity first: the standing text (identity, orientation, the block of
+    /// this body) replaces Codex's base instructions on `thread/start` and on
+    /// `thread/resume` alike (both take these parameters), and a resumed
+    /// thread's turns add nothing. Without an appendix it leads the developer
+    /// instructions, and a resumed thread is told it with each turn.
+    #[test]
+    fn the_standing_text_replaces_codexs_base_instructions() {
+        let base = daimon_core::contract::BaseContext {
+            engine: "the new core: daimon-entry".into(),
+            conversation_name: Some("BrainStorm".into()),
+            dmk_writer: Some("/opt/dmk/bin/dmk".into()),
+            ..Default::default()
+        };
+        let facts = daimon_adapter_kit::context::Facts {
+            harness: "codex",
+            profile: "app-server",
+            version: "codex-cli 0.177.4",
+            model: Some("gpt-6.3-astra"),
+            conversation: "160773344:492442",
+            workspace: "/w",
+            ..Default::default()
+        };
+        let block = daimon_adapter_kit::context::block(&base, &facts);
+        let identity =
+            daimon_adapter_kit::driver::compose_standing("I am CompAII.", Some(&block), None);
+        let args = Args {
+            options: vec![("model".into(), "gpt-6.3-astra".into())],
+            ..Args::default()
+        };
+        for resumed in [false, true] {
+            let mut p = json!({ "cwd": "/w" });
+            let first = place_identity(&args, "codex-cli 0.177.4", &identity, &mut p)
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(first);
+            let base = p["baseInstructions"]
+                .as_str()
+                .unwrap_or_else(|| panic!("none"));
+            assert!(base.starts_with("I am CompAII.\n\n# This body\n"));
+            assert!(base.contains("Model: gpt-6.3-astra."));
+            assert!(base.contains("DMK wrapper at \"/opt/dmk/bin/dmk\""));
+            assert!(!base.contains("You are Codex"));
+            assert!(p.get("developerInstructions").is_none());
+            assert_eq!(resumed_context(resumed, first, &identity), None);
+        }
+        // No capture of this model: the developer instructions, as before.
+        let other = Args {
+            options: vec![("model".into(), "gpt-7-other".into())],
+            ..Args::default()
+        };
+        let mut p = json!({});
+        assert!(
+            !place_identity(&other, "codex-cli 0.177.4", &identity, &mut p)
+                .unwrap_or_else(|e| panic!("{e}"))
+        );
+        assert_eq!(p["developerInstructions"], json!(identity));
+        assert!(p.get("baseInstructions").is_none());
+        let told = resumed_context(true, false, &identity).unwrap_or_else(|| panic!("none"));
+        assert!(
+            told["standing_identity"]["value"]
+                .as_str()
+                .unwrap_or_else(|| panic!("none"))
+                .ends_with(&identity)
+        );
+        assert_eq!(resumed_context(false, false, &identity), None);
+    }
+
+    /// The rollout path `thread/start` and `thread/resume` give is the
+    /// transcript the kit tells the core.
+    #[test]
+    fn the_rollout_is_the_transcript() {
+        let answer = json!({ "thread": { "id": "t", "path": "/state/sessions/rollout-t.jsonl" } });
+        assert_eq!(
+            rollout(&answer).as_deref(),
+            Some("/state/sessions/rollout-t.jsonl")
+        );
+        assert_eq!(
+            rollout(&json!({ "thread": { "id": "t", "path": "" } })),
+            None
+        );
+        assert_eq!(rollout(&json!({ "thread": { "id": "t" } })), None);
+    }
 
     /// A steer's user item is matched by the text that was sent, whatever
     /// pictures went with it.

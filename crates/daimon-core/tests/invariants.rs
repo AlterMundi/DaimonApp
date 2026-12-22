@@ -511,6 +511,37 @@ fn opened_seed(s: &Sim, sid: &daimon_core::ids::SessionId) -> Option<String> {
     s.seeds.iter().find(|(at, _)| at == sid)?.1.clone()
 }
 
+/// The seed of the session that follows names where the harness keeps the
+/// archived session's transcript, as its adapter told it, so that earlier
+/// work can be read.
+#[test]
+fn a_renewal_seed_names_the_archived_transcript() {
+    let mut s = Sim::new();
+    let old = s.conversation("c1", "alpha");
+    s.event(
+        &old,
+        daimon_core::contract::AdapterEvent::Transcript {
+            path: "/state/alpha/native.jsonl".into(),
+        },
+    );
+    let operator = daimon_core::model::Author::Module {
+        name: "operator".into(),
+    };
+    let t = s.t();
+    let new = s
+        .core
+        .renew_session(t, &c("c1"), operator, "refused thread".into(), None)
+        .unwrap();
+    s.drain();
+    s.boot(&new);
+    assert_eq!(
+        opened_seed(&s, &new).unwrap(),
+        format!(
+            "Continuity seed: this conversation continues from native session native-{old} of alpha (archived read-only). Its transcript is kept at /state/alpha/native.jsonl; read it when earlier work of this conversation is needed."
+        )
+    );
+}
+
 /// C3, C5: a session renewal on the same harness (a native thread the
 /// provider no longer takes) opens a new session at a new revision, seeded
 /// as a harness change is, archives the old one, keeps the goal and the

@@ -358,7 +358,8 @@ def own(standing):
         standing = standing[:-len(SHORT_FIRST)].rstrip('\n')
     words, rule = standing.rsplit('\n\n', 1)
     assert rule.endswith('<daimon-file>PATH</daimon-file>'), standing
-    return words
+    # The block of this body the entry's base context brings (kit context.rs).
+    return words.split('\n\n# This body\n', 1)[0]
 
 
 def turn(tid, text):

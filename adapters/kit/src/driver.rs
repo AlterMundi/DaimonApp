@@ -324,6 +324,12 @@ pub trait Backend {
     fn at_rest(&self) -> bool {
         true
     }
+    /// Where the harness keeps this native session's transcript, once known.
+    /// The kit tells the core after the open and after each turn, when it
+    /// changed ([`AdapterEvent::Transcript`]).
+    fn transcript(&self, _kit: &Kit) -> Option<String> {
+        None
+    }
     /// A rule of the standing identity that this profile's harness needs
     /// beside the kit's own, after them.
     fn standing_rule(&self, _profile: &str) -> Option<&'static str> {
@@ -730,6 +736,11 @@ pub(crate) struct Driver<B: Backend> {
     /// What the core asked to say first in a new native session (`ready`).
     seed: Option<String>,
     config: AdapterConfig,
+    /// The block of this body after the standing identity, made at open
+    /// (`context::block`); none without the entry's base context.
+    body: Option<String>,
+    /// The transcript path last told to the core.
+    transcript: Option<String>,
     /// The directories of the turn's files, held since the session opened.
     workspace: Option<Root>,
     output_root: Option<Root>,
@@ -888,6 +899,8 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         identity: String::new(),
         seed: None,
         config: AdapterConfig::default(),
+        body: None,
+        transcript: None,
         workspace: None,
         output_root: None,
         goal: GoalView {
@@ -1385,8 +1398,24 @@ impl<B: Backend> Driver<B> {
         let outputs = config.outputs.as_ref().and_then(|o| Path::new(o).parent());
         self.output_root = outputs.and_then(|dir| Root::made(dir).ok());
         self.config = config;
-        req.identity = self.standing();
+        // The model first: the body block names the one chosen.
         let model = self.kit.choose_model();
+        self.body = self.config.base_context.as_ref().map(|base| {
+            let servers = self.kit.args.servers.as_ref();
+            let facts = crate::context::Facts {
+                harness: self.b.harness(),
+                profile: &self.kit.args.profile,
+                version: &self.kit.version,
+                model: self.kit.args.option("model"),
+                conversation: req.conversation.as_str(),
+                workspace: &req.workspace,
+                daimon_status: servers.and_then(|s| s.giving("foundation", "daimon_status")),
+                skills: !self.kit.args.plugins.is_empty(),
+                checkpoint: crate::context::checkpoint(Path::new(&req.workspace)),
+            };
+            crate::context::block(base, &facts)
+        });
+        req.identity = self.standing();
         let native = match model.and_then(|()| self.b.open(&mut self.kit, &req)) {
             Ok(n) => n,
             Err(reason) => {
@@ -1426,6 +1455,19 @@ impl<B: Backend> Driver<B> {
             recovered,
         });
         self.journal.late.iter().for_each(emit_late);
+        self.tell_transcript();
+    }
+
+    /// Tells the core where the harness keeps the transcript, when that is
+    /// known and other than what it was told.
+    fn tell_transcript(&mut self) {
+        let Some(path) = self.b.transcript(&self.kit) else {
+            return;
+        };
+        if self.transcript.as_ref() != Some(&path) {
+            self.transcript = Some(path.clone());
+            Kit::emit(&AdapterEvent::Transcript { path });
+        }
     }
 
     fn open_failed(&self, reason: String) {
@@ -1435,16 +1477,17 @@ impl<B: Backend> Driver<B> {
         });
     }
 
-    /// What the harness is told it is, its owner's words or else its name, and
-    /// how it sends a file.
+    /// What the harness is told it is, its owner's words or else its name,
+    /// first; then the block of this body (`context`), and how it sends a
+    /// file.
     fn standing(&self) -> String {
         let text = self.config.standing_identity.as_ref();
         let text = text.unwrap_or(&self.identity);
-        let mut standing = format!("{}\n\n{}", text.trim_end(), crate::files::RULE);
-        if let Some(rule) = self.b.standing_rule(&self.kit.args.profile) {
-            standing = format!("{standing}\n\n{rule}");
-        }
-        standing
+        compose_standing(
+            text,
+            self.body.as_deref(),
+            self.b.standing_rule(&self.kit.args.profile),
+        )
     }
 
     /// What the journal shows of the turns the core is recovering.
@@ -1572,7 +1615,23 @@ impl<B: Backend> Driver<B> {
         let owed = !self.journal.taken();
         let seed = self.seed.as_deref().filter(|_| owed);
         let identity = (owed && self.b.identity_in_prompt()).then(|| self.standing());
-        let prompt = render::prompt(inputs, seed, identity.as_deref(), continuity);
+        let mut prompt = render::prompt(inputs, seed, identity.as_deref(), continuity);
+        // With the entry's base context, a turn that did not end in order is
+        // told to the next one (the old engine's quota-boundary and
+        // interruption context).
+        // A turn ended at rest for a message that came during it (1.11) was
+        // not cut: that message says so itself.
+        let during = inputs
+            .iter()
+            .any(|i| i.text.starts_with(daimon_core::contract::DURING_TURN));
+        let previous = self.journal.turns.last().and_then(|t| t.outcome.as_ref());
+        if let Some(note) = previous
+            .filter(|_| self.config.base_context.is_some())
+            .and_then(crate::context::after)
+            .filter(|note| !(during && *note == crate::context::INTERRUPTED))
+        {
+            prompt = format!("{note}\n\n{prompt}");
+        }
         self.b.show(&prompt, pictures, false)?;
         Ok(prompt)
     }
@@ -2316,6 +2375,7 @@ impl<B: Backend> Driver<B> {
             });
         }
         told.iter().for_each(emit_late);
+        self.tell_transcript();
     }
 
     /// The stop hook: the native turn is ending. The outcome is written,
@@ -2513,6 +2573,20 @@ impl<B: Backend> Driver<B> {
             .map(|a| a.id.clone());
         Kit::emit(&AdapterEvent::ControllerCall { call, turn, op });
     }
+}
+
+/// The standing text: the identity first, the body block, the file rule and
+/// a profile's own rule.
+pub fn compose_standing(identity: &str, body: Option<&str>, rule: Option<&str>) -> String {
+    let mut standing = identity.trim_end().to_string();
+    if let Some(body) = body {
+        standing = format!("{standing}\n\n{body}");
+    }
+    standing = format!("{standing}\n\n{}", crate::files::RULE);
+    if let Some(rule) = rule {
+        standing = format!("{standing}\n\n{rule}");
+    }
+    standing
 }
 
 #[cfg(test)]

@@ -182,6 +182,16 @@ pub(crate) fn endpoint(url: &str) -> bool {
 }
 
 impl Servers {
+    /// The first server of the list whose name has `part` and that gives the
+    /// tool `tool` (all its tools, or that one).
+    pub fn giving(&self, part: &str, tool: &str) -> Option<String> {
+        let s = self.list.iter().find(|s| {
+            s.server.name.contains(part)
+                && (s.server.tools.is_empty() || s.server.tools.iter().any(|t| t == tool))
+        })?;
+        Some(s.server.name.clone())
+    }
+
     /// Reads the owner's list, a private file of this user. The error says
     /// what is wrong and where, never a value.
     pub fn load(path: &Path) -> Result<Self, String> {
