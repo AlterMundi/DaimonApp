@@ -197,8 +197,11 @@ def came_back(x, c, originals, said, receipt=True):
     if not any(o['id'] == last and said in o['text'] for o in originals):
         return False
     with sqlite3.connect(x.store, timeout=20) as db:
-        named = db.execute('SELECT 1 FROM obligation_events WHERE receipt = ?1'
-                           ' UNION ALL SELECT 1 FROM requests WHERE receipt = ?1', (last,)).fetchall()
+        # Each core numbers its own originals: the receipt is the asker's.
+        named = db.execute('SELECT 1 FROM obligation_events e JOIN obligations o ON o.id = e.obligation'
+                           ' WHERE e.receipt = ?1 AND o.requester = ?2'
+                           ' UNION ALL SELECT 1 FROM requests WHERE receipt = ?1 AND requester = ?2',
+                           (last, c['from'])).fetchall()
     return len(named) == (1 if receipt else 0)
 
 
