@@ -1699,7 +1699,7 @@ impl Update {
         Ok(input)
     }
 
-    fn from_poll(raw: serde_json::Value) -> Result<Self> {
+    pub(crate) fn from_poll(raw: serde_json::Value) -> Result<Self> {
         let human_origin = raw.get("message").is_some_and(|message| {
             [
                 "forward_origin",
