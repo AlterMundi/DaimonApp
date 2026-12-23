@@ -1329,6 +1329,20 @@ pub struct Commission {
     /// the harness does it first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<TaskEnd>,
+    /// The person took it off their list by themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_off: Option<TakenOff>,
+}
+
+/// The person closed a blocked commission alone. The conversation learns of
+/// it with its next turn, and is not woken for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TakenOff {
+    /// When.
+    pub at: Timestamp,
+    /// The turn that carried the word. One that never did its work did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<TurnId>,
 }
 
 /// Where a commission stands.

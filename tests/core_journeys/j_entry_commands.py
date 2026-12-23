@@ -30,6 +30,7 @@ usage: j_entry_commands.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
 """
 import json
+import re
 import urllib.error
 import urllib.request
 
@@ -291,7 +292,7 @@ def pending():
             return text
         nothing = told()
         assert nothing.startswith('Waiting for you in Files: 0\n\nNot confirmed: 0\n'), nothing
-        assert 'What the daimon asks you in its answers is not listed' in nothing, nothing
+        assert 'What the daimon only asks in an answer is not listed' in nothing, nothing
         # A worker whose work waits for the person.
         x.say(f'Start it [fixture:worker=Deploy|{x.root}/never]')
         [work] = wait('the worker', lambda: x.observe()['consultations'])
@@ -309,7 +310,7 @@ def pending():
             text = told()
             waits, unconfirmed = text.split('\nNot confirmed: ')
             assert waits.startswith('Waiting for you in Files: 1\n'), text
-            assert f'Blocked: commission {work["id"]}, your worker «Deploy»: the key of the server' in waits, text
+            assert f'- {number(work["id"])}. your worker «Deploy»: the key of the server' in waits, text
             assert unconfirmed.startswith('2\n') and 'Your message «Lost p1' in unconfirmed, text
             assert 'Dropped p2' in unconfirmed and 'may not have arrived' in unconfirmed, text
             if not again:
@@ -324,6 +325,11 @@ def pending():
         asked = command_of(x, 999, '/pending')
         [text] = wait('refused', lambda: replies(x, asked))
         assert text.startswith('Only the paired human can ask what waits'), text
+
+
+def number(commission):
+    """The number the person names it by."""
+    return re.search(r'[0-9]+$', commission)[0].lstrip('0')
 
 
 def command_of(x, who, text):

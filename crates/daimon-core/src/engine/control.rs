@@ -1335,7 +1335,7 @@ impl Core {
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
                     turn: turn.clone(),
-                    conversation: session.conversation,
+                    conversation: session.conversation.clone(),
                 });
                 // A grant reaches the harness at once: so does the block.
                 let continuity = self.continuity_due(sid).map(|(at, block)| {
@@ -1343,7 +1343,12 @@ impl Core {
                     self.continuity_given(sid, at);
                     block
                 });
-                ContinuationDecision::Continue { turn, continuity }
+                let note = self.taken_off_note(&session.conversation, &turn);
+                ContinuationDecision::Continue {
+                    turn,
+                    continuity,
+                    note,
+                }
             }
             Err(reason) => {
                 if reason == ContinuationRefusal::Braked
@@ -1644,7 +1649,7 @@ impl Core {
         // A turn of the core's own: no original is behind it, and its answer
         // goes to the conversation's home, as a granted continuation's does.
         // The input's ids name the turn; no attempt of an original is stored.
-        let input = TurnInput {
+        let mut input = TurnInput {
             original: OriginalId::new(format!("{turn}-goal")),
             attempt: AttemptId::new(format!("{turn}-goal")),
             author: "core".into(),
@@ -1657,6 +1662,9 @@ impl Core {
                 .unwrap_or_else(|| continuation_prompt(&goal.objective)),
             attachments: Vec::new(),
         };
+        if let Some(note) = self.taken_off_note(conversation, &turn) {
+            input.text.push_str(&note);
+        }
         self.put_turn(Turn {
             id: turn.clone(),
             session: sid.clone(),
@@ -2044,6 +2052,9 @@ impl Core {
                 state,
                 text,
             } => self.report(&conv, live.as_ref(), &commission, state, &text),
+            ControllerOp::ForPerson { what, why } => {
+                self.for_person(&conv, live.as_ref(), &what, &why)
+            }
             // No human original is needed (Nicolás, 2026-12-19, #1778).
             ControllerOp::CreateTopic { name } => {
                 self.request_topic(&conv, named.map(|t| &t.id), call, name)

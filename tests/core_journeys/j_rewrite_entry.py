@@ -47,6 +47,8 @@ E. /status, /model, /effort (/think), /rename and /new in DaimonApp for a Topic
 F. /pending in DaimonApp and in Telegram: the commission that waits for the
    person and what is not confirmed, answered where it was asked; in the app a
    message written in Telegram is named and not repeated; no model reads it.
+   What the daimon opens for the person is in the same list; they take one off
+   alone from either place, with no turn, and its next turn is told, once.
 3. a second entry for the same key refuses to start; another topic owned by
    the new engine keeps its items untaken.
 4. a send whose answer is lost after Telegram took it: one message at the
@@ -110,6 +112,7 @@ usage: j_rewrite_entry.py <daimon-entry> <daimon-reference-adapter> <telecodex> 
 import contextlib
 import json
 import pathlib
+import re
 import sqlite3
 import subprocess
 import sys
@@ -1411,6 +1414,11 @@ def app_settings(x):
     report('D3 the same commands typed in Telegram', counts)
 
 
+def number(commission):
+    """The number the person names it by."""
+    return re.search(r'[0-9]+$', commission)[0].lstrip('0')
+
+
 def app_pending(x):
     """F. /pending typed in DaimonApp, and the same in Telegram."""
     app = App(x)
@@ -1424,6 +1432,7 @@ def app_pending(x):
     x.say('F lost [fixture:crash_after_accept_once]')
     wait('uncertain', lambda: any(o['outcome'] == 'uncertain' for o in x.observe()['originals']), 60)
     wait('the worker is back', lambda: all(t['state'] == 'finished' for t in x.observe()['turns']), 60)
+    line = f'- {number(work)}. your worker «Deploy»: the key of the server'
     before, turns = len(x.posts('Waiting for you')), len(x.observe()['turns'])
     app.send('/pending', app.topic(x.rewrite))
     [told] = wait('the app shows it', lambda: [t for t in app.answers() if 'Waiting for you in Rewrite: 1' in t], 60)
@@ -1438,6 +1447,47 @@ def app_pending(x):
               'turns': len(x.observe()['turns']) - turns, 'read_by_the_model': x.harness_read('/pending')}
     assert counts == {'names_the_commission': True, 'names_the_message': True, 'turns': 0, 'read_by_the_model': 0}, (counts, post['text'])
     report('F2 /pending typed in Telegram lists the same there', counts)
+
+    # What the daimon opens for the person: the same list, and the person
+    # takes one off alone from either place.
+    def opened(what):
+        x.say(f'F for them [fixture:person={what}/the site cannot go up]')
+        [post] = wait('shown once', lambda: x.posts(f'«{what}»: the site cannot go up'), 60)
+        wait('the turn ended', lambda: all(t['state'] == 'finished' for t in x.observe()['turns']), 60)
+        return re.search(r'commission (\S+),', post['text'])[1]
+
+    def state(item):
+        [c] = [c for c in x.observe()['consultations'] if c['id'] == item]
+        return c['state']['state'], c['commission']['state']
+
+    pay, name, key = opened('Pay the domain'), opened('Choose a name'), opened('Lend the key')
+    turns = len(x.observe()['turns'])
+    app.send('/pending', app.topic(x.rewrite))
+    [told] = wait('the app lists the four', lambda: [t for t in app.answers() if 'Waiting for you in Rewrite: 4' in t], 60)
+    app.send(f'/pending done {number(pay)}', app.topic(x.rewrite))
+    taken = f'Taken off your list: {number(pay)}. Pay the domain.'
+    wait('taken off in the app', lambda: [t for t in app.answers() if taken in t], 60)
+    counts = {'listed': f'- {number(pay)}. Pay the domain: the site cannot go up' in told, 'item': state(pay),
+              'posted_on_telegram': len(x.posts(taken)), 'turns': len(x.observe()['turns']) - turns}
+    assert counts == {'listed': True, 'item': ('returned', 'done'), 'posted_on_telegram': 0, 'turns': 0}, (counts, told)
+    report('F3 the person takes off in the app what the daimon opened for them', counts)
+    x.say(f'/pending done {number(name)}')
+    wait('taken off in Telegram', lambda: x.posts(f'Taken off your list: {number(name)}. Choose a name.'), 60)
+    x.say(f'/pending done {number(name)}')
+    wait('nothing left to take', lambda: x.posts(f'Nothing was changed: no {number(name)} waits'), 60)
+    quiet = len(x.observe()['turns']) - turns
+    x.say(f'On commission {key}, which is still open [fixture:report=done:they lent it]')
+    wait('the daimon closed its own', lambda: state(key) == ('returned', 'done'), 60)
+    x.say('F and now')
+    wait('answered', lambda: x.harness_read('F and now'), 60)
+    x.say('/pending')
+    wait('only the worker is left', lambda: len(x.posts('Waiting for you in Rewrite: 1')) == 2, 60)
+    note = 'the person took off their list, as done'
+    counts = {'turns_of_its_own': quiet, 'item': state(name), 'told': x.harness_read(note),
+              'names_both': x.harness_read(f'commission {pay}, «Pay the domain»; commission {name}, «Choose a name»'),
+              'read_by_the_model': x.harness_read('/pending done')}
+    assert counts == {'turns_of_its_own': 0, 'item': ('returned', 'done'), 'told': 1, 'names_both': 1, 'read_by_the_model': 0}, counts
+    report('F4 in Telegram too, and the daimon learns it once with its next turn', counts)
 
 
 def old_topic_commands(x):

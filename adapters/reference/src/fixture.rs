@@ -22,6 +22,7 @@
 //! | `goal_consult=CONV` | with `goal=`: the goal's first continuation consults CONV (#1778) |
 //! | `goal_clear` | clear it |
 //! | `worker=LABEL\|PATH` | register external work whose end is the file PATH; `{FILE}` in the label is a `script=` directive, which the message of its end carries |
+//! | `person=WHAT/WHY` | open something that waits for the person |
 //! | `report=STATE` / `report=STATE:TEXT` | report the commission the input names as still open, or else the one the turn serves |
 //! | `wait_files=PATH\|PATH` | wait for all those files (`goal_wait`) |
 //! | `script=FILE` | the directives (and text) in FILE, read when the input comes |
@@ -94,6 +95,7 @@ struct Directives {
     create_topic: Option<String>,
     workers: Vec<String>,
     report: Option<String>,
+    person: Option<String>,
     wait_files: Option<String>,
     consulted_script: Option<String>,
     hook_delay_ms: Option<u64>,
@@ -150,6 +152,7 @@ fn parse(text: &str) -> Directives {
                 "goal_clear" => d.goal_clear = true,
                 "worker" => d.workers.push(value),
                 "report" => d.report = Some(value),
+                "person" => d.person = Some(value),
                 "wait_files" => d.wait_files = Some(value),
                 "consulted_script" => d.consulted_script = Some(value),
                 "create_topic" => d.create_topic = Some(value),
@@ -216,6 +219,12 @@ fn own_work(c: &Current) -> Vec<ControllerOp> {
             },
             deadline_ms: None,
             every_ms: Some(10_000),
+        });
+    }
+    if let Some((what, why)) = c.directives.person.as_ref().and_then(|p| p.split_once('/')) {
+        ops.push(ControllerOp::ForPerson {
+            what: what.into(),
+            why: why.into(),
         });
     }
     if let Some(report) = &c.directives.report {

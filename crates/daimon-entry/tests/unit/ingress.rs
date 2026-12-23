@@ -1516,8 +1516,21 @@ fn only_the_paired_human_changes_model_name_or_session() {
         assert!(matches!(is("/new", "Plan B"), Item::New { name, .. } if name == "Plan B"));
         assert!(matches!(is("/new", ""), Item::New { name, .. } if name.is_empty()));
         assert!(matches!(is("/pending", ""), Item::Pending { .. }));
+        for args in ["done 7", "Done  #7"] {
+            assert!(
+                matches!(is("/pending", args), Item::PendingDone { item, .. } if item == "7"),
+                "door {n} {args}"
+            );
+        }
+        for args in ["done", "7", "done 7 8", "cancel 7"] {
+            assert!(
+                matches!(is("/pending", args), Item::Tell(_, t) if t.starts_with("Nothing was changed.")),
+                "door {n} {args}"
+            );
+        }
         for (name, args) in [
             ("/pending", ""),
+            ("/pending", "done 7"),
             ("/model", "m-2"),
             ("/think", "high"),
             ("/rename", "x"),

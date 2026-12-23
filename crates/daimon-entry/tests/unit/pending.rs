@@ -33,7 +33,7 @@ fn a_stop_waits_for_the_person_and_the_list_says_what_it_leaves_out() {
     let (chosen, reply) = (Chosen::default(), address(Surface::Telegram, "100:1"));
     let told = text(&core, &c, &chosen, &reply);
     assert!(
-        told.starts_with("Waiting for you in Topic: 0\n\nNot confirmed: 0\n\nWhat the daimon asks"),
+        told.starts_with("Waiting for you in Topic: 0\n\nNot confirmed: 0\n\nWhat the daimon only"),
         "{told}"
     );
     let conv = ConversationId::new("100:1");

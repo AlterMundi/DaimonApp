@@ -2,19 +2,20 @@
 //! conversation, the same text on Telegram and in the app (the ingress' one
 //! command path), read from the core's own records.
 //!
-//! The old engine lists two things, with buttons: the questions its harness
-//! asks, and the tasks a turn declares for the person. The core records
-//! neither: a daimon asks in its answers. Its records of the same meaning are
-//! the commissions that are blocked (each was shown to the person once), a
-//! Stop or the loop brake that only the person lifts, and, apart as the old
-//! engine's receipts to inspect, what was not confirmed: messages with no
-//! certain outcome and answers that may not have arrived. The list says what
-//! it leaves out, and each line says the way out.
+//! What waits is the commissions that are blocked, one kind of line for all:
+//! what the daimon opened for the person, and what it asked of others or left
+//! running that needs somebody (each was shown to the person once). Each has
+//! a number that stays its own, and `/pending done NUMBER` takes it off with
+//! no turn of the model ([`done`]). Then a Stop or the loop brake, which only
+//! the person lifts, and, apart, what was not confirmed: messages with no
+//! certain outcome and answers that may not have arrived. The native
+//! questions of a harness, which the old engine lists with buttons, are not
+//! recorded: the list says so.
 
-use daimon_core::Core;
-use daimon_core::ids::ConversationId;
+use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_core::model::{Audience, DeliveryKind, ReturnAddress, Surface};
 use daimon_core::segment::shortened;
+use daimon_core::{Core, CoreError};
 
 use crate::Config;
 use crate::settings::Chosen;
@@ -35,11 +36,9 @@ pub(crate) fn text(core: &Core, config: &Config, chosen: &Chosen, reply: &Return
     let mut waits: Vec<String> = core
         .blocked_commissions(&id)
         .iter()
-        .map(|b| {
-            let shown = shortened(b, 2 * SHOWN, "…").replace('\n', " ");
-            format!("{shown} (answer it here)")
-        })
+        .map(|b| format!("{}. {}: {}", b.number, cut(&b.what), cut(&b.why)))
         .collect();
+    let numbered = !waits.is_empty();
     if view.is_some_and(|c| c.stopped) {
         waits.push("The conversation is stopped: /resume continues it.".to_string());
     }
@@ -81,13 +80,37 @@ pub(crate) fn text(core: &Core, config: &Config, chosen: &Chosen, reply: &Return
 
     let mut lines = vec![format!("Waiting for you in {name}: {}", waits.len())];
     lines.extend(listed(waits));
+    if numbered {
+        lines.push("Answer here, or take one off with /pending done NUMBER.".into());
+    }
     lines.push(format!("\nNot confirmed: {}", unconfirmed.len()));
     lines.extend(listed(unconfirmed));
     lines.push(
-        "\nWhat the daimon asks you in its answers is not listed: this engine keeps no record of it apart. Answer it by writing here."
-            .into(),
+        "\nWhat the daimon only asks in an answer is not listed: answer it by writing here.".into(),
     );
     lines.join("\n")
+}
+
+/// `/pending done ITEM`: takes it off the person's list, and says so.
+pub(crate) fn done(
+    core: &mut Core,
+    now: Timestamp,
+    conv: &ConversationId,
+    item: &str,
+) -> Result<String, CoreError> {
+    Ok(core.take_off(now, conv, item)?.map_or_else(
+        || {
+            let item = shortened(item, SHOWN, "…");
+            format!("Nothing was changed: no {item} waits for you here. /pending lists what does.")
+        },
+        |b| {
+            let what = shortened(&b.what, SHOWN, "…").replace('\n', " ");
+            format!(
+                "Taken off your list: {}. {what}. The daimon learns it with its next turn.",
+                b.number
+            )
+        },
+    ))
 }
 
 /// Whether a text of that address and audience may be repeated at `reply`.

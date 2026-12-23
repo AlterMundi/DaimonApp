@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 15,
+    minor: 16,
 };
 
 impl ContractVersion {
@@ -428,6 +428,10 @@ pub enum ContinuationDecision {
         /// #1802). Absent: nothing to give.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
+        /// What the core says beside the goal, given last in the prompt
+        /// (1.16). Absent: nothing to say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Do not continue.
     Refuse {
@@ -507,6 +511,15 @@ pub enum ControllerOp {
         /// In words: the result, what is missing, or why not.
         #[serde(default)]
         text: String,
+    },
+    /// Something waits for the person (1.16): a commission of this
+    /// conversation, blocked from the start and shown to them. `Report`
+    /// closes it; so can the person, alone.
+    ForPerson {
+        /// What they are asked to do, decide or give access to.
+        what: String,
+        /// What is blocked until then, and why.
+        why: String,
     },
     /// Create a topic on this conversation's surface, owned by this core from
     /// its first moment (#1778). No human original is needed; the result

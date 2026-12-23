@@ -87,6 +87,9 @@ pub(crate) enum Item {
     /// The paired human's `/pending`: what waits for them here (pending.rs),
     /// answered once at `reply`. It changes nothing.
     Pending { reply: ReturnAddress },
+    /// The paired human's `/pending done N`: that one is taken off their list,
+    /// with no turn of the model, and the answer goes to `reply`.
+    PendingDone { item: String, reply: ReturnAddress },
     /// A notice to this address, once; nothing else changes.
     Tell(ReturnAddress, String),
     /// The person's interruption of the turn that ran when they asked (at
@@ -498,6 +501,13 @@ fn apply(
                 .map(|_| ())
             })
         }
+        Item::PendingDone { item, reply } => call(handle, move |core, now| {
+            core.apply_once(now, &key, |core, now| {
+                let text = pending::done(core, now, &conv, &item)?;
+                core.notify(now, reply, text)
+            })
+            .map(|_| ())
+        }),
         Item::Resume { author, reply } => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| {
                 resume_and_tell_goal(core, now, &conv, &author, reply)
@@ -851,10 +861,12 @@ fn command(
         ("/renew", args) => renew(config, args, author, reply),
         ("/goal", args) => goal_command(config, args, author, reply),
         ("/status", "") => Item::Status { reply },
-        ("/pending", "") => match paired(config, author, &reply, "ask what waits for them here") {
-            Ok(_) => Item::Pending { reply },
-            Err(refused) => *refused,
-        },
+        ("/pending", args) => {
+            match paired(config, author, &reply, "ask what waits for them here") {
+                Ok(_) => pending_command(args, reply),
+                Err(refused) => *refused,
+            }
+        }
         ("/model", args) => choose_command(config, Choose::Model, args, author, reply),
         ("/effort" | "/think", args) => choose_command(config, Choose::Effort, args, author, reply),
         ("/rename", name) => match paired(config, author, &reply, "rename this Topic") {
@@ -888,6 +900,23 @@ fn paired(
         let text = format!("Only the paired human can {what}. Nothing was changed.");
         Box::new(Item::Tell(reply.clone(), text))
     })
+}
+
+/// `/pending`, or `/pending done N`.
+fn pending_command(args: &str, reply: ReturnAddress) -> Item {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    match words[..] {
+        [] => Item::Pending { reply },
+        [done, item] if done.eq_ignore_ascii_case("done") => Item::PendingDone {
+            item: item.trim_start_matches('#').to_owned(),
+            reply,
+        },
+        _ => Item::Tell(
+            reply,
+            "Nothing was changed. /pending lists what waits for you; /pending done NUMBER takes that one off."
+                .into(),
+        ),
+    }
 }
 
 /// `/model` or `/effort`: without arguments what it is now, for anyone;
