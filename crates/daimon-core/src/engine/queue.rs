@@ -287,6 +287,7 @@ impl Core {
             return;
         }
         let again = stop.said;
+        let resume = stop.resume.take_if(|_| rests);
         stop.said |= !rests;
         stop.confirmed_at = rests.then_some(self.now);
         self.put_conversation(conv);
@@ -294,11 +295,18 @@ impl Core {
             conversation: id.clone(),
             stopped: true,
         });
-        if !rests || again && !self.found.contains_key(id) {
+        if !rests {
             return; // Nothing the human does not know.
         }
-        let text = self.stopped_text(id);
-        self.notice_home(id, Vec::new(), text);
+        if !again || self.found.contains_key(id) {
+            let text = self.stopped_text(id);
+            self.notice_home(id, Vec::new(), text);
+        }
+        if let Some(by) = resume
+            && self.resume_as(self.now, id, by).is_ok()
+        {
+            self.halt(id); // let go of before it is given anything
+        }
     }
 
     /// This running turn declined a steer of it.

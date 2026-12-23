@@ -689,6 +689,7 @@ impl Core {
                     at: core.now,
                     confirmed_at: None,
                     said: false,
+                    resume: None,
                     paused_goal: None,
                 });
                 core.put_conversation(conv.clone());
@@ -696,6 +697,9 @@ impl Core {
                     conversation: conversation.clone(),
                     stopped: true,
                 });
+            } else if let Some(stop) = conv.stop.as_mut().filter(|s| s.resume.is_some()) {
+                stop.resume = None;
+                core.put_conversation(conv.clone());
             }
             let active = core
                 .state
@@ -803,14 +807,17 @@ impl Core {
 
     /// For an entry that has no answer to give the human who asked: tells a
     /// resume by `by` that was refused ([`Core::resume_as`]) in the
-    /// conversation.
+    /// conversation. One that only a new worker holds up, with nothing seen at
+    /// work, is not refused but done once that one confirms.
     pub fn resume_or_tell(
         &mut self,
         now: Timestamp,
         conversation: &ConversationId,
         by: Author,
     ) -> Result<(), CoreError> {
+        let again = by.clone();
         self.run(now, |core| match core.resume_as(now, conversation, by) {
+            Err(CoreError::StillStopping(id, _)) if core.resumes_later(&id, &again) => Ok(()),
             Err(CoreError::StillStopping(id, why)) => {
                 let text =
                     format!("Not resumed: {why}. I tell you when it has stopped; resume it then.");

@@ -9,7 +9,7 @@
 use super::{Core, Found, Halt, Link};
 use crate::contract::Request;
 use crate::ids::{ConversationId, SessionId};
-use crate::model::{StopRecord, Turn};
+use crate::model::{Author, StopRecord, Turn};
 
 /// Its human was told that it stopped, and nothing since.
 fn told_before(stop: &StopRecord) -> bool {
@@ -110,6 +110,23 @@ impl Core {
             let text = format!("Stopping: {what}. It has been asked to stop.");
             self.notice_home(&id, Vec::new(), text);
         }
+    }
+
+    /// Keeps the resume by `by` for the moment a new worker confirms the Stop.
+    /// False where that is not all it waits for.
+    pub(crate) fn resumes_later(&mut self, id: &ConversationId, by: &Author) -> bool {
+        if self.found.contains_key(id) {
+            return false;
+        }
+        let Some(mut conv) = self.state.conversations.get(id).cloned() else {
+            return false;
+        };
+        let Some(stop) = conv.stop.as_mut().filter(|s| told_before(s)) else {
+            return false;
+        };
+        stop.resume = Some(by.clone());
+        self.put_conversation(conv);
+        true
     }
 
     /// The human was just told again that it is stopping: "Stopped" follows.
