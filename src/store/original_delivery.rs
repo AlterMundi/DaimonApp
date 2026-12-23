@@ -806,6 +806,10 @@ impl Store {
 }
 
 #[cfg(test)]
+#[path = "original_delivery_stopped_tests.rs"]
+mod stopped_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::interaction::{
@@ -1001,7 +1005,7 @@ mod tests {
         Ok(())
     }
 
-    fn fixture_store() -> Result<(tempfile::NamedTempFile, Store, SessionKey, i64)> {
+    pub(super) fn fixture_store() -> Result<(tempfile::NamedTempFile, Store, SessionKey, i64)> {
         let file = tempfile::NamedTempFile::new()?;
         let defaults = super::super::tests::defaults();
         let store = Store::open(file.path(), &[100, 101], &defaults)?;
@@ -1014,8 +1018,42 @@ mod tests {
         Ok((file, store, key, session))
     }
 
+    /// `count` copies of the row `o` that `from` selects, with every column the
+    /// schema has today; `set` gives a column its SQL, over `o` and `k` (1..).
+    pub(super) fn copies(
+        conn: &Connection,
+        table: &str,
+        from: &str,
+        count: i64,
+        set: &[(&str, &str)],
+    ) -> Result<()> {
+        let columns = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let values = columns
+            .iter()
+            .map(|name| {
+                set.iter()
+                    .find(|(column, _)| column == name)
+                    .map_or(format!("o.\"{name}\""), |(_, value)| value.to_string())
+            })
+            .collect::<Vec<_>>();
+        let copied = conn.execute(
+            &format!(
+                "WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k+1 FROM n WHERE k<{count})
+                 INSERT INTO {table}(\"{}\") SELECT {} FROM n JOIN {table} o ON {from}",
+                columns.join("\",\""),
+                values.join(",")
+            ),
+            [],
+        )?;
+        anyhow::ensure!(copied as i64 == count, "{table}: {copied}");
+        Ok(())
+    }
+
     /// Admit a paired Telegram original and open its routed attempt.
-    fn routed_original(
+    pub(super) fn routed_original(
         store: &Store,
         key: SessionKey,
         session: i64,
@@ -1561,33 +1599,8 @@ mod tests {
         let interrupt = {
             let mut conn = store.conn.lock().unwrap();
             let tx = conn.transaction()?;
-            // Copies of a real row, with every column the schema has today.
-            let copy = |table: &str, from: &str, count: i64, set: &[(&str, &str)]| -> Result<()> {
-                let columns = tx
-                    .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                let values = columns
-                    .iter()
-                    .map(|name| {
-                        set.iter()
-                            .find(|(column, _)| column == name)
-                            .map_or(format!("o.\"{name}\""), |(_, value)| value.to_string())
-                    })
-                    .collect::<Vec<_>>();
-                let copied = tx.execute(
-                    &format!(
-                        "WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k+1 FROM n WHERE k<{count})
-                         INSERT INTO {table}(\"{}\") SELECT {} FROM n JOIN {table} o ON {from}",
-                        columns.join("\",\""),
-                        values.join(",")
-                    ),
-                    [],
-                )?;
-                anyhow::ensure!(copied as i64 == count, "{table}: {copied}");
-                Ok(())
-            };
-            copy(
+            copies(
+                &tx,
                 "turns",
                 &format!("o.id={local}"),
                 8000,
@@ -1597,13 +1610,15 @@ mod tests {
                     ("resident_attempt", "NULL"),
                 ],
             )?;
-            copy(
+            copies(
+                &tx,
                 "incoming_updates",
                 "o.update_id=91",
                 RETAINED - 1,
                 &[("update_id", "1000+k")],
             )?;
-            copy(
+            copies(
+                &tx,
                 "interaction_sources",
                 &format!(
                     "o.id=(SELECT input_id FROM interaction_instructions WHERE id='{}')",
@@ -1616,7 +1631,8 @@ mod tests {
                     ("update_id", "1000+k"),
                 ],
             )?;
-            copy(
+            copies(
+                &tx,
                 "interaction_instructions",
                 &format!("o.id='{}'", seed.id),
                 RETAINED - 1,
