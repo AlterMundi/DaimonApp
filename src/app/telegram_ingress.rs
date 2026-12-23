@@ -295,6 +295,8 @@ pub(super) async fn engine_flag_pass(app: &App) {
         deliver_obligation_events(app).await;
         // #1785: answers new-core conversations owe in the app.
         super::new_core::show_answers(app);
+        // #1922: the commands of the app no entry takes any more.
+        super::new_core::answer_closed_commands(app);
         Box::pin(routing::resend_through_doors(app)).await;
         release_stop_held_carries(app).await;
         // What this engine reserved and did not confirm (a crash between the
@@ -1781,13 +1783,30 @@ async fn engine_flag_web_control(app: &App, item: &daimon_engine_flag::JournalEn
         "set_goal" | "goal" if !objective.trim().is_empty() => format!("/goal {objective}"),
         "pause_goal" | "pause" => "/goal pause".to_string(),
         "resume_goal" => "/goal resume".to_string(),
+        // It interrupted a turn of the other engine, which has none here.
+        "interrupt" => return true,
+        // Never confirmed in silence: the person is told where they asked.
         other => {
             tracing::error!(
                 seq = item.seq,
                 op = other,
-                "Journaled web control has no equivalent in this engine; refused (the human is told by the client's error)"
+                "Journaled web control has no equivalent in this engine; refused"
             );
-            return true;
+            let what = item.payload["command"].as_str().unwrap_or(other);
+            let told = super::new_core::answer_in_app(
+                app,
+                item,
+                format!(
+                    "{what} was not applied: the conversation went back to the old engine, which does not have it. Nothing was changed."
+                ),
+            );
+            if let Err(error) = &told {
+                tracing::warn!(
+                    seq = item.seq,
+                    "Refused web control not answered yet: {error:#}"
+                );
+            }
+            return told.is_ok();
         }
     };
     // The topic's human: the person whose command this is.

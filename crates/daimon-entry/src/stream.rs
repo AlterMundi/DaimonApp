@@ -23,7 +23,10 @@
 //!   engine's sources; only ids of this core's own id space are written.
 //! - **Not what the Gateway shows itself.** A DaimonApp original and the
 //!   answers on its `web` surface are recorded by the Gateway, which is
-//!   their backend (`gateway.rs`, #1785): neither is written here.
+//!   their backend (`gateway.rs`, #1785): neither is written here. The
+//!   exception is what was asked in the app with this topic selected: the
+//!   Gateway shows its answer in the general (`#Topic: ...`), under the
+//!   general's session, so the reply is written here for the topic's view.
 //! - **Once, and never another's.** Every key starts with the paired human
 //!   and the conversation (`HUMAN/CHAT:THREAD/LOCAL`): each core counts its
 //!   own ids from 1, and the table's unique `(source, key, kind)` spans
@@ -257,9 +260,15 @@ pub(crate) fn rows(
     }
     let mut answered = std::collections::HashMap::new();
     for d in &obs.deliveries {
-        let shown = d.destination.surface == Surface::Telegram
-            && d.destination.conversation == home
-            && visible_to(&d.audience, human)
+        // Posted in the topic, or answered in the app's general to a person
+        // who had this topic selected: the Gateway records that one under the
+        // general, so the topic's own view would never show it.
+        let at_home = d.destination.conversation == home;
+        let shown = match d.destination.surface {
+            Surface::Telegram => at_home,
+            Surface::Web => !at_home,
+            _ => false,
+        } && visible_to(&d.audience, human)
             && made_here(&d.id.0, space);
         let (kind, answers) = match d.kind {
             DeliveryKind::Answer => ("answer", true),

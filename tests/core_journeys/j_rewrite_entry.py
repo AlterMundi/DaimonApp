@@ -18,7 +18,25 @@ I1-I2. the Integradora's session request to #Rewrite is refused by the old
 I3. #Rewrite's consultation of the Integradora is refused before it opens
    (without `gateway` the entry asks no other conversation), with coordination off and on,
    in a new store and in one an earlier entry let ask.
-2. /status is answered as unavailable and never stops #Rewrite.
+2. /status on Telegram is answered in the Topic, as a reply to it, with the
+   conversation's state; a command this entry does not offer (/fork, /stop
+   with a subcommand) is answered as unavailable; none stops #Rewrite.
+A. /status in DaimonApp (the real dashboard over the real Gateway), typed
+   with the Topic selected and as `#Beta /status`: each is answered in the
+   app's conversation and in the Topic's own view, once, with the same text
+   as on Telegram; it is not posted on Telegram and never reaches the model.
+   A stopped conversation says so, and it is still stopped. A command the
+   entry does not offer (/fork) is answered as unavailable in the app.
+B. (review of #1922) A long goal: /status fits one Telegram message and says
+   what it cut, /goal shows it whole in messages that fit. A renamed Topic is
+   selected by its name of now; its former name and an unknown one are refused
+   in the app with the reason, change nothing and reach no model. A page that
+   shows another entry generation changes nothing. The same command id sent
+   again after the entry and the Gateway start again is applied and answered
+   once. A command that waits when an earlier entry takes over, or when the
+   Topic goes back to the old engine, is answered in the app and never
+   applied; so is one its entry reserved behind an unread audio of a stopped
+   Topic.
 3. a second entry for the same key refuses to start; another topic owned by
    the new engine keeps its items untaken.
 4. a send whose answer is lost after Telegram took it: one message at the
@@ -79,6 +97,7 @@ D6. a Stop that waits in the journal goes before a request that comes while
 
 usage: j_rewrite_entry.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
+import contextlib
 import json
 import pathlib
 import sqlite3
@@ -86,6 +105,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -144,7 +164,7 @@ def old_fixture():
 
 
 class Rig:
-    def __init__(self, cross_engine, door=False):
+    def __init__(self, cross_engine, door=False, app=False):
         self.tmp = tempfile.TemporaryDirectory(prefix='core-rewrite-entry-')
         self.root = pathlib.Path(self.tmp.name)
         self.store = self.root / 'flag.sqlite'
@@ -157,7 +177,8 @@ class Rig:
                 fh.write(f'doors = {{ "100:8" = "{self.door}" }}\n')
         self.proc = None
         j = self.j
-        j.prepare()
+        # The app's conversation has a native thread, as a served general has.
+        j.prepare(**({'seed_entry': True} if app else {}))
         j.admit('/self#Alpha Work on the selected task and consult Beta if useful.', topic=1)
         j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
         self.chat = j.row('SELECT chat_id FROM sessions WHERE thread_id=7')[0][0]
@@ -186,6 +207,8 @@ class Rig:
         }
         if door:
             self.config['door'] = str(self.door)
+        if app:
+            self.config['app_stream'] = {'store': str(j.root / 'state.sqlite')}
         (self.root / 'entry.json').write_text(json.dumps(self.config))
         self.log = open(self.root / 'entry.log', 'ab')
         self.start()
@@ -509,7 +532,11 @@ def isolated_start(x):
 
     # 2. /status and other commands, including /stop with a subcommand and a
     # leading space, are answered as unavailable; never a stop. /STOP stops.
-    for command, notice in [('/status', '/status is not available'), (' /status', '/status is not available'),
+    asked = 'Status of Rewrite (new engine)'
+    for n, command in enumerate(['/status', ' /status'], 1):
+        x.say(command)
+        wait(f'{command!r} is answered', lambda: len(x.posts(asked)) == n)
+    for command, notice in [('/fork', '/fork is not available'),
                             ('/stop status', '/stop status is not available'),
                             ('/stop release', '/stop release is not available')]:
         before = len(x.posts(notice))
@@ -533,11 +560,18 @@ def isolated_start(x):
     after = f'after status {time.time_ns()}'
     x.say(after)
     wait('#Rewrite still serves', lambda: x.posts(after))
-    counts_s = {'caption_left_it_stopped': True, 'stopped': False, 'status_notices': len(x.posts('/status is not available')),
+    shown = x.posts(asked)
+    counts_s = {'caption_left_it_stopped': True, 'stopped': False, 'status_answers': len(shown),
+                'replies': len({m['reply_parameters']['message_id'] for m in shown}),
+                'says_harness_and_state': all('Harness: reference' in m['text'] and 'State: at rest' in m['text'] for m in shown),
+                'read_by_the_model': x.harness_read('/status'),
+                'fork_notices': len(x.posts('/fork is not available')),
                 'stop_subcommand_notices': len(x.posts('/stop status is not available')) + len(x.posts('/stop release is not available')),
                 'served_after': len(x.posts(after))}
-    assert counts_s == {'caption_left_it_stopped': True, 'stopped': False, 'status_notices': 2, 'stop_subcommand_notices': 2, 'served_after': 1}, counts_s
-    report('2 /status leaves #Rewrite serving', counts_s)
+    assert counts_s == {'caption_left_it_stopped': True, 'stopped': False, 'status_answers': 2, 'replies': 2,
+                        'says_harness_and_state': True, 'read_by_the_model': 0, 'fork_notices': 1,
+                        'stop_subcommand_notices': 2, 'served_after': 1}, (counts_s, shown)
+    report('2 /status is answered in the Topic on Telegram', counts_s)
 
     # 3a. A second entry for the same key refuses to start (one writer):
     # another work dir, and the same store by its path and by a symlink.
@@ -909,10 +943,435 @@ def through_the_door(x):
     report('D6 a Stop in the journal goes before the request', counts)
 
 
+class App:
+    """DaimonApp for the paired human: the real dashboard over this Gateway,
+    what the person sends and what each of its views then shows."""
+
+    def __init__(self, x):
+        sys.path.insert(0, str(HERE.parents[1]))
+        from fastapi.testclient import TestClient
+
+        from dashboard.app import create_app
+        from dashboard.provider import Provider
+        config = {'receiver_config': str(x.j.config), 'state_dir': str(x.root / 'dashboard'),
+                  'origin': 'https://example.test', 'bot_id': 123}
+        self.provider = Provider(config)
+        self.client = TestClient(create_app(config, self.provider, lambda raw, bot: int(raw)), base_url=config['origin'])
+        self.headers = {'origin': config['origin']}
+        self.headers['authorization'] = 'Bearer ' + self.call('/api/session', {'init_data': '100'})['session_token']
+        page = self.call('/api/interaction/inputs')
+        self.binding, self.headers['x-dashboard-csrf'] = page['binding'], page['csrf']
+
+    def call(self, path, body=None):
+        r = (self.client.get(path, headers=self.headers) if body is None
+             else self.client.post(path, json=body, headers=self.headers))
+        assert r.status_code == 200, (path, r.status_code, r.text)
+        return r.json()
+
+    def topic(self, key):
+        """The destination the app sends with a Topic selected."""
+        return next(s['destination'] for s in self.call('/api/interaction/sessions')['sessions'] if s['audio_key'] == key)
+
+    def send(self, text, reply=None, ident=None):
+        body = {'id': ident or str(uuid.uuid4()), 'binding': self.binding, 'text': text}
+        return self.call('/api/interaction/inputs', {**body, 'reply': reply} if reply else body)
+
+    def refused(self, text):
+        """What the person reads when it is not sent (nothing was submitted)."""
+        r = self.client.post('/api/interaction/inputs', headers=self.headers,
+                             json={'id': str(uuid.uuid4()), 'binding': self.binding, 'text': text})
+        assert r.status_code == 409 and r.json()['submission_attempted'] is False, (text, r.status_code, r.text)
+        return r.json()['reason']
+
+    def answers(self):
+        """Every answer the app's conversation holds, page after page."""
+        found, at = [], {'delivery': 0, 'native': 0}
+        while True:
+            page = self.call(f"/api/interaction?delivery={at['delivery']}&native={at['native']}")
+            found += [i['preview'] for i in page['items'] if i['kind'] == 'integrator_answer']
+            following = {k: page['cursor'][k] for k in at}
+            if following == at:
+                return found
+            at = following
+
+    def conversation(self, needle):
+        """The answers with the text in the app's conversation."""
+        items = self.call('/api/interaction')['items']
+        return [i['preview'] for i in items if i['kind'] == 'integrator_answer' and needle in i.get('preview', '')]
+
+    def topic_view(self, thread, needle):
+        """The messages of the daimon with the text in the Topic's own view,
+        as the app's stream reader makes them."""
+        topics = {row['thread_id']: self.provider.identity(row) for row in self.provider.bindings()}
+        events, before = [], 0
+        while True:
+            page = self.call(f'/api/gateway/v1/stream?before={before}')
+            events, before = page['items'] + events, page['before']
+            if not page['earlier']:
+                break
+        mine = [e for e in events if e['topic'] == topics[thread]]
+        script = ("const {thread}=require('./dashboard/web/integrator-stream.js');let i='';"
+                  "process.stdin.on('data',c=>i+=c).on('end',()=>console.log(JSON.stringify(thread(JSON.parse(i)))))")
+        done = subprocess.run(['node', '-e', script], input=json.dumps(mine), capture_output=True, text=True,
+                              cwd=HERE.parents[1], timeout=60, check=True)
+        return [i['text'] for i in json.loads(done.stdout) if i['role'] == 'assistant' and needle in (i.get('text') or '')]
+
+
+def app_status(x):
+    """A. /status in DaimonApp for a Topic of the new core."""
+    app, asked = App(x), 'Status of Rewrite (new engine)'
+    ways = [('selected', '/status', app.topic(x.rewrite)), ('named', '#Beta /status', None)]
+    for n, (way, text, reply) in enumerate(ways, 1):
+        assert app.send(text, reply)['phase'] == 'journaled', way
+        wait(f'{way}: the answer in the app', lambda: len(app.conversation(asked)) == n, 60)
+        wait(f"{way}: the answer in the Topic's view", lambda: len(app.topic_view(8, asked)) == n, 60)
+    app.send('/fork x', app.topic(x.rewrite))
+    wait('the unavailable command in the app', lambda: app.conversation('/fork x is not available'), 60)
+    x.say('/stop')
+    wait('/stop stops', lambda: any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
+    app.send('/status', app.topic(x.rewrite))
+    stopped = wait('the stopped state in the app', lambda: [t for t in app.conversation(asked) if 'State: stop' in t], 60)
+    time.sleep(2)
+    told = app.conversation(asked)
+    counts = {'in_the_app': len(told), 'in_the_topic_view': len(app.topic_view(8, asked)),
+              'says_harness_and_state': sum('Harness: reference' in t and 'State: at rest' in t for t in told),
+              'says_stopped': len(stopped), 'telegram_posts': len(x.posts(asked)),
+              'read_by_the_model': x.harness_read('/status'),
+              'still_stopped': any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite)}
+    assert counts == {'in_the_app': 3, 'in_the_topic_view': 3, 'says_harness_and_state': 2, 'says_stopped': 1,
+                      'telegram_posts': 0, 'read_by_the_model': 0, 'still_stopped': True}, (counts, told)
+    report('A /status is answered in DaimonApp and in its view of the Topic', counts)
+
+    # A2. A new /stop of a stopped conversation is answered on Telegram; the
+    # same one, delivered again to either side, is not.
+    def store(*statements):
+        with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
+            return [db.execute(sql).fetchall() for sql in statements][-1]
+    with x.j.lock:
+        x.j.sequence += 1
+        again = {'update_id': x.j.sequence, 'message': {
+            'message_id': x.j.sequence, 'message_thread_id': 8, 'text': '/stop', 'chat': {'id': 100, 'type': 'private'},
+            'from': {'id': 100, 'is_bot': False, 'first_name': 'Fixture'}}}
+        x.j.updates.append(again)
+    wait('the new /stop is answered', lambda: x.posts('Already stopped'), 60)
+    x.j.updates.append(again)
+    last = "FROM journal WHERE entry = 'telegram'"
+    store(f'UPDATE journal SET applied = 0 WHERE seq = (SELECT max(seq) {last})')
+    wait('it was applied again', lambda: store(f'SELECT 1 {last} AND applied = 0') == [])
+    time.sleep(2)
+    counts = {'already_stopped': len(x.posts('Already stopped')), 'stopped': len(x.posts('Stopped. Nothing more runs'))}
+    assert counts == {'already_stopped': 1, 'stopped': 1}, counts
+    report('A2 a new /stop of a stopped conversation is answered once', counts)
+
+    # A3. The entry applies a command and is lost before the queue knows, for
+    # longer than a command waits. With its answer lost too, the person reads
+    # that the result is not confirmed yet, then the result; with its answer
+    # already shown, nothing more.
+    def told(needle):
+        return [t for t in app.answers() if needle in t]
+
+    def goal():
+        return next((g for g in x.observe()['goals'] if g['conversation'] == x.rewrite), None)
+    refuse = "BEGIN SELECT RAISE(ABORT, 'journey'); END"
+    no_ack = f"CREATE TRIGGER no_ack BEFORE UPDATE OF applied ON commands WHEN NEW.applied = 1 AND NEW.taken_by = 'new' {refuse}"
+    no_answer = f'CREATE TRIGGER no_answer BEFORE INSERT ON gateway_answers {refuse}'
+    late = 'UPDATE commands SET at = at - 300001, started = started - 300001 WHERE applied = 0'
+    app.send('/goal A3', app.topic(x.rewrite))
+    wait('the goal is set', lambda: told('Goal set'), 60)
+    store(no_ack, no_answer)
+    app.send('/goal pause', app.topic(x.rewrite))
+    wait('it is paused', lambda: goal()['status'] == 'paused')
+    revision = goal()['revision']
+    x.kill()
+    store('DROP TRIGGER no_ack', 'DROP TRIGGER no_answer', late)
+    wait('the person is told it is not confirmed', lambda: told('/goal: its result is not confirmed yet'), 60)
+    before = len(told('Goal paused'))
+    x.start()
+    wait('the result follows', lambda: told('Goal paused'), 60)
+    applied_once = goal()['revision'] == revision
+    store(no_ack)
+    app.send('/goal clear', app.topic(x.rewrite))
+    wait('the answer is shown', lambda: told('Goal cleared'), 60)
+    x.kill()
+    store('DROP TRIGGER no_ack', late)
+    wait('it is over', lambda: store('SELECT 1 FROM commands WHERE applied = 0') == [], 60)
+    x.start()
+    time.sleep(3)
+    notices = told('its result is not confirmed yet')
+    counts = {'result_before_the_notice': before, 'results': len(told('Goal paused')), 'applied_once': applied_once,
+              'says_it_may_follow': 'If its answer arrives, it follows here' in notices[0],
+              'cleared': len(told('Goal cleared')), 'notices': len(notices)}
+    assert counts == {'result_before_the_notice': 0, 'results': 1, 'applied_once': True, 'says_it_may_follow': True,
+                      'cleared': 1, 'notices': 1}, counts
+    report('A3 a result not confirmed in time is told as such, and follows', counts)
+
+    # A4. A Stop that takes long to confirm, and a /resume meanwhile, from the
+    # app and from Telegram: each reads what really happens where it asked.
+    x.kill()
+    x.config['core']['interrupt_grace_ms'] = 15000
+    (x.root / 'entry.json').write_text(json.dumps(x.config))
+    x.start()
+    app.send('/resume', app.topic(x.rewrite))
+    wait('it is resumed', lambda: told('Resumed.'), 60)
+    x.say('[fixture:slow=30000,slow_interrupt=6000] work')
+    wait('it works', lambda: any(t['state'] == 'running' for t in x.observe()['turns']), 60)
+    before = {t: len(x.posts(t)) for t in ('Stopped. Nothing', 'Not resumed: the current turn')}
+    app.send('/STOP', app.topic(x.rewrite))
+    wait('the app reads that it is stopping', lambda: told('Stopping: what runs here'), 60)
+    early = len(told('Stopped. Nothing'))
+    app.send('/RESUME', app.topic(x.rewrite))
+    wait('the app reads that it is not resumed', lambda: told('Not resumed: the current turn'), 60)
+    x.say('/resume')
+    wait('and so does Telegram', lambda: len(x.posts('Not resumed: the current turn')) == before['Not resumed: the current turn'] + 2, 60)
+    held = any(c['stop_state'] == 'stopping' for c in x.observe()['conversations'] if c['id'] == x.rewrite)
+    wait('"Stopped" follows on Telegram', lambda: len(x.posts('Stopped. Nothing')) == before['Stopped. Nothing'] + 1, 60)
+    app.send('/resume', app.topic(x.rewrite))
+    wait('then it is resumed', lambda: len(told('Resumed.')) == 2, 60)
+    counts = {'stopped_too_early': early, 'still_stopping_meanwhile': held, 'stopping': len(told('Stopping: ')),
+              'not_resumed': len(told('Not resumed'))}
+    assert counts == {'stopped_too_early': 0, 'still_stopping_meanwhile': True, 'stopping': 1, 'not_resumed': 1}, counts
+    report('A4 a /resume while a Stop is being confirmed is told where it was asked', counts)
+
+
+def app_commands_hold(x):
+    """B. The cases of the review of #1922, on what the person sees."""
+    app = App(x)
+
+    def goal():
+        return next((g for g in x.observe()['goals'] if g['conversation'] == x.rewrite), None)
+
+    def told(needle):
+        return app.conversation(needle)
+
+    def old_db(sql, *args):
+        with contextlib.closing(sqlite3.connect(x.j.root / 'state.sqlite', timeout=20)) as db, db:
+            db.execute(sql, args)
+
+    # B1. A goal of 4,000 characters that take two units each.
+    long = 'B1 ' + '🐆' * 3_997
+    app.send(f'#Beta /goal {long}')
+    wait('the goal is set', lambda: goal() and goal()['objective'] == long)
+    x.say('/status')
+    status = wait('/status on Telegram', lambda: x.posts('Status of Rewrite (new engine)'))
+    before = len(x.posts(''))
+    x.say('/goal')
+    wait('/goal on Telegram', lambda: '🐆' * 3_997 in ''.join(m['text'] for m in x.posts('')[before:]))
+    x.say('/goal pause')
+    wait('the goal is paused', lambda: goal()['status'] == 'paused')
+    uncertain = [d for d in x.observe()['deliveries'] if 'uncertain' in json.dumps(d['state'])]
+    counts = {'status_messages': len(status), 'units': units(status[0]['text']) <= 4096,
+              'says_it_was_cut': '… [cut: /goal shows it whole]' in status[0]['text'], 'uncertain': len(uncertain)}
+    assert counts == {'status_messages': 1, 'units': True, 'says_it_was_cut': True, 'uncertain': 0}, (counts, status)
+    report('B1 /status and /goal of the longest goal reach Telegram', counts)
+
+    # B2. Names. The owner renames the Topic.
+    revision = goal()['revision']
+    old_db("INSERT OR REPLACE INTO bot_state(key, value) VALUES('session_title_owner:'||?||':8', 'Refactor')", x.chat)
+    app.send('#Refactor /status')
+    wait('the name of now', lambda: len(told('Status of Rewrite')) == 1, 60)
+    reasons = [app.refused(t) for t in ('#Beta /goal clear', '#Beta /status', '#Nobody /status', '#Beta /stop')]
+    time.sleep(2)
+    counts = {'reasons_name_it': sum(r.startswith(('#Beta', '#Nobody')) for r in reasons), 'answers': len(told('Status of Rewrite')),
+              'goal_untouched': goal()['revision'] == revision, 'model_read': x.old_read('/status', 'entry-native') + x.harness_read('/status')}
+    assert counts == {'reasons_name_it': 4, 'answers': 1, 'goal_untouched': True, 'model_read': 0}, (counts, reasons)
+    report('B2 a command goes to the name the Topic has now or nowhere', counts)
+
+    # B3. A page that shows another generation of the entry.
+    page = app.binding
+    app.binding = 'f' * 64
+    reasons = [app.refused(t) for t in ('#Refactor /goal clear', '#Refactor /stop')]
+    app.binding = page
+    time.sleep(1)
+    stopped = any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite)
+    counts = {'told': sum('nothing was changed' in r for r in reasons), 'goal_untouched': goal()['revision'] == revision, 'stopped': stopped}
+    assert counts == {'told': 2, 'goal_untouched': True, 'stopped': False}, (counts, reasons)
+    report('B3 a stale page changes nothing', counts)
+
+    # B4. The same id again: with the entry down, after it starts, and after
+    # the Topic was renamed.
+    x.kill()
+    ident = str(uuid.uuid4())
+    app.send('#Refactor /goal B4 once', ident=ident)
+    app.send('#Refactor /goal B4 once', ident=ident)
+    x.start()
+    wait('the command that waited is applied', lambda: goal()['objective'] == 'B4 once')
+    wait('and answered', lambda: told('B4 once'), 60)
+    after = goal()['revision']
+    old_db("UPDATE bot_state SET value='Renamed' WHERE key='session_title_owner:'||?||':8'", x.chat)
+    x.kill()
+    app.send('#Refactor /goal B4 once', ident=ident)
+    x.start()
+    app.send('#Refactor /goal B4 once', ident=ident)
+    time.sleep(3)
+    counts = {'answers': len(told('B4 once')), 'applied_again': goal()['revision'] != after}
+    assert counts == {'answers': 1, 'applied_again': False}, (counts, goal())
+    report('B4 the same command id across restarts is applied once', counts)
+
+    # B5. The Topic is stopped with an audio unread: the entry reserves what
+    # comes after it and applies none of it. Five minutes later (their time in
+    # the queue is set back) the person is told, and a Resume does not bring
+    # them back.
+    def stopped():
+        return any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite)
+
+    def queue(sql, *args):
+        with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
+            return db.execute(sql, args).fetchall()
+    x.say('/stop')
+    wait('it is stopped', stopped)
+    answers = len(told('Status of Rewrite'))
+    x.bot.files['b5'] = b'sound'
+    x.j.admit('', topic=8, message_fields={'voice': {'file_id': 'b5', 'file_size': 5, 'duration': 1}})
+    waiting = "SELECT 1 FROM journal WHERE conversation = ? AND applied = 0"
+    wait('the audio is reserved', lambda: queue(waiting + " AND taken_by = 'new' AND kind = 'human'", x.rewrite))
+    app.send('#Renamed /goal clear')
+    app.send('#Renamed /status')
+    wait('both are reserved', lambda: len(queue("SELECT 1 FROM commands WHERE taken_by = 'new' AND applied = 0")) == 2)
+    time.sleep(2)
+    early = len(told('was not applied'))
+    queue('UPDATE commands SET at = at - 300001 WHERE applied = 0')
+    wait('the person is told of both', lambda: len(told('was not applied')) == 2, 60)
+    x.say('/resume')
+    wait('it is resumed', lambda: not stopped())
+    wait('the audio is over', lambda: not queue(waiting, x.rewrite), 60)
+    time.sleep(2)
+    counts = {'told_early': early, 'told': len(told('was not applied')), 'goal': goal()['objective'],
+              'uncertain': len(told('may not have been')), 'status_answers': len(told('Status of Rewrite')) - answers}
+    assert counts == {'told_early': 0, 'told': 2, 'goal': 'B4 once', 'uncertain': 0, 'status_answers': 0}, counts
+    report('B5 a command reserved behind an unread audio expires', counts)
+
+    # B6. A command that waits when an earlier entry takes over: that entry
+    # names the conversation when it starts, and says nothing of commands.
+    x.kill()
+    app.send('#Renamed /goal clear')
+    with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
+        db.execute('UPDATE conversations SET at = at + 1 WHERE id = ?', (x.rewrite,))
+        journaled = db.execute("SELECT count(*) FROM journal WHERE conversation = ? AND applied = 0", (x.rewrite,)).fetchone()[0]
+    wait('the person is told in the app', lambda: len(told('/goal was not applied')) == 2, 60)
+    reason = app.refused('#Renamed /status')
+    # Back to this release, and later to the old engine with one waiting.
+    x.start()
+    time.sleep(2)
+    kept = goal()['objective'] == 'B4 once'
+    x.kill()
+    app.send('#Renamed /goal pause')
+    # As a released handover leaves it.
+    with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
+        db.execute("UPDATE owners SET engine = 'old', revision = revision + 1 WHERE conversation = ?", (x.rewrite,))
+    wait('and when it goes back to the old engine', lambda: len(told('/goal was not applied')) == 3, 60)
+    time.sleep(2)
+    counts = {'told': len(told('/goal was not applied')) - 1, 'goal_kept': kept, 'for_the_earlier_entry': journaled,
+              'refused_meanwhile': 'not available' in reason, 'on_telegram': len(x.posts('was not applied')) + len(x.posts('control command'))}
+    assert counts == {'told': 2, 'goal_kept': True, 'for_the_earlier_entry': 0, 'refused_meanwhile': True, 'on_telegram': 0}, (counts, reason)
+    report('B6 a command nobody takes is answered in the app and never applied', counts)
+
+
+def every_command_answers(x):
+    """C. Every command and control of the app, in any spelling, with and
+    without a goal, stopped or not, each sent twice under its id, while
+    Telegram refuses everything: one answer in the app each."""
+    app = App(x)
+    x.bot.refuse_when = lambda method, body: 502
+    # (state, what is typed for the Topic, how its answer starts)
+    nothing, offered = 'Nothing to resume: this conversation is not stopped.', 'is not available in this conversation yet'
+    asked = [('no goal', t, a) for t, a in [
+        ('/status', 'Status of'), ('/STATUS', 'Status of'), ('/goal', 'No goal is set'), ('/GOAL pause', 'No goal is set'),
+        ('/goal resume', 'No goal is set'), ('/Goal clear', 'No goal is set'), ('/goal edit', 'The goal editor'),
+        ('/resume', nothing), ('/RESUME', nothing), ('/RENEW later', offered), ('/fork x', offered), ('/resume now', offered),
+        ('/renew', '')]]
+    asked += [('no goal, stopped', t, a) for t, a in [
+        ('/STOP', 'Stopped. Nothing more runs'), ('/stop', 'Already stopped.'), ('/status', 'Status of'), ('/goal', 'No goal is set'),
+        ('/goal pause', 'No goal is set'), ('/goal clear', 'No goal is set'), ('/Renew', ''), ('/RESUME', 'Resumed.'),
+        ('/Interrupt', 'Stopped. '), ('/resume', 'Resumed.'), ('/stop', 'Stopped. ')]]
+    asked += [('goal, stopped', t, a) for t, a in [
+        ('/goal keep it', 'Goal set'), ('/status', 'Status of'), ('/goal', 'Goal: '), ('/renew', ''),
+        ('/goal pause', 'Goal paused'), ('/goal pause', 'The goal is already paused'),
+        ('/RESUME', 'Resumed. The goal stays paused')]]
+    asked += [('goal paused', t, a) for t, a in [
+        ('/Resume', 'Nothing to resume'), ('/status', 'Status of'), ('/goal', 'Goal: paused'), ('/renew', '')]]
+    asked += [('goal active', t, a) for t, a in [
+        ('/goal resume', 'Goal resumed'), ('/status', 'Status of'), ('/goal', 'Goal: active'), ('/resume', nothing), ('/renew', '')]]
+    # Three continuations with nothing new make the core wait: a Resume ends
+    # the wait. One that works has nothing to resume.
+    asked += [('goal waiting', '/GOAL RESUME', 'Goal resumed')]
+    asked += [('goal working', t, a) for t, a in [
+        ('/goal edit [fixture:slow=15000] keep that', 'Goal set'), ('/GOAL RESUME', 'Nothing was paused'),
+        ('/status', 'State: working on its goal'), ('/renew', 'Not renewed: a turn is running'), ('/resume', nothing), ('/STOP', 'Stopp')]]
+    asked += [('goal paused by the Stop', t, a) for t, a in [('/goal', 'Goal: paused'), ('/status', 'Status of')]]
+
+    def answers(ident):
+        return [d for d in x.observe()['deliveries']
+                if d['destination']['surface'] == 'web' and d['destination'].get('message') == ident]
+
+    def goal():
+        return next(g for g in x.observe()['goals'] if g['conversation'] == x.rewrite)
+    table, sent = [], []
+    for state, text, start in asked:
+        if state == 'goal waiting':
+            wait('the goal waits', lambda: goal()['waiting'], 60)
+        if state == 'goal working' and table[-1][1].startswith('/goal edit'):
+            wait('it works', lambda: any(t['continuation'] and t['state'] == 'running' and t['goal_revision'] == goal()['revision']
+                                         for t in x.observe()['turns']))
+        ident = str(uuid.uuid4())
+        for _ in range(2):
+            assert app.send(text, app.topic(x.rewrite), ident)['phase'] == 'journaled', text
+        told = wait(f'{state}: {text} is answered', lambda: answers(ident), 60)[0]['text']
+        assert start in told, (state, text, told)
+        table.append((state, text, told.splitlines()[0][:110]))
+        sent.append((text, ident))
+    # Again, all of them, once each was answered and after a restart.
+    x.kill()
+    x.start()
+    for text, ident in sent:
+        assert app.send(text, app.topic(x.rewrite), ident)['phase'] == 'journaled', text
+    def shown():
+        return [t for t in app.answers() if t.startswith('#Seed')]
+    wait('all are shown in the app', lambda: len(shown()) >= len(sent), 120)
+    time.sleep(3)
+    for row in table:
+        print('  ' + ' | '.join(row))
+    counts = {'asked': len(sent), 'one_answer': sum(len(answers(i)) == 1 for _, i in sent),
+              'in_the_app': len(shown()), 'read_by_the_model': sum(x.harness_read(t) for t in ('/RESUME', '/STOP', '/stat'))}
+    assert counts == {'asked': len(sent), 'one_answer': len(sent), 'in_the_app': len(sent), 'read_by_the_model': 0}, counts
+    report('C every command is answered once in the app in every state', counts)
+
+
 def main():
+    if len(sys.argv) > 5:  # one part alone
+        x = Rig(cross_engine=False, app=True)
+        try:
+            globals()[sys.argv[5]](x)
+        finally:
+            print(x.tail())
+            x.close()
+        return
     x = Rig(cross_engine=False, door=True)
     try:
         through_the_door(x)
+    except BaseException:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
+    x = Rig(cross_engine=False, app=True)
+    try:
+        app_status(x)
+    except BaseException:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
+    x = Rig(cross_engine=False, app=True)
+    try:
+        app_commands_hold(x)
+    except BaseException:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
+    x = Rig(cross_engine=False, app=True)
+    try:
+        every_command_answers(x)
     except BaseException:
         print(x.tail())
         raise
