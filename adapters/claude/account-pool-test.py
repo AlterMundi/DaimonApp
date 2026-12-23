@@ -912,11 +912,51 @@ class LoginEndTest(unittest.TestCase):
             now = int(time.time())
             for index in range(3):
                 FakeSlots.login(self.config(slots, index), now + 4 * self.DAY)
-            slots.pool["accounts"][0]["expiresAt"] = now - 60           # retired by the owner
-            slots.pool["accounts"][1]["expiresAt"] = now + 2 * self.DAY  # leaves before its login ends
+            # Earliest end in one day, latest in four.
+            slots.pool["accounts"][0]["expiresAt"] = now - 60             # retired by the owner
+            slots.pool["accounts"][1]["expiresAt"] = now + self.DAY // 2  # leaves before its login can end
+            slots.pool["accounts"][2]["expiresAt"] = now + 2 * self.DAY   # still here when it can end: warned
             self.assertEqual([k for k, *_ in self.watch(slots, now)], ["pool-login-ai003"])
+            # A retired slot whose date cannot be read lets its incident go.
+            (Path(self.config(slots, 2)) / ".credentials.json").unlink()
+            self.watch(slots, now + 30)
+            slots.pool["accounts"][2]["expiresAt"] = now + 40
+            self.assertEqual(self.watch(slots, now + 60)[-1][:3], ("pool-login-ai003", "resolved", "slot_leaves"))
+            slots.pool["accounts"][2]["expiresAt"] = now + 2 * self.DAY
+            FakeSlots.login(self.config(slots, 2), now + 4 * self.DAY)
+            self.watch(slots, now + 60)
             del slots.pool["accounts"][2]                                # removed from the pool file
             self.assertEqual(self.watch(slots, now + 60)[-1][:3], ("pool-login-ai003", "resolved", "slot_removed"))
+
+    def test_a_number_that_is_not_a_date_reads_unreadable_for_that_slot_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            now = int(time.time())
+            path = Path(self.config(slots, 0)) / ".credentials.json"
+            for bad in ('1e999', '-1', 'true', '"soon"', '1e400', 'null'):
+                path.unlink()
+                private_write(path, ('{"claudeAiOauth": {"refreshTokenExpiresAt": %s}}' % bad).encode())
+                report = pooler.report(slots.pool, now=now)
+                self.assertEqual([s["loginEnd"]["state"] for s in report["slots"]], ["unreadable", "ok"], bad)
+            records = pooler.breaker_alerts(slots.pool, **self.BINDING)
+            self.assertEqual([r["key"] for r in records], ["pool-login-ai001"])
+            self.assertIn("cannot be read", records[0]["incident"]["summary"])
+
+    def test_every_opening_is_its_own_incident_even_within_one_second(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=1)
+            now = int(time.time())
+            path = Path(self.config(slots, 0)) / ".credentials.json"
+            path.unlink()
+            self.watch(slots, now)                                          # unreadable: opening 1
+            FakeSlots.login(self.config(slots, 0), now + 4 * self.DAY)
+            self.watch(slots, now)                                          # same second: resolve 1, open 2
+            records = pooler.breaker_alerts(slots.pool, **self.BINDING)
+            incidents = [(r["incident"]["incident_id"], r["incident"]["revision"]) for r in records]
+            self.assertEqual([revision for _, revision in incidents], [1, 3, 1])
+            self.assertEqual(incidents[0][0], incidents[1][0])
+            self.assertNotEqual(incidents[0][0], incidents[2][0])
+            self.assertEqual(len({r["incident"]["source_at"] for r in records[:2]}), 1)
 
     def test_incident_names_the_slot_and_asks_a_person_without_account_or_token(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1274,10 +1314,34 @@ class PoolBreakerTest(unittest.TestCase):
                 sent.append((incident["incident_id"], incident["revision"]))
             self.assertEqual(pooler.breaker_drain(slots.pool, publish=publish)["state"], "unavailable")
             self.assertEqual(pooler.breaker_drain(slots.pool, publish=publish),
-                             {"state": "delivered", "delivered": 2, "pending": 0})
+                             {"state": "delivered", "delivered": 2, "rejected": 0, "pending": 0})
             self.assertEqual(pooler.breaker_drain(slots.pool, publish=publish)["delivered"], 0)
             self.assertEqual([revision for _, revision in sent], [1, 2])
             self.assertEqual(len({incident for incident, _ in sent}), 1)
+
+    def test_a_record_alerts_refuses_never_holds_the_ones_after_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            config = Path(directory) / "alerts.json"
+            private_write(config, json.dumps(self.BINDING).encode())
+            slots.pool["breakerAlerts"] = str(config)
+            now = int(time.time())
+            slots.pool["breaker"] = {"perMinute": 1}
+            for _ in range(2):
+                pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now)
+            pooler.release(slots.pool, self.KEY, now=now)
+            sent = []
+            def publish(cfg, incident):
+                if incident["revision"] == 1:
+                    raise Exception("revision_conflict")      # as dashboard.alerts.AlertsUnavailable
+                sent.append(incident["revision"])
+            self.assertEqual(pooler.breaker_drain(slots.pool, publish=publish),
+                             {"state": "delivered", "delivered": 1, "rejected": 1, "pending": 0})
+            self.assertEqual(sent, [2])
+            with pooler.closing(pooler.database(slots.pool)) as db:
+                kinds = [e["kind"] for e in pooler.journal_entries(db)]
+                self.assertIn("alert_rejected", kinds)
+            self.assertEqual(pooler.breaker_drain(slots.pool, publish=publish)["delivered"], 0)
 
     def pool_file(self, slots):
         path = Path(slots.root) / "pool.json"

@@ -1413,6 +1413,12 @@ def release(pool, key, now=None):
         return {"key": key, "released": reset_on(db, key, now, "owner")}
 
 
+# Alerts' answers that refuse a record itself (dashboard/alerts.py codes, daimon-alerts receiver):
+# retrying the same record can never be accepted.
+REJECTED_ALERTS = {"invalid_request", "payload_too_large", "unsupported_media_type", "stale_revision",
+                   "revision_conflict", "provenance_conflict", "resolved_incident", "projection_too_large"}
+
+
 def breaker_drain(pool, *, publish=None, now=None):
     """Forward new breaker alerts to daimon-alerts through the existing incident client.
 
@@ -1436,16 +1442,28 @@ def breaker_drain(pool, *, publish=None, now=None):
     cursor, delivered = (row[0] if row else 0), 0
     records = breaker_alerts(pool, after=cursor, producer_id=config["producer_id"],
                              receiving_scope=config["receiving_scope"], resource_ref=config["resource_ref"])
+    rejected = 0
     for record in records:
         try:
             publish(config, record["incident"])
-        except Exception:  # noqa: BLE001 - no client text enters logs; the next run retries this record
-            return {"state": "unavailable", "delivered": delivered, "pending": len(records) - delivered}
+        except Exception as error:  # noqa: BLE001 - no client text enters logs
+            code = error.args[0] if error.args and isinstance(error.args[0], str) else None
+            if code not in REJECTED_ALERTS:
+                # Alerts unreachable or unauthorized: the next run retries this record.
+                return {"state": "unavailable", "delivered": delivered, "rejected": rejected,
+                        "pending": len(records) - delivered - rejected}
+            # Alerts refused this record itself: retrying cannot succeed, so it must not hold the
+            # records after it. It is journaled (id, tier, code) and the cursor passes it.
+            with Transaction(pool) as db:
+                journal(db, "alert_rejected", int(time.time()), key=record["key"], record=record["id"],
+                        tier=record["tier"], code=code)
+            rejected += 1
+        else:
+            delivered += 1
         with Transaction(pool) as db:
             db.execute("""INSERT INTO breaker_cursor VALUES(1,?) ON CONFLICT(singleton)
                           DO UPDATE SET delivered=max(delivered, excluded.delivered)""", (record["id"],))
-        delivered += 1
-    return {"state": "delivered", "delivered": delivered, "pending": 0}
+    return {"state": "delivered", "delivered": delivered, "rejected": rejected, "pending": 0}
 
 
 def journal_entries(db, *, after=0, limit=None):
@@ -1518,6 +1536,7 @@ def login_incident(record, producer_id, receiving_scope, resource_ref):
     """
     detail, state = record["detail"], record["state"]
     slot = record["key"][len(LOGIN_KEY):]
+    opening = record["id"] if state == "open" else detail["opening"]
     if state == "resolved":
         summary = f"Claude pool slot {slot}: its login no longer needs renewing ({record['reason']})."
         action = "None."
@@ -1542,8 +1561,7 @@ def login_incident(record, producer_id, receiving_scope, resource_ref):
     ended = state == "ended" or detail.get("state") == "ended"
     return {
         "schema": "daimon-alerts/v1", "producer_id": producer_id,
-        "incident_id": "claude-pool-login-" + hashlib.sha256(f"{record['key']}/{record['openedAt']}".encode())
-        .hexdigest()[:32],
+        "incident_id": "claude-pool-login-" + hashlib.sha256(f"{record['key']}/{opening}".encode()).hexdigest()[:32],
         "operation_id": alert_operation(record["key"]),
         "revision": {"open": 1, "ended": 2, "resolved": 3}[state], "receiving_scope": receiving_scope,
         "phase": "claude-pool-login", "resource_ref": resource_ref,
@@ -2075,13 +2093,18 @@ LOGIN_KEY = "pool-login-"
 
 
 def login_end(directory):
-    """The latest end of a slot's login in seconds; None when unreadable. Never the token."""
+    """The latest end of a slot's login in whole seconds; None when unreadable. Never the token.
+
+    Anything but a finite positive number (1e999 reads as infinity) is unreadable.
+    """
     try:
         data = json.loads(private_file(Path(directory) / ".credentials.json", limit=65536))
         end = data["claudeAiOauth"]["refreshTokenExpiresAt"]
-    except (OSError, ValueError, KeyError, TypeError):
+        if type(end) not in (int, float) or not 0 < end < 2 ** 53:
+            return None
+        return int(end // 1000)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return None
-    return int(end // 1000) if type(end) in (int, float) and end > 0 else None
 
 
 def login_status(account, now):
@@ -2098,55 +2121,67 @@ def login_status(account, now):
             "daysLeft": round((earliest - now) / 86400, 1)}
 
 
+def login_opening(db, key):
+    """The current opening of a slot's login incident: (its breaker_alerts id, its time, endsAt it recorded)."""
+    row = db.execute("""SELECT a.id, a.hold, a.detail FROM breaker_open o JOIN breaker_alerts a
+                        ON a.key=o.key AND a.tier='login' AND a.state='open'
+                        WHERE o.key=? AND o.tier='login' ORDER BY a.id DESC LIMIT 1""", (key,)).fetchone()
+    return (row[0], row[1], json.loads(row[2]).get("endsAt")) if row else (None, None, None)
+
+
+def login_record(db, key, hold, state, reason, detail, now):
+    """Every revision of one opening keeps its opening time (`hold`), the incident's source_at."""
+    db.execute("""INSERT INTO breaker_alerts(key,tier,hold,state,reason,detail,at)
+                  VALUES(?,'login',?,?,?,?,?)""", (key, hold, state, reason, json.dumps(detail, sort_keys=True), now))
+
+
+def login_resolve(db, key, opening, hold, reason, now):
+    db.execute("DELETE FROM breaker_open WHERE key=? AND tier='login'", (key,))
+    login_record(db, key, hold, "resolved", reason, {"opening": opening}, now)
+
+
 def login_watch(db, pool, now):
     """One login incident per slot, opened LOGIN_WARN before its earliest end or when the date is unreadable.
 
-    It is resolved when the slot's end date moves (a person signed in again) or
-    the slot leaves the pool before its login ends; an unreadable reading never
-    resolves an open incident, so a file caught mid-write cannot close and reopen it.
-    Slots retired by the owner (expiresAt passed) and slots without a
-    configuration directory are not watched.
+    Each opening is its own incident: its id comes from the opening's durable
+    breaker_alerts row id, which later revisions carry as `opening`. It is
+    resolved when the end date moves (a person signed in again), when the slot
+    leaves the pool (`expiresAt`) before its login can end, or when the slot is
+    removed. An unreadable reading never resolves an open incident of a slot
+    that stays, so a file caught mid-write cannot close and reopen it.
     """
     watched = set()
     for account in named(pool)["accounts"]:
         if account["configurationDirectory"] is None:
             continue
         key = LOGIN_KEY + account["slot"]
-        status = login_status(account, now)
-        opened = db.execute("SELECT opened FROM breaker_open WHERE key=? AND tier='login'", (key,)).fetchone()
-        recorded = None
-        if opened is not None:
-            row = db.execute("""SELECT detail FROM breaker_alerts WHERE key=? AND tier='login' AND hold=?
-                                AND state='open' ORDER BY id LIMIT 1""", (key, opened[0])).fetchone()
-            recorded = json.loads(row[0]).get("endsAt") if row else None
-        leaves = account.get("expiresAt", float("inf"))
-        needed = leaves > now and (status["state"] == "unreadable"
-                                   or (status["state"] in ("ending", "ended") and status["endsAt"] < leaves))
-        if opened is not None and status["state"] != "unreadable" and (status["endsAt"] != recorded or not needed):
-            resolve_alert(db, key, "login", "slot_leaves" if status["endsAt"] == recorded
-                          else "login_readable" if recorded is None else "login_renewed", now)
-            opened = None
-        if opened is None and needed:
-            detail = {"slot": account["slot"], "state": status["state"], "endsAt": status["endsAt"],
-                      "earliestEndAt": status["earliestEndAt"], "daysLeft": status["daysLeft"]}
-            db.execute("INSERT INTO breaker_open VALUES(?,?,?)", (key, "login", now))
-            db.execute("""INSERT INTO breaker_alerts(key,tier,hold,state,reason,detail,at)
-                          VALUES(?,'login',?,'open',?,?,?)""",
-                       (key, now, "login_" + status["state"], json.dumps(detail, sort_keys=True), now))
-        elif opened is not None and status["state"] == "ended":
-            # Passing the earliest end raises the open incident once, as the same opening.
-            if not db.execute("""SELECT 1 FROM breaker_alerts WHERE key=? AND tier='login' AND hold=?
-                                 AND reason='login_ended'""", (key, opened[0])).fetchone():
-                detail = {"slot": account["slot"], "state": "ended", "endsAt": status["endsAt"],
-                          "earliestEndAt": status["earliestEndAt"], "daysLeft": status["daysLeft"]}
-                db.execute("""INSERT INTO breaker_alerts(key,tier,hold,state,reason,detail,at)
-                              VALUES(?,'login',?,'ended','login_ended',?,?)""",
-                           (key, opened[0], json.dumps(detail, sort_keys=True), now))
         watched.add(key)
-    # A slot removed from the pool file takes its incident with it.
+        status = login_status(account, now)
+        opening, hold, recorded = login_opening(db, key)
+        leaves = account.get("expiresAt", float("inf"))
+        # The slot is gone before its login can end: retired, or leaving before the earliest end.
+        leaving = leaves <= now or (status["earliestEndAt"] is not None and leaves <= status["earliestEndAt"])
+        needed = not leaving and status["state"] in ("unreadable", "ending", "ended")
+        if opening is not None:
+            moved = status["state"] != "unreadable" and status["endsAt"] != recorded
+            if moved or leaving or (status["state"] == "ok" and not needed):
+                login_resolve(db, key, opening, hold, ("login_readable" if recorded is None else "login_renewed")
+                              if moved else "slot_leaves", now)
+                opening = None
+        detail = {"slot": account["slot"], "state": status["state"], "endsAt": status["endsAt"],
+                  "earliestEndAt": status["earliestEndAt"], "daysLeft": status["daysLeft"]}
+        if opening is None and needed:
+            db.execute("INSERT INTO breaker_open VALUES(?,?,?)", (key, "login", now))
+            login_record(db, key, now, "open", "login_" + status["state"], detail, now)
+        elif opening is not None and status["state"] == "ended" and not db.execute(
+                """SELECT 1 FROM breaker_alerts WHERE key=? AND tier='login' AND id>=?
+                   AND reason='login_ended'""", (key, opening)).fetchone():
+            # Passing the earliest end raises the same opening once.
+            login_record(db, key, hold, "ended", "login_ended", {**detail, "opening": opening}, now)
     for (key,) in db.execute("SELECT key FROM breaker_open WHERE tier='login'").fetchall():
         if key not in watched:
-            resolve_alert(db, key, "login", "slot_removed", now)
+            opening, hold, _ = login_opening(db, key)
+            login_resolve(db, key, opening, hold, "slot_removed", now)
 
 
 def refresh_idle(pool, *, due=REFRESH_DUE, now=None, run=subprocess.run, home=None):
