@@ -37,7 +37,7 @@ pub(crate) fn text(core: &Core, config: &Config, chosen: &Chosen, reply: &Return
         .iter()
         .map(|b| {
             let shown = shortened(b, 2 * SHOWN, "…").replace('\n', " ");
-            format!("{shown} Answer it here.")
+            format!("{shown} (answer it here)")
         })
         .collect();
     if view.is_some_and(|c| c.stopped) {
