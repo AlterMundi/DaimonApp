@@ -172,12 +172,17 @@ impl Core {
                 self.message(sid, &turn, number, text);
             }
             AdapterEvent::Silent { turn } => self.silent(sid, &turn),
-            AdapterEvent::Work { turn, spend } => {
+            AdapterEvent::Work { turn, spend, tools } => {
                 let ours = self
                     .state
                     .turns
                     .get(&turn)
                     .is_some_and(|t| &t.session == sid);
+                if let Some(n) = tools.filter(|_| ours) {
+                    self.tools
+                        .retain(|t, _| self.state.idx.live_turns.contains(t));
+                    self.tools.insert(turn, n);
+                }
                 if let Some(mut g) = self
                     .state
                     .goals

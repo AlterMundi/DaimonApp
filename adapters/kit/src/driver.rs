@@ -1316,6 +1316,22 @@ impl<B: Backend> Driver<B> {
             Kit::emit(&AdapterEvent::Work {
                 turn,
                 spend: Spend::default(),
+                tools: Some(self.running()),
+            });
+        }
+    }
+
+    fn running(&self) -> u32 {
+        u32::try_from(self.tools.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Another tool runs, or one ended: how many the turn runs now (1.16).
+    fn tell_tools(&self) {
+        if let Some(a) = self.turn.as_ref().filter(|a| a.committed && self.in_turn()) {
+            Kit::emit(&AdapterEvent::Work {
+                turn: a.id.clone(),
+                spend: Spend::default(),
+                tools: Some(self.running()),
             });
         }
     }
@@ -2206,10 +2222,12 @@ impl<B: Backend> Driver<B> {
                 if let Some(turn) = turn {
                     self.started_by.insert(id, turn);
                 }
+                self.tell_tools();
             }
             Native::ToolEnd(id) => {
                 self.tools.remove(&id);
                 self.busy = true;
+                self.tell_tools();
             }
             Native::Busy => self.busy = true,
             Native::Own => {
@@ -2308,12 +2326,14 @@ impl<B: Backend> Driver<B> {
             Native::Work(spend) => {
                 if self.in_turn() {
                     self.accept();
+                    let tools = Some(self.running());
                     if let Some(a) = self.turn.as_mut() {
                         a.worked = true;
                         a.spend = spend;
                         Kit::emit(&AdapterEvent::Work {
                             turn: a.id.clone(),
                             spend,
+                            tools,
                         });
                     }
                 }

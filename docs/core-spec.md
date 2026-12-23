@@ -942,7 +942,7 @@ or the adapter's configuration, never from the harness's ambient environment
 | `probe()` | yes | Model-free health, identity readback, and quota state where `quota_probe` is declared; rerun, with the adapter's conformance profile, whenever the harness version changes (F16) |
 
 **Events, adapter → Gateway:** `accepted(original)`, `progress(text|draft)`,
-`work(spend)`, `controller_call(op, args)`, `outcome(result)`,
+`work(spend, tools?)` (1.16, `tools`: how many run now, optional), `controller_call(op, args)`, `outcome(result)`,
 `late_text(id, turn?, text)` (1.6), `message(turn, number, text)` and
 `silent(turn)` (1.7, optional), `steer_read(attempt)` and the `unread` flag
 of a steer's answer (1.12, optional, *Words before work* above),

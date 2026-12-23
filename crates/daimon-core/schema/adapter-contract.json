@@ -267,6 +267,15 @@
               "$ref": "#/$defs/Spend",
               "description": "Spend so far."
             },
+            "tools": {
+              "description": "How many tools run now, for a person to see (1.16, optional).\nAbsent: the adapter does not say, and what it said stands.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "turn": {
               "$ref": "#/$defs/TurnId",
               "description": "Turn."

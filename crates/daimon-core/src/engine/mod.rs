@@ -22,6 +22,7 @@ mod handover;
 mod module;
 pub mod progress;
 mod queue;
+pub mod status_line;
 mod topics;
 mod turns;
 mod wait;
@@ -292,8 +293,12 @@ pub(crate) struct Indexes {
     pub retained: BTreeSet<OriginalId>,
     /// Live turns (preparing, running, recovering).
     pub live_turns: BTreeSet<TurnId>,
+    /// Turns whose progress message may hold a status line (#1931).
+    pub lined: BTreeSet<TurnId>,
     /// Deliveries covering each original.
     pub covering: HashMap<OriginalId, BTreeSet<DeliveryId>>,
+    /// Deliveries of each turn.
+    pub of_turn: HashMap<TurnId, BTreeSet<DeliveryId>>,
     /// Deliveries still pending.
     pub pending: BTreeSet<DeliveryId>,
     /// Answers still to be taken out of a progress message (#1931).
@@ -350,6 +355,11 @@ impl Indexes {
         } else if !add {
             self.live_turns.remove(&t.id);
         }
+        if add && t.status_line.as_ref().is_some_and(|l| l.message.is_some()) {
+            self.lined.insert(t.id.clone());
+        } else {
+            self.lined.remove(&t.id);
+        }
     }
 
     fn delivery(&mut self, d: &Delivery, add: bool) {
@@ -363,6 +373,16 @@ impl Indexes {
                 set.remove(&d.id);
                 if set.is_empty() {
                     self.covering.remove(o);
+                }
+            }
+        }
+        if let Some(t) = &d.turn {
+            if add {
+                (self.of_turn.entry(t.clone()).or_default()).insert(d.id.clone());
+            } else if let Some(set) = self.of_turn.get_mut(t) {
+                set.remove(&d.id);
+                if set.is_empty() {
+                    self.of_turn.remove(t);
                 }
             }
         }
@@ -498,6 +518,9 @@ pub struct Core {
     pub(crate) links: BTreeMap<SessionId, Link>,
     /// The sessions that did not open, and how often in a row (not stored).
     pub(crate) failures: BTreeMap<SessionId, Failures>,
+    /// How many tools each live turn runs, by its adapter's last word (not
+    /// stored: a worker that opens says it again).
+    pub(crate) tools: BTreeMap<TurnId, u32>,
     /// Sessions whose last turn was lost: it may go on in its harness until
     /// a new worker opened (not stored: see `recover`).
     pub(crate) left: BTreeSet<SessionId>,
@@ -706,6 +729,7 @@ impl Core {
             config,
             links: BTreeMap::new(),
             failures: BTreeMap::new(),
+            tools: BTreeMap::new(),
             left: BTreeSet::new(),
             found: BTreeMap::new(),
             ended_by_stop: BTreeSet::new(),

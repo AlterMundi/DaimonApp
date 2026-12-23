@@ -1560,6 +1560,16 @@ the progress message is those with its message id (`progress.rs` of the core):
 The core does this only for an entry whose writer can keep such a message
 (`progress_message` of its configuration, on in `daimon-entry`).
 
+**Status line** (`status_line.rs` of the core). Once a turn was quiet for 10 s
+(no text of its own, no message of a person), its progress message ends with a
+line like `Working · 12 min · 2 tools running`. It is written at most every
+30 s, gives way to the next text, and goes when the turn ends. That a message
+may hold it is stored before the edit, so a restart takes it out too. How many
+tools run is what the adapter says (`work.tools`, contract 1.16); without it the
+line has state and time only. A turn that has completed no text has no progress
+message and so no line: the person sees "typing" meanwhile. A line brings no
+deleted message back: the next text does.
+
 The relay lets an edit or a deletion reach only a message that it sent to this
 conversation itself; it knows them from its log after a restart. With a relay of
 before this, each text is a silent message of its own. Journey:

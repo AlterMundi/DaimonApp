@@ -889,6 +889,10 @@ pub enum AdapterEvent {
         turn: TurnId,
         /// Spend so far.
         spend: Spend,
+        /// How many tools run now, for a person to see (1.16, optional).
+        /// Absent: the adapter does not say, and what it said stands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<u32>,
     },
     /// A controller call.
     ControllerCall {
