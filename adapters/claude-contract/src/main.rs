@@ -49,6 +49,7 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         acceptance_receipt: true,
         work_receipt: true,
         controller_tools: true,
+        halt: true,
         attachments: vec!["image/*".into(), "audio/*".into()],
         ..Capabilities::default()
     })
@@ -297,6 +298,9 @@ impl Backend for Claude {
     }
     fn transcript(&self, _kit: &Kit) -> Option<String> {
         self.0.transcript()
+    }
+    fn runs(&mut self, _kit: &mut Kit) -> Result<Vec<String>, String> {
+        self.0.runs()
     }
     fn shutdown(&mut self, _kit: &mut Kit) {
         self.0.shutdown();

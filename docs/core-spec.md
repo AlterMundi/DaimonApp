@@ -932,7 +932,7 @@ or the adapter's configuration, never from the harness's ambient environment
 `late_text(id, turn?, text)` (1.6), `message(turn, number, text)` and
 `silent(turn)` (1.7, optional), `steer_read(attempt)` and the `unread` flag
 of a steer's answer (1.12, optional, *Words before work* above),
-`compacted(turn?)` (1.13, optional). A
+`compacted(turn?)` (1.13, optional), `halted(runs?, background[])` (1.14). A
 completed `outcome` may carry `files` (1.9, *Files* above). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another
@@ -952,6 +952,31 @@ any other gets the whole text. A file is removed only while more than
 (24 hours, twice the longest turn) and named neither by the running turn nor
 by the prompt being made; a reused file is made young again. A person's
 message always goes whole.
+### Stop, and the turns nobody gave (contract 1.14)
+
+A harness runs turns that the core did not give: work that a turn left in the
+background ends and wakes it, a subagent goes on. A person's Stop reaches them
+too. Where `halt` is declared, the core asks `halt {on: true}` as the
+conversation is stopped. The adapter stops whatever turn runs and answers
+`halted {runs}` while one still does, and `halted {background}` once the harness
+shows that none does. Until then the person is told that it is stopping and what
+still runs, `resume` is refused, and past the interrupt's grace, or with no
+answer, the worker is ended: its observed end is then the evidence. "Stopped" is
+said only after that evidence.
+
+A command left in the background is not a turn. A Stop does not end it, and
+"Stopped" names it. Until `halt {on: false}` (the resume), a turn that the harness
+opens by itself, as when that command ends, is stopped as it begins and is
+refused its tools. An adapter without `halt` answers only for the turns it was
+given, and "Stopped" says that.
+
+| Route | Evidence that no turn runs | How such a turn is stopped |
+| --- | --- | --- |
+| Claude (`sdk`, `agent-sdk`) | its own `session_state_changed: idle`, never said while a turn or a subagent runs (one that does not say it: no turn seen, no task that just ended) | `interrupt`, which ends its subagents too and leaves its commands |
+| Codex | asked at that moment: the status of every loaded thread, and their background terminals | `turn/interrupt` of each thread's turn |
+| Reference | it runs only the turns it is given | |
+| Antigravity (SDK, ACP), Muse, Goose | none yet: `halt` is not declared | |
+
 ### Continuity after compaction (contract 1.13, #1802)
 
 A harness compacts its own context: Claude replaces earlier messages with a

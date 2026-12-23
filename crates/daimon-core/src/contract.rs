@@ -28,7 +28,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 13,
+    minor: 14,
 };
 
 impl ContractVersion {
@@ -102,6 +102,12 @@ pub struct Capabilities {
     /// [`DURING_TURN`].
     #[serde(default)]
     pub interrupt_at_rest: bool,
+    /// The adapter knows everything its harness runs, also a turn that nobody
+    /// gave it (work in the background woke it, a subagent goes on), stops it
+    /// and says when no turn runs (1.14, [`Request::Halt`]). Without it a
+    /// Stop answers only for the turns the core gave, and says so.
+    #[serde(default)]
+    pub halt: bool,
 }
 
 /// Returned by the adapter when it starts, versioned.
@@ -675,6 +681,14 @@ pub enum Request {
         /// Turn.
         turn: TurnId,
     },
+    /// Contract 1.14, where `halt` is declared: a person stopped the
+    /// conversation. Stop whatever turn the harness runs, whoever opened it,
+    /// and let none that it opens by itself go on, until `on` is false.
+    /// Answered by [`AdapterEvent::Halted`].
+    Halt {
+        /// False: the person resumed it.
+        on: bool,
+    },
     /// Mirror the core goal.
     GoalSync {
         /// Goal.
@@ -844,6 +858,19 @@ pub enum AdapterEvent {
     SteerRead {
         /// Attempt.
         attempt: AttemptId,
+    },
+    /// Answer to [`Request::Halt`] (1.14): with `runs`, a turn that the core
+    /// did not give was asked to stop and still runs, and another answer
+    /// follows. Without it, no turn runs: evidence of the harness now, never
+    /// an assumption. An adapter that cannot tell says so in `runs`.
+    Halted {
+        /// What still runs, in words for a person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runs: Option<String>,
+        /// Work without a model that goes on in the background (a command):
+        /// a Stop does not end it, and its end opens no turn.
+        #[serde(default)]
+        background: Vec<String>,
     },
     /// The goal was mirrored.
     GoalSynced {

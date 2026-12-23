@@ -16,6 +16,7 @@ pub mod continuity;
 mod control;
 mod deadline;
 mod files;
+mod halt;
 mod handover;
 mod module;
 mod queue;
@@ -368,9 +369,21 @@ pub(crate) struct Link {
     /// The harness's own background work, as this worker last reported it
     /// (`None`: it never did).
     pub background: Option<Vec<String>>,
+    /// A Stop asked its harness to end every turn (1.14).
+    pub halt: Option<Halt>,
     /// The prepared turn that carries a continuity block, and the compaction
     /// it repairs (1.13): given once that turn is committed.
     pub reseed: Option<(TurnId, Timestamp)>,
+}
+
+/// What a harness was asked by a Stop, and what it answered.
+#[derive(Debug, Clone)]
+pub(crate) struct Halt {
+    pub asked: Timestamp,
+    /// The turn of its own that still runs, as the adapter names it.
+    pub runs: Option<String>,
+    /// No turn runs; this goes on in the background.
+    pub over: Option<Vec<String>>,
 }
 
 impl Link {

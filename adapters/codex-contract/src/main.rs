@@ -34,6 +34,8 @@ use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
 const START: Duration = Duration::from_secs(30);
+/// How long Codex has to say what it runs, for each question.
+const LOOK: Duration = Duration::from_secs(3);
 /// How long a thread held by another Codex process is waited for.
 const WRITER_WAIT: Duration = Duration::from_secs(10);
 /// Codex's refusal to resume a thread another process holds.
@@ -93,6 +95,9 @@ struct Codex {
     skills: Value,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Picture>>,
+    /// The turns that run and were not given here, by their thread: a
+    /// subagent's, or a continuation that nobody granted.
+    others: BTreeMap<String, String>,
 }
 
 struct OpenParams {
@@ -388,6 +393,59 @@ impl Codex {
         }
     }
 
+    /// What Codex says it runs now, over every thread it has loaded (its
+    /// subagents too): a turn, or else the commands that turns left in
+    /// background terminals, which do not show in a thread's status. Asked at
+    /// this moment, never remembered; what it does not answer is not known.
+    fn at_work(&mut self, kit: &mut Kit) -> Result<Vec<String>, String> {
+        let mut p = self.proc.take().ok_or("app-server not running")?;
+        let mut ask = |method: &str, params: Value| {
+            kit.rpc(&mut p, method, &params, LOOK)
+                .map_err(|e| format!("Codex does not say what it runs ({method}: {e})"))
+        };
+        let looked = (|| {
+            let mut threads = vec![json!(self.thread)];
+            let mut cursor = Value::Null;
+            loop {
+                let page = ask("thread/loaded/list", json!({ "cursor": cursor }))?;
+                let more = page["data"]
+                    .as_array()
+                    .ok_or("Codex does not list its threads")?;
+                threads.extend(more.iter().filter(|t| **t != self.thread).cloned());
+                cursor = page["nextCursor"].clone();
+                if cursor.is_null() {
+                    break;
+                }
+            }
+            let mut left = Vec::new();
+            for thread in threads {
+                let read = ask("thread/read", json!({ "threadId": thread }))?;
+                if !matches!(
+                    read["thread"]["status"]["type"].as_str(),
+                    Some("idle" | "notLoaded" | "systemError")
+                ) {
+                    return Err(if thread == self.thread {
+                        "Codex is in a turn it opened by itself".to_string()
+                    } else {
+                        "a subagent of Codex is at work".to_string()
+                    });
+                }
+                let terminals = ask(
+                    "thread/backgroundTerminals/list",
+                    json!({ "threadId": thread }),
+                )?;
+                let terminals = terminals["data"]
+                    .as_array()
+                    .ok_or("Codex does not list its background terminals")?;
+                let commands = terminals.iter().map(|t| t["command"].as_str());
+                left.extend(commands.map(|c| c.unwrap_or("a command").chars().take(80).collect()));
+            }
+            Ok(left)
+        })();
+        self.proc = Some(p);
+        looked
+    }
+
     /// Whether a notification is of a thread other than the session's: the
     /// app-server tells its client of every thread it runs, a subagent's
     /// too, each notification naming its own `threadId`. One that names no
@@ -475,6 +533,14 @@ impl Codex {
             return out;
         }
         let p = &v["params"];
+        if let (Some(t), Some(id)) = (p["threadId"].as_str(), p["turn"]["id"].as_str()) {
+            let given = self.starting || self.turn.as_deref() == Some(id);
+            if method == "turn/started" && (self.another_thread(p) || !given) {
+                self.others.insert(t.into(), id.into());
+            } else if method == "turn/completed" {
+                self.others.remove(t);
+            }
+        }
         if self.another_thread(p) {
             // A subagent's thread (`spawn_agent`, `followup_task`): its
             // messages, drafts, turns and status are told to the parent
@@ -900,6 +966,7 @@ impl Backend for Codex {
             acceptance_receipt: true,
             work_receipt: true,
             controller_tools: true,
+            halt: true,
             attachments: vec!["image/*".into()],
             ..Capabilities::default()
         })
@@ -1012,6 +1079,24 @@ impl Backend for Codex {
                 &json!({ "threadId": self.thread, "turnId": turn }),
                 None,
             );
+        }
+    }
+
+    fn runs(&mut self, kit: &mut Kit) -> Result<Vec<String>, String> {
+        if self.proc.is_none() {
+            return Ok(Vec::new());
+        }
+        if self.turn.is_some() || self.starting {
+            return Err("Codex is in a turn".into());
+        }
+        self.at_work(kit)
+    }
+
+    fn halt(&mut self, kit: &mut Kit) {
+        self.interrupt(kit);
+        for (thread, turn) in self.others.clone() {
+            let turn = json!({ "threadId": thread, "turnId": turn });
+            let _ = self.send("turn/interrupt", &turn, None);
         }
     }
 

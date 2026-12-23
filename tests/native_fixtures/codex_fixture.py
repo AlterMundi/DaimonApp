@@ -72,6 +72,7 @@ class AppServer:
                 self.hook = json.loads(a.split('command=', 1)[1].rsplit(',timeout', 1)[0])
         self.trusted = False
         self.steps = 0
+        self.left = []  # what turns left running: until when, and whether a subagent
         # Its home also holds an API key, billed per use: only the ChatGPT
         # login and the built-in provider keep a thread off it (#1633).
         self.chatgpt_only = 'forced_login_method="chatgpt"' in argv
@@ -279,15 +280,43 @@ class AppServer:
                 else:
                     self.ok(msg, {'turn': {'id': tid, 'status': 'inProgress', 'items': []}})
                 self.turn(tid, text, late=late)
-            elif self.goal_control(msg):
+            elif self.goal_control(msg) or self.asked_what_runs(msg, method, p):
                 pass
             elif method == 'turn/interrupt':
-                # A turn that already ended (or an automatic one being stopped).
+                # A turn that already ended (or an automatic one being stopped),
+                # or a subagent's, by its own thread and turn.
                 self.ok(msg, {})
+                agent = p.get('threadId')
+                if p.get('turnId') == f'turn-of-{agent}' and any(w[1] == agent for w in self.left):
+                    self.left = [w for w in self.left if w[1] != agent]
+                    (self.state / 'agent-interrupted').write_text(agent)
+                    self.emit({'method': 'turn/completed', 'params': {
+                        'threadId': agent, 'turn': {'id': p['turnId'], 'status': 'interrupted', 'items': []}}})
             elif method == 'turn/steer':
                 self.fail(msg, 'no active turn')
             else:
                 self.fail(msg, f'unknown method {method}')
+
+    def asked_what_runs(self, msg, method, p):
+        """As codex-cli 0.177.4 answers: a command that a turn left running
+        shows in its thread's background terminals and not in its status; a
+        subagent is a loaded thread of its own. A Codex without these methods:
+        the file `no-lists` in the state directory."""
+        if (self.state / 'no-lists').exists():
+            return False
+        self.left = [w for w in self.left if w[0] > time.monotonic()]
+        agents = [w[1] for w in self.left if w[1]]
+        if method == 'thread/loaded/list':
+            self.ok(msg, {'data': [self.thread['id'], *agents], 'nextCursor': None})
+        elif method == 'thread/read':
+            kind = {'type': 'active', 'activeFlags': []} if p['threadId'] in agents else {'type': 'idle'}
+            self.ok(msg, {'thread': {'id': p['threadId'], 'status': kind}})
+        elif method == 'thread/backgroundTerminals/list':
+            mine = [w for w in self.left if not w[1] and p['threadId'] == self.thread['id']]
+            self.ok(msg, {'data': [{'itemId': 'i', 'processId': '1', 'command': 'sleep 600'} for _ in mine], 'nextCursor': None})
+        else:
+            return False
+        return True
 
     def goal_control(self, msg):
         """thread/goal/set and thread/goal/clear, answered at once (also
@@ -522,7 +551,8 @@ class AppServer:
         ends = time.monotonic() + 2 if d.get('steer_silent') or d.get('steer_drop') else float('inf')
         # The runner's own turn lasts long enough for a client's interrupt to
         # land on a loaded machine; one never interrupted still completes.
-        delay = float(d.get('slow') or (2000 if automatic else 40)) / 1000.0
+        step = self.thread.get('tool_steps') if text.startswith('Continue working on the goal: ') else 0
+        delay = float(d.get('slow') or (2000 if automatic else max(40, float(step or 0)))) / 1000.0
         start = time.monotonic()
         soak_mark(self.state, d, 'first_text')
         if not d.get('reply_empty'):
@@ -532,6 +562,12 @@ class AppServer:
         if d.get('aside'):
             self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': aside(d), 'phase': 'commentary'})
         self.first_work(turn, d, text)
+        if d.get('background'):
+            agent = f'agent-{uuid.uuid4()}' if d.get('task_type') == 'local_agent' else None
+            self.left.append((time.monotonic() + float(d['background']) / 1000.0, agent))
+            if agent:
+                self.emit({'method': 'turn/started', 'params': {
+                    'threadId': agent, 'turn': {'id': f'turn-of-{agent}', 'status': 'inProgress', 'items': []}}})
         if d.get('subagent'):
             self.subagent(turn)
         command = {'type': 'commandExecution', 'id': 'long', 'command': 'sleep', 'status': 'inProgress'}
@@ -597,7 +633,7 @@ class AppServer:
         if d.get('repeat_continuations'):
             self.thread['repeat'] = True
         if d.get('tool_steps'):
-            self.thread['tool_steps'] = True
+            self.thread['tool_steps'] = d['tool_steps']
         if d.get('finish_after'):
             self.thread['finish_after'] = int(d['finish_after'])
         if text.startswith('Continue working on the goal: '):

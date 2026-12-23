@@ -27,6 +27,7 @@ use crate::journal::{JAttempt, JLate, JTurn, Journal};
 use crate::words::{Asked, Words};
 use crate::{bridge, launch, mcp, render};
 
+mod halt;
 mod owner;
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
@@ -328,6 +329,16 @@ pub trait Backend {
     /// `interrupt_at_rest`): no prompt held back, no work in the background.
     fn at_rest(&self) -> bool {
         true
+    }
+    /// Everything the harness runs now, whoever started it (contract 1.14,
+    /// `halt`): with no turn, what goes on in the background; else, in words
+    /// for a person, the turn that runs or that it cannot tell.
+    fn runs(&mut self, _kit: &mut Kit) -> Result<Vec<String>, String> {
+        Err("the harness does not say what it runs".into())
+    }
+    /// Stops whatever turn the harness runs by itself.
+    fn halt(&mut self, kit: &mut Kit) {
+        self.interrupt(kit);
     }
     /// Where the harness keeps this native session's transcript, once known.
     /// The kit tells the core after the open and after each turn, when it
@@ -813,6 +824,8 @@ pub(crate) struct Driver<B: Backend> {
     /// woke it), and what it writes there.
     outside: bool,
     outside_draft: String,
+    /// A person stopped the conversation: no turn runs.
+    halt: Option<halt::Halt>,
     /// The turn behind each wake since the last native result outside a turn
     /// (None: not known).
     woken: Vec<Option<TurnId>>,
@@ -962,6 +975,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         started_by: HashMap::new(),
         outside: false,
         outside_draft: String::new(),
+        halt: None,
         woken: Vec::new(),
         result_due: false,
         background: Vec::new(),
@@ -1097,6 +1111,7 @@ impl<B: Backend> Driver<B> {
             self.rest_due();
             self.answer_tools();
             self.words_due();
+            self.halt_due();
             if let Some((_, Some(at))) = self.sync_pending
                 && Instant::now() >= at
             {
@@ -1295,6 +1310,7 @@ impl<B: Backend> Driver<B> {
                     self.rest_due();
                 }
             }
+            Request::Halt { on } => self.halt = on.then(halt::Halt::default),
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
                 let now = self.b.goal_sync(&mut self.kit, &goal);
@@ -1885,6 +1901,9 @@ impl<B: Backend> Driver<B> {
             self.busy = true;
             self.sign_at = Instant::now();
         }
+        if let Some(h) = self.halt.as_mut() {
+            h.heard = true;
+        }
         for e in events {
             self.native(e);
         }
@@ -2093,6 +2112,10 @@ impl<B: Backend> Driver<B> {
                     }
                     self.said(&text);
                 }
+            }
+            Native::ToolAsk { token, .. } if self.halt.is_some() && !self.in_turn() => {
+                let why = "A person stopped this conversation: call no tool and end your turn.";
+                self.b.answer_tool(&mut self.kit, &token, Some(why));
             }
             Native::ToolAsk { token, step } => {
                 self.asked.push(Asked {

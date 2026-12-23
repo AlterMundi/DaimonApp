@@ -137,6 +137,14 @@ pub struct Sdk {
     held: Option<Value>,
     /// Claude is in a turn, ours or one its background work woke.
     working: bool,
+    /// What Claude last said of its session (`session_state_changed`): idle,
+    /// once a turn and all that follows it is over, or running, from the
+    /// moment work in the background wakes it, seconds before its first word.
+    /// None: it never said.
+    idles: Option<bool>,
+    /// A task of its ended, and it has not ended a turn or said that it is
+    /// idle since: a Claude that says no state may be about to open one.
+    woken: bool,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Value>>,
 }
@@ -180,6 +188,7 @@ impl Sdk {
         self.cancels = false;
         self.background.clear();
         self.working = false;
+        (self.idles, self.woken) = (None, false);
         self.held = None;
         let mut extra = vec![
             "-p".into(),
@@ -392,7 +401,11 @@ impl Sdk {
         self.native.clone_from(&native);
         (self.args, self.placement) = crate::common_args(kit, req, &native)?;
         self.standing.clone_from(&req.identity);
-        for (name, value) in crate::BILLED_ELSEWHERE {
+        // The second: Claude says when its session is idle (`runs`).
+        for (name, value) in crate::BILLED_ELSEWHERE
+            .into_iter()
+            .chain([("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1")])
+        {
             kit.args.env.retain(|(k, _)| k != name);
             kit.args.env.push((name.into(), value.into()));
         }
@@ -490,6 +503,20 @@ impl Sdk {
         self.proc.is_none() || (self.background.is_empty() && !self.working)
     }
 
+    /// What Claude runs, by its own word (contract 1.14): `idle` is never said
+    /// while a turn runs, nor once a task that ended opened one.
+    pub fn runs(&self) -> Result<Vec<String>, String> {
+        let turn = match self.idles {
+            Some(idle) => !idle,
+            None => self.working || self.woken,
+        };
+        if turn && self.proc.is_some() {
+            // It is not idle either while a subagent works in the background.
+            return Err("Claude is at work by itself".into());
+        }
+        Ok(self.tasks())
+    }
+
     /// A frame about Claude's background tasks: a new list of them, or one
     /// task's notification (it wakes the session, and the task is over
     /// whether or not a new list follows).
@@ -500,6 +527,7 @@ impl Sdk {
             out.push(Native::Background(self.tasks()));
             return out;
         }
+        self.woken = true;
         out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
         let id = v["task_id"].as_str().unwrap_or_default();
         let before = self.background.len();
@@ -646,6 +674,8 @@ impl Sdk {
     /// that reads what a move cut ends; its identity.
     fn send_user(&mut self, text: &str, hold: bool) -> Result<String, String> {
         let id = crate::new_id();
+        // It is about to run: what it said of its session before is over.
+        self.idles = self.idles.map(|_| false);
         let mut content = vec![json!({ "type": "text", "text": text })];
         content.extend(self.pictures.get(text).into_iter().flatten().cloned());
         let m = json!({ "type": "user", "uuid": id, "message": { "role": "user", "content": content },
@@ -765,6 +795,10 @@ impl Sdk {
                 let can = can.is_some_and(|c| c.iter().any(|x| x == "interrupt_cancel_queued_v1"));
                 self.cancels = can;
             }
+            "system" if v["subtype"] == "session_state_changed" => {
+                self.idles = Some(v["state"] == "idle");
+                self.woken &= v["state"] != "idle";
+            }
             // Claude compacted its context (auto or /compact): the core
             // gives the next prompt what the summary lost (#1802).
             "system" if v["subtype"] == "compact_boundary" => out.push(Native::Compacted),
@@ -851,6 +885,7 @@ impl Sdk {
             }
             "result" => {
                 self.working = false;
+                self.woken = false;
                 let ids: Vec<&str> = v["user_message_uuids"]
                     .as_array()
                     .into_iter()

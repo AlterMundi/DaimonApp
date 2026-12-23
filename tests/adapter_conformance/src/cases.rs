@@ -749,12 +749,15 @@ fn interrupt_one(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         "the other conversation's turn was touched: {}",
         t2.state
     );
-    ensure!(
-        o.deliveries
-            .iter()
-            .any(|d| d.kind == DeliveryKind::Notice && d.text.starts_with("Stopped")),
-        "human not shown the stop"
-    );
+    // Once the harness says that nothing else runs either (1.14).
+    x.wait(
+        "human not shown the stop",
+        Duration::from_secs(5),
+        |o: &Observation| {
+            let mut told = o.deliveries.iter();
+            told.any(|d| d.kind == DeliveryKind::Notice && d.text.starts_with("Stopped"))
+        },
+    )?;
     if c.interrupt == Some(InterruptSupport::EndWorker) {
         let t1 = o
             .turns

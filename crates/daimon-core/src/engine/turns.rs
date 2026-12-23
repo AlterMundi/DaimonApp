@@ -255,6 +255,7 @@ impl Core {
                 self.external_original(sid, id, label, text);
             }
             AdapterEvent::Background { tasks } => self.on_background(sid, tasks),
+            AdapterEvent::Halted { runs, background } => self.on_halted(sid, runs, background),
             AdapterEvent::Compacted { .. } => self.on_compacted(sid),
         }
     }
@@ -1965,6 +1966,7 @@ impl Core {
         for sid in unanswered {
             self.end_worker(&sid);
         }
+        self.halts_due();
         self.tell_unended();
         let live: Vec<Turn> = self.live_turns().cloned().collect();
         for t in live {

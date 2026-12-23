@@ -24,11 +24,14 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # itself, after a subagent's own message and end.
         # wake=silent says nothing, wake=notice only notifies (the next wake
         # reports for both), wake=early notifies before the turn's own result;
+        # wake=at_close is never listed and wakes it as its input closes;
+        # wake_late is how long it is silent before its first word;
+        # with wake_unsaid Claude does not say that it runs then;
         # wake_anon names no tool, wake_text is what it says.
         # deaf: the harness never hears an interrupt; approval: Codex asks to
         # run a command, and approval.json keeps the answer.
         'deaf', 'approval',
-        'long_tool', 'background', 'wake_slow', 'end_first', 'wake', 'wake_anon', 'wake_text',
+        'long_tool', 'background', 'wake_slow', 'wake_late', 'wake_unsaid', 'end_first', 'wake', 'wake_anon', 'wake_text',
         # task_type: how Claude lists that work (local_agent for a subagent);
         # task_id: its task id instead of one of its own (ids repeat across
         # processes); list_anon: its list names no tool, only its
