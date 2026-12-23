@@ -186,7 +186,7 @@ pub(super) async fn command(
         None => None,
     };
     if let Some(selected) = args.strip_prefix("rollout ") {
-        let cfg = routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         anyhow::ensure!(cfg.human_id == human, "Rollout owner mismatch");
         let (verb, id, window) = rollout_args(selected)?;
         let result = app
@@ -194,7 +194,7 @@ pub(super) async fn command(
             .store
             .portable_rollout_control(verb, id, window)?;
         if verb == "cancel" {
-            super::backend::recover_rollout_originals(app).await;
+            boxed(|| super::backend::recover_rollout_originals(app)).await;
         }
         return Ok(result);
     }
@@ -206,10 +206,10 @@ pub(super) async fn command(
         return maintenance_writer_hold(app, human, selected);
     }
     if let Some(selected) = args.strip_prefix("hold ") {
-        return super::session_requests::owner_hold(app, human, selected).await;
+        return boxed(|| super::session_requests::owner_hold(app, human, selected)).await;
     }
     if args == "arbiter usage" || args.starts_with("arbiter usage ") {
-        let cfg = routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         anyhow::ensure!(cfg.human_id == human, "Arbiter usage owner mismatch");
         let limit = match args.strip_prefix("arbiter usage ") {
             Some(raw) => raw.trim().parse::<usize>()?,
@@ -218,7 +218,7 @@ pub(super) async fn command(
         return app.shared.store.arbiter_usage_log(human, limit);
     }
     if args == "coordination graph" || args.starts_with("coordination graph ") {
-        let cfg = routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         anyhow::ensure!(cfg.human_id == human, "Coordination graph owner mismatch");
         let raw = args.strip_prefix("coordination graph ").unwrap_or("{}");
         anyhow::ensure!(
@@ -234,24 +234,24 @@ pub(super) async fn command(
         )?)?);
     }
     if let Some(selected) = args.strip_prefix("quota arm ") {
-        return goal_recovery::owner_arm_claude_quota(app, human, selected).await;
+        return boxed(|| goal_recovery::owner_arm_claude_quota(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("quota continue-armed ") {
-        return goal_recovery::owner_continue_claude_arm(app, human, selected).await;
+        return boxed(|| goal_recovery::owner_continue_claude_arm(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("goal ") {
-        return goal_controls::owner_command(app, human, selected).await;
+        return boxed(|| goal_controls::owner_command(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("controller ") {
-        return controller::command(app, human, selected).await;
+        return boxed(|| controller::command(app, human, selected)).await;
     }
     // #1785: a conversation the new core owns reaches the general's duties
     // here, with no turn of this engine (new_core_controller.rs).
     if let Some(selected) = args.strip_prefix("new-core controller ") {
-        return super::new_core_controller::command(app, human, selected).await;
+        return boxed(|| super::new_core_controller::command(app, human, selected)).await;
     }
     if let Some(selection) = args.strip_prefix("topics interrupt-turn ") {
-        let cfg = super::routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         anyhow::ensure!(
             cfg.human_id == human,
             "Topic interruption requires its owner"
@@ -315,18 +315,16 @@ pub(super) async fn command(
         || args == "topics archived"
         || args.starts_with("topics archived ")
     {
-        return Box::pin(super::session_archive::owner_command(
-            app,
-            human,
-            &args["topics ".len()..],
-        ))
+        return boxed(|| {
+            super::session_archive::owner_command(app, human, &args["topics ".len()..])
+        })
         .await;
     }
     if let Some(days) = args.strip_prefix("topics list ") {
         return app.shared.store.topic_inventory(human, days.parse()?);
     }
     if let Some(selected) = args.strip_prefix("topics workspace settle ") {
-        return super::workspace_migration::settle(app, human, selected).await;
+        return boxed(|| super::workspace_migration::settle(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("topics workspace ") {
         return creation::workspace_owner_command(app, human, selected);
@@ -344,7 +342,7 @@ pub(super) async fn command(
             handoff: Uuid,
         }
         let request: Renewal = serde_json::from_str(raw)?;
-        let cfg = routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         let key = crate::models::SessionKey::new(cfg.chat_id, Some(request.topic));
         anyhow::ensure!(
             cfg.human_id == human
@@ -394,7 +392,7 @@ pub(super) async fn command(
         let [chat, thread] = fields.as_slice() else {
             bail!("Expected topics own-goal-allowed CHAT THREAD");
         };
-        let cfg = routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         let key = crate::models::SessionKey::new(chat.parse()?, Some(thread.parse()?));
         anyhow::ensure!(cfg.human_id == human, "Owner mismatch");
         let reason = if cfg.arbiter(key).is_some() {
@@ -416,7 +414,7 @@ pub(super) async fn command(
         let [chat, thread] = fields.as_slice() else {
             bail!("Expected topics own-goal-withdraw CHAT THREAD");
         };
-        let cfg = routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         anyhow::ensure!(cfg.human_id == human, "Owner mismatch");
         let key = crate::models::SessionKey::new(chat.parse()?, Some(thread.parse()?));
         let withdrawn = app
@@ -516,10 +514,10 @@ pub(super) async fn command(
             .thread_control_notices(human, native, after);
     }
     if let Some(selected) = args.strip_prefix("creation ") {
-        return creation::owner_command(app, human, selected).await;
+        return boxed(|| creation::owner_command(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("workflow ") {
-        return workflows::owner_command(app, human, selected).await;
+        return boxed(|| workflows::owner_command(app, human, selected)).await;
     }
     if args == "general deliveries" {
         return general::owner_status(app, human);
@@ -533,7 +531,7 @@ pub(super) async fn command(
         let [chat, thread, input] = fields.as_slice() else {
             bail!("Expected input reconcile-general-original CHAT THREAD INPUT_UUID");
         };
-        let cfg = routing::profile(&app.shared)?;
+        let cfg = routing::boxed_profile(&app.shared)?;
         let key = SessionKey::new(chat.parse()?, Some(thread.parse()?));
         anyhow::ensure!(
             cfg.human_id == human && key == cfg.entry(),
@@ -548,7 +546,7 @@ pub(super) async fn command(
             .context("General no longer uses Claude")?;
         let store = &app.shared.store;
         let target = store.general_unconfirmed_original(human, key, input)?;
-        let proof = super::silence::console_control(
+        let proof = boxed(|| super::silence::console_control(
             profile,
             "--console-lifecycle",
             Some(json!({
@@ -556,7 +554,7 @@ pub(super) async fn command(
                 "workspace": target.workspace, "sessionId": target.native,
                 "inputId": input, "originalText": target.text, "attemptFinishedUnix": target.finished_unix
             })),
-        )
+        ))
         .await?;
         if proof["state"] != "original_not_observed" {
             return Ok(
@@ -568,16 +566,16 @@ pub(super) async fn command(
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("owner-action ") {
-        return private_projection::owner(app, human, selected).await;
+        return boxed(|| private_projection::owner(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("heartbeat ") {
-        return heartbeat::owner(app, human, selected).await;
+        return boxed(|| heartbeat::owner(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("observer ") {
         return observer::owner_command(app, human, selected);
     }
     if let Some(selected) = args.strip_prefix("matrix ") {
-        return matrix::owner(app, human, selected).await;
+        return boxed(|| matrix::owner(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("presentation ") {
         if selected.starts_with("part ") {
@@ -591,7 +589,7 @@ pub(super) async fn command(
         return presentation::owner_read(app, human, selected);
     }
     if let Some(selected) = args.strip_prefix("requests ") {
-        return conversation_requests::command(app, human, selected).await;
+        return boxed(|| conversation_requests::command(app, human, selected)).await;
     }
     if let Some(raw) = args.strip_prefix("input retain-codex-final ") {
         #[derive(serde::Deserialize)]
@@ -651,7 +649,7 @@ pub(super) async fn command(
             &worker.transport.source,
         )?;
         if fresh {
-            routing::dispatch(app, &instruction.id, human).await?;
+            boxed(|| routing::dispatch(app, &instruction.id, human)).await?;
         }
         let current = app
             .shared
@@ -666,111 +664,122 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("input recover-retained-telegram ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        let (recovered, phase) = routing::recover_retained_telegram(app, human, &id).await?;
+        let (recovered, phase) =
+            boxed(|| routing::recover_retained_telegram(app, human, &id)).await?;
         return Ok(json!({"instruction": id, "recovered": recovered, "phase": phase}));
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input recover-closed-claude-resident ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--closed-resident-outcome",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(app, human, &id, "--closed-resident-outcome")
+        })
         .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input recover-claude-console ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--console-terminal-receipt",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(app, human, &id, "--console-terminal-receipt")
+        })
         .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input recover-unreleased-claude-console ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_unreleased_claude_console(app, human, &id, false).await;
+        return boxed(|| {
+            super::foreground::recover_unreleased_claude_console(app, human, &id, false)
+        })
+        .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-console-draft ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_unreleased_claude_console(app, human, &id, true).await;
+        return boxed(|| {
+            super::foreground::recover_unreleased_claude_console(app, human, &id, true)
+        })
+        .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input recover-claude-console-correction ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained correction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--console-correction-receipt",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(
+                app,
+                human,
+                &id,
+                "--console-correction-receipt",
+            )
+        })
         .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-console ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained correction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--console-unanswered-receipt",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(
+                app,
+                human,
+                &id,
+                "--console-unanswered-receipt",
+            )
+        })
         .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-console-interrupt ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--console-interrupt-receipt",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(
+                app,
+                human,
+                &id,
+                "--console-interrupt-receipt",
+            )
+        })
         .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-aborted-collector ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--aborted-collector-boundary",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(
+                app,
+                human,
+                &id,
+                "--aborted-collector-boundary",
+            )
+        })
         .await;
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-terminated-writer ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--terminated-writer-boundary",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(
+                app,
+                human,
+                &id,
+                "--terminated-writer-boundary",
+            )
+        })
         .await;
     }
     if let Some(selected) = args.strip_prefix("input late-originals ") {
-        return super::late_originals::command(app, human, selected).await;
+        return boxed(|| super::late_originals::command(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("input circuit ") {
         if let Some(topic) = selected.strip_prefix("check ") {
-            return Box::pin(super::silence::check_command(app, topic)).await;
+            return boxed(|| super::silence::check_command(app, topic)).await;
         }
         return super::silence::command(app, selected);
     }
@@ -788,12 +797,9 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("input reconcile-claude-console-goal ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(
-            app,
-            human,
-            &id,
-            "--console-goal-boundary",
-        )
+        return boxed(|| {
+            super::foreground::recover_claude_console(app, human, &id, "--console-goal-boundary")
+        })
         .await;
     }
     #[cfg(target_os = "linux")]
@@ -811,16 +817,16 @@ pub(super) async fn command(
     {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return super::foreground::recover_claude_console(app, human, &id, receipt).await;
+        return boxed(|| super::foreground::recover_claude_console(app, human, &id, receipt)).await;
     }
     if let Some(selected) = args.strip_prefix("input ") {
         // Boxed: the input command's future is large, and callers that await
         // this dispatcher inline (tests' block_on, owner routes) keep it off
         // their stack.
-        return Box::pin(conversation_inputs::command(app, human, selected)).await;
+        return boxed(|| conversation_inputs::command(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("attach-active ") {
-        return goals::attach_active(app, human, selected).await;
+        return boxed(|| goals::attach_active(app, human, selected)).await;
     }
     if !app.shared.config.codex.shared_app_server {
         bail!(
@@ -850,7 +856,7 @@ pub(super) async fn command(
         };
         let op = app.shared.store.stop_read(human, &id)?;
         if app.shared.store.stop_arm_restart(human, &id)? {
-            maintenance_notice(app, &op, "before", "Restarting after coordinated Stop. Your active work will continue from retained history when the service returns.").await;
+            boxed(|| maintenance_notice(app, &op, "before", "Restarting after coordinated Stop. Your active work will continue from retained history when the service returns.")).await;
         }
         let mut result = public_status(app, &op);
         result["restart"] = json!(
@@ -897,14 +903,14 @@ pub(super) async fn command(
             .store
             .stop_latest(human)?
             .context("No Stop operation to resume")?;
-        return resume(app, human, &id).await;
+        return boxed(|| resume(app, human, &id)).await;
     }
     if let Some(id) = args.strip_prefix("status ") {
         let op = app.shared.store.stop_read(human, id.trim())?;
         return Ok(public_status(app, &op));
     }
     if let Some(id) = args.strip_prefix("resume ") {
-        return resume(app, human, id.trim()).await;
+        return boxed(|| resume(app, human, id.trim())).await;
     }
     bail!(
         "Usage: /stop status ID | /stop resume ID | /stop restart ID | /stop release ID. Bare /stop stops this topic's turn; /stop all is disabled."
