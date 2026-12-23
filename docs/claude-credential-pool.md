@@ -303,6 +303,111 @@ new slot without a second transition.
 - a stale decision;
 - a pre-work refusal against an already accepted effect.
 
+## Account owner
+
+Claude Code 2.1.346 records which login started a session: a
+`session-owner` record (`accountUuid`, `organizationUuid`) in its
+transcript. An interactive console that resumes the session under another
+login stops at a dialog ("This session belongs to another account": Exit,
+Change login, Copy to … and continue). The pool never sends a console there.
+
+Before any rule chooses a slot for a resumed console session, the broker
+reads the transcript's latest `session-owner` record and the login each slot's
+profile names (`.claude.json` `oauthAccount.accountUuid`, never a credential
+file):
+
+| Owner | Selection |
+|---|---|
+| No record, the transcript read to its end (or no transcript) | Unchanged. |
+| A slot's login | The session runs on that slot. When it is pinned elsewhere, the offer is an `owner` move by the ordinary verified transfer (`hand_off`, `export_session`: the current copy is exported, a divergent copy on the owner's slot is set aside). |
+| A slot's login, slot limited, expired or logged out | `claude_owner_subscription_unavailable` with `resetsAt`: an ordinary quota wait. It never goes to another slot. |
+| Unknown: the transcript cannot be read, a `session-owner` record is damaged, or no slot matched and a slot's login cannot be read | The pin is kept and nothing moves (journal `owner_unknown`, at most hourly). Unknown is not absent. |
+| A login in no slot | `console_account_owner_dialog` at once (journal `owner_outside_pool`). The exit is `/new`, or adding that login to the pool. |
+
+This holds for every rule that picks a slot: the pin, quota decisions and
+early (headroom) moves. When the owner is known but the move to
+its slot is not allowed now (`failover` off, or a turn that cannot move a
+console), the original is held with `claude_owner_move_unavailable`
+(journal `owner_move_held`); it never runs on another slot. Agent SDK
+sessions (`sdk`) are not affected by the owner rule: they show no dialog.
+
+A refusal that Claude reported without a reset time (`usage` `rejected`, no
+`resetsAt`) counts for `UNDATED_REJECTION_SECONDS` (one hour) after it was
+observed; the owner's wait names that time as `recheckAt`: a next check,
+not a promised recovery. Held originals are
+redelivered on their own schedule and select again without any model call,
+so the wait ends by itself; a slot still refusing is observed again by its
+next turn.
+
+### One gate for every move
+
+Every move commits only through `move_gate`, in `hand_off`. It checks all of:
+
+- **target usable**: not expired or draining, not limited, with headroom,
+  its login valid (`claude_pinned_subscription_unavailable`);
+- **history proven**: the transcript on the pinned slot is present (missing is
+  not proven; `claude_continuation_history_unverified`, held);
+- **owner** (console sessions): the latest `session-owner` of the transcript
+  the session runs on is the target slot's login or absent, read by the same `session_owner` the selection
+  uses (`console_account_owner_dialog`);
+- **writer gone** (console sessions): the worker observed the console's
+  process end before anything is exported (`observed_stop`, shared by slot
+  moves and seat proxy adoption; workspace moves ask the same evidence in
+  `relocate_history`, below). Only positive evidence
+  counts: tmux does not answer, systemd answers that the unit is inactive,
+  failed or not loaded and its cgroup holds no process (`unit_ended`), and
+  `pgrep` finds no process of this user running Claude on the session (which
+  also covers a console outside its unit). No answer from systemd, an active
+  or deactivating unit or any live process is `console_stop_unconfirmed`:
+  held, nothing moves, the pin stays, and every automatic redelivery of the
+  original tries again.
+
+The kinds of move are `quota`, `expired`, `auth`, `headroom`, `separate` and
+`owner`. Ordinary selection never chooses an unusable target either: a new
+session, a quota move or an owner move skips a slot that is expired, past
+its `drainingAt`, limited, or refused without a reset time (for an hour),
+console and Agent SDK alike. A live pin on a draining slot keeps running
+until it expires, as before.
+
+Owner continuations (`continuations` in the pool file) are retired: nothing
+chooses by them. An entry still in a pool file does not invalidate it; it is
+ignored and journaled once as `pool_configuration_leftover`. Remove it.
+
+### One guard before moving history
+
+A console worker moves a session's history to another directory only through
+`relocate_history`: a settled workspace move and a turn that carries one both
+go through it. It adds one check to the directory move and changes nothing
+else in it: before the first file of the batch is touched, whenever there is
+a previous console (one not recorded as started in the new directory), that
+console's end must be observed with `writer_ended`, the same positive
+evidence as above. tmux not answering is not proof. Not proven: nothing is
+touched, the settle refuses (`effects: false` by construction) and a turn is
+held, both with `console_stop_unconfirmed`. The message stays held and
+visible with its reason, and every automatic redelivery checks again. If the
+previous console never ends, the notice says so and names the human exits:
+an operator stops it, or /new starts a fresh conversation. After the check,
+`relocate_everywhere` runs unchanged to its end. A console already started
+in the new directory is no previous console, so a copy kept from an earlier
+finished move holds no turn.
+
+The directory move itself (`relocate_transcript`, `relocate_everywhere`,
+their conflict rules and the settle's `effects`) is the one the installed
+Gateway runs. Its remaining windows (a writer appearing between two files of
+one batch, two session directories with different subagent histories, a
+partial move, an abort that hides a subagent directory only the new
+directory holds) are tracked in #1909.
+
+The console worker recognises the dialog only by its literal text, as the
+last thing on screen in two consecutive captures with no live prompt below
+it. It then fails the turn at once with `console_account_owner_dialog`, the
+screen kept in `last-screen.txt`, and never presses a key in it. The Topic
+failure alert names the exits.
+
+When a move ends on the slot Gateway last saw (a
+move Gateway never received), the worker reports no transition: from = to
+is not a move.
+
 ## Pool breaker
 
 A runaway session must never burn the whole pool seat by seat. The breaker
@@ -510,8 +615,8 @@ Private (`0600`, owner only), at most 32 slots:
 
 `email` exists only to verify that the slot's login is the expected account.
 It stays in this private file. An unnamed account is reported as
-`slot-<position>`. Existing `continuations` entries (owner-selected moves
-bound to an exact prior scope) remain valid.
+`slot-<position>`. A leftover `continuations` entry (retired owner-selected
+moves) is ignored and journaled once; it no longer moves anything.
 
 The SDK owner profile selects the pool with `"accountPoolFile": "<path>"`
 next to its `subscriptionEmail`.

@@ -68,6 +68,10 @@ class Console:
     def stop(self):
         self.events.append("stop")
 
+    def stop_observed(self, native=None):
+        self.stop()
+        return True
+
     def key(self, name):
         self.events.append(name)
         self.on_key(name)
