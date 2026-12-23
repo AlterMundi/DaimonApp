@@ -48,7 +48,7 @@ receipts; this file keeps the scenario, the owner and the class.
 - **set** (v1 rows): what an entry's configuration needs for the row to work
   there. Merged code that no entry turns on is not a live capability.
 - **decision**: a person's word about this row, as `YYYY-MM-DD CITATION WHAT`.
-  CITATION is `telegram:MESSAGE_ID` or the link of a GitHub comment, never the
+  CITATION is `telegram:MESSAGE_ID`, a numbered answer (below) or the link of a GitHub comment, never the
   person's words. WHAT names what the catalog may lose by it: `class`, `missing`,
   `scenario`, `open`, `surface`, `used`, `set` (the losses below). One citation
   decides one row. The word to move a conversation without a row is not written
@@ -115,7 +115,36 @@ used its words: the flag store's history refuses them, under the lock that
 changes the owner, for another row or another conversation of that chat. The same
 conversation may move again with its own; a refused or aborted move uses none,
 and `acceptance`, which reads no store, cannot tell. There is no other way to move
-without a row. With `--replaces KEY`, a fresh topic is held to what
+without a row.
+
+Several rows may be asked in one numbered message. Each answer is one word, cited
+as `telegram:QUESTION_ID/ANSWER_ID#N` (`--word ROW=QUESTION_ID/ANSWER_ID#N`): what a
+number means is fixed before it is answered. The script checks in the store that
+all of this, and refuses the citation otherwise:
+
+- The question's first line says that each number decides one row, so that the
+  person consents to the form too: "Each number decides one row" or "Cada número
+  decide una sola cosa" (the rest of the line is free). Its item N ends in `(ROW)`.
+- The answer is to that question, which whoever cites does not choose: the one it
+  replies to, or, when it is no reply, the last message with numbered lines that
+  the daimon sent before it in that conversation.
+- The person wrote the answer: a forwarded message is not their word, in a whole
+  message either. The Gateway's own mark proves it, so a message older than the
+  mark is refused too.
+- The answer has only numbered lines (`N.`, `N)`, `N-`, `N:` or `N` and a space, at
+  the start of each), and no number twice. Any other text may change what the
+  numbers say, so the person is asked again. The question pasted back does not
+  count, and is not shown as the answer.
+
+The report shows the question's first line, the item, its answer and the whole
+message, and whoever reads it judges whether the answer lets go. A whole message
+and one of its numbers are never two words. `--answers DIR/core.sqlite` reads both
+messages from a conversation of the new core. In a `decision` cell the check of the
+catalog sees only the form. Two limits: a message edited later is not seen (the
+Gateway receives no edits, so the first text stays), and neither is that it replied
+to a message of another chat.
+
+With `--replaces KEY`, a fresh topic is held to what
 it uses itself and to what the one it takes over uses, each with its own harness;
 a harness the report cannot tell counts as any. `begin KEY
 old`, `abort`, `stop` and `recover` never ask for a report.
