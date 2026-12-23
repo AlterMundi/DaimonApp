@@ -682,9 +682,17 @@ only signs in and returns the one-time code through a secure drop, as in
 enrolled slot, which must never change the login of a directory that is
 serving, is a separate change. Until it lands, renew a slot only after it has
 been drained with its own `drainingAt` and `expiresAt` and every consumer of
-it has positively finished, then follow steps 2 to 4 of
-[Adding a plan](#adding-a-plan) in that slot's directory and confirm with
-`report --verify` before putting its lifetimes back.
+it has positively finished. Then, in that slot's own directory:
+
+1. Log in once, exactly as step 2 of [Adding a plan](#adding-a-plan).
+2. Check the login without printing it:
+   `CLAUDE_CONFIG_DIR="$slot_config" claude auth status >/dev/null && echo logged-in`.
+   Do **not** run `enroll`: the slot is already enrolled, and `enroll`
+   refuses an enrolled directory (`already_enrolled`).
+3. Run `report --verify` and require that slot's entry to show
+   `"login":"valid"` (same first-party account as enrolled) and a later
+   `loginEnd`. Only then put its lifetimes back. Any other `login` value
+   (`missing`, `other_account`) leaves the slot drained.
 
 **`claude setup-token` is not a drop-in for pool slots.** It creates a
 long-lived token (documented as one year) for the same subscription, with no
