@@ -46,6 +46,7 @@ from j_rewrite_entry import report, wait  # noqa: E402
 
 def ask(x, marker, to='Alpha'):
     """A continuation of #Rewrite's goal asks; no human message is behind it."""
+    door.at_rest(x)
     x.say(f'Work on it [fixture:goal={marker},goal_consult={to}]')
     c = wait('the goal turn opened its consultation', lambda: door.consultations(x, marker), 60)[0]
     assert c['original'] is None, c
@@ -302,6 +303,7 @@ def native(x):
     # before; the entry goes down with it, so the goal turn asks alone.
     m = f'unattended-down-{time.time_ns()}'
     door.trigger(x.store, 'unpublished', 'BEFORE INSERT ON requests')
+    door.at_rest(x)
     x.say(f'Work on it [fixture:goal={m},goal_consult=Alpha]')
     c = wait('the goal turn opened its consultation', lambda: door.consultations(x, m), 60)[0]
     stop_gateway(x)
@@ -415,6 +417,7 @@ def portable(x, route):
 
     m = f'unattended-down-{time.time_ns()}'
     door.trigger(x.store, 'unpublished', 'BEFORE INSERT ON requests')
+    door.at_rest(x)
     x.say(f'Work on it [fixture:goal={m} fixture-worker-answers:A{m},goal_consult=Alpha]')
     c = wait('the goal turn opened its consultation', lambda: door.consultations(x, m), 60)[0]
     stop_gateway(x)

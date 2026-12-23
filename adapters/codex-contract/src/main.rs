@@ -1062,8 +1062,13 @@ impl Backend for Codex {
         let ws = self.workspace.clone();
         self.start(kit, &ws)?;
         let req = self.reopen_req();
-        self.resume(kit, &req, &ws.display().to_string(), START)
-            .map_err(|e| e.to_string())
+        let resumed = self.resume(kit, &req, &ws.display().to_string(), START);
+        if resumed.is_err() {
+            // It runs without the thread, and would be taken for the revived
+            // one: the next turn starts another and asks again.
+            self.kill(kit);
+        }
+        resumed.map_err(|e| e.to_string())
     }
 
     fn opens_files(&self) -> bool {

@@ -381,7 +381,7 @@ class Production:
     """The production entry with a route's adapter. It has no action to settle
     anything: what is lost has to let the conversation go on by itself."""
 
-    def __init__(self, route):
+    def __init__(self, route, **more):
         self.root = pathlib.Path(tempfile.mkdtemp(prefix='core-production-'))
         self.store, self.key, self.n, self.bot = str(self.root / 'flag.sqlite'), '-1001:8', 0, FakeBot()
         self.flag('assign', self.key, 'new')
@@ -391,7 +391,7 @@ class Production:
             'conversation': {'id': self.key, 'name': 'Killed', 'harness': route},
             'flag_store': self.store, 'telegram': self.bot.api, 'telegram_pacing_ms': 0,
             'status': '127.0.0.1:0', 'ready_file': str(ready),
-            'human': '100', 'being': 'test-being', 'embodiment': 'test-body'}))
+            'human': '100', 'being': 'test-being', 'embodiment': 'test-body', **more}))
         self.log = open(self.root / 'entry.log', 'ab')
         self.proc = subprocess.Popen([str(pathlib.Path(TARGET) / 'daimon-entry'), str(self.root / 'entry.json')],
                                      stdout=self.log, stderr=self.log)
@@ -402,29 +402,39 @@ class Production:
         subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), self.store, *args], check=True,
                        capture_output=True, timeout=20)
 
-    def say(self, text):
+    def say(self, text, **more):
         self.n += 1
         self.flag('admit', self.key, 'old', 'telegram', 'human', f'tg:{self.n}', json.dumps({
             'update_id': self.n, 'message': {'message_id': self.n, 'chat': {'id': -1001}, 'message_thread_id': 8,
-                                             'from': {'id': 100}, 'text': text}}))
+                                             'from': {'id': 100}, 'text': text}, **more}))
         return f'tg:{self.n}'
 
     def outcome(self, dedup):
         with urllib.request.urlopen(self.status + '/v1/observe', timeout=10) as r:
             return next((o['outcome'] for o in json.loads(r.read())['originals'] if o['dedup'] == dedup), None)
 
-    def kill_worker(self, unread=None):
-        """`unread` is said while the worker does not read, and dies with it."""
+    def worker(self):
         mine = subprocess.run(['pgrep', '-f', f'^[^ ]*/daimon-[a-z]*-adapter .*{self.root}'], capture_output=True, text=True).stdout
         # Not the helpers it started: a worker is the entry's own child.
         workers = [p for p in map(int, mine.split())
                    if pathlib.Path(f'/proc/{p}/stat').read_text().rsplit(')', 1)[1].split()[1] == str(self.proc.pid)]
         assert len(workers) == 1, workers
+        return workers[0]
+
+    def kill_harness(self):
+        """The worker goes on, and has seen the end of what it ran."""
+        for pid in subprocess.run(['pgrep', '-P', str(self.worker())], capture_output=True, text=True).stdout.split():
+            os.kill(int(pid), signal.SIGKILL)
+        time.sleep(0.5)
+
+    def kill_worker(self, unread=None):
+        """`unread` is said while the worker does not read, and dies with it."""
+        worker = self.worker()
         if unread:
-            os.kill(workers[0], signal.SIGSTOP)
+            os.kill(worker, signal.SIGSTOP)
             said = self.say(unread)
             self.wait('it on its way', lambda: self.outcome(said) in ('in_flight', 'queued'))
-        os.kill(workers[0], signal.SIGKILL)
+        os.kill(worker, signal.SIGKILL)
         return unread and said
 
     def native_records(self):
@@ -471,6 +481,42 @@ def j2_killed(route):
         e.close()
 
 
+def j2_refused():
+    """Codex dies, and starts again without its thread: the message is kept,
+    never lost nor uncertain, and sent once the thread is resumed. A thread
+    refused for good stays so, told, until the human renews the session: no
+    other thread is started by itself."""
+    e = Production('codex', core={'retry_backoff_ms': 300})
+    try:
+        held = e.root / 'entry' / 'adapter' / 'writer-held'
+        first = e.say('First')
+        e.wait('the first answer', lambda: e.outcome(first) == 'settled')
+        [thread] = [r['id'] for r in records(e)]
+        held.write_text('2')
+        e.kill_harness()
+        kept = e.say('Kept')
+        e.wait('it sent again', lambda: e.outcome(kept) == 'settled')
+        assert held.read_text() == '0' and received(e, 'Kept') == 1, (held.read_text(), received(e, 'Kept'))
+        assert [r['id'] for r in records(e)] == [thread], 'another thread'
+        held.write_text('1000')
+        e.kill_harness()
+        stuck = e.say('Stuck')
+        # Empty while the harness rewrites it.
+        e.wait('some refusals', lambda: int(held.read_text() or 1000) < 997)
+        e.wait('it kept', lambda: e.outcome(stuck) == 'retained_unsent')
+        assert received(e, 'Stuck') == 0 and [r['id'] for r in records(e)] == [thread], 'a silent new thread'
+        kept_told = [m['text'] for m in list(e.bot.sent) if 'Your message is kept' in m['text']]
+        assert kept_told and all('/renew' in text for text in kept_told), e.bot.sent
+        assert not any('cannot confirm' in m['text'] for m in list(e.bot.sent)), e.bot.sent
+        e.say('/renew', x_control={'command': '/renew', 'args': ''})
+        e.wait('it served by the new session', lambda: e.outcome(stuck) == 'settled')
+        with_it = [r['id'] for r in records(e) if any('Stuck' in h['text'] for h in r['history'])]
+        assert len(with_it) == 1 and with_it != [thread] and received(e, 'Stuck') == 1, with_it
+        assert any('Session renewed' in m['text'] for m in list(e.bot.sent)), e.bot.sent
+    finally:
+        e.close()
+
+
 # ---- J14: a record that never settles does not exhaust a shared budget -----
 def j14(route):
     e = entry(route)
@@ -488,6 +534,54 @@ def j14(route):
         e.resolve(original=o['id'], action='send_again')
         tg_settled(e, u)
     finally:
+        e.close()
+
+
+# ---- J14: a session that may have another writer waits, with a way out ------
+def j14_leftover(route):
+    """#1893: the record of a dead worker names a process that still runs (a
+    `sleep`), and nothing proves it is of this state directory. It is left alone, no session opens beside it,
+    the human is told once, and the message goes once it is ended by name."""
+    e, other = Production(route), subprocess.Popen(['sleep', '300'])
+    try:
+        first = e.say('First')
+        e.wait('the first answer', lambda: e.outcome(first) == 'settled')
+        [path] = (e.root / 'entry' / 'adapter').glob('adapter-*.owner')
+        record = json.loads(path.read_text())
+        start = pathlib.Path(f'/proc/{other.pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
+        native = {**record['natives'][0], 'pid': other.pid, 'start': int(start)}
+        path.write_text(json.dumps({**record, 'natives': [native], 'place': {'path': '/elsewhere', 'device': 1, 'inode': 1}}))
+        e.kill_worker()
+
+        def notices():
+            return [m['text'] for m in list(e.bot.sent) if 'does not open' in m['text']]
+
+        def health():
+            with urllib.request.urlopen(e.status + '/v1/health', timeout=10) as r:
+                return [p for p in json.loads(r.read())['processes'] if 'left' in p]
+
+        def end(start):
+            entry = [str(pathlib.Path(TARGET) / 'daimon-entry'), 'end-leftover', str(e.root / 'entry.json')]
+            return subprocess.run([*entry, '--session', record['session'], '--pid', str(native['pid']), '--start', str(start)],
+                                  capture_output=True, text=True, timeout=30)
+        time.sleep(4)
+        waits = e.say('Waits')
+        e.wait('the notice', notices)
+        assert f'process {native["pid"]} (start {native["start"]})' in notices()[0], notices()
+        [shown] = health()
+        assert (shown['pid'], shown['start'], shown['session']) == (native['pid'], native['start'], record['session']), shown
+        wrong = end(native['start'] + 1)
+        assert wrong.returncode == 1 and other.poll() is None, wrong
+        assert e.outcome(waits) != 'settled' and received(e, 'Waits') == 0, e.outcome(waits)
+        done = end(native['start'])
+        assert done.returncode == 0 and json.loads(done.stdout)['ended']['pid'] == native['pid'], done
+        # Long before the core's next try.
+        e.wait('it served', lambda: e.outcome(waits) == 'settled', timeout=20)
+        assert received(e, 'Waits') == 1 and len(notices()) == 1 and not health(), (notices(), health())
+        assert other.wait(1) == -signal.SIGKILL, other.poll()
+    finally:
+        other.kill()
+        other.wait()
         e.close()
 
 
@@ -852,6 +946,7 @@ def main():
     if 'codex' in SELECTED:
         cases.append(('J5 codex: the native goal runner is held by the core', j5_codex_runner))
         cases.append(('J3 codex: of two identical corrections, the one sent too late is submitted once next', j3_codex_identical))
+        cases.append(('J2 codex: a message refused with its thread is kept, sent once, and a renewal is the way out', j2_refused))
         cases.append(('J20 codex: words and notices answer a correction from its read', j20_codex_read))
     for r in ('claude-sdk', 'claude-agent-sdk'):
         if r in SELECTED:
@@ -873,6 +968,7 @@ def main():
                   (f'J9 {r}', lambda r=r: j9(r)), (f'J10 {r}', lambda r=r: j10(r)),
                   (f'J11 {r}', lambda r=r: j11(r)), (f'J12 {r}', lambda r=r: j12(r)),
                   (f'J13 {r}', lambda r=r: j13(r)), (f'J14 {r}', lambda r=r: j14(r)),
+                  (f'J14 {r}: a session that may have another writer waits, with a way out', lambda r=r: j14_leftover(r)),
                   (f'J15 {r}', lambda r=r: j15(r)), (f'J16 {r}', lambda r=r: j16(r)),
                   (f'J18 {r}', lambda r=r: j18(r))]
     only = os.environ.get('CORE_JOURNEY_CASE')
