@@ -161,6 +161,8 @@ def killed_in_the_middle():
     with Rig() as x:
         x.say('Go [fixture:texts=One.+Two.+Three.+Built.,every=3000,linger=100]')
         told(x, 'One.')
+        # The chat shows it before the entry knows its id: killed there, it is P10.
+        wait('its id is kept', lambda: any(d['state']['state'] == 'published' for d in x.observe()['deliveries']))
         x.restart()
         quiet(x)
         assert shown(x) == ['One.\n\nTwo.\n\nThree.', 'Built.'], shown(x)
