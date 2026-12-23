@@ -17,85 +17,6 @@ const ACTIVATED_KEY: &str = "original_delivery_activated_at";
 const FIRST_DELAY_SECONDS: i64 = 15;
 const MAX_DELAY_SECONDS: i64 = 600;
 
-/// The one rule of which paired originals Gateway delivers again by itself,
-/// over `PAIRED_ORIGINAL_SOURCES`; ?1 is the delivery cutoff (NULL: automatic
-/// delivery is off). Schedules, circuits and rollouts only delay it.
-const REDELIVERED: &str = "(i.phase='retained_unsent'
-    AND (s.channel LIKE 'telegram:%' OR s.channel='conversation')
-    AND julianday(s.created_at)>=julianday(?1)
-    AND json_type(i.doc,'$.late_context') IS NULL
-    AND json_extract(i.doc,'$.native_turn') IS NULL
-    -- A missing native transcript cannot be restored with its context;
-    -- the human selects /new and the original is not moved silently.
-    AND coalesce(json_extract(i.doc,'$.preparation_failure'),'')<>'claude_resume_session_missing'
-    AND coalesce(json_extract(i.doc,'$.native_input_accepted'),0)=0
-    AND json_type(i.doc,'$.native_muse_command_id') IS NULL
-    AND NOT EXISTS(SELECT 1 FROM native_input_receipts r WHERE r.update_id=s.update_id))";
-
-/// What happens to the paired human's originals of a run of failed turns.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct OriginalFates {
-    /// Gateway delivers them again by itself.
-    pub redelivered: i64,
-    /// They never reached the session and nothing sends them again.
-    pub held: i64,
-    /// They may have reached the session, and are never sent again.
-    pub uncertain: i64,
-}
-
-/// Reads each original's own receipts, never the failure's reason: the same
-/// reason leaves a different fate before and after the native submission.
-/// Originals still in progress, stopped, or waiting for their usage limit to
-/// reset (which has its own notice) are in none of the three.
-pub(super) fn original_fates_on(
-    conn: &Connection,
-    session: i64,
-    human: i64,
-    (first, last): (i64, i64),
-    delivers_since: Option<&str>,
-) -> Result<OriginalFates> {
-    // Only the general keeps its Claude originals in `conversation_inputs`,
-    // and nothing delivers those again except after a usage limit.
-    let mut stmt = conn.prepare(&format!(
-        "SELECT fate,count(*) FROM (
-           SELECT CASE WHEN {REDELIVERED} THEN 'redelivered'
-             WHEN json_type(i.doc,'$.late_context') IS NOT NULL THEN NULL
-             WHEN i.phase IN ('uncertain','accepted') THEN 'uncertain'
-             WHEN i.phase='retained_unsent' AND (coalesce(json_extract(i.doc,'$.native_input_accepted'),0)=1
-               OR json_extract(i.doc,'$.native_turn') IS NOT NULL
-               OR json_type(i.doc,'$.native_muse_command_id') IS NOT NULL
-               OR EXISTS(SELECT 1 FROM native_input_receipts r WHERE r.update_id=s.update_id)) THEN 'uncertain'
-             WHEN i.phase='retained_unsent' THEN 'held'
-             WHEN i.phase='rejected' AND json_type(i.doc,'$.subscription_limit') IS NULL THEN 'held'
-             END AS fate
-           FROM interaction_instructions i {sources}
-           WHERE i.session_id=?3 AND {paired}
-             AND json_extract(i.doc,'$.local_turn') BETWEEN ?4 AND ?5
-           UNION ALL
-           SELECT CASE WHEN c.phase='claude_unconfirmed' THEN 'uncertain'
-             WHEN c.phase='claude_rejected' AND json_type(c.doc,'$.subscription_limit') IS NULL THEN 'held' END
-           FROM conversation_inputs c
-           WHERE c.session_id=?3 AND c.human_id=?2 AND c.retired=0 AND c.local_turn BETWEEN ?4 AND ?5
-             AND json_type(c.doc,'$.portable')='object' AND json_type(c.doc,'$.tribu_source') IS NOT 'object'
-         ) WHERE fate IS NOT NULL GROUP BY fate",
-        sources = super::routing::PAIRED_ORIGINAL_SOURCES,
-        paired = super::routing::PAIRED_ORIGINAL,
-    ))?;
-    let mut fates = OriginalFates::default();
-    for row in stmt.query_map(
-        params![delivers_since, human, session, first, last],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-    )? {
-        let (fate, count) = row?;
-        match fate.as_str() {
-            "redelivered" => fates.redelivered = count,
-            "held" => fates.held = count,
-            _ => fates.uncertain = count,
-        }
-    }
-    Ok(fates)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OriginalDeliveryCandidate {
     pub id: String,
@@ -364,15 +285,25 @@ impl Store {
              JOIN sessions t ON t.id=i.session_id AND t.creator_user_id=?2
              {sources}
              LEFT JOIN bot_state b ON b.key='{ATTEMPT_PREFIX}'||i.id
-             WHERE {paired} AND {REDELIVERED}
+             WHERE i.phase='retained_unsent' AND {paired}
+               AND (s.channel LIKE 'telegram:%' OR s.channel='conversation')
+               AND julianday(s.created_at)>=julianday(?1)
                -- Originals retained past the late threshold go in a late packet.
                AND (?5 IS NULL OR julianday(s.created_at)>julianday(?5))
+               AND json_type(i.doc,'$.late_context') IS NULL
+               AND json_extract(i.doc,'$.native_turn') IS NULL
+               -- A missing native transcript cannot be restored with its context;
+               -- the human selects /new and the original is not moved silently.
+               AND coalesce(json_extract(i.doc,'$.preparation_failure'),'')<>'claude_resume_session_missing'
+               AND coalesce(json_extract(i.doc,'$.native_input_accepted'),0)=0
+               AND json_type(i.doc,'$.native_muse_command_id') IS NULL
                -- An open topic circuit withholds automatic redelivery until it
                -- is half open (no failure for a while); the original then
                -- probes it, and stays retained while failures are recent.
                AND NOT EXISTS(SELECT 1 FROM turn_circuit_incidents c WHERE c.chat_id=t.chat_id
                    AND c.thread_id=t.thread_id AND c.resolved_at IS NULL
                    AND c.last_failure_at>CAST(strftime('%s','now') AS INTEGER)-({probe}))
+               AND NOT EXISTS(SELECT 1 FROM native_input_receipts r WHERE r.update_id=s.update_id)
                AND (b.value IS NULL OR julianday(json_extract(b.value,'$.next_at'))<=julianday(?3))
                -- An armed rollout fence deferred this original; the successor's
                -- rollout requeue delivers it. Requeueing now would admit new work
@@ -913,151 +844,6 @@ mod tests {
             [json!({"id":123}).to_string()],
         )?;
         Ok((file, store, key, session))
-    }
-
-    /// The failure notice promises a delivery exactly when the recovery loop
-    /// selects the original, for the same reason before and after the native
-    /// submission, and says so when the outcome is unknown.
-    #[test]
-    fn the_failure_notice_promises_what_this_recovery_does() -> Result<()> {
-        const DELIVERS: &str = "los entrego cuando vuelva a responder";
-        const RESEND: &str = "no se reenvían solos";
-        const UNKNOWN: &str = "No se sabe si llegó a procesar";
-        for (phase, reason, exposed, enabled, words) in [
-            (
-                "not_submitted",
-                "console_unit_start_failed",
-                false,
-                true,
-                DELIVERS,
-            ),
-            (
-                "not_submitted",
-                "console_unit_start_failed",
-                false,
-                false,
-                RESEND,
-            ),
-            (
-                "not_submitted",
-                "console_dialog_waiting",
-                false,
-                true,
-                DELIVERS,
-            ),
-            (
-                "not_submitted",
-                "claude_resume_session_missing",
-                false,
-                true,
-                RESEND,
-            ),
-            (
-                "not_submitted",
-                "console_draft_not_submitted",
-                true,
-                true,
-                RESEND,
-            ),
-            ("uncertain", "console_exited", true, true, UNKNOWN),
-            ("uncertain", "console_turn_deadline", true, true, UNKNOWN),
-        ] {
-            let file = tempfile::NamedTempFile::new()?;
-            let defaults = super::super::tests::defaults();
-            let store = Store::open(file.path(), &[100], &defaults)?;
-            let key = SessionKey::new(100, Some(7));
-            let session = store.ensure_session(key, 100, &defaults)?.id;
-            store.conn.lock().unwrap().execute(
-                "INSERT INTO bot_state(key,value) VALUES('telegram_identity',?1)",
-                [json!({"id":123}).to_string()],
-            )?;
-            let cutoff = store.original_delivery_cutoff(None)?;
-            for _ in 0..2 {
-                store.conn.lock().unwrap().execute(
-                    "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,completed_at)
-                     VALUES(?1,100,'goal round','failed',?2,?2)",
-                    params![session, now_string()],
-                )?;
-            }
-            let (input, local) = routed_original(&store, key, session, 61)?;
-            if exposed {
-                store.conn.lock().unwrap().execute(
-                    "UPDATE interaction_instructions SET phase='submitting',
-                       doc=json_set(doc,'$.native_thread','native-1') WHERE id=?1",
-                    [&input.id],
-                )?;
-            }
-            let input = store.interaction_instruction(&input.id, 100)?.unwrap();
-            store.finish_routed_portable(
-                &input,
-                local,
-                &json!({"phase":phase,"reason":reason,"sessionId":"native-1"}),
-                None,
-                None,
-            )?;
-            let selected = enabled
-                && store
-                    .original_delivery_candidates(100, &cutoff, None, 16)?
-                    .iter()
-                    .any(|candidate| candidate.id == input.id);
-            let voice = crate::store::NoticeVoice {
-                spanish: true,
-                general: None,
-                delivers_since: enabled.then_some(cutoff),
-            };
-            let noticed =
-                store.turn_failure_guard_prepare(100, None, Utc::now().timestamp(), &voice)?;
-            assert_eq!(noticed, [key], "{reason}");
-            let body = store.topic_publication_claim(key, 100)?.unwrap().body;
-            assert!(body.contains(words), "{reason}: {body}");
-            assert_eq!(body.contains(DELIVERS), selected, "{reason}: {body}");
-        }
-        Ok(())
-    }
-
-    /// The general keeps its Claude originals apart; nothing sends them again.
-    #[test]
-    fn the_generals_failed_originals_are_not_promised_a_delivery() -> Result<()> {
-        let file = tempfile::NamedTempFile::new()?;
-        let defaults = super::super::tests::defaults();
-        let store = Store::open(file.path(), &[100], &defaults)?;
-        let key = SessionKey::new(100, Some(1));
-        let session = store.ensure_session(key, 100, &defaults)?.id;
-        let cutoff = store.original_delivery_cutoff(None)?;
-        let conn = store.conn.lock().unwrap();
-        for (turn, phase, doc) in [
-            (1, "claude_rejected", json!({"portable":{}})),
-            (2, "claude_unconfirmed", json!({"portable":{}})),
-            (
-                3,
-                "claude_rejected",
-                json!({"portable":{},"subscription_limit":{}}),
-            ),
-            (4, "claude_replied", json!({"portable":{}})),
-            (
-                5,
-                "claude_unconfirmed",
-                json!({"portable":{},"tribu_source":{}}),
-            ),
-        ] {
-            conn.execute(
-                "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,local_turn,doc,instance_id,created_at)
-                 VALUES(?1,100,?2,'native-1',?3,?4,?5,'',?6)",
-                params![format!("input-{turn}"), session, phase, turn, doc.to_string(), now_string()],
-            )?;
-        }
-        let fates =
-            |first, last| original_fates_on(&conn, session, 100, (first, last), Some(&cutoff));
-        let expected = |held, uncertain| OriginalFates {
-            redelivered: 0,
-            held,
-            uncertain,
-        };
-        assert_eq!(fates(1, 1)?, expected(1, 0));
-        assert_eq!(fates(2, 2)?, expected(0, 1));
-        assert_eq!(fates(3, 5)?, expected(0, 0));
-        assert_eq!(fates(1, 5)?, expected(1, 1));
-        Ok(())
     }
 
     /// Admit a paired Telegram original and open its routed attempt.

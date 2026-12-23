@@ -1478,7 +1478,6 @@ mod tests {
                 &crate::store::NoticeVoice {
                     spanish: true,
                     general: None,
-                    delivers_since: None,
                 },
             )?;
             Ok(())

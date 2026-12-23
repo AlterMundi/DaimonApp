@@ -118,36 +118,7 @@ pub(super) async fn run(app: App) {
                 tracing::warn!("Standing identity alerts remain pending");
             }
             // Repeatedly failing topics raise one incident and tell the human once.
-            let alerts = settings.alerts.as_ref();
-            let interaction = app.shared.config.interaction.as_ref();
-            let delivers_since = interaction
-                .map(|cfg| &cfg.original_delivery)
-                .filter(|delivery| delivery.enabled)
-                .and_then(|delivery| {
-                    let since = delivery.backfill_since.as_deref();
-                    app.shared.store.original_delivery_cutoff(since).ok()
-                });
-            let voice = crate::store::NoticeVoice {
-                spanish: matches!(
-                    app.shared.config.telegram.human_request_language,
-                    crate::config::HumanRequestLanguage::Es
-                ),
-                general: interaction.map(|cfg| cfg.entry()),
-                delivers_since,
-            };
-            match app.shared.store.turn_failure_guard_prepare(
-                human,
-                alerts,
-                Utc::now().timestamp(),
-                &voice,
-            ) {
-                Ok(noticed) => {
-                    for key in noticed {
-                        super::topic_publications::wake(app.shared.clone(), key);
-                    }
-                }
-                Err(_) => tracing::warn!("Topic turn-failure observation remains pending"),
-            }
+            tell_failing_topics(&app, human, settings.alerts.as_ref());
             // The daimon itself is told in its general conversation.
             if super::topic_failure_alerts::run(&app, human).await.is_err() {
                 tracing::warn!("Topic failure alerts to the general remain pending");
@@ -167,6 +138,35 @@ pub(super) async fn run(app: App) {
                 "Goal recovery Alerts acceptance unavailable; immutable projection retained"
             );
         }
+    }
+}
+
+/// The failure notices and all-clears of the human's topics, in the configured
+/// language, each in its own thread.
+pub(super) fn tell_failing_topics(
+    app: &App,
+    human: i64,
+    alerts: Option<&crate::config::GoalRecoveryAlerts>,
+) {
+    let shared = &app.shared;
+    let voice = crate::store::NoticeVoice {
+        spanish: matches!(
+            shared.config.telegram.human_request_language,
+            crate::config::HumanRequestLanguage::Es
+        ),
+        general: shared.config.interaction.as_ref().map(|cfg| cfg.entry()),
+    };
+    let now = Utc::now().timestamp();
+    match shared
+        .store
+        .turn_failure_guard_prepare(human, alerts, now, &voice)
+    {
+        Ok(noticed) => {
+            for key in noticed {
+                super::topic_publications::wake(shared.clone(), key);
+            }
+        }
+        Err(_) => tracing::warn!("Topic turn-failure observation remains pending"),
     }
 }
 

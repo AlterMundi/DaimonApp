@@ -5,7 +5,6 @@
 //! turn resolves the incident, with one short all-clear in the topic when the
 //! notice was sent. The guard only observes settled turns: it starts, retries
 //! or replays no work.
-use super::original_delivery::{OriginalFates, original_fates_on};
 use super::*;
 use crate::config::GoalRecoveryAlerts;
 use serde_json::{Value, json};
@@ -81,57 +80,17 @@ pub(crate) struct NoticeVoice {
     /// The general conversation: its notice does not suggest a fresh session,
     /// which would drop the daimon's main thread of work.
     pub(crate) general: Option<SessionKey>,
-    /// The cutoff of automatic original delivery; None while it is off.
-    pub(crate) delivers_since: Option<String>,
 }
 
-/// The one notice of a failure episode: what happened, what becomes of the
-/// messages, and what the human can do. The cause is named only when it is
-/// known, in plain words; the internal reason code stays in the incident. The
-/// messages' fate comes from their own receipts (`original_fates_on`).
-fn notice_text(reason: &str, fates: OriginalFates, spanish: bool, general: bool) -> String {
-    let es = spanish;
-    let why = super::silence::cause_words(reason, es)
+/// The one notice of a failure episode: what happened and what the human can
+/// do. The cause is named only when it is known, in plain words; the internal
+/// reason code stays in the incident. It never says whether a message will be
+/// delivered again: what it says of the messages is true in every case.
+fn notice_text(reason: &str, spanish: bool, general: bool) -> String {
+    let why = super::silence::cause_words(reason, spanish)
         .map(|why| format!(" ({why})"))
         .unwrap_or_default();
-    let messages = match (fates.redelivered > 0, fates.held > 0, fates.uncertain > 0) {
-        (false, false, false) => {
-            if es {
-                "Tus mensajes quedan guardados."
-            } else {
-                "Your messages are kept."
-            }
-        }
-        (true, false, false) => {
-            if es {
-                "Tus mensajes quedan guardados: los entrego cuando vuelva a responder, no hace falta reenviarlos."
-            } else {
-                "Your messages are kept: I will deliver them when it answers again, no need to resend them."
-            }
-        }
-        (false, true, false) => {
-            if es {
-                "Tus mensajes no llegaron a la sesión. Quedan guardados, pero no se reenvían solos: si hacen falta, mandalos de nuevo."
-            } else {
-                "Your messages did not reach the session. They are kept but not resent by themselves: send them again if they are needed."
-            }
-        }
-        (false, false, true) => {
-            if es {
-                "No se sabe si llegó a procesar tus mensajes. Quedan guardados y no los reenvío, para no duplicarlos: revisá si hay respuesta y, si hace falta, mandalos de nuevo."
-            } else {
-                "It is not known whether it processed your messages. They are kept and I do not resend them, to avoid duplicates: check for an answer and send them again if needed."
-            }
-        }
-        _ => {
-            if es {
-                "Tus mensajes quedan guardados, pero no todos se reenvían solos: antes de mandar alguno de nuevo, revisá si hay respuesta."
-            } else {
-                "Your messages are kept, but not all of them are resent by themselves: check for an answer before sending one again."
-            }
-        }
-    };
-    let way_out = match (general, es) {
+    let way_out = match (general, spanish) {
         (true, true) => "Mientras tanto podés seguir en otro topic.",
         (true, false) => "Meanwhile you can go on in another topic.",
         (false, true) => {
@@ -141,10 +100,14 @@ fn notice_text(reason: &str, fates: OriginalFates, spanish: bool, general: bool)
             "If you would rather not wait, /new opens a fresh session in this topic; it starts without what was said so far."
         }
     };
-    if es {
-        format!("Esta sesión falló varias veces seguidas{why}. {messages} {way_out}")
+    if spanish {
+        format!(
+            "Esta sesión falló varias veces seguidas{why}. Tus mensajes quedan guardados; si cuando vuelva no ves respuesta al último, mandalo de nuevo. {way_out}"
+        )
     } else {
-        format!("This session failed several times in a row{why}. {messages} {way_out}")
+        format!(
+            "This session failed several times in a row{why}. Your messages are kept; if you see no answer to the last one when it is back, send it again. {way_out}"
+        )
     }
 }
 
@@ -323,13 +286,6 @@ impl Store {
             }
             // One notice per episode, anchored to the newest failed turn.
             let key = session_key(&tx, session)?;
-            let fates = original_fates_on(
-                &tx,
-                session,
-                human,
-                (first, last),
-                voice.delivers_since.as_deref(),
-            )?;
             let notice = tx.execute(
                 "INSERT OR IGNORE INTO topic_publications
                    (local_turn,session_id,human_id,kind,source,body,phase,instance_id)
@@ -342,7 +298,7 @@ impl Store {
                     session,
                     human,
                     incident,
-                    notice_text(&reason, fates, voice.spanish, voice.general == Some(key))
+                    notice_text(&reason, voice.spanish, voice.general == Some(key))
                 ],
             )?;
             if notice > 0 {
@@ -430,7 +386,6 @@ mod tests {
         NoticeVoice {
             spanish: true,
             general: None,
-            delivers_since: None,
         }
     }
 
@@ -584,10 +539,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(
-            body,
-            notice_text(reason, OriginalFates::default(), true, false)
-        );
+        assert_eq!(body, notice_text(reason, true, false));
         assert!(!body.contains(reason), "No internal reason code: {body}");
         assert!(!body.contains("incidente"), "No internal jargon: {body}");
         let receipt = json!({"schema":"daimon-alerts/v1","producer_id":alerts.producer_id,
@@ -705,10 +657,7 @@ mod tests {
             .unwrap()
             .query_row("SELECT body FROM topic_publications", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(
-            body,
-            notice_text("console_writer_busy", OriginalFates::default(), true, false)
-        );
+        assert_eq!(body, notice_text("console_writer_busy", true, false));
         assert_eq!(
             count(&store, "SELECT COUNT(*) FROM incoming_updates"),
             0,
@@ -806,7 +755,6 @@ mod tests {
                 let voice = NoticeVoice {
                     spanish,
                     general: general.then_some(key),
-                    delivers_since: None,
                 };
                 let now = Utc::now().timestamp();
                 let observe = || {
@@ -819,13 +767,17 @@ mod tests {
                 }
                 assert_eq!(observe(), vec![key]);
                 let body = publish(&store, key).unwrap();
-                let (cause, kept) = if spanish {
-                    ("la consola de Claude no pudo arrancar", "guardados")
+                let (cause, advice) = if spanish {
+                    ("la consola de Claude no pudo arrancar", "mandalo de nuevo")
                 } else {
-                    ("the Claude console could not start", "are kept")
+                    ("the Claude console could not start", "send it again")
                 };
-                assert!(body.contains(cause) && body.contains(kept), "{body}");
+                assert!(body.contains(cause) && body.contains(advice), "{body}");
                 assert_eq!(body.contains("/new"), !general, "{body}");
+                assert!(
+                    !body.contains("entreg") && !body.contains("deliver"),
+                    "{body}"
+                );
                 assert!(!body.contains("console_unit") && !body.contains("synthetic"));
                 for _ in 0..138 {
                     turn(&store, session, "failed", Some("console_unit_start_failed"));
@@ -878,10 +830,7 @@ mod tests {
                     turn(&store, session, "failed", None);
                 }
                 assert_eq!(observe(), vec![key]);
-                assert_eq!(
-                    publish(&store, key).unwrap(),
-                    notice_text("", OriginalFates::default(), true, false)
-                );
+                assert_eq!(publish(&store, key).unwrap(), notice_text("", true, false));
             } else {
                 store
                     .conn
@@ -1042,42 +991,6 @@ mod tests {
                     super::super::silence::cause_words(reason, true),
                     words,
                     "{reason}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_notice_promises_only_what_the_receipts_say() {
-        let fates = |redelivered, held, uncertain| OriginalFates {
-            redelivered,
-            held,
-            uncertain,
-        };
-        for (fates, es, en) in [
-            (fates(1, 0, 0), "los entrego cuando", "I will deliver them"),
-            (
-                fates(0, 1, 0),
-                "no se reenvían solos",
-                "not resent by themselves",
-            ),
-            (
-                fates(0, 0, 1),
-                "No se sabe si llegó a procesar",
-                "not known whether",
-            ),
-            (fates(1, 0, 1), "no todos se reenvían", "not all of them"),
-            (fates(1, 1, 0), "no todos se reenvían", "not all of them"),
-        ] {
-            let promise =
-                |text: &str| text.contains("los entrego") || text.contains("I will deliver");
-            for (spanish, words) in [(true, es), (false, en)] {
-                let text = notice_text("console_exited", fates, spanish, false);
-                assert!(text.contains(words), "{text}");
-                assert_eq!(promise(&text), fates.held + fates.uncertain == 0, "{text}");
-                assert!(
-                    !text.contains("arrancar") && !text.contains("start)"),
-                    "{text}"
                 );
             }
         }
