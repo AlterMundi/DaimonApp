@@ -30,9 +30,9 @@ R10. the entry dies while a turn runs: started again, it takes the end its
     worker left and answers once. The worker dies too: how the turn ended is not
     known, and that is told once. Both ways the message is one original, read
     once by the harness, also after another start.
-R11. fourteen messages in a row, whose reactions are more than the bot may
-    write in a minute: what is over waits, never over 40 writes in a minute, no
-    429, every message answered, and reactions in between left out.
+R11. twenty-six messages in a row: their last reactions alone are more than the
+    24 the bot may write in a minute. What is over waits, never over 40 writes in
+    a minute, no 429, every message answered, and reactions in between left out.
 
 usage: j_reactions.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -282,17 +282,18 @@ def killed_at_work():
 def burst():
     with Rig() as x:
         began = time.time()
-        asked = [x.say(f'Number {n:02}.') for n in range(14)]
-        wait('every answer', lambda: all(x.texts(f'Number {n:02}.') for n in range(14)), 150)
+        asked = [x.say(f'Number {n:02}.') for n in range(26)]
+        wait('every answer', lambda: all(x.texts(f'Number {n:02}.') for n in range(26)), 150)
         wait('the last reaction', lambda: '👌' in shown(x, asked[-1]), 150)
         with x.bot.lock:
             writes = list(x.bot.writes)
         at = [w['t'] for w in writes]
         most = max(sum(t <= u < t + 59 for u in at) for t in at)
-        reactions = sum(w['x_method'] == 'setMessageReaction' for w in writes)
-        print(f'R11: {len(writes)} writes, {reactions} reactions, {most} in a minute, {time.time() - began:.0f} s', flush=True)
+        react = [w['t'] for w in writes if w['x_method'] == 'setMessageReaction']
+        reactions, together = len(react), max(sum(t <= u < t + 59 for u in react) for t in react)
+        print(f'R11: {len(writes)} writes, {reactions} reactions, {most} and {together} in a minute, {time.time() - began:.0f} s', flush=True)
         assert most <= 40 and not any(w['x_limited'] for w in writes), most
-        assert most < len(writes) and reactions < 3 * len(asked), 'nothing waited, or was left out'
+        assert together <= 24 < reactions < 3 * len(asked), 'nothing waited, or was left out'
 
 
 if __name__ == '__main__':
