@@ -181,8 +181,9 @@ def wakes_later(route, how, after):
         wait('the wake', x.own_turns, after + 10)
         wait('what was found', x.found, 12)
         assert not x.texts(REPORT), 'an answer under a Stop'
-        # The Agent SDK's bridge ends a Claude that does not stop by itself.
-        assert ('with its worker' in x.found()[0]) == (how == 'deaf' and route != 'claude-agent-sdk'), x.found()
+        # The Agent SDK's bridge may end a deaf Claude first, before its worker.
+        ended = 'with its worker' in x.found()[0]
+        assert ended == (how == 'deaf') or how == 'deaf' and route == 'claude-agent-sdk', x.found()
         time.sleep(3)
         # A quick one may have said its report before the interrupt reached it.
         spoke = x.own_turns()[1:]
