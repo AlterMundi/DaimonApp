@@ -136,6 +136,7 @@ pub(crate) fn run(
     known: &Arc<Known>,
 ) {
     let mut media = Media::new(handle, config);
+    let mut checks = commands::Checks::default();
     let mut read = None;
     loop {
         // Only this conversation's items: another conversation owned by the
@@ -198,7 +199,8 @@ pub(crate) fn run(
                         if let Some((e, resume)) = later("resume")
                             && starts(handle, flag, e) == Some(true)
                         {
-                            apply(handle, config, known, e, resume.clone());
+                            let needless = commands::Checked::Needless;
+                            apply(handle, config, known, e, resume.clone(), needless);
                         }
                         None
                     }
@@ -211,6 +213,24 @@ pub(crate) fn run(
                 };
                 let (message, told) = media::finish(*message, &brought, got);
                 what = Item::Read(Box::new(message), told);
+            }
+            // The adapter checks a choice apart: a Stop behind it goes on.
+            let mut checked = commands::Checked::Needless;
+            if let Item::Choose { what, args, .. } = &what {
+                let stop = asked
+                    .as_slice()
+                    .iter()
+                    .any(|(_, i)| matches!(i, Item::Control(op) if op == "stop"));
+                let of = config.clone();
+                let harness = || call(handle, move |core, _| commands::harness(core, &of));
+                let (reports, settings) = (&known.reports, &known.settings);
+                let asks = (*what, args.as_str());
+                let Some(got) = checks.of(e.seq, harness, config, reports, settings, asks, stop)
+                else {
+                    whole = false;
+                    break;
+                };
+                checked = got;
             }
             match starts(handle, flag, e) {
                 Some(true) => {}
@@ -228,7 +248,7 @@ pub(crate) fn run(
             // arranges its restart as it is applied (commands.rs); its
             // intent is cleared only once a committed call arranged it.
             let chooses = matches!(what, Item::Choose { .. });
-            if !apply(handle, config, known, e, what) {
+            if !apply(handle, config, known, e, what, checked) {
                 whole = false;
                 break;
             }
@@ -375,6 +395,7 @@ fn apply(
     known: &Arc<Known>,
     e: &JournalEntry,
     what: Item,
+    checked: commands::Checked,
 ) -> bool {
     let key = item_key(e);
     let conv = ConversationId::new(&config.conversation.id);
@@ -459,6 +480,7 @@ fn apply(
                         &known.settings,
                         what,
                         &args,
+                        &checked,
                         reply,
                     )
                 })

@@ -592,7 +592,13 @@ fn rename(
                 let why = v["description"]
                     .as_str()
                     .map_or_else(|| format!("status {status}"), str::to_string);
-                Outcome::Refused { why }
+                // It has that name already, as after a rename whose answer
+                // was lost: what the person asked is so.
+                if why.contains("TOPIC_NOT_MODIFIED") {
+                    Outcome::Renamed
+                } else {
+                    Outcome::Refused { why }
+                }
             }
             _ => Outcome::Uncertain,
         };

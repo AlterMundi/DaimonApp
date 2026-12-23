@@ -648,7 +648,7 @@
               "type": "array"
             },
             "told": {
-              "description": "The ids of those whose end the harness itself told the model, in a\nnative turn that then completed (1.14). The core tells the others.",
+              "description": "The ids of those whose end the harness itself told the model, in a\nnative turn that then completed (1.14), or tells the subagent that\nstarted the task. The core tells the others.",
               "items": {
                 "type": "string"
               },

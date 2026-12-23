@@ -436,7 +436,7 @@ async function run(o) {
       const sub = m.request?.subtype;
       if (sub === 'initialize') {
         q.initializationResult()
-          .then((init) => respond(id, { commands: init?.commands ?? [] }))
+          .then((init) => respond(id, { commands: init?.commands ?? [], models: init?.models ?? [] }))
           .catch((e) => fail(id, e));
       } else if (sub === 'interrupt') {
         fences += 1;

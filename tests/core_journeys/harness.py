@@ -236,7 +236,11 @@ class FakeBot:
                                                               'icon_color': 7322096}})
                 if method == 'editForumTopic':
                     with bot.lock:
+                        same = [r['name'] for r in bot.renames if r['message_thread_id'] == body['message_thread_id']][-1:]
                         bot.renames.append(dict(body, t=time.monotonic()))
+                    if same == [body['name']]:
+                        return self.reply({'ok': False, 'error_code': 400, 'description': 'Bad Request: TOPIC_NOT_MODIFIED'}, 400)
+                    with bot.lock:
                         drop = bool(bot.drop_when and bot.drop_when(body))
                         hold = bool(bot.hold_when and bot.hold_when(body))
                         if drop:

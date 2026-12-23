@@ -706,6 +706,13 @@ impl Fixture {
             let _ = lock.lock();
             self.lock = Some(lock);
         }
+        // The models a harness lists, as the kit reports them: the lines of a
+        // file of the test. Without it this harness gives no list.
+        if let Ok(names) = std::fs::read_to_string(self.state_dir.join("harness-models")) {
+            let names: Vec<&str> = names.lines().collect();
+            let list = serde_json::json!({ "harness": self.harness, "models": names });
+            let _ = std::fs::write(self.state_dir.join("models.json"), list.to_string());
+        }
         let path = self.state_dir.join(format!("native-{safe}.json"));
         self.record = load(&path).unwrap_or_else(|| NativeRecord {
             id: id.clone(),

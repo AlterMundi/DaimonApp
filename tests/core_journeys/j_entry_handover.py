@@ -24,6 +24,12 @@ A. Rollback before the flip: the entry is held (the driver has not
    ends serving nothing, the old engine answers the message once, and a
    restarted entry refuses to start (the flag names the old engine).
 
+W. An abort that cannot be written: while the entry is held, another topic
+   moves with a word of this one, so this move ends. The entry fails, and
+   does not say it ended; the old engine takes nothing of the journal. Once
+   the abort can be written, the next start ends the handover and the old
+   engine answers the message once.
+
 The move is one-way: the entry offers no way back after the flip.
 
 usage: j_entry_handover.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
@@ -32,6 +38,7 @@ import gzip
 import json
 import os
 import pathlib
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -41,7 +48,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 from goals_io import Goals  # noqa: E402  the old engine's journey fixture
-from acceptance import gated  # noqa: E402
+from acceptance import gated, report  # noqa: E402
 from harness import run  # noqa: E402
 
 ENTRY, ADAPTER, OLD, FLAG = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:5])
@@ -278,6 +285,47 @@ def rollback_before_the_flip():
         x.close()
 
 
+def abort_not_written():
+    x = Rig()
+    old = x.old
+    try:
+        old.admit('A message the old engine answers')
+        wait('the old engine answers', lambda: x.old_answers() == 1)
+        old.idle()
+        h, _ = x.r2_until('exported')
+        # Another topic moves with this one's words before it flips.
+        same = x.root / 'same-words.json'
+        same.write_text(json.dumps(report(FLAG, '100:8', words=report(FLAG, KEY)['words'])))
+        x.flag('assign', '100:8', 'new', same)
+        with sqlite3.connect(x.store) as db:
+            db.execute("CREATE TRIGGER full BEFORE INSERT ON history WHEN NEW.event LIKE '%\"aborted\"%'"
+                       " BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+        u2 = old.admit('A message while the abort is not written')
+        x.journaled(f'tg:{u2}')
+        x.spawn()
+        wait('the entry ends', lambda: x.proc.poll() is not None, 30)
+        said = x.tail()
+        assert x.proc.returncode == 1 and 'already let go' in said and 'disk full' in said and 'not serving' not in said, (x.proc.returncode, said)
+        assert x.flag('handover', KEY)['id'] == h['id'] and x.flag('owner', KEY)['engine'] == 'old'
+        time.sleep(3)
+        kept = [e for e in x.flag('journal', KEY) if e['dedup'] == f'tg:{u2}']
+        assert x.old_answers() == 1 and len(kept) == 1, (x.old_answers(), kept)
+        assert x.old_outcomes()[0].get(f'telegram:{u2}') != 'settled'
+        with sqlite3.connect(x.store) as db:
+            db.execute('DROP TRIGGER full')
+        x.spawn()
+        wait('the next start ends it', lambda: x.proc.poll() is not None, 30)
+        assert x.proc.returncode == 0 and 'not serving' in x.tail() and x.flag('handover', KEY) is None, x.tail()
+        wait('the old engine answers the held message', lambda: x.old_answers() == 2, 60)
+        assert x.old_outcomes()[0].get(f'telegram:{u2}') == 'settled'
+    except Exception:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
+
+
 run([('R2 into the production entry: held start, crash mid-import, resumed, history kept, old engine refused',
       move_in_place),
-     ('Rollback before the flip: the held entry ends, the old engine keeps the conversation', rollback_before_the_flip)])
+     ('Rollback before the flip: the held entry ends, the old engine keeps the conversation', rollback_before_the_flip),
+     ('An abort that cannot be written: the entry fails, the old engine takes nothing until it is', abort_not_written)])

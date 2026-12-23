@@ -117,7 +117,10 @@ moves as history (interrupted) and never runs.
 What the import maps, and what proves it (SabioAstra on #1883). An original
 is answered only with a proof of its answer in the export; without the proof
 it is uncertain (visible, never replayed) or still open, never silently
-closed. An unknown state stops the move. An instruction accepted in the old
+closed. An original the old engine packed into a late packet stays kept
+unsent there for good: it has the outcome of its packet, by the recorded link
+between both (answered with the packet's answer; uncertain, refused or cut as
+the packet was), and is pending only while the packet is. An unknown state stops the move. An instruction accepted in the old
 store with no proof of its answer, which the new core then never offered or
 answered, goes back (R3) as it was: its row is left unchanged. The rows marked
 pending below make the held start refuse (above); the translation itself
@@ -377,7 +380,7 @@ written right after the topic is created and before any human message
 | A command typed in DaimonApp for a Topic: with it selected, or as `#Topic /command` | `#Topic` is read with the names the Topics have now (`routing::profile`); a name or a selection that names nothing, two Topics, someone else's or a different one than the other indication names is refused in the app with the reason: no conversation changes and no model reads it. So is anything sent from a page that shows another entry generation, checked before it is journaled. An id sent again stays where it went first, once. A command waits in the flag store's `commands`, in the journal's order but apart from it, because an earlier entry would read it there, answer it on Telegram and confirm it: it is queued only for an entry that said at start that it takes commands (`FlagStore::register_entry`; an earlier entry's start ends that), and is otherwise refused in the app. One not started when an earlier entry takes over, when the conversation changes owner (also if it comes back; an aborted handover changes none), or after five minutes, also reserved behind another item, is closed for every entry in one transaction and the Gateway answers it in the app: not applied, or, when an entry had started it and did not confirm it, that its result is not confirmed yet and follows if it arrives (nothing, when its answer was already handed over). Compaction removes a finished command's payload, never its id and how it ended, so an id sent again is never a new command. The Gateway reads the name of any command once, in any spelling (`normalize_command`), before it decides what it is, so `/RESUME` is the Resume. Every command ends with one answer where it was asked: one the core refuses for good says why. `/stop` and `/resume` stay in the journal, which every entry reads; the general's own `/goal`, `/renew` and `/resume` travel as its text, as before, and its `/status`, `/pending`, `/model`, `/effort`, `/rename` and `/new` are queued. `crates/daimon-engine-flag/src/commands.rs` |
 | `/status`, from the same places | The conversation's state, answered once where it was asked: harness, model, effort, seat of the account pool, whether it works (and for how long), is stopped, held or at rest, messages waiting, goal, session. It changes nothing and needs no sender. The model and the seat are what the adapter reported since it was last started (`model.json`, `seat.json` in its state, the slot alone, never the account); before its first turn, the configured model. The goal is shown up to 800 UTF-16 units, marked where it was cut (`/goal` shows it whole), so the answer fits a Telegram message. No usage or quota: this entry does not have it. An app answer is shown in the app's conversation (`#Topic: ...`); with `app_stream` set, also in the Topic's own view. `src/status.rs` |
 | `/pending`, from the same places | Only the paired human: what waits for them in this conversation, read from the core's records and answered once where it was asked; nothing changes. Waiting: each commission of the conversation that is `blocked`, as it was shown to them once (`Core::blocked_commissions`), a Stop, and the loop brake. Apart, what is not confirmed: their messages of the present session with no certain outcome (`Core::unsettled_messages`) and the deliveries that may not have arrived (`Core::uncertain_deliveries`). Each line says the way out. A text is repeated only where everyone saw it: from elsewhere, only that there is one. The newest five of each, and how many are older. **Not as in the old engine**, whose list has its harness's native questions and the tasks a turn declares for the person, with buttons and a history: the core records neither, and the answer says so. `/questions`, there the same command, is answered as unavailable. `src/pending.rs` |
-| `/model [NAME]`, `/effort [LEVEL]` (or `/think`), from the same places | Without a value, what it is now, to anyone. With one, only for the paired human: the adapter checks it together with the configured options (`--check-config`), one it does not take is refused with its reason, and the rest is kept in `settings.json` in the entry's directory, for the harness the conversation is on. `default` takes the configured one back, `reset all` both. They are adapter options, so a new worker takes them: the present one is replaced before the next turn (`Core::restart_at_rest`), on the same native session. A running turn is never cut, nor is a task the harness runs in the background or whose end it has not told the model yet: until then turns run on the present worker, messages do not wait, and the answer says what it waits for. `/status` shows the choice, and what the last turn ran with where it differs. `src/commands.rs`, `src/settings.rs`, `crates/daimon-core/src/engine/restart.rs` |
+| `/model [NAME]`, `/effort [LEVEL]` (or `/think`), from the same places | Without a value, what it is now, to anyone. With one, only for the paired human: the adapter checks it together with the configured options (`--check-config`), one it does not take is refused with its reason, and so is a model that is not in the list the running harness gave at its start (Claude in its `initialize`, Codex in `model/list`, Antigravity in the session's options; the adapter writes it to `models.json`), so a new model needs no release of ours. Before any list, or with a harness that gives none, the answer says that nobody checked the name. The check runs apart: a Stop behind it goes first, and then the choice is not made. The rest is kept in `settings.json` in the entry's directory, for the harness the conversation is on. `default` takes the configured one back, `reset all` both. They are adapter options, so a new worker takes them: the present one is replaced before the next turn (`Core::restart_at_rest`), on the same native session. A running turn is never cut, nor is a task the harness runs in the background or whose end it has not told the model yet: until then turns run on the present worker, messages do not wait, and the answer says what it waits for. `/status` shows the choice, and what the last turn ran with where it differs. `src/commands.rs`, `src/settings.rs`, `crates/daimon-core/src/engine/restart.rs` |
 | `/rename NAME`, from the same places | Only the paired human. The Telegram writer renames the Topic with `editForumTopic`, which the relay takes for this Topic alone, and the person is told how it went where they asked. One at a time; one posted without an answer is told as uncertain and never posted again. The name goes to the flag store (`FlagStore::rename_conversation`): the other conversations find it by that name, and the Gateway takes it for the app's list and for `#Topic` |
 | `/new [NAME]`, from the same places | Only the paired human. The renewal of `/renew`, with its answers, and then the rename when a name is given |
 | `/status`, `/model`, `/effort`, `/think`, `/rename`, `/new` typed in DaimonApp for a Topic of the old engine | Not the entry's: the Gateway runs its own Telegram handler, once per message id, and shows what that answers in the app instead of posting it. Any other command there is refused in the app, but for `/goal` of a Claude Topic. `telegram_ingress.rs`, `run_app_command` |
@@ -1773,11 +1776,24 @@ somebody closes it.
 | `answered` | answered without a report | the executor's `report` (it is reminded at the check date) or `<daimon-result>`; the owner's `report` |
 | `progress` | something still runs | the same; a worker registered for it wakes the executor at its end, and puts the check off meanwhile |
 | `blocked` | needs somebody, or its checks ran out; shown to the human | any later answer, report or end of the work reopens it; the owner's `report` closes it |
-| `done`, `declined` | closed | a new consultation that names it (a `follow` that reopens the same one is a later change) |
+| `done`, `declined` | closed | a new consultation that names it (a `follow` that reopens the same one is a later change); the owner's `report` with `declined`, while its executor is not done |
 
 - **Who may say it.** Whoever serves it (`report`, `<daimon-result>`), and
   whoever asked: `report` with `done` or `declined` settles one's own
   commission without waiting for anybody.
+- **Withdrawing.** `declined` from whoever asked withdraws the request; it
+  needs nobody else, and no Stop. A request not given to its harness yet never
+  runs. One already admitted goes on: its effects are not undone, and its
+  answer is suppressed (kept in the ledger as evidence, never read). `done`
+  only closes it: an answer that still comes is read as context. It works also
+  on a request that the owner, its deadline, or a release where any answer
+  closed the consultation had closed before, while the ledger still holds it.
+  Between entries the consultation is withdrawn first, in the core's own
+  record, and the ledger pass writes it in the obligation and the request; an
+  answer that comes in between is suppressed too. The old engine reads the
+  withdrawal in its next pass and withdraws its own request, so the row holds
+  back no move of the topic that was asked. A conversation of the old engine
+  that asks still withdraws only by a Stop.
 - **Checks.** The first after `consultation_deadline_ms` (2 h in Ratios), then
   each twice as late, at most 24 h apart. After `commission_checks` (4) over
   the commission's whole life it is `blocked`, shown once, and not checked
@@ -1797,7 +1813,13 @@ somebody closes it.
   model first: the core stays silent only where the notification Claude gave
   the model names that task and the native turn that read it completed. Any
   other turn or text is no evidence, and the core tells the end after the
-  grace. Codex reports its subagents' turns, with their status and thread; it
+  grace. What a subagent left running is told to that subagent, by
+  Claude, while it works or waits for it (`parent_task_id` and
+  `waiting_task_ids` in Claude's list): the core then stays silent, and the
+  conversation hears of the subagent's own end (#1951). A subagent that failed
+  or was stopped hears nothing, and Claude tells nobody else, so the core does.
+  One that waits stays listed until it ends for good. A task is called by its
+  description or by the first line of its command, cut short. Codex reports its subagents' turns, with their status and thread; it
   has no exit code for them, and a replaced app-server leaves none behind. The ACP and Antigravity adapters report nothing: the
   answer of `register_worker` says so, and a file mark works there.
 - **Between entries.** A report travels in the obligation ledger as an event
