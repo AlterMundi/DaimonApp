@@ -97,6 +97,12 @@ class Receiving(unittest.TestCase):
                 time.sleep(.03)
         else:
             self.fail('Published runtime was not ready')
+        # A deliberate hold is receipted `withheld` by a revision 1.1 core and `failed` by an older one.
+        try:
+            self.held = 'withheld' if 'withheld' in self.client.call('GET', '/v1/contract', 'Contract')['receipt_outcomes'] else 'failed'
+        except AlertsUnavailable as error:
+            self.assertEqual(str(error), 'not_found')
+            self.held = 'failed'
         self.receiver = self.make_receiver()
         self.projection = dict(schema='daimon-alerts/v1', producer_id='fixture', incident_id='credit-1',
             operation_id='batch-1', revision=1, receiving_scope='human', phase='index', resource_ref='worker',
@@ -201,7 +207,7 @@ class Receiving(unittest.TestCase):
         # A resolution leaves the human's view silently: no resolution notice is sent.
         self.assertEqual(len(self.sender.calls), 1)
         resolution = [d for d in self.incident()['deliveries'] if d['projection']['processing_state'] == 'resolved']
-        self.assertEqual([d['state'] for d in resolution], ['failed'])
+        self.assertEqual([d['state'] for d in resolution], [self.held])
         local = {d['delivery_id']: d for d in self.receiver.snapshot()['local_deliveries']}
         self.assertEqual(local[resolution[0]['delivery_id']]['withheld_reason'], 'resolution_silent')
         self.assertEqual(self.receiver.snapshot()['incidents'], [])
@@ -507,7 +513,7 @@ class Receiving(unittest.TestCase):
         self.receiver.tick()
         self.assertEqual(self.sender.calls, [])
         deliveries = self.deliveries_of('attention-1')
-        self.assertEqual([d['state'] for d in deliveries], ['failed', 'failed'])
+        self.assertEqual([d['state'] for d in deliveries], [self.held, self.held])
         self.assertTrue(all('message_ref' not in d['receipt'] for d in deliveries))
         local = {d['delivery_id']: d for d in self.receiver.snapshot()['local_deliveries']}
         self.assertEqual({local[d['delivery_id']]['outcome'] for d in deliveries}, {'withheld'})
@@ -584,7 +590,7 @@ class Receiving(unittest.TestCase):
         self.assertNotIn('attention-8', [p['incident_id'] for p in self.sender.calls])
         local = {d['delivery_id']: d for d in self.receiver.snapshot()['local_deliveries']}
         [opened] = [d for d in self.deliveries_of('attention-8') if d['projection']['processing_state'] == 'open']
-        self.assertEqual(opened['state'], 'failed')
+        self.assertEqual(opened['state'], self.held)
         self.assertEqual(local[opened['delivery_id']]['withheld_reason'], 'already_resolved')
         # A restart cannot turn the withheld notice into a late send.
         self.make_receiver().tick()
@@ -714,14 +720,62 @@ class Receiving(unittest.TestCase):
         self.publish(self.attention_incident('attention-6', revision=2, processing_state='resolved'))
         self.make_receiver().tick()
         self.assertNotIn('attention-6', [p['incident_id'] for p in self.sender.calls])
-        self.assertEqual([d['state'] for d in self.deliveries_of('attention-6')], ['failed', 'failed'])
+        self.assertEqual([d['state'] for d in self.deliveries_of('attention-6')], [self.held, self.held])
+
+    def test_withheld_receipt_carries_its_reason_on_a_revision_1_1_core(self):
+        if self.held != 'withheld':
+            self.skipTest('Pinned Daimon Alerts core predates contract revision 1.1')
+        self.publish(self.attention_incident('attention-9', severity='warning'))
+        self.receiver.tick()
+        [delivery] = self.deliveries_of('attention-9')
+        self.assertEqual(delivery['state'], 'withheld')
+        self.assertEqual(delivery['receipt'], {'request_id': delivery['request_id'], 'outcome': 'withheld',
+                                               'withheld_reason': 'daimon_handles'})
+        # Not a failed delivery: the service's failed filter does not see it.
+        failed = self.client.call('GET', '/v1/deliveries?state=failed', 'DeliveryPage')['items']
+        self.assertNotIn(delivery['delivery_id'], [d['delivery_id'] for d in failed])
+        self.make_receiver().tick()
+        self.assertEqual(self.deliveries_of('attention-9')[0]['receipt'], delivery['receipt'])
+
+    def test_pre_revision_core_receives_a_v1_failed_receipt_for_a_hold(self):
+        original = self.client.call
+        def pre_revision(method, path, shape, value=None):
+            if path == '/v1/contract':
+                raise AlertsUnavailable('not_found')  # What a pre-1.1 core answers.
+            return original(method, path, shape, value)
+        self.client.call = pre_revision
+        self.publish(self.attention_incident('attention-10', severity='warning'))
+        self.receiver.tick()
+        [delivery] = self.deliveries_of('attention-10')
+        self.assertEqual(delivery['state'], 'failed')
+        self.assertEqual(delivery['receipt'], {'request_id': delivery['request_id'], 'outcome': 'failed'})
+        local = {d['delivery_id']: d for d in self.receiver.snapshot()['local_deliveries']}
+        self.assertEqual((local[delivery['delivery_id']]['outcome'], local[delivery['delivery_id']]['withheld_reason']),
+                         ('withheld', 'daimon_handles'))
+
+    def test_unavailable_contract_discovery_claims_nothing(self):
+        original = self.client.call
+        def down(method, path, shape, value=None):
+            if path == '/v1/contract':
+                raise AlertsUnavailable('service_unavailable')
+            return original(method, path, shape, value)
+        self.client.call = down
+        self.publish(self.attention_incident('attention-11', severity='warning'))
+        self.receiver.tick()
+        self.assertEqual(self.receiver.snapshot()['error'], 'service_unavailable')
+        self.assertEqual(self.deliveries_of('attention-11')[0]['state'], 'pending')
+        self.assertNotIn(self.deliveries_of('attention-11')[0]['delivery_id'],
+                         [d['delivery_id'] for d in self.receiver.snapshot()['local_deliveries']])
+        self.client.call = original
+        self.receiver.tick()
+        self.assertEqual(self.deliveries_of('attention-11')[0]['state'], self.held)
 
     def test_daimon_handled_incident_goes_to_the_daimon_report_not_the_human(self):
         self.publish(self.attention_incident('attention-3', severity='warning'))
         self.receiver.tick()
         self.assertEqual([p['incident_id'] for p in self.sender.calls], ['credit-1'])
         [delivery] = self.deliveries_of('attention-3')
-        self.assertEqual(delivery['state'], 'failed')
+        self.assertEqual(delivery['state'], self.held)
         report = json.loads(self.receiver.daimon_report_path.read_text())
         self.assertEqual(self.receiver.daimon_report_path.stat().st_mode & 0o077, 0)
         self.assertEqual(report['schema'], 'telecodex.daimon-alert-report/v1')
