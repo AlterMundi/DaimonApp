@@ -33,7 +33,7 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 | A native session the provider no longer takes | The same seeded session change a harness change makes, on the same harness: `Core::renew_session(.., by, reason, seed)` opens a new session at a new revision with the continuity seed (or a given one), archives the old one read-only, journals `session_renewed {previous, session, by, reason}` and tells the human why. The one session-change path a harness switch takes too: only wholly at rest (`Core::check_renew`: no live turn, no stop settling, no worker told to end and not seen to, no turn a lost worker left, no exposure unanswered for, no check out, no background work the harness reported), never under a handover hold, never queued; the previous session's worker is ended and its end observed before the new session opens (`Host::renew_session`, waiting up to 20 s as a switch does; when its end is not observed nothing is renewed and that worker stays accounted for until it ends). An active goal is carried across with its next continuation: it moves, active, at the new revision with a wake no turn took and its brake, and the core takes it up once the new session is idle (after what is queued, under the same check as any continuation; a pause, a wait, a refusal's retry and a Stop hold as before). In the production entry it waits, too, until nothing of the conversation is left in the journal (`CoreConfig::ingress_gate`, `Core::ingress_accounted`, read on the host's thread): a human message already journaled, also one whose voice is still being written down, and a Stop journaled before then always go first. The hold is not stored: a restart rebuilds it for every active goal it recovers, since the entry replays its journal beside the recovered workers. The operator asks it of the running entry, never through a human's command: `daimon-entry renew ENTRY.json --reason TEXT [--seed-file PATH] [--session ID]`, or `POST /v1/renew {reason, session?}` on the status port with `Authorization: Bearer` and the secret in `control_secret` (a file of mode 0600; without it no control is served). Every field is a string and any other field is refused (400). A seed travels one way only, as a file: `POST /v1/renew-file {reason, seed_file, session?}`, an absolute path the entry reads itself, a regular file of its user that only its owner can read or write (no group or other bits, not a symlink, not a FIFO), UTF-8 without NUL, not blank, at most 4 MiB; a `seed` in a request body is refused. `--seed-file` checks the file as the entry will and always asks `/v1/renew-file`; an entry before this route answers it `404` and the command stops there (exit 1, nothing renewed), never sending the seed another way. `tests/core_routes/renew_seed_compat.py OLD_TARGET NEW_TARGET` checks that against a real earlier entry. `session` (the one `/v1/observe` showed) makes a request sent again renew once. Tests in `crates/daimon-core/tests/session_change.rs`; journeys `tests/core_journeys/j_renew_session.py`, `j_session_change.py`, `j_switch_harness.py` S4-S8 |
 | A conversation moved to another harness, and back | `Core::switch_harness(.., harness, by, reason, seed)`: the seeded session change of a harness change, for a bound conversation, attributed and with its reason: a new session of the other harness at a new revision with the continuity seed (or a given handoff), the old one archived read-only, the goal moved, the human told; journaled as `harness_selected {session, previous, by, reason}` (the added fields are optional, so an earlier release reads the event as before). Only wholly at rest (no live turn, no stop settling, no worker told to end and not seen to, no turn a lost worker left, no exposure unanswered for, no check out, no background work the harness reported), never under a handover hold (the checks of a renewal: one session-change path); refused for the harness it is on. An active goal is carried across with its next continuation, as by a renewal. The previous session's worker is ended and its end observed before the new session opens or anything is offered or sent again (`Host::switch_harness`), waiting up to 20 s for that end on the host's thread, so nothing restarts the worker meanwhile (a tree of processes such as Antigravity's can take longer than the 2 s of an ordinary end); when its end is not observed by then nothing is switched. Nothing of the queue is lost or left on the archived session: what is queued is offered to the new session; what the previous harness refused before work (kept until its reset, e.g. its quota) is offered at once instead; what is of unknown outcome there (uncertain, reconciliation, unanswered) is never replayed on its own, only when the decider names it in `send_again` (refused whole if one named is anything else), and the event lists it as `sent_again`. Each is offered once. Switching back opens another new session: an archived native session is never resumed. Read-only handoff tools for a conversation that cannot write its own: `scripts/core_native_transcript.py export|verify` (the archived native transcript as Markdown in the workspace) and `scripts/core_handoff_seed.py` (the seed: identity seed, goal, the previous harness's last summary, the newest turns verbatim, what comes next, pointers). The entry holds one adapter per harness: `adapter` for `conversation.harness`, more in `adapters` (`{"codex": {program, profile, args, mcp_servers, plugins}}`); a session runs the adapter of its own harness, so the switch needs no restart and switching back is the same call. Skills go with each adapter: a harness that takes the owner's plugins (Claude, Antigravity) gets the shared catalog as `--plugin-dir ~/.agents/skills` (the catalog itself; its parent is left out as holding no skill); Codex takes no plugins (its adapter refuses `plugins`, so a start with them is refused, never silent) and loads the same catalog natively from `$HOME/.agents/skills`, so its adapter runs with `HOME` of the catalog's owner. The operator asks it of the running entry: `daimon-entry switch-harness ENTRY.json --harness NAME --reason TEXT [--seed-file PATH] [--session ID] [--send-again ID,ID]`, or `POST /v1/switch-harness {harness, reason, seed_file?, session?, send_again?}` with the `control_secret` bearer. A harness with no adapter in the running entry is refused (409). The handoff is read by the entry from `seed_file` (absolute, owner-only, regular, UTF-8, at most 4 MiB; the rules of #1838's `/v1/renew-file`). The author is always the operator (a field or flag naming a human is refused: a person's decision is never written from the operator's credential); the first binding, from configuration, is recorded with no author. A start whose configuration has no adapter for the harness the conversation is on is refused and switches nothing (never a silent switch at a start); `rollback-check` names a conversation on another harness than `conversation.harness`, and the `adapters` setting (and the base context settings `body_orientation`, `doctrine`, `dmk_writer`, `display_name`, `embodiment_label`, `labels_registry`, `human_identity`, which an earlier release refuses). Tests `harness_switch_*` in `crates/daimon-core/tests/invariants.rs`, `switch.rs`; journey `tests/core_journeys/j_switch_harness.py` |
 | The session's own goal (Nicolás, 2026-12-22: "necesito a #Ratios manejando su goal como un campeón con total independencia") | The controller tools `goal_get`, `goal_set`, `goal_pause`, `goal_resume`, `goal_clear` and `goal_wait` work from the session whatever the goal's state, a paused one included, whoever paused it, from any turn of the conversation (a human's, another conversation's request, a continuation, a background return) or outside any turn. Each change is recorded with its real author (the conversation) and shown to the human in the conversation once ("The session resumed the goal (revision N). Objective: ..."): visibility is the control, not permission. A goal the session sets or resumes goes on by the one rule below (the core's stored wake, the stop hook taking it if it asks). Resuming a goal the loop brake stopped does not reset the brake's counters (the arbiter's rule): the human is told the brake still holds it. Kept: the human's Stop of the conversation holds every change until the human's `/resume`; one conversation never changes another's goal through these tools. Every refusal names its way out (the kit's text): see the goal states below |
-| The human's `/renew` | The same renewal, asked by the human from Telegram (`/renew`, `/renew REASON`), as a journaled control `{"op": "renew", "reason"?}` or typed in the app: Only the paired human's own command counts (the Telegram sender, or the `author` the app item names, must be the configured `human`); anyone else, or a sender that cannot be verified, is told so where they wrote and nothing changes. `Core::renew_or_tell` renews with the core's continuity seed and the human's reason ("the human asked for it" without one), only at rest, recorded as by that human. While a turn runs, a stop still settles or no session is bound yet, nothing changes. Either way exactly one reply goes where the command came from (its Telegram topic, or the app conversation and input), also for the first command of a conversation, never to the conversation's home. `/renew later` is answered as not available: postponing belongs to the automatic renewal policy (#1822), which this entry does not have. Journey `tests/core_journeys/j_human_renew.py` |
+| The human's `/renew` | The same renewal, asked by the human from Telegram (`/renew`, `/renew REASON`), as a journaled control `{"op": "renew", "reason"?}` or typed in the app: Only the paired human's own command counts (the Telegram sender, or the `author` the app item names, must be the configured `human`); anyone else, or a sender that cannot be verified, is told so where they wrote and nothing changes. `Core::renew_or_tell` renews with the core's continuity seed and the human's reason ("the human asked for it" without one), only at rest, recorded as by that human. While a turn runs, a stop still settles or no session is bound yet, nothing changes. Either way exactly one reply goes where the command came from (its Telegram topic, or the app conversation and input), also for the first command of a conversation, never to the conversation's home. What the previous session refused before work and waits for its next try is offered to the new session at once (a quota refusal waits on: it is the same harness), as by the operator's renewal; the notice of a message kept because the harness is unavailable names `/renew`. `/renew later` is answered as not available: postponing belongs to the automatic renewal policy (#1822), which this entry does not have. Journey `tests/core_journeys/j_human_renew.py` |
 
 What it deliberately does not have: R2/R3 HTTP routes (the flag drives
 its import steps), a way back, direct Telegram polling, a web ingress, drafts (the
@@ -71,7 +71,152 @@ history, goal, consultations, stop and workspace path. The old native
 session is carried archived, read-only: a native session of another engine
 (and, for the Integradora, another harness) is not resumed here (C3). The new
 native session starts from the bridge's continuity seed, built from the
-conversation's history (its latest turns), given once.
+conversation's history (its latest turns), given once. With `handover.seed_file` (a
+seed file the operator prepared, read as `/v1/renew-file` reads one:
+owner-only, UTF-8, at most 4 MiB) that text goes first in that seed, before
+the bridge's latest turns, so the first turn of the moved conversation, also
+one the import carried queued, starts from it. `conversation.seed_file` is
+not used for a moved conversation: the import binds its session.
+
+Only a conversation with nothing pending in the old store moves
+(SabioFable's ruling on #1883: the engine that started the work finishes
+it). Pending is the old store's own: kept unsent, queued, held by a stop, or
+a turn still running; uncertain and interrupted are history. The held start
+refuses a bundle with anything pending and names each row
+(`daimon-continuity-bridge pending BUNDLE.json.gz` lists them). Since the old
+engine may no longer be able to finish them, the closing act closes
+the original instructions among them (kept unsent or queued, never
+exposed) before the base export, with no working old engine:
+`scripts/continuity_close.py close STORE PENDING.json RECORD.json
+FLAG_STORE [--dry-run]`. It writes the old engine's own terminal form for
+them, the owner's retirement (`cancelled` with an `owner_retirement`
+receipt: reason "closed by the move, not processed", kind `closed_by_move`,
+the act's id, the previous phase), which every delivery, recovery and
+late-packet path of the old Gateway leaves alone and its deserializer reads
+(test `the_moves_closing_act_leaves_a_row_this_engine_reads_and_never_runs`
+in `src/store/original_delivery.rs`). Inside its transaction every row must
+still have the exported state, session, chat and thread and document
+(SHA-256), with no exposure evidence, no running turn and no session request
+still requested; else nothing is closed. An original the old engine packed
+into a late packet (whose row lists it) is closed only together with that packet's instruction,
+of the same session, in the same act (the packet was never sent, so neither
+was the original; the old engine's own `retire-unsent` refuses such an
+original alone). Anything else pending (another
+table, a turn still queued, running or observing) is refused by name. Each
+act has an id and a 0600 record with every row's previous phase and
+document; `reopen STORE RECORD.json FLAG_STORE` restores exactly the rows
+that still carry that act's id and the document it wrote; a late packet
+and its originals are one linked set, checked whole before any row is
+written and reopened whole or left whole with the reason. Lock order, in
+both: the flag store's write lock first, held from reading the owner until
+the old store commits, then the old store's; `close` needs the old engine
+owning the conversation and a handover at `at_rest` or `writer_yielded`,
+`reopen` the old engine owning it and no handover in progress. A closed row
+moves as history (interrupted) and never runs.
+
+What the import maps, and what proves it (SabioAstra on #1883). An original
+is answered only with a proof of its answer in the export; without the proof
+it is uncertain (visible, never replayed) or still open, never silently
+closed. An unknown state stops the move. An instruction accepted in the old
+store with no proof of its answer, which the new core then never offered or
+answered, goes back (R3) as it was: its row is left unchanged. The rows marked
+pending below make the held start refuse (above); the translation itself
+still represents them, for R3 and the test engine's moves.
+
+| Origin | Old state | New state | Proof | Without the proof |
+|---|---|---|---|---|
+| Telegram update | `settled` | answered | its turn is in the export and completed | uncertain |
+| Telegram update | `handled` | answered | the source row the old engine writes with the instruction (same transaction) | uncertain |
+| Telegram update | `journaled` | not imported | the journal delivers it | |
+| Telegram update | `stop_held` | pending (queued under the stop; interrupted when no stop holds) | | |
+| Telegram update | `received`, `queued` | pending (queued) | | |
+| Telegram update | `processing`, `answering`, `started`, `steering`, `undetermined` | uncertain | | |
+| Telegram update | a command, a bot's message | not imported | | |
+| App input | `claude_replied`, `matrix_replied`, `answered` | answered | the state is the reply's | |
+| App input | `accepted`, `foreground`, `settled` | answered | its turn (`local_turn`) completed | uncertain |
+| App input | `routed` | answered | its `conversation` source row | uncertain |
+| App input | `journaled` | not imported | the journal delivers it | |
+| App input | `received`, `queued`, `pending`, `retained` | pending (queued) | | |
+| App input | `retained_unsent` | pending (kept unsent) | | |
+| App input | `claude_rejected`, `interruption` | interrupted | | |
+| App input | `uncertain`, `preparation_unconfirmed`, `foreground_captured`, `matrix_received`, `matrix_requested`, `claude_unconfirmed`, `sending`, `steering`, `general_delivery` | uncertain | | |
+| Instruction | `accepted` | answered | its turn (`local_turn`) completed | uncertain |
+| Instruction | `cancelled` with `new_core_journal` | not imported | the journal delivers it once, under `instruction:ID` | |
+| Instruction | `cancelled`, `rejected` | interrupted | | |
+| Instruction | `submitting`, `steering`, `uncertain` | uncertain | | |
+| Instruction | `queued` | pending (queued) | | |
+| Instruction | `retained_unsent` | pending (kept unsent) | | |
+| General delivery | `delivered` | answered | its turn completed | uncertain |
+| General delivery | `received`, `queued`, `pending`, `retained` | pending (queued) | | |
+| General delivery | `retained_unsent` | pending (kept unsent) | | |
+| General delivery | `uncertain`, `sending`, `submitting` | uncertain | | |
+| Engine-flag return | `retained`, `handing`, `queued` | pending (queued) | | |
+| Engine-flag return | `submitting`, `uncertain`, `submitted` | uncertain | | |
+| Engine-flag return | `routed` | answered | the route's authorship row names it | uncertain |
+| Engine-flag return | `refused` | pending (kept unsent) | | |
+| Instruction | `cancelled` with the closing act's `owner_retirement` (kind `closed_by_move`) | interrupted: closed by the move, not processed | | |
+| Turn | `queued`, `running`, `observing` | pending, with that state (the closing act does not close it) | | |
+
+Authorship: one label per original, written once by the bridge's
+inventory (`daimon_continuity_bridge::inventory`) and read by the
+translation, the continuity seed, the census and the closing notice alike.
+The labels: the paired human with a proof; another person with a proof; a
+session or module when the record says so; author unknown. The proofs: a
+Telegram message's `from`; an app input's recorded human; an instruction's
+source row of a person's channel (Telegram, the app), the document's human
+agreeing when it names one. A session request, a session author record or a
+local producer's channel is "session or module"; such a record beside a
+person's channel is a contradiction. A contradiction, or a missing source
+row, is "author unknown": never chosen between, never shown as `human` (also
+not in the seed), with no human's authority. A turn of the seed no original
+is bound to is "author unknown" too. Evidence is reconciled before anything is
+labelled: every record of the same words (the Telegram update, the app input,
+and each instruction whose source is that update or input) must agree, or
+each of them is "author unknown"; a turn takes the label its bound originals
+share, and is "author unknown" when they differ. Seed, notice and translation
+read these reconciled labels. An instruction is answered where a
+person wrote only when its source row is of this conversation's own chat and
+thread and of the same origin (a Telegram message, or the app conversation
+and input); otherwise internally.
+
+The closing notice (`handover.closing_notice: true`): when the move ends the
+human gets one message, in Spanish, generated from the same inventory
+(`daimon_continuity_bridge::closing_message`), imported with the
+conversation as a notice and published by this core in the conversation's
+Telegram thread; its published receipt (`/v1/observe`, delivery
+`d-move-closing-ID`) closes the move. A person's Telegram message the
+closing act closed goes first, with its words, as old and not run; then each
+request of a person (or of an unknown author) that did not end with an
+answer: its date in Córdoba time, who by its label, one line of what it was,
+and "no sé si se hizo" or "se cortó" (consecutive ones of the same day,
+author and state with no words of their own share one line with a count:
+"2 audios"); sessions' and modules' requests as a count, with the list
+offered ("Si querés, te paso la lista") and never named by a path, since
+the person is on another host. The list is kept in
+`handover/ID.closed-from-sessions.txt` (0600) and the moved session's seed
+names it, so the conversation can give it when asked. Every session's or
+module's request is counted; the one that carries the message told first
+(the late packet the old engine packed it into) is marked "lleva el mensaje
+de arriba", only by the recorded link (the packet's row lists the original,
+of the same session, and the original's `late_context` names the packet):
+with no recorded link nothing is marked, whatever the words. Answered ones are counted as "cerrados", never "entregados";
+nothing is redone on its own.
+`cargo run -p daimon-continuity-bridge --example census -- BUNDLE.json.gz`
+prints how many of each row an export holds, read only.
+
+No conversation with a goal moves, in any status (Nicolás, 2026-12-22: "No
+mudemos sesiones con objetivos"): the held start refuses to import a bundle
+whose contract does not list its goals, lists a Gateway goal, a native goal
+the adapter read with a status other than none, or a native goal that could
+not be read; whose `gateway_goals` table holds a row; or whose effective
+native session has no native read that says none. "Could not read" is its own
+state and refuses; it is never written as "no goal". The imported bundle is
+checked again (a kept translation too). The handover stays begun: the
+operator checks the flag first (`daimon-engine-flag STORE handover KEY`) and, if
+the handover is still in progress, aborts it (`daimon-engine-flag STORE abort ID
+REASON`); the goal is cleared on the old
+engine (its text kept in the seed), read back with
+`adapters/claude/goal-read.py`, exported again and the move starts again.
 
 There is no way back (R3) from this entry: the migration is one-way
 (Nicolás, 2026-12-13). After the flip, recovery is a forward fix on the new
@@ -676,9 +821,10 @@ means the harness was given the server, not that it loaded it; with
 that runs (Codex, below). The entry reads the reports and the processes of the
 adapter it started last, in the state directory that adapter's arguments give
 it; each report names its harness, and one of another harness or of an earlier
-entry is not shown. For Codex `skills` is what the harness
-itself listed (`skills/list`) for the thread's workspace at its latest start:
-name, scope and whether it is enabled, or that the question failed (`error`,
+start is not shown. The entry removes no report, and an adapter writes or
+removes only a file that is a report: an owner's list at that place stays. For
+Codex `skills` is what the harness itself listed (`skills/list`) for the
+thread's workspace at its latest start: name, scope and whether it is enabled, or that the question failed (`error`,
 with its code and none of Codex's words).
 
 **Codex** merges a thread's servers into those of its profile and project. With
@@ -1292,8 +1438,44 @@ which processes it started (number, start time and boot), for which session and
 conversation, before it gives them work (`daimon_core::lease`). At its start and
 every 10 min (`lease_check_ms`) the entry looks at the records whose lock
 nobody holds, and ends the processes there, which no worker can follow. A
-process that is not the one written down is not touched. `GET /v1/health` lists
-in `processes` what is alive: conversation, number and worker.
+process that is not the one written down is not touched. A process is known
+whole (number, start time and boot) from the moment it is started, while nobody
+else can have its number, and one that ended before it was written down never
+is: whoever has its number later is not taken for it. `GET /v1/health` lists
+in `processes` what is alive: conversation, session, number, start and worker.
+
+One rule holds for what a record names, for the entry and for the next worker
+of the session:
+
+| What it names | What happens |
+|---|---|
+| Runs, and is proven to be of this state directory | It is ended, and the session opens |
+| Runs, and is not proven | It is not signalled. The session does not open beside it, as both would write it; the entry and its other sessions go on |
+| Is gone | The session opens |
+
+The proof is the directory the record says it was written in (path, device and
+inode). A copy of the directory, or one that was moved, has another. The record
+of a release before #1893 does not say it: there the process itself must write
+a file directly in this directory, as the kernel shows it (`/proc/PID/fd`; a
+harness has its log there). A path in its arguments, a file linked from another
+directory and the socket's name prove nothing, and nothing makes up for a
+record that names another directory. The holder of a held lock is asked,
+stopped or ended only with that proof and with that very lock open. A process
+that no record of this directory names cannot be known here: do not run two
+copies of one state directory.
+
+A session that waits this way has three ways on:
+
+- By itself: its worker looks at the process four times a second, with no
+  model, and opens the session when it ends.
+- Meanwhile what is written waits, unsent. The conversation gets the notice of
+  any session that does not open, once, with the process and its start, and
+  `processes` shows it with `left`.
+- Whoever sees that the process may be ended does it by name, with the three
+  values of `processes`; the entry may be running or not:
+  `daimon-entry end-leftover <config.json> --session ID --pid N --start N`.
+  It ends that process, with all below it, and nothing else, and refuses the
+  worker that has the session now.
 
 A record that is there and cannot be read names somebody unknown. The session
 does not open and says which file it is, the entry ends nothing of it, and

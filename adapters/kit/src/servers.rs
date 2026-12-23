@@ -548,7 +548,26 @@ pub(crate) fn offer_for(
     }
 }
 
+/// Whether an adapter wrote this file: a report names its harness (one of the
+/// plugins did not before #1892), which an owner's list cannot.
+fn is_report(path: &Path) -> bool {
+    let body = std::fs::read(path).ok();
+    let body: Option<Value> = body.and_then(|b| serde_json::from_slice(&b).ok());
+    body.is_some_and(|b| b["harness"].is_string() || b["plugins"].is_array())
+}
+
 impl Kit {
+    /// The harness could not start again: what it ran with before is not what
+    /// runs now. Only what an adapter wrote is removed.
+    pub(crate) fn withdraw_reports(&self) {
+        for name in [REPORT, crate::plugins::REPORT, "skills.json"] {
+            let path = self.args.state_dir.join(name);
+            if is_report(&path) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
     /// The harness now runs with these servers: writes the report.
     pub fn mcp_applied(&self, offer: &Offer) {
         if self.args.servers.is_none() {
@@ -569,6 +588,10 @@ impl Kit {
             report["harness"] = json!(harness);
         }
         let path = self.args.state_dir.join(name);
+        if path.symlink_metadata().is_ok() && !is_report(&path) {
+            eprintln!("{name}: what is there is not a report of an adapter: left as it is");
+            return;
+        }
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         if let Err(e) =
             std::fs::write(&tmp, report.to_string()).and_then(|()| std::fs::rename(&tmp, &path))

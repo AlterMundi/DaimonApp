@@ -250,6 +250,46 @@ fn a_renewal_keeps_a_pause_and_a_brake() {
     assert_eq!(paused, 1, "told once");
 }
 
+/// What the refused session kept is offered to the new one at once, whenever
+/// its next try was; a quota is the same harness's still, and waits on.
+#[test]
+fn a_renewal_sends_what_was_kept_at_once() {
+    for (reason, at_once) in [
+        (RefusalReason::Unavailable, true),
+        (RefusalReason::Quota, false),
+    ] {
+        let mut cfg = config();
+        cfg.retry_backoff_ms = 60 * 60 * 1000;
+        let mut s = Sim::with(cfg, Store::memory().unwrap(), caps());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "start");
+        s.serve(&sid, "started");
+        let kept = s.say("c1", "work");
+        let (turn, _) = s.take_prepare(&sid).unwrap();
+        s.outcome(
+            &sid,
+            &turn,
+            TurnResult::RefusedBeforeWork {
+                reason,
+                reset: None,
+            },
+        );
+        assert_eq!(s.outcome_of(&kept), "retained_unsent");
+        let told = format!("{:?}", s.obs()).contains("/renew opens a new session");
+        assert_eq!(told, at_once, "the way out, where it is one");
+        s.exit(&sid);
+        let new = renew(&mut s).unwrap();
+        s.boot(&new);
+        if at_once {
+            s.serve(&new, "done");
+            assert_eq!(s.outcome_of(&kept), "settled");
+        } else {
+            assert!(s.take_prepare(&new).is_none());
+            assert_eq!(s.outcome_of(&kept), "retained_unsent");
+        }
+    }
+}
+
 // ---- 3b: the human and a Stop the entry holds go first -------------------
 
 fn gated() -> CoreConfig {

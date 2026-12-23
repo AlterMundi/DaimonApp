@@ -565,6 +565,25 @@ fn bot_state_is_selected_by_the_writer_identifier() {
         put(format!("goal_intent:{}:{}", key.chat_id, key.thread_id));
         put(format!("heartbeat_control:{HUMAN}:{}", session(key)));
     }
+    // Families the live store holds (2026-12-22): a reattachment receipt
+    // of this topic's instruction is its own; the private projection's
+    // retained input and adapter are the body's, never carried.
+    let instruction = "instr-mine";
+    // Only the selection is under test: the source row is not needed.
+    side.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    side.execute(
+        "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id) \
+         VALUES(?1,'src-mine',?2,1,'uncertain','{}','i')",
+        rusqlite::params![instruction, session(mine)],
+    )
+    .unwrap();
+    put(format!("original_reattach:{instruction}"));
+    put("original_reattach:instr-elsewhere".into());
+    put(format!("private_projection_input:100:{}", session(general)));
+    put(format!(
+        "private_projection_adapter:100:{}",
+        session(general)
+    ));
     // Turn 7 belongs to the general: a topic numbered 7 must not take it.
     put("goal_turn:7".into());
     put("goal_turn:99999".into());
@@ -590,6 +609,9 @@ fn bot_state_is_selected_by_the_writer_identifier() {
         let mut own = expected(key, t);
         if key == general {
             own.insert("goal_turn:7".into());
+        }
+        if key == mine {
+            own.insert(format!("original_reattach:{instruction}"));
         }
         assert!(
             own.is_subset(&keys),

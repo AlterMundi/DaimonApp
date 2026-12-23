@@ -151,7 +151,20 @@ def answered_after_resume(x):
     return x.harness_read(f'Alpha answers {m}')
 
 
+def at_rest(x):
+    """#Rewrite works on nothing, and its goal, if any, waits: a message now
+    gets a turn of its own. One that comes during a turn is read by that turn,
+    and the reference adapter follows no directive in it."""
+    def rests():
+        view = x.observe()
+        return not (any(t['state'] in ('preparing', 'running', 'recovering') for t in view['turns'])
+                    or any(o['outcome'] in ('queued', 'submitting') for o in view['originals'])
+                    or any(g['status'] == 'active' and not (g.get('waiting') or g.get('braked')) for g in view['goals']))
+    wait('#Rewrite is at rest', rests)
+
+
 def ask(x, marker, to='Alpha'):
+    at_rest(x)
     x.say(f'{marker} [fixture:consult={to}]')
     return wait('#Rewrite opened its consultation', lambda: consultations(x, marker), 40)[0]
 
