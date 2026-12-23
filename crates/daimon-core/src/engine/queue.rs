@@ -1034,6 +1034,8 @@ impl Core {
         self.emit(EventKind::Delivery {
             delivery: id,
             state: "pending".into(),
+            by: None,
+            reason: None,
         });
     }
 

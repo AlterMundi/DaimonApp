@@ -1420,6 +1420,8 @@ impl Core {
         self.emit(EventKind::Delivery {
             delivery: id.clone(),
             state: if internal { "published" } else { "pending" }.into(),
+            by: None,
+            reason: None,
         });
         if internal && kind == DeliveryKind::Answer {
             for oid in covers {
@@ -1789,12 +1791,14 @@ impl Core {
             .cloned()
             .collect();
         for mut d in sending {
-            d.state = DeliveryState::Uncertain { since: self.now };
+            d.state = self.uncertain_attempt();
             let id = d.id.clone();
             self.put_delivery(d.clone());
             self.emit(EventKind::Delivery {
                 delivery: id,
                 state: "uncertain".into(),
+                by: None,
+                reason: None,
             });
             self.file_unconfirmed(&d);
         }

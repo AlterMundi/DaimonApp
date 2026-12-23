@@ -2537,17 +2537,48 @@ impl Core {
         })
     }
 
-    /// The human resolves an uncertain delivery.
+    /// The deliveries of a conversation that may or may not have arrived,
+    /// oldest first: each waits for [`Core::resolve_delivery`].
+    #[must_use]
+    pub fn uncertain_deliveries(&self, conv: &ConversationId) -> Vec<Delivery> {
+        let of = |d: &Delivery| {
+            let turn = d.turn.as_ref().and_then(|t| self.state.turns.get(t));
+            d.conversation
+                .as_ref()
+                .or(turn.map(|t| &t.conversation))
+                .map_or(d.destination.conversation == conv.0, |c| c == conv)
+        };
+        let mut out: Vec<Delivery> = self
+            .state
+            .deliveries
+            .values()
+            .filter(|d| matches!(d.state, DeliveryState::Uncertain { .. }) && of(d))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        out
+    }
+
+    /// Someone settles an uncertain delivery: journaled with who and why.
+    /// Sent again, it is owed as any other: the same path, a new receipt.
+    /// `attempt` is the one that was looked at ([`DeliveryState::attempt`]):
+    /// a request that comes late or twice never settles a later one.
     pub fn resolve_delivery(
         &mut self,
         now: Timestamp,
-        id: &DeliveryId,
+        (id, attempt): (&DeliveryId, &str),
         action: ResolveAction,
+        by: Author,
+        reason: String,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut d = delivery(core, id)?;
-            if !matches!(d.state, DeliveryState::Uncertain { .. }) {
-                return Err(CoreError::NotUncertain(id.0.clone()));
+            match d.state.attempt() {
+                None => return Err(CoreError::NotUncertain(id.0.clone())),
+                Some(current) if current != attempt => {
+                    return Err(CoreError::AnotherAttempt(id.clone()));
+                }
+                Some(_) => {}
             }
             let again = action == ResolveAction::SendAgain;
             if again && !core.sendable(&d) {
@@ -2558,7 +2589,13 @@ impl Core {
             } else {
                 DeliveryState::Resolved { action }
             };
-            core.put_delivery(d.clone());
+            core.put_delivery(d);
+            core.emit(EventKind::Delivery {
+                delivery: id.clone(),
+                state: if again { "pending" } else { "resolved" }.into(),
+                by: Some(by),
+                reason: Some(reason),
+            });
             Ok(())
         })
     }
@@ -2687,14 +2724,24 @@ impl Core {
         id: &DeliveryId,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
-            core.delivery_transition(now, id, |d, now| match d.state {
-                DeliveryState::Sending { .. } => Some(DeliveryState::Uncertain { since: now }),
+            let lost = core.uncertain_attempt();
+            core.delivery_transition(now, id, |d, _| match d.state {
+                DeliveryState::Sending { .. } => Some(lost),
                 _ => None,
             })?;
             let d = delivery(core, id)?;
             core.file_unconfirmed(&d);
             Ok(())
         })
+    }
+
+    /// A new uncertain attempt, numbered in the commit that writes it.
+    pub(crate) fn uncertain_attempt(&mut self) -> DeliveryState {
+        self.state.counter += 1;
+        DeliveryState::Uncertain {
+            since: self.now,
+            revision: self.state.counter,
+        }
     }
 
     fn delivery_transition(
@@ -2718,6 +2765,8 @@ impl Core {
             core.emit(EventKind::Delivery {
                 delivery: id.clone(),
                 state: name.into(),
+                by: None,
+                reason: None,
             });
             Ok(())
         })

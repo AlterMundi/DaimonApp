@@ -985,12 +985,35 @@ pub enum DeliveryState {
     Uncertain {
         /// Since when.
         since: Timestamp,
+        /// Which attempt, from the core's own sequence: a delivery sent
+        /// again and lost again is another one. 0 on one written by an
+        /// earlier release or carried from the old engine.
+        #[serde(default, skip_serializing_if = "no_revision")]
+        revision: u64,
     },
     /// An uncertain delivery the human settled or dismissed.
     Resolved {
         /// The action.
         action: ResolveAction,
     },
+}
+
+impl DeliveryState {
+    /// The name of an uncertain attempt, which its resolution must carry
+    /// (`resolve_delivery`). With the time, so that two attempts an earlier
+    /// release wrote, which have no revision, differ too.
+    #[must_use]
+    pub fn attempt(&self) -> Option<String> {
+        match self {
+            Self::Uncertain { since, revision } => Some(format!("{revision}-{}", since.0)),
+            _ => None,
+        }
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn no_revision(n: &u64) -> bool {
+    *n == 0
 }
 
 /// One destination and one published part, with its own receipt.
