@@ -103,8 +103,18 @@ class FakeSlots:
             os.chmod(config.parent, 0o700)
             accounts.append({"slot": f"ai00{i + 1}", "email": f"{i}@example.invalid",
                              "configurationDirectory": str(config)})
+            self.login(config, time.time() + 30 * 86400)
         self.pool = {"stateDirectory": str(self.state), "binary": "/claude", "accounts": accounts,
                      "failover": failover}
+
+    @staticmethod
+    def login(config, ends):
+        """A slot's login as Claude Code stores it: only the dates matter here (milliseconds)."""
+        path = Path(config) / ".credentials.json"
+        path.unlink(missing_ok=True)
+        private_write(path, json.dumps({"claudeAiOauth": {
+            "accessToken": "fixture", "refreshToken": "fixture", "expiresAt": int((time.time() + 8 * 3600) * 1000),
+            "refreshTokenExpiresAt": int(ends * 1000)}}).encode())
 
     def authenticate(self, _binary, account, *_args):
         return account["email"] not in self.logged_out
@@ -247,6 +257,7 @@ class BrokerTest(unittest.TestCase):
                 path = Path(slots.pool["accounts"][index]["configurationDirectory"]) / ".credentials.json"
                 private_write(path, json.dumps({"claudeAiOauth": {"accessToken": "never-read",
                                                                   "expiresAt": int((now + seconds) * 1000)}}).encode())
+            (Path(slots.pool["accounts"][2]["configurationDirectory"]) / ".credentials.json").unlink()
             login(0, 3 * 3600)   # hours away: the CLI would answer "not needed"
             login(1, 120)        # inside the CLI's five-minute window
             calls = []
@@ -820,6 +831,113 @@ class BrokerTest(unittest.TestCase):
             status = pooler.config_status(pool, "/cfg/c", "c@example.invalid")
             self.assertEqual(status, {"slot": "ai003", "sameAccount": True, "windows": {}})
             self.assertFalse(pooler.config_status(pool, "/cfg/c", "a@example.invalid")["sameAccount"])
+
+
+class LoginEndTest(unittest.TestCase):
+    """A slot's login ends 30 days after its sign-in; one incident per slot warns a person 5 days before."""
+    BINDING = {"producer_id": "claude-pool", "receiving_scope": "scope:body", "resource_ref": "pool:host"}
+    DAY = 86400
+
+    def watch(self, slots, now):
+        with pooler.Transaction(slots.pool) as db:
+            pooler.login_watch(db, slots.pool, now)
+        with pooler.closing(pooler.database(slots.pool)) as db:
+            return db.execute("SELECT key,state,reason,detail FROM breaker_alerts WHERE tier='login' ORDER BY id"
+                              ).fetchall()
+
+    def config(self, slots, index):
+        return slots.pool["accounts"][index]["configurationDirectory"]
+
+    def test_report_says_each_slots_days_left_and_an_unreadable_date_is_never_fine(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            now = int(time.time())
+            ends = now + 20 * self.DAY
+            FakeSlots.login(self.config(slots, 0), ends)
+            FakeSlots.login(self.config(slots, 1), now + self.DAY)       # inside the three-day window
+            (Path(self.config(slots, 2)) / ".credentials.json").unlink()
+            report = pooler.report(slots.pool, now=now)
+            first, second, third = (s["loginEnd"] for s in report["slots"])
+            self.assertEqual(first, {"state": "ok", "endsAt": ends, "earliestEndAt": ends - 3 * self.DAY,
+                                     "daysLeft": 17.0})
+            self.assertEqual((second["state"], second["daysLeft"]), ("ended", -2.0))
+            self.assertEqual(report["slots"][1]["state"], "login_required")
+            self.assertEqual(third, {"state": "unreadable", "endsAt": None, "earliestEndAt": None,
+                                     "daysLeft": None})
+            self.assertNotIn("fixture", json.dumps(report))
+
+    def test_one_incident_per_slot_opens_five_days_before_the_earliest_end_and_closes_when_the_date_moves(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            now = int(time.time())
+            ends = now + 9 * self.DAY            # earliest end in six days: not yet
+            FakeSlots.login(self.config(slots, 0), ends)
+            self.assertEqual(self.watch(slots, now), [])
+            later = now + self.DAY + 1           # earliest end now under five days away
+            rows = self.watch(slots, later)
+            self.assertEqual([(k, s, r) for k, s, r, _ in rows], [("pool-login-ai001", "open", "login_ending")])
+            self.assertEqual(json.loads(rows[0][3])["endsAt"], ends)
+            self.assertEqual(len(self.watch(slots, later + 3600)), 1)     # still one incident
+            # Past the earliest end the same incident is raised once.
+            past = ends - 3 * self.DAY + 60
+            rows = self.watch(slots, past)
+            self.assertEqual([(s, r) for _, s, r, _ in rows], [("open", "login_ending"), ("ended", "login_ended")])
+            self.assertEqual(len(self.watch(slots, past + 60)), 2)
+            # A person signs in again: the date moves, the incident closes; nothing reopens 30 days out.
+            FakeSlots.login(self.config(slots, 0), past + 30 * self.DAY)
+            rows = self.watch(slots, past + 120)
+            self.assertEqual([(s, r) for _, s, r, _ in rows][-1], ("resolved", "login_renewed"))
+            self.assertEqual(len(self.watch(slots, past + 180)), 3)
+
+    def test_unreadable_opens_its_own_incident_and_never_closes_an_open_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=1)
+            now = int(time.time())
+            credentials = Path(self.config(slots, 0)) / ".credentials.json"
+            FakeSlots.login(self.config(slots, 0), now + 4 * self.DAY)
+            self.assertEqual(len(self.watch(slots, now)), 1)
+            credentials.write_text("{")                                  # caught mid-write
+            self.assertEqual([(s, r) for _, s, r, _ in self.watch(slots, now + 60)], [("open", "login_ending")])
+            FakeSlots.login(self.config(slots, 0), now + 30 * self.DAY)
+            self.assertEqual(self.watch(slots, now + 120)[-1][1:3], ("resolved", "login_renewed"))
+            credentials.unlink()
+            rows = self.watch(slots, now + 180)
+            self.assertEqual(rows[-1][1:3], ("open", "login_unreadable"))
+            FakeSlots.login(self.config(slots, 0), now + 30 * self.DAY)
+            self.assertEqual(self.watch(slots, now + 240)[-1][1:3], ("resolved", "login_readable"))
+
+    def test_slots_that_leave_the_pool_first_are_not_watched(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=3)
+            now = int(time.time())
+            for index in range(3):
+                FakeSlots.login(self.config(slots, index), now + 4 * self.DAY)
+            slots.pool["accounts"][0]["expiresAt"] = now - 60           # retired by the owner
+            slots.pool["accounts"][1]["expiresAt"] = now + 2 * self.DAY  # leaves before its login ends
+            self.assertEqual([k for k, *_ in self.watch(slots, now)], ["pool-login-ai003"])
+            del slots.pool["accounts"][2]                                # removed from the pool file
+            self.assertEqual(self.watch(slots, now + 60)[-1][:3], ("pool-login-ai003", "resolved", "slot_removed"))
+
+    def test_incident_names_the_slot_and_asks_a_person_without_account_or_token(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=1)
+            now = int(time.time())
+            FakeSlots.login(self.config(slots, 0), now + 6 * self.DAY)
+            records = pooler.breaker_alerts(slots.pool, **self.BINDING)
+            self.assertEqual(len(records), 1)
+            incident = records[0]["incident"]
+            self.assertEqual((incident["phase"], incident["problem_code"], incident["severity"], incident["revision"]),
+                             ("claude-pool-login", "authentication_failed", "warning", 1))
+            self.assertEqual(incident["operation_id"], "claude-pool__pool-login-ai001")
+            self.assertIn("ai001", incident["summary"])
+            self.assertIn("days left", incident["summary"])
+            self.assertIn("signs in again", incident["action"])
+            for private in ("example.invalid", "fixture", self.config(slots, 0)):
+                self.assertNotIn(private, json.dumps(incident))
+            FakeSlots.login(self.config(slots, 0), now + 30 * self.DAY)
+            resolved = pooler.breaker_alerts(slots.pool, after=records[0]["id"], **self.BINDING)[0]["incident"]
+            self.assertEqual((resolved["incident_id"], resolved["revision"], resolved["processing_state"]),
+                             (incident["incident_id"], 3, "resolved"))
 
 
 class ConsoleStatusLineTest(unittest.TestCase):

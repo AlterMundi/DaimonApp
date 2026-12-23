@@ -530,6 +530,12 @@ lists recent transitions by slot name. With `--verify`, `login` is
 `valid`, `missing` or `other_account`, and `plan` is the subscription
 type. The report contains no account names, paths or credential data.
 
+`loginEnd` is the slot login's own end, read from the date Claude Code keeps
+in the slot's `.credentials.json` (`claudeAiOauth.refreshTokenExpiresAt`,
+never the token): `state` (`ok`, `ending`, `ended` or `unreadable`), `endsAt`,
+`earliestEndAt` and `daysLeft` until the earliest end. A slot whose login
+ended reports `login_required`. See [Login end](#login-end).
+
 When a canonical profile exists, each slot also has `profile` (`in_sync` or
 `drift`) and, on drift, `profileDrift`: the item names that differ, such as
 `settings.json`, `plugins/cache/<market>/<plugin>`, or `extra:<name>` for an
@@ -613,6 +619,165 @@ To retire a plan, set `drainingAt` (no new sessions) and later `expiresAt`
 (no further turns) on its entry. With failover on, its pinned sessions then
 move at their next turn. Do not delete a slot directory while sessions are
 pinned to it.
+
+## Login end
+
+A slot's login lasts 30 days from the sign-in. Access refreshes (every few
+hours, by Claude Code itself or `refresh-idle`) do not move that date; only a
+person signing in again does. Claude Code 2.1.354 states it as a window, for
+example "this sign-in ends between 2026-12-30 and 2027-01-02 ... Renewing it
+does not move those dates", where the later date is the stored
+`refreshTokenExpiresAt`; the pool counts from the earlier one, three days
+before it.
+
+**Incident.** Five days before a slot's earliest end the pool opens one
+incident for that slot (key `pool-login-<slot>`, tier `login`): a breaker
+alert record that the existing drain on the `refresh-idle` timer forwards as
+a `daimon-alerts/v1` incident with phase `claude-pool-login`, `problem_code:
+authentication_failed` (a human-action code: the paired human is told, since
+only a person can sign in) and `operation_id` `claude-pool__pool-login-<slot>`.
+Its summary names the slot, both dates and the days left; its action says
+what the person does ([Login renewal](#login-renewal)).
+
+- Revision 1 opens it (`warning`); passing the earliest end raises the same
+  incident once as revision 2 (`error`); revision 3 resolves it.
+- It resolves when the slot's end date moves (a person signed in again), when
+  the slot leaves the pool before its login ends (`expiresAt`) or when the
+  slot is removed from the pool file. Slots already retired by the owner are
+  not watched.
+- An unreadable date opens its own incident (the date "cannot be read",
+  never fine). An unreadable reading never resolves an incident that is
+  already open, so a file caught mid-write cannot close and reopen it.
+- Deterministic: no model call and no Claude Code run; the check reads one
+  date per slot on every drain and every `breaker-alerts` read.
+
+**What a conversation sees when its slot's login ends.** The last access
+token still works for up to eight hours. After that:
+
+- A seat-proxied session (bodies outside the pool host, pool-host consoles
+  through the proxy) moves to another slot at its next request: the proxy
+  skips a slot whose access token expires within a minute, and a provider 401
+  sends the same request once to the next slot. The conversation goes on.
+- A Claude Code process running directly in the slot's directory fails its
+  next request: Claude Code says "this login reached its time limit and
+  cannot be renewed. Run `claude auth login` to sign in again". The
+  transcript stays in the slot; after a renewal in place, or a move to another
+  slot, the same session resumes.
+- `refresh-idle` reports the slot `still_expiring` and exits 1 on every run.
+
+## Login renewal
+
+Renewing a login in place keeps everything that is not the login: the slot
+directory, its name and pool entry (the pool keys a slot by its account, which
+does not change), pinned sessions and transcripts (`projects/` in the slot),
+the canonical profile and usage history. Claude Code writes only the slot's
+`.credentials.json` and its account record. Seat-proxied requests read the
+new token in place at their next request; Claude Code processes in the slot
+use it at their next refresh. Nobody stops a worker or a console.
+
+The operator prepares everything; the person only signs in and returns the
+code. Run as the Gateway user on ITACA. Nothing here prints a token or an
+account.
+
+1. Name the slot and find its directory (prints the path only):
+
+   ```sh
+   pool_file=<private pool file>
+   app=<installed release>/adapters/claude/account-pool.py
+   claude_bin=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["binary"])' "$pool_file")
+   web_root=<web root of the authorized HTTPS route for secure drops>
+   web_url=<its public URL>
+   export slot=ai004
+   slot_config=$(python3 -c 'import json,os,sys; p=json.load(open(sys.argv[1]));
+   print(next(a["configurationDirectory"] for i, a in enumerate(p["accounts"])
+              if a.get("slot", f"slot-{i+1}") == os.environ["slot"]))' "$pool_file")
+   echo "$slot_config"
+   python3 -B "$app" report "$pool_file" | python3 -c 'import json,os,sys;
+   print([s["loginEnd"] for s in json.load(sys.stdin)["slots"] if s["slot"] == os.environ["slot"]])'
+   ```
+
+2. Keep the current login for rollback (it stays valid until its own end):
+
+   ```sh
+   stamp=$(date -u +%Y%m%dT%H%MZ)
+   install -m 600 "$slot_config/.credentials.json" "$slot_config/../credentials-before-renewal-$stamp.json"
+   ```
+
+3. Prepare the secure drop for the code (secure-drop skill; one field):
+
+   ```sh
+   drop=~/.local/state/compaii-secure-drop/claude-pool-renew-$slot-$stamp
+   install -d -m 700 "$drop"
+   printf '{"recipient":"CompAII (ITACA)","purpose":"Claude pool login code: %s","fields":[{"name":"code","label":"Código de Claude para %s","kind":"secret"}]}\n' \
+     "$slot" "$slot" > "$drop/schema.json"
+   python3 ~/.agents/skills/secure-drop/scripts/secure_drop.py create \
+     --schema "$drop/schema.json" --state "$drop/request" --output "$drop/index.html"
+   public=$(python3 -c 'import uuid; print(uuid.uuid4())')
+   sudo install -d -m 755 "$web_root/$public"
+   sudo install -m 644 "$drop/index.html" "$web_root/$public/index.html"
+   curl -s "$web_url/$public/index.html" | cmp - "$drop/index.html" && echo served
+   ```
+
+4. When the person is ready (the code is bound to this waiting login and
+   short-lived), start the login in a private tmux pane:
+
+   ```sh
+   tmux new-session -d -s "renew-$slot" -x 400 \
+     env CLAUDE_CONFIG_DIR="$slot_config" DISABLE_AUTOUPDATER=1 BROWSER=true \
+     "$claude_bin" auth login --claudeai
+   sleep 3; tmux capture-pane -p -J -t "renew-$slot" | grep -o 'https://[^ ]*'
+   ```
+
+5. Send the person, in their own conversation, the sign-in URL and the form
+   URL `$web_url/$public/index.html`.
+   The person: opens the sign-in URL, signs in with the slot's account, copies
+   the code shown, pastes it into the form (not into a chat), presses encrypt, and sends back
+   the `secure-drop.encrypted.json` file.
+
+6. Feed the code to the waiting login without printing it, then remove it:
+
+   ```sh
+   python3 ~/.agents/skills/secure-drop/scripts/secure_drop.py accept \
+     --state "$drop/request" --envelope <received secure-drop.encrypted.json> --destination "$drop/bundle"
+   tmux load-buffer -b code - < "$drop/bundle/code"
+   tmux paste-buffer -d -b code -t "renew-$slot"; tmux send-keys -t "renew-$slot" Enter
+   shred -u "$drop/bundle/code"
+   sleep 5; tmux capture-pane -p -t "renew-$slot" | grep -c -i 'success' ; tmux kill-session -t "renew-$slot"
+   sudo rm -r "$web_root/$public"
+   ```
+
+7. Verify: the login is the slot's account and its end moved about 30 days:
+
+   ```sh
+   python3 -B "$app" report "$pool_file" --verify | python3 -c 'import json,os,sys;
+   print([(s["login"], s["loginEnd"]) for s in json.load(sys.stdin)["slots"] if s["slot"] == os.environ["slot"]])'
+   ```
+
+   Expect `valid` and `daysLeft` near 27. The open login incident resolves at
+   the next `refresh-idle` run (within two minutes). Delete the rollback copy
+   once verified: `shred -u "$slot_config/../credentials-before-renewal-$stamp.json"`.
+
+**Rollback.** If the verification says `other_account` or `missing`, put the
+previous login back and check again; it serves until its own end:
+
+```sh
+install -m 600 "$slot_config/../credentials-before-renewal-$stamp.json" "$slot_config/.credentials.json"
+python3 -B "$app" report "$pool_file" --verify
+```
+
+If the slot still reports another account, its account record changed too:
+repeat steps 3 to 7 with the slot's own account before the old login ends. A drop
+that was not used is revoked with `secure_drop.py revoke --state "$drop/request"`.
+
+**`claude setup-token` is not a drop-in for pool slots.** It creates a
+long-lived token (documented as one year) for the same subscription, with no
+per-use billing, but it is used through `CLAUDE_CODE_OAUTH_TOKEN`, not stored
+in the slot's `.credentials.json`, which the seat proxy, `refresh-idle`,
+`report --verify` and this login check read. Claude Code also limits such a
+token to `user:inference` ("env-var and setup-token sessions default to
+user:inference only"), so anything that needs the profile, sessions or MCP
+scopes of a full login does not work with it, and the variable does not reach
+background sessions. Adopting it would be a separate pool change.
 
 ## Seat proxy for bodies outside the pool host
 

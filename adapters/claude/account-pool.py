@@ -1120,7 +1120,7 @@ BREAKER_FIELDS = ("streak", "turns", "requests", "tokens", "fingerprint", "human
                   "slot", "context", "reset_at")
 # Alert tiers: severity and whether the tier resolves by itself.
 ALERT_TIERS = {"spend": "warning", "volume": "error", "failover": "error", "hold": "error", "reserve": "error",
-               "blocked": "error"}
+               "blocked": "error", "login": "warning"}
 
 
 def breaker_row(db, key, now):
@@ -1506,6 +1506,53 @@ ALERT_TEXT = {
 }
 
 
+def utc_day(seconds):
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(seconds))
+
+
+def login_incident(record, producer_id, receiving_scope, resource_ref):
+    """A slot's login incident: revision 1 ending (or unreadable), 2 ended, 3 resolved.
+
+    `authentication_failed` is a human-action code: the paired human is told,
+    because only a person can sign in again.
+    """
+    detail, state = record["detail"], record["state"]
+    slot = record["key"][len(LOGIN_KEY):]
+    if state == "resolved":
+        summary = f"Claude pool slot {slot}: its login no longer needs renewing ({record['reason']})."
+        action = "None."
+    elif detail.get("endsAt") is None:
+        summary = (f"Claude pool slot {slot}: the end date of its login cannot be read, so it is unknown "
+                   f"whether the slot can still serve sessions.")
+        action = ("Check that the slot's .credentials.json exists and is private; if the login is gone, the "
+                  "slot's account owner signs in again in place (docs/claude-credential-pool.md#login-renewal).")
+    elif state == "ended" or detail.get("state") == "ended":
+        summary = (f"Claude pool slot {slot}: its login may have ended (between {utc_day(detail['earliestEndAt'])} "
+                   f"and {utc_day(detail['endsAt'])}); its sessions move to other slots or fail until someone "
+                   f"signs in again.")
+        action = ("The slot's account owner signs in again in place now: the operator prepares it and the person "
+                  "only signs in and returns the code (docs/claude-credential-pool.md#login-renewal).")
+    else:
+        summary = (f"Claude pool slot {slot}: its login ends between {utc_day(detail['earliestEndAt'])} and "
+                   f"{utc_day(detail['endsAt'])} ({detail['daysLeft']} days left at the earliest); after that "
+                   f"the slot serves no session until someone signs in again.")
+        action = ("Before then the slot's account owner signs in again in place: the operator prepares it and the "
+                  "person only signs in and returns the code; sessions and the slot's place in the pool are kept "
+                  "(docs/claude-credential-pool.md#login-renewal).")
+    ended = state == "ended" or detail.get("state") == "ended"
+    return {
+        "schema": "daimon-alerts/v1", "producer_id": producer_id,
+        "incident_id": "claude-pool-login-" + hashlib.sha256(f"{record['key']}/{record['openedAt']}".encode())
+        .hexdigest()[:32],
+        "operation_id": alert_operation(record["key"]),
+        "revision": {"open": 1, "ended": 2, "resolved": 3}[state], "receiving_scope": receiving_scope,
+        "phase": "claude-pool-login", "resource_ref": resource_ref,
+        "severity": "error" if ended and state != "resolved" else "warning",
+        "problem_code": "authentication_failed", "summary": summary[:280], "action": action[:500],
+        "source_at": record["openedAt"], "updated_at": record["at"],
+        "processing_state": "resolved" if state == "resolved" else "open", "work_preserved": True}
+
+
 def breaker_alerts(pool, *, after=0, producer_id=None, receiving_scope=None, resource_ref=None):
     """Durable breaker alert records after id `after`, oldest first.
 
@@ -1517,6 +1564,8 @@ def breaker_alerts(pool, *, after=0, producer_id=None, receiving_scope=None, res
     the receiver hands them to the daimon, not the human.
     """
     breaker_sweep(pool)
+    with Transaction(pool) as db:
+        login_watch(db, pool, int(time.time()))
     with closing(database(pool)) as db:
         rows = db.execute("""SELECT id,key,tier,hold,state,reason,detail,at FROM breaker_alerts WHERE id>?
                              ORDER BY id""", (int(after),)).fetchall()
@@ -1524,7 +1573,9 @@ def breaker_alerts(pool, *, after=0, producer_id=None, receiving_scope=None, res
     for ident, key, tier, hold, state, reason, detail, at in rows:
         record = {"schema": BREAKER_ALERT_SCHEMA, "id": ident, "key": key, "tier": tier, "openedAt": hold,
                   "state": state, "reason": reason, "detail": json.loads(detail), "at": at}
-        if producer_id is not None:
+        if producer_id is not None and tier == "login":
+            record["incident"] = login_incident(record, producer_id, receiving_scope, resource_ref)
+        elif producer_id is not None:
             incident = f"claude-pool-{tier}-" + hashlib.sha256(f"{key}/{hold}".encode()).hexdigest()[:32]
             counts = ", ".join(f"{name} {value}" for name, value in sorted(record["detail"].items()))
             summary, action = ALERT_TEXT[tier]
@@ -2013,6 +2064,91 @@ def token_expiry(directory):
     return expires / 1000 if type(expires) in (int, float) else None
 
 
+# A slot's login itself ends: Claude Code stores that end as
+# claudeAiOauth.refreshTokenExpiresAt (30 days after the sign-in) and access
+# refreshes do not move it. Claude Code 2.1.354 says the sign-in "ends between"
+# a date three days before it and that date, so the earliest end is the one
+# that counts. Only a person signing in again moves it (docs/claude-credential-pool.md#login-renewal).
+LOGIN_END_MARGIN = 3 * 86400
+LOGIN_WARN = 5 * 86400
+LOGIN_KEY = "pool-login-"
+
+
+def login_end(directory):
+    """The latest end of a slot's login in seconds; None when unreadable. Never the token."""
+    try:
+        data = json.loads(private_file(Path(directory) / ".credentials.json", limit=65536))
+        end = data["claudeAiOauth"]["refreshTokenExpiresAt"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return int(end // 1000) if type(end) in (int, float) and end > 0 else None
+
+
+def login_status(account, now):
+    """One slot's login: state ok | ending | ended | unreadable, with its end dates and days left.
+
+    `ending` starts LOGIN_WARN before the earliest end. An unreadable date is never ok.
+    """
+    end = login_end(account["configurationDirectory"])
+    if end is None:
+        return {"state": "unreadable", "endsAt": None, "earliestEndAt": None, "daysLeft": None}
+    earliest = end - LOGIN_END_MARGIN
+    state = "ended" if earliest <= now else "ending" if earliest - now <= LOGIN_WARN else "ok"
+    return {"state": state, "endsAt": end, "earliestEndAt": earliest,
+            "daysLeft": round((earliest - now) / 86400, 1)}
+
+
+def login_watch(db, pool, now):
+    """One login incident per slot, opened LOGIN_WARN before its earliest end or when the date is unreadable.
+
+    It is resolved when the slot's end date moves (a person signed in again) or
+    the slot leaves the pool before its login ends; an unreadable reading never
+    resolves an open incident, so a file caught mid-write cannot close and reopen it.
+    Slots retired by the owner (expiresAt passed) and slots without a
+    configuration directory are not watched.
+    """
+    watched = set()
+    for account in named(pool)["accounts"]:
+        if account["configurationDirectory"] is None:
+            continue
+        key = LOGIN_KEY + account["slot"]
+        status = login_status(account, now)
+        opened = db.execute("SELECT opened FROM breaker_open WHERE key=? AND tier='login'", (key,)).fetchone()
+        recorded = None
+        if opened is not None:
+            row = db.execute("""SELECT detail FROM breaker_alerts WHERE key=? AND tier='login' AND hold=?
+                                AND state='open' ORDER BY id LIMIT 1""", (key, opened[0])).fetchone()
+            recorded = json.loads(row[0]).get("endsAt") if row else None
+        leaves = account.get("expiresAt", float("inf"))
+        needed = leaves > now and (status["state"] == "unreadable"
+                                   or (status["state"] in ("ending", "ended") and status["endsAt"] < leaves))
+        if opened is not None and status["state"] != "unreadable" and (status["endsAt"] != recorded or not needed):
+            resolve_alert(db, key, "login", "slot_leaves" if status["endsAt"] == recorded
+                          else "login_readable" if recorded is None else "login_renewed", now)
+            opened = None
+        if opened is None and needed:
+            detail = {"slot": account["slot"], "state": status["state"], "endsAt": status["endsAt"],
+                      "earliestEndAt": status["earliestEndAt"], "daysLeft": status["daysLeft"]}
+            db.execute("INSERT INTO breaker_open VALUES(?,?,?)", (key, "login", now))
+            db.execute("""INSERT INTO breaker_alerts(key,tier,hold,state,reason,detail,at)
+                          VALUES(?,'login',?,'open',?,?,?)""",
+                       (key, now, "login_" + status["state"], json.dumps(detail, sort_keys=True), now))
+        elif opened is not None and status["state"] == "ended":
+            # Passing the earliest end raises the open incident once, as the same opening.
+            if not db.execute("""SELECT 1 FROM breaker_alerts WHERE key=? AND tier='login' AND hold=?
+                                 AND reason='login_ended'""", (key, opened[0])).fetchone():
+                detail = {"slot": account["slot"], "state": "ended", "endsAt": status["endsAt"],
+                          "earliestEndAt": status["earliestEndAt"], "daysLeft": status["daysLeft"]}
+                db.execute("""INSERT INTO breaker_alerts(key,tier,hold,state,reason,detail,at)
+                              VALUES(?,'login',?,'ended','login_ended',?,?)""",
+                           (key, opened[0], json.dumps(detail, sort_keys=True), now))
+        watched.add(key)
+    # A slot removed from the pool file takes its incident with it.
+    for (key,) in db.execute("SELECT key FROM breaker_open WHERE tier='login'").fetchall():
+        if key not in watched:
+            resolve_alert(db, key, "login", "slot_removed", now)
+
+
 def refresh_idle(pool, *, due=REFRESH_DUE, now=None, run=subprocess.run, home=None):
     """Keep idle slots' logins fresh with Claude Code itself.
 
@@ -2145,6 +2281,11 @@ def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status,
             for field in ("drainingAt", "expiresAt"):
                 if field in account:
                     entry[field] = account[field]
+            if account["configurationDirectory"] is not None:
+                # The login's own end, from the same reading as the login incident.
+                entry["loginEnd"] = login_status(account, now)
+                if entry["loginEnd"]["state"] == "ended" and state == "available":
+                    entry["state"] = "login_required"
             if profile is not None and account["configurationDirectory"] is not None:
                 drift = profile_drift(profile, account["configurationDirectory"])
                 entry["profile"] = "drift" if drift else "in_sync"

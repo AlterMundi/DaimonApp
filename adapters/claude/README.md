@@ -482,7 +482,8 @@ never replays an uncertain input. It only chooses where the next admitted
 input runs. A pending workspace relocation disables failover for that turn.
 
 See [the credential pool runbook](../../docs/claude-credential-pool.md) for
-the inventory, the per-slot report and how a human adds a plan.
+the inventory, the per-slot report, how a human adds a plan, the login-end
+incident and how a person renews a slot's login in place.
 
 The resident console selects from the same pool file through `account-pool.py`
 when its owner profile names `accountPoolFile`. It pins each native session to
