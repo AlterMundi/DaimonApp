@@ -51,6 +51,25 @@ S12. a reply Telegram has not acknowledged is not in the app: pending
      uncertain), or one part of two lost; the message is done only once its
      whole answer is acknowledged.
 
+Where the stream starts (#1918), S14 to S17 from the review of its first head:
+S13. a topic that already served is given the stream: what was open and what
+     comes is told, never what was settled before.
+S14. a part uncertain at the switch and settled after it comes with its
+     question.
+S15. the start cannot be written in the core's store: no row goes out and
+     /v1/health says so; the topic serves; then nothing is missing.
+S16. the app's store is away at the switch, across a restart: the start does
+     not move.
+S17. the record is lost, or says 0: no row goes out, at no restart, until an
+     operator goes on from the last row, and the past is never told.
+S18. as S15, and the entry dies with the answer out: the next start, which
+     can write, still tells it (the start went with the work it covers).
+S19. a topic on a copy of another one's directory, first without the stream:
+     the other's start is refused, /v1/health says whose it is, and an
+     operator starts it from here.
+S20. the topic's session belongs to someone else: /v1/health says whom, and
+     the owner is not changed.
+
 usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>
 (daimon-engine-flag is taken from beside daimon-entry)
 """
@@ -61,6 +80,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.request
 from contextlib import closing
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -69,7 +89,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 
 from harness import run
-from j_files import CHAT, THREAD, Rig, wait
+from j_files import BIN, CHAT, THREAD, Rig, wait
 
 HUMAN = 100
 RENDER = """const [module,name]=process.argv.slice(1);const render=require(module)[name];
@@ -498,6 +518,239 @@ def acknowledged_only():
         assert user(g.thread(events), 'Dos partes').get('receipt') != 'done', g.thread(events)
 
 
+def switched_on_late():
+    with Gateway() as g, Rig() as x:
+        answer_to(x, 'Before the switch', 'Antes')
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        x.say('Waits across the switch [fixture:reply=Durante]')
+        wait('the held message', lambda: any('Waits across' in o['text'] for o in x.observe()['originals']))
+        time.sleep(1)
+        assert not x.texts('Durante'), 'the stopped conversation answered'
+        switch_on(g, x)
+        x.say('/resume', control={'command': '/resume', 'args': ''})
+        wait('the held message answered', lambda: x.texts('Durante'))
+        x.say('After the switch [fixture:reply=Despues]')
+
+        def both(events):
+            return sum((e['doc'] or {}).get('phase') == 'answered' for e in events) == 2
+        g.until('both answers in the stream', both)
+        x.restart()
+        time.sleep(3)
+        events = g.mine()
+        said = [e['text'].split(' [')[0] for e in events if e['kind'] == 'original']
+        assert said == ['Waits across the switch', 'After the switch'], kinds(events)
+        assert not [e for e in events if 'Antes' in (e['text'] or '')], kinds(events)
+        assert both(events), kinds(events)
+
+
+def switch_on(g, x, start=True):
+    entry = x.root / 'entry.json'
+    entry.write_text(json.dumps({**json.loads(entry.read_text()), 'app_stream': {'store': str(g.db)}}))
+    if start:
+        x.restart()
+
+
+def late_rig(**more):
+    """The entry with no stream yet, and an operator's secret."""
+    def secret(root):
+        (root / 'control').write_text('k' * 48)
+        (root / 'control').chmod(0o600)
+        return str(root / 'control')
+    return Rig(control_secret=secret, **more)
+
+
+def operator(x, command, *more):
+    p = subprocess.run([str(BIN / 'daimon-entry'), command, str(x.root / 'entry.json'), *more],
+                       capture_output=True, text=True, timeout=30)
+    return p.returncode, p.stdout + p.stderr
+
+
+def health(x):
+    with urllib.request.urlopen(x.status + '/v1/health', timeout=10) as r:
+        return json.loads(r.read())
+
+
+def core_sql(x, sql):
+    with closing(sqlite3.connect(x.root / 'entry' / 'core.sqlite', timeout=20)) as db, db:
+        return db.execute(sql).fetchall()
+
+
+def said(events):
+    return [e['text'].split(' [')[0] for e in events if e['kind'] == 'original']
+
+
+def done(count):
+    return lambda events: sum((e['doc'] or {}).get('phase') == 'answered' for e in events) == count
+
+
+def answer_to(x, text, reply):
+    """Answered, and its receipt kept: an entry killed before that is right
+    to call the delivery uncertain."""
+    x.say(f'{text} [fixture:reply={reply}]')
+    wait(f'{reply} acknowledged', lambda: x.texts(reply) and any(
+        o['text'].startswith(f'{text} [') and o['receipts']['publication'] for o in x.observe()['originals']))
+
+
+def uncertain_part():
+    with Gateway() as g, late_rig() as x:
+        answer_to(x, 'Before the switch', 'Antes')
+        seen = []
+
+        def second(body):
+            if 'Dos partes' in body.get('text', '') or seen:
+                seen.append(body.get('text', ''))
+            return len(seen) == 2
+        x.bot.drop_when = second
+        x.say('Dos partes [fixture:parts=2]')
+        lost = wait('a part uncertain', lambda: [d for d in x.observe()['deliveries']
+                                                 if d['state']['state'] == 'uncertain'], 60)[0]
+        x.bot.drop_when = None
+        switch_on(g, x)
+        time.sleep(3)
+        code, out = operator(x, 'deliveries')
+        assert code == 0, out
+        revision = next(d for d in json.loads(out)['uncertain'] if d['id'] == lost['id'])['revision']
+        code, out = operator(x, 'deliveries', '--resolve', lost['id'], '--revision', revision,
+                             '--as', 'arrived', '--reason', 'seen in the topic')
+        assert code == 0, out
+
+        def both(events):
+            return len([e for e in events if e['kind'] == 'reply' and e['doc'].get('parts') == 2]) == 2
+        events = g.until('both parts', both)
+        assert said(events) == ['Dos partes'], kinds(events)
+        order = [e['kind'] for e in events if e['kind'] in ('original', 'reply')]
+        assert order == ['original', 'reply', 'reply'], kinds(events)
+        x.restart()
+        time.sleep(3)
+        assert g.mine() == events, kinds(g.mine())
+
+
+def point_not_written():
+    with Gateway() as g, late_rig() as x:
+        answer_to(x, 'Before the switch', 'Antes')
+        core_sql(x, """CREATE TRIGGER no_mark BEFORE INSERT ON meta WHEN NEW.key='mark:app-stream'
+                       BEGIN SELECT RAISE(ABORT,'no room'); END""")
+        switch_on(g, x)
+        answer_to(x, 'While it is not written', 'Mientras')
+        time.sleep(2)
+        assert not g.mine(), kinds(g.mine())
+        state = health(x)
+        assert state['ok'] and 'not written yet' in state['app_stream']['writes_nothing'], state
+        core_sql(x, 'DROP TRIGGER no_mark')
+        events = g.until('what was answered meanwhile', done(1))
+        assert said(events) == ['While it is not written'], kinds(events)
+        assert health(x)['app_stream']['ok'], health(x)
+
+
+def point_across_a_restart():
+    """Review of 7cb095f8, 1: the answer is out and its receipt kept while
+    the start was not written; the entry dies, and the next one can write."""
+    with Gateway() as g, late_rig() as x:
+        answer_to(x, 'Before the switch', 'Antes')
+        core_sql(x, """CREATE TRIGGER no_mark BEFORE INSERT ON meta WHEN NEW.key='mark:app-stream'
+                       BEGIN SELECT RAISE(ABORT,'no room'); END""")
+        switch_on(g, x)
+        answer_to(x, 'While it is not written', 'Mientras')
+        assert not g.mine() and not health(x)['app_stream']['ok'], (kinds(g.mine()), health(x))
+        x.entry.kill()
+        x.entry.wait(10)
+        core_sql(x, 'DROP TRIGGER no_mark')
+        x.start()
+        events = g.until('what was answered before the restart', done(1))
+        assert said(events) == ['While it is not written'], kinds(events)
+        assert health(x)['app_stream']['ok'], health(x)
+
+
+def another_topics():
+    """Review of 7cb095f8, 2: topic 9 on a copy of topic 8's directory."""
+    with Gateway() as g, late_rig() as x, late_rig(thread=THREAD + 1) as y:
+        other = g.topics[g.other]
+        answer_to(x, 'Eight before', 'Ocho')
+        switch_on(g, x)
+        answer_to(x, 'Eight after', 'Ocho despues')
+        g.until('topic 8 in the stream', done(1))
+        for r in (x, y):
+            r.entry.kill()
+            r.entry.wait(10)
+        shutil.rmtree(y.root / 'entry')
+        shutil.copytree(x.root / 'entry', y.root / 'entry')
+        y.start()
+        answer_to(y, 'Nine without the app', 'Nueve')
+        switch_on(g, y)
+        answer_to(y, 'Nine refused', 'Nueve otra vez')
+        time.sleep(3)
+        assert not g.mine(other), kinds(g.mine(other))
+        state = health(y)
+        assert state['ok'] and 'of another conversation' in state['app_stream']['writes_nothing'], state
+        code, out = operator(y, 'app-stream', '--again', 'here', '--reason', 'a directory used again')
+        assert code == 0, out
+        answer_to(y, 'Nine from here', 'Nueve desde aqui')
+        wait('what comes from here', lambda: done(1)(g.mine(other)))
+        assert said(g.mine(other)) == ['Nine from here'], kinds(g.mine(other))
+        assert said(g.mine()) == ['Eight after'], kinds(g.mine())
+
+
+def another_owner():
+    """Follow-up of #1932: the topic's session was made by someone else."""
+    with Gateway(creator=300) as g, rig(g) as x:
+        answer_to(x, 'Whose session is it', 'De otro')
+        what = wait('what it waits for', lambda: health(x)['app_stream'].get('writes_nothing'))
+        assert 'belongs to 300' in what and 'human here is 100' in what, what
+        assert health(x)['ok'] and not g.rows(), (health(x), g.rows())
+        with closing(sqlite3.connect(g.db)) as db:
+            owner = db.execute('SELECT creator_user_id FROM sessions WHERE id=?', (g.moved,)).fetchone()
+        assert owner == (300,), owner
+
+
+def app_away():
+    with Gateway() as g, late_rig() as x:
+        answer_to(x, 'Before the switch', 'Antes')
+        away = g.db.with_name('away.sqlite')
+        g.db.rename(away)
+        switch_on(g, x)
+        answer_to(x, 'While the app is away', 'Mientras')
+        x.restart()
+        time.sleep(2)
+        assert not health(x)['app_stream']['ok'], health(x)
+        away.rename(g.db)
+        events = g.until('what was answered meanwhile', done(1))
+        assert said(events) == ['While the app is away'], kinds(events)
+
+
+def lost_record():
+    with Gateway() as g, late_rig() as x:
+        answer_to(x, 'Before the switch', 'Antes')
+        switch_on(g, x)
+        answer_to(x, 'After the switch', 'Despues')
+        before = g.until('its answer in the stream', done(1))
+        time.sleep(2)
+        before = g.mine()
+        for n, spoil in enumerate(["DELETE FROM meta WHERE key='mark:app-stream'",
+                                   "UPDATE meta SET value='{\"from\":0}' WHERE key='mark:app-stream'"]):
+            x.entry.kill()
+            x.entry.wait(10)
+            core_sql(x, spoil)
+            x.start()
+            answer_to(x, f'While it is lost {n}', f'Perdido {n}')
+            x.restart()
+            time.sleep(3)
+            assert g.mine() == before, kinds(g.mine())
+            state = health(x)
+            assert state['ok'] and not state['app_stream']['ok'], state
+            assert operator(x, 'app-stream', '--again', 'after-last')[0] == 2
+            code, out = operator(x, 'app-stream', '--again', 'after-last', '--reason', 'the record was lost')
+            assert code == 0, out
+            g.until('what was answered meanwhile', done(2 + n))
+            time.sleep(2)
+            before = g.mine()
+            assert said(before) == ['After the switch', *(f'While it is lost {i}' for i in range(n + 1))], kinds(before)
+            assert health(x)['app_stream']['ok'], health(x)
+        x.restart()
+        time.sleep(3)
+        assert g.mine() == before, kinds(g.mine())
+        assert not [e for e in before if 'Antes' in (e['text'] or '')], kinds(before)
+
+
 if __name__ == '__main__':
     assert OLD, 'usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>'
     run([("S1 a moved topic's message and answer reach the Mini App", answered),
@@ -511,4 +764,12 @@ if __name__ == '__main__':
          ('S9 a notice on a turn completes nothing', notice_on_turn),
          ('S10 a held message stays held after a turnless notice', held_notice),
          ('S11 a late steer: each done by its own answer; a restart replays with no conflict', late_steer),
-         ('S12 only acknowledged replies; done once the whole answer is acknowledged', acknowledged_only)])
+         ('S12 only acknowledged replies; done once the whole answer is acknowledged', acknowledged_only),
+         ('S13 switched on late: what was open and what comes, never the past', switched_on_late),
+         ('S14 a part uncertain at the switch, settled after it, comes with its question', uncertain_part),
+         ('S15 the start not written: nothing goes out, the topic serves, nothing is lost', point_not_written),
+         ('S16 the app away at the switch: the start stays where it was', app_away),
+         ('S17 the record lost or not valid: refused and told, an operator goes on from the last row', lost_record),
+         ('S18 answered while the start was not written, then a restart: it reaches the app', point_across_a_restart),
+         ("S19 another topic's start in a copied directory: refused and told, nothing of before", another_topics),
+         ("S20 a session of another owner: nothing written, said in health, its owner kept", another_owner)])
