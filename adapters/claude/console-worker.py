@@ -409,6 +409,41 @@ def systemd_env():
                 DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{uid}/bus")
 
 
+# Claude Code's account-owner dialog (2.1.346), recognised by its literal
+# text only so the turn fails at once instead of after the 60 s start wait.
+# Nothing is ever pressed in it: the pool runs a resumed session on its
+# owner's slot, so a console that still meets the dialog is one the pool
+# could not place (owner outside the pool, owner unknown, move not allowed).
+OWNER_TITLE = "This session belongs to another account"
+OWNER_CONFIRM_TITLE = re.compile(r"Copy this session to \S+@\S+ \(.+\)\?")
+OWNER_FOOTERS = ("enter to confirm · esc to exit", "enter to confirm · esc to cancel")
+# The dialog is the last thing on screen: its title within these last lines.
+OWNER_TAIL_LINES = 10
+
+
+class OwnerDialog(ValueError):
+    """The account-owner dialog holds the console; nothing was chosen in it."""
+
+    def __init__(self):
+        super().__init__("Console account owner dialog")
+
+
+def owner_dialog(screen):
+    """Whether Claude Code's account-owner dialog is the last thing on SCREEN.
+
+    Its title must be among the last lines, the last line its own footer and
+    no live prompt below the title: the same words earlier in a conversation
+    (above a prompt, or anywhere but at the very end) are history."""
+    lines = [line.strip() for line in screen.splitlines() if line.strip()]
+    if not lines or lines[-1] not in OWNER_FOOTERS:
+        return False
+    tail = lines[-OWNER_TAIL_LINES:]
+    heads = [index for index, line in enumerate(tail) if line == OWNER_TITLE or OWNER_CONFIRM_TITLE.fullmatch(line)]
+    if not heads:
+        return False
+    return not any("shift+tab" in line or "for shortcuts" in line for line in tail[heads[-1] + 1:])
+
+
 class Console:
     """One tmux server per topic, inside its own systemd user unit."""
 
@@ -718,6 +753,15 @@ class Console:
             if "CLAUDE_EXITED=" in visible:
                 (self.state / "last-screen.txt").write_text(self.screen())
                 raise ValueError("Console exited")
+            if owner_dialog(screen):
+                # Two consecutive captures, so a screen drawn half-way is not
+                # read as the dialog. Fail at once; never press a key in it.
+                time.sleep(.3)
+                again = self.screen()
+                if owner_dialog(again):
+                    (self.state / "last-screen.txt").write_text(again)
+                    raise OwnerDialog()
+                continue
             if ("Code Mode (experimental)" in screen and "Yes, turn on Code Mode" in screen
                     and "No, start without it" in screen):
                 if not code_mode:
@@ -3055,6 +3099,22 @@ def move_blocked(pool, native, reason):
 def pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True, human_original=None):
     """Select this turn's subscription slot; return (member, scope, moved).
 
+    A move reports the scope Gateway retained as the previous one. Where that
+    is already the scope the session now runs under (it returns to the slot
+    Gateway last saw, after a move Gateway never received), nothing moved for
+    Gateway: from = to is no transition, so none is reported."""
+    member, bound, moved = select_pooled_account(pool, profile, scope, prior, native, console,
+                                                 allow_handoff=allow_handoff, human_original=human_original)
+    if moved and prior and prior.get("scope") == bound:
+        member = {key: value for key, value in member.items() if key != "previousScope"}
+        moved = False
+    return member, bound, moved
+
+
+def select_pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True,
+                          human_original=None):
+    """Select this turn's subscription slot; return (member, scope, moved).
+
     With failover on, a resumed session whose pinned slot is limited, expired
     or logged out is offered another slot. As in the SDK worker, the move
     commits only after Gateway's retained scope is proven to belong to the
@@ -3843,6 +3903,13 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 outcome({"phase": "not_submitted", "reason": "console_native_active_after_quota"})
                 return
             packet = quota_continuation_packet(packet, transcript)
+    except OwnerDialog as error:
+        # The pool could not place the session on its owner's slot; the
+        # reason names the exit (topic_failure_alerts.rs).
+        print(f"Console startup failed: {error}", file=sys.stderr, flush=True)
+        record_startup_failure(console, error)
+        outcome({"phase": "not_submitted", "reason": "console_account_owner_dialog"})
+        return
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"Console startup failed: {error if isinstance(error, ValueError) else type(error).__name__}",
               file=sys.stderr, flush=True)

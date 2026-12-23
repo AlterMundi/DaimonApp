@@ -3534,6 +3534,35 @@ class ConsolePoolFailover(unittest.TestCase):
         self.assertTrue(self.select(prior)[2])
         self.assertEqual(self.events[0], "stop")
 
+    def test_a_return_to_the_slot_gateway_last_saw_is_no_transition(self):
+        # The pool moved the session away, Gateway never received that move,
+        # and a move brings it back: the retained scope is already the
+        # target's. From = to is no transition, so none is reported.
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.target)}
+        member, scope, moved = self.select(prior, proved_handoff=True)
+        self.assertEqual((member["email"], scope), (self.target["email"], prior["scope"]))
+        self.assertFalse(moved)
+        self.assertNotIn("previousScope", member)
+        self.assertEqual(self.events, ["stop", ("hand_off", self.origin["email"], self.target["email"], self.native)])
+        # The same when the pool already committed the move and the turn restarts there.
+        member, scope, moved = self.select(prior, select=lambda *_, **__: {**self.target, "previousScope": prior["scope"]},
+                                           proved_handoff=True)
+        self.assertEqual((moved, scope), (False, prior["scope"]))
+        self.assertNotIn("previousScope", member)
+
+    def test_an_owner_move_is_required_like_a_quota_move(self):
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
+        owner = {"reason": "claude_pool_owner_handoff",
+                 "handoff": {"from": self.origin, "to": self.target, "reason": "owner"}}
+        member, scope, moved = self.select(prior, select=lambda *_, **__: owner)
+        self.assertTrue(moved)
+        self.assertEqual(scope, self.module.account_scope("base-scope", self.target))
+        self.assertEqual(self.events, ["stop", ("hand_off", self.origin["email"], self.target["email"], self.native)])
+        self.events.clear()
+        self.console.working = lambda: True
+        member, _, moved = self.select(prior, select=lambda *_, **__: owner)
+        self.assertEqual((member["reason"], moved, self.events), ("console_writer_busy", False, []))
+
     def test_pinned_slot_reattests_scope_when_handoff_committed_but_start_failed(self):
         prior = {"sessionId": self.native, "scope": "retained-origin"}
         member, scope, moved = self.select(prior, select=lambda *_, **__: self.target, proved_handoff=True)
@@ -5116,6 +5145,145 @@ class ConsoleEntrypointTest(unittest.TestCase):
         receipt = json.loads(result.stdout)
         self.assertEqual(receipt["schema"], "daimon-gateway.claude-workspace-settle/v1")
         self.assertFalse(receipt["settled"])
+
+# Claude Code 2.1.346's account-owner dialogs, with the literal texts captured
+# from a synthetic session (no real slot). The worker only recognises them.
+OWNER_SCREEN_HEAD = ("\n ▐▛███▜▌   Claude Code v2.1.346\n▝▜█████▛▘  Opus 5.5 · Claude Team\n"
+                     "  ▘▘ ▝▝    /fixture-ws\n\n❯ synthetic dialog test: first message\n\n"
+                     "● synthetic dialog test: answer\n\n" + "─" * 80 + "\n")
+OWNER_ACCOUNT = "ai001@example.invalid (AlterMundi)"
+OWNER_PROMPT = "─" * 40 + "\n❯ \n" + "─" * 40 + "\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+
+
+def owner_account_screen(account=OWNER_ACCOUNT, selected=0, title="This session belongs to another account"):
+    options = ["Exit Claude Code", "Change login", f"Copy to {account} and continue"]
+    lines = "\n".join(f"  {'❯' if index == selected else ' '} {label}" for index, label in enumerate(options))
+    return (OWNER_SCREEN_HEAD + f"  {title}\n\n"
+            f"  Started as    another account\n  Logged in as  {account}\n\n{lines}\n\n"
+            "  enter to confirm · esc to exit\n")
+
+
+def owner_confirm_screen(account=OWNER_ACCOUNT, selected=1):
+    options = ["Continue", "Go Back"]
+    lines = "\n".join(f"  {'❯' if index == selected else ' '} {label}" for index, label in enumerate(options))
+    return (OWNER_SCREEN_HEAD + f"  Copy this session to {account}?\n\n"
+            "  Continuing this conversation in a new account shares its history, including the files that "
+            "Claude read, with that account. Its organization's admins may be able to read it.\n\n"
+            f"{lines}\n\n  enter to confirm · esc to cancel\n")
+
+
+class ConsoleAccountOwnerDialog(unittest.TestCase):
+    """The worker recognises the account-owner dialog only to fail at once;
+    it never presses a key in it."""
+
+    def setUp(self):
+        self.module = load_console()
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix="owner-dialog-")))
+
+    def console(self, screens):
+        console = object.__new__(self.module.Console)
+        console.state = self.root / "state"
+        console.state.mkdir(exist_ok=True, mode=0o700)
+        self.keys, self.captures = [], 0
+        def screen():
+            self.captures += 1
+            return screens[min(self.captures, len(screens)) - 1]
+        console.screen, console.key = screen, self.keys.append
+        return console
+
+    def test_only_the_dialog_as_the_last_thing_on_screen_is_recognised(self):
+        dialog = self.module.owner_dialog
+        self.assertTrue(dialog(owner_account_screen()))
+        self.assertTrue(dialog(owner_account_screen(selected=2)))
+        self.assertTrue(dialog(owner_confirm_screen()))
+        self.assertFalse(dialog(OWNER_SCREEN_HEAD + OWNER_PROMPT))
+        # A conversation whose text holds the dialog verbatim at its end: the
+        # live prompt below it says it is history.
+        for quoted in (owner_account_screen(), owner_confirm_screen(0)):
+            self.assertFalse(dialog(quoted + OWNER_PROMPT), quoted)
+            self.assertFalse(dialog(quoted + "\n● Noted.\n\n" + OWNER_PROMPT))
+        # Quoted during a turn: Claude's status line follows it.
+        self.assertFalse(dialog(owner_account_screen() + "\n✻ Thinking… (esc to interrupt)\n"))
+        # Its words without its footer, or under another title, are not it.
+        self.assertFalse(dialog(OWNER_SCREEN_HEAD + "● This session belongs to another account\n"))
+        self.assertFalse(dialog(owner_account_screen(title="This session was started elsewhere")))
+        # Far above the end, the same title is not the dialog drawn last.
+        far = owner_account_screen().replace("enter to confirm · esc to exit\n", "") + "\n".join(
+            f"● line {n}" for n in range(12)) + "\n  enter to confirm · esc to exit\n"
+        self.assertFalse(dialog(far))
+
+    def test_the_start_fails_at_once_and_presses_nothing(self):
+        for screen in (owner_account_screen(), owner_confirm_screen()):
+            console = self.console([screen])
+            began = time.monotonic()
+            with self.assertRaises(self.module.OwnerDialog):
+                console.ready(timeout=60)
+            self.assertLess(time.monotonic() - began, 2)
+            self.assertEqual(self.keys, [])
+            self.assertEqual(self.captures, 2, "two consecutive captures")
+            self.assertEqual((console.state / "last-screen.txt").read_text(), screen)
+
+    def test_a_dialog_seen_in_one_capture_only_is_not_acted_on(self):
+        console = self.console([owner_account_screen(), OWNER_SCREEN_HEAD + OWNER_PROMPT])
+        self.assertIs(console.ready(timeout=10), True)
+        self.assertEqual(self.keys, [])
+
+    def test_a_turn_that_meets_the_dialog_fails_with_its_reason_not_the_start_wait(self):
+        harness = r"""import importlib.util, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state, config, screen = Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]).read_text()
+worker.cmw.account_verified = lambda *_: True
+worker.trust_workspace = lambda *_: None
+worker.launch_command = lambda *_: ["claude"]
+worker.session_code_mode = lambda *_: False
+worker.ensure_forwarder = lambda *_: None
+events, keys = [], []
+console = SimpleNamespace(state=state, screen=lambda: screen, key=keys.append, working=lambda: False,
+                          running_session=lambda: None, owned_server=lambda: True, server_alive=lambda: False,
+                          start=lambda *_: events.append("start"), stop=lambda: events.append("stop"),
+                          session_file=lambda: state / "native-session")
+console.ready = lambda **options: worker.Console.ready(console, **options)
+start_frame = worker.cmw.frame(3)
+coordinates = {key: start_frame[key] for key in ("schema", "inputId", "sessionId")}
+def outcome(value):
+    worker.cmw.send(coordinates, "outcome", outcome=value)
+worker.run_turn({"workspace": start_frame["workspace"], "subscriptionEmail": "ai001@example.invalid"},
+                "fixture-scope", config, {}, start_frame, coordinates, outcome, console, False, None)
+(state / "events.json").write_text(json.dumps({"events": events, "keys": keys}))
+"""
+        state, config, workspace = self.root / "state", self.root / "config", self.root / "workspace"
+        for path in (state, config, workspace):
+            path.mkdir(mode=0o700)
+        native = str(uuid4())
+        transcript = config / "projects" / re.sub(r"[^A-Za-z0-9-]", "-", str(workspace)) / f"{native}.jsonl"
+        transcript.parent.mkdir(parents=True, mode=0o700)
+        transcript.write_text(json.dumps({"type": "session-owner", "accountUuid": str(uuid4())}) + "\n")
+        screen = self.root / "screen.txt"
+        screen.write_text(owner_account_screen())
+        coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+        began = time.monotonic()
+        child = subprocess.Popen(["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), str(state), str(config),
+                                  str(screen)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        with child:
+            try:
+                send(child, dict(**coords, type="start", freshNativeSessionId=str(uuid4()), text="Fixture original",
+                                 humanOriginal=True, workspace=str(workspace),
+                                 resume={"sessionId": native, "scope": "a" * 64}))
+                frame = read(child)
+                self.assertEqual(child.wait(timeout=20), 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        self.assertLess(time.monotonic() - began, 15)
+        self.assertEqual(frame["outcome"], {"phase": "not_submitted", "reason": "console_account_owner_dialog"})
+        seen = json.loads((state / "events.json").read_text())
+        self.assertEqual((seen["events"], seen["keys"]), (["start", "stop"], []))
+        self.assertFalse((state / "native-session").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

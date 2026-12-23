@@ -5543,6 +5543,8 @@ impl Store {
                     // Held for capacity or a busy console; shown to the human.
                     | "claude_pinned_subscription_scope_unavailable"
                     | "claude_pinned_subscription_unavailable"
+                    // Held until the slot of the login that owns the session has room.
+                    | "claude_owner_subscription_unavailable"
                     // Held for an owner configuration fix; the session is kept.
                     | "claude_resume_scope_unproved"
                     | "claude_subscription_pool_unavailable"

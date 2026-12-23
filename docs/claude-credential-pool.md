@@ -303,6 +303,46 @@ new slot without a second transition.
 - a stale decision;
 - a pre-work refusal against an already accepted effect.
 
+## Account owner
+
+Claude Code 2.1.346 records which login started a session: a
+`session-owner` record (`accountUuid`, `organizationUuid`) in its
+transcript. An interactive console that resumes the session under another
+login stops at a dialog ("This session belongs to another account": Exit,
+Change login, Copy to … and continue). The pool never sends a console there.
+
+Before any rule chooses a slot for a resumed console session, the broker
+reads the transcript's latest `session-owner` record and the login each slot's
+profile names (`.claude.json` `oauthAccount.accountUuid`, never a credential
+file):
+
+| Owner | Selection |
+|---|---|
+| No record, the transcript read to its end (or no transcript) | Unchanged. |
+| A slot's login | The session runs on that slot. When it is pinned elsewhere, the offer is an `owner` move by the ordinary verified transfer (`hand_off`, `export_session`: the current copy is exported, a divergent copy on the owner's slot is set aside). |
+| A slot's login, slot limited, expired or logged out | `claude_owner_subscription_unavailable` with `resetsAt`: an ordinary quota wait. It never goes to another slot. |
+| Unknown: the transcript cannot be read, a `session-owner` record is damaged, or no slot matched and a slot's login cannot be read | The pin is kept and nothing moves (journal `owner_unknown`, at most hourly). Unknown is not absent. |
+| A login in no slot | `console_account_owner_dialog` at once (journal `owner_outside_pool`). The exit is `/new`, or adding that login to the pool. |
+
+This holds for every rule that picks a slot: owner continuations (one to
+another slot is set aside, journal `continuation_set_aside`), the pin, quota
+decisions and early (headroom) moves. `hand_off` checks the owner again at
+commit: a console move ends on the owner's slot or not at all
+(`claude_pool_decision_changed`). Agent SDK sessions (`sdk`) are not
+affected: they show no dialog.
+
+The console worker recognises the dialog only by its literal text, as the
+last thing on screen in two consecutive captures with no live prompt below
+it. It then fails the turn at once with `console_account_owner_dialog`, the
+screen kept in `last-screen.txt`, and never presses a key in it. The Topic
+failure alert names the exits.
+
+An owner continuation is refused (`claude_continuation_history_incomplete`)
+when the target copy lacks a user or assistant message (by uuid) of the copy
+the session runs on now. When a move ends on the slot Gateway last saw (a
+move Gateway never received), the worker reports no transition: from = to
+is not a move.
+
 ## Pool breaker
 
 A runaway session must never burn the whole pool seat by seat. The breaker
