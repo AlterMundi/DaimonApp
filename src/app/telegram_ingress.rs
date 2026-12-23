@@ -284,6 +284,7 @@ pub(super) async fn engine_flag_pass(app: &App) {
         deliver_flag_returns(app).await;
         answer_flag_obligations(app);
         super::session_requests::of_new_engine(app).await;
+        super::session_requests::answer_new_engine(app);
         if let Err(error) = app
             .shared
             .engine_flag
@@ -294,6 +295,9 @@ pub(super) async fn engine_flag_pass(app: &App) {
         deliver_obligation_events(app).await;
         // #1785: answers new-core conversations owe in the app.
         super::new_core::show_answers(app);
+        // #1922: the commands of the app no entry takes any more.
+        super::new_core::answer_closed_commands(app);
+        super::new_core::take_renames(app);
         Box::pin(routing::resend_through_doors(app)).await;
         release_stop_held_carries(app).await;
         // What this engine reserved and did not confirm (a crash between the
@@ -632,11 +636,40 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
     flag.admit(key, EntryPoint::Telegram, kind, &dedup, payload)
 }
 
-async fn run_journaled_update(app: &App, update: Update) {
+/// A topic born on the new engine has no session here, and DaimonApp and the
+/// Mini App show a conversation under its human's session (#1917). The first
+/// message of an allowed human makes the same inert anchor a request of that
+/// topic would (`new_engine_anchor`), bound to the sender: no turn, no
+/// message, no other state.
+fn anchor_handed_over(app: &App, update: &Update) -> anyhow::Result<()> {
+    let Some(message) = &update.message else {
+        return Ok(());
+    };
+    let Some(from) = message.from.as_ref().filter(|from| !from.is_bot) else {
+        return Ok(());
+    };
+    let key = SessionKey::new(message.chat.id, message.message_thread_id);
+    let shared = &app.shared;
+    if shared.store.get_session(key)?.is_some()
+        || !shared.store.get_user(from.id)?.is_some_and(|u| u.allowed)
+        || !shared.engine_flag.foreign(key)?
+    {
+        return Ok(());
+    }
+    shared
+        .store
+        .new_engine_anchor(key, from.id, &shared.session_defaults)
+}
+
+pub(super) async fn run_journaled_update(app: &App, update: Update) {
     let route = match engine_flag_route(app, &update) {
         Ok(route @ Route::Here(_)) => route,
         // In the ingress journal for the owning engine: not accepted here.
         Ok(Route::Journaled) => {
+            // Never holds the hand-over: the next message tries again.
+            if let Err(error) = anchor_handed_over(app, &update) {
+                tracing::error!("Could not create a handed-over topic's session: {error:#}");
+            }
             if let Err(error) = app.shared.store.mark_update_journaled(update.update_id) {
                 tracing::error!("Could not record a journaled Telegram update: {error:#}");
             }
@@ -1740,40 +1773,16 @@ pub(super) fn conversation_key(conversation: &str) -> Option<SessionKey> {
     })
 }
 
-/// A web control the other engine's web entry journaled, applied here as
-/// the human's own command in the conversation. True when settled (done,
-/// already done, or refused for good).
-async fn engine_flag_web_control(app: &App, item: &daimon_engine_flag::JournalEntry) -> bool {
-    let op = item.payload["op"].as_str().unwrap_or_default();
-    let objective = item.payload["objective"].as_str().unwrap_or_default();
-    let command = match op {
-        "stop" => "/stop".to_string(),
-        "set_goal" | "goal" if !objective.trim().is_empty() => format!("/goal {objective}"),
-        "pause_goal" | "pause" => "/goal pause".to_string(),
-        "resume_goal" => "/goal resume".to_string(),
-        other => {
-            tracing::error!(
-                seq = item.seq,
-                op = other,
-                "Journaled web control has no equivalent in this engine; refused (the human is told by the client's error)"
-            );
-            return true;
-        }
-    };
-    // The topic's human: the person whose command this is.
-    let Some((key, human)) = conversation_key(item.conversation.as_str())
-        .and_then(|key| Some((key, app.shared.store.session_creator(key).ok()?)))
-    else {
-        tracing::error!(
-            seq = item.seq,
-            "Journaled web control for an unknown conversation; refused"
-        );
-        return true;
-    };
-    // One update per journal item: taken once, so applied once.
-    let update_id = -1_000_000_000_i64 - i64::try_from(item.seq).unwrap_or(i64::MAX / 2);
-    // The topic's chat and sender as Telegram last gave them (its chat
-    // type included), with the command as the message text.
+/// A command the person gave in the app, as the update of the same command
+/// typed in the Topic: its chat and sender as Telegram last gave them, and a
+/// message id of its own (a continuity export tells originals apart by it).
+fn command_update(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    update_id: i64,
+    command: &str,
+) -> Result<Update> {
     let latest: serde_json::Value = app
         .shared
         .store
@@ -1792,15 +1801,107 @@ async fn engine_flag_web_control(app: &App, item: &daimon_engine_flag::JournalEn
     } else {
         serde_json::json!({"id": human, "is_bot": false, "first_name": "Human"})
     };
-    let update: Update = match serde_json::from_value(serde_json::json!({
+    Ok(serde_json::from_value(serde_json::json!({
         "update_id": update_id,
         "message": {
-            "message_id": 0, "message_thread_id": key.thread_id,
-            "from": from,
-            "chat": chat,
-            "text": command,
+            "message_id": update_id, "message_thread_id": key.thread_id,
+            "from": from, "chat": chat, "text": command,
         },
-    })) {
+    }))?)
+}
+
+/// The update a command given in the app under this id is: below the ids of
+/// the journal's controls, and of no Telegram update.
+pub(super) fn app_command_update(id: uuid::Uuid) -> i64 {
+    -2_000_000_000 - i64::try_from(id.as_u64_pair().0 >> 2).unwrap_or(i64::MAX / 4)
+}
+
+/// Runs, for a Topic of this engine selected in the app, a command its own
+/// Telegram handler has, once per `id`, and returns what the handler answers
+/// (in the app, not posted). `None`: it ran before.
+pub(super) async fn run_app_command(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    id: uuid::Uuid,
+    command: &str,
+) -> Result<Option<String>> {
+    let update_id = app_command_update(id);
+    let mut update = command_update(app, key, human, update_id, command)?;
+    update.direct_human_text = true;
+    if !app.shared.store.take_journaled_update(&update)? {
+        return Ok(None);
+    }
+    let (result, answers) = crate::telegram::answers_of(
+        HUMAN_UPDATE_ID.scope(update_id, Box::pin(app.process_update(update))),
+    )
+    .await;
+    app.shared
+        .store
+        .finish_update_dispatch(update_id, result.is_ok())?;
+    if let Err(error) = result {
+        tracing::error!("A command of the app failed: {error:#}");
+        return Ok(Some(format!(
+            "{command} did not finish: {error:#}. Look at /status before sending it again."
+        )));
+    }
+    Ok(Some(if answers.is_empty() {
+        format!("{command}: nothing was answered. Look at /status.")
+    } else {
+        answers.join("\n")
+    }))
+}
+
+/// A web control the other engine's web entry journaled, applied here as
+/// the human's own command in the conversation. True when settled (done,
+/// already done, or refused for good).
+async fn engine_flag_web_control(app: &App, item: &daimon_engine_flag::JournalEntry) -> bool {
+    let op = item.payload["op"].as_str().unwrap_or_default();
+    let objective = item.payload["objective"].as_str().unwrap_or_default();
+    let command = match op {
+        "stop" => "/stop".to_string(),
+        "set_goal" | "goal" if !objective.trim().is_empty() => format!("/goal {objective}"),
+        "pause_goal" | "pause" => "/goal pause".to_string(),
+        "resume_goal" => "/goal resume".to_string(),
+        // It interrupted a turn of the other engine, which has none here.
+        "interrupt" => return true,
+        // Never confirmed in silence: the person is told where they asked.
+        other => {
+            tracing::error!(
+                seq = item.seq,
+                op = other,
+                "Journaled web control has no equivalent in this engine; refused"
+            );
+            let what = item.payload["command"].as_str().unwrap_or(other);
+            let told = super::new_core::answer_in_app(
+                app,
+                item,
+                format!(
+                    "{what} was not applied: the conversation went back to the old engine, which does not have it. Nothing was changed."
+                ),
+            );
+            if let Err(error) = &told {
+                tracing::warn!(
+                    seq = item.seq,
+                    "Refused web control not answered yet: {error:#}"
+                );
+            }
+            return told.is_ok();
+        }
+    };
+    // The topic's human: the person whose command this is.
+    let Some((key, human)) = conversation_key(item.conversation.as_str())
+        .and_then(|key| Some((key, app.shared.store.session_creator(key).ok()?)))
+    else {
+        tracing::error!(
+            seq = item.seq,
+            "Journaled web control for an unknown conversation; refused"
+        );
+        return true;
+    };
+    // One update per journal item: taken once, so applied once.
+    let update_id = -1_000_000_000_i64 - i64::try_from(item.seq).unwrap_or(i64::MAX / 2);
+    let update = match command_update(app, key, human, update_id, &command) {
         Ok(update) => update,
         Err(error) => {
             tracing::error!(

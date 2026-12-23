@@ -25,7 +25,19 @@ use crate::ingress::{Item, item};
 use crate::{Config, core_config, media};
 
 /// Settings of this release that an earlier entry refuses.
-const NEW_SETTINGS: [&str; 2] = ["max_file_bytes", "incoming_max_bytes"];
+const NEW_SETTINGS: [&str; 10] = [
+    "max_file_bytes",
+    "incoming_max_bytes",
+    "adapters",
+    // The body's base context (#1871, #1873).
+    "body_orientation",
+    "doctrine",
+    "dmk_writer",
+    "display_name",
+    "embodiment_label",
+    "labels_registry",
+    "human_identity",
+];
 
 pub(crate) fn cli(args: &[String]) -> i32 {
     let Some(path) = args.first() else {
@@ -45,16 +57,23 @@ pub(crate) fn cli(args: &[String]) -> i32 {
     }
 }
 
+/// The settings of this release in a configuration, which an earlier entry
+/// refuses: each one a blocker.
+fn refused_settings(raw: &Value) -> Vec<String> {
+    NEW_SETTINGS
+        .iter()
+        .filter(|k| raw.get(**k).is_some())
+        .map(|key| format!("remove `{key}` from the configuration"))
+        .collect()
+}
+
 /// What keeps an earlier entry from taking over now.
 pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
     let body = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let raw: Value = serde_json::from_slice(&body).map_err(|e| format!("bad config: {e}"))?;
     let config: Config =
         serde_json::from_value(raw.clone()).map_err(|e| format!("bad config: {e}"))?;
-    let mut blockers = Vec::new();
-    for key in NEW_SETTINGS.iter().filter(|k| raw.get(**k).is_some()) {
-        blockers.push(format!("remove `{key}` from the configuration"));
-    }
+    let mut blockers = refused_settings(&raw);
     // Read in the order an item moves: journal, receipt, core. Before its
     // first receipt, only the journal ties a file (maybe already downloaded)
     // to its message: every media item that waits blocks, unless the core
@@ -69,7 +88,16 @@ pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
         }
     }
     let keys: Vec<String> = waiting.iter().map(|seq| format!("journal:{seq}")).collect();
-    let (kept, applied) = core_view(&config, &keys)?;
+    let (kept, applied, bound) = core_view(&config, &keys)?;
+    // An earlier entry runs one adapter, for `conversation.harness`: a
+    // conversation switched to another harness would have every worker
+    // refused there.
+    if let Some(bound) = bound.filter(|b| b != &config.conversation.harness) {
+        blockers.push(format!(
+            "the conversation is on harness {bound}, and an earlier entry serves only {}: switch it back first (`daimon-entry switch-harness`)",
+            config.conversation.harness
+        ));
+    }
     for (seq, applied) in waiting.iter().zip(applied) {
         let receipt = config.dir.join("media").join(format!("{seq}.json"));
         if !applied && !media::earlier_finished(&receipt) {
@@ -317,13 +345,17 @@ fn journal_media(config: &Config) -> Result<Vec<u64>, String> {
 /// The originals not settled that carry a kept file, and whether the core
 /// applied each of these journal items, read from a snapshot of the store. A log
 /// without its store is an error.
-fn core_view(config: &Config, keys: &[String]) -> Result<(Vec<String>, Vec<bool>), String> {
+/// What the core holds: originals with a kept file, whether each journal key
+/// was applied, and the conversation's bound harness.
+type CoreView = (Vec<String>, Vec<bool>, Option<String>);
+
+fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
     let store = config.dir.join("core.sqlite");
     if !there(&store)? {
         if there(&config.dir.join("core.sqlite-wal"))? {
             return Err(format!("{}: a log without its store", store.display()));
         }
-        return Ok((Vec::new(), vec![false; keys.len()]));
+        return Ok((Vec::new(), vec![false; keys.len()], None));
     }
     snapshot(&store, CORE, false, |copy| {
         let store = Store::open(copy).map_err(|e| e.to_string())?;
@@ -338,6 +370,17 @@ fn core_view(config: &Config, keys: &[String]) -> Result<(Vec<String>, Vec<bool>
         let applied = keys
             .iter()
             .map(|k| core.applied(k).map_err(|e| e.to_string()));
-        Ok((kept.collect(), applied.collect::<Result<_, _>>()?))
+        let home = daimon_core::ids::ConversationId::new(&config.conversation.id);
+        let bound = core
+            .observe()
+            .conversations
+            .into_iter()
+            .find(|c| c.id == home)
+            .and_then(|c| c.harness);
+        Ok((kept.collect(), applied.collect::<Result<_, _>>()?, bound))
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/rollback.rs"]
+mod tests;

@@ -61,11 +61,86 @@ pub struct Server {
 pub struct Offer {
     /// The controller first, then the owner's servers that can run now.
     pub servers: Vec<Server>,
+    /// Those the harness runs by its own very same definition
+    /// ([`Offer::leave_to_harness`]).
+    theirs: Vec<Server>,
+    /// The DMK recall bindings among them, accepted (custody checked against
+    /// the binding file): the server's name, its being and body.
+    bound: Vec<(String, String, String)>,
     harness: String,
     report: Vec<Value>,
+    /// What it was made for: the controller and the conversation.
+    made_for: (Vec<String>, ConversationId),
+}
+
+impl Offer {
+    /// The being and body of each accepted DMK recall binding it still
+    /// gives: one left out ([`Offer::leave_out`]) vouches for no label.
+    #[must_use]
+    pub fn bodies(&self) -> Vec<(String, String)> {
+        self.bound
+            .iter()
+            .map(|(_, being, body)| (being.clone(), body.clone()))
+            .collect()
+    }
+
+    /// It gives the attributed DMK write route: a `dmk_curate` server that
+    /// gives `dmk_remember`, accepted for this harness, also where the
+    /// harness runs it by its own definition.
+    pub fn curates(&self) -> bool {
+        self.servers.iter().chain(&self.theirs).any(|s| {
+            s.name.contains("dmk_curate")
+                && (s.tools.is_empty() || s.tools.iter().any(|t| t == "dmk_remember"))
+        })
+    }
+}
+
+/// A command line and the variables `/usr/bin/env` puts before it.
+fn command_line<'a>(line: &[&'a str]) -> (BTreeMap<&'a str, &'a str>, Vec<&'a str>) {
+    let mut env = BTreeMap::new();
+    let mut rest = line;
+    if let Some(("/usr/bin/env", mut after)) = line.split_first().map(|(c, a)| (*c, a)) {
+        while let Some((name, value)) = after.first().and_then(|a| a.split_once('=')) {
+            env.insert(name, value);
+            after = &after[1..];
+        }
+        // An option of `env` itself: not taken apart.
+        if after.first().is_some_and(|a| !a.starts_with('-')) {
+            rest = after;
+        } else {
+            env.clear();
+        }
+    }
+    (env, rest.to_vec())
 }
 
 impl Server {
+    /// Whether a stdio server a harness defines (`command`, `args`, `env`)
+    /// is this very one: the same program, arguments and variables, where the
+    /// owner's selection adds nothing the harness would not keep (a list of
+    /// tools, a secret by reference).
+    #[must_use]
+    pub fn is_the_same(&self, command: &str, args: &[&str], env: &BTreeMap<&str, &str>) -> bool {
+        let Transport::Stdio { args: launch, .. } = &self.transport else {
+            return false;
+        };
+        let Some(at) = launch.iter().position(|a| a == "--mcp-exec") else {
+            return false;
+        };
+        if !self.tools.is_empty() || launch[..at].iter().any(|a| a == "--env-file") {
+            return false;
+        }
+        let ours: Vec<&str> = launch[at + 1..].iter().map(String::as_str).collect();
+        let theirs: Vec<&str> = std::iter::once(command)
+            .chain(args.iter().copied())
+            .collect();
+        let (mut variables, line) = command_line(&theirs);
+        for (name, value) in env {
+            variables.entry(name).or_insert(value);
+        }
+        command_line(&ours) == (variables, line)
+    }
+
     /// What it takes of an argument that gives all servers: its entry in the
     /// configuration, as JSON, and its name in the approvals.
     fn size(&self) -> usize {
@@ -85,9 +160,20 @@ impl Offer {
         &self.servers[1..]
     }
 
+    /// Leaves a server to the harness, whose own configuration defines the
+    /// very same one: it is not given again, and the report says whose it is.
+    pub fn leave_to_harness(&mut self, name: &str) {
+        let left = self.servers.iter().position(|s| s.name == name);
+        self.theirs.extend(left.map(|at| self.servers.remove(at)));
+        for entry in self.report.iter_mut().filter(|e| e["name"] == name) {
+            entry["provided_by"] = json!("harness");
+        }
+    }
+
     /// Takes out a server this harness cannot run as selected.
     pub fn leave_out(&mut self, name: &str, reason: &str) {
         self.servers.retain(|s| s.name != name);
+        self.bound.retain(|(server, _, _)| server != name);
         for entry in self.report.iter_mut().filter(|e| e["name"] == name) {
             *entry = json!({ "name": name, "state": "left_out", "reason": reason });
         }
@@ -182,6 +268,16 @@ pub(crate) fn endpoint(url: &str) -> bool {
 }
 
 impl Servers {
+    /// The first server of the list whose name has `part` and that gives the
+    /// tool `tool` (all its tools, or that one).
+    pub fn giving(&self, part: &str, tool: &str) -> Option<String> {
+        let s = self.list.iter().find(|s| {
+            s.server.name.contains(part)
+                && (s.server.tools.is_empty() || s.server.tools.iter().any(|t| t == tool))
+        })?;
+        Some(s.server.name.clone())
+    }
+
     /// Reads the owner's list, a private file of this user. The error says
     /// what is wrong and where, never a value.
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -351,6 +447,28 @@ impl Kit {
         controller: &[String],
         conversation: &ConversationId,
     ) -> Offer {
+        // The offer an open prepared for this same start, once: the body
+        // block was told from it, so the harness starts with that result.
+        if let Ok(mut prepared) = self.prepared.lock()
+            && let Some(offer) = prepared.take_if(|o| {
+                o.harness == harness && o.made_for.0 == controller && &o.made_for.1 == conversation
+            })
+        {
+            return offer;
+        }
+        offer_for(&self.args, harness, controller, conversation)
+    }
+}
+
+/// The offer of the owner's servers for `harness` and `conversation`, from
+/// the adapter's configuration (`Kit::mcp_servers`).
+pub(crate) fn offer_for(
+    config: &crate::Args,
+    harness: &str,
+    controller: &[String],
+    conversation: &ConversationId,
+) -> Offer {
+    {
         let (helper, args) = controller
             .split_first()
             .map(|(c, a)| (c.clone(), a.to_vec()))
@@ -364,18 +482,21 @@ impl Kit {
                 },
                 tools: Vec::new(),
             }],
+            theirs: Vec::new(),
+            bound: Vec::new(),
             harness: harness.into(),
             report: Vec::new(),
+            made_for: (controller.to_vec(), conversation.clone()),
         };
-        let home = self.args.env.iter().rev().find(|(k, _)| k == "HOME");
+        let home = config.env.iter().rev().find(|(k, _)| k == "HOME");
         let home = home.map(|(_, v)| v.as_str());
         // The list as it is now: what it no longer holds is not given, and
         // without a list that can be read nothing of the owner's is.
-        let (list, unread) = match self.args.servers.as_ref().map(|s| Servers::load(&s.path)) {
+        let (list, unread) = match config.servers.as_ref().map(|s| Servers::load(&s.path)) {
             None => (Vec::new(), None),
             Some(Ok(now)) => (now.list, None),
             Some(Err(e)) => {
-                let known = self.args.servers.clone().unwrap_or_default();
+                let known = config.servers.clone().unwrap_or_default();
                 (known.list, Some(e))
             }
         };
@@ -404,6 +525,18 @@ impl Kit {
             };
             offer.report.push(match ready {
                 Ok(Some(server)) => {
+                    if let Some(Custody::DmkRecall {
+                        being_ref,
+                        body_ref,
+                        ..
+                    }) = &s.custody
+                    {
+                        offer.bound.push((
+                            server.name.clone(),
+                            being_ref.clone(),
+                            body_ref.clone(),
+                        ));
+                    }
                     offer.servers.push(server);
                     json!({ "name": name, "state": "configured" })
                 }
@@ -412,6 +545,33 @@ impl Kit {
             });
         }
         offer
+    }
+}
+
+/// Whether an adapter wrote this file: a report names its harness (one of the
+/// plugins did not before #1892), which an owner's list cannot.
+fn is_report(path: &Path) -> bool {
+    let body = std::fs::read(path).ok();
+    let body: Option<Value> = body.and_then(|b| serde_json::from_slice(&b).ok());
+    body.is_some_and(|b| b["harness"].is_string() || b["plugins"].is_array())
+}
+
+impl Kit {
+    /// The harness could not start again: what it ran with before is not what
+    /// runs now. Only what an adapter wrote is removed.
+    pub(crate) fn withdraw_reports(&self) {
+        for name in [
+            REPORT,
+            crate::plugins::REPORT,
+            "skills.json",
+            "model.json",
+            "seat.json",
+        ] {
+            let path = self.args.state_dir.join(name);
+            if is_report(&path) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 
     /// The harness now runs with these servers: writes the report.
@@ -426,9 +586,18 @@ impl Kit {
         self.report(REPORT, &report);
     }
 
-    /// Writes a report of the running harness, whole or not at all.
-    pub(crate) fn report(&self, name: &str, report: &Value) {
+    /// Writes a report of the running harness, whole or not at all, under the
+    /// name the entry started this adapter for.
+    pub fn report(&self, name: &str, report: &Value) {
+        let mut report = report.clone();
+        if let Some(harness) = &self.args.harness {
+            report["harness"] = json!(harness);
+        }
         let path = self.args.state_dir.join(name);
+        if path.symlink_metadata().is_ok() && !is_report(&path) {
+            eprintln!("{name}: what is there is not a report of an adapter: left as it is");
+            return;
+        }
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         if let Err(e) =
             std::fs::write(&tmp, report.to_string()).and_then(|()| std::fs::rename(&tmp, &path))

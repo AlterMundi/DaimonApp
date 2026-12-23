@@ -23,14 +23,15 @@ use daimon_core::{Core, CoreConfig, Effect, Store};
 pub struct Sim {
     pub core: Core,
     pub now: u64,
-    /// The clock stands still: every event in the same millisecond, as the
-    /// real clock's resolution allows (#1846 r4).
-    pub frozen: bool,
     pub sent: Vec<(SessionId, Request)>,
     pub ended: Vec<SessionId>,
+    /// The number of the last Stop each worker was asked for.
+    pub halts: BTreeMap<SessionId, u64>,
     pub started: Vec<(SessionId, HarnessName)>,
     /// The seed of every `open` the worker took, in order.
     pub seeds: Vec<(SessionId, Option<String>)>,
+    /// The native session every `open` the worker took asked to resume.
+    pub resumed: Vec<(SessionId, Option<String>)>,
     pub caps: BTreeMap<SessionId, Capabilities>,
     pub default_caps: Capabilities,
     pub version: String,
@@ -88,11 +89,12 @@ impl Sim {
         let mut sim = Self {
             core,
             now: 1_000,
-            frozen: false,
             sent: Vec::new(),
             ended: Vec::new(),
+            halts: BTreeMap::new(),
             started: Vec::new(),
             seeds: Vec::new(),
+            resumed: Vec::new(),
             caps: BTreeMap::new(),
             default_caps: caps,
             version: "v1".into(),
@@ -109,11 +111,12 @@ impl Sim {
         let mut sim = Self {
             core,
             now,
-            frozen: false,
             sent: Vec::new(),
             ended: Vec::new(),
+            halts: BTreeMap::new(),
             started: Vec::new(),
             seeds: Vec::new(),
+            resumed: Vec::new(),
             caps: BTreeMap::new(),
             default_caps: caps,
             version: "v1".into(),
@@ -127,14 +130,19 @@ impl Sim {
     }
 
     pub fn t(&mut self) -> Timestamp {
-        if !self.frozen {
-            self.now += 10;
-        }
+        self.listens(10);
         Timestamp(self.now)
     }
 
-    pub fn advance(&mut self, ms: u64) {
+    /// Time goes by, and the core is told that its host listened meanwhile.
+    fn listens(&mut self, ms: u64) {
         self.now += ms;
+        self.core
+            .host_listened(std::time::Duration::from_millis(ms));
+    }
+
+    pub fn advance(&mut self, ms: u64) {
+        self.listens(ms);
         self.core.tick(Timestamp(self.now)).unwrap();
         self.drain();
     }
@@ -143,7 +151,12 @@ impl Sim {
         for e in self.core.take_effects() {
             match e {
                 Effect::Start { session, harness } => self.started.push((session, harness)),
-                Effect::Send { session, request } => self.sent.push((session, request)),
+                Effect::Send { session, request } => {
+                    if let Request::Halt { order, on: true } = request {
+                        self.halts.insert(session.clone(), order);
+                    }
+                    self.sent.push((session, request));
+                }
                 Effect::End { session, .. } => self.ended.push(session),
                 Effect::Watch {
                     conversation,
@@ -185,7 +198,7 @@ impl Sim {
         let t = self.t();
         let sid = self
             .core
-            .select_harness(t, &c(id), HarnessName::new(harness), human(), None)
+            .select_harness(t, &c(id), HarnessName::new(harness), Some(human()), None)
             .unwrap();
         self.drain();
         self.boot(&sid);
@@ -194,14 +207,6 @@ impl Sim {
 
     /// The worker of a session announces itself and opens.
     pub fn boot(&mut self, sid: &SessionId) {
-        if self.announce(sid) {
-            self.opened(sid);
-        }
-    }
-
-    /// The worker of a session announces itself; true when the core asked
-    /// it to open.
-    pub fn announce(&mut self, sid: &SessionId) -> bool {
         let caps = self
             .caps
             .get(sid)
@@ -226,21 +231,18 @@ impl Sim {
                 },
             },
         );
-        self.take_open(sid)
-    }
-
-    /// The worker of a session reports it open.
-    pub fn opened(&mut self, sid: &SessionId) {
-        self.event(
-            sid,
-            AdapterEvent::Opened {
-                native_session: format!("native-{sid}"),
-                identity: IdentityCheck::Attestation {
-                    identity: "b@e".into(),
+        if self.take_open(sid) {
+            self.event(
+                sid,
+                AdapterEvent::Opened {
+                    native_session: format!("native-{sid}"),
+                    identity: IdentityCheck::Attestation {
+                        identity: "b@e".into(),
+                    },
+                    recovered: Vec::new(),
                 },
-                recovered: Vec::new(),
-            },
-        );
+            );
+        }
     }
 
     pub fn take_open(&mut self, sid: &SessionId) -> bool {
@@ -248,10 +250,19 @@ impl Sim {
             .sent
             .iter()
             .position(|(s, r)| s == sid && matches!(r, Request::Open { .. }));
-        let Some((_, Request::Open { seed, .. })) = pos.map(|p| self.sent.remove(p)) else {
+        let Some((
+            _,
+            Request::Open {
+                seed,
+                native_session,
+                ..
+            },
+        )) = pos.map(|p| self.sent.remove(p))
+        else {
             return false;
         };
         self.seeds.push((sid.clone(), seed));
+        self.resumed.push((sid.clone(), native_session));
         true
     }
 
@@ -447,6 +458,28 @@ impl Sim {
             Request::Prepare { turn, inputs, .. } => Some((turn, inputs)),
             _ => None,
         }
+    }
+
+    /// The core's own continuation of the goal, when it started one (a goal
+    /// made eligible on an idle conversation goes on at once): prepared and
+    /// committed; its turn.
+    #[allow(dead_code)]
+    pub fn take_core_continuation(&mut self, sid: &SessionId) -> Option<TurnId> {
+        let pos = self.sent.iter().position(|(s, r)| {
+            s == sid
+                && matches!(r, Request::Prepare { inputs, .. }
+                    if inputs.iter().any(|i| i.author == "core"))
+        })?;
+        let Request::Prepare { turn, .. } = self.sent.remove(pos).1 else {
+            return None;
+        };
+        self.event(sid, AdapterEvent::Prepared { turn: turn.clone() });
+        let committed = self.take_request(
+            sid,
+            |r| matches!(r, Request::Commit { turn: t } if *t == turn),
+        );
+        assert!(committed.is_some(), "commit after prepared");
+        Some(turn)
     }
 
     pub fn take_request(

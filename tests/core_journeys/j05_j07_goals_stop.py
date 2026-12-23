@@ -76,10 +76,13 @@ def combined_sequence_stop_hook_form():
 def stop_one_conversation():
     e = Entry(ENTRY, ADAPTER)
     try:
-        e.bot.send(*TOPIC, '/goal Keep working')
         u1, _ = e.bot.send(*TOPIC, 'Long work [fixture:hold]')
         u2, _ = e.bot.send(*OTHER, 'Other work [fixture:slow=1500]')
         e.wait('both running', lambda o: len([t for t in o['turns'] if t['state'] == 'running']) == 2)
+        # Set while a turn runs (set on an idle conversation it would start
+        # at once), so the Stop pauses an active goal.
+        e.bot.send(*TOPIC, '/goal Keep working')
+        e.wait('goal set', lambda o: (goal(o, 'topic') or {}).get('objective') == 'Keep working')
         e.bot.send(*TOPIC, '/stop')
         obs = e.wait_outcome(lambda o: e.telegram_original(o, u1), 'interrupted')
         e.wait('stop visible', lambda o: any(m['text'].startswith('Stopped') for m in e.bot.messages(*TOPIC)))
@@ -98,7 +101,8 @@ def stop_one_conversation():
         assert e.received(e.telegram_original(obs, u1)['id']) == 1, 'the interrupted original was replayed'
         e.bot.send(*TOPIC, '/resume')
         obs = e.wait_outcome(lambda o: e.telegram_original(o, held), 'settled')
-        assert goal(obs, 'topic')['status'] == 'paused', 'resume of the conversation resumed the goal'
+        # The Resume resumes the goal its Stop paused (#1881).
+        assert goal(obs, 'topic')['status'] == 'active', 'the goal the Stop paused stayed paused'
         check_j1_invariants(e, obs)
     finally:
         e.close()
@@ -159,7 +163,8 @@ def stop_confirmed_late():
     """Review M2-2: an adapter slow to confirm the interrupt; the human sees
     "Stopping" at once and "Stopped" only after the confirmation. A resume
     before that is refused, and says so wherever it was asked."""
-    e = Entry(ENTRY, ADAPTER)
+    # The adapter confirms within the grace: its worker is not ended for it.
+    e = Entry(ENTRY, ADAPTER, core={'turn_deadline_ms': 20000, 'interrupt_grace_ms': 8000, 'retry_backoff_ms': 400})
     try:
         u1, _ = e.bot.send(*TOPIC, 'Long work [fixture:hold,slow_interrupt=3000]')
         e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']))
@@ -170,7 +175,7 @@ def stop_confirmed_late():
         e.bot.send(*TOPIC, '/resume')
         e.wait('the refusal visible', lambda o: any(m['text'].startswith('Not resumed: the current turn') for m in e.bot.messages(*TOPIC)))
         obs = e.observe()
-        assert stop_state(obs, 'topic') == 'stopping'
+        assert stop_state(obs, 'topic') == 'stopping', [m['text'] for m in e.bot.messages(*TOPIC)]
         assert not any(m['text'].startswith('Stopped') for m in e.bot.messages(*TOPIC)), 'stopped before confirmation'
         u2, _ = e.bot.send(*OTHER, 'Meanwhile')
         e.wait_outcome(lambda o: e.telegram_original(o, u2), 'settled')

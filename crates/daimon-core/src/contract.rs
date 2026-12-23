@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attachment, ConsultScope, EarlyStop, GoalStatus, InputKind, Spend, TurnResult, Visibility,
+    Attachment, ConsultScope, EarlyStop, GoalStatus, InputKind, ReportState, Spend, TurnResult,
+    Visibility,
 };
 
 /// A semantic version of the contract.
@@ -28,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 13,
+    minor: 15,
 };
 
 impl ContractVersion {
@@ -102,6 +103,44 @@ pub struct Capabilities {
     /// [`DURING_TURN`].
     #[serde(default)]
     pub interrupt_at_rest: bool,
+    /// The adapter knows everything its harness runs, also a turn that nobody
+    /// gave it (work in the background woke it, a subagent goes on), stops it
+    /// and says when no turn runs (1.15, [`Request::Halt`]). Without it a
+    /// Stop answers only for the turns the core gave, and says so.
+    #[serde(default)]
+    pub halt: bool,
+    /// The adapter reports the harness's own background work (tasks,
+    /// subagents) and its end ([`AdapterEvent::Background`], 1.14). Absent:
+    /// it does not, and the session is told so when it registers a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<BackgroundSupport>,
+}
+
+/// What an adapter reports of the harness's own background work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BackgroundSupport {
+    /// The harness reopens its native session when a task ends, so the model
+    /// hears of it by itself. Otherwise only the core tells it.
+    pub wakes: bool,
+}
+
+/// How one task of the harness ended, as the harness said it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct TaskEnded {
+    /// The task, as it was described among the pending ones.
+    pub task: String,
+    /// Its id, as among the pending ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Its status, in the harness's word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Its exit code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Where its output is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// Returned by the adapter when it starts, versioned.
@@ -138,6 +177,156 @@ pub struct AdapterConfig {
     /// this text. Absent: the name is all there is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing_identity: Option<String>,
+    /// What the entry knows of the body the session serves, for the base
+    /// context the adapter gives the harness after the standing identity.
+    /// Absent: the adapter gives the standing identity alone, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_context: Option<BaseContext>,
+}
+
+/// What the entry tells the adapter of the body a session serves, beside
+/// what the adapter knows itself (its harness, model and workspace and the
+/// conversation it opens). The adapter composes from it a short block after
+/// the standing identity, on open and on resume.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct BaseContext {
+    /// The engine that serves the conversation, as the harness is told it.
+    pub engine: String,
+    /// The conversation's title, where it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_name: Option<String>,
+    /// The owner's DMK writer (a wrapper of `memoryctl.py`), where one is
+    /// configured. Kept for compatibility: the harness is never told a
+    /// wrapper; its DMK line follows the attributed write route
+    /// (`dmk_curate`) the adapter is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dmk_writer: Option<String>,
+    /// Who the human paired with this daimon is: one person, whom each
+    /// client of the gateway knows by an identifier of its own (the owner's
+    /// file, else the entry's own paired identifier). Absent: nobody is
+    /// told apart as the paired human.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human: Option<Box<PairedHuman>>,
+    /// The owner-configured display name of this body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// The embodiment label of each harness's body (daimon-matrix
+    /// `embodiment-labels.md`), by the harness's name: `<being>.<harness>@<host>`,
+    /// derived by the entry from the owner's labels registry through the
+    /// being of the body's DMK binding, its `body_ref` host and the harness.
+    /// The adapter tells the one of the harness it runs, so the label follows
+    /// a harness switch, and only once it accepted that same DMK binding
+    /// (being and body) for the session; a harness without one, or whose
+    /// binding the adapter refuses, has none. Presentation and authorship,
+    /// never identity or authority.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, BodyLabel>,
+}
+
+/// A body's embodiment label and the DMK binding it was derived from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BodyLabel {
+    /// `<being>.<harness>@<host>`.
+    pub label: String,
+    /// The binding's being.
+    pub being_ref: String,
+    /// The binding's body.
+    pub body_ref: String,
+}
+
+/// The parts of an embodiment label as an owner once wrote them in an entry's
+/// configuration (`embodiment_label`). No longer a name source: the labels
+/// registry is the one; an entry only checks these against what it derives.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EmbodimentLabel {
+    /// The being's registry name (`compaii`).
+    pub being: String,
+    /// The host (`itaca`).
+    pub host: String,
+    /// How an adapter's harness is written in the label where its own name
+    /// does not read as the harness (`{"adapter name": "label name"}`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub harnesses: std::collections::BTreeMap<String, String>,
+}
+
+impl EmbodimentLabel {
+    /// The label these parts make for the body running `harness`.
+    #[must_use]
+    pub fn of(&self, harness: &str) -> String {
+        let harness = self.harnesses.get(harness).map_or(harness, String::as_str);
+        format!("{}.{harness}@{}", self.being, self.host)
+    }
+}
+
+/// The human paired with a daimon, as its owner describes them: a name and
+/// the identifier each client knows them by.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PairedHuman {
+    /// How the harness names them. Absent: the owner named nobody, and
+    /// they are only "your paired human".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Each client's identifier of them.
+    pub identifiers: Vec<ClientIdentifier>,
+}
+
+/// One client's identifier of a person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClientIdentifier {
+    /// The client (`telegram`, `web`, `matrix`, ...: a surface's name).
+    pub client: String,
+    /// Its identifier of the person.
+    pub id: String,
+}
+
+impl PairedHuman {
+    /// Who wrote through `client` as `id`: this person, or somebody else.
+    pub fn resolve(&self, client: &str, id: &str) -> Box<Speaker> {
+        let paired = self
+            .identifiers
+            .iter()
+            .any(|c| c.client == client && c.id == id);
+        Box::new(Speaker {
+            client: client.into(),
+            identifier: id.into(),
+            paired,
+            member: false,
+            evidence: None,
+            name: self.name.clone().filter(|_| paired),
+        })
+    }
+}
+
+/// Who wrote a person's original, resolved by the core against the
+/// description of the paired human: the client it came through, that
+/// client's identifier, whether that identifier is the paired human's, and
+/// their name where it is and the owner named them (never guessed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Speaker {
+    /// The client (surface) it came through.
+    pub client: String,
+    /// That client's identifier of the writer, as the gateway authenticated
+    /// it; empty where the door recorded nobody (a member of the tribe).
+    pub identifier: String,
+    /// An unnamed member of the tribe wrote it (a Tribu mention): who is not
+    /// recorded, and it is never the paired human.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member: bool,
+    /// The identifier is one of the paired human's.
+    pub paired: bool,
+    /// What the door said of the author: carried (authenticated by the
+    /// gateway) or presumed (written by default). Absent: not recorded, and
+    /// so never said to be authenticated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<crate::model::AuthorEvidence>,
+    /// The paired human's name; absent where the identifier is not theirs
+    /// or the owner named nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// One original as handed to the harness.
@@ -156,6 +345,10 @@ pub struct TurnInput {
     /// Where a person wrote it (1.10, #1611). Absent: no person did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<crate::model::Surface>,
+    /// Who that person is, where the owner described the paired human
+    /// ([`BaseContext::human`]). Absent: not described, or no person wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<Box<Speaker>>,
     /// Input kind.
     pub kind: InputKind,
     /// Text.
@@ -254,6 +447,12 @@ pub enum ControllerOp {
     },
     /// Clear (complete) the session's goal.
     GoalClear,
+    /// Pause the session's goal: no continuation runs until it is resumed
+    /// (by the session itself or the human).
+    GoalPause,
+    /// Resume the session's goal: a paused, waiting or braked goal goes on,
+    /// and the core continues it once the conversation may run.
+    GoalResume,
     /// Read the goal.
     GoalGet,
     /// Park the active goal as waiting until a deterministic wake: no
@@ -281,6 +480,33 @@ pub enum ControllerOp {
         scope: ConsultScope,
         /// Agreed visibility.
         visibility: Visibility,
+    },
+    /// Register external work the session started (a CLI worker, a build, a
+    /// job): a commission to a worker of its own. Its end comes back as a
+    /// result, with a goal or without one, also after a restart.
+    Worker {
+        /// Its name, as shown.
+        label: String,
+        /// What marks its end.
+        on: WaitCondition,
+        /// When it is looked at first if it has not ended (milliseconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_ms: Option<u64>,
+        /// How often its mark is checked (milliseconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        every_ms: Option<u64>,
+    },
+    /// Say where a commission stands: one this conversation serves (whoever
+    /// asked is told), or one it asked for or started (it is settled).
+    Report {
+        /// Its id, as the core named it. Empty: the one the turn serves.
+        #[serde(default)]
+        commission: String,
+        /// Where it stands. Only `done` and `declined` close it.
+        state: ReportState,
+        /// In words: the result, what is missing, or why not.
+        #[serde(default)]
+        text: String,
     },
     /// Create a topic on this conversation's surface, owned by this core from
     /// its first moment (#1778). No human original is needed; the result
@@ -317,6 +543,16 @@ pub enum WaitCondition {
         /// Path.
         path: String,
     },
+    /// Any of several conditions (of the ones above, not a message).
+    Any {
+        /// The conditions.
+        of: Vec<WaitCondition>,
+    },
+    /// All of several conditions, each at its own moment.
+    All {
+        /// The conditions.
+        of: Vec<WaitCondition>,
+    },
 }
 
 /// Reply to a controller call.
@@ -332,6 +568,9 @@ pub enum ControllerReply {
         /// A topic creation the call requested (#1778).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         topic: Option<crate::ids::TopicCreationId>,
+        /// What the session needs to know about it, in words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Refused, with a typed reason.
     Refused {
@@ -376,6 +615,9 @@ pub enum ControllerRefusal {
     /// longer current: the goal was replaced or cleared while the turn ran.
     /// Nothing was changed (review of #1798, round 4).
     GoalChanged,
+    /// No commission of this conversation, asked or served, has that id; or
+    /// the turn serves none, or several, and the call names none.
+    NoCommission,
 }
 
 /// How the harness answered a steer.
@@ -514,6 +756,17 @@ pub enum Request {
     InterruptAtRest {
         /// Turn.
         turn: TurnId,
+    },
+    /// Contract 1.15, where `halt` is declared: a person stopped the
+    /// conversation. Stop whatever turn the harness runs, whoever opened it,
+    /// and let none that it opens by itself go on, until `on` is false.
+    /// Answered by [`AdapterEvent::Halted`].
+    Halt {
+        /// The Stop this is of. Each Stop has another number for as long as
+        /// the worker lives, and the same one lets go of it.
+        order: u64,
+        /// False: the person resumed it.
+        on: bool,
     },
     /// Mirror the core goal.
     GoalSync {
@@ -685,6 +938,25 @@ pub enum AdapterEvent {
         /// Attempt.
         attempt: AttemptId,
     },
+    /// Answer to [`Request::Halt`] (1.15), again each time it changes until
+    /// the halt is over: with `runs`, a turn that the core did not give, or a
+    /// subagent, is at work and was asked to stop. Without it, every kind of
+    /// work is known to be over: evidence of the harness now, never an
+    /// assumption, and only for now. An adapter that cannot tell says so in
+    /// `runs`.
+    Halted {
+        /// The Stop it answers: one of an earlier Stop says nothing of the
+        /// one that holds now.
+        order: u64,
+        /// What still runs, in words for a person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runs: Option<String>,
+        /// Work without a model that goes on in the background (a command):
+        /// a Stop does not end it, and a turn that its end opens is told
+        /// (`runs`) and stopped. It ends with the worker.
+        #[serde(default)]
+        background: Vec<String>,
+    },
     /// The goal was mirrored.
     GoalSynced {
         /// Revision mirrored.
@@ -717,6 +989,13 @@ pub enum AdapterEvent {
         /// quiet console is not evidence.
         evidence: Option<String>,
     },
+    /// Where the harness keeps the native session's transcript, once it is
+    /// known and whenever it moves: a later session of the conversation names
+    /// it in its continuity seed, so that the archived history can be read.
+    Transcript {
+        /// Its path.
+        path: String,
+    },
     /// The harness is ready to continue its goal (for example from a stop
     /// hook); the core decides.
     ContinuationRequest {
@@ -732,12 +1011,18 @@ pub enum AdapterEvent {
     Background {
         /// The pending tasks, as the harness describes them.
         tasks: Vec<String>,
-        /// The native session works outside any turn now (woken by its
-        /// background work, from its first text or tool to its result), so
-        /// what that work found is still being brought back (#1846).
-        /// Optional: an adapter that cannot tell never sets it.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        outside: bool,
+        /// The id of each of `tasks`, in the same order (1.14): two tasks may
+        /// be described alike. Empty where the harness gives none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ids: Vec<String>,
+        /// Those that ended since the last report, where the harness says
+        /// how (1.14).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ended: Vec<TaskEnded>,
+        /// The ids of those whose end the harness itself told the model, in a
+        /// native turn that then completed (1.14). The core tells the others.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        told: Vec<String>,
     },
     /// The harness compacted the native session's context by itself: earlier
     /// messages are now its own summary (1.13, #1802). The core gives the

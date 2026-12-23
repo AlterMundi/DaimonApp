@@ -69,6 +69,11 @@ pub(crate) fn cause_words(cause: &str, spanish: bool) -> Option<&'static str> {
             "la consola de Claude quedó esperando una confirmación",
             "the Claude console was waiting for a confirmation",
         )
+    } else if has(&["_after_quota"]) {
+        (
+            "la sesión siguió trabajando por su cuenta después del límite de uso",
+            "the session went on working by itself after the usage limit",
+        )
     } else if has(&[
         "quota",
         "usage limit",
@@ -106,6 +111,16 @@ pub(crate) fn cause_words(cause: &str, spanish: bool) -> Option<&'static str> {
         (
             "falló el acceso a la cuenta",
             "the account could not sign in",
+        )
+    } else if has(&["console_exited"]) {
+        (
+            "la consola de Claude se cerró mientras trabajaba",
+            "the Claude console closed while it was working",
+        )
+    } else if has(&["start_failed"]) {
+        (
+            "la consola de Claude no pudo arrancar",
+            "the Claude console could not start",
         )
     } else {
         return None;
@@ -1070,6 +1085,10 @@ mod tests {
             cause_words("topic_native_session_unavailable", true),
             Some("la sesión no estaba disponible")
         );
+        assert_eq!(
+            cause_words("not_submitted console_unit_start_failed", false),
+            Some("the Claude console could not start")
+        );
         assert_eq!(cause_words("unclassified", true), None);
         assert_eq!(cause_words("routed worker outcome unavailable", true), None);
         assert_eq!(cause_words("permission denied", true), None);
@@ -1452,7 +1471,15 @@ mod tests {
                 "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,completed_at) VALUES(?1,100,'round',?2,?3,?3)",
                 params![session_id, status, text],
             )?;
-            s.turn_failure_guard_prepare(100, Some(&alerts), at)?;
+            s.turn_failure_guard_prepare(
+                100,
+                Some(&alerts),
+                at,
+                &crate::store::NoticeVoice {
+                    spanish: true,
+                    general: None,
+                },
+            )?;
             Ok(())
         };
         let alert_incidents = |s: &Store| -> Result<(i64, i64)> {
@@ -1540,7 +1567,7 @@ mod tests {
                 "turn_failure_notice"
             );
             assert_eq!(
-                store.original_delivery_status(&original.id, 100)?["supervision"]["status"],
+                store.original_delivery_status(&original.id, 100, None)?["supervision"]["status"],
                 "turn_failure_notice"
             );
         }

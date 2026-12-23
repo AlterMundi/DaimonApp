@@ -12,13 +12,14 @@ use crate::contract::{
 use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{
-    AttemptId, ConsultationId, ConversationId, DeliveryId, OriginalId, SessionId, Timestamp, TurnId,
+    AttemptId, ConsultationId, ConversationId, DeliveryId, Listened, OriginalId, SessionId,
+    Timestamp, TurnId,
 };
 use crate::model::{
-    AttemptState, AttemptVia, Audience, Author, ConsultationState, Delivery, DeliveryKind,
-    DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
-    InterruptReason, ObligationState, Original, Phase, Receipts, RefusalReason, ResultPart,
-    ReturnAddress, SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
+    AttemptState, AttemptVia, Audience, CommissionState, ConsultationState, Delivery, DeliveryKind,
+    DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InterruptCause, InterruptReason,
+    ObligationState, Original, Phase, RefusalReason, ResultPart, ReturnAddress, SessionState,
+    Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 
 /// What a return appends to the consulted answer: the human's corrections
@@ -54,10 +55,26 @@ impl Core {
     /// The host tried to end a session's worker, and did not see that this
     /// process and all it started have ended. [`Core::on_adapter_exit`] says
     /// when it did.
-    pub fn on_adapter_unended(&mut self, now: Timestamp, session: &SessionId, process: u32) {
-        if let Some(link) = self.links.get_mut(session) {
-            link.unended = Some((process, now));
+    /// Also for a worker that never sent its descriptor: what may still run
+    /// is accounted for until its end is observed (#1870 review).
+    pub fn on_adapter_unended(&mut self, session: &SessionId, process: u32) {
+        self.links.entry(session.clone()).or_default().unended = Some((process, self.listened));
+    }
+
+    /// The end of a worker nobody was to be told of (it was ended for a
+    /// handover) is seen after all: the session has no worker any more. True
+    /// when one is wanted since ([`Core::release_handover`]), and the host then
+    /// says so by [`Core::on_adapter_exit`].
+    pub fn on_adapter_end_seen(&mut self, session: &SessionId, process: u32) -> bool {
+        let ended = |l: &&super::Link| l.unended.is_some_and(|(p, _)| p == process);
+        let Some(link) = self.links.get(session).filter(ended) else {
+            return false;
+        };
+        let wanted = link.ending.is_some();
+        if !wanted {
+            self.links.remove(session);
         }
+        wanted
     }
 
     #[allow(clippy::too_many_lines)]
@@ -96,7 +113,15 @@ impl Core {
                 let mut s = session;
                 s.native_session = Some(native_session);
                 s.identity = Some(format!("{kind}:{reported}"));
-                if s.state == SessionState::Opening {
+                // A worker that said why it did not open may wait for that to
+                // end, and open then.
+                if matches!(
+                    s.state,
+                    SessionState::Opening
+                        | SessionState::Fenced {
+                            reason: FenceReason::OpenFailed { .. }
+                        }
+                ) {
                     s.state = SessionState::Open;
                 }
                 let relocating = s.relocating_to.clone();
@@ -214,6 +239,13 @@ impl Core {
                 }
             }
             AdapterEvent::Probed { result } => self.on_probed(sid, &result),
+            AdapterEvent::Transcript { path } => {
+                let mut s = session;
+                if s.transcript.as_deref() != Some(path.as_str()) {
+                    s.transcript = Some(path);
+                    self.put_session(s);
+                }
+            }
             AdapterEvent::WriterYielded { handover, evidence } => {
                 let now = self.now;
                 if let Some(link) = self.links.get_mut(sid) {
@@ -223,9 +255,17 @@ impl Core {
             AdapterEvent::ExternalOriginal { id, label, text } => {
                 self.external_original(sid, id, label, text);
             }
-            AdapterEvent::Background { tasks, outside } => {
-                self.on_background(sid, tasks, outside);
-            }
+            AdapterEvent::Halted {
+                order,
+                runs,
+                background,
+            } => self.on_halted(sid, order, runs, background),
+            AdapterEvent::Background {
+                tasks,
+                ids,
+                ended,
+                told,
+            } => self.on_background(sid, tasks, &ids, &ended, &told),
             AdapterEvent::Compacted { .. } => self.on_compacted(sid),
         }
     }
@@ -535,7 +575,7 @@ impl Core {
         if self.open_attempts(sid).is_empty()
             && let Some(link) = self.links.get_mut(sid)
         {
-            link.steers_due = None;
+            link.steers_since = None;
         }
         let Some(mut o) = self.state.originals.get(&oid).cloned() else {
             return;
@@ -655,29 +695,19 @@ impl Core {
             result,
             at: self.now,
         };
-        self.put_turn(turn.clone());
-        // A turn that started after the background work ended and completed
-        // took what it found; one refused (busy, before work) did not.
-        let completed = matches!(
+        // A turn refused before any work leaves no stop hook to wait for:
+        // the refusal's backoff decides when the goal is tried again.
+        if !matches!(
             turn.state,
             TurnState::Finished {
-                result: TurnResult::Completed { .. },
+                result: TurnResult::RefusedBeforeWork { .. },
                 ..
             }
-        );
-        // "After" is event order, not time: a turn live when the list
-        // emptied began before it, whatever their timestamps (#1846 r5).
-        if let Some(link) = self.links.get_mut(&turn.session)
-            && completed
-            && link.report_due.is_some()
-            && link.report_before.as_ref() != Some(&turn.id)
-        {
-            link.report_due = None;
+        ) {
+            self.hook_window
+                .insert(turn.conversation.clone(), self.listened);
         }
-        // The end of a core turn proves nothing about native work outside
-        // any turn: only the adapter's own report ends that hold (its
-        // takeover on a read prompt or a continuation, or the native result;
-        // #1846 r4).
+        self.put_turn(turn.clone());
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
         };
@@ -758,6 +788,13 @@ impl Core {
                 }
                 let reset = *reset;
                 let mut told = Vec::new();
+                // A session that cannot serve may never do so again.
+                let way_out = match reason {
+                    RefusalReason::Unavailable => {
+                        " If this goes on, /renew opens a new session and sends it there at once."
+                    }
+                    RefusalReason::Quota | RefusalReason::Busy => "",
+                };
                 for oid in &not_sent {
                     let retry_at = reset.unwrap_or_else(|| self.now.plus(self.retry_delay(oid)));
                     self.force_phase(
@@ -775,7 +812,7 @@ impl Core {
                                 o.return_address.clone(),
                                 vec![o.id.clone()],
                                 format!(
-                                    "Not started ({}). Your message is kept and is sent again at {}.",
+                                    "Not started ({}). Your message is kept and is sent again at {}.{way_out}",
                                     reason_name(*reason),
                                     people_time(retry_at)
                                 ),
@@ -824,28 +861,18 @@ impl Core {
                 }
             }
         }
+        self.commissions_after(&turn, result);
         let link = self.link(&turn.session);
         if !link.opened || link.leaving().is_some() {
             return;
         }
         if *result == TurnResult::Uncertain {
             // A native turn may still run in the worker that lost it: it is
-            // ended, and nothing else is served until a new one opened. Its
-            // native work outside any turn, or the report of its background
-            // work, is not cut for that (#1846 r4): the end waits for it, as a
-            // restart at rest does, and no later turn goes before it.
-            if self.background_due(&turn.session).is_some() {
-                self.links
-                    .entry(turn.session.clone())
-                    .or_default()
-                    .end_after_hold = true;
-            } else {
-                self.end_worker(&turn.session);
-            }
+            // ended, and nothing else is served until a new one opened.
+            self.end_worker(&turn.session);
         } else if self.has_open(tid) {
             // The answer to a steer may cross the end of its turn.
-            let due = self.now.plus(self.config.interrupt_grace_ms);
-            self.links.entry(turn.session).or_default().steers_due = Some(due);
+            self.links.entry(turn.session).or_default().steers_since = Some(self.listened);
         }
     }
 
@@ -1039,23 +1066,23 @@ impl Core {
             BTreeMap::new();
         let mut first_message: BTreeMap<(Surface, String, Audience, bool), Option<String>> =
             BTreeMap::new();
+        let mut given: Vec<ConsultationId> = Vec::new();
         for oid in &turn.originals {
             let Ok(o) = self.original(oid) else { continue };
             if !matches!(o.phase, Phase::Submitting | Phase::Accepted) {
                 continue;
             }
-            if let Some(cid) = &o.consultation {
-                let request = self
-                    .state
-                    .consultations
-                    .get(cid)
-                    .is_some_and(|c| &c.request == oid);
-                if request {
+            if let Some(cid) = self.requested(&o) {
+                // The question and a reminder of it have one answer.
+                if !given.contains(&cid) {
                     let parts = self.naming_files(turn, parts, files);
-                    self.consultation_return(cid, &parts, turn.stopped_early.clone());
-                    self.answered(oid, &turn.id);
-                    continue;
+                    let (state, lines) = self.said_of(&cid, &o.id, turn, &parts);
+                    let stopped = turn.stopped_early.clone();
+                    self.consultation_return(&cid, &parts, stopped, state, &lines);
+                    given.push(cid);
                 }
+                self.answered(oid, &turn.id);
+                continue;
             }
             if !self.answers_it(turn, parts, &o) {
                 self.not_read_in_time(&o, &turn.id);
@@ -1097,7 +1124,11 @@ impl Core {
                 .entry(key.clone())
                 .or_insert_with(|| o.return_address.message.clone());
             groups.entry(key).or_default().push(oid.clone());
-            if awaiting {
+            if awaiting && target != *oid {
+                // This return was read and worked on: only the human's own
+                // message still waits, for another one.
+                self.answered(oid, &turn.id);
+            } else if awaiting {
                 self.set_phase(oid, Phase::Accepted);
             } else {
                 self.answered(oid, &turn.id);
@@ -1394,6 +1425,8 @@ impl Core {
         self.emit(EventKind::Delivery {
             delivery: id.clone(),
             state: if internal { "published" } else { "pending" }.into(),
+            by: None,
+            reason: None,
         });
         if internal && kind == DeliveryKind::Answer {
             for oid in covers {
@@ -1403,14 +1436,17 @@ impl Core {
         id
     }
 
-    /// The consulted side answered: its result closes the consultation and
-    /// becomes a return original of the owner, referring to the human
-    /// original (never a copy of its obligation). An arbiter answers once.
+    /// The consulted side answered: its result becomes a return original of
+    /// the owner, referring to the human original (never a copy of its
+    /// obligation), and closes the consultation where it says so
+    /// ([`super::commission`]). `lines`: what the turn reported beside it.
     pub(crate) fn consultation_return(
         &mut self,
         cid: &ConsultationId,
         parts: &[ResultPart],
         stopped: Option<EarlyStop>,
+        state: CommissionState,
+        lines: &[String],
     ) {
         let Some(mut c) = self.state.consultations.get(cid).cloned() else {
             return;
@@ -1418,24 +1454,36 @@ impl Core {
         if c.state != ConsultationState::Open {
             return;
         }
-        let text = self.rendered(&c, parts);
-        c.answer = Some(text.clone());
+        c.answer = Some(self.rendered(&c, parts));
+        let returned = self.returned_text(&c, parts, stopped.as_ref(), lines);
+        c.stopped_early = stopped;
+        c.result = parts.to_vec();
+        self.put_consultation(c);
+        self.give_result(cid, returned, state, None);
+    }
+
+    /// What a result says to whoever asked.
+    pub(crate) fn returned_text(
+        &self,
+        c: &crate::model::Consultation,
+        parts: &[ResultPart],
+        stopped: Option<&EarlyStop>,
+        lines: &[String],
+    ) -> String {
+        let text = self.rendered(c, parts);
         // The status goes to the requester beside the authored answer, and
         // with a result it may not see any part of, not at all.
-        let shown = parts.is_empty() || parts.iter().any(|p| self.shown(&c, p));
-        let returned = match stopped.as_ref().filter(|_| shown) {
+        let shown = parts.is_empty() || parts.iter().any(|p| self.shown(c, p));
+        let returned = match stopped.filter(|_| shown) {
             Some(s) if parts.is_empty() => s.notice(false),
             Some(s) => format!("{text}\n\n{}", s.notice(true)),
             None => text,
         };
-        let rid = self.queue_return(&c, returned);
-        c.stopped_early = stopped;
-        c.result = parts.to_vec();
-        c.state = ConsultationState::Returned { original: rid };
-        self.put_consultation(c);
-        self.emit(EventKind::ConsultationClosed {
-            consultation: cid.clone(),
-        });
+        std::iter::once(returned)
+            .chain(lines.iter().cloned())
+            .filter(|t| !t.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     /// Whether a part of a consulted result may go into its return.
@@ -1499,90 +1547,6 @@ impl Core {
                 ),
             );
         }
-    }
-
-    pub(crate) fn queue_return(
-        &mut self,
-        c: &crate::model::Consultation,
-        mut text: String,
-    ) -> OriginalId {
-        // The human may have corrected the question while it was consulted:
-        // the return carries those corrections as context, so the one answer
-        // to the consulted original integrates both (ADR 0007). A correction
-        // is a message of the same author in the same place as the question
-        // whose own audience may see everything the question's answer shows;
-        // a private or unrelated message never enters the return.
-        let question = c.original.as_ref().and_then(|h| self.original(h).ok());
-        let since: Vec<String> = question
-            .as_ref()
-            .map(|q| {
-                let mut later: Vec<&Original> = self
-                    .state
-                    .originals
-                    .values()
-                    .filter(|o| {
-                        o.conversation == c.from
-                            && o.id != q.id
-                            && o.author == q.author
-                            && o.return_address.surface == q.return_address.surface
-                            && o.return_address.conversation == q.return_address.conversation
-                            && (o.audience == Audience::Everyone || o.audience == q.audience)
-                            && o.receipts.reception >= c.opened_at
-                    })
-                    .collect();
-                later.sort_by(|a, b| super::queue::admission(a).cmp(&super::queue::admission(b)));
-                later.iter().map(|o| format!("«{}»", o.text)).collect()
-            })
-            .unwrap_or_default();
-        if !since.is_empty() {
-            text = format!("{text}{CORRECTIONS}{}", since.join(" "));
-        }
-        let human = c.original.as_ref().and_then(|h| self.original(h).ok());
-        let return_address = human
-            .as_ref()
-            .map(|h| h.return_address.clone())
-            .or_else(|| self.home_address(&c.from))
-            .unwrap_or(ReturnAddress {
-                surface: Surface::Internal,
-                conversation: c.from.0.clone(),
-                message: None,
-            });
-        let audience = human
-            .as_ref()
-            .map_or(Audience::Everyone, |h| h.audience.clone());
-        let rid = OriginalId::new(self.next_id("o"));
-        self.put_original(Original {
-            id: rid.clone(),
-            conversation: c.from.clone(),
-            author: Author::Conversation { id: c.to.clone() },
-            surface: Surface::Internal,
-            kind: InputKind::Text,
-            text,
-            attachments: Vec::new(),
-            return_address,
-            audience,
-            receipts: Receipts {
-                reception: self.now,
-                incorporation: None,
-                publication: None,
-                shown: None,
-            },
-            obligation: None,
-            refers_to: c.original.clone(),
-            consultation: Some(c.id.clone()),
-            phase: Phase::Queued,
-            attempts: Vec::new(),
-            declined_by: Vec::new(),
-            wake: crate::model::WakeClass::Evidence,
-            dedup: None,
-            envelope: None,
-        });
-        self.emit(EventKind::OriginalReceived {
-            original: rid.clone(),
-            conversation: c.from.clone(),
-        });
-        self.returned(&c.from, &rid);
-        rid
     }
 
     pub(crate) fn publication_receipt(&mut self, oid: &OriginalId) {
@@ -1725,6 +1689,7 @@ impl Core {
 
     /// The worker of a session is gone. `restart`: start another.
     pub(crate) fn worker_gone(&mut self, sid: &SessionId, restart: bool) {
+        let replaced = self.restarts.remove(sid);
         let link = self.links.remove(sid).unwrap_or_default();
         let Some(session) = self.state.sessions.get(sid).cloned() else {
             return;
@@ -1733,7 +1698,7 @@ impl Core {
         if let Some(t) = self.live_turn(sid) {
             match (&t.state, t.interrupt_requested) {
                 // It did not get ready in time (`on_tick`).
-                (TurnState::Preparing, None) if t.deadline <= self.now => self.finish(
+                (TurnState::Preparing, None) if self.time_is_over(&t) => self.finish(
                     &t.id,
                     TurnResult::RefusedBeforeWork {
                         reason: RefusalReason::Unavailable,
@@ -1754,12 +1719,15 @@ impl Core {
                 _ => self.finish(&t.id, cut(&t)),
             }
         }
-        if !restart || session.state == SessionState::Archived {
+        // Its stop hook went with it.
+        self.hook_window.remove(&session.conversation);
+        if !restart || session.state == SessionState::Archived || self.stays_ended(sid, &link) {
             return;
         }
-        // A worker that served and went away on its own took its stop hook
-        // with it: the core resumes the goal once the next one opened.
-        if link.opened && link.ending.is_none() {
+        // A worker that served and went away on its own, or was replaced at
+        // rest, took its stop hook with it: the core resumes the goal once
+        // the next one opened.
+        if link.opened && (link.ending.is_none() || replaced) {
             self.arm_resume(&session.conversation);
         }
         let waits = |core: &Self| core.failures.get(sid).is_some_and(|f| f.retry_at.is_some());
@@ -1779,7 +1747,8 @@ impl Core {
     /// worker that owns it, so its silence counts from now.
     fn recovering(&mut self, mut t: Turn) {
         t.state = TurnState::Recovering;
-        t.deadline = self.turn_deadline(t.started_at);
+        t.deadline = self.turn_deadline();
+        t.clock.worked = self.listened;
         self.put_turn(t);
     }
 
@@ -1829,12 +1798,14 @@ impl Core {
             .cloned()
             .collect();
         for mut d in sending {
-            d.state = DeliveryState::Uncertain { since: self.now };
+            d.state = self.uncertain_attempt();
             let id = d.id.clone();
             self.put_delivery(d.clone());
             self.emit(EventKind::Delivery {
                 delivery: id,
                 state: "uncertain".into(),
+                by: None,
+                reason: None,
             });
             self.file_unconfirmed(&d);
         }
@@ -1855,6 +1826,18 @@ impl Core {
         // No stop hook outlives the process: every active goal is resumed by
         // the core once its conversation is idle (`resume_goal_turn`).
         let goals: Vec<ConversationId> = self.state.goals.keys().cloned().collect();
+        // The entry's journal may hold what this core has not seen yet (a
+        // human's voice still being written down, a Stop), and it is
+        // replayed beside the recovered workers: with the gate, an active
+        // goal waits for the entry to account for it first, as after a
+        // session change (`ingress_accounted`). Not stored: rebuilt here.
+        if self.config.ingress_gate {
+            for (conversation, goal) in &self.state.goals {
+                if goal.status == crate::model::GoalStatus::Active {
+                    self.ingress_owed.insert(conversation.clone());
+                }
+            }
+        }
         for conversation in goals {
             self.arm_resume(&conversation);
         }
@@ -1864,7 +1847,8 @@ impl Core {
     /// Deadlines, interrupts past their grace, retries, holds, consultations.
     pub(crate) fn on_tick(&mut self) {
         self.wait_tick();
-        let now = self.now;
+        let (now, listened) = (self.now, self.listened);
+        let grace = self.config.interrupt_grace_ms;
         let due: Vec<OriginalId> = self
             .state
             .idx
@@ -1897,53 +1881,41 @@ impl Core {
                 change: "expired".into(),
             });
         }
-        let lapsed: Vec<crate::model::Consultation> = self
-            .state
-            .consultations
-            .values()
-            .filter(|c| c.state == ConsultationState::Open && c.deadline <= now)
-            .cloned()
-            .collect();
-        for mut c in lapsed {
-            // Outside this core (#1728) the other engine still holds the
-            // request: a later answer comes as a session result, unless a
-            // Stop withdrew it.
-            let text = if self.state.conversations.contains_key(&c.to) {
-                "The consultation expired without an answer."
-            } else {
-                "No answer yet. Unless a Stop withdrew it, it is still asked; a later answer comes as a session result."
-            };
-            let rid = self.queue_return(&c, text.into());
-            c.state = ConsultationState::Expired { original: rid };
-            let cid = c.id.clone();
-            self.put_consultation(c);
-            self.emit(EventKind::ConsultationClosed { consultation: cid });
-        }
+        self.check_commissions();
         self.retry_opens();
         let unanswered: Vec<SessionId> = self
             .links
             .iter_mut()
-            .filter_map(|(sid, l)| l.steers_due.take_if(|at| *at <= now).map(|_| sid.clone()))
+            .filter_map(|(sid, l)| {
+                let over = |at: &mut Listened| listened.0.saturating_sub(at.0) >= grace;
+                l.steers_since.take_if(over).map(|_| sid.clone())
+            })
             .collect();
         for sid in unanswered {
             self.end_worker(&sid);
         }
+        self.halts_due();
         self.tell_unended();
         let live: Vec<Turn> = self.live_turns().cloned().collect();
         for t in live {
             match t.interrupt_requested {
                 // Not ready in time: proven unsent once its worker ended.
-                None if t.state == TurnState::Preparing && t.deadline <= now => {
+                None if t.state == TurnState::Preparing && self.time_is_over(&t) => {
                     self.end_worker(&t.session);
                 }
                 None if t.state == TurnState::Preparing => {}
-                None if t.deadline <= now => self.request_interrupt(&t, InterruptReason::Deadline),
+                None if self.time_is_over(&t) => {
+                    self.request_interrupt(&t, InterruptReason::Deadline);
+                }
                 // The worker that waits for a turn's owner bounds that itself;
                 // ending it would leave the owner alone with the turn.
-                Some((at, _))
+                Some(_)
                     if t.state != TurnState::Recovering
-                        && at.plus(self.config.interrupt_grace_ms) <= now =>
+                        && t.clock
+                            .stopped
+                            .is_some_and(|at| self.listened_since(at) >= grace) =>
                 {
+                    self.tell_given_ends(&t);
                     self.end_worker(&t.session);
                 }
                 _ => {}
@@ -1954,7 +1926,7 @@ impl Core {
     /// A stop waits for the end of a worker that does not end: its human is
     /// told that, once.
     fn tell_unended(&mut self) {
-        let (now, grace) = (self.now, self.config.interrupt_grace_ms);
+        let grace = self.config.interrupt_grace_ms;
         let stopping: Vec<_> = self
             .state
             .conversations
@@ -1963,9 +1935,8 @@ impl Core {
             .filter_map(|c| Some((c.id.clone(), c.session.clone()?)))
             .collect();
         for (id, sid) in stopping {
-            let late = |l: &super::Link| {
-                !l.end_told && l.leaving().is_some_and(|at| at.plus(grace) <= now)
-            };
+            let over = |at| self.listened_since(at) >= grace;
+            let late = |l: &super::Link| !l.end_told && l.leaving().is_some_and(over);
             if self.links.get(&sid).is_some_and(late) {
                 let why = self.waits_for(&id);
                 let text = format!(
@@ -1985,6 +1956,8 @@ impl Core {
             return;
         }
         turn.interrupt_requested = Some((self.now, reason));
+        turn.clock.stopped = Some(self.listened);
+        turn.clock.over = (reason == InterruptReason::Deadline).then(|| self.over(t));
         self.put_turn(turn.clone());
         if turn.state == TurnState::Recovering {
             // Its owner is not this session's worker, which passes it on; one
@@ -2009,7 +1982,7 @@ impl Core {
     /// here: the turn stays live until the host reports the observed end
     /// of that worker (`on_adapter_exit`).
     pub(crate) fn end_worker(&mut self, sid: &SessionId) {
-        let now = self.now;
+        let now = self.listened;
         let link = self.links.entry(sid.clone()).or_default();
         if link.ending.is_some() {
             return;

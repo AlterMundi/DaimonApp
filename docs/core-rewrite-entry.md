@@ -22,7 +22,7 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 | Reply to the surface it came from | The core's return address; Telegram replies go through the M5 loopback relay (`scripts/m5/telegram_relay.py`, token in a file, only this chat and thread). A long answer is written by the core as ordered, Unicode-safe parts within Telegram's 4,096 UTF-16-unit limit (`daimon_core::segment`), each a delivery with the answer's destination and coverage and its own receipt, before anything is posted; the covered original settles only once every part is published, and a part is never reposted after a restart or an ambiguous answer (review r4) |
 | What the person sees of their message (#1776) | A reaction on each human Telegram message, from the core's evidence only (`Core::surface_receipts`): 👀 received, ✍ incorporated (the harness's receipt), 👌 answered (published), 😴 held (retained unsent), 😱 failed (uncertain, reconciliation, unanswered), none when withdrawn; the old engine's vocabulary. "typing" in the topic every 4 s while a live turn that may speak works on a human's message (`Core::working`). Replies go first: a reaction or "typing" is written only in a pass with no reply owed, only on a chat idle for two pacing intervals (every write keeps one interval from the last), within 40 writes a minute of the bot account, every kind counted, at most 24 of them projections (so 16 places of every window stay for replies), coalesced to the latest stage; a final stage (👌, 😱, none) is owed until the entry records in the core that it is shown (`Core::surface_receipt_shown`), so a restart between the publication and the reaction loses nothing; the window and the hold of a 429 are shared by every entry of the same bot (`telegram_bot`, default one per flag store) in the flag store, so a 429 on any entry holds every write of the bot until it lifts (J13, F15). The relay lets `sendChatAction` only into its chat and thread, and `setMessageReaction` only on a message of `--human` in its thread that the flag's journal holds for the new engine, with one stage emoji or none. Journey `tests/core_journeys/j_reactions.py` |
 | Signed conversation publications to the tribe (#1829) | The old engine's `[interaction.matrix_publication]`, with the same code: `crates/daimon-publication`, which the old engine's store (`src/store/matrix/publication.rs`) now also calls. With `matrix_publication` (surface, audience, signing custody, as in the Gateway) and `publication_socket` the entry serves an owner-only Unix socket (0600 in a 0700 directory, peer uid checked) that speaks the Gateway control socket's envelope and its `matrix publication` commands (`status`, `completion-status`, `commit`, `complete`, `inspect`, `confirm`, `retire`, `list`), the ones the Matrix body's `ConversationJournalTransport` sends. The journal is `publications.sqlite` in the entry's directory: the exact request is retained and its receipt body committed before it is signed, a repeat gets the same signed receipt, a conflict is refused, confirmed copies retire a day after their deadline behind a fence that never lets a retired request back, pending ones stay pinned (4,096 parts, 64 MiB). Its binding is the paired human, the conversation and its current core session. A new publication is refused while the human's Stop or a handover holds the conversation, decided in the same step as its commit, never from an earlier read: the entry takes the conversation's direct admission in the flag store (refused while an earlier item such as a Stop admitted while the entry was down waits in the journal, or a handover is in progress; held, it keeps a handover from reaching rest), then reads the core's Stop, holds and current session and commits on the host's thread. Before the start gate opens (every Stop the journal held at start applied) nothing new is committed. A repeat still gets its receipt, and receipts, confirmations and the list are served throughout. A durable publication hold, independent of the flag lease (#1829 rollback): `daimon-entry publication-hold <config.json> status | acquire|drain|close|release CUTOVER_ID` places, switches or lifts the journal's own attributed hold in `publications.sqlite`, with the entry running or not, and prints it as read back. It survives a lapsed handover lease and a restart, leaves the conversation where it is and its ordinary inputs flowing, and is checked inside the commit's transaction: `closed` refuses every new part, `drain` admits only a completion of a pinned group's missing part, and repeats, receipts, confirmations and the list are served throughout. Only the cutover id that placed it changes or lifts it; an absent hold releases as success. Across releases it fails closed: the table exists only in the standalone journal, with a trigger that refuses the insert of any part the hold forbids, so an entry of an earlier release that knows nothing of the hold (147b6866, review of #1862) is refused and adds no row; `daimon-entry rollback-check` names a hold as a blocker, and a hold is never released to let a downgrade through. Unit tests over a real core host and flag store: a Stop, a handover hold and a session renewal between the read and the write, a pending startup Stop, a begun handover, and admission staying closed under the publication hold after a handover lease lapses and the journal reopens. Journey `tests/core_journeys/j_publication.py` (P5: the hold across releases; with `DAIMON_PREVIOUS_ENTRY` the earlier entry is refused by the journal) |
-| The conversation in DaimonApp and the Mini App (#1827) | The paired human's integrator stream, the one the dashboard already reads (`integrator_stream` in the old Gateway's store, `GET /api/gateway/v1/stream`). With `app_stream: {"store": PATH}` the entry writes what the paired human saw in the topic into that table: the people's messages posted there and their phases (one row per attempt's turn, so a retry is not folded into the refused turn), the answers and notices posted there for everyone or for that human, and the running and final status of the turns that serve or answer them, under the session of the conversation's key that the paired human created and may still use (the dashboard's own binding), with its own source names (`core_originals`, `core_deliveries`, `core_turns`). Nothing internal is copied: no session, module or consultation original, no return to a conversation, no part for another human, no turn that serves only those; a topic session without the human's binding gets no row. A reply is written only once Telegram acknowledged it (or the human settled it as seen): a pending, sending, uncertain or dismissed one is not. Each original is answered by its own publication receipt (the last part of its answer acknowledged), in a status of its own (`ID:answered:TURN`); for these sources the workspace completes an original by that status alone, never by a later reply, a shared turn or a notice. A reply carries its turn only when it answers, and nothing that changes after it is written (the originals it covers can grow when a steer is acknowledged late), so a restart replays it without conflict. One sequence keeps the app's cursor, pages and topic filter unchanged; the workspace reads the phases and turn statuses as it reads the Gateway's (`dashboard/web/integrator-stream.js`). Every key is scoped by the human and the conversation (`HUMAN/CHAT:THREAD/LOCAL`), since each core counts its own ids from 1 and the table's unique `(source, key, kind)` spans every topic. A row found as it is, is a replay (a restart writes the history again and adds nothing); a key holding something else is a conflict, logged and not taken as written. Only ids of this core's own id space are written: what a handover translated from the old engine is already there under the old engine's sources. A DaimonApp original and its `web` answers are the Gateway's rows (#1785) and are not written again. No table the Gateway acts on is touched, and the store is never created. Rollback: remove `app_stream` from the entry's configuration; any repair of rows is scoped to the proven affected `HUMAN/CHAT:THREAD/` keys, never by source alone. Until #1787 gives the app a reader of the new core. Journey `tests/core_journeys/j_app_stream.py` |
+| The conversation in DaimonApp and the Mini App (#1827) | The paired human's integrator stream, the one the dashboard already reads (`integrator_stream` in the old Gateway's store, `GET /api/gateway/v1/stream`). With `app_stream: {"store": PATH}` the entry writes what the paired human saw in the topic into that table: the people's messages posted there and their phases (one row per attempt's turn, so a retry is not folded into the refused turn), the answers and notices posted there for everyone or for that human, and the running and final status of the turns that serve or answer them, under the session of the conversation's key that the paired human created and may still use (the dashboard's own binding), with its own source names (`core_originals`, `core_deliveries`, `core_turns`). Nothing internal is copied: no session, module or consultation original, no return to a conversation, no part for another human, no turn that serves only those; a topic session without the human's binding gets no row. A reply is written only once Telegram acknowledged it (or the human settled it as seen): a pending, sending, uncertain or dismissed one is not. Each original is answered by its own publication receipt (the last part of its answer acknowledged), in a status of its own (`ID:answered:TURN`); for these sources the workspace completes an original by that status alone, never by a later reply, a shared turn or a notice. A reply carries its turn only when it answers, and nothing that changes after it is written (the originals it covers can grow when a steer is acknowledged late), so a restart replays it without conflict. One sequence keeps the app's cursor, pages and topic filter unchanged; the workspace reads the phases and turn statuses as it reads the Gateway's (`dashboard/web/integrator-stream.js`). Every key is scoped by the human and the conversation (`HUMAN/CHAT:THREAD/LOCAL`), since each core counts its own ids from 1 and the table's unique `(source, key, kind)` spans every topic. A row found as it is, is a replay (a restart writes the history again and adds nothing); a key holding something else is a conflict, logged and not taken as written. Only ids of this core's own id space are written: what a handover translated from the old engine is already there under the old engine's sources. A DaimonApp original and its `web` answers are the Gateway's rows (#1785) and are not written again. No table the Gateway acts on is touched, and the store is never created. The stream starts where it was switched on (`stream_point.rs`): the first start with `app_stream` writes one record in the core's own store, before the first row: whose stream it is (`HUMAN/CHAT:THREAD/`, as the keys), the core's id sequence at that moment and what was open then (messages not finished, deliveries not acknowledged and the other parts of their turns). No clock is part of it. What was settled before is never written, since the table's one order would show it as the app's newest rows; it stays readable in the topic and in the core's store. A late answer always comes with its question. The record stays while `app_stream` is absent, and under an earlier release, which ignores it, so what happened meanwhile is written when it is set again; an earlier release must not be given `app_stream` itself. **Going down to a release without this record (`core-8c0c6da3`, `core-9b2baaab`, `core-4e1aa22a`) therefore means removing `app_stream` from `entry.json` first, before the earlier binary starts**: it keeps the record but does not follow it, and with the option on it would write the whole history as the app's newest rows. Set it again after coming back up. While the record cannot be written or read, or the app's store cannot be read at the first start, nothing is written and it is tried again. The conversation serves meanwhile, and everything the core commits from then on takes the record along in the same transaction (under a second key, `mark-owed:app-stream`, if the store refuses that row alone), so a restart never takes a later start in its place. A store that refuses both rows and still takes the work serves too; only then could a restart miss what was answered before it, and `/v1/health` says the record is not written all that time. A record that is not valid, that is of another conversation (a directory used again, or copied), or that is missing while the app already has rows of the conversation is never read as a first activation: nothing is written until an operator decides. `/v1/health` says so in `app_stream` (`ok: false`, `writes_nothing`), and also what the app's side lacks: no session of the topic yet, or one that belongs to someone other than the paired human, whose owner is never changed from here (#1917). The conversation serves meanwhile. The way out is `daimon-entry app-stream <config.json> --again after-last --reason TEXT` (what is newer than the last row the app has, and the rest of what it shows) or `--again here` (only what comes and what is open now); without `--again` it says how the stream stands (`POST /v1/app-stream`, `control_secret`). An entry whose stream was already on under a release without the record needs `--again after-last` once. Rollback: remove `app_stream` from the entry's configuration, before going down to an earlier release; any repair of rows is scoped to the proven affected `HUMAN/CHAT:THREAD/` keys, never by source alone. Until #1787 gives the app a reader of the new core. Journey `tests/core_journeys/j_app_stream.py` |
 | Topics a conversation creates (#1778) | The controller's `create_topic {name}` (an MCP tool), from any turn of the conversation, with no human original: the core records the creation at once (`requested`); the entry, after every reply owed and within the same pacing, bot budget and 429 hold as a reply, marks it `creating`, posts `createForumTopic` in its own chat through the relay, records the new topic's owner as the new engine in the flag store (`assign CHAT:THREAD new`) before the conversation hears of it, and reports `created {thread}`; a refusal is `failed`, a lost answer (or a restart while posting) is `uncertain`, never posted again. A Stop withdraws a creation not posted yet; one being posted keeps its answer, except that an answer proving it was never posted (a 429, no connection) withdraws it then, a Resume in between included. On a start the writer waits until the ingress has drained the journal and applied every Stop in it, so it never posts ahead of a Stop admitted while the entry was down. However it ends, the conversation is told once with a message of the core. The relay lets `createForumTopic` only in its chat, with a name and an optional icon. Provisioning the new topic's entry is a host step (a state directory with `entry.json`, `mcp-servers.json` with DMK for the topic's harness ([below](#dmk-of-a-topic-one-body-per-harness)) and `relay.env`, its two units ([below](#the-entrys-units)) and its door, and the door in the Gateway's `[engine_flag] doors` while the old engine runs). Journey `tests/core_journeys/j_topics.py` |
 | Files a turn made (#1555) | Deliveries of the core after the text (A.3, *Files*): a PNG or JPEG up to 10 MB as `sendPhoto`, anything else, or a picture Telegram refuses with a 400, as `sendDocument` (a POST of its own, under the pacing and the bot's budget), through the same relay, which lets an upload only into its own chat and thread. A lost answer leaves the file `uncertain`: told, never sent again by itself. Journey `tests/core_journeys/j_files.py` |
 | A goal that outlives a restart | The core's goal and its pre-continuation check (B4). A goal continues only when the harness's stop hook asks, and no stop hook outlives the process: so when the core opens (an upgrade, a crash, an idle-gated restart), and when a worker that served goes away on its own, every active goal is marked to be resumed by the core itself. Once the session's new worker has opened and the conversation is idle (no turn, nothing queued), the core runs the same check a stop hook's request gets (paused, cleared, stopped, held, fenced, braked or a human message pending: no resume; held or busy: it waits) and starts a turn of kind continuation with the prompt the kit gives a granted continuation, `Continue working on the goal: OBJECTIVE` (now one function, `contract::continuation_prompt`), authored `core`, answered at the conversation's home. Once per idle period: any turn that starts (a queued message, a continuation the stop hook asked for) takes its place, a request beside it is refused as busy, and the loop brake counts it as any continuation, so restarts are no way around the brake. Refused before work it is tried again after the core's retry backoff (or the reset); a Stop drops it. Only harnesses that declare a native goal are resumed. The mark is not stored: the next open derives it again. Tests `crates/daimon-core/tests/goal_resume.rs`; journey `tests/core_journeys/j_goal_resume.py` |
@@ -30,7 +30,10 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 | The harness | The Claude contract adapter (`adapters/claude-contract`, `sdk` profile), now also taking `--option effort=...` |
 | A conversation of the old engine, moved in place | The new core's steps of R2 (`src/handover.rs`), taken by the entry itself from the engine flag. Below, "Handover" |
 | First-turn context | The core's continuity seed (`select_harness(.., seed)`): given to the first native session only. A start that finds the conversation created but with no harness (the process died between the two commits) binds it then, with the seed; a bound session is never selected or seeded again (review r4) |
-| A native session the provider no longer takes | The same seeded session change a harness change makes, on the same harness: `Core::renew_session(.., by, reason, seed)` opens a new session at a new revision with the continuity seed (or a given one), archives the old one read-only, journals `session_renewed {previous, session, by, reason}` and tells the human why. Only at rest: refused while a turn runs or a stop is still settling, never queued. The operator asks it of the running entry, never through a human's command: `daimon-entry renew ENTRY.json --reason TEXT [--seed-file PATH] [--session ID]`, or `POST /v1/renew {reason, seed?, session?}` on the status port with `Authorization: Bearer` and the secret in `control_secret` (a file of mode 0600; without it no control is served). `session` (the one `/v1/observe` showed) makes a request sent again renew once. Journey `tests/core_journeys/j_renew_session.py` |
+| A native session the provider no longer takes | The same seeded session change a harness change makes, on the same harness: `Core::renew_session(.., by, reason, seed)` opens a new session at a new revision with the continuity seed (or a given one), archives the old one read-only, journals `session_renewed {previous, session, by, reason}` and tells the human why. The one session-change path a harness switch takes too: only wholly at rest (`Core::check_renew`: no live turn, no stop settling, no worker told to end and not seen to, no turn a lost worker left, no exposure unanswered for, no check out, no background work the harness reported), never under a handover hold, never queued; the previous session's worker is ended and its end observed before the new session opens (`Host::renew_session`, waiting up to 20 s as a switch does; when its end is not observed nothing is renewed and that worker stays accounted for until it ends). An active goal is carried across with its next continuation: it moves, active, at the new revision with a wake no turn took and its brake, and the core takes it up once the new session is idle (after what is queued, under the same check as any continuation; a pause, a wait, a refusal's retry and a Stop hold as before). In the production entry it waits, too, until nothing of the conversation is left in the journal (`CoreConfig::ingress_gate`, `Core::ingress_accounted`, read on the host's thread): a human message already journaled, also one whose voice is still being written down, and a Stop journaled before then always go first. The hold is not stored: a restart rebuilds it for every active goal it recovers, since the entry replays its journal beside the recovered workers. The operator asks it of the running entry, never through a human's command: `daimon-entry renew ENTRY.json --reason TEXT [--seed-file PATH] [--session ID]`, or `POST /v1/renew {reason, session?}` on the status port with `Authorization: Bearer` and the secret in `control_secret` (a file of mode 0600; without it no control is served). Every field is a string and any other field is refused (400). A seed travels one way only, as a file: `POST /v1/renew-file {reason, seed_file, session?}`, an absolute path the entry reads itself, a regular file of its user that only its owner can read or write (no group or other bits, not a symlink, not a FIFO), UTF-8 without NUL, not blank, at most 4 MiB; a `seed` in a request body is refused. `--seed-file` checks the file as the entry will and always asks `/v1/renew-file`; an entry before this route answers it `404` and the command stops there (exit 1, nothing renewed), never sending the seed another way. `tests/core_routes/renew_seed_compat.py OLD_TARGET NEW_TARGET` checks that against a real earlier entry. `session` (the one `/v1/observe` showed) makes a request sent again renew once. Tests in `crates/daimon-core/tests/session_change.rs`; journeys `tests/core_journeys/j_renew_session.py`, `j_session_change.py`, `j_switch_harness.py` S4-S8 |
+| A conversation moved to another harness, and back | `Core::switch_harness(.., harness, by, reason, seed)`: the seeded session change of a harness change, for a bound conversation, attributed and with its reason: a new session of the other harness at a new revision with the continuity seed (or a given handoff), the old one archived read-only, the goal moved, the human told; journaled as `harness_selected {session, previous, by, reason}` (the added fields are optional, so an earlier release reads the event as before). Only wholly at rest (no live turn, no stop settling, no worker told to end and not seen to, no turn a lost worker left, no exposure unanswered for, no check out, no background work the harness reported), never under a handover hold (the checks of a renewal: one session-change path); refused for the harness it is on. An active goal is carried across with its next continuation, as by a renewal. The previous session's worker is ended and its end observed before the new session opens or anything is offered or sent again (`Host::switch_harness`), waiting up to 20 s for that end on the host's thread, so nothing restarts the worker meanwhile (a tree of processes such as Antigravity's can take longer than the 2 s of an ordinary end); when its end is not observed by then nothing is switched. Nothing of the queue is lost or left on the archived session: what is queued is offered to the new session; what the previous harness refused before work (kept until its reset, e.g. its quota) is offered at once instead; what is of unknown outcome there (uncertain, reconciliation, unanswered) is never replayed on its own, only when the decider names it in `send_again` (refused whole if one named is anything else), and the event lists it as `sent_again`. Each is offered once. Switching back opens another new session: an archived native session is never resumed. Read-only handoff tools for a conversation that cannot write its own: `scripts/core_native_transcript.py export|verify` (the archived native transcript as Markdown in the workspace) and `scripts/core_handoff_seed.py` (the seed: identity seed, goal, the previous harness's last summary, the newest turns verbatim, what comes next, pointers). The entry holds one adapter per harness: `adapter` for `conversation.harness`, more in `adapters` (`{"codex": {program, profile, args, mcp_servers, plugins}}`); a session runs the adapter of its own harness, so the switch needs no restart and switching back is the same call. Skills go with each adapter: a harness that takes the owner's plugins (Claude, Antigravity) gets the shared catalog as `--plugin-dir ~/.agents/skills` (the catalog itself; its parent is left out as holding no skill); Codex takes no plugins (its adapter refuses `plugins`, so a start with them is refused, never silent) and loads the same catalog natively from `$HOME/.agents/skills`, so its adapter runs with `HOME` of the catalog's owner. The operator asks it of the running entry: `daimon-entry switch-harness ENTRY.json --harness NAME --reason TEXT [--seed-file PATH] [--session ID] [--send-again ID,ID]`, or `POST /v1/switch-harness {harness, reason, seed_file?, session?, send_again?}` with the `control_secret` bearer. A harness with no adapter in the running entry is refused (409). The handoff is read by the entry from `seed_file` (absolute, owner-only, regular, UTF-8, at most 4 MiB; the rules of #1838's `/v1/renew-file`). The author is always the operator (a field or flag naming a human is refused: a person's decision is never written from the operator's credential); the first binding, from configuration, is recorded with no author. A start whose configuration has no adapter for the harness the conversation is on is refused and switches nothing (never a silent switch at a start); `rollback-check` names a conversation on another harness than `conversation.harness`, and the `adapters` setting (and the base context settings `body_orientation`, `doctrine`, `dmk_writer`, `display_name`, `embodiment_label`, `labels_registry`, `human_identity`, which an earlier release refuses). Tests `harness_switch_*` in `crates/daimon-core/tests/invariants.rs`, `switch.rs`; journey `tests/core_journeys/j_switch_harness.py` |
+| The session's own goal (Nicolás, 2026-12-22: "necesito a #Ratios manejando su goal como un campeón con total independencia") | The controller tools `goal_get`, `goal_set`, `goal_pause`, `goal_resume`, `goal_clear` and `goal_wait` work from the session whatever the goal's state, a paused one included, whoever paused it, from any turn of the conversation (a human's, another conversation's request, a continuation, a background return) or outside any turn. Each change is recorded with its real author (the conversation) and shown to the human in the conversation once ("The session resumed the goal (revision N). Objective: ..."): visibility is the control, not permission. A goal the session sets or resumes goes on by the one rule below (the core's stored wake, the stop hook taking it if it asks). Resuming a goal the loop brake stopped does not reset the brake's counters (the arbiter's rule): the human is told the brake still holds it. Kept: the human's Stop of the conversation holds every change until the human's `/resume`; one conversation never changes another's goal through these tools. Every refusal names its way out (the kit's text): see the goal states below |
+| The human's `/renew` | The same renewal, asked by the human from Telegram (`/renew`, `/renew REASON`), as a journaled control `{"op": "renew", "reason"?}` or typed in the app: Only the paired human's own command counts (the Telegram sender, or the `author` the app item names, must be the configured `human`); anyone else, or a sender that cannot be verified, is told so where they wrote and nothing changes. `Core::renew_or_tell` renews with the core's continuity seed and the human's reason ("the human asked for it" without one), only at rest, recorded as by that human. While a turn runs, a stop still settles or no session is bound yet, nothing changes. Either way exactly one reply goes where the command came from (its Telegram topic, or the app conversation and input), also for the first command of a conversation, never to the conversation's home. What the previous session refused before work and waits for its next try is offered to the new session at once (a quota refusal waits on: it is the same harness), as by the operator's renewal; the notice of a message kept because the harness is unavailable names `/renew`. `/renew later` is answered as not available: postponing belongs to the automatic renewal policy (#1822), which this entry does not have. Journey `tests/core_journeys/j_human_renew.py` |
 
 What it deliberately does not have: R2/R3 HTTP routes (the flag drives
 its import steps), a way back, direct Telegram polling, a web ingress, drafts (the
@@ -68,7 +71,157 @@ history, goal, consultations, stop and workspace path. The old native
 session is carried archived, read-only: a native session of another engine
 (and, for the Integradora, another harness) is not resumed here (C3). The new
 native session starts from the bridge's continuity seed, built from the
-conversation's history (its latest turns), given once.
+conversation's history (its latest turns), given once. With `handover.seed_file` (a
+seed file the operator prepared, read as `/v1/renew-file` reads one:
+owner-only, UTF-8, at most 4 MiB) that text goes first in that seed, before
+the bridge's latest turns, so the first turn of the moved conversation, also
+one the import carried queued, starts from it. `conversation.seed_file` is
+not used for a moved conversation: the import binds its session.
+
+Only a conversation with nothing pending in the old store moves
+(SabioFable's ruling on #1883: the engine that started the work finishes
+it). Pending is the old store's own: kept unsent, queued, held by a stop, or
+a turn still running; uncertain and interrupted are history. The held start
+refuses a bundle with anything pending and names each row
+(`daimon-continuity-bridge pending BUNDLE.json.gz` lists them). Since the old
+engine may no longer be able to finish them, the closing act closes
+the original instructions among them (kept unsent or queued, never
+exposed) before the base export, with no working old engine:
+`scripts/continuity_close.py close STORE PENDING.json RECORD.json
+FLAG_STORE [--dry-run]`. It writes the old engine's own terminal form for
+them, the owner's retirement (`cancelled` with an `owner_retirement`
+receipt: reason "closed by the move, not processed", kind `closed_by_move`,
+the act's id, the previous phase), which every delivery, recovery and
+late-packet path of the old Gateway leaves alone and its deserializer reads
+(test `the_moves_closing_act_leaves_a_row_this_engine_reads_and_never_runs`
+in `src/store/original_delivery.rs`). Inside its transaction every row must
+still have the exported state, session, chat and thread and document
+(SHA-256), with no exposure evidence, no running turn and no session request
+still requested; else nothing is closed. An original the old engine packed
+into a late packet (whose row lists it) is closed only together with that packet's instruction,
+of the same session, in the same act (the packet was never sent, so neither
+was the original; the old engine's own `retire-unsent` refuses such an
+original alone). Anything else pending (another
+table, a turn still queued, running or observing) is refused by name. Each
+act has an id and a 0600 record with every row's previous phase and
+document; `reopen STORE RECORD.json FLAG_STORE` restores exactly the rows
+that still carry that act's id and the document it wrote; a late packet
+and its originals are one linked set, checked whole before any row is
+written and reopened whole or left whole with the reason. Lock order, in
+both: the flag store's write lock first, held from reading the owner until
+the old store commits, then the old store's; `close` needs the old engine
+owning the conversation and a handover at `at_rest` or `writer_yielded`,
+`reopen` the old engine owning it and no handover in progress. A closed row
+moves as history (interrupted) and never runs.
+
+What the import maps, and what proves it (SabioAstra on #1883). An original
+is answered only with a proof of its answer in the export; without the proof
+it is uncertain (visible, never replayed) or still open, never silently
+closed. An unknown state stops the move. An instruction accepted in the old
+store with no proof of its answer, which the new core then never offered or
+answered, goes back (R3) as it was: its row is left unchanged. The rows marked
+pending below make the held start refuse (above); the translation itself
+still represents them, for R3 and the test engine's moves.
+
+| Origin | Old state | New state | Proof | Without the proof |
+|---|---|---|---|---|
+| Telegram update | `settled` | answered | its turn is in the export and completed | uncertain |
+| Telegram update | `handled` | answered | the source row the old engine writes with the instruction (same transaction) | uncertain |
+| Telegram update | `journaled` | not imported | the journal delivers it | |
+| Telegram update | `stop_held` | pending (queued under the stop; interrupted when no stop holds) | | |
+| Telegram update | `received`, `queued` | pending (queued) | | |
+| Telegram update | `processing`, `answering`, `started`, `steering`, `undetermined` | uncertain | | |
+| Telegram update | a command, a bot's message | not imported | | |
+| App input | `claude_replied`, `matrix_replied`, `answered` | answered | the state is the reply's | |
+| App input | `accepted`, `foreground`, `settled` | answered | its turn (`local_turn`) completed | uncertain |
+| App input | `routed` | answered | its `conversation` source row | uncertain |
+| App input | `journaled` | not imported | the journal delivers it | |
+| App input | `received`, `queued`, `pending`, `retained` | pending (queued) | | |
+| App input | `retained_unsent` | pending (kept unsent) | | |
+| App input | `claude_rejected`, `interruption` | interrupted | | |
+| App input | `uncertain`, `preparation_unconfirmed`, `foreground_captured`, `matrix_received`, `matrix_requested`, `claude_unconfirmed`, `sending`, `steering`, `general_delivery` | uncertain | | |
+| Instruction | `accepted` | answered | its turn (`local_turn`) completed | uncertain |
+| Instruction | `cancelled` with `new_core_journal` | not imported | the journal delivers it once, under `instruction:ID` | |
+| Instruction | `cancelled`, `rejected` | interrupted | | |
+| Instruction | `submitting`, `steering`, `uncertain` | uncertain | | |
+| Instruction | `queued` | pending (queued) | | |
+| Instruction | `retained_unsent` | pending (kept unsent) | | |
+| General delivery | `delivered` | answered | its turn completed | uncertain |
+| General delivery | `received`, `queued`, `pending`, `retained` | pending (queued) | | |
+| General delivery | `retained_unsent` | pending (kept unsent) | | |
+| General delivery | `uncertain`, `sending`, `submitting` | uncertain | | |
+| Engine-flag return | `retained`, `handing`, `queued` | pending (queued) | | |
+| Engine-flag return | `submitting`, `uncertain`, `submitted` | uncertain | | |
+| Engine-flag return | `routed` | answered | the route's authorship row names it | uncertain |
+| Engine-flag return | `refused` | pending (kept unsent) | | |
+| Instruction | `cancelled` with the closing act's `owner_retirement` (kind `closed_by_move`) | interrupted: closed by the move, not processed | | |
+| Turn | `queued`, `running`, `observing` | pending, with that state (the closing act does not close it) | | |
+
+Authorship: one label per original, written once by the bridge's
+inventory (`daimon_continuity_bridge::inventory`) and read by the
+translation, the continuity seed, the census and the closing notice alike.
+The labels: the paired human with a proof; another person with a proof; a
+session or module when the record says so; author unknown. The proofs: a
+Telegram message's `from`; an app input's recorded human; an instruction's
+source row of a person's channel (Telegram, the app), the document's human
+agreeing when it names one. A session request, a session author record or a
+local producer's channel is "session or module"; such a record beside a
+person's channel is a contradiction. A contradiction, or a missing source
+row, is "author unknown": never chosen between, never shown as `human` (also
+not in the seed), with no human's authority. A turn of the seed no original
+is bound to is "author unknown" too. Evidence is reconciled before anything is
+labelled: every record of the same words (the Telegram update, the app input,
+and each instruction whose source is that update or input) must agree, or
+each of them is "author unknown"; a turn takes the label its bound originals
+share, and is "author unknown" when they differ. Seed, notice and translation
+read these reconciled labels. An instruction is answered where a
+person wrote only when its source row is of this conversation's own chat and
+thread and of the same origin (a Telegram message, or the app conversation
+and input); otherwise internally.
+
+The closing notice (`handover.closing_notice: true`): when the move ends the
+human gets one message, in Spanish, generated from the same inventory
+(`daimon_continuity_bridge::closing_message`), imported with the
+conversation as a notice and published by this core in the conversation's
+Telegram thread; its published receipt (`/v1/observe`, delivery
+`d-move-closing-ID`) closes the move. Over 4,096 characters it goes in parts,
+in order, the next ones under `d-move-closing-ID-p000002` and on. Each starts
+with its number ("2/3") and has its own receipt; a restart sends only the
+missing ones. The move is closed when every one of its `parts` is published,
+or settled as arrived by the operator ("Telegram writes"), not before. A person's Telegram message the
+closing act closed goes first, with its words, as old and not run; then each
+request of a person (or of an unknown author) that did not end with an
+answer: its date in Córdoba time, who by its label, one line of what it was,
+and "no sé si se hizo" or "se cortó" (consecutive ones of the same day,
+author and state with no words of their own share one line with a count:
+"2 audios"); sessions' and modules' requests as a count, with the list
+offered ("Si querés, te paso la lista") and never named by a path, since
+the person is on another host. The list is kept in
+`handover/ID.closed-from-sessions.txt` (0600) and the moved session's seed
+names it, so the conversation can give it when asked. Every session's or
+module's request is counted; the one that carries the message told first
+(the late packet the old engine packed it into) is marked "lleva el mensaje
+de arriba", only by the recorded link (the packet's row lists the original,
+of the same session, and the original's `late_context` names the packet):
+with no recorded link nothing is marked, whatever the words. Answered ones are counted as "cerrados", never "entregados";
+nothing is redone on its own.
+`cargo run -p daimon-continuity-bridge --example census -- BUNDLE.json.gz`
+prints how many of each row an export holds, read only.
+
+No conversation with a goal moves; its goal is cleared first (Nicolás,
+2026-12-22: "No mudemos sesiones con objetivos"). The held start refuses to import a bundle
+whose contract does not list its goals, lists a Gateway goal, a native goal
+the adapter read with a status other than none or cleared (Claude's transcript
+keeps the record of a goal `/goal clear` ended; a cleared goal of another
+session does not count), or a native goal that could not be read; whose `gateway_goals` table holds a row; or whose effective
+native session has no native read that says none or cleared. "Could not read" is its own
+state and refuses; it is never written as "no goal". The imported bundle is
+checked again (a kept translation too). The handover stays begun: the
+operator checks the flag first (`daimon-engine-flag STORE handover KEY`) and, if
+the handover is still in progress, aborts it (`daimon-engine-flag STORE abort ID
+REASON`); the goal is cleared on the old
+engine (its text kept in the seed), read back with
+`adapters/claude/goal-read.py`, exported again and the move starts again.
 
 There is no way back (R3) from this entry: the migration is one-way
 (Nicolás, 2026-12-13). After the flip, recovery is a forward fix on the new
@@ -219,8 +372,15 @@ written right after the topic is created and before any human message
 | Journal item (from the old engine) | Becomes |
 |---|---|
 | Telegram update in the home thread | Human original `tg:UPDATE`, author the Telegram user, answered in the thread replying to the message; a picture or sound comes with its message or is told as not read (below, #1554) |
-| Exactly `/stop` (or `/interrupt`), `/resume`, as the old engine recognized them (`x_control` in the journaled update: its `normalize_command` result, case and spaces normalized, or `stop_phrase` for a stop typed inside a message) | The conversation's stop (ledger withdrawals first, review r11) or resume, applied once by the journal key |
-| Any other command or subcommand (`/status`, `/stop status`, `/stop release`), a control the old engine did not name, a web control | A notice at the home, once: "... is not available in this conversation yet ... keeps serving". No state change |
+| Exactly `/stop` (or `/interrupt`), `/resume`, as the old engine recognized them (`x_control` in the journaled update: its `normalize_command` result, case and spaces normalized, or `stop_phrase` for a stop typed inside a message) | The conversation's stop (ledger withdrawals first, review r11) or resume, applied once by the journal key. A Stop pauses an active goal and records that revision on the stop; `/resume` lifts the Stop and resumes that goal too (unless it changed since, or the human paused it again during the Stop: that pause detaches it), recorded as the human who resumed, and says so. It always gets one answer at the command's place: resumed, nothing was stopped, kept until a new worker confirms the Stop, or refused while what was stopped may still run (`Core::resume_or_tell`). The core tells a Stop at the conversation's home; one asked elsewhere (the app) is answered there: "Stopped", in the core's words, only once it is confirmed, which is waited for up to a second, else "Stopping"; a new `/stop` of a stopped conversation is answered "Already stopped" on either. Because it may resume the goal, `/resume` needs the paired human's evidence like `/goal`: the Telegram sender (`from`), or the `author` the app names (typed `/resume` or the control `{"op": "resume", "author"}` the Gateway journals for the app's button); anyone else, or no sender, is told so where they asked and the Stop and the goal stay as they are. No other entry point resumes a conversation (refused). A goal paused apart from the Stop (`/goal pause`, the session, a pause before the Stop) stays paused, and the answer says so and names `/goal resume`. The two controls stay distinct |
+| `/goal [ARGS]` from Telegram (`x_control` `{command: "/goal", args}`, no old-engine change), typed in the app (`/goal ...`, the name in any case), or the app's control `{"op": "goal", "args", "author", "client_id", "return"?}` | The person's goal command, read as the old engine reads it (`src/app/goals.rs`, `session_goal.rs`): arguments trimmed, keywords in any case. none: shows objective, status, revision, who paused it and what waits; `pause`; `resume`; `clear` (also `stop`, `off`, `reset`, `none`, `cancel`); `edit OBJECTIVE` or any other text: sets the objective (at most 4,000 characters) and starts it. Differences from the old engine: no reply editor for a bare `edit` (told, nothing changes), no confirmation button before replacing a goal, no text-file objectives, and the accounting is kept across a replacement (the core's goal keeps it). Only the paired human changes the goal: the Telegram sender or the app item's `author` must be the configured `human` (never a default when the door carried none); anyone else is told so where they asked and nothing changes; anyone may see it. Recorded as that human. `Core::human_goal` applies it and the answer, in the same write, once per journal key (also when re-applied after a crash), goes where it was asked with the real result: set or resumed at revision N and whether it goes on now, when the running turn ends, or after `/resume` because the conversation itself is stopped; nothing was paused; no goal. A resumed or newly set goal really goes on on every harness, by the one rule below. The objective is kept exactly as written (only the keywords are folded). Typed in DaimonApp with a Topic selected (or as `#Topic /goal ...`) the Gateway queues it for that Topic as the command it recognized (below): `command` in `src/ingress.rs` is the one path of every command, from Telegram and from the app. A command the entry does not offer is answered as unavailable in the app too. An objective longer than a message is answered in several, whole. Tests `crates/daimon-core/tests/human_goal.rs`, `ingress` unit tests |
+| A command typed in DaimonApp for a Topic: with it selected, or as `#Topic /command` | `#Topic` is read with the names the Topics have now (`routing::profile`); a name or a selection that names nothing, two Topics, someone else's or a different one than the other indication names is refused in the app with the reason: no conversation changes and no model reads it. So is anything sent from a page that shows another entry generation, checked before it is journaled. An id sent again stays where it went first, once. A command waits in the flag store's `commands`, in the journal's order but apart from it, because an earlier entry would read it there, answer it on Telegram and confirm it: it is queued only for an entry that said at start that it takes commands (`FlagStore::register_entry`; an earlier entry's start ends that), and is otherwise refused in the app. One not started when an earlier entry takes over, when the conversation changes owner (also if it comes back; an aborted handover changes none), or after five minutes, also reserved behind another item, is closed for every entry in one transaction and the Gateway answers it in the app: not applied, or, when an entry had started it and did not confirm it, that its result is not confirmed yet and follows if it arrives (nothing, when its answer was already handed over). Compaction removes a finished command's payload, never its id and how it ended, so an id sent again is never a new command. The Gateway reads the name of any command once, in any spelling (`normalize_command`), before it decides what it is, so `/RESUME` is the Resume. Every command ends with one answer where it was asked: one the core refuses for good says why. `/stop` and `/resume` stay in the journal, which every entry reads; the general's own `/goal`, `/renew` and `/resume` travel as its text, as before, and its `/status`, `/model`, `/effort`, `/rename` and `/new` are queued. `crates/daimon-engine-flag/src/commands.rs` |
+| `/status`, from the same places | The conversation's state, answered once where it was asked: harness, model, effort, seat of the account pool, whether it works (and for how long), is stopped, held or at rest, messages waiting, goal, session. It changes nothing and needs no sender. The model and the seat are what the adapter reported since it was last started (`model.json`, `seat.json` in its state, the slot alone, never the account); before its first turn, the configured model. The goal is shown up to 800 UTF-16 units, marked where it was cut (`/goal` shows it whole), so the answer fits a Telegram message. No usage or quota: this entry does not have it. An app answer is shown in the app's conversation (`#Topic: ...`); with `app_stream` set, also in the Topic's own view. `src/status.rs` |
+| `/model [NAME]`, `/effort [LEVEL]` (or `/think`), from the same places | Without a value, what it is now, to anyone. With one, only for the paired human: the adapter checks it together with the configured options (`--check-config`), one it does not take is refused with its reason, and the rest is kept in `settings.json` in the entry's directory, for the harness the conversation is on. `default` takes the configured one back, `reset all` both. They are adapter options, so a new worker takes them: the present one is replaced before the next turn (`Core::restart_at_rest`), on the same native session. A running turn is never cut, nor is a task the harness runs in the background or whose end it has not told the model yet: until then turns run on the present worker, messages do not wait, and the answer says what it waits for. `/status` shows the choice, and what the last turn ran with where it differs. `src/commands.rs`, `src/settings.rs`, `crates/daimon-core/src/engine/restart.rs` |
+| `/rename NAME`, from the same places | Only the paired human. The Telegram writer renames the Topic with `editForumTopic`, which the relay takes for this Topic alone, and the person is told how it went where they asked. One at a time; one posted without an answer is told as uncertain and never posted again. The name goes to the flag store (`FlagStore::rename_conversation`): the other conversations find it by that name, and the Gateway takes it for the app's list and for `#Topic` |
+| `/new [NAME]`, from the same places | Only the paired human. The renewal of `/renew`, with its answers, and then the rename when a name is given |
+| `/status`, `/model`, `/effort`, `/think`, `/rename`, `/new` typed in DaimonApp for a Topic of the old engine | Not the entry's: the Gateway runs its own Telegram handler, once per message id, and shows what that answers in the app instead of posting it. Any other command there is refused in the app, but for `/goal` of a Claude Topic. `telegram_ingress.rs`, `run_app_command` |
+| Any other command or subcommand (`/pending`, `/fork`, `/stop status`, `/stop release`), a control the old engine did not name, a web control | A notice at the home, once: "... is not available in this conversation yet ... keeps serving". No state change |
 | A Telegram update without `x_control` (a caption "/resume", any command-looking text) | An ordinary message. State changes only on an operation the old engine recognized; there is no fallback parse (switch-on requires a Gateway with this PR) |
 | Instruction routed by a human from another surface (DaimonApp, another topic) | Cancelled by the old engine before it is journaled (`routing::dispatch`), in both modes; the entry refuses one that still arrives. The new engine has no path to answer at that origin, and answering anywhere else is the wrong destination |
 | Session request of an old-engine conversation (`obligation`, `from`) | With a door (below) it does not come through the journal. Without one, coordination off: refused by the old engine before admission (the tool's answer says so); one that still arrives is refused and logged. On: an original attributed to that conversation, answered internally |
@@ -332,6 +492,157 @@ native session. With `alerts` configured (below), an invalid file is also an
 any valid revision opens it before the refusal. Otherwise the incident is the
 notice and the health field. `--identity-check` and `--identity-write` of the old
 engine still validate the same file.
+
+### The base context and identity first
+
+Every harness gets one standing text, composed in the kit
+(`adapters/kit/src/context.rs`), the identity always first:
+
+1. the standing identity, then (only with one: a `body_orientation` or
+   `doctrine` without `standing_identity` refuses the start, and never stands in
+   for it) `body_orientation` (the being's orientation for
+   this body, for CompAII its `EMBODIMENT.md`) and `doctrine` (an owner-held
+   doctrine file), each validated as the identity is (16 KiB, last valid
+   revision served, an invalid one at start refuses the start), then a role's
+   duties;
+2. `# This body`: the display name (`display_name`), the embodiment label
+   `<being>.<harness>@<host>` (daimon-matrix `embodiment-labels.md`) from one
+   source, the owner's labels registry (`labels_registry`,
+   `dm.labels.registry/v1`, validated by daimon-matrix's rules as DMK's
+   writers do): the being's name is the registry's for the `being_ref` of the
+   harness's DMK binding (the `dmk_recall` custody of its MCP list), the host
+   is its `body_ref`'s, the harness the session's, so a harness switch
+   changes it. A being the registry does not name, a harness without a DMK
+   binding, or a registry with embodiment overrides (keyed by embodiment ID,
+   which a binding does not name) gives no label, which the entry says at
+   start; a name is never invented. The adapter tells the label only once
+   the start's own offer of the owner's servers accepted that same binding
+   (being and body, checked against the binding file); refused, missing or
+   of another body, there is none, which the adapter says, and the turn's
+   head then says `not labelled (display name "…")`, never passing the
+   display name for a label. The DMK write line is likewise chosen from that
+   offer, for this harness. That offer is the final one: the standing text is
+   composed from what the harness start actually runs with, once the harness
+   took out what it cannot run (Codex leaves out a server its own
+   configuration also defines, and the binding goes with its server), and
+   again at every later start of the same session (a Codex revival or
+   workspace change, a Claude restart or seat move), so a label or write line
+   is never told once its server is no longer given; each turn's head follows
+   the latest start too. `embodiment_label`, an owner's earlier
+   parts, is accepted but never served: only checked against the derived
+   label, a difference said. Then the engine, harness,
+   version and model, the conversation and workspace, the project and revision
+   (C11: the workspace checkout's `origin` repository as `owner/name`, else its
+   directory, the short commit and branch, read by the adapter with `git` at
+   open and resume; the remote's query, fragment and userinfo are cut and
+   only plain name parts are told, so no credential in any of them is read
+   out; "no project checkout in the
+   workspace" without one), who the paired human is (below), the
+   routed/peer-data and holds lines, a `daimon_status` hint only where the
+   owner's servers give it, the skills line where there are plugin directories,
+   the Telegram style for harnesses other than Claude, where earlier sessions
+   are (no history tool yet), and the DMK line, chosen by the write route the
+   owner configured (the arbiter's ruling): with a `dmk_curate` server (giving
+   `dmk_remember`) read with `dmk_recall` and write only with `dmk_remember` /
+   `dmk_correct`, which record the body as the author; without it, this body
+   cannot write memory yet and says so to the person. A wrapper is never named
+   to the model, and the model is never asked to set a source (`dmk_writer`
+   stays a validated key, unused in the text);
+3. the workspace's `CONTINUITY.md` (8 KiB, a regular file, framed as a
+   possibly stale project checkpoint);
+4. the file rule and a profile's own rule.
+
+The paired human is one person, whom each client knows by an identifier of
+its own. `human_identity` names an owner-held JSON file (a regular file only its
+owner can write; an invalid one refuses the start), `{"name": "...",
+"identifiers": [{"client": "telegram", "id": "..."}, {"client": "web", "id":
+"..."}]}`, clients being the surfaces' names (`telegram`, `web`, `matrix`).
+Without it the entry's `human` is the paired identifier on every client, unnamed,
+as before. The file is read once, at start, and that same description is given
+to every session. The core resolves each person's original by its surface and
+identifier (`TurnInput.speaker`: client, identifier, `paired`, `evidence`, name) and the kit
+writes one frame for all: `Ana (your paired human, through Telegram,
+authenticated by the gateway)`, or `human:ID (through Telegram; not your paired
+human: who wrote it is not known)`. "Authenticated" is said only on positive evidence:
+the entry records on every person's original what its door said of the author,
+`SurfaceEnvelope.author` (the one envelope field the core reads): `carried`
+where the door carried the identifier, `presumed` where it carried none and the
+entry wrote its paired human by default (a DaimonApp submission without an
+author, a Telegram update without `from`). Presumed reads `human:ID (presumed
+to be Ana, your paired human: this DaimonApp web door carried no author, and
+nothing authenticated who wrote it)`. A Tribu mention names no author: the
+entry keeps it under the tribe member's own identifier (`human:tribe-member`,
+`model::TRIBE_MEMBER`, never one of the paired human's), with nothing said of
+evidence, so the record holds no value an earlier release cannot read and an
+earlier release reads it as someone who is not the paired human. The core
+tells it apart by that author, and a mention an earlier entry kept under the
+paired human's identifier by its Matrix surface and `tribu:` key. Wherever its
+author is told again it is a member of the tribe, never the paired human: the
+prompt and a steer read `A member of the tribe (through Matrix; who wrote it is
+not recorded, and it is not presumed to be your paired human)` (with or without
+a paired human described, also after a restart), the record after a compaction
+names `a member of the tribe (who is not recorded; not your paired human)` and
+never lists what they said among the human's decisions, and a member gives a
+turn no human authority: a consultation it opens names no human original and
+is attributed to the conversation. One decision in the core
+(`human_authority`) says whether an original carries the paired human's
+authority: a person's original, not a member of the tribe's (also a mention
+an earlier release kept under the paired human's identifier) and, where the
+paired human is described, under one of their identifiers. Every path asks
+it: the turn's authority to consult, a consultation's link back to its human
+original (one an earlier release opened for a mention gives the next hop
+none), the corrections a return carries (only the paired human's own later
+words, never a mention or another person's), and the decisions the record
+after a compaction keeps. An original kept
+before the field (no envelope, or one without it) is not recorded, and reads
+neutrally (`whether the door carried it was not recorded, so it is not known to
+be authenticated`): absence is never taken as carried. A routed original keeps its attribution. Inputs of
+one turn from different places each name their own.
+Each submitted turn (not a native goal continuation, nor a steer, which
+carries its speaker but no situation) begins, after the standing identity, with
+`[Now: TIME. Place: PLACE. This body: LABEL.]`: the time it was prepared, where
+its inputs' answers go and who reads them (or "each message names its own"),
+and the label of the harness it runs (without one, `not labelled`, with the
+display name said as such). The kit keeps no turn text: a turn keeps its facts
+(its inputs, attachments and pictures, the seed, the continuity block, what is
+told of the previous turn's end and the time it was prepared), and one
+function (`render::compose`) writes its text at each send, reading from the
+process that receives it then the label of that process's offer and whether
+the standing identity is still owed. A turn sent again (to another seat
+after a refusal before work, to a revived process, or a continuation in a
+new process) is told the body it reaches, with the same inputs, time and
+pictures. A goal continuation is a kind of content, composed the same way.
+
+Without the entry's base context (a raw open request) only 1 and 4 are given.
+With it, a turn that ended at a quota boundary after work, was stopped or has
+an unknown outcome is told in the next prompt. An adapter tells the core where
+the harness keeps the transcript (Claude Code's `.jsonl`, Codex's rollout), and
+the seed of the session that follows names that path.
+
+Identity first: Claude (`--system-prompt`, an unrecorded custom prompt through
+the Agent SDK bridge) and Codex (`baseInstructions`, on `thread/start` and
+`thread/resume`) take the standing text instead of their own base prompt,
+followed by the reviewed appendix of `adapters/{claude,codex}/identity-first/`
+(compiled into the adapters) for the installed version (and Codex model): the
+exact one, else the newest older, else the newest. Without one (an unknown
+version, a Codex model with no capture) the text keeps the append placement,
+said on the adapter's error output. Neither harness records a base prompt it
+takes over a resumed thread, so each native operation that carries one leaves
+a receipt once the harness answered it (Codex's `thread/start` or
+`thread/resume`, every attempt; Claude's start, after its `initialize`): one
+line of `identity-placement.jsonl` in the adapter's state directory (past
+1 MiB kept aside once as `.1`), also said on its error output
+(`identity placement: {...}`), with the time, the process, the version and
+model, the operation and its session (thread), the placement, the appendix and
+whether it is exact, `base_sha256` of the base text the request actually sent,
+`standing_sha256`, why where it was not placed first, and the outcome:
+`accepted` (the harness acknowledged the request that carried that text;
+`placement: identity-first`) or `failed` with the error (`identity-first not
+placed`). Choosing a placement records nothing.
+`--option identity-first=off` is the rollback. Antigravity takes it at its system-prompt rank (agy-sdk replaces
+"You are Antigravity"; ACP appends). Check the appendices against an installed
+harness with `scripts/harness_identity_appendix.py` (copy it with
+`adapters/{claude,codex}/identity-first/` into the release, same layout).
 
 ## The conversation's role (#1785)
 
@@ -516,13 +827,24 @@ fields and positions, never a configured value. `GET /v1/health` gives in
 `mcp_servers` what the running harness was started with (the adapter writes it
 to `mcp-servers.json` in its state directory): `configured`, `left_out` with
 its `reason`, or `not_selected` for this harness or conversation. `configured`
-means the harness was given the server, not that it loaded it.
+means the harness was given the server, not that it loaded it; with
+`provided_by: harness` it is the harness's own definition of that same server
+that runs (Codex, below). The entry reads the reports and the processes of the
+adapter it started last, in the state directory that adapter's arguments give
+it; each report names its harness, and one of another harness or of an earlier
+start is not shown. The entry removes no report, and an adapter writes or
+removes only a file that is a report: an owner's list at that place stays. For
+Codex `skills` is what the harness itself listed (`skills/list`) for the
+thread's workspace at its latest start: name, scope and whether it is enabled, or that the question failed (`error`,
+with its code and none of Codex's words).
 
 **Codex** merges a thread's servers into those of its profile and project. With
 a list, even an empty one, the adapter reads that configuration before it
 starts or resumes a thread and turns every server of it off, and the plugins
-and apps with them. A listed server whose name Codex's configuration also
-defines is left out (the two would be merged); the controller's name there
+and apps with them. A listed server that Codex's configuration defines too, with the
+same command, arguments and variables and nothing else, runs once: Codex's stays
+on, with the owner's approval, and the health says so. Any other listed server
+whose name Codex's configuration also defines is left out (the two would be merged); the controller's name there
 refuses the start. Without a list nothing changes. The owner's selection also
 approves the listed tools (`approval_mode`): under `never`, the default, stock
 Codex refuses every tool that declares no annotations (#1633).
@@ -812,8 +1134,24 @@ add-text --help` and `update --help` first and refuses every write with
 entry only after its `dmk` reader runs such a release; the reader's per-harness
 binding does not depend on it and can be deployed alone.
 
-Every write carries `source_instance` = the binding's `body_ref` and
-`source_version` = `daimonapp-dmk-curate-mcp/1`, whatever the model sends;
+Every write carries `source_instance` = the body's label and `source_version` =
+`daimonapp-dmk-curate-mcp/1`, whatever the model sends. The label follows the
+same invariant as the DMK session harvest: `<being>.<harness>@<host>`
+(`compaii.claude@itaca`, daimon-matrix `docs/embodiment-labels.md`). `being`
+is the owner labels registry's name (`--labels`, `dm.labels.registry/v1`,
+owner-only, outside every repository) for the `being_ref` of the binding of
+the pool written; harness and host come from that binding's `body_ref`. The
+server reads both at every start, so the label always follows the custody a
+`select` set, of this being or another. Nothing on the command line names the
+being. The registry is validated by daimon-matrix `labels.validate_registry`'s
+rules, mirrored: exactly `schema`, `beings` and `overrides` (`"overrides": {}`
+when there are none), valid being refs and names, no shared name. A binding
+names a body, not an embodiment ID, so while the registry holds any override no
+label is derived (`labels_override_unresolved`). A binding whose being the
+registry does not name starts no server, and
+`select` refuses it before changing the list (it reads the writer's options
+with the writer's own parser). The label is the form CompAII's DMK records
+already use for body-attributed experience;
 the model may add `subject`, `mode`, `reported_at`, `date_precision`,
 `evidence` and `correction_of`, and a correction keeps the record's earlier
 provenance. Writes go to the binding's one pool (`--pool NAME` when it has
@@ -834,6 +1172,7 @@ binding, changes nothing:
 ```sh
 python3 -I -B scripts/core/topic_dmk.py curate --list $ST/mcp-servers.json \
   --script /srv/development/debian/releases/daimon-core/current/scripts/dmk_curate_mcp.py \
+  --labels /home/debian/.local/state/daimon-matrix/labels/registry.json \
   --backup .before-dmk-curation-$(date -u +%Y%m%d)
 ```
 
@@ -1110,8 +1449,44 @@ which processes it started (number, start time and boot), for which session and
 conversation, before it gives them work (`daimon_core::lease`). At its start and
 every 10 min (`lease_check_ms`) the entry looks at the records whose lock
 nobody holds, and ends the processes there, which no worker can follow. A
-process that is not the one written down is not touched. `GET /v1/health` lists
-in `processes` what is alive: conversation, number and worker.
+process that is not the one written down is not touched. A process is known
+whole (number, start time and boot) from the moment it is started, while nobody
+else can have its number, and one that ended before it was written down never
+is: whoever has its number later is not taken for it. `GET /v1/health` lists
+in `processes` what is alive: conversation, session, number, start and worker.
+
+One rule holds for what a record names, for the entry and for the next worker
+of the session:
+
+| What it names | What happens |
+|---|---|
+| Runs, and is proven to be of this state directory | It is ended, and the session opens |
+| Runs, and is not proven | It is not signalled. The session does not open beside it, as both would write it; the entry and its other sessions go on |
+| Is gone | The session opens |
+
+The proof is the directory the record says it was written in (path, device and
+inode). A copy of the directory, or one that was moved, has another. The record
+of a release before #1893 does not say it: there the process itself must write
+a file directly in this directory, as the kernel shows it (`/proc/PID/fd`; a
+harness has its log there). A path in its arguments, a file linked from another
+directory and the socket's name prove nothing, and nothing makes up for a
+record that names another directory. The holder of a held lock is asked,
+stopped or ended only with that proof and with that very lock open. A process
+that no record of this directory names cannot be known here: do not run two
+copies of one state directory.
+
+A session that waits this way has three ways on:
+
+- By itself: its worker looks at the process four times a second, with no
+  model, and opens the session when it ends.
+- Meanwhile what is written waits, unsent. The conversation gets the notice of
+  any session that does not open, once, with the process and its start, and
+  `processes` shows it with `left`.
+- Whoever sees that the process may be ended does it by name, with the three
+  values of `processes`; the entry may be running or not:
+  `daimon-entry end-leftover <config.json> --session ID --pid N --start N`.
+  It ends that process, with all below it, and nothing else, and refuses the
+  worker that has the session now.
 
 A record that is there and cannot be read names somebody unknown. The session
 does not open and says which file it is, the entry ends nothing of it, and
@@ -1127,7 +1502,19 @@ What a turn starts on purpose to outlive it is for `scripts/process_lease.py`
 The POST is made only after `sending` is durable (`Some(Ok(()))`). Only a
 known-unsent write is owed again (no connection, or a 429); anything else (a
 relay 502 after Telegram accepted, a lost answer, another refusal) leaves the
-delivery uncertain, never re-posted by itself.
+delivery uncertain, never re-posted by itself. So does a cut after `sending`
+is stored and before the POST: nothing tells the two apart, and later
+deliveries go on.
+
+The way out is the operator's (`src/deliveries.rs`, with the
+`control_secret`): `daimon-entry deliveries CONFIG` lists the uncertain ones
+of the conversation (id, revision, part, kind, since, first words); after
+looking at the surface, `--resolve ID --revision REV --as arrived|send-again
+--reason TEXT` settles one. The revision names the uncertain attempt that was
+looked at, and there is no default: a delivery sent again and lost again has
+another, so the same request, late or repeated, is refused (409). Sent again, it takes the ordinary path, so it arrives after what
+followed it, and gets a receipt of its own. Anything not uncertain is
+refused. The journal's `delivery` event keeps who and why.
 
 A transient core failure leaves the item reserved; the conversation's later
 items wait (order kept).
@@ -1172,9 +1559,9 @@ items wait (order kept).
   asks, with or without a human original behind it (the gate was removed on
   2026-12-19); the chain-length limit and the loop brake bound a chain across
   engines, and a human Stop still revokes it. The turn's human original, when
-  it has one, is the request's parent, fixed when it opens; without one the
-  request has no parent (the old Gateway, which is to be switched off, still
-  refuses a request with no human message behind it). Once the core committed it, the entry
+  it has one, is the request's parent, fixed when it opens; without one (a
+  goal's continuation, a heartbeat, a worker's end, another conversation) the
+  request has no parent and stands on the asking conversation itself. Once the core committed it, the entry
   publishes it on the core's thread, when the outbox moved, as a pending
   request in the ledger keyed by the requester and the consultation id:
   only a committed consultation is published, and one a Stop revoked never
@@ -1195,20 +1582,41 @@ items wait (order kept).
   session. A selector is the profile's own (a stable `tID` or a one-token
   name) or, when none matches, a target's whole display title, without case
   and with runs of spaces as one ("Wiggle Stash"); several targets with that
-  title are a clarification, never a pick. A requester born on the new
+  title are a clarification, never a pick. `general` names the integrating
+  entry's topic, and so does that topic's own title. The request's author is always the asking
+  conversation, whatever opened its turn. With no human message of its topic
+  behind it, its record names that conversation (`asked_by`), says it asks on
+  nobody's behalf (`on_behalf_of: null`) and gives the target no human
+  authority. Either way the target works with the access its own topic
+  has, as for the handoff of a goal round, and gains no other. The
+  request stands on one inert parent of the asking conversation (one per
+  admission epoch), or on the human's message. A requester born on the new
   engine (a topic the new core created) has no session in the old store:
-  the human message its request stands on is retained against an inert
-  anchor session made for it then (no native thread, a fresh start forced,
-  no title), only while the flag says the new engine owns it; no worker of
-  the old engine runs it. The limit of local dependencies of one original
+  that parent is retained against an inert
+  anchor session (no native thread, a fresh start forced, no title), only
+  while the flag says the new engine owns it; no worker of the old engine
+  runs it. The Gateway makes it at that topic's first request or, since
+  #1917, when it journals the first Telegram message of an allowed human
+  there, bound to the sender: `app_stream` writes under it, so the topic
+  shows in DaimonApp and the Mini App. The limit of local dependencies of one original
   counts, for a requester of the new engine, only the requests the ledger
-  still holds open (a returned or withdrawn one frees its place): the core
+  still waits on (one answered, also without confirmation, or withdrawn frees its place): the core
   bounds its own chains (depth, loop brake, budget), and one human message
   may drive a long goal of sequential rounds (Ratios, 2026-12-20). The old
   engine's own turns keep the lifetime bound of 16. What it decides (no such topic, a topic with no session,
-  itself, an arbiter, the limit) is final: the request is `refused` in the ledger. An admitted request's
+  itself, an arbiter, an archived one, the limit) is final: the request is
+  `refused` in the ledger at once, with why and what the asker can do (the names
+  there are, for a name no topic has). An admitted request's
   obligation (`author.consultation`) takes the request in the same ledger
-  transaction; a store failure leaves it pending. A Stop withdraws the
+  transaction; a store failure leaves it pending, for ten minutes at most, and then it is
+  refused. A taken request never waits in silence (`answer_new_engine` in
+  `src/app/session_requests.rs`, every two seconds): an answer the ledger
+  missed is emitted again; one whose turn ended with no answer, or that the
+  provider's quota or the old engine's global Stop ended, returns `final_unconfirmed`
+  with why; one whose answer the ledger does not take, not taken by a door, or not started
+  after ten minutes says so once, as progress. A real answer that comes
+  later returns to the commission, which is still open ("A request of the new core in the old
+  Gateway", below, has every state). A Stop withdraws the
   requester's requests (pending, taken, or refused and not read) with its
   obligations: one taken after the Stop is withdrawn from the start, and the
   Gateway dispatches such a request (first handoff, door resend, queue
@@ -1218,10 +1626,10 @@ items wait (order kept).
   open, read in one snapshot of the ledger, so stopped work never starts, through live admission or
   recovery. Answers and refusals follow one keyed rule: received before (a
   lost acknowledgement), the same receipt; withdrawn, nothing; an open
-  consultation, its return (an answer only when final); otherwise one late
-  session result. A refusal is closed in the ledger against its receipt.
-  Past the consultation deadline it ends with a notice that, unless a Stop
-  withdrew it, it is still asked; the request stays. A request to a moved
+  consultation, its return, which closes it only when it says so (see
+  "Commissions and their ways out"); otherwise one late session result. A refusal is closed in the ledger against its receipt.
+  Past the consultation deadline it is checked, not ended; the request
+  stays. A request to a moved
   topic goes on through its door (#1694).
 - **The old engine's earlier half** (consultations as ledger obligations,
   `cross_engine`), never switched on:
@@ -1251,7 +1659,46 @@ items wait (order kept).
   of #Rewrite; the receipt is the return original. A redelivery after a lost
   receipt finds the same return. A stop withdraws the obligation first; a
   later answer is receipted `suppressed:request withdrawn` and never read,
-  also after resume.
+  also after resume (`suppressed:request refused` when the request was refused).
+
+### A request of the new core in the old Gateway: its states
+
+Three records hold it: the ledger (its row in `requests`, its obligation and
+that obligation's events), the old store (the admitted request, its queued
+instruction and the topic's results) and the asking core. Two rules, each
+decided in one ledger transaction:
+
+- **Refused or run, never both.** `settle_request` refuses only a `pending`
+  request that has no obligation; `register_obligation` opens an obligation
+  only while the request is not refused, closed, withdrawn or another
+  obligation's, and otherwise records it `withdrawn`. Every dispatch (the first
+  one, a door, the recovery of a stalled queue) needs the obligation `open` and the
+  request not refused, closed or withdrawn, whatever an earlier version left.
+  The target is the one of the admission: a pass that finds the request
+  admitted in the old store reads no selector again and refuses nothing.
+- **A notice is never the last word.** `emit_notice` writes only while there is
+  no final event. `emit_answer` writes the topic's own answer whatever was told
+  before, once per result, and says that it corrects the notice. The recovery
+  looks at every open request, answered or not, and at the returned ones too
+  when the Gateway starts or a write failed. While the old store has an answer
+  the ledger did not take, no notice says there is none.
+
+| State | `requests` | Obligation | Old store | If the Gateway dies, or a store fails, here |
+|---|---|---|---|---|
+| Asked | `pending` | none | nothing | The next pass takes it. |
+| Admitted | `pending` | none | request and queued instruction | Nothing can run. The next pass finds the admission and registers its target. After ten minutes of failures (counted by one process) it is refused. |
+| Refused | `refused`, then `closed` once read | none, or `withdrawn` if it had been admitted | nothing, or `withdrawn` | Final. The entry reads the refusal again until it is receipted. |
+| Withdrawn (a Stop of the asker) | `withdrawn` | none or `withdrawn`; `returned` if it was answered before | nothing, or `withdrawn` | Final. A result written later, also by the recovery, is receipted as suppressed. |
+| Taken, queued | `taken` | `open` | queued | Sent again by the next start or the stalled-queue recovery, under the open obligation. Ten minutes after it was taken, told once. |
+| Running | `taken` | `open` | accepted, its turn running | The old engine's own recovery decides the turn; it is never sent twice. |
+| Answered | `taken` | `open`; `returned` once a completed one is delivered | the result | Before the event is written: the recovery writes it. After: the entry delivers it under the event's id, once. A ledger that keeps refusing it: told once that the answer is kept. |
+| Ended with no answer | `taken` | `open` | the turn over, or decided (quota, Stop) | After thirty seconds (none for a decision; counted again by a new process) the notice is written. |
+| Notified | `taken` | `open`, with the notice | as above | The notice is delivered once; the commission stays open ([ADR 0011](adr/0011-commissions.md)). An answer is still looked for. |
+| Late answer | `taken` | `open`, with the notice; then `returned` | the result | Written as any answer, with the correction. It returns to the commission; if the asker closed it before, it is a late session result. |
+
+The provider's quota ends such a request: resuming one by itself at the reset
+needs a caller with a turn of the old engine, which a conversation of the new
+core has not. It is told so and asks again.
 
 ## Evidence
 
@@ -1273,6 +1720,18 @@ the consultation; an unwritten publication not holding a door answer; a
 Stop of a moved requester journaled while its entry is down, with either
 entry back first, and a Stop whose withdrawal fails, each holding the
 handoff and a waiting refusal behind it.
+`tests/core_journeys/j_unattended_asks.py` (CI): requests born in the
+continuation of a goal, with no human message, to a native topic and to one on
+each portable route (synthetic Claude and `agy` workers): the author the target
+reads, one answer, the Gateway down as it asks, an answer the ledger missed
+across a Gateway restart, a late answer, a refusal with the names there are, and
+a turn or a worker that ends with no answer; the author as the target's own tools
+give it; a final answer the ledger refuses past every grace, and one that follows a
+notice, each lost across a restart, on every route; a request admitted before the
+ledger had it, with its name made ambiguous, and one refused meanwhile; a turn
+the provider's quota refuses. The exclusive decisions are also in
+`crates/daimon-engine-flag/tests/crosscheck.rs` and
+`src/app/general_fixtures_tests.rs`.
 `tests/core_journeys/j_rewrite_entry.py` (CI, with the release build of the
 old engine): the door (rows D1-D6: once across retries and each side down,
 forgeries, Stop and the human first, a private request, a Stop still in the
@@ -1288,12 +1747,126 @@ Results in the receipt `rewrite-entry-20261213.md`.
    cancelled** (its card shows it); the human writes to #Rewrite in its
    Telegram thread. Answering at the origin needs an old-engine path that
    records a foreign answer as the routed instruction's delivery.
-2. **Coordination on** needs review item 5 first (see above). Consulting
-   an old topic served on a portable route (Claude and the other foreground
-   engines) is refused with a ledger event and closed, never routed: #1576
-   carries ordinary retained returns on that route, but the consultation's
-   answer is found only as a local Codex turn that names the obligation, and
-   the portable route has no durable obligation → instruction → turn link
-   yet (item 5).
+2. **Coordination on** (`cross_engine`, never switched on) needs review item 5
+   first (see above). Only that earlier half refuses to consult an old topic
+   served on a portable route. A request of `ask_outside` (#1728) is an
+   ordinary session request of the old engine: a topic on Codex, Claude or
+   Antigravity (`agy_cli`) takes it and its answer returns. Still refused, at
+   once: a topic served by the Antigravity SDK worker (`agy_cli` off), which
+   takes no session request from anyone. A topic of the old engine that works
+   on such a request cannot hand it on to a third one from there. On a portable
+   route its controller refuses every call in that turn, reads included, as
+   for any request with no human original behind it.
 3. P2: drafts (reactions and "typing": #1776); media are answered with a note
    and not read (later: read, #1554).
+
+## Commissions and their ways out
+
+A commission is work handed over: a consultation of another conversation, or
+external work the conversation registered (ADR 0011). It stays open until
+somebody closes it.
+
+| State | What it means | Ways out the daimon has by itself |
+|---|---|---|
+| `asked` | no answer yet | the answer; at the check date the owner is told; the owner's `report` closes it |
+| `answered` | answered without a report | the executor's `report` (it is reminded at the check date) or `<daimon-result>`; the owner's `report` |
+| `progress` | something still runs | the same; a worker registered for it wakes the executor at its end, and puts the check off meanwhile |
+| `blocked` | needs somebody, or its checks ran out; shown to the human | any later answer, report or end of the work reopens it; the owner's `report` closes it |
+| `done`, `declined` | closed | a new consultation that names it (a `follow` that reopens the same one is a later change) |
+
+- **Who may say it.** Whoever serves it (`report`, `<daimon-result>`), and
+  whoever asked: `report` with `done` or `declined` settles one's own
+  commission without waiting for anybody.
+- **Checks.** The first after `consultation_deadline_ms` (2 h in Ratios), then
+  each twice as late, at most 24 h apart. After `commission_checks` (4) over
+  the commission's whole life it is `blocked`, shown once, and not checked
+  again; nothing resets that count, nor the loop brake's. A worker registered
+  by the turn that takes the end of another counts for the brake as a
+  continuation does; a braked conversation keeps the results that come in its
+  queue, says so in the conversation, and goes on with the next message.
+- **External work.** `register_worker` names a file, a unit or a time that
+  marks the end. A mark older than the registration counts. The end comes
+  back as an ordinary message with the evidence (the exit code when the file
+  holds it, or the unit's), once, with or without a goal, also after a
+  restart. Past its checks the mark is looked at once an hour, for seven days
+  from the registration.
+- **The harness's own tasks** become the same record when they outlive a
+  turn, each one under the harness's own id, so two described alike stay two.
+  Claude reports them with status, exit code and output file, and tells the
+  model first: the core stays silent only where the notification Claude gave
+  the model names that task and the native turn that read it completed. Any
+  other turn or text is no evidence, and the core tells the end after the
+  grace. Codex reports its subagents' turns, with their status and thread; it
+  has no exit code for them, and a replaced app-server leaves none behind. The ACP and Antigravity adapters report nothing: the
+  answer of `register_worker` says so, and a file mark works there.
+- **Between entries.** A report travels in the obligation ledger as an event
+  of a kind both engines know (`completed` for done and declined, `progress`
+  for progress and blocked) with `report.state` in its body. A conversation of
+  the old engine has no `report`: its `<daimon-result>`, or
+  `final_unconfirmed` without one, is read as `done` or `answered`, and at a
+  check date it is asked once more under its own key (`<consultation>~<n>`).
+  That reminder goes to the conversation that took the question, by its topic
+  id, never to whoever has the title now; if the ledger does not name one,
+  nothing is sent and the checks run out. Each check date allows one
+  reminder at most, and only if the last question had been answered when the
+  date came. A date that finds the answer still awaited is spent with no
+  reminder, and an answer that comes later sends none by itself. The date
+  that reaches the limit blocks the commission instead of asking, so there are
+  at most `commission_checks` - 1 reminders. An answer that comes after that is
+  read by whoever asked and leaves the commission `answered` (or `progress`,
+  or closed, as it says): nobody is asked again, and if it is still open at one
+  more date it is `blocked` again and shown again. A question is answered by the
+  last event of its own obligation, and never by the old Gateway's notice that
+  the request or its answer still waits there. The asker reads such a notice,
+  and it is no return of the commission.
+- **A handover** carries every result still to be read, not only the last one.
+  A return has one id for good, that of the original it was born as: every
+  copy of it is an original with that id, and the package of either side names
+  the id with its text. Taking one in, from a package or from the journal, is an
+  insertion where it is not there yet, so no order of moves gives it twice. One
+  that comes for a commission its asker closed meanwhile is read as evidence and
+  opens nothing. The check of an import reports a return its record lists and no
+  document holds.
+- **Rollback.** The records are optional fields of the consultation, the
+  goal's wait and the original, so the earlier release opens the same store.
+  There: an open commission ends at its next date with the earlier notice
+  ("expired without an answer"), workers' marks are not looked at, a wait of
+  several conditions uses only the first, answers to reminders are not
+  returned, and a record that release rewrites loses the new fields. Before
+  a rollback, list the open ones (`/v1/observe`, `consultations` in state
+  `open`). An answer keeps the event id the earlier release computes for it,
+  whatever its report says, so after a rollback no answer is given a second
+  time.
+
+## Goal states and their ways out
+
+Every state a conversation's goal can be in, and the call that gets it out.
+No state lacks an exit from the session; the human's Stop is the human's.
+
+One rule for every transition that makes a goal eligible to go on (set,
+replaced, resumed from a pause, a wait or the brake; by the human or the
+session; with a turn running or not): the core stores the goal's one wake
+(`Core::became_eligible`). Once the conversation may run, the core continues
+the goal in a turn of its own, with the plain continuation prompt (the wait's
+prompt when a wait ended). The stop hook of a turn that ended in this process
+may take the wake instead: the core waits `interrupt_grace_ms` after such a
+turn's end before it starts its own, so the goal goes on exactly once either
+way. On an idle conversation, or after a restart, no hook is to come and it
+goes on at once. The pre-continuation check still applies (a spent brake, an
+uncertain step, a refusal's backoff, a hold). Only harnesses with a native
+goal are continued this way. With the harness's background work pending,
+the core's continuation parks the goal until it ends, as a stop hook's
+request does. Tests: `human_goal.rs` (also property tests over arbitrary
+human and session sequences), `loop_brake.rs` (every holder × every actor and
+operation, each row with its way out).
+
+| State | From the session | From the human |
+|---|---|---|
+| None, or complete (cleared) | `goal_set` | `/goal OBJECTIVE` |
+| Active | `goal_pause`, `goal_set` (replace), `goal_clear`, `goal_wait` | `/goal pause`, `/goal OBJECTIVE`, `/goal clear` |
+| Active, waiting (`goal_wait`) | `goal_resume` (ends the wait and goes on), `goal_set`, `goal_clear`, `goal_pause`; any message, request or result wakes it | any message, `/goal resume` |
+| Active, braked (the loop brake) | `goal_resume` from any turn lifts this revision's brake, `goal_set`, `goal_clear`, `goal_pause`. The session never resets the brake's counters (the arbiter's rule): while they are spent, continuations stay refused until the next message, request or consultation result, which starts the count again | any message; `/goal resume`, also after the session resumed or replaced it (the human's resume releases whatever holds the goal: pause, brake or both, and starts the count again; it answers "nothing was paused" only when nothing holds it). `/goal` shows a braked goal as "held by the loop brake". The session's own ways forward are results it set up: a consultation's new answer, or its background work ending (for a stall) |
+| Paused (by anyone, also by a Stop) | `goal_resume`, `goal_set`, `goal_clear`, `goal_wait` (resumes it to wait) | `/goal resume`, `/resume` when the Stop paused it |
+| Any state, the conversation stopped by the human | refused (`paused`): only the human lifts a Stop | `/resume` |
+| A continuation turn whose goal changed meanwhile (`goal_changed` for set, clear, pause, wait) | `goal_get` reads the current goal; `goal_resume` (never refused for this) adopts it for the turn, then every call acts on it | — |
+| A call naming a turn that ended (`stale_capability`) | call again from the turn that runs, or outside any turn | — |

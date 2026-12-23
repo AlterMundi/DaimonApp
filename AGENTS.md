@@ -1,5 +1,7 @@
 # Integration requirements
 
+Read [NORTE.md](NORTE.md), this project's map, before planning, reviewing or ruling on work here.
+
 Shared conversation features must work in DaimonApp with Telegram disabled.
 Keep ownership, admission and durable state in the Gateway. Telegram-specific
 rendering and receipts belong in TeleDaimon or its projection adapter. Qualify

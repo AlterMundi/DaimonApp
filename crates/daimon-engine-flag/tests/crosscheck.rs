@@ -16,7 +16,7 @@ mod cases;
 
 use daimon_engine_flag::{
     ConversationKey, EffectAdmission, Engine, EntryPoint, EventKind, FlagError, FlagStore,
-    IngressKind, Obligation, declaration, declared_disposition, request_content,
+    IngressKind, Obligation, Request, declaration, declared_disposition, request_content,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -59,6 +59,202 @@ fn steps(s: &FlagStore) -> Vec<(String, Option<String>)> {
 
 fn step(name: &str, event: Option<&str>) -> (String, Option<String>) {
     (name.into(), event.map(str::to_owned))
+}
+
+/// A request waits until an event other than progress answers it, also one
+/// its executor did not confirm; a withdrawn one waits for nothing.
+#[test]
+fn a_request_waits_until_it_is_answered() {
+    let waits = |s: &FlagStore| -> usize { s.unanswered().unwrap().len() };
+    let mut s = FlagStore::memory().unwrap();
+    ledger(&mut s, &[]);
+    assert_eq!(waits(&s), 1);
+    ledger(&mut s, &[("p1", EventKind::Progress)]);
+    assert_eq!(waits(&s), 1);
+    ledger(&mut s, &[("f1", EventKind::FinalUnconfirmed)]);
+    assert_eq!(waits(&s), 0);
+    assert_eq!(s.obligations_in("open").unwrap().len(), 1);
+
+    let mut s = FlagStore::memory().unwrap();
+    ledger(&mut s, &[]);
+    s.withdraw(&alpha(), Some("req-1"), 3).unwrap();
+    assert_eq!(waits(&s), 0);
+}
+
+fn consulted(s: &mut FlagStore) -> (Request, Obligation) {
+    let r = Request {
+        requester: alpha(),
+        consultation: "c-1".into(),
+        body: json!({"text": "?"}),
+        reason: None,
+    };
+    s.request(&r, 1).unwrap();
+    let mut o = obligation();
+    o.author["consultation"] = "c-1".into();
+    (r, o)
+}
+
+/// Refused or run, never both, in either order and after a reopen: the
+/// ledger's row of the request decides (review of #1882).
+#[test]
+fn a_consultation_is_refused_or_run_never_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let states = |s: &FlagStore| {
+        let refused = ["refused", "closed"].iter().any(|state| {
+            let held = s.requests(Some(state), None).unwrap();
+            !held.is_empty()
+        });
+        let runs = s.on_behalf(&alpha(), "req-1").unwrap();
+        assert!(!(refused && runs));
+        (refused, runs)
+    };
+    for closed in [false, true] {
+        // Refused first, its answer read or not: a registration that comes
+        // later opens nothing.
+        let path = dir.path().join(format!("refused-{closed}.sqlite"));
+        let mut s = FlagStore::open(&path).unwrap();
+        let (r, o) = consulted(&mut s);
+        assert!(s.settle_request(&r, true, "why").unwrap());
+        assert!(!closed || s.settle_request(&r, false, "receipt").unwrap());
+        s.register_obligation(&o, 2).unwrap();
+        drop(s);
+        let mut s = FlagStore::open(&path).unwrap();
+        s.register_obligation(&o, 3).unwrap();
+        assert_eq!(states(&s), (true, false));
+        assert_eq!(s.obligation("req-1").unwrap().unwrap().state, "withdrawn");
+    }
+    // Taken first: the refusal is not written.
+    let mut s = FlagStore::memory().unwrap();
+    let (r, o) = consulted(&mut s);
+    s.register_obligation(&o, 2).unwrap();
+    assert!(!s.settle_request(&r, true, "why").unwrap());
+    assert_eq!(states(&s), (false, true));
+    // Another obligation for the same consultation opens nothing either.
+    let other = Obligation {
+        id: "req-2".into(),
+        ..o
+    };
+    s.register_obligation(&other, 3).unwrap();
+    assert_eq!(s.obligation("req-2").unwrap().unwrap().state, "withdrawn");
+    assert_eq!(states(&s), (false, true));
+}
+
+/// An earlier version could register an open obligation for a request it had
+/// refused: what it left is never handed (second review of #1882).
+#[test]
+fn an_open_obligation_an_earlier_version_left_for_a_refused_request_is_never_handed() {
+    for closed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let mut s = FlagStore::open(&path).unwrap();
+        let (r, o) = consulted(&mut s);
+        assert!(s.settle_request(&r, true, "why").unwrap());
+        assert!(!closed || s.settle_request(&r, false, "receipt").unwrap());
+        // As that version wrote it: only a withdrawn request was looked at.
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, epoch)
+                 VALUES(?1, ?2, ?3, ?4, ?5, 'open', 2, ?6)",
+                rusqlite::params![
+                    o.id,
+                    o.requester.as_str(),
+                    o.executor.as_str(),
+                    o.instruction,
+                    o.author.to_string(),
+                    o.epoch
+                ],
+            )
+            .unwrap();
+        s.register_obligation(&o, 3).unwrap();
+        assert!(!s.on_behalf(&alpha(), "req-1").unwrap());
+        let why = s.revoked(&o.id).unwrap();
+        assert_eq!(why.as_deref(), Some("request refused"));
+    }
+    // A Stop is named as what it is, and nothing revokes an open one.
+    let mut s = FlagStore::memory().unwrap();
+    let (_, o) = consulted(&mut s);
+    s.register_obligation(&o, 3).unwrap();
+    assert_eq!(s.revoked(&o.id).unwrap(), None);
+    s.withdraw(&alpha(), None, 4).unwrap();
+    let why = s.revoked(&o.id).unwrap();
+    assert_eq!(why.as_deref(), Some("request withdrawn"));
+}
+
+/// A notice that there is no answer is never the last word: the answer is
+/// still looked for, and emitted once, saying that it corrects the notice.
+/// After an answer there is no notice (review of #1882).
+#[test]
+fn an_answer_corrects_the_notice_that_there_was_none() {
+    let answer =
+        json!({"text": "The answer.", "parts": [{"delivery": "d-1", "text": "The answer."}]});
+    let ids = |s: &FlagStore, returned| -> Vec<(Vec<String>, bool)> {
+        let taken = s.consultations(returned).unwrap();
+        taken.into_iter().map(|c| (c.events, c.ended)).collect()
+    };
+    let mut s = FlagStore::memory().unwrap();
+    let (_, o) = consulted(&mut s);
+    s.register_obligation(&o, 7).unwrap();
+    assert_eq!(s.consultations(false).unwrap()[0].taken_at, 7);
+    let notice = |s: &mut FlagStore, id: &str| {
+        s.emit_notice(
+            "req-1",
+            id,
+            EventKind::FinalUnconfirmed,
+            "None.",
+            Engine::Old,
+            3,
+        )
+        .unwrap()
+    };
+    assert!(notice(&mut s, "n1"));
+    assert!(!notice(&mut s, "n1") && !notice(&mut s, "n2"));
+    // It waits for nothing, but its answer is still looked for.
+    assert!(s.unanswered().unwrap().is_empty());
+    assert_eq!(ids(&s, false), [(vec!["n1".to_owned()], true)]);
+    let emit = |s: &mut FlagStore, body: &serde_json::Value| {
+        s.emit_answer(&o, "a1", EventKind::Completed, body, Engine::Old, 4)
+    };
+    // What comes before the answer does not present itself as the answer.
+    let more = json!({"text": "Half done.", "parts": []});
+    assert!(
+        s.emit_answer(&o, "p1", EventKind::Progress, &more, Engine::Old, 4)
+            .unwrap()
+    );
+    assert_eq!(s.obligation_events(&alpha()).unwrap()[1].body, more);
+    assert!(emit(&mut s, &answer).unwrap());
+    assert!(!emit(&mut s, &answer).unwrap(), "once");
+    assert!(matches!(
+        emit(&mut s, &json!({"text": "Another.", "parts": []})),
+        Err(FlagError::ObligationConflict(_))
+    ));
+    let events = s.obligation_events(&alpha()).unwrap();
+    assert_eq!(events.len(), 3);
+    let text = events[2].body["text"].as_str().unwrap();
+    assert!(text.contains("corrects the earlier notice") && text.ends_with("The answer."));
+
+    // The answer first: it says nothing of a notice, and none follows, also
+    // once it returned; a returned one is looked at when asked for.
+    let mut s = FlagStore::memory().unwrap();
+    let (_, o) = consulted(&mut s);
+    assert!(
+        s.emit_answer(&o, "a1", EventKind::Completed, &answer, Engine::Old, 4)
+            .unwrap()
+    );
+    assert!(!notice(&mut s, "n1"));
+    assert_eq!(s.obligation_events(&alpha()).unwrap()[0].body, answer);
+    s.assign(&alpha(), Engine::New, 5).unwrap();
+    s.deliver("a1", Engine::New, "receipt", 6).unwrap();
+    assert!(ids(&s, false).is_empty());
+    assert_eq!(ids(&s, true), [(vec!["a1".to_owned()], true)]);
+    assert!(!notice(&mut s, "n1"));
+
+    // A request withdrawn gets no notice.
+    let mut s = FlagStore::memory().unwrap();
+    let (_, o) = consulted(&mut s);
+    s.register_obligation(&o, 2).unwrap();
+    s.withdraw(&alpha(), None, 3).unwrap();
+    assert!(!notice(&mut s, "n1"));
 }
 
 // ---- item 3 ----------------------------------------------------------------

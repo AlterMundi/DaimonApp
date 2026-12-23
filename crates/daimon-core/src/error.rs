@@ -32,10 +32,6 @@ pub enum CoreError {
     /// The operation needs the conversation at rest.
     #[error("conversation {0} has a running turn")]
     Busy(ConversationId),
-    /// The harness's own background work may still run, or report, on the
-    /// worker the operation would replace (#1846): what it is.
-    #[error("conversation {0} has background work: {1}")]
-    BackgroundWork(ConversationId, String),
     /// A stop of it is not confirmed: what it waits for.
     #[error("conversation {0} is still stopping: {1}")]
     StillStopping(ConversationId, String),
@@ -45,6 +41,10 @@ pub enum CoreError {
     /// Only an uncertain original (or delivery) can be resolved.
     #[error("{0} is not uncertain")]
     NotUncertain(String),
+    /// The resolution names another attempt of this uncertain delivery: it
+    /// was settled and became uncertain again since someone looked.
+    #[error("{0}: uncertain again since that revision was read; look again, nothing changed")]
+    AnotherAttempt(DeliveryId),
     /// An operation an entry point asked for that the core does not know or
     /// refuses (an unknown control).
     #[error("refused: {0}")]

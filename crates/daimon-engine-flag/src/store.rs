@@ -14,6 +14,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
+use crate::commands::{COMMAND_WAIT_MS, take_in, waiting_in};
 use crate::handover::{Handover, Step, StopOutcome, WriterEvidence};
 use crate::journal::{Admission, EntryPoint, IngressKind, JournalEntry};
 use crate::{ConversationKey, Engine, FlagError, Owner};
@@ -23,7 +24,8 @@ use crate::{ConversationKey, Engine, FlagError, Owner};
 /// `obligation_log` (cross-check items 5 and 9). 3: `obligations.content`;
 /// later in 3, the `conversations` the new engine's entries name (#1778), a
 /// table of its own that no earlier reader touches; later still in 3, the
-/// `gateway_answers` an entry hands to the old Gateway (#1785), likewise.
+/// `gateway_answers` an entry hands to the old Gateway (#1785), likewise, and
+/// the `commands` of the app with who takes them (#1922).
 const SCHEMA_VERSION: &str = "3";
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
@@ -206,7 +208,7 @@ fn release_in(tx: &Transaction<'_>, h: &Handover, now: u64, reason: &str) -> Res
 
 /// Orphan recovery (§6.6): a handover whose lease ran out is aborted, or
 /// released if its conditional write already committed.
-fn expire_in(tx: &Transaction<'_>, now: u64) -> Result<(), FlagError> {
+pub(crate) fn expire_in(tx: &Transaction<'_>, now: u64) -> Result<(), FlagError> {
     for h in handovers(tx, "lease_until < ?1", &i(now))? {
         if h.step == Step::Flipped {
             release_in(tx, &h, now, "lease expired after the flip")?;
@@ -258,7 +260,7 @@ fn unapplied_in(
         "SELECT COUNT(*) FROM journal WHERE conversation = ?1 AND taken_by = ?2 AND applied = 0",
         params![key.as_str(), engine.as_str()],
         |r| r.get::<_, i64>(0),
-    )?))
+    )?) + waiting_in(conn, key, engine, true)?.len() as u64)
 }
 
 fn unclaimed_in(
@@ -271,13 +273,14 @@ fn unclaimed_in(
         "SELECT COUNT(*) FROM journal WHERE conversation = ?1 AND seq > ?2",
         params![key.as_str(), i(cursor)],
         |r| r.get::<_, i64>(0),
-    )?))
+    )?) + waiting_in(conn, key, engine, false)?.len() as u64)
 }
 
-const ENTRY_COLUMNS: &str = "json_object('seq', seq, 'conversation', conversation, 'entry', entry,
+pub(crate) const ENTRY_COLUMNS: &str =
+    "json_object('seq', seq, 'conversation', conversation, 'entry', entry,
     'kind', kind, 'dedup', dedup, 'payload', json(payload), 'at', at)";
 
-fn entries(
+pub(crate) fn entries(
     conn: &Connection,
     sql: &str,
     args: &[&dyn rusqlite::ToSql],
@@ -320,6 +323,7 @@ impl FlagStore {
         tx.execute_batch(crate::bot::BOT_BUDGET)?;
         tx.execute_batch(crate::gateway::GATEWAY_DELIVERIES)?;
         tx.execute_batch(crate::gateway::JOURNAL_OUTCOMES)?;
+        tx.execute_batch(crate::commands::COMMANDS)?;
         for (column, definition) in crate::gateway::GATEWAY_COLUMNS {
             let sql =
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('gateway_answers') WHERE name = ?1)";
@@ -640,14 +644,16 @@ impl FlagStore {
     /// Whether a request of the conversation may be handed on now (#1728):
     /// nothing of it waits in its owner's journal and no handover is in
     /// progress (the order a direct admission keeps), and its obligation is
-    /// still open.
+    /// still open and not revoked ([`FlagStore::revoked`]).
     /// One read transaction: one snapshot of the ledger (review r6).
     pub fn on_behalf(&self, key: &ConversationKey, obligation: &str) -> Result<bool, FlagError> {
         let tx = self.conn.unchecked_transaction()?;
         let open = self
             .obligation(obligation)?
             .is_some_and(|o| o.state == "open");
-        Ok(open && quiet_in(&tx, key, owner_in(&tx, key)?.engine)?)
+        Ok(open
+            && self.revoked(obligation)?.is_none()
+            && quiet_in(&tx, key, owner_in(&tx, key)?.engine)?)
     }
 
     /// A human stop received by `receiving`, in one transaction: a handover
@@ -822,7 +828,7 @@ impl FlagStore {
     ) -> Result<Vec<JournalEntry>, FlagError> {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
-        let found = entries(
+        let mut found = entries(
             &tx,
             &format!(
                 "SELECT {ENTRY_COLUMNS} FROM journal j
@@ -834,7 +840,26 @@ impl FlagStore {
             ),
             &[&engine.as_str(), &i64::try_from(limit).unwrap_or(i64::MAX), &only],
         )?;
+        // The conversation's commands of the app, in the same order: an entry
+        // that takes one has taken every earlier item.
+        let mut commands = std::collections::BTreeSet::new();
+        if let Some(key) = only.map(ConversationKey::new) {
+            if owner_in(&tx, &key)?.engine == engine && handover_of(&tx, &key)?.is_none() {
+                let since = now.saturating_sub(COMMAND_WAIT_MS);
+                let given = waiting_in(&tx, &key, engine, false)?;
+                for command in given.into_iter().filter(|c| c.at >= since) {
+                    commands.insert(command.seq);
+                    found.push(command);
+                }
+                found.sort_by_key(|e| e.seq);
+                found.truncate(limit);
+            }
+        }
         for e in &found {
+            if commands.contains(&e.seq) {
+                take_in(&tx, e.seq)?;
+                continue;
+            }
             set_cursor(&tx, &e.conversation, engine, e.seq)?;
             tx.execute(
                 "UPDATE journal SET taken_by = ?1 WHERE seq = ?2",
@@ -865,13 +890,16 @@ impl FlagStore {
         engine: Engine,
         key: &ConversationKey,
     ) -> Result<Vec<JournalEntry>, FlagError> {
-        entries(
+        let mut found = entries(
             &self.conn,
             &format!(
                 "SELECT {ENTRY_COLUMNS} FROM journal WHERE taken_by = ?1 AND applied = 0 AND conversation = ?2 ORDER BY seq"
             ),
             &[&engine.as_str(), &key.as_str()],
-        )
+        )?;
+        found.extend(waiting_in(&self.conn, key, engine, true)?);
+        found.sort_by_key(|e| e.seq);
+        Ok(found)
     }
 
     /// Every item of one conversation that waits for this engine, read and
@@ -882,7 +910,7 @@ impl FlagStore {
         engine: Engine,
         key: &ConversationKey,
     ) -> Result<Vec<JournalEntry>, FlagError> {
-        entries(
+        let mut found = entries(
             &self.conn,
             &format!(
                 "SELECT {ENTRY_COLUMNS} FROM journal j WHERE j.conversation = ?2 AND j.applied = 0
@@ -891,7 +919,12 @@ impl FlagStore {
                  ORDER BY j.seq"
             ),
             &[&engine.as_str(), &key.as_str()],
-        )
+        )?;
+        for taken in [true, false] {
+            found.extend(waiting_in(&self.conn, key, engine, taken)?);
+        }
+        found.sort_by_key(|e| e.seq);
+        Ok(found)
     }
 
     /// The engine durably applied the item (its original is accepted, its
@@ -900,6 +933,10 @@ impl FlagStore {
         let tx = self.tx()?;
         tx.execute(
             "UPDATE journal SET applied = 1 WHERE seq = ?1 AND taken_by = ?2",
+            params![i(seq), engine.as_str()],
+        )?;
+        tx.execute(
+            "UPDATE commands SET applied = 1 WHERE seq = ?1 AND taken_by = ?2",
             params![i(seq), engine.as_str()],
         )?;
         tx.commit()?;
@@ -965,7 +1002,9 @@ impl FlagStore {
     /// Deletes journal items older than `keep_ms` that their owner already
     /// claimed and applied, outside any handover. Returns how many. A
     /// claimed item not yet applied stays: its engine applies it again
-    /// after a crash or a failed pass (cross-check item 3).
+    /// after a crash or a failed pass (cross-check item 3). A finished
+    /// command loses only its payload: its id and how it ended stay, so the
+    /// same id sent again is never a new command.
     pub fn compact(&mut self, now: u64, keep_ms: u64) -> Result<u64, FlagError> {
         let tx = self.tx()?;
         let n = tx.execute(
@@ -973,6 +1012,9 @@ impl FlagStore {
                AND NOT EXISTS(SELECT 1 FROM handovers h WHERE h.conversation = journal.conversation)
                AND seq <= COALESCE((SELECT position FROM cursors c WHERE c.conversation = journal.conversation
                    AND c.engine = COALESCE((SELECT engine FROM owners o WHERE o.conversation = journal.conversation), 'old')), 0)",
+            params![i(now.saturating_sub(keep_ms))],
+        )? + tx.execute(
+            "UPDATE commands SET payload = 'null' WHERE at < ?1 AND applied = 1 AND payload <> 'null'",
             params![i(now.saturating_sub(keep_ms))],
         )?;
         tx.commit()?;

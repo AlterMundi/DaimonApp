@@ -41,6 +41,7 @@ fn what_a_move_cut_is_kept_and_told_by_its_own_ids() {
     assert_eq!(
         tasks[0],
         Task {
+            command: false,
             id: "t1".into(),
             tool: Some("toolu_1".into()),
             described: "Review the PR (local_agent)".into()
@@ -60,7 +61,8 @@ fn what_a_move_cut_is_kept_and_told_by_its_own_ids() {
     assert!(text.contains("the reply you were writing"), "{text}");
     let woke: Vec<Native> = woken_by(&text).collect();
     assert!(
-        matches!(&woke[..], [Native::Woken(Some(t)), Native::Woken(None), Native::Woken(None)] if t == "toolu_1"),
+        matches!(&woke[..], [Native::Woken(Some(t)), Native::Told(a), Native::Woken(None), Native::Told(b), Native::Woken(None)]
+            if t == "toolu_1" && a == "t1" && b != a),
         "{woke:?}"
     );
 }
@@ -68,7 +70,9 @@ fn what_a_move_cut_is_kept_and_told_by_its_own_ids() {
 fn background(n: &[Native]) -> Vec<Vec<String>> {
     n.iter()
         .filter_map(|n| match n {
-            Native::Background(t) => Some(t.clone()),
+            Native::Background(t) | Native::TaskEnded { tasks: t, .. } => {
+                Some(t.iter().map(|t| t.what.clone()).collect())
+            }
             _ => None,
         })
         .collect()
@@ -99,6 +103,33 @@ fn background_tasks_are_reported_and_a_notification_ends_its_task() {
     }));
     assert!(matches!(woke.first(), Some(Native::Woken(Some(t))) if t == "toolu_1"));
     assert_eq!(background(&woke), vec![vec!["local_bash t2".to_string()]]);
+    // Its end is told with its status, exit code and output file, also when
+    // it left the list just before.
+    sdk.background_frame(&json!({
+        "type": "system", "subtype": "background_tasks_changed", "tasks": [],
+    }));
+    let ended = sdk.background_frame(&json!({
+        "type": "system", "subtype": "task_notification", "task_id": "t2", "status": "failed",
+        "summary": "Background command \"x\" failed with exit code 3", "output_file": "/tmp/t2.output",
+    }));
+    let Some(Native::TaskEnded { ended, tasks }) = ended.last() else {
+        panic!("{ended:?}");
+    };
+    assert!(tasks.is_empty());
+    assert_eq!(
+        (
+            ended.task.as_str(),
+            ended.status.as_deref(),
+            ended.exit_code,
+            ended.path.as_deref()
+        ),
+        (
+            "local_bash t2",
+            Some("failed"),
+            Some(3),
+            Some("/tmp/t2.output")
+        )
+    );
     // A notification of a task not listed changes nothing.
     let other = sdk.background_frame(&json!({
         "type": "system", "subtype": "task_notification", "task_id": "t9",
@@ -342,7 +373,7 @@ fn a_tool_id_first_given_by_the_notification_is_kept() {
         "{told}"
     );
     assert!(
-        matches!(&woken_by(&told).collect::<Vec<_>>()[..], [Native::Woken(Some(t))] if t == "toolu_1")
+        matches!(&woken_by(&told).collect::<Vec<_>>()[..], [Native::Woken(Some(t)), Native::Told(id)] if t == "toolu_1" && id == "t1")
     );
     // A notification of another tool call under that id does not settle it.
     let mut other = settling_one("t2", Some("toolu_x"));
@@ -356,6 +387,7 @@ fn a_tool_id_first_given_by_the_notification_is_kept() {
 
 fn settling_one(id: &str, tool: Option<&str>) -> Vec<(Task, Option<serde_json::Value>)> {
     settling(vec![Task {
+        command: true,
         id: id.into(),
         tool: tool.map(String::from),
         described: "work".into(),
@@ -385,176 +417,26 @@ fn spaces_that_mean_something_make_another_text() {
     assert!(!echo(&["Same", "Same"], "Same"));
 }
 
-fn working(n: &[Native]) -> bool {
-    n.iter().any(|n| matches!(n, Native::Working))
-}
-
-/// The review's parser probe (#1846 r3): one task listed and completed by
-/// its notification, then the session's own top-level `message_start` and
-/// `thinking_delta`, before any text. Each is native work (`Working`), not
-/// only `Busy`; a keep-alive ping and a subagent's frame are not.
+/// Two tasks described alike keep their ids, listed and ended.
 #[test]
-fn top_level_native_work_is_told_before_its_first_text() {
+fn tasks_described_alike_keep_their_ids() {
     let mut sdk = Sdk::default();
-    sdk.background_frame(&json!({
-        "type": "system", "subtype": "background_tasks_changed",
-        "tasks": [{ "task_id": "t1", "task_type": "local_agent", "description": "Review" }],
+    let task =
+        |id: &str| json!({ "task_id": id, "task_type": "local_agent", "description": "Review" });
+    let listed = sdk.background_frame(&json!({
+        "subtype": "background_tasks_changed", "tasks": [task("t1"), task("t2")],
     }));
-    sdk.background_frame(&json!({
-        "type": "system", "subtype": "task_notification",
-        "task_id": "t1", "tool_use_id": "toolu_1", "status": "completed",
+    let Some(Native::Background(tasks)) = listed.last() else {
+        panic!("{listed:?}");
+    };
+    let ids: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["t1", "t2"]);
+    let ended = sdk.background_frame(&json!({
+        "subtype": "task_notification", "task_id": "t2", "status": "completed",
     }));
-    let start = sdk.frame(&json!({
-        "type": "stream_event", "parent_tool_use_id": null,
-        "event": { "type": "message_start", "message": { "id": "m1" } },
-    }));
-    assert!(working(&start), "{start:?}");
-    let thinking = sdk.frame(&json!({
-        "type": "stream_event", "parent_tool_use_id": null,
-        "event": { "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "hm" } },
-    }));
-    assert!(working(&thinking), "{thinking:?}");
-    assert!(!thinking.iter().any(|n| matches!(n, Native::Text(_))));
-    let ping = sdk.frame(&json!({
-        "type": "stream_event", "parent_tool_use_id": null, "event": { "type": "ping" },
-    }));
-    assert!(!working(&ping), "{ping:?}");
-    let subagent = sdk.frame(&json!({
-        "type": "stream_event", "parent_tool_use_id": "toolu_9",
-        "event": { "type": "message_start", "message": { "id": "m2" } },
-    }));
-    assert!(!working(&subagent), "{subagent:?}");
-}
-
-/// What the kit's attribution reads, in order: message boundaries, drafts,
-/// wakes, parts, the drafts' end, the stop hook and the end.
-fn attribution(n: &[Native]) -> Vec<String> {
-    n.iter()
-        .filter_map(|n| match n {
-            Native::MessageStarted => Some("start".into()),
-            Native::Text(t) => Some(format!("text {t}")),
-            Native::Woken(t) => Some(format!("woken {}", t.as_deref().unwrap_or("?"))),
-            Native::Part(t) => Some(format!("part {t}")),
-            Native::DraftsOver => Some("drafts over".into()),
-            Native::StopHook(_) => Some("stop hook".into()),
-            Native::Ended(e) => Some(format!("ended {e:?}")),
-            _ => None,
-        })
-        .collect()
-}
-
-fn top(event: &serde_json::Value) -> serde_json::Value {
-    json!({ "type": "stream_event", "parent_tool_use_id": null, "event": event })
-}
-
-/// A top-level message drafts "already here"; then tool 1's task notifies.
-fn drafted_then_woken(sdk: &mut Sdk) -> Vec<Native> {
-    let mut out = sdk.frame(&json!({
-        "type": "system", "subtype": "background_tasks_changed",
-        "tasks": [{ "task_id": "k1", "task_type": "local_bash", "description": "work", "tool_use_id": "tool1" }],
-    }));
-    out.extend(sdk.frame(&top(
-        &json!({ "type": "message_start", "message": { "id": "m0" } }),
-    )));
-    out.extend(sdk.frame(&top(&json!({ "type": "content_block_delta",
-        "delta": { "type": "text_delta", "text": "already here" } }))));
-    out.extend(sdk.frame(&json!({
-        "type": "system", "subtype": "task_notification",
-        "task_id": "k1", "tool_use_id": "tool1", "status": "completed",
-    })));
-    out
-}
-
-fn result(text: &str) -> serde_json::Value {
-    json!({ "type": "result", "subtype": "success", "is_error": false, "result": text })
-}
-
-/// The review's closing probe (#1846 r7): the same text closes through an
-/// assistant frame, through the Stop hook's last message and the result
-/// with no assistant frame, or through the result alone. In each the final
-/// part comes before the drafts' end, so the kit attributes it with its
-/// draft's evidence before that evidence is dropped; with no part the
-/// drafts are only dropped.
-#[test]
-fn a_final_part_comes_before_the_drafts_end_on_every_closing_path() {
-    let head = ["start", "text already here", "woken tool1"]
-        .map(String::from)
-        .to_vec();
-    let cases: [(&str, Vec<serde_json::Value>, Vec<&str>); 3] = [
-        (
-            "assistant, then result",
-            vec![
-                json!({ "type": "assistant", "parent_tool_use_id": null, "message": { "id": "m0",
-                    "content": [{ "type": "text", "text": "already here" }] } }),
-                result("already here"),
-            ],
-            vec!["part already here", "drafts over", "ended Completed"],
-        ),
-        (
-            "stop hook, then result",
-            vec![
-                json!({ "type": "control_request", "request_id": "h1", "request": {
-                    "subtype": "hook_callback", "callback_id": "stop",
-                    "input": { "last_assistant_message": "already here" } } }),
-                result("already here"),
-            ],
-            vec![
-                "part already here",
-                "drafts over",
-                "stop hook",
-                "drafts over",
-                "ended Completed",
-            ],
-        ),
-        (
-            "result alone",
-            vec![result("already here")],
-            vec!["part already here", "drafts over", "ended Completed"],
-        ),
-    ];
-    for (name, frames, tail) in cases {
-        let mut sdk = Sdk::default();
-        let mut out = drafted_then_woken(&mut sdk);
-        for f in &frames {
-            out.extend(sdk.frame(f));
-        }
-        let mut expected = head.clone();
-        expected.extend(tail.into_iter().map(String::from));
-        assert_eq!(attribution(&out), expected, "{name}");
-    }
-}
-
-/// A result with nothing to add drops the drafts and gives no part.
-#[test]
-fn a_result_with_no_text_only_drops_the_drafts() {
-    let mut sdk = Sdk::default();
-    let mut out = drafted_then_woken(&mut sdk);
-    out.extend(sdk.frame(&result("")));
-    assert_eq!(
-        attribution(&out)[3..],
-        ["drafts over".to_string(), "ended Completed".to_string()]
-    );
-}
-
-/// The review's message probe (#1846 r7): a top-level `message_start` is the
-/// kit's message boundary, before the next draft, also when the new
-/// message repeats the earlier one's words; a subagent's message is not.
-#[test]
-fn a_top_level_message_start_is_told_and_a_subagents_is_not() {
-    let mut sdk = Sdk::default();
-    let mut out = drafted_then_woken(&mut sdk);
-    out.extend(sdk.frame(&top(
-        &json!({ "type": "message_start", "message": { "id": "m1" } }),
-    )));
-    out.extend(sdk.frame(&top(&json!({ "type": "content_block_delta",
-        "delta": { "type": "text_delta", "text": "already here" } }))));
-    assert_eq!(
-        attribution(&out)[3..],
-        ["start".to_string(), "text already here".to_string()]
-    );
-    let sub = sdk.frame(
-        &json!({ "type": "stream_event", "parent_tool_use_id": "toolu_sub",
-        "event": { "type": "message_start", "message": { "id": "s1" } } }),
-    );
-    assert!(attribution(&sub).is_empty(), "{sub:?}");
+    let Some(Native::TaskEnded { ended, tasks }) = ended.last() else {
+        panic!("{ended:?}");
+    };
+    assert_eq!(ended.id.as_deref(), Some("t2"));
+    assert_eq!(tasks[0].id, "t1");
 }

@@ -136,14 +136,14 @@ impl Core {
                 format!(
                     "- {} {}: {} ({why})",
                     when(o.receipts.reception),
-                    who(&o.author),
+                    who(o),
                     trim(&o.text, OPEN_CHARS)
                 )
             })
             .collect();
 
         let shown = exchanges.len().saturating_sub(EXCHANGES);
-        let decisions = Self::decisions(&exchanges, shown);
+        let decisions = self.decisions(&exchanges, shown);
 
         let mut keep = exchanges.len().min(EXCHANGES);
         loop {
@@ -235,7 +235,7 @@ impl Core {
     /// Decisions the human stated before the exchanges the block shows: an
     /// answer to a question we asked them, or a sentence that decides. The
     /// latest ones, oldest first.
-    fn decisions(exchanges: &[Exchange<'_>], before: usize) -> Vec<String> {
+    fn decisions(&self, exchanges: &[Exchange<'_>], before: usize) -> Vec<String> {
         let mut out = Vec::new();
         for (i, x) in exchanges[..before].iter().enumerate().rev() {
             let asked = i
@@ -246,8 +246,13 @@ impl Core {
                 if out.len() >= DECISIONS {
                     break;
                 }
+                // Only the paired human's words are their decisions
+                // (`human_authority`): never a member of the tribe's.
+                if !self.human_authority(o) {
+                    continue;
+                }
                 let at = when(o.receipts.reception);
-                let by = who(&o.author);
+                let by = who(o);
                 if let (Some(q), true) = (&asked, std::ptr::eq(*o, x.humans[0])) {
                     out.push(format!(
                         "- {at} {by}, answering your question \"{}\": {}",
@@ -347,7 +352,7 @@ fn render(
                     s,
                     "- {} {} wrote: {}",
                     when(o.receipts.reception),
-                    who(&o.author),
+                    who(o),
                     indent(&trim(&o.text, HUMAN_CHARS))
                 );
             }
@@ -380,8 +385,13 @@ fn when(t: Timestamp) -> String {
     format!("{} {} UTC", &r[..10], &r[11..16])
 }
 
-fn who(a: &Author) -> String {
-    match a {
+/// Who wrote it, as the record tells it: a member of the tribe is never the
+/// paired human, whatever identifier an earlier entry kept.
+fn who(o: &Original) -> String {
+    if o.tribe_member() {
+        return "a member of the tribe (who is not recorded; not your paired human)".into();
+    }
+    match &o.author {
         Author::Human { id } => format!("human:{id}"),
         other => format!("{other:?}"),
     }

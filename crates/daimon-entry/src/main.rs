@@ -34,34 +34,46 @@
 //! `{"status": "127.0.0.1:PORT", "pid": N}` to `ready_file`.
 //! Status (loopback): `GET /v1/health`, `GET /v1/observe`; with a
 //! `control_secret`, the operator's controls (`POST /v1/renew`, also
-//! `daimon-entry renew <config.json> --reason TEXT`; see [`operator`]).
+//! `daimon-entry renew <config.json> --reason TEXT`; see [`operator`]; and
+//! `POST /v1/switch-harness`, also `daimon-entry switch-harness <config.json>
+//! --harness NAME --reason TEXT`, to a harness of `adapters`; see [`switch`];
+//! and `POST /v1/deliveries`, also `daimon-entry deliveries <config.json>`, the
+//! way out of an uncertain delivery; see [`deliveries`]).
 
 #![forbid(unsafe_code)]
 
 mod alerts;
+mod body;
 mod commands;
+mod deliveries;
 mod door;
 mod gateway;
 mod handover;
 mod http;
 mod identity;
 mod ingress;
+mod labels;
 mod ledger;
+mod leftover;
 mod media;
 mod operator;
 mod publication;
 mod role;
 mod rollback;
 mod settings;
+mod status;
 mod stream;
+mod stream_point;
+mod switch;
 mod telegram;
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use daimon_core::contract::AdapterConfig;
 use daimon_core::engine::NewConversation;
@@ -83,8 +95,15 @@ pub(crate) const LOCAL: &str = "daimon-entry";
 pub(crate) struct Config {
     /// Core store, adapter state and the conversation's workspace.
     pub dir: PathBuf,
-    /// The adapter executable and profile.
+    /// The adapter executable and profile of `conversation.harness`.
     pub adapter: AdapterFile,
+    /// More adapters, by the harness each serves: the harnesses the operator
+    /// may switch the conversation to (`switch-harness`) and back, with no
+    /// restart. Empty (the default): only `conversation.harness` is served.
+    /// A conversation bound to a harness with no adapter here refuses the
+    /// start; nothing switches it silently.
+    #[serde(default)]
+    pub adapters: BTreeMap<String, AdapterFile>,
     /// The conversation this entry serves.
     pub conversation: Home,
     /// The engine flag store shared with the old engine.
@@ -131,6 +150,43 @@ pub(crate) struct Config {
     /// is told its name only.
     #[serde(default)]
     pub standing_identity: Option<PathBuf>,
+    /// The being's orientation for this body (for `CompAII` its
+    /// `EMBODIMENT.md`), given to the harness right after the standing
+    /// identity (body.rs). A regular file only its owner can write, at most
+    /// 16 KiB. None: no orientation.
+    #[serde(default)]
+    pub body_orientation: Option<PathBuf>,
+    /// The owner's DMK writer (a wrapper of `memoryctl.py`). Validated when
+    /// given, never named to the harness: its DMK line follows whether a
+    /// `dmk_curate` server is configured (the arbiter's ruling).
+    #[serde(default)]
+    pub dmk_writer: Option<PathBuf>,
+    /// The being's operating doctrine, an owner-held file given to every
+    /// harness after the body orientation, by the same rules (body.rs).
+    /// None: no doctrine.
+    #[serde(default)]
+    pub doctrine: Option<PathBuf>,
+    /// Who the paired human is: an owner-held JSON file (body.rs) with
+    /// their name and each client's identifier of them,
+    /// `{"name": ..., "identifiers": [{"client": "telegram", "id": ...}]}`.
+    /// None: the entry's `human` is the paired human's identifier on every
+    /// client, as before, and no name is told.
+    #[serde(default)]
+    pub human_identity: Option<PathBuf>,
+    /// The owner-configured display name of this body, told to the harness.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// The owner's labels registry (`dm.labels.registry/v1`, daimon-matrix
+    /// `embodiment-labels.md`): the one source of each body's embodiment
+    /// label, `<being>.<harness>@<host>`, derived with the being and body of
+    /// the harness's DMK binding (`labels`). None: no label, which is said.
+    #[serde(default)]
+    pub labels_registry: Option<PathBuf>,
+    /// An owner's earlier parts of the label. Not a name source: accepted so
+    /// a configuration of before keeps starting, and only checked against
+    /// the labels derived from the registry (a difference is said).
+    #[serde(default)]
+    pub embodiment_label: Option<daimon_core::contract::EmbodimentLabel>,
     /// Core tunables.
     #[serde(default)]
     pub core: Tunables,
@@ -192,6 +248,21 @@ impl Config {
     pub fn attachments(&self) -> PathBuf {
         self.dir.join("attachments")
     }
+
+    /// Every adapter by the harness it serves: `adapter` for
+    /// `conversation.harness`, and `adapters`. Naming `conversation.harness`
+    /// in `adapters` too is refused: one adapter per harness.
+    pub fn harness_adapters(&self) -> Result<BTreeMap<String, AdapterFile>, String> {
+        let home = &self.conversation.harness;
+        if self.adapters.contains_key(home) {
+            return Err(format!(
+                "`adapters` names {home}, the harness `adapter` serves: one adapter per harness"
+            ));
+        }
+        let mut all = self.adapters.clone();
+        all.insert(home.clone(), self.adapter.clone());
+        Ok(all)
+    }
 }
 
 fn incoming_max_bytes() -> u64 {
@@ -206,8 +277,9 @@ fn lease_check() -> u64 {
     600_000
 }
 
-/// Where the adapters keep their state, and what their workers started.
-pub(crate) fn adapter_state(config: &Config) -> PathBuf {
+/// Where an adapter keeps its state, and what its workers started, unless its
+/// own arguments say otherwise ([`state_dir`]).
+fn adapter_state(config: &Config) -> PathBuf {
     config.dir.join("adapter")
 }
 
@@ -301,156 +373,290 @@ pub(crate) struct Tunables {
     /// continuations of a person's goal.
     automatic_limit: Option<u32>,
     human_goal_limit: Option<u32>,
-    /// How long a worker is not replaced after its harness's background
-    /// work ended, for its report (#1846).
-    background_report_ms: Option<u64>,
 }
 
-struct EntryLauncher {
-    adapter: AdapterFile,
+type Running = Arc<Mutex<Option<(String, SystemTime)>>>;
+
+/// How long the adapter may take to check a person's choice.
+const CHOICE_CHECK: Duration = Duration::from_secs(10);
+
+pub(crate) struct EntryLauncher {
+    /// Every adapter by the harness it serves (`Config::harness_adapters`):
+    /// a session runs the adapter of its own harness, so a harness switch
+    /// starts the other adapter with no restart.
+    adapters: BTreeMap<String, AdapterFile>,
     state_dir: PathBuf,
     attachments: PathBuf,
-    /// The model and effort the person chose, after the configured options.
+    /// The harness whose adapter was started last, and when.
+    running: Running,
+    /// The model and the effort the person chose, after the configured ones.
     settings: Arc<settings::Settings>,
 }
 
 impl Launcher for EntryLauncher {
     fn command(&self, _session: &SessionId, harness: &HarnessName) -> Option<Command> {
-        Some(adapter_command(
-            &self.adapter,
-            &self.state_dir,
-            &self.attachments,
-            harness.as_str(),
-            &self.settings.get(),
-        ))
+        let chosen = self.settings.get().of(harness.as_str());
+        self.adapter_command(harness, &chosen)
     }
-}
 
-/// The adapter's command line for a worker of `harness`, with what the
-/// person chose after the configured options.
-fn adapter_command(
-    adapter: &AdapterFile,
-    state_dir: &Path,
-    attachments: &Path,
-    harness: &str,
-    chosen: &settings::Chosen,
-) -> Command {
-    let mut cmd = Command::new(&adapter.program);
-    cmd.arg("--harness")
-        .arg(harness)
-        .arg("--profile")
-        .arg(&adapter.profile)
-        .arg("--state-dir")
-        .arg(state_dir)
-        .arg("--option")
-        .arg(format!("attachments={}", attachments.display()))
-        .args(&adapter.args)
-        .args(chosen.options())
-        .env_clear();
-    if let Some(list) = &adapter.mcp_servers {
-        cmd.arg("--mcp-servers").arg(list);
-    }
-    for directory in &adapter.plugins {
-        cmd.arg("--plugin-dir").arg(directory);
-    }
-    cmd
-}
-
-/// How long the adapter may take to check a person's choice.
-const CHOICE_CHECK: Duration = Duration::from_secs(10);
-
-/// Whether the adapter takes the model and the effort of `chosen` together
-/// with the configured options (#1846): it checks them with
-/// `--check-config`, as its next worker would get them, before the entry
-/// keeps them. An adapter that does not answer in time refuses them.
-pub(crate) fn check_choice(
-    config: &Config,
-    harness: &str,
-    chosen: &settings::Chosen,
-) -> Result<(), String> {
-    let mut cmd = adapter_command(
-        &config.adapter,
-        &adapter_state(config),
-        &config.attachments(),
-        harness,
-        chosen,
-    );
-    let mut child = cmd
-        .arg("--check-config")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("the adapter could not check it: {e}"))?;
-    let until = std::time::Instant::now() + CHOICE_CHECK;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) | Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("the adapter did not check it in time".into());
-            }
+    fn started(&self, harness: &HarnessName) {
+        if let Ok(mut running) = self.running.lock() {
+            *running = Some((harness.as_str().to_string(), SystemTime::now()));
         }
-    };
-    if status.success() {
-        return Ok(());
     }
-    let mut why = String::new();
-    if let Some(mut err) = child.stderr.take() {
-        use std::io::Read as _;
-        let _ = err.by_ref().take(4096).read_to_string(&mut why);
+}
+
+/// The state directory an adapter started with this command takes: the last
+/// it is given, as the adapter reads its arguments (`adapters/kit`, `args`).
+fn state_dir(cmd: &Command) -> Option<PathBuf> {
+    let mut args = cmd.get_args();
+    let mut dir = None;
+    while let Some(arg) = args.next() {
+        if arg == "--test-faults" || arg == "--check-config" {
+            continue;
+        }
+        let value = args.next();
+        if arg == "--state-dir" {
+            dir = value.map(PathBuf::from);
+        }
     }
-    let why = why.trim();
-    Err(if why.is_empty() {
-        format!("the adapter refuses it ({status})")
-    } else {
-        format!("the adapter refuses it: {why}")
-    })
+    dir
 }
 
 impl EntryLauncher {
-    /// With an owner's MCP list or plugins, the adapter checks its configuration
-    /// before anything starts: a malformed one refuses the start.
-    fn check(&self, harness: &str) -> Result<(), String> {
-        if self.adapter.mcp_servers.is_none() && self.adapter.plugins.is_empty() {
-            return Ok(());
-        }
-        let out = self
-            .command(&SessionId::new("check"), &HarnessName::new(harness))
-            .ok_or("no adapter")?
-            .arg("--check-config")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("adapter {}: {e}", self.adapter.program.display()))?;
-        if out.status.success() {
-            return Ok(());
-        }
-        Err(format!(
-            "adapter configuration: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
+    fn of(config: &Config, settings: &Arc<settings::Settings>) -> Result<Self, String> {
+        Ok(Self {
+            adapters: config.harness_adapters()?,
+            state_dir: adapter_state(config),
+            attachments: config.attachments(),
+            running: Arc::default(),
+            settings: settings.clone(),
+        })
     }
 
-    /// Where the adapter reports, at each native start, which of the owner's
-    /// MCP servers and plugins it configured and why it left others out, by
-    /// their name in the health.
+    /// The adapter's command line for a worker of `harness`, with what the
+    /// person chose for it after the configured options.
+    fn adapter_command(&self, harness: &HarnessName, chosen: &settings::Choice) -> Option<Command> {
+        let adapter = self.adapters.get(harness.as_str())?;
+        let mut cmd = Command::new(&adapter.program);
+        cmd.arg("--harness")
+            .arg(harness.as_str())
+            .arg("--profile")
+            .arg(&adapter.profile)
+            .arg("--state-dir")
+            .arg(&self.state_dir)
+            .arg("--option")
+            .arg(format!("attachments={}", self.attachments.display()))
+            .args(&adapter.args)
+            .args(chosen.options())
+            .env_clear();
+        if let Some(list) = &adapter.mcp_servers {
+            cmd.arg("--mcp-servers").arg(list);
+        }
+        for directory in &adapter.plugins {
+            cmd.arg("--plugin-dir").arg(directory);
+        }
+        Some(cmd)
+    }
+
+    /// With an owner's MCP list or plugins, every adapter checks its
+    /// configuration before anything starts: a malformed one refuses the
+    /// start (also one for a harness the conversation is not on now, which
+    /// a switch could otherwise only find out by refusing every worker).
+    fn check(&self) -> Result<(), String> {
+        for (harness, adapter) in &self.adapters {
+            if adapter.mcp_servers.is_none() && adapter.plugins.is_empty() {
+                continue;
+            }
+            let out = self
+                .adapter_command(&HarnessName::new(harness), &settings::Choice::default())
+                .ok_or("no adapter")?
+                .arg("--check-config")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("adapter {}: {e}", adapter.program.display()))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "adapter configuration ({harness}): {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the adapter takes the model and the effort of `chosen` together
+    /// with the configured options (#1846): it checks them with
+    /// `--check-config`, as its next worker would get them, before the entry
+    /// keeps them. An adapter that does not answer in time refuses them.
+    pub(crate) fn check_choice(
+        &self,
+        harness: &str,
+        chosen: &settings::Choice,
+    ) -> Result<(), String> {
+        let mut child = self
+            .adapter_command(&HarnessName::new(harness), chosen)
+            .ok_or_else(|| format!("there is no adapter for {harness}"))?
+            .arg("--check-config")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("the adapter could not check it: {e}"))?;
+        let until = std::time::Instant::now() + CHOICE_CHECK;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) | Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("the adapter did not check it in time".into());
+                }
+            }
+        };
+        if status.success() {
+            return Ok(());
+        }
+        let mut why = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            use std::io::Read as _;
+            let _ = err.by_ref().take(4096).read_to_string(&mut why);
+        }
+        let why = why.trim();
+        Err(if why.is_empty() {
+            format!("the adapter refuses it ({status})")
+        } else {
+            format!("the adapter refuses it: {why}")
+        })
+    }
+
+    /// The harnesses a worker can start for.
+    fn harnesses(&self) -> Vec<String> {
+        self.adapters.keys().cloned().collect()
+    }
+
+    /// Where each adapter reports what its harness runs with.
     fn reports(&self) -> Reports {
-        let mut reports = Vec::new();
-        if self.adapter.mcp_servers.is_some() {
-            reports.push(("mcp_servers", self.state_dir.join("mcp-servers.json")));
+        let of = |(harness, adapter): (&String, &AdapterFile)| {
+            let cmd =
+                self.adapter_command(&HarnessName::new(harness), &settings::Choice::default())?;
+            let reporter = Reporter {
+                state: state_dir(&cmd)?,
+                servers: adapter.mcp_servers.is_some(),
+                plugins: !adapter.plugins.is_empty(),
+            };
+            Some((harness.clone(), reporter))
+        };
+        Reports {
+            adapters: self.adapters.iter().filter_map(of).collect(),
+            state: self.state_dir.clone(),
+            running: self.running.clone(),
         }
-        if !self.adapter.plugins.is_empty() {
-            reports.push(("plugins", self.state_dir.join("plugins.json")));
-        }
-        reports
     }
 }
 
-type Reports = Vec<(&'static str, PathBuf)>;
+/// What one adapter reports, and where.
+struct Reporter {
+    state: PathBuf,
+    /// It has an owner's MCP list.
+    servers: bool,
+    /// It has the owner's plugins.
+    plugins: bool,
+}
+
+/// What the adapters write, at each native start, in their own state
+/// directories: which of the owner's MCP servers and plugins the harness got
+/// and why others were left out, and the skills the harness itself lists.
+pub(crate) struct Reports {
+    adapters: BTreeMap<String, Reporter>,
+    /// The default state directory.
+    state: PathBuf,
+    running: Running,
+}
+
+impl Reports {
+    /// The adapter started last, its harness and when it was started.
+    fn running(&self) -> Option<(String, SystemTime, &Reporter)> {
+        let (harness, since) = self.running.lock().ok()?.clone()?;
+        let adapter = self.adapters.get(&harness)?;
+        Some((harness, since, adapter))
+    }
+
+    /// Its processes that run now; before any, those of the default directory.
+    fn processes(&self) -> Vec<serde_json::Value> {
+        let running = self.running();
+        daimon_core::lease::alive(running.map_or(&self.state, |(.., a)| &a.state))
+    }
+
+    /// A report the adapter of `harness` wrote after it was started: an
+    /// earlier one, also of the same harness, is not of what runs now.
+    fn read(path: &Path, harness: &str, since: SystemTime) -> Option<serde_json::Value> {
+        let written = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+        let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        (written >= since && report["harness"] == harness).then_some(report)
+    }
+
+    /// What the adapter of `harness` reported in `file`, if that is the one
+    /// started last and it wrote it since.
+    pub fn of(&self, harness: &str, file: &str) -> Option<serde_json::Value> {
+        let (running, since, adapter) = self.running()?;
+        (running == harness)
+            .then(|| Self::read(&adapter.state.join(file), harness, since))
+            .flatten()
+    }
+
+    /// Adds to the health what the adapter started last reported.
+    fn add(&self, health: &mut serde_json::Value) {
+        let running = self.running();
+        let expected = |has: fn(&Reporter) -> bool| match &running {
+            Some((.., a)) => has(a),
+            None => self.adapters.values().any(has),
+        };
+        for (field, file, expected) in [
+            ("mcp_servers", "mcp-servers.json", expected(|a| a.servers)),
+            ("plugins", "plugins.json", expected(|a| a.plugins)),
+            // Only an adapter whose harness lists its skills writes it.
+            ("skills", "skills.json", false),
+        ] {
+            let report = running
+                .as_ref()
+                .and_then(|(harness, since, a)| Self::read(&a.state.join(file), harness, *since));
+            if let Some(report) = report {
+                health[field] = report;
+            } else if expected {
+                health[field] = json!("not reported by the adapter");
+            }
+        }
+    }
+}
+
+/// The served conversation must be on a harness this entry has an adapter
+/// for: otherwise every worker would be refused (or never start) and the
+/// conversation would wait forever. Refused at the start, never switched
+/// silently: a switch is the operator's attributed decision
+/// (`switch-harness`), taken while the entry runs.
+fn bound_harness_served(core: &Core, config: &Config, harnesses: &[String]) -> Result<(), String> {
+    let home = ConversationId::new(&config.conversation.id);
+    let Some(view) = core
+        .observe()
+        .conversations
+        .into_iter()
+        .find(|c| c.id == home)
+    else {
+        return Ok(());
+    };
+    match view.harness {
+        Some(bound) if !harnesses.contains(&bound) => Err(format!(
+            "{home} is on harness {bound} (session {}), and this configuration has adapters for {} only: give {bound} its adapter (`adapter` with `conversation.harness`, or `adapters`) and start again; to move the conversation to another harness, switch it while the entry runs (`daimon-entry switch-harness`). Nothing was switched",
+            view.session.map_or_else(|| "none".into(), |s| s.0),
+            harnesses.join(", ")
+        )),
+        _ => Ok(()),
+    }
+}
 
 /// The flag store as this entry uses it (one connection, serialized).
 pub(crate) struct Flag(Mutex<FlagStore>);
@@ -560,6 +766,18 @@ fn main() {
     if args.first().map(String::as_str) == Some("renew") {
         std::process::exit(operator::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("switch-harness") {
+        std::process::exit(switch::cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("app-stream") {
+        std::process::exit(stream_point::cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("deliveries") {
+        std::process::exit(deliveries::cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("end-leftover") {
+        std::process::exit(leftover::cli(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("rollback-check") {
         std::process::exit(rollback::cli(&args[1..]));
     }
@@ -568,7 +786,7 @@ fn main() {
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | rollback-check <config.json> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
@@ -599,23 +817,30 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
         wait_backoff_ms: t.wait_backoff_ms.unwrap_or(d.wait_backoff_ms),
         automatic_limit: t.automatic_limit.unwrap_or(d.automatic_limit),
         human_goal_limit: t.human_goal_limit.unwrap_or(d.human_goal_limit),
-        background_report_ms: t.background_report_ms.unwrap_or(d.background_report_ms),
         consultation_deadline_ms: t
             .consultation_deadline_ms
             .unwrap_or(d.consultation_deadline_ms),
         outside_consult: config.ask_outside,
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
+            base_context: Some(body::base_context(config)),
             ..AdapterConfig::default()
         },
         // Ids never collide with the old engine's or a test entry's.
         id_space: "e".into(),
+        // Its journal holds what the core has not seen yet (a voice being
+        // written down, a Stop): a carried goal waits for it.
+        ingress_gate: true,
         ..d
     }
 }
 
 /// The served conversation, created once with its seed.
-fn prepare(core: &mut Core, config: &Config, seed: Option<String>) -> Result<(), CoreError> {
+pub(crate) fn prepare(
+    core: &mut Core,
+    config: &Config,
+    seed: Option<String>,
+) -> Result<(), CoreError> {
     let workspace = config.dir.join("workspace");
     let _ = std::fs::create_dir_all(&workspace);
     bind_home(
@@ -667,11 +892,13 @@ fn bind_home(
         .iter()
         .any(|c| c.id == home && c.harness.is_none());
     if unbound {
+        // From configuration: nobody's decision, recorded as none (#1870
+        // review).
         core.select_harness(
             now,
             &home,
             HarnessName::new(&config.conversation.harness),
-            human(config),
+            None,
             seed,
         )?;
     }
@@ -719,13 +946,8 @@ fn writer_lock(
 fn run(config: Config) -> Result<(), String> {
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
     let settings = Arc::new(settings::Settings::open(&config.dir)?);
-    let launcher = EntryLauncher {
-        adapter: config.adapter.clone(),
-        state_dir: adapter_state(&config),
-        attachments: config.attachments(),
-        settings: settings.clone(),
-    };
-    launcher.check(&config.conversation.harness)?;
+    let launcher = EntryLauncher::of(&config, &settings)?;
+    launcher.check()?;
     if let Some(file) = &config.relay_secret {
         media::secret(file)?;
     }
@@ -738,6 +960,8 @@ fn run(config: Config) -> Result<(), String> {
     if let Some(role) = &config.role {
         role.duties()?;
     }
+    // So does a body orientation or a DMK writer that is not valid.
+    body::check(&config)?;
     let key = ConversationKey::new(&config.conversation.id);
     // Opening makes the store when there is none, so it has a path to lock.
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
@@ -805,37 +1029,43 @@ fn run(config: Config) -> Result<(), String> {
     // A copy a handover imported runs here once the flag released it (also
     // after a restart between the release and this point).
     handover::activate(&mut core, &ConversationId::new(&config.conversation.id))?;
-    // The other entries of this engine find it by its name (#1778): the
-    // one a /rename gave it, else the configured one.
+    // The other entries of this engine find it by its name (#1778): the one
+    // a /rename gave it, else the configured one.
     let name = settings
         .get()
         .name
         .unwrap_or_else(|| config.conversation.name.clone());
-    flag.with(|s| s.register_conversation(&key, &name, now()))
+    flag.with(|s| s.register_entry(&key, &name, now()))
         .ok_or("engine flag store poisoned")?
         .map_err(|e| e.to_string())?;
     if let Some(text) = text {
         core.set_standing_identity(text);
     }
     prepare(&mut core, &config, seed_text(&config)?).map_err(|e| e.to_string())?;
-    let reports = launcher.reports();
-    for (_, stale) in &reports {
-        let _ = std::fs::remove_file(stale);
-    }
+    let harnesses = launcher.harnesses();
+    bound_harness_served(&core, &config, &harnesses)?;
+    let reports = Arc::new(launcher.reports());
+    // Before anything is served: what is answered from here on is told.
+    let app = if config.app_stream.is_some() {
+        let (writer, now) = (app_writer(&config)?, Timestamp::now());
+        let switch = stream_point::Switch::open(&mut core, now, writer.scope());
+        Some(Arc::new(switch))
+    } else {
+        None
+    };
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
     let config = Arc::new(config);
 
     let gate = Arc::new(StartGate::default());
     {
-        let (handle, config, flag, gate, settings) = (
-            handle.clone(),
-            config.clone(),
-            flag.clone(),
-            gate.clone(),
-            settings.clone(),
-        );
-        std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate, &settings));
+        let (handle, config, flag, gate) =
+            (handle.clone(), config.clone(), flag.clone(), gate.clone());
+        let known = Arc::new(ingress::Known {
+            reports: reports.clone(),
+            settings: settings.clone(),
+        });
+        std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate, &known));
     }
     {
         let (handle, config) = (handle.clone(), config.clone());
@@ -844,6 +1074,7 @@ fn run(config: Config) -> Result<(), String> {
     {
         let (handle, config, flag, gate) =
             (handle.clone(), config.clone(), flag.clone(), gate.clone());
+        let settings = settings.clone();
         std::thread::spawn(move || {
             // Never ahead of a Stop the journal held at start.
             gate.wait();
@@ -866,14 +1097,14 @@ fn run(config: Config) -> Result<(), String> {
             alerts::run(&handle, &config, &a, &flag, identity.as_ref(), state);
         });
     }
-    if let Some(app) = &config.app_stream {
-        let writer = stream::Writer::new(&app.store, &config.human, &config.conversation.id)?;
+    if let Some(app) = app.clone() {
+        let writer = app_writer(&config)?;
         let (handle, home, space) = (
             handle.clone(),
             config.conversation.id.clone(),
             core_config(&config).id_space,
         );
-        std::thread::spawn(move || stream::run(&handle, &home, &space, writer));
+        std::thread::spawn(move || stream::run(&handle, &home, &space, &app, writer));
     }
     if let Some(identity) = standing.clone() {
         let (handle, config) = (handle.clone(), config.clone());
@@ -907,21 +1138,33 @@ fn run(config: Config) -> Result<(), String> {
     let listener = TcpListener::bind(&config.status).map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     {
-        let (handle, state) = (handle.clone(), adapter_state(&config));
+        let (handle, config) = (handle.clone(), config.clone());
         let home = config.conversation.id.clone();
         let role = config.role.clone();
+        let switching = switch::Switching {
+            home: home.clone(),
+            harnesses,
+        };
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
-                operator::serve(&handle, &home, control.as_deref(), req).unwrap_or_else(|| {
-                    status(
-                        &handle,
-                        &state,
-                        &reports,
-                        standing.as_deref(),
-                        role.as_ref(),
-                        req,
-                    )
-                })
+                operator::serve(&handle, &home, control.as_deref(), req)
+                    .or_else(|| deliveries::serve(&handle, &home, control.as_deref(), req))
+                    .or_else(|| {
+                        let told = || app_writer(&config)?.told();
+                        stream_point::serve(&handle, app.as_ref(), told, control.as_deref(), req)
+                    })
+                    .or_else(|| switch::serve(&handle, &switching, control.as_deref(), req))
+                    .unwrap_or_else(|| {
+                        let app = app.as_deref();
+                        status(
+                            &handle,
+                            &reports,
+                            standing.as_deref(),
+                            role.as_ref(),
+                            app,
+                            req,
+                        )
+                    })
             });
         });
     }
@@ -934,41 +1177,44 @@ fn run(config: Config) -> Result<(), String> {
     host.run(|| false).map_err(|e| e.to_string())
 }
 
+/// The writer of the app's stream, for this conversation.
+fn app_writer(config: &Config) -> Result<stream::Writer, String> {
+    let app = config.app_stream.as_ref().ok_or("no app_stream")?;
+    stream::Writer::new(&app.store, &config.human, &config.conversation.id)
+}
+
 /// The entry serves with or without the owner's MCP servers and plugins: one
 /// left out is named here with its reason and `ok` stays true.
 fn health(
-    state: &std::path::Path,
-    reports: &[(&'static str, PathBuf)],
+    reports: &Reports,
     standing: Option<&identity::Identity>,
     role: Option<&role::Role>,
 ) -> serde_json::Value {
-    let mut health = json!({ "ok": true, "processes": daimon_core::lease::alive(state) });
+    let mut health = json!({ "ok": true, "processes": reports.processes() });
     if let Some(identity) = standing {
         health["standing_identity"] = identity.health();
     }
     if let Some(role) = role {
         health["role"] = role.health();
     }
-    for (name, path) in reports {
-        health[*name] = std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_else(|| json!("not reported by the adapter"));
-    }
+    reports.add(&mut health);
     health
 }
 
 fn status(
     handle: &HostHandle,
-    state: &std::path::Path,
-    reports: &[(&'static str, PathBuf)],
+    reports: &Reports,
     standing: Option<&identity::Identity>,
     role: Option<&role::Role>,
+    app: Option<&stream_point::Switch>,
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/health") => {
-            let mut h = health(state, reports, standing, role);
+            let mut h = health(reports, standing, role);
+            if let Some(app) = app {
+                h["app_stream"] = app.health();
+            }
             // The rollback gate (#1823): a binary without the wake class would
             // resume these goals earlier; hold or pause them before a
             // downgrade. Only an explicit `safe: true` clears one: a core
@@ -1026,6 +1272,187 @@ mod tests {
             .into_iter()
             .filter(|e| matches!(e, Effect::Start { .. }))
             .count()
+    }
+
+    /// A session runs the adapter of its own harness; `adapters` may not
+    /// name the harness `adapter` serves; a harness with no adapter has no
+    /// worker command.
+    #[test]
+    fn each_harness_runs_its_own_adapter() {
+        let mut c = config();
+        c.adapters.insert(
+            "other".into(),
+            serde_json::from_value(json!({"program": "other-adapter", "profile": "app-server",
+                "args": ["--option", "model=openai:sol"], "mcp_servers": "/m.json"}))
+            .unwrap_or_else(|e| panic!("{e}")),
+        );
+        let launcher = EntryLauncher {
+            adapters: c.harness_adapters().unwrap_or_else(|e| panic!("{e}")),
+            state_dir: "/s".into(),
+            attachments: "/a".into(),
+            running: Arc::default(),
+            settings: Arc::default(),
+        };
+        assert_eq!(launcher.harnesses(), ["h", "other"]);
+        let argv = |harness: &str| {
+            launcher
+                .command(&SessionId::new("x"), &HarnessName::new(harness))
+                .map(|cmd| {
+                    std::iter::once(cmd.get_program())
+                        .chain(cmd.get_args())
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                })
+        };
+        let other = argv("other").unwrap_or_default();
+        assert_eq!(other[0], "other-adapter");
+        assert!(
+            other.windows(2).any(|w| w == ["--harness", "other"]),
+            "{other:?}"
+        );
+        assert!(
+            other.windows(2).any(|w| w == ["--mcp-servers", "/m.json"]),
+            "{other:?}"
+        );
+        let home = argv("h").unwrap_or_default();
+        assert_eq!(home[0], "a");
+        assert!(!home.iter().any(|a| a == "--mcp-servers"), "{home:?}");
+        assert!(argv("unknown").is_none());
+        c.adapters.insert("h".into(), c.adapter.clone());
+        assert!(
+            c.harness_adapters().is_err(),
+            "two adapters for one harness"
+        );
+    }
+
+    /// The health reads what the adapter started last wrote in the state
+    /// directory its own arguments give it: never another adapter's, nor what
+    /// an earlier entry's left. Nothing of it is touched.
+    #[test]
+    fn the_health_reads_the_report_of_the_adapter_that_runs() {
+        let root = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let (shared, own) = (root.path().join("adapter"), root.path().join("own"));
+        let write = |dir: &Path, name: &str, body: serde_json::Value, at: SystemTime| {
+            std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{e}"));
+            let mut file = std::fs::File::create(dir.join(name)).unwrap_or_else(|e| panic!("{e}"));
+            file.write_all(body.to_string().as_bytes())
+                .and_then(|()| file.set_modified(at))
+                .unwrap_or_else(|e| panic!("{e}"));
+        };
+        let mut c = config();
+        c.adapter.mcp_servers = Some("/m.json".into());
+        c.adapter.plugins = vec!["/p".into()];
+        // The word as another option's value is not the option.
+        let args = json!([
+            "--native-arg",
+            "--state-dir",
+            "--state-dir",
+            own,
+            "--native-arg",
+            "x"
+        ]);
+        let other = json!({"program": "o", "profile": "p", "mcp_servers": "/m.json", "args": args});
+        let other = serde_json::from_value(other).unwrap_or_else(|e| panic!("{e}"));
+        c.adapters.insert("other".into(), other);
+        let launcher = EntryLauncher {
+            adapters: c.harness_adapters().unwrap_or_else(|e| panic!("{e}")),
+            state_dir: shared.clone(),
+            attachments: "/a".into(),
+            running: Arc::default(),
+            settings: Arc::default(),
+        };
+        let reports = launcher.reports();
+        let health = || {
+            let mut health = json!({});
+            reports.add(&mut health);
+            health
+        };
+        let unknown = "not reported by the adapter";
+        let theirs = json!({"harness": "other", "servers": ["s"]});
+        let skills = json!({"harness": "other", "skills": ["k"]});
+        write(
+            &own,
+            "mcp-servers.json",
+            theirs.clone(),
+            SystemTime::UNIX_EPOCH,
+        );
+        let none = json!({"mcp_servers": unknown, "plugins": unknown});
+        assert_eq!(health(), none);
+        // Asking for its command does not start it.
+        let other = HarnessName::new("other");
+        assert!(launcher.command(&SessionId::new("x"), &other).is_some());
+        assert_eq!(health(), none);
+        launcher.started(&other);
+        assert_eq!(
+            health(),
+            json!({"mcp_servers": unknown}),
+            "an earlier entry's"
+        );
+        assert!(own.join("mcp-servers.json").exists());
+        write(&own, "mcp-servers.json", theirs.clone(), SystemTime::now());
+        write(&own, "skills.json", skills.clone(), SystemTime::now());
+        assert_eq!(health(), json!({"mcp_servers": theirs, "skills": skills}));
+        // In one directory, what another harness wrote is not this one's.
+        let mine = json!({"harness": "h", "servers": []});
+        write(&shared, "mcp-servers.json", mine.clone(), SystemTime::now());
+        write(&shared, "skills.json", skills, SystemTime::now());
+        let plugins = json!({"harness": "other", "plugins": []});
+        write(&shared, "plugins.json", plugins, SystemTime::now());
+        launcher.started(&HarnessName::new("h"));
+        assert_eq!(
+            health(),
+            json!({"mcp_servers": unknown, "plugins": unknown})
+        );
+        write(&shared, "mcp-servers.json", mine.clone(), SystemTime::now());
+        assert_eq!(health(), json!({"mcp_servers": mine, "plugins": unknown}));
+        // The same harness started again, and wrote nothing yet.
+        launcher.started(&HarnessName::new("h"));
+        assert_eq!(
+            health(),
+            json!({"mcp_servers": unknown, "plugins": unknown})
+        );
+    }
+
+    /// A start whose configuration has no adapter for the harness the
+    /// conversation is bound to is refused, and switches nothing: this is
+    /// what a changed `conversation.harness` on an existing conversation
+    /// meets (the store keeps its harness).
+    #[test]
+    fn a_start_without_an_adapter_for_the_bound_harness_is_refused() {
+        let c = config();
+        let mut core = Core::open(
+            Store::memory().unwrap_or_else(|e| panic!("{e}")),
+            core_config(&c),
+            Timestamp(1_000),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        bind_home(&mut core, &c, None, Timestamp(1_001), new_home(&c))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(bound_harness_served(&core, &c, &["h".into()]).is_ok());
+        // The operator edited the configuration to another harness only.
+        let mut edited = c.clone();
+        edited.conversation.harness = "other".into();
+        bind_home(
+            &mut core,
+            &edited,
+            None,
+            Timestamp(1_002),
+            new_home(&edited),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let refused = bound_harness_served(&core, &edited, &["other".into()]).unwrap_err();
+        assert!(
+            refused.contains("is on harness h") && refused.contains("Nothing was switched"),
+            "{refused}"
+        );
+        let view = core.observe().conversations.remove(0);
+        assert_eq!(
+            (view.harness.as_deref(), view.revision),
+            (Some("h"), 1),
+            "switched at the start"
+        );
+        // With the bound harness's adapter kept (in `adapters`), it starts.
+        assert!(bound_harness_served(&core, &edited, &["other".into(), "h".into()]).is_ok());
     }
 
     /// Review r4, P1: the process died between creating the conversation

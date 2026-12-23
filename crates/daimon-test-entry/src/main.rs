@@ -12,14 +12,14 @@
 //! - `POST /v1/conversations/{id}/messages` `{text, client_id, kind?, quoted?, audience?}`
 //! - `GET /v1/conversations/{id}/messages`: the published web answers
 //! - `POST /v1/conversations/{id}/control` `{op: stop|resume|pause_goal|resume_goal|set_goal|relocate|select_harness|renew_session, objective?, workspace?, harness?, reason?, seed?}`
-//! - `POST /v1/resolve` `{original?|delivery?, action: settled|send_again|dismissed}`
+//! - `POST /v1/resolve` `{original?|delivery? with revision, action: settled|send_again|dismissed}`
 //! - `POST /v1/attention` `{conversation, kind: heartbeat|alert|inbox|mailbox, key, text}`: an attention return
 //! - `POST /v1/controller` `{conversation, op}`: a controller call outside any turn
 //! - `GET /v1/observe`: the engine-neutral observation view
 //! - `GET /v1/stats`: counters of the core's work (observation views built, store writes)
 //!
 //! Telegram commands: `/stop`, `/resume`, `/pause`, `/goal OBJECTIVE`,
-//! `/resolve ID settled|again|dismiss`.
+//! `/resolve ID settled|again|dismiss` (a delivery: `ID@REVISION`).
 
 #![forbid(unsafe_code)]
 
@@ -291,9 +291,9 @@ fn run(config: &Config) -> Result<(), String> {
             now,
             &id,
             HarnessName::new(&conv.harness),
-            Author::Human {
+            Some(Author::Human {
                 id: HumanId::new(HUMAN),
-            },
+            }),
             None,
         )
         .map_err(|e| e.to_string())?;
@@ -645,9 +645,12 @@ fn web(
                 }
             }
             let id = ConversationId::new(*id);
-            let r = call(handle, move |core, now| {
-                control_core(core, now, &id, &op, arg, seed).map_err(|e| e.to_string())
+            let r = handle.call(move |host: &mut Host| {
+                end_before(host, &id, &op, &arg)?;
+                let now = host.now();
+                control_core(&mut host.core, now, &id, &op, arg, seed)
             });
+            let r = r.map(|r| r.map_err(|e| e.to_string()));
             if let Some(f) = flag {
                 f.confirm(&admitted);
             }
@@ -660,10 +663,11 @@ fn web(
         ("POST", ["v1", "resolve"]) => {
             let original = body["original"].as_str().map(OriginalId::new);
             let delivery = body["delivery"].as_str().map(DeliveryId::new);
-            let target = original
-                .as_ref()
-                .map(|o| o.0.clone())
-                .or_else(|| delivery.as_ref().map(|d| d.0.clone()));
+            let target = original.as_ref().map(|o| o.0.clone()).or_else(|| {
+                // Of a delivery, the attempt that was looked at.
+                let revision = body["revision"].as_str().unwrap_or_default();
+                delivery.as_ref().map(|d| format!("{}@{revision}", d.0))
+            });
             let Some(target) = target else {
                 return bad("original or delivery required");
             };
@@ -685,8 +689,10 @@ fn web(
                 || {
                     let id = ConversationId::new(&conv);
                     let (op, arg, seed) = control_request(&control);
-                    match call(handle, move |core, now| {
-                        control_core(core, now, &id, &op, arg, seed)
+                    match handle.call(move |host: &mut Host| {
+                        end_before(host, &id, &op, &arg)?;
+                        let now = host.now();
+                        control_core(&mut host.core, now, &id, &op, arg, seed)
                     }) {
                         Some(Ok(())) => ok(&json!({ "ok": true })),
                         Some(Err(e)) => bad(e),
@@ -812,9 +818,40 @@ pub(crate) fn unanswered_control(
     seed: Option<String>,
 ) -> Result<(), CoreError> {
     if op == "resume" {
-        return crate::flag::stop_settling(id).and_then(|()| core.resume_or_tell(now, id));
+        // The test entry is an operator: no human is named for its resume.
+        return crate::flag::stop_settling(id)
+            .and_then(|()| core.resume_or_tell(now, id, daimon_core::model::Author::Core));
     }
     control_core(core, now, id, op, arg, seed)
+}
+
+/// Before a control that changes the session (a renewal): its previous
+/// worker is ended and seen to end, as `Host::renew_session` does, so the
+/// core never opens the new session beside it. A change the core would
+/// refuse anyway is left to it (it says why); nothing is ended for it.
+/// Test hook (journeys): while the file `DAIMON_TEST_END_UNOBSERVED` names
+/// exists, it is removed, the host waits only briefly for that end, and
+/// fails as many reaping attempts as the file says, as a failed `wait`
+/// would: that end is not observed now (later attempts reap it).
+pub(crate) fn end_before(
+    host: &mut Host,
+    id: &ConversationId,
+    op: &str,
+    arg: &str,
+) -> Result<(), CoreError> {
+    if op == "renew_session"
+        && let Ok(previous) = host.core.check_renew(id, arg)
+    {
+        if let Some(marker) = std::env::var_os("DAIMON_TEST_END_UNOBSERVED")
+            && let Ok(n) = std::fs::read_to_string(&marker)
+        {
+            let _ = std::fs::remove_file(&marker);
+            host.set_switch_end_wait(Duration::from_millis(200));
+            host.inject_wait_failures(n.trim().parse().unwrap_or(1));
+        }
+        host.end_previous(&previous, "renewed")?;
+    }
+    Ok(())
 }
 
 /// One implementation of a conversation control, for a request accepted
@@ -837,7 +874,7 @@ pub(crate) fn control_core(
         "set_goal" | "goal" => core.set_goal(now, id, arg, human()).map(|_| ()),
         "relocate" => core.relocate(now, id, arg),
         "select_harness" => core
-            .select_harness(now, id, HarnessName::new(&arg), human(), seed)
+            .select_harness(now, id, HarnessName::new(&arg), Some(human()), seed)
             .map(|_| ()),
         "renew_session" => core.renew_session(now, id, human(), arg, seed).map(|_| ()),
         "resolve" => telegram_command_core(core, now, id, &format!("resolve {arg}")),
@@ -1089,7 +1126,12 @@ pub(crate) fn telegram_command_core(
                 _ => ResolveAction::Settled,
             };
             if target.starts_with("d-") {
-                core.resolve_delivery(now, &DeliveryId::new(target), action)
+                let by = Author::Module {
+                    name: "test-entry".into(),
+                };
+                let (id, attempt) = target.split_once('@').unwrap_or((target, ""));
+                let id = DeliveryId::new(id);
+                core.resolve_delivery(now, (&id, attempt), action, by, arg.clone())
             } else {
                 core.resolve(now, &OriginalId::new(target), action)
             }
@@ -1175,11 +1217,10 @@ impl ChatPace {
     }
 
     /// Takes a write for `chat` now if its lane may; false leaves it queued.
-    fn take(&mut self, chat: &str, lane: Lane) -> bool {
+    fn take(&mut self, chat: &str, lane: Lane, now: std::time::Instant) -> bool {
         if self.pacing_ms == 0 {
             return true;
         }
-        let now = std::time::Instant::now();
         let capacity = self.capacity;
         let entry = self
             .chats
@@ -1304,7 +1345,7 @@ fn telegram_send(
                 .next()
                 .unwrap_or("0")
                 .to_string();
-            if !pace.take(&chat_of, Lane::Reply) {
+            if !pace.take(&chat_of, Lane::Reply, std::time::Instant::now()) {
                 held = true;
                 continue;
             }
@@ -1411,7 +1452,7 @@ fn telegram_send(
                 break;
             }
             let chat_of = chat_thread.split(':').next().unwrap_or("0").to_string();
-            if !pace.take(&chat_of, Lane::Draft) {
+            if !pace.take(&chat_of, Lane::Draft, std::time::Instant::now()) {
                 held = true;
                 continue;
             }
@@ -1555,5 +1596,26 @@ fn matrix_check(handle: &HostHandle, base: &str) {
         }
         // A silent or slow host changes nothing: the last verified binding stands.
         std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// J17: a draft takes one write of its chat, refused or not, and the
+    /// reply gets the next: it waits what is left of the interval, no more.
+    #[test]
+    fn a_reply_waits_one_interval_after_a_draft() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut pace = ChatPace::new(1_000, 1);
+        assert!(pace.take("a", Lane::Draft, at(0)));
+        assert!(!pace.take("a", Lane::Reply, at(400)));
+        assert_eq!(pace.next_try(), Duration::from_millis(600));
+        assert!(pace.take("b", Lane::Reply, at(400)), "another chat");
+        assert!(!pace.take("a", Lane::Reply, at(999)));
+        assert!(pace.take("a", Lane::Reply, at(1_000)));
+        assert!(!pace.take("a", Lane::Draft, at(1_999)));
     }
 }

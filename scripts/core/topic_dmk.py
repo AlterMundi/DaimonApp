@@ -19,16 +19,22 @@ of its own harness: copying another harness's `dmk` entry reads as that body.
       server must already be in the list (its command is the owner's choice).
       A curation server already in the list moves with it, in the same write:
       it gets the same harness and custody, and the pool it writes must be in
-      FILE (named with `--pool` when FILE has several). Otherwise nothing is
-      changed.
+      FILE (named with `--pool` when FILE has several) and the writer's labels
+      registry must name FILE's being: the writer's label follows FILE's own
+      being, so a FILE of a being the registry does not name is refused.
+      Otherwise nothing is changed.
 
   topic_dmk.py curate --list MCP_SERVERS --script RELEASE/scripts/dmk_curate_mcp.py
-                      [--pool NAME] [--name dmk_curate] [--backup SUFFIX]
+                      --labels REGISTRY [--pool NAME] [--name dmk_curate] [--backup SUFFIX]
       Adds the curation server (`dmk_curate_mcp.py`, the write route) beside
       the list's `dmk` reader, already selected: the reader's DMK environment
       and interpreter, its runtime's `memoryctl.py`, and the same harness and
       custody, so it writes as the same body. A binding with several pools
-      needs `--pool`, the one pool written. Run `select` first.
+      needs `--pool`, the one pool written. `--labels` is the owner's labels
+      registry (`dm.labels.registry/v1`); it must name the binding's being.
+      Every record's `source_instance` is the body label
+      `<being>.<harness>@<host>` (`compaii.codex@itaca`), which the server
+      derives from its binding each time it starts. Run `select` first.
 
 DMK's MCP reader has no write tool and a binding has no mode that would give
 one; writing is the curation server's, under the same binding.
@@ -39,6 +45,9 @@ import os
 import re
 import stat
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import dmk_curate_mcp  # noqa: E402  the writer's own option parser and registry reader
 
 SCHEMA = 'hmk.deep-recall.binding/v1'
 HARNESSES = ('claude', 'codex', 'goose', 'antigravity', 'muse')
@@ -131,14 +140,26 @@ def written_pool(binding, pool, where):
     return pool
 
 
-def pool_arg(server):
+def writer_options(server, where):
+    """A configured curation server's options, read with the server's own parser."""
     words = server.get('args') or []
-    for i, w in enumerate(words):
-        if w == '--pool' and i + 1 < len(words):
-            return words[i + 1]
-        if w.startswith('--pool='):
-            return w.partition('=')[2]
-    return None
+    at = [i for i, w in enumerate(words) if isinstance(w, str) and w.endswith(CURATOR)]
+    if len(at) != 1:
+        raise ValueError(f'{where}: the curation server names its script {len(at)} times')
+    try:
+        given = dmk_curate_mcp.options().parse_args(['--binding', '-', *words[at[0] + 1:]])
+    except ValueError as e:
+        raise ValueError(f'{where}: the curation server would not start ({e})') from None
+    if given.binding != '-':
+        raise ValueError(f'{where}: the curation server gives --binding in args; custody sets it')
+    return given
+
+
+def labels_name(labels, binding, where):
+    try:
+        return dmk_curate_mcp.registry_name(labels, binding['being_ref'])
+    except (OSError, ValueError) as e:
+        raise ValueError(f'{where}: {e}') from None
 
 
 def curators(servers, reader):
@@ -164,8 +185,12 @@ def select(args):
     custody = {'kind': 'dmk_recall', 'binding': args.binding,
                'being_ref': binding['being_ref'], 'body_ref': binding['body_ref']}
     writers = curators(servers, server)
+    labels = []
     for writer in writers:  # every check before any change
-        written_pool(binding, pool_arg(writer), f'{args.list}: {writer.get("name")}')
+        where = f'{args.list}: {writer.get("name")}'
+        given = writer_options(writer, where)
+        written_pool(binding, given.pool or None, where)
+        labels.append(labels_name(given.labels, binding, where))
     moved = [server, *writers]
     if all(s.get('harnesses') == [args.harness] and s.get('custody') == custody for s in moved):
         print(f'{args.list}: {args.name} already reads as {binding["body_ref"]}')
@@ -178,7 +203,8 @@ def select(args):
         s['custody'] = dict(custody)
     write_private(args.list, json.dumps(listing, indent=1) + '\n', replace=True)
     print(f'{args.list}: {args.name} reads as {binding["body_ref"]} for {args.harness}'
-          + ''.join(f'; {w.get("name")} writes as it' for w in writers))
+          + ''.join(f'; {w.get("name")} writes as it, labelled '
+                    f'{dmk_curate_mcp.label_of(binding["body_ref"], n)}' for w, n in zip(writers, labels)))
 
 
 def curate(args):
@@ -212,10 +238,13 @@ def curate(args):
     if (binding['being_ref'], binding['body_ref']) != (custody.get('being_ref'), custody.get('body_ref')):
         raise ValueError(f'{args.list}: the dmk reader\'s custody does not match {path}; run select again')
     pool = written_pool(binding, args.pool, path)
+    if not os.path.isabs(args.labels):
+        raise ValueError('--labels must be an absolute path')
+    labels_name(args.labels, binding, args.list)
     memoryctl = os.path.join(os.path.dirname(mcp), 'memoryctl.py')
     server = {'name': args.name, 'command': '/usr/bin/env',
               'args': [*head, python, '-B', args.script, '--memoryctl', memoryctl,
-                       *(['--pool', pool] if pool is not None else [])],
+                       *(['--pool', pool] if pool is not None else []), '--labels', args.labels],
               'harnesses': list(harnesses), 'custody': dict(custody)}
     others = [s for s in servers if isinstance(s, dict) and s.get('name') == args.name]
     if [s for s in curators(servers, reader) if s not in others]:
@@ -250,6 +279,8 @@ def main(argv=None):
     c.add_argument('--list', required=True)
     c.add_argument('--script', required=True)
     c.add_argument('--pool', help="the binding's one pool to write (required when it has several)")
+    c.add_argument('--labels', required=True,
+                   help="the owner's labels registry (dm.labels.registry/v1) naming the binding's being")
     c.add_argument('--name', default='dmk_curate')
     c.add_argument('--backup', help='keep the list as LIST+SUFFIX before changing it')
     args = parser.parse_args(argv)

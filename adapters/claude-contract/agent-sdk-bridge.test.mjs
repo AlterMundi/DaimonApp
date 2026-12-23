@@ -49,6 +49,15 @@ test('a new session in standard mode, with the identity appended', () => {
   assert.ok(!JSON.stringify(o).toLowerCase().includes('code_mode'));
 });
 
+test('identity first: the whole system prompt as text, on a new and a resumed session', () => {
+  const first = 'I am Rewrite.\n\n# This body\n- Engine: the new core.\n\nAppendix';
+  for (const session of [['--session-id', 's-1'], ['--resume', 's-1']]) {
+    const o = sdkOptions(parse([...base, ...session, '--system-prompt', first]), ctx);
+    assert.deepEqual(o.systemPrompt, { type: 'custom', prompt: first, snapshot: false });
+    assert.deepEqual(o.tools, { type: 'preset', preset: 'claude_code' });
+  }
+});
+
 test('a resumed session; the MCP configuration may be the JSON itself', () => {
   const o = sdkOptions(parse([...base, '--resume', 's-2', '--permission-mode', 'default',
     '--mcp-config', '{"mcpServers":{"daimon":{"type":"stdio","command":"x"}}}']), ctx);

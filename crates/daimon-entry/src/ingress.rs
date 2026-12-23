@@ -3,8 +3,8 @@
 //! The old engine journals every item of a conversation the flag names
 //! `new`: Telegram updates (also a stop typed in a message, as a control),
 //! web and voice submissions and instructions routed from the app (answered
-//! in the app through the Gateway, gateway.rs), the paired human's Tribu
-//! requests, heartbeat batches, session requests, returns and controls. This loop claims them, applies each once (its effect keyed by
+//! in the app through the Gateway, gateway.rs), Tribu requests by a member
+//! of the tribe, heartbeat batches, session requests, returns and controls. This loop claims them, applies each once (its effect keyed by
 //! the transport's identity or the journal item) and acknowledges it. After
 //! a transient failure the conversation's later items wait: two human
 //! decisions are never inverted by a retry.
@@ -13,20 +13,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use daimon_core::CoreError;
-use daimon_core::engine::Incoming;
+use daimon_core::engine::{GoalChange, GoalReport, HumanGoal, Incoming};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConversationId, HumanId};
-use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface, WakeClass};
+use daimon_core::model::{
+    Audience, Author, AuthorEvidence, InputKind, ReturnAddress, Surface, WakeClass,
+};
 use daimon_engine_flag::{
     ConversationKey, Engine, EntryPoint, FlagError, FlagStore, IngressKind, JournalEntry,
 };
 use serde_json::Value;
 
-use crate::commands::{self, Command};
+use crate::commands::{self, Choose};
 use crate::door::SessionRequest;
 use crate::media::{self, Brought, Media};
 use crate::settings::Settings;
-use crate::{Config, Flag, StartGate, call, human, ledger, now};
+use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, status};
 
 /// What one journal item asks of the core.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,14 +41,55 @@ pub(crate) enum Item {
     Read(Box<Option<Incoming>>, Option<String>),
     /// A request of an old-engine conversation (`receive_request`).
     Request(Box<SessionRequest>),
-    /// A conversation control (`stop`, `resume`), applied once.
+    /// A conversation control (`stop`), applied once.
     Control(String),
+    /// The paired human's Resume of the conversation (the author verified at
+    /// ingress), applied once and answered at `reply`, where it was asked.
+    Resume {
+        author: Author,
+        reply: ReturnAddress,
+    },
+    /// The paired human's `/renew [REASON]` (the author verified at
+    /// ingress), answered once at `reply`, where the command came from.
+    Renew {
+        author: Author,
+        reason: String,
+        reply: ReturnAddress,
+    },
+    /// A person's `/goal` command (`author`: the sender the door carried,
+    /// `None` when it carried none), answered once at `reply`, where it was
+    /// asked. Only the paired human changes the goal ([`goal_command`]).
+    Goal {
+        author: Option<Author>,
+        op: HumanGoal,
+        reply: ReturnAddress,
+    },
+    /// The paired human's `/new [NAME]`: the renewal of `/renew`, and the
+    /// topic's new name once it is renewed (the author verified at ingress).
+    New {
+        author: Author,
+        name: String,
+        reply: ReturnAddress,
+    },
+    /// The paired human's `/model` or `/effort`, or anyone's question of what
+    /// it is now (commands.rs), answered once at `reply`.
+    Choose {
+        what: Choose,
+        args: String,
+        reply: ReturnAddress,
+    },
+    /// The paired human's `/rename NAME`, answered at `reply` by the
+    /// Telegram writer, which makes it.
+    Rename { name: String, reply: ReturnAddress },
+    /// `/status`: the conversation's state, answered once at `reply`, where it
+    /// was asked. It changes nothing, so it needs no sender.
+    Status { reply: ReturnAddress },
+    /// A notice to this address, once; nothing else changes.
+    Tell(ReturnAddress, String),
     /// The person's interruption of the turn that ran when they asked (at
     /// this instant, ms): that turn alone, applied once (`SabioAstra` r6
     /// #1797-2).
     Interrupt(u64),
-    /// A command of the person this entry offers (commands.rs), applied once.
-    Command(Command),
     /// An operation this entry does not offer: answered with this notice at
     /// the conversation's home, once; nothing else changes (never a stop).
     Unavailable(String),
@@ -54,11 +97,30 @@ pub(crate) enum Item {
     Refused(String),
 }
 
+/// What the entry knows beside the core, for its commands.
+pub(crate) struct Known {
+    /// What the adapters reported of what runs.
+    pub reports: Arc<Reports>,
+    /// What the person chose.
+    pub settings: Arc<Settings>,
+}
+
 /// The answer to a command this entry does not offer.
 fn unavailable(command: &str) -> Item {
-    Item::Unavailable(format!(
+    Item::Unavailable(unavailable_text(command))
+}
+
+/// A command as it was typed, for its answer: a long one shortened.
+fn asked(name: &str, args: &str) -> String {
+    let typed = format!("{name} {args}");
+    let typed = daimon_core::segment::shortened(typed.trim_end(), 200, "…");
+    format!("The command {typed}")
+}
+
+fn unavailable_text(command: &str) -> String {
+    format!(
         "{command} is not available in this conversation yet (it runs on the new engine). Nothing was changed; the conversation keeps serving."
-    ))
+    )
 }
 
 /// The loop: unapplied items first (a crash after the reservation), then
@@ -66,9 +128,9 @@ fn unavailable(command: &str) -> Item {
 pub(crate) fn run(
     handle: &HostHandle,
     config: &Config,
-    flag: &Flag,
+    flag: &Arc<Flag>,
     gate: &StartGate,
-    settings: &Arc<Settings>,
+    known: &Arc<Known>,
 ) {
     let mut media = Media::new(handle, config);
     let mut read = None;
@@ -89,7 +151,7 @@ pub(crate) fn run(
         };
         // Before this pass's items: a message that comes once the turn that
         // ran ended starts with what the person chose.
-        restart_for_settings(handle, config, settings);
+        restart_for_settings(handle, config, &known.settings);
         let asked: Vec<_> = items.iter().map(|e| (e, item(config, e))).collect();
         // The Stops of this pass: the writer starts only once the journal
         // is drained and none is left unapplied (review of #1779, round 2).
@@ -99,6 +161,9 @@ pub(crate) fn run(
             .map(|(e, _)| e.seq)
             .collect();
         let mut asked = asked.into_iter();
+        // Whether every item of the pass was applied (none waits, as a
+        // voice being written down does).
+        let mut whole = true;
         while let Some((e, mut what)) = asked.next() {
             if let Item::Media(message, brought) = what {
                 let conv = ConversationId::new(&config.conversation.id);
@@ -109,8 +174,11 @@ pub(crate) fn run(
                 // A Stop never waits for the file of an earlier message, and
                 // nothing is read while the conversation is stopped.
                 let later = |op: &str| {
-                    let op = Item::Control(op.into());
-                    asked.as_slice().iter().find(|(_, i)| *i == op)
+                    asked.as_slice().iter().find(|(_, i)| match i {
+                        Item::Resume { .. } => op == "resume",
+                        Item::Control(c) => c == op,
+                        _ => false,
+                    })
                 };
                 let got = match now {
                     Some(Ok((true, _))) => {
@@ -124,27 +192,45 @@ pub(crate) fn run(
                     }
                     Some(Ok((_, true))) => {
                         // A Resume after it does not wait for it either.
-                        if let Some((e, resume)) = later("resume") {
-                            apply(handle, config, settings, e, resume.clone());
+                        if let Some((e, resume)) = later("resume")
+                            && starts(handle, flag, e) == Some(true)
+                        {
+                            apply(handle, config, known, e, resume.clone());
                         }
                         None
                     }
                     Some(Ok((_, false))) => media.take(e.seq, &brought),
                     _ => None,
                 };
-                let Some(got) = got else { break };
+                let Some(got) = got else {
+                    whole = false;
+                    break;
+                };
                 let (message, told) = media::finish(*message, &brought, got);
                 what = Item::Read(Box::new(message), told);
+            }
+            match starts(handle, flag, e) {
+                Some(true) => {}
+                // Closed: the Gateway answers it in the app.
+                Some(false) => {
+                    eprintln!("daimon-entry: command {} is closed: not applied", e.seq);
+                    continue;
+                }
+                None => {
+                    whole = false;
+                    break;
+                }
             }
             // The items after one that waits do too. A model or an effort
             // arranges its restart as it is applied (commands.rs); its
             // intent is cleared only once a committed call arranged it.
-            let chooses = matches!(what, Item::Command(Command::Model(_) | Command::Effort(_)));
-            if !apply(handle, config, settings, e, what) {
+            let chooses = matches!(what, Item::Choose { .. });
+            if !apply(handle, config, known, e, what) {
+                whole = false;
                 break;
             }
             if chooses {
-                restart_for_settings(handle, config, settings);
+                restart_for_settings(handle, config, &known.settings);
             }
             settle(flag, &media, e.seq);
             stops.retain(|s| *s != e.seq);
@@ -154,8 +240,11 @@ pub(crate) fn run(
         if drained && stops.is_empty() && !gate.is_open() {
             gate.open();
         }
+        if drained && whole {
+            accounted(handle, config, flag);
+        }
         ledger::pass(handle, config, flag, &mut read);
-        restart_for_settings(handle, config, settings);
+        restart_for_settings(handle, config, &known.settings);
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -169,12 +258,48 @@ fn restart_for_settings(handle: &HostHandle, config: &Config, settings: &Setting
         return;
     }
     let conv = ConversationId::new(&config.conversation.id);
-    if let Some(Ok(_)) = call(handle, move |core, now| {
-        core.restart_worker_at_rest(now, &conv)
-    }) && let Err(e) = settings.update(|c| c.restart = false)
+    if let Some(Ok(_)) = call(handle, move |core, now| core.restart_at_rest(now, &conv))
+        && let Err(e) = settings.update(|c| c.restart = false)
     {
         eprintln!("daimon-entry: the worker restarted, and that is not recorded: {e}");
     }
+}
+
+/// Lets the goal a session change carried, or a restart recovered, go on
+/// once nothing of the conversation waits in the journal
+/// ([`daimon_core::Core::ingress_accounted`]): the journal is read on the
+/// host's thread, in the same operation, so a human message (also one whose
+/// voice is still being written down) or a Stop journaled before it is
+/// never overtaken by that continuation.
+fn accounted(handle: &HostHandle, config: &Config, flag: &Arc<Flag>) {
+    let conv = ConversationId::new(&config.conversation.id);
+    let key = ConversationKey::new(&config.conversation.id);
+    let flag = flag.clone();
+    let _ = handle.call(move |host: &mut daimon_core::host::Host| {
+        if !host.core.ingress_owed(&conv) {
+            return;
+        }
+        let quiet = flag.with(|s| s.waiting_conversation(Engine::New, &key));
+        if matches!(quiet, Some(Ok(waiting)) if waiting.is_empty()) {
+            let now = host.now();
+            if let Err(e) = host.core.ingress_accounted(now, &conv) {
+                eprintln!("daimon-entry: the carried goal stays held: {e}");
+            }
+        }
+    });
+}
+
+/// Whether an item may be applied now. A command of the app was only
+/// reserved with its pass: waiting behind another item it may have expired,
+/// or the conversation changed owner (`FlagStore::start_command`). `None`:
+/// not known, the pass ends here and asks again.
+fn starts(handle: &HostHandle, flag: &Flag, e: &JournalEntry) -> Option<bool> {
+    if e.kind != IngressKind::Control || e.payload["op"] != "command" {
+        return Some(true);
+    }
+    let key = item_key(e);
+    let applied = call(handle, move |core, _| core.applied(&key))?.ok()?;
+    flag.with(|s| s.start_command(e.seq, applied, now()))?.ok()
 }
 
 /// Marks an applied item as done in the journal. Until it is, the receipt of its
@@ -244,31 +369,13 @@ pub(crate) fn settled(seq: u64, result: Option<Result<(), CoreError>>) -> bool {
 fn apply(
     handle: &HostHandle,
     config: &Config,
-    settings: &Arc<Settings>,
+    known: &Arc<Known>,
     e: &JournalEntry,
     what: Item,
 ) -> bool {
     let key = item_key(e);
     let conv = ConversationId::new(&config.conversation.id);
     let result = match what {
-        Item::Command(command) => {
-            let (config, settings) = (Arc::new(config.clone()), settings.clone());
-            let author = telegram_author(&config, &e.payload);
-            let address = home(&config, message_of(&e.payload)["message_id"].as_i64());
-            call(handle, move |core, now| {
-                let cx = commands::Context {
-                    config: &config,
-                    settings: &settings,
-                    author,
-                    key: key.clone(),
-                    address,
-                };
-                core.apply_once(now, &key, |core, now| {
-                    commands::apply(core, now, &cx, &command)
-                })
-                .map(|_| ())
-            })
-        }
         Item::Unavailable(text) => {
             let address = home(config, message_of(&e.payload)["message_id"].as_i64());
             call(handle, move |core, now| {
@@ -293,14 +400,118 @@ fn apply(
         Item::Original(incoming) => call(handle, move |core, now| {
             core.receive(now, *incoming).map(|_| ())
         }),
-        Item::Control(op) => {
-            let author = human(config);
+        Item::Tell(address, text) => call(handle, move |core, now| {
+            core.apply_once(now, &key, |core, now| core.notify(now, address, text))
+                .map(|_| ())
+        }),
+        Item::Renew {
+            author,
+            reason,
+            reply,
+        } => handle.call(move |host: &mut daimon_core::host::Host| {
+            host.renew_or_tell(&key, &conv, author, &reason, reply)
+        }),
+        Item::Goal { author, op, reply } => {
+            let config = config.clone();
             call(handle, move |core, now| {
                 core.apply_once(now, &key, |core, now| {
-                    control(core, now, &conv, &op, &author)
+                    apply_goal(core, now, &config, &conv, op, author, reply)
                 })
                 .map(|_| ())
             })
+        }
+        Item::New {
+            author,
+            name,
+            reply,
+        } => {
+            let settings = known.settings.clone();
+            handle.call(move |host: &mut daimon_core::host::Host| {
+                let revision = |host: &daimon_core::host::Host| {
+                    let seen = host.core.observe().conversations;
+                    seen.iter().find(|c| c.id == conv).map(|c| c.revision)
+                };
+                let before = revision(host);
+                let reason = "a new session was asked for (/new)";
+                host.renew_or_tell(&key, &conv, author, reason, reply.clone())?;
+                if name.is_empty() || revision(host) == before {
+                    return Ok(());
+                }
+                let Some(busy) = commands::rename(&settings, &key, &name, reply.clone())? else {
+                    return Ok(());
+                };
+                let now = host.now();
+                host.core.notify(now, reply, busy).map(|_id| ())
+            })
+        }
+        Item::Choose { what, args, reply } => {
+            let (config, known) = (config.clone(), known.clone());
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |core, now| {
+                    commands::choose(
+                        core,
+                        now,
+                        &conv,
+                        &config,
+                        &known.settings,
+                        what,
+                        &args,
+                        reply,
+                    )
+                })
+                .map(|_| ())
+            })
+        }
+        Item::Rename { name, reply } => {
+            let settings = known.settings.clone();
+            call(handle, move |core, now| {
+                core.apply_once(now, &key.clone(), |core, now| {
+                    match commands::rename(&settings, &key, &name, reply.clone())? {
+                        Some(refused) => core.notify(now, reply, refused).map(|_id| ()),
+                        None => Ok(()),
+                    }
+                })
+                .map(|_| ())
+            })
+        }
+        Item::Status { reply } => {
+            let (config, known) = (config.clone(), known.clone());
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |core, now| {
+                    let text =
+                        status::text(core, now, &config, &known.reports, &known.settings.get());
+                    core.notify(now, reply, text)
+                })
+                .map(|_| ())
+            })
+        }
+        Item::Resume { author, reply } => call(handle, move |core, now| {
+            core.apply_once(now, &key, |core, now| {
+                resume_and_tell_goal(core, now, &conv, &author, reply)
+            })
+            .map(|_| ())
+        }),
+        Item::Control(op) => {
+            let author = human(config);
+            let asked = match e.entry {
+                EntryPoint::Telegram => {
+                    Some(home(config, message_of(&e.payload)["message_id"].as_i64()))
+                }
+                _ => asked_in_app(config, e),
+            };
+            let (stop, told, to) = (op == "stop", format!("{key}:told"), conv.clone());
+            let done = call(handle, move |core, now| {
+                let already = core.stop_confirmed(&conv);
+                core.apply_once(now, &key, |core, now| {
+                    control(core, now, &conv, &op, &author).map(|()| already)
+                })
+            });
+            match (done, asked) {
+                (Some(Ok(already)), Some(reply)) if stop => {
+                    tell_stop(handle, &told, &to, already == Some(true), &reply)
+                }
+                (done, _) => done.map(|done| done.map(|_| ())),
+            }
         }
         Item::Interrupt(at) => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| {
@@ -314,7 +525,116 @@ fn apply(
             return true;
         }
     };
+    let refused = match &result {
+        Some(Err(err)) if !matches!(err, CoreError::Store(_) | CoreError::Io(_)) => {
+            who_asked(config, e)
+                .map(|(reply, name)| (reply, format!("{name} was not applied: {err}.")))
+        }
+        _ => None,
+    };
+    let result = match refused {
+        // Refused for good: whoever asked is told why, once.
+        Some((reply, text)) => {
+            eprintln!("daimon-entry: journal item {} refused: {text}", e.seq);
+            let key = item_key(e);
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |core, now| core.notify(now, reply, text))
+                    .map(|_| ())
+            })
+        }
+        None => result,
+    };
     settled(e.seq, result)
+}
+
+/// Whether the conversation's own notices, which the core sends to the
+/// surface of its latest message, reach this address.
+fn told_at_home(core: &daimon_core::Core, conv: &ConversationId, reply: &ReturnAddress) -> bool {
+    core.home_address(conv)
+        .is_some_and(|h| (h.surface, &h.conversation) == (reply.surface, &reply.conversation))
+}
+
+/// What whoever asked a Stop is told at `reply`, beside what the core tells at
+/// the conversation's home. `Ok(None)`: nothing, the core tells it there.
+/// `Err`: it is not confirmed; what to say if it is not soon.
+pub(crate) fn stop_answer(
+    core: &daimon_core::Core,
+    conv: &ConversationId,
+    already: bool,
+    reply: &ReturnAddress,
+) -> Result<Option<String>, &'static str> {
+    if already {
+        // "Stopped. …" as "Already stopped. …".
+        let words = core.stopped_words(conv);
+        let rest = words.strip_prefix('S').unwrap_or(&words);
+        Ok(Some(format!("Already s{rest}")))
+    } else if told_at_home(core, conv, reply) {
+        Ok(None)
+    } else if core.stop_confirmed(conv) {
+        Ok(Some(core.stopped_words(conv)))
+    } else {
+        Err("Stopping: what runs here has been asked to stop. /status says when it has.")
+    }
+}
+
+/// Answers a Stop just applied, once (`key`): a harness at rest confirms it
+/// at once, so it is waited for up to a second before "Stopping" is said.
+fn tell_stop(
+    handle: &HostHandle,
+    key: &str,
+    conv: &ConversationId,
+    already: bool,
+    reply: &ReturnAddress,
+) -> Option<Result<(), CoreError>> {
+    let mut tries = 10;
+    loop {
+        tries -= 1;
+        let (key, conv, reply) = (key.to_owned(), conv.clone(), reply.clone());
+        let told = call(handle, move |core, now| {
+            let text = match stop_answer(core, &conv, already, &reply) {
+                Err(_) if tries > 0 => return Ok(false),
+                Err(stopping) => Some(stopping.to_owned()),
+                Ok(text) => text,
+            };
+            let Some(text) = text else { return Ok(true) };
+            core.apply_once(now, &key, |core, now| core.notify(now, reply, text))
+                .map(|_| true)
+        })?;
+        match told {
+            Ok(false) => std::thread::sleep(Duration::from_millis(100)),
+            told => return Some(told.map(|_| ())),
+        }
+    }
+}
+
+/// Where the app asked for this item, when it is one of the app's.
+fn asked_in_app(config: &Config, e: &JournalEntry) -> Option<ReturnAddress> {
+    let id = e.payload["client_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())?;
+    let app = e.entry == EntryPoint::Web && e.payload["return"].is_object();
+    app.then(|| web_return(config, &e.payload, Some(id)))?
+}
+
+/// The person who gave a command or a control and the name they gave it, for
+/// an answer to them.
+fn who_asked(config: &Config, e: &JournalEntry) -> Option<(ReturnAddress, String)> {
+    let p = &e.payload;
+    let command = match e.entry {
+        EntryPoint::Telegram => &p["x_control"]["command"],
+        _ => &p["command"],
+    };
+    let typed = p["text"].as_str().and_then(typed_command);
+    let name = command
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| p["op"].as_str().map(|op| format!("/{op}")))
+        .or(typed.map(|(name, _)| name))?;
+    let reply = match e.entry {
+        EntryPoint::Telegram => home(config, message_of(p)["message_id"].as_i64()),
+        _ => asked_in_app(config, e)?,
+    };
+    Some((reply, name))
 }
 
 /// A request of an old-engine conversation, from the door or the journal:
@@ -370,10 +690,7 @@ fn author(request: &SessionRequest) -> Author {
 fn visible(request: &SessionRequest) -> String {
     const SHOWN: usize = 3_000;
     let from = request.from_name.as_deref().unwrap_or(&request.from);
-    let mut text: String = request.text.chars().take(SHOWN).collect();
-    if text.len() < request.text.len() {
-        text.push_str(" [...]");
-    }
+    let text = daimon_core::segment::shortened(&request.text, SHOWN, " [...]");
     format!("← Request from #{from}\n\n{text}")
 }
 
@@ -396,6 +713,380 @@ fn message_of(update: &Value) -> &Value {
     }
 }
 
+/// The human's `/renew [REASON]` from `author` (`None`: no sender it could
+/// verify), answered at `reply`, where it came from: a renewal of the native
+/// session now, at rest. Only the paired human renews; anyone else is told
+/// so there and nothing changes. `later` (postponing an automatic renewal)
+/// belongs to the automatic policy, which this entry does not have.
+fn renew(config: &Config, args: &str, author: Option<Author>, reply: ReturnAddress) -> Item {
+    let Some(author) = author.filter(|a| *a == human(config)) else {
+        return Item::Tell(
+            reply,
+            "Only the paired human can renew this conversation's session. Nothing was changed."
+                .into(),
+        );
+    };
+    match args.trim() {
+        "later" => Item::Tell(reply, unavailable_text("The command /renew later")),
+        "" | "now" => Item::Renew {
+            author,
+            reason: String::new(),
+            reply,
+        },
+        reason => Item::Renew {
+            author,
+            reason: reason.to_owned(),
+            reply,
+        },
+    }
+}
+
+/// The author an app item names itself (`author`), with no default: a
+/// control that changes the session needs its sender.
+fn named_author(p: &Value) -> Option<Author> {
+    match &p["author"] {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+    .map(|id| Author::Human {
+        id: HumanId::new(id),
+    })
+}
+
+/// The longest objective `/goal` sets (the old engine's bound).
+const MAX_OBJECTIVE: usize = 4_000;
+
+/// The `/goal` command's arguments, read as the old engine reads them
+/// (`src/app/goals.rs` and `session_goal.rs`' `human_action`: the arguments
+/// trimmed, the keywords in any case, `stop`, `off`, `reset`, `none` and
+/// `cancel` also clear): none shows the goal; `pause`, `resume`, `clear`;
+/// `edit OBJECTIVE` and any other text set the objective. `edit` alone
+/// opened the old engine's reply editor, which this entry does not have: it
+/// is answered, nothing changes.
+fn goal_op(args: &str) -> Result<HumanGoal, String> {
+    let args = args.trim();
+    if args.chars().count() > MAX_OBJECTIVE {
+        return Err(format!(
+            "A goal's objective is at most {MAX_OBJECTIVE} characters. Nothing was changed."
+        ));
+    }
+    match args.to_lowercase().as_str() {
+        "" => Ok(HumanGoal::Show),
+        "pause" => Ok(HumanGoal::Pause),
+        "resume" => Ok(HumanGoal::Resume),
+        "clear" | "stop" | "off" | "reset" | "none" | "cancel" => Ok(HumanGoal::Clear),
+        "edit" => Err(
+            "The goal editor is not available here. Send /goal edit OBJECTIVE (or /goal OBJECTIVE) to change the objective. Nothing was changed."
+                .into(),
+        ),
+        // Only the keywords are folded: the objective is kept as written.
+        lower if lower.starts_with("edit ") => Ok(HumanGoal::Set(args[5..].trim().to_owned())),
+        _ => Ok(HumanGoal::Set(args.to_owned())),
+    }
+}
+
+/// A `/goal` command from `author` (`None`: no sender the door carried),
+/// answered at `reply`. Showing the goal changes nothing; every other
+/// command changes it only for the paired human, recorded as theirs:
+/// anyone else, or a sender that cannot be verified, is told so there.
+fn goal_command(config: &Config, args: &str, author: Option<Author>, reply: ReturnAddress) -> Item {
+    let op = match goal_op(args) {
+        Ok(op) => op,
+        Err(text) => return Item::Tell(reply, text),
+    };
+    let paired = author.as_ref().is_some_and(|a| *a == human(config));
+    if op != HumanGoal::Show && !paired {
+        return Item::Tell(
+            reply,
+            "Only the paired human can change this conversation's goal. Nothing was changed."
+                .into(),
+        );
+    }
+    Item::Goal { author, op, reply }
+}
+
+/// The conversation's Resume from `author` (`None`: no sender the door
+/// carried), answered at `reply`. Only the paired human resumes it, recorded
+/// as theirs (it may resume the goal the Stop paused too): anyone else, or a
+/// sender that cannot be verified, is told so there, and the Stop and the
+/// goal stay as they are.
+fn resume_command(config: &Config, author: Option<Author>, reply: ReturnAddress) -> Item {
+    match author {
+        Some(author) if author == human(config) => Item::Resume { author, reply },
+        _ => Item::Tell(
+            reply,
+            "Only the paired human can resume this conversation. Nothing was changed.".into(),
+        ),
+    }
+}
+
+/// The commands this entry answers with their own work (a Stop is a control,
+/// apart), from `author` (`None`: no sender the door carried), answered at
+/// `reply`, where they were asked. The one path of each command: Telegram,
+/// the app's typed text and controls, and a Topic selected in the app come
+/// here. `None`: not one of them.
+fn command(
+    config: &Config,
+    name: &str,
+    args: &str,
+    author: Option<Author>,
+    reply: ReturnAddress,
+) -> Option<Item> {
+    Some(match (name, args.trim()) {
+        ("/resume", "") => resume_command(config, author, reply),
+        ("/renew", args) => renew(config, args, author, reply),
+        ("/goal", args) => goal_command(config, args, author, reply),
+        ("/status", "") => Item::Status { reply },
+        ("/model", args) => choose_command(config, Choose::Model, args, author, reply),
+        ("/effort" | "/think", args) => choose_command(config, Choose::Effort, args, author, reply),
+        ("/rename", name) => match paired(config, author, &reply, "rename this Topic") {
+            Ok(_) => Item::Rename {
+                name: name.to_owned(),
+                reply,
+            },
+            Err(refused) => *refused,
+        },
+        ("/new", name) => match paired(config, author, &reply, "open a new session here") {
+            Ok(author) => Item::New {
+                author,
+                name: name.to_owned(),
+                reply,
+            },
+            Err(refused) => *refused,
+        },
+        _ => return None,
+    })
+}
+
+/// The paired human who asked, or the answer to anyone else (also a sender
+/// no door carried): nothing changes.
+fn paired(
+    config: &Config,
+    author: Option<Author>,
+    reply: &ReturnAddress,
+    what: &str,
+) -> Result<Author, Box<Item>> {
+    author.filter(|a| *a == human(config)).ok_or_else(|| {
+        let text = format!("Only the paired human can {what}. Nothing was changed.");
+        Box::new(Item::Tell(reply.clone(), text))
+    })
+}
+
+/// `/model` or `/effort`: without arguments what it is now, for anyone;
+/// a choice only from the paired human.
+fn choose_command(
+    config: &Config,
+    what: Choose,
+    args: &str,
+    author: Option<Author>,
+    reply: ReturnAddress,
+) -> Item {
+    if !args.is_empty() {
+        let change = format!("change the {}", what.name());
+        if let Err(refused) = paired(config, author, &reply, &change) {
+            return *refused;
+        }
+    }
+    Item::Choose {
+        what,
+        args: args.to_owned(),
+        reply,
+    }
+}
+
+/// A text typed in the app read as the Gateway reads every command
+/// (`normalize_command`): its name in any case, without the bot it may name,
+/// its arguments trimmed.
+fn typed_command(text: &str) -> Option<(String, &str)> {
+    let text = text.trim();
+    let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let name = name.strip_prefix('/')?.trim_start_matches('/');
+    let name = name.split_once('@').map_or(name, |(name, _)| name);
+    Some((format!("/{}", name.to_lowercase()), args.trim()))
+}
+
+/// A command the paired human's app asks: answered in the app, where it was
+/// asked (`input`: the app's id of what was typed).
+fn app_command(
+    config: &Config,
+    p: &Value,
+    name: &str,
+    args: &str,
+    input: Option<&str>,
+) -> Option<Item> {
+    let reachable = web_return(config, p, input);
+    // A Resume is never lost for its answer's address.
+    let unreachable = reachable.is_none() && name != "/resume";
+    let reply = reachable.unwrap_or_else(|| home(config, None));
+    let item = command(config, name, args, named_author(p), reply)?;
+    Some(if unreachable {
+        Item::Refused(format!(
+            "{name} from the app with a return this entry cannot reach"
+        ))
+    } else {
+        item
+    })
+}
+
+/// Who changed the goal, for the person reading the answer.
+fn who(config: &Config, by: &Author) -> String {
+    match by {
+        a if *a == human(config) => "the paired human".into(),
+        Author::Human { id } => format!("human {id}"),
+        Author::Conversation { id } => format!("the conversation {id}"),
+        Author::Session { id, name, .. } => format!("#{}", name.as_deref().unwrap_or(id)),
+        Author::Module { name } => format!("the {name} module"),
+        Author::ExternalWriter { label } => label.clone(),
+        Author::Core => "the core".into(),
+    }
+}
+
+/// The answer to a `/goal` command: what it really did.
+pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
+    let goal = r.goal.as_ref();
+    let revision = goal.map_or(0, |g| g.revision);
+    let objective = goal.map_or("", |g| g.objective.as_str());
+    let paused_by = goal
+        .and_then(|g| g.paused_by.as_ref())
+        .map(|a| format!(", paused by {}", who(config, a)))
+        .unwrap_or_default();
+    let going = if r.stopped {
+        " The conversation itself is stopped: send /resume too, and the goal goes on after it."
+    } else if r.braked {
+        " The loop brake holds it: /goal resume releases it, or it goes on after your next message."
+    } else if r.running {
+        " It goes on when the current turn ends."
+    } else if r.goes_on {
+        " It goes on now."
+    } else {
+        " It goes on after your next message."
+    };
+    match r.change {
+        GoalChange::NoGoal => {
+            "No goal is set. /goal OBJECTIVE sets one. Nothing was changed.".into()
+        }
+        GoalChange::Shown => {
+            let status = match goal.map(|g| g.status) {
+                Some(daimon_core::model::GoalStatus::Paused) => "paused",
+                _ if r.braked => "active, held by the loop brake",
+                _ => "active",
+            };
+            let waiting = goal
+                .and_then(|g| g.waiting.as_ref())
+                .map(|w| format!("\n{}", w.describe()))
+                .unwrap_or_default();
+            let next = if status == "active" {
+                "/goal pause · /goal clear"
+            } else {
+                "/goal resume · /goal clear"
+            };
+            format!(
+                "Goal: {status} (revision {revision}{paused_by})\n\nObjective: {objective}{waiting}\n\n{next} · /goal OBJECTIVE replaces it"
+            )
+        }
+        GoalChange::Set => format!("Goal set at revision {revision}: {objective}.{going}"),
+        GoalChange::Paused => format!(
+            "Goal paused at revision {revision}. Nothing continues it until /goal resume. A turn already running is not interrupted."
+        ),
+        GoalChange::NotActive => format!(
+            "The goal is already paused (revision {revision}{paused_by}). Nothing was changed."
+        ),
+        GoalChange::Resumed => format!("Goal resumed at revision {revision}.{going}"),
+        GoalChange::NotPaused => format!(
+            "Nothing was paused: the goal is active (revision {revision}). Nothing was changed."
+        ),
+        GoalChange::Cleared => format!("Goal cleared at revision {revision}."),
+    }
+}
+
+/// Applies a `/goal` command and answers it at `reply`, in one write (the
+/// entry runs it once per journal item, [`daimon_core::Core::apply_once`]).
+/// A refusal of the core (no session open yet, say) is answered too; a store
+/// failure is not, and the item is applied again.
+pub(crate) fn apply_goal(
+    core: &mut daimon_core::Core,
+    now: daimon_core::ids::Timestamp,
+    config: &Config,
+    conv: &ConversationId,
+    op: HumanGoal,
+    author: Option<Author>,
+    reply: ReturnAddress,
+) -> Result<(), CoreError> {
+    // Showing needs no sender; a change was checked to be the paired human's.
+    let by = author.unwrap_or_else(|| human(config));
+    let text = match core.human_goal(now, conv, op, by) {
+        Ok(report) => goal_answer(config, &report),
+        Err(err @ (CoreError::Store(_) | CoreError::Io(_))) => return Err(err),
+        Err(CoreError::NoHarness(_)) => {
+            "No session is open in this conversation yet. Nothing was changed.".into()
+        }
+        Err(err) => format!("The goal was not changed: {err}."),
+    };
+    core.notify(now, reply, text).map(|_id| ())
+}
+
+/// The conversation's Resume ([`daimon_core::Core::resume_or_tell`]), always
+/// answered once where it was asked (`reply`): resumed, not stopped at all,
+/// kept until what was stopped has ended, or refused until then. Of its goal it says that the one the
+/// Stop paused goes on with it (the core), or that one paused apart from the
+/// Stop stays paused, naming `/goal resume`.
+pub(crate) fn resume_and_tell_goal(
+    core: &mut daimon_core::Core,
+    now: daimon_core::ids::Timestamp,
+    conv: &ConversationId,
+    author: &Author,
+    reply: ReturnAddress,
+) -> Result<(), CoreError> {
+    use daimon_core::model::GoalStatus;
+    let paused_before = core
+        .goal(conv)
+        .is_some_and(|g| g.status == GoalStatus::Paused);
+    let was_stopped = core.stopped(conv);
+    let asked_before = core.resume_kept(conv);
+    match core.resume_or_tell(now, conv, author.clone()) {
+        // Without a home the core could not tell it: told below.
+        Ok(()) | Err(CoreError::StillStopping(..)) => {}
+        Err(err) => return Err(err),
+    }
+    if core.stopped(conv) {
+        // It waits for what was stopped, kept by the core or refused. The
+        // core tells it at the conversation's home, but for one it now keeps.
+        let kept = core.resume_kept(conv);
+        if (asked_before || !kept) && told_at_home(core, conv, &reply) {
+            return Ok(());
+        }
+        let why = core.waits_for(conv);
+        let text = if kept {
+            format!("Not resumed yet: {why}. I resume it once it has stopped.")
+        } else {
+            format!(
+                "Not resumed: {why}. Send /resume again once it has stopped: /status says when."
+            )
+        };
+        return core.notify(now, reply, text).map(|_id| ());
+    }
+    let goal = core.goal(conv).map(|g| (g.status, g.revision));
+    let text = match goal {
+        Some((GoalStatus::Paused, _)) if !was_stopped => {
+            "Nothing to resume: this conversation is not stopped. Its goal is paused: /goal resume continues it."
+                .to_string()
+        }
+        _ if !was_stopped => {
+            "Nothing to resume: this conversation is not stopped. Nothing was changed.".to_string()
+        }
+        Some((GoalStatus::Active, revision)) if paused_before => format!(
+            "Resumed. The goal the Stop paused goes on too (revision {revision})."
+        ),
+        Some((GoalStatus::Paused, _)) => {
+            "Resumed. The goal stays paused (it was paused apart from the Stop): /goal resume continues it."
+                .to_string()
+        }
+        _ => "Resumed.".to_string(),
+    };
+    core.notify(now, reply, text).map(|_id| ())
+}
+
 /// One control of the conversation. A stop withdraws the conversation's
 /// requests in the ledger first (a failed write refuses the stop, which
 /// stays in the journal and is applied once the ledger recovers).
@@ -410,7 +1101,6 @@ pub(crate) fn control(
         "stop" => {
             ledger::withdraw_requested_by(conv.as_str()).and_then(|()| core.stop(now, conv, author))
         }
-        "resume" => core.resume_or_tell(now, conv),
         other => Err(CoreError::Rejected(format!("unknown control {other}"))),
     }
 }
@@ -421,7 +1111,38 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
     match (e.entry, e.kind) {
         (EntryPoint::Telegram, kind) => telegram(config, p, kind == IngressKind::Control),
         (_, IngressKind::Control) => match p["op"].as_str() {
-            Some(op @ ("stop" | "resume")) => Item::Control(op.into()),
+            Some("stop") => Item::Control("stop".into()),
+            // A command typed in the app with this conversation selected, as
+            // the Gateway recognized it (Telegram's `x_control`).
+            Some("command") if e.entry == EntryPoint::Web => {
+                let name = p["command"].as_str().unwrap_or_default().to_lowercase();
+                let args = p["args"].as_str().unwrap_or_default().trim();
+                let id = p["client_id"].as_str().filter(|id| !id.is_empty());
+                app_command(config, p, &name, args, id).unwrap_or_else(|| {
+                    let what = asked(&name, args);
+                    match web_return(config, p, id) {
+                        Some(reply) => Item::Tell(reply, unavailable_text(&what)),
+                        None => Item::Refused(format!("{what}: no reachable return")),
+                    }
+                })
+            }
+            // The human's commands from the app's control path, as Telegram's:
+            // from the sender it names, answered where they were asked. No
+            // other entry point speaks for the human.
+            Some(op @ ("resume" | "renew" | "goal" | "model" | "effort" | "rename" | "new")) => {
+                if e.entry != EntryPoint::Web {
+                    return Item::Refused(format!(
+                        "{op} from {:?}: only the human's app or Telegram asks it",
+                        e.entry
+                    ));
+                }
+                let args = p["reason"].as_str().filter(|_| op == "renew");
+                let args = args.or(p["args"].as_str()).filter(|_| op != "resume");
+                let (name, id) = (format!("/{op}"), p["client_id"].as_str());
+                let id = id.filter(|id| !id.is_empty());
+                app_command(config, p, &name, args.unwrap_or(""), id)
+                    .unwrap_or_else(|| unavailable(&format!("The control {op}")))
+            }
             Some("interrupt") => match p["asked_at"].as_u64() {
                 Some(at) => Item::Interrupt(at),
                 None => Item::Refused("an interruption without its instant".into()),
@@ -431,7 +1152,8 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
         // A DaimonApp submission (web or voice, #1785): answered in the app,
         // through the Gateway (gateway.rs).
         (EntryPoint::Web, IngressKind::Human) => web(config, p),
-        // The paired human's own @mention in public Tribu (#1785).
+        // A tribe member's @mention in public Tribu (#1785): who wrote it is
+        // not recorded.
         (EntryPoint::Matrix, IngressKind::Human) => tribe(config, p),
         (other, IngressKind::Human) => Item::Refused(format!(
             "a human item from {} this entry does not read",
@@ -461,19 +1183,31 @@ fn web_return(config: &Config, p: &Value, input: Option<&str>) -> Option<ReturnA
     })
 }
 
-/// The human who wrote in the app: the id the Gateway gives, or the paired one.
-fn app_author(config: &Config, p: &Value) -> Author {
+/// The human who wrote in the app: the id the Gateway gives (carried), or
+/// the paired one (presumed).
+fn app_author(config: &Config, p: &Value) -> (Author, AuthorEvidence) {
     let id = match &p["author"] {
         Value::Number(n) => Some(n.to_string()),
         Value::String(s) if !s.is_empty() => Some(s.clone()),
         _ => None,
     };
     id.map_or_else(
-        || human(config),
-        |id| Author::Human {
-            id: HumanId::new(id),
+        || (human(config), AuthorEvidence::Presumed),
+        |id| {
+            (
+                Author::Human {
+                    id: HumanId::new(id),
+                },
+                AuthorEvidence::Carried,
+            )
         },
     )
+}
+
+/// An original that says what its door said of its author.
+fn evidenced(mut incoming: Incoming, evidence: AuthorEvidence) -> Incoming {
+    incoming.envelope = Some(daimon_core::model::SurfaceEnvelope::author(evidence));
+    incoming
 }
 
 /// The most a file of an app original may weigh, as a Telegram file.
@@ -526,10 +1260,14 @@ fn web(config: &Config, p: &Value) -> Item {
     // A typed control journaled as a message by an older Gateway is still
     // the conversation's control (SabioAstra r4 #1797-1).
     if no_files && p["voice"] != true {
-        match text.trim() {
-            "/stop" | "/interrupt" => return Item::Control("stop".into()),
-            "/resume" => return Item::Control("resume".into()),
-            _ => {}
+        let id = p["client_id"].as_str().filter(|id| !id.is_empty());
+        if let Some((name, args)) = typed_command(text) {
+            if matches!(name.as_str(), "/stop" | "/interrupt") && args.is_empty() {
+                return Item::Control("stop".into());
+            }
+            if let Some(item) = app_command(config, p, &name, args, id) {
+                return item;
+            }
         }
     }
     let (files, lost) = web_files(config, p);
@@ -548,13 +1286,17 @@ fn web(config: &Config, p: &Value) -> Item {
     let Some(address) = web_return(config, p, Some(id)) else {
         return Item::Refused("a web submission with a return this entry cannot reach".into());
     };
-    let mut incoming = incoming(
-        config,
-        app_author(config, p),
-        Surface::Web,
-        &text,
-        address,
-        format!("web:{id}"),
+    let (author, evidence) = app_author(config, p);
+    let mut incoming = evidenced(
+        incoming(
+            config,
+            author,
+            Surface::Web,
+            &text,
+            address,
+            format!("web:{id}"),
+        ),
+        evidence,
     );
     if p["voice"] == true {
         incoming.kind = InputKind::VoiceTranscript;
@@ -565,7 +1307,7 @@ fn web(config: &Config, p: &Value) -> Item {
     Item::Original(Box::new(incoming))
 }
 
-/// The paired human's public Tribu @mention: an original of the human, with
+/// A public Tribu @mention by a member of the tribe: an original, with
 /// the Gateway's text (the request and how to answer it publicly); its answer
 /// is shown in this conversation's topic, where the old engine showed it.
 fn tribe(config: &Config, p: &Value) -> Item {
@@ -576,9 +1318,17 @@ fn tribe(config: &Config, p: &Value) -> Item {
     let Some(dedup) = p["dedup"].as_str().filter(|d| !d.is_empty()) else {
         return Item::Refused("a Tribu request without its source id".into());
     };
+    // The Gateway's Tribu request names no author: a member of the tribe
+    // wrote it, and who is not recorded. It is kept under the tribe
+    // member's own identifier, never the paired human's, with nothing said
+    // of evidence: an earlier release reads it as someone who is not the
+    // paired human, and so does every later reading of the record.
+    let author = Author::Human {
+        id: HumanId::new(daimon_core::model::TRIBE_MEMBER),
+    };
     Item::Original(Box::new(incoming(
         config,
-        human(config),
+        author,
         Surface::Matrix,
         text,
         home(config, None),
@@ -608,6 +1358,10 @@ fn heartbeat(config: &Config, p: &Value, text: &str) -> Item {
     Item::Original(Box::new(batch))
 }
 
+/// The owner's sleep harvest (DMK session harvest): the module that asks a
+/// conversation what it learned, through the owner socket entry point.
+pub(crate) const HARVEST: &str = "harvest";
+
 /// A return or routed instruction for the conversation, journaled under
 /// `dedup` (the key of an attention return whose payload names none).
 fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item {
@@ -620,26 +1374,37 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
     }
     let Some(instruction) = p["instruction"].as_str() else {
         // An attention return (alert, inbox, mailbox) or another module's,
-        // attributed to the module that names itself (the core's alerts,
-        // #1824). Each is its own: one whose payload names no key keeps the
-        // journal's, never a shared one that would make later ones copies.
+        // attributed to the module that names itself, from a closed list:
+        // the core's alerts (#1824), and the owner's sleep harvest, only
+        // through the owner's own write path (the owner socket entry point:
+        // the flag store is the owner's file). Each is its own: one whose
+        // payload names no key keeps the journal's, never a shared one that
+        // would make later ones copies.
         let dedup = p["dedup"].as_str().unwrap_or(dedup).into();
+        let module = match (p["module"].as_str(), entry) {
+            (Some("alerts"), _) => "alerts",
+            (Some(HARVEST), EntryPoint::OwnerSocket) => HARVEST,
+            _ => "return",
+        };
         let author = Author::Module {
-            name: match p["module"].as_str() {
-                Some("alerts") => "alerts",
-                _ => "return",
-            }
-            .into(),
+            name: module.into(),
         };
         // A journaled alert, mailbox or heartbeat return is routine
         // attention (#1823, design §9.3): it runs as its own turn, and never
         // lifts a goal's brake or ends a goal's wait. Another conversation's
         // or agent's return stays evidence a goal may wait for.
+        //
+        // A harvest question is routine too, and its answer is for the
+        // harvest alone: an internal return address (never a person's
+        // surface), so the core publishes nothing to anyone and runs it as
+        // its own turn; the harvest reads the answer from the core's record.
         let mut incoming = original(config, author, Surface::Internal, text, None, dedup);
-        if matches!(
-            entry,
-            EntryPoint::Alert | EntryPoint::Mailbox | EntryPoint::Heartbeat
-        ) {
+        if module == HARVEST
+            || matches!(
+                entry,
+                EntryPoint::Alert | EntryPoint::Mailbox | EntryPoint::Heartbeat
+            )
+        {
             incoming.wake = WakeClass::Routine;
         }
         return Item::Original(Box::new(incoming));
@@ -659,14 +1424,20 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
         // The human's message routed to this topic from DaimonApp (#1785):
         // answered in the app, through the Gateway, at the origin it names.
         _ if p["return"]["surface"] == "web" => match web_return(config, p, None) {
-            Some(address) => Item::Original(Box::new(incoming(
-                config,
-                app_author(config, p),
-                Surface::Web,
-                text,
-                address,
-                dedup,
-            ))),
+            Some(address) => {
+                // A command typed with this Topic selected is the command,
+                // as with none selected, never words for the model.
+                if let Some(item) = typed_command(text)
+                    .and_then(|(name, args)| app_command(config, p, &name, args, None))
+                {
+                    return item;
+                }
+                let (author, evidence) = app_author(config, p);
+                Item::Original(Box::new(evidenced(
+                    incoming(config, author, Surface::Web, text, address, dedup),
+                    evidence,
+                )))
+            }
             None => Item::Refused(format!("a routed instruction {dedup} with no return")),
         },
         // The human's message routed to this topic from another Telegram
@@ -709,15 +1480,15 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     if let Some(name) = c["command"].as_str() {
         let name = name.to_lowercase();
         let args = c["args"].as_str().unwrap_or_default().trim();
-        if let Some(command) = commands::parse(&name, args) {
-            return Item::Command(command);
+        if matches!(name.as_str(), "/stop" | "/interrupt") && args.is_empty() {
+            return Item::Control("stop".into());
         }
-        return match (name.as_str(), args) {
-            ("/stop" | "/interrupt", "") => Item::Control("stop".into()),
-            ("/resume", "") => Item::Control("resume".into()),
-            (name, "") => unavailable(&format!("The command {name}")),
-            (name, args) => unavailable(&format!("The command {name} {args}")),
-        };
+        let sender = m["from"]["id"].as_i64().map(|id| Author::Human {
+            id: HumanId::new(id.to_string()),
+        });
+        let reply = self::home(config, m["message_id"].as_i64());
+        return command(config, &name, args, sender, reply)
+            .unwrap_or_else(|| unavailable(&asked(&name, args)));
     }
     if c["stop_phrase"] == true {
         return Item::Control("stop".into());
@@ -727,7 +1498,13 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     if control && !album(u) {
         return unavailable("This control");
     }
-    let author = telegram_author(config, u);
+    let from = m["from"]["id"].as_i64();
+    let author = from.map_or_else(
+        || human(config),
+        |id| Author::Human {
+            id: HumanId::new(id.to_string()),
+        },
+    );
     let brought = media::brought(m);
     if brought.is_none() && text.trim().is_empty() {
         return Item::Refused("a Telegram update with no content".into());
@@ -748,23 +1525,19 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     );
     incoming.kind = kind;
     // The surface's envelope (crosscheck 7f, #1580), as the test entry keeps it.
-    incoming.envelope = Some(daimon_core::model::SurfaceEnvelope::telegram(u));
+    let mut envelope = daimon_core::model::SurfaceEnvelope::telegram(u);
+    envelope.author = Some(if from.is_some() {
+        AuthorEvidence::Carried
+    } else {
+        AuthorEvidence::Presumed
+    });
+    incoming.envelope = Some(envelope);
     match brought {
         // What anyone sends in this conversation's own chat and thread is
         // read (Nicolás, 2026-12-19); the old engine read only its human's.
         Some(brought) => Item::Media(Box::new(incoming), brought),
         None => Item::Original(Box::new(incoming)),
     }
-}
-
-/// Who wrote a Telegram update: its sender, or the paired human.
-fn telegram_author(config: &Config, u: &Value) -> Author {
-    message_of(u)["from"]["id"].as_i64().map_or_else(
-        || human(config),
-        |id| Author::Human {
-            id: HumanId::new(id.to_string()),
-        },
-    )
 }
 
 /// An original with the return address given.

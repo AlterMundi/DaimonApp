@@ -12,6 +12,7 @@ import calendar
 from contextlib import closing
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -200,15 +201,10 @@ def load_pool(path):
         seen_emails.add(email)
         seen_dirs.add(directory)
         seen_slots.add(slot)
-    continuations = pool.get("continuations", {})
-    if not isinstance(continuations, dict) or len(continuations) > 32:
-        raise ValueError("Invalid Claude account continuations")
-    for native, target in continuations.items():
-        if (str(UUID(native)) != native or not isinstance(target, dict)
-                or set(target) != {"email", "previousScope"}
-                or target["email"] not in seen_emails
-                or not re.fullmatch(r"[0-9a-f]{64}", str(target["previousScope"]))):
-            raise ValueError("Invalid pinned Claude account continuation")
+    # Owner continuations were retired: an entry still in a pool file is
+    # ignored (journaled once as leftover configuration), never chosen by.
+    pool["leftoverConfiguration"] = ["continuations"] if "continuations" in pool else []
+    pool.pop("continuations", None)
     return pool
 
 
@@ -322,13 +318,22 @@ class Transaction:
             self.db.close()
 
 
+# A refusal Claude reported without a reset time counts this long after it was
+# observed. Then the slot is offered again: held originals are redelivered on
+# their own schedule and select again without any model call, so such a wait
+# ends by itself, and a slot still refusing is observed again by its next turn.
+UNDATED_REJECTION_SECONDS = 3600
+
+
 def headroom(db, email, now):
     """Remaining fraction of the tightest observed window; unknown windows count as free."""
     used = 0.0
-    for window, utilization, resets, status in db.execute(
-            "SELECT window, utilization, resets, status FROM usage WHERE email=?", (email,)):
+    for window, utilization, resets, status, observed in db.execute(
+            "SELECT window, utilization, resets, status, observed FROM usage WHERE email=?", (email,)):
         if resets is not None and resets <= now:
             continue  # The window has reset since this observation.
+        if status == "rejected" and resets is None and observed + UNDATED_REJECTION_SECONDS <= now:
+            continue  # An undated refusal is checked again (UNDATED_REJECTION_SECONDS).
         if status == "rejected":
             used = max(used, 1.0)
         elif utilization is not None:
@@ -553,8 +558,14 @@ WRITER_QUIET_SECONDS = 10 * 60
 
 
 def open_elsewhere(path):
-    """Whether a process of this user holds this file open."""
+    """Whether a process of this user holds this file open. A process table
+    this process cannot read even for itself proves nothing: open."""
     wanted = os.path.realpath(path)
+    try:
+        if not any(Path(f"/proc/{os.getpid()}/fd").iterdir()):
+            return True
+    except OSError:
+        return True
     for fd in Path("/proc").glob("[0-9]*/fd/*"):
         try:
             if os.readlink(fd) == wanted:
@@ -832,6 +843,168 @@ def transfer_history(pool, native=None, limit=20):
 
 
 
+# Claude Code (2.1.346 and later) shows a dialog when a console resumes a
+# session that another login started ("This session belongs to another
+# account"). The pool never lets a console meet it: a resumed console session
+# runs on the slot of its owner, the login of its transcript's latest
+# `session-owner` record.
+OWNER_DIALOG = "console_account_owner_dialog"
+OWNER_UNAVAILABLE = "claude_owner_subscription_unavailable"
+OWNER_RECORD = b'"session-owner"'
+# The same owner journal entry for one session at most once per hour.
+OWNER_JOURNAL_SECONDS = 3600
+
+
+def latest_session_owner(path):
+    """The login of a native transcript's latest `session-owner` record.
+
+    None when the transcript is missing or, read to its end, holds no such
+    record. {"unknown": why} when it cannot be read or that record is damaged:
+    unknown is not absent. Otherwise {"accountUuid", "organizationUuid"}."""
+    try:
+        with open(path, "rb") as stream:
+            if os.fstat(stream.fileno()).st_size == 0:
+                return None
+            with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as text:
+                end = len(text)
+                while (found := text.rfind(OWNER_RECORD, 0, end)) >= 0:
+                    start = text.rfind(b"\n", 0, found) + 1
+                    stop = text.find(b"\n", found)
+                    try:
+                        record = json.loads(text[start:len(text) if stop < 0 else stop])
+                    except ValueError:
+                        return {"unknown": "damaged_owner_record"}
+                    if isinstance(record, dict) and record.get("type") == "session-owner":
+                        account = record.get("accountUuid")
+                        if not isinstance(account, str) or not account:
+                            return {"unknown": "damaged_owner_record"}
+                        return {"accountUuid": account, "organizationUuid": record.get("organizationUuid")}
+                    # The words inside another record (a message that quotes them).
+                    end = start
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {"unknown": "transcript_unreadable"}
+    return None
+
+
+def slot_login(directory, home):
+    """The login (accountUuid) a slot's profile names in `.claude.json`
+    (never its credential file), or None when unreadable."""
+    try:
+        login = json.loads((config_root(directory, home) / ".claude.json").read_text())["oauthAccount"]["accountUuid"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return login if isinstance(login, str) and login else None
+
+
+def session_owner(pool, native, config, *, home, workspace):
+    """Whose session NATIVE is, read from its transcript under CONFIG.
+
+    None: no owner record (today's selection). {"state": "unknown", "why"}:
+    the record or a slot's login could not be read; the pin is kept and
+    nothing moves. {"state": "outside"}: the owner's login is in no slot.
+    {"state": "owner", "account": pool account}: the session runs there."""
+    try:
+        owner = latest_session_owner(transcript_paths(config_root(config, home), workspace, native)[1])
+    except (OSError, ValueError):
+        owner = {"unknown": "transcript_unreadable"}
+    if owner is None:
+        return None
+    if "unknown" in owner:
+        return {"state": "unknown", "why": owner["unknown"]}
+    unreadable = False
+    for account in pool["accounts"]:
+        login = slot_login(account["configurationDirectory"], home)
+        if login == owner["accountUuid"]:
+            return {"state": "owner", "account": account}
+        unreadable = unreadable or login is None
+    # A slot whose login cannot be read may be the owner's.
+    return {"state": "unknown", "why": "slot_login_unreadable"} if unreadable else {"state": "outside"}
+
+
+def journal_once(db, kind, now, *, key, **detail):
+    """A journal entry, unless the same one for KEY is younger than an hour."""
+    if db.execute("SELECT 1 FROM journal WHERE kind=? AND key=? AND at>?",
+                  (kind, key, now - OWNER_JOURNAL_SECONDS)).fetchone() is None:
+        journal(db, kind, now, key=key, **detail)
+
+
+def owner_slot_name(pool, email):
+    return next((a["slot"] for a in pool["accounts"] if a["email"] == email), "retired")
+
+
+def owner_usable(db, pool, account, now, limits, *, home, workspace, authenticate):
+    return (eligible(account, now, fresh=True) and account["email"] not in limits
+            and headroom(db, account["email"], now) > 0
+            and authenticate(pool["binary"], account, home, workspace))
+
+
+def owner_waits(db, account, limits, now):
+    """The ordinary quota wait of a session whose owner's slot cannot serve it.
+
+    With a known reset it is `resetsAt`. A refusal without one is checked
+    again at `recheckAt` (UNDATED_REJECTION_SECONDS after it was observed),
+    so the wait is never without an end."""
+    result = {"reason": OWNER_UNAVAILABLE, "slot": account["slot"]}
+    if account["email"] in limits:
+        result["resetsAt"] = limits[account["email"]]
+    else:
+        undated = db.execute("""SELECT max(observed) FROM usage WHERE email=? AND status='rejected'
+                                AND resets IS NULL""", (account["email"],)).fetchone()[0]
+        if undated is not None and undated + UNDATED_REJECTION_SECONDS > now:
+            result["recheckAt"] = undated + UNDATED_REJECTION_SECONDS
+    return result
+
+
+OWNER_MOVE_UNAVAILABLE = "claude_owner_move_unavailable"
+STOP_UNCONFIRMED = "console_stop_unconfirmed"
+
+
+def move_gate(db, pool, native, pin, account, now, *, home, workspace, authenticate, console, writer_gone=True):
+    """The one check before any move changes a session's pin, or None.
+
+    Every kind of move (quota, expired, auth, headroom, separate, owner)
+    passes it at commit, in `hand_off`:
+    - the target is usable: not expired or draining, not limited, with
+      headroom, its login valid;
+    - the history is proven: the session's transcript on its pinned slot is
+      present (missing is not proven);
+    - for a console session, the owner: the latest `session-owner` of the
+      transcript it runs on is the target slot's login (or absent), with the
+      same `session_owner` the selection uses;
+    - for a console session, its writer: the caller observed the console's
+      process end (`writer_gone`) before anything is exported."""
+    email = account["email"]
+    limited = db.execute("SELECT resets FROM limits WHERE email=? AND resets>?", (email, now)).fetchone()
+    if (not eligible(account, now, fresh=True) or limited or headroom(db, email, now) <= 0
+            or not authenticate(pool["binary"], account, home, workspace)):
+        return {"reason": "claude_pinned_subscription_unavailable", **({"resetsAt": limited[0]} if limited else {})}
+    try:
+        _, source, _ = transcript_paths(config_root(pin[1], home), workspace, native)
+        if source.resolve(strict=True) != source or not owned_regular(source):
+            return {"reason": "claude_continuation_history_unverified"}
+    except (OSError, ValueError):
+        return {"reason": "claude_continuation_history_unverified"}
+    if console:
+        owner = session_owner(pool, native, pin[1], home=home, workspace=workspace)
+        if owner is not None and (owner["state"] != "owner" or owner["account"]["email"] != email):
+            # On that slot Claude Code would show the account-owner dialog.
+            return {"reason": OWNER_DIALOG, "owner": owner["state"]}
+        if writer_gone is not True:
+            return {"reason": STOP_UNCONFIRMED}
+    return None
+
+
+def leftover_configuration(db, pool, now):
+    """Journal, once, pool file keys that are no longer read (retired
+    `continuations`). The file stays valid; nothing chooses by them."""
+    for key in pool.get("leftoverConfiguration", ()):
+        if db.execute("SELECT 1 FROM journal WHERE kind='pool_configuration_leftover' AND key=?",
+                      (key,)).fetchone() is None:
+            journal(db, "pool_configuration_leftover", now, key=key, why="retired_and_ignored")
+
+
 def select_account(pool, *, home, workspace, native, resumed, original, scope=None, now=None,
                    authenticate=verified, allowHandoff=True, allowProactive=True, sdk=False, activeAgents=0,
                    separate=False, humanOriginal=None):
@@ -879,35 +1052,45 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                 spend_alerts_on(db, native, settings, now)
                 automatic = runaway(breaker_row(db, native, now), settings, loop_state(db, native))
         limits = dict(db.execute("SELECT email,resets FROM limits WHERE resets>?", (now,)))
-        # Owner-selected moves are exact native bindings. The active writer
-        # must have retired and its local transcript must already be staged
-        # under the destination account before the owning profile adds one.
-        move = pool.get("continuations", {}).get(native) if resumed else None
-        if move is not None and move["previousScope"] == scope:
-            account = accounts[move["email"]]
-            if account.get("expiresAt", float("inf")) <= now:
-                return {"reason": "claude_pinned_subscription_unavailable"}
-            if account["email"] in limits:
-                return {"reason": "claude_pinned_subscription_unavailable", "resetsAt": limits[account["email"]]}
-            if account["configurationDirectory"] is None:
-                return {"reason": "claude_continuation_history_unverified"}
-            try:
-                _, path, _ = transcript_paths(private_directory(account["configurationDirectory"]), workspace, native)
-                if path.resolve(strict=True) != path or not owned_regular(path):
-                    return {"reason": "claude_continuation_history_unverified"}
-            except (OSError, ValueError):
-                return {"reason": "claude_continuation_history_unverified"}
-            if not authenticate(pool["binary"], account, home, workspace):
-                return {"reason": "claude_pinned_subscription_unavailable"}
-            db.execute("INSERT INTO pins VALUES(?,?,?,?) ON CONFLICT(native) DO UPDATE SET email=excluded.email,config=excluded.config,binary=excluded.binary",
-                       (native, account["email"], account["configurationDirectory"], pool["binary"]))
-            touch(db, native, account["email"], now)
-            return account_result(account, pool["binary"], previousScope=scope)
+        leftover_configuration(db, pool, now)
+        # A resumed console session runs on its owner's slot (see OWNER_DIALOG);
+        # every rule below that could choose another slot defers to it.
+        owner = session_owner(pool, native, pin[1], home=home, workspace=workspace) \
+            if resumed and not sdk and pin is not None else None
+        owned = owner["account"] if owner is not None and owner["state"] == "owner" else None
+        if owner is not None and owner["state"] == "outside":
+            journal_once(db, "owner_outside_pool", now, key=native, origin=owner_slot_name(pool, pin[0]))
+            return {"reason": OWNER_DIALOG, "owner": "outside_pool"}
+        if owner is not None and owner["state"] == "unknown":
+            journal_once(db, "owner_unknown", now, key=native, origin=owner_slot_name(pool, pin[0]),
+                         why=owner["why"], kept="pin")
         if pin is not None:
             email, config, binary = pin
             account = accounts.get(email)
             effective = {"email": email, "configurationDirectory": config}
             scope_receipt = previous_sdk_scope(db, native, pin, scope) if sdk else {}
+            if owned is not None and owned["email"] != email:
+                # Not on its owner's slot: move there by the verified export,
+                # or wait for that slot; never meet the dialog elsewhere.
+                db.execute("INSERT OR IGNORE INTO pins VALUES(?,?,?,?)", (native, *pin))
+                if not owner_usable(db, pool, owned, now, limits, home=home, workspace=workspace,
+                                    authenticate=authenticate):
+                    journal_once(db, "owner_wait", now, key=native, origin=account["slot"] if account else "retired",
+                                 target=owned["slot"])
+                    return owner_waits(db, owned, limits, now)
+                if not (pool.get("failover") and allowHandoff):
+                    # The move is not allowed now: hold, never run on a slot
+                    # that is not the owner's.
+                    why = "failover_off" if not pool.get("failover") else "move_not_allowed_now"
+                    journal_once(db, "owner_move_held", now, key=native,
+                                 origin=account["slot"] if account else "retired", target=owned["slot"], why=why)
+                    return {"reason": OWNER_MOVE_UNAVAILABLE, "slot": owned["slot"], "why": why}
+                journal_once(db, "owner_move_offer", now, key=native,
+                             origin=account["slot"] if account else "retired", target=owned["slot"])
+                return {"reason": "claude_pool_owner_handoff", "handoff": {
+                    "from": {"email": email, "configurationDirectory": config, "binary": binary,
+                             "slot": account["slot"] if account else None},
+                    "to": account_result(owned, pool["binary"]), "reason": "owner"}}
             if account and account.get("expiresAt", float("inf")) > now and email not in limits \
                     and authenticate(binary, effective, home, workspace):
                 # Persist legacy identity too. A later profile edit cannot move it.
@@ -920,7 +1103,7 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                 # An early (headroom) move restarts the console, so it is off unless the
                 # owner enables it, and never happens while subagents of the session work.
                 if (pool.get("failover") and pool.get("proactiveMoves", False) and allowHandoff
-                        and allowProactive and resumed and not activeAgents and not automatic
+                        and allowProactive and resumed and not activeAgents and not automatic and owner is None
                         and room <= proactive_threshold(db, email, now, activeAgents)
                         and not recently_moved_early(db, native, now)):
                     for target in ranked(db, pool, now, exclude={email})[0]:
@@ -940,9 +1123,17 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                                 "reason": "separate"}}
                 touch(db, native, email, now)
                 return current
+            if owned is not None:
+                # Its owner's slot is the pinned one and cannot serve it: an
+                # ordinary quota wait, never a move to another slot.
+                journal_once(db, "owner_wait", now, key=native, origin=owned["slot"], target=owned["slot"])
+                return owner_waits(db, owned, limits, now)
             result = {"reason": "claude_pinned_subscription_unavailable"}
             if email in limits:
                 result["resetsAt"] = limits[email]
+            if owner is not None:
+                # Owner unknown: the pin is kept and nothing moves.
+                return result
             if pool.get("failover") and allowHandoff and resumed and automatic:
                 # Pool breaker: a stuck session is never moved to another seat. It waits
                 # for its own seat (or a human message, a progress verdict, the owner's release).
@@ -1120,7 +1311,7 @@ BREAKER_FIELDS = ("streak", "turns", "requests", "tokens", "fingerprint", "human
                   "slot", "context", "reset_at")
 # Alert tiers: severity and whether the tier resolves by itself.
 ALERT_TIERS = {"spend": "warning", "volume": "error", "failover": "error", "hold": "error", "reserve": "error",
-               "blocked": "error"}
+               "blocked": "error", "login": "warning"}
 
 
 def breaker_row(db, key, now):
@@ -1413,6 +1604,12 @@ def release(pool, key, now=None):
         return {"key": key, "released": reset_on(db, key, now, "owner")}
 
 
+# Alerts' answers that refuse a record itself (dashboard/alerts.py codes, daimon-alerts receiver):
+# retrying the same record can never be accepted.
+REJECTED_ALERTS = {"invalid_request", "payload_too_large", "unsupported_media_type", "stale_revision",
+                   "revision_conflict", "provenance_conflict", "resolved_incident", "projection_too_large"}
+
+
 def breaker_drain(pool, *, publish=None, now=None):
     """Forward new breaker alerts to daimon-alerts through the existing incident client.
 
@@ -1436,16 +1633,28 @@ def breaker_drain(pool, *, publish=None, now=None):
     cursor, delivered = (row[0] if row else 0), 0
     records = breaker_alerts(pool, after=cursor, producer_id=config["producer_id"],
                              receiving_scope=config["receiving_scope"], resource_ref=config["resource_ref"])
+    rejected = 0
     for record in records:
         try:
             publish(config, record["incident"])
-        except Exception:  # noqa: BLE001 - no client text enters logs; the next run retries this record
-            return {"state": "unavailable", "delivered": delivered, "pending": len(records) - delivered}
+        except Exception as error:  # noqa: BLE001 - no client text enters logs
+            code = error.args[0] if error.args and isinstance(error.args[0], str) else None
+            if code not in REJECTED_ALERTS:
+                # Alerts unreachable or unauthorized: the next run retries this record.
+                return {"state": "unavailable", "delivered": delivered, "rejected": rejected,
+                        "pending": len(records) - delivered - rejected}
+            # Alerts refused this record itself: retrying cannot succeed, so it must not hold the
+            # records after it. It is journaled (id, tier, code) and the cursor passes it.
+            with Transaction(pool) as db:
+                journal(db, "alert_rejected", int(time.time()), key=record["key"], record=record["id"],
+                        tier=record["tier"], code=code)
+            rejected += 1
+        else:
+            delivered += 1
         with Transaction(pool) as db:
             db.execute("""INSERT INTO breaker_cursor VALUES(1,?) ON CONFLICT(singleton)
                           DO UPDATE SET delivered=max(delivered, excluded.delivered)""", (record["id"],))
-        delivered += 1
-    return {"state": "delivered", "delivered": delivered, "pending": 0}
+    return {"state": "delivered", "delivered": delivered, "rejected": rejected, "pending": 0}
 
 
 def journal_entries(db, *, after=0, limit=None):
@@ -1506,6 +1715,52 @@ ALERT_TEXT = {
 }
 
 
+def utc_day(seconds):
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(seconds))
+
+
+def login_incident(record, producer_id, receiving_scope, resource_ref):
+    """A slot's login incident: revision 1 ending (or unreadable), 2 ended, 3 resolved.
+
+    `authentication_failed` is a human-action code: the paired human is told,
+    because only a person can sign in again.
+    """
+    detail, state = record["detail"], record["state"]
+    slot = record["key"][len(LOGIN_KEY):]
+    opening = record["id"] if state == "open" else detail["opening"]
+    if state == "resolved":
+        summary = f"Claude pool slot {slot}: its login no longer needs renewing ({record['reason']})."
+        action = "None."
+    elif detail.get("endsAt") is None:
+        summary = (f"Claude pool slot {slot}: the end date of its login cannot be read, so it is unknown "
+                   f"whether the slot can still serve sessions.")
+        action = ("Check that the slot's .credentials.json exists and is private; if the login is gone, the "
+                  "slot's account owner signs in again (docs/claude-credential-pool.md#login-renewal).")
+    elif state == "ended" or detail.get("state") == "ended":
+        summary = (f"Claude pool slot {slot}: its login may have ended (between {utc_day(detail['earliestEndAt'])} "
+                   f"and {utc_day(detail['endsAt'])}); its sessions move to other slots or fail until someone "
+                   f"signs in again.")
+        action = ("The slot's account owner signs in again now; the operator prepares the sign-in and the person "
+                  "only signs in and returns the code (docs/claude-credential-pool.md#login-renewal).")
+    else:
+        summary = (f"Claude pool slot {slot}: its login ends between {utc_day(detail['earliestEndAt'])} and "
+                   f"{utc_day(detail['endsAt'])} ({detail['daysLeft']} days left at the earliest); after that "
+                   f"the slot serves no session until someone signs in again.")
+        action = ("Before then the slot's account owner signs in again; the operator prepares the sign-in and the "
+                  "person only signs in and returns the code (docs/claude-credential-pool.md#login-renewal).")
+    ended = state == "ended" or detail.get("state") == "ended"
+    return {
+        "schema": "daimon-alerts/v1", "producer_id": producer_id,
+        "incident_id": "claude-pool-login-" + hashlib.sha256(f"{record['key']}/{opening}".encode()).hexdigest()[:32],
+        "operation_id": alert_operation(record["key"]),
+        "revision": {"open": 1, "ended": 2, "resolved": 3}[state], "receiving_scope": receiving_scope,
+        "phase": "claude-pool-login", "resource_ref": resource_ref,
+        "severity": "error" if ended and state != "resolved" else "warning",
+        "problem_code": "authentication_failed", "summary": summary[:280], "action": action[:500],
+        "source_at": record["openedAt"], "updated_at": record["at"],
+        "processing_state": "resolved" if state == "resolved" else "open", "work_preserved": True}
+
+
 def breaker_alerts(pool, *, after=0, producer_id=None, receiving_scope=None, resource_ref=None):
     """Durable breaker alert records after id `after`, oldest first.
 
@@ -1517,6 +1772,8 @@ def breaker_alerts(pool, *, after=0, producer_id=None, receiving_scope=None, res
     the receiver hands them to the daimon, not the human.
     """
     breaker_sweep(pool)
+    with Transaction(pool) as db:
+        login_watch(db, pool, int(time.time()))
     with closing(database(pool)) as db:
         rows = db.execute("""SELECT id,key,tier,hold,state,reason,detail,at FROM breaker_alerts WHERE id>?
                              ORDER BY id""", (int(after),)).fetchall()
@@ -1524,7 +1781,9 @@ def breaker_alerts(pool, *, after=0, producer_id=None, receiving_scope=None, res
     for ident, key, tier, hold, state, reason, detail, at in rows:
         record = {"schema": BREAKER_ALERT_SCHEMA, "id": ident, "key": key, "tier": tier, "openedAt": hold,
                   "state": state, "reason": reason, "detail": json.loads(detail), "at": at}
-        if producer_id is not None:
+        if producer_id is not None and tier == "login":
+            record["incident"] = login_incident(record, producer_id, receiving_scope, resource_ref)
+        elif producer_id is not None:
             incident = f"claude-pool-{tier}-" + hashlib.sha256(f"{key}/{hold}".encode()).hexdigest()[:32]
             counts = ", ".join(f"{name} {value}" for name, value in sorted(record["detail"].items()))
             summary, action = ALERT_TEXT[tier]
@@ -1752,13 +2011,17 @@ def console_handoff_matches(pool, native, profile_scope, previous_scope, account
 
 
 def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", now=None, authenticate=verified,
-             console_scopes=None, sdk_scope=None, activeAgents=0, decision=None, transfer=None):
+             console_scopes=None, sdk_scope=None, activeAgents=0, decision=None, transfer=None, writerGone=None):
     """Commit an offered handoff: copy the history, then move the pin, atomically per host.
 
     With `decision`, only the latest recorded decision for this session may
     commit, toward the slot it chose. With `transfer`, the journal row the
     worker recorded before retiring its writer closes in the same transaction
     as the pin: `committed` or `refused` with the reason.
+
+    Whatever its reason, the move commits only through `move_gate`. A console
+    move (`console_scopes`) also needs `writerGone`: its caller observed the
+    console's process end.
     """
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
@@ -1794,11 +2057,13 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
             if (latest is None or latest["revision"] != decision or latest.get("action") != "transfer"
                     or latest.get("target") != account["slot"]):
                 return refused({"reason": "claude_pool_decision_changed"})
-        if (not eligible(account, now, fresh=True)
-                or db.execute("SELECT 1 FROM limits WHERE email=? AND resets>?", (target, now)).fetchone()
-                or headroom(db, target, now) <= 0
-                or not authenticate(pool["binary"], account, home, workspace)):
-            return refused({"reason": "claude_pinned_subscription_unavailable"})
+        console = console_scopes is not None and console_scopes[0] != "sdk/v1"
+        if reason == "owner" and not console:
+            return refused({"reason": "claude_pool_decision_changed"})
+        gated = move_gate(db, pool, native, (pin[0], pin[1], None), account, now, home=home,
+                          workspace=workspace, authenticate=authenticate, console=console, writer_gone=writerGone)
+        if gated is not None:
+            return refused(gated)
         if reason == "headroom":
             room = round(100 * headroom(db, origin, now))
             if (room > proactive_threshold(db, origin, now, activeAgents) or recently_moved_early(db, native, now)
@@ -1817,7 +2082,8 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
         origin_slot = accounts[origin]["slot"] if origin in accounts else "retired"
         transition = db.execute("INSERT INTO transitions(native,origin,target,reason,at) VALUES(?,?,?,?,?)",
                                 (native, origin_slot, account["slot"],
-                                 reason if reason in {"quota", "expired", "auth", "headroom", "separate"} else "quota", now)).lastrowid
+                                 reason if reason in {"quota", "expired", "auth", "headroom", "separate", "owner"}
+                                 else "quota", now)).lastrowid
         if console_scopes is not None:
             profile_scope, previous_scope = console_scopes
             db.execute("INSERT OR REPLACE INTO console_handoffs VALUES(?,?,?,?,?,?,?)",
@@ -2013,6 +2279,108 @@ def token_expiry(directory):
     return expires / 1000 if type(expires) in (int, float) else None
 
 
+# A slot's login itself ends: Claude Code stores that end as
+# claudeAiOauth.refreshTokenExpiresAt (30 days after the sign-in) and access
+# refreshes do not move it. Claude Code 2.1.354 says the sign-in "ends between"
+# a date three days before it and that date, so the earliest end is the one
+# that counts. Only a person signing in again moves it (docs/claude-credential-pool.md#login-renewal).
+LOGIN_END_MARGIN = 3 * 86400
+LOGIN_WARN = 5 * 86400
+LOGIN_KEY = "pool-login-"
+
+
+def login_end(directory):
+    """The latest end of a slot's login in whole seconds; None when unreadable. Never the token.
+
+    Anything but a finite positive number (1e999 reads as infinity) is unreadable.
+    """
+    try:
+        data = json.loads(private_file(Path(directory) / ".credentials.json", limit=65536))
+        end = data["claudeAiOauth"]["refreshTokenExpiresAt"]
+        if type(end) not in (int, float) or not 0 < end < 2 ** 53:
+            return None
+        return int(end // 1000)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return None
+
+
+def login_status(account, now):
+    """One slot's login: state ok | ending | ended | unreadable, with its end dates and days left.
+
+    `ending` starts LOGIN_WARN before the earliest end. An unreadable date is never ok.
+    """
+    end = login_end(account["configurationDirectory"])
+    if end is None:
+        return {"state": "unreadable", "endsAt": None, "earliestEndAt": None, "daysLeft": None}
+    earliest = end - LOGIN_END_MARGIN
+    state = "ended" if earliest <= now else "ending" if earliest - now <= LOGIN_WARN else "ok"
+    return {"state": state, "endsAt": end, "earliestEndAt": earliest,
+            "daysLeft": round((earliest - now) / 86400, 1)}
+
+
+def login_opening(db, key):
+    """The current opening of a slot's login incident: (its breaker_alerts id, its time, endsAt it recorded)."""
+    row = db.execute("""SELECT a.id, a.hold, a.detail FROM breaker_open o JOIN breaker_alerts a
+                        ON a.key=o.key AND a.tier='login' AND a.state='open'
+                        WHERE o.key=? AND o.tier='login' ORDER BY a.id DESC LIMIT 1""", (key,)).fetchone()
+    return (row[0], row[1], json.loads(row[2]).get("endsAt")) if row else (None, None, None)
+
+
+def login_record(db, key, hold, state, reason, detail, now):
+    """Every revision of one opening keeps its opening time (`hold`), the incident's source_at."""
+    db.execute("""INSERT INTO breaker_alerts(key,tier,hold,state,reason,detail,at)
+                  VALUES(?,'login',?,?,?,?,?)""", (key, hold, state, reason, json.dumps(detail, sort_keys=True), now))
+
+
+def login_resolve(db, key, opening, hold, reason, now):
+    db.execute("DELETE FROM breaker_open WHERE key=? AND tier='login'", (key,))
+    login_record(db, key, hold, "resolved", reason, {"opening": opening}, now)
+
+
+def login_watch(db, pool, now):
+    """One login incident per slot, opened LOGIN_WARN before its earliest end or when the date is unreadable.
+
+    Each opening is its own incident: its id comes from the opening's durable
+    breaker_alerts row id, which later revisions carry as `opening`. It is
+    resolved when the end date moves (a person signed in again), when the slot
+    leaves the pool (`expiresAt`) before its login can end, or when the slot is
+    removed. An unreadable reading never resolves an open incident of a slot
+    that stays, so a file caught mid-write cannot close and reopen it.
+    """
+    watched = set()
+    for account in named(pool)["accounts"]:
+        if account["configurationDirectory"] is None:
+            continue
+        key = LOGIN_KEY + account["slot"]
+        watched.add(key)
+        status = login_status(account, now)
+        opening, hold, recorded = login_opening(db, key)
+        leaves = account.get("expiresAt", float("inf"))
+        # The slot is gone before its login can end: retired, or leaving before the earliest end.
+        leaving = leaves <= now or (status["earliestEndAt"] is not None and leaves <= status["earliestEndAt"])
+        needed = not leaving and status["state"] in ("unreadable", "ending", "ended")
+        if opening is not None:
+            moved = status["state"] != "unreadable" and status["endsAt"] != recorded
+            if moved or leaving or (status["state"] == "ok" and not needed):
+                login_resolve(db, key, opening, hold, ("login_readable" if recorded is None else "login_renewed")
+                              if moved else "slot_leaves", now)
+                opening = None
+        detail = {"slot": account["slot"], "state": status["state"], "endsAt": status["endsAt"],
+                  "earliestEndAt": status["earliestEndAt"], "daysLeft": status["daysLeft"]}
+        if opening is None and needed:
+            db.execute("INSERT INTO breaker_open VALUES(?,?,?)", (key, "login", now))
+            login_record(db, key, now, "open", "login_" + status["state"], detail, now)
+        elif opening is not None and status["state"] == "ended" and not db.execute(
+                """SELECT 1 FROM breaker_alerts WHERE key=? AND tier='login' AND id>=?
+                   AND reason='login_ended'""", (key, opening)).fetchone():
+            # Passing the earliest end raises the same opening once.
+            login_record(db, key, hold, "ended", "login_ended", {**detail, "opening": opening}, now)
+    for (key,) in db.execute("SELECT key FROM breaker_open WHERE tier='login'").fetchall():
+        if key not in watched:
+            opening, hold, _ = login_opening(db, key)
+            login_resolve(db, key, opening, hold, "slot_removed", now)
+
+
 def refresh_idle(pool, *, due=REFRESH_DUE, now=None, run=subprocess.run, home=None):
     """Keep idle slots' logins fresh with Claude Code itself.
 
@@ -2145,6 +2513,11 @@ def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status,
             for field in ("drainingAt", "expiresAt"):
                 if field in account:
                     entry[field] = account[field]
+            if account["configurationDirectory"] is not None:
+                # The login's own end, from the same reading as the login incident.
+                entry["loginEnd"] = login_status(account, now)
+                if entry["loginEnd"]["state"] == "ended" and state == "available":
+                    entry["state"] = "login_required"
             if profile is not None and account["configurationDirectory"] is not None:
                 drift = profile_drift(profile, account["configurationDirectory"])
                 entry["profile"] = "drift" if drift else "in_sync"

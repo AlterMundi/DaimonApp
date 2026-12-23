@@ -29,6 +29,12 @@ impl ConversationReply {
         !self.context_only
     }
 
+    /// Whether it carries the answer to a live question or to a handoff.
+    pub fn answers_question(&self) -> bool {
+        self.routes_by_gateway()
+            && (self.source.starts_with("request:") || self.source.starts_with("handoff-ack:"))
+    }
+
     pub(super) fn handoff_question(&self) -> Option<i64> {
         let id = self.source.strip_prefix("handoff-ack:")?;
         let publication = id.parse::<i64>().ok()?;
@@ -878,8 +884,10 @@ impl Store {
         if body.trim().is_empty() && !permits_file_only {
             bail!("Write a message after the selector");
         }
+        let interrupt = crate::telegram::normalize_command(body, None)
+            .is_some_and(|(name, args)| name == "/interrupt" && args.is_empty());
         if body.starts_with('/')
-            && body != "/interrupt"
+            && !interrupt
             && !(route.is_some_and(|(engine, _, _)| {
                 engine == crate::interaction::ForegroundEngine::Claude
             }) && input.selected_claude_goal())
@@ -909,7 +917,7 @@ impl Store {
         }
         let inherited = selected_focus.filter(|f| !f.requests.is_empty());
         // A typed stop order for the selected topic is its scoped /interrupt.
-        if body == "/interrupt" || crate::stop_phrase::is_stop_order(body) {
+        if interrupt || crate::stop_phrase::is_stop_order(body) {
             input.phase = "interruption".into();
             input.routing = Some(ConversationRouting {
                 subscription_limit: None,
@@ -1038,7 +1046,7 @@ impl Store {
         &self,
         human: i64,
         id: &str,
-        apply: impl FnOnce(SessionKey) -> Option<bool>,
+        apply: impl FnOnce(&Connection, SessionKey) -> Option<bool>,
     ) -> Result<Option<bool>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -1060,7 +1068,7 @@ impl Store {
         }
         // No await or native lookup is allowed between authority and token use.
         // A failed commit leaves the retained outcome unconfirmed, never replayable.
-        let requested = apply(route.target);
+        let requested = apply(&tx, route.target);
         route.phase = match requested {
             Some(true) => "requested",
             Some(false) => "no_active_turn",
@@ -1890,7 +1898,7 @@ mod tests {
         ));
         assert_eq!(
             store
-                .conversation_interruption_apply(100, &id, |_| None)
+                .conversation_interruption_apply(100, &id, |_, _| None)
                 .unwrap(),
             None
         );
@@ -1905,7 +1913,7 @@ mod tests {
         );
         assert!(
             store
-                .conversation_interruption_apply(100, &id, |_| panic!(
+                .conversation_interruption_apply(100, &id, |_, _| panic!(
                     "Must never select a newer execution"
                 ))
                 .is_err()
@@ -1925,7 +1933,7 @@ mod tests {
             );
             assert_eq!(
                 store
-                    .conversation_interruption_apply(100, &id, |_| Some(true))
+                    .conversation_interruption_apply(100, &id, |_, _| Some(true))
                     .unwrap(),
                 Some(true)
             );
@@ -1955,7 +1963,7 @@ mod tests {
         let mut calls = 0;
         assert!(
             store
-                .conversation_interruption_apply(100, &id, |key| {
+                .conversation_interruption_apply(100, &id, |_, key| {
                     assert_eq!(key.thread_id, 7);
                     calls += 1;
                     Some(true)
@@ -1966,7 +1974,7 @@ mod tests {
         assert_eq!(calls, 1);
         assert!(
             store
-                .conversation_interruption_apply(100, &id, |_| {
+                .conversation_interruption_apply(100, &id, |_, _| {
                     calls += 1;
                     Some(true)
                 })
@@ -1984,7 +1992,7 @@ mod tests {
         store.conn.lock().unwrap().execute_batch("UPDATE users SET allowed=0 WHERE tg_user_id=100;UPDATE users SET allowed=1 WHERE tg_user_id=100;").unwrap();
         assert!(
             store
-                .conversation_interruption_apply(100, &retired, |_| {
+                .conversation_interruption_apply(100, &retired, |_, _| {
                     calls += 1;
                     Some(true)
                 })

@@ -207,6 +207,10 @@ fn continuation_check_and_durable_pause() {
     let path = dir.path().join("core.sqlite");
     let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
     let sid = s.conversation("c1", "alpha");
+    // A turn just served: its stop hook asks for the goal's continuation
+    // (on an idle conversation the core would start its own at once).
+    s.say("c1", "start");
+    s.serve(&sid, "started");
     let t = s.t();
     let goal = s
         .core
@@ -485,7 +489,11 @@ fn consultation_has_one_owner() {
 #[test]
 fn harness_change_keeps_continuity() {
     let mut s = Sim::new();
-    s.conversation("c1", "alpha");
+    let sid = s.conversation("c1", "alpha");
+    // A turn just served: its stop hook asks for the goal's continuation
+    // (on an idle conversation the core would start its own at once).
+    s.say("c1", "start");
+    s.serve(&sid, "started");
     let t = s.t();
     s.core
         .set_goal(t, &c("c1"), "the objective".into(), human())
@@ -493,7 +501,7 @@ fn harness_change_keeps_continuity() {
     let t = s.t();
     let new = s
         .core
-        .select_harness(t, &c("c1"), HarnessName::new("beta"), human(), None)
+        .select_harness(t, &c("c1"), HarnessName::new("beta"), Some(human()), None)
         .unwrap();
     s.drain();
     let open = {
@@ -511,6 +519,40 @@ fn opened_seed(s: &Sim, sid: &daimon_core::ids::SessionId) -> Option<String> {
     s.seeds.iter().find(|(at, _)| at == sid)?.1.clone()
 }
 
+/// The seed of the session that follows names where the harness keeps the
+/// archived session's transcript, as its adapter told it, so that earlier
+/// work can be read.
+#[test]
+fn a_renewal_seed_names_the_archived_transcript() {
+    let mut s = Sim::new();
+    let old = s.conversation("c1", "alpha");
+    s.event(
+        &old,
+        daimon_core::contract::AdapterEvent::Transcript {
+            path: "/state/alpha/native.jsonl".into(),
+        },
+    );
+    let operator = daimon_core::model::Author::Module {
+        name: "operator".into(),
+    };
+    // The previous worker is seen to end first (as `Host::renew_session`
+    // does).
+    s.exit(&old);
+    let t = s.t();
+    let new = s
+        .core
+        .renew_session(t, &c("c1"), operator, "refused thread".into(), None)
+        .unwrap();
+    s.drain();
+    s.boot(&new);
+    assert_eq!(
+        opened_seed(&s, &new).unwrap(),
+        format!(
+            "Continuity seed: this conversation continues from native session native-{old} of alpha (archived read-only). Its transcript is kept at /state/alpha/native.jsonl; read it when earlier work of this conversation is needed."
+        )
+    );
+}
+
 /// C3, C5: a session renewal on the same harness (a native thread the
 /// provider no longer takes) opens a new session at a new revision, seeded
 /// as a harness change is, archives the old one, keeps the goal and the
@@ -525,9 +567,16 @@ fn session_renewal_keeps_continuity_on_the_same_harness() {
     s.core
         .set_goal(t, &c("c1"), "the objective".into(), human())
         .unwrap();
+    // A paused goal moves, paused (an active one is carried across with its
+    // next continuation: session_change.rs).
+    let t = s.t();
+    s.core.pause_goal(t, &c("c1"), &human()).unwrap();
     let operator = daimon_core::model::Author::Module {
         name: "operator".into(),
     };
+    // The previous worker is seen to end first (as `Host::renew_session`
+    // does).
+    s.exit(&old);
     let t = s.t();
     let new = s
         .core
@@ -599,6 +648,7 @@ fn session_renewal_keeps_continuity_on_the_same_harness() {
     s.serve(&new, "answered");
     assert_eq!(s.outcome_of(&id), "settled");
     // A given seed replaces the continuity seed.
+    s.exit(&new);
     let t = s.t();
     let third = s
         .core
@@ -656,7 +706,9 @@ fn session_renewal_is_refused_unless_at_rest() {
         ),
         (1, Some(&sid))
     );
-    // Once at rest (the stop confirmed), it renews.
+    // Once at rest (the stop confirmed) and its worker seen to end, it
+    // renews.
+    s.exit(&sid);
     let new = renew(&mut s, "now at rest").unwrap();
     assert_ne!(new, sid);
     let t = s.t();
@@ -682,6 +734,473 @@ fn session_renewal_is_refused_unless_at_rest() {
             .renew_session(t, &c("bare"), human(), "none".into(), None),
         Err(daimon_core::CoreError::NoHarness(_))
     ));
+}
+
+/// The attributed harness switch of a bound conversation (operator-driven,
+/// and back): every switch opens a seeded new session of the target harness
+/// at a new revision, archives the old one read-only (its worker ended, it
+/// gets nothing more), moves the goal, tells the human and is journaled with
+/// the archived session, its author and its reason. Switching back opens
+/// another new session: the archived one is never reopened.
+#[test]
+fn harness_switch_is_attributed_and_switches_back_to_a_new_session() {
+    let mut s = Sim::new();
+    let first = s.conversation("c1", "alpha");
+    s.say("c1", "before the switch");
+    s.serve(&first, "first answer");
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "the objective".into(), human())
+        .unwrap();
+    // A paused goal moves, paused (an active one is carried across with its
+    // next continuation: session_change.rs).
+    let t = s.t();
+    s.core.pause_goal(t, &c("c1"), &human()).unwrap();
+    let operator = daimon_core::model::Author::Module {
+        name: "operator".into(),
+    };
+    let switch = |s: &mut Sim, to: &str, reason: &str, seed: Option<String>| {
+        // The previous worker is seen to end first (as `Host::switch_harness`
+        // does).
+        let current = s.obs().conversations[0].session.clone().unwrap();
+        s.exit(&current);
+        let t = s.t();
+        let sid = s
+            .core
+            .switch_harness(
+                t,
+                &c("c1"),
+                HarnessName::new(to),
+                operator.clone(),
+                reason.into(),
+                seed,
+                Vec::new(),
+            )
+            .unwrap();
+        s.drain();
+        sid
+    };
+    let second = switch(&mut s, "beta", "alpha's quota is exhausted", None);
+    assert!(s.ended.contains(&first), "the old worker was not ended");
+    assert_eq!(
+        s.started.last().unwrap(),
+        &(second.clone(), HarnessName::new("beta"))
+    );
+    s.boot(&second);
+    assert_eq!(
+        opened_seed(&s, &second).unwrap(),
+        format!(
+            "Continuity seed: this conversation continues from native session native-{first} (archived read-only)."
+        )
+    );
+    let o = s.obs();
+    let conv = &o.conversations[0];
+    assert_eq!(
+        (
+            conv.revision,
+            conv.session.as_ref(),
+            conv.harness.as_deref()
+        ),
+        (2, Some(&second), Some("beta"))
+    );
+    assert_eq!(o.goals[0].objective, "the objective");
+    assert_eq!(o.goals[0].session, second);
+    assert_eq!(o.goals[0].updated_by, human());
+    assert!(
+        o.deliveries.iter().any(
+            |d| d.text.starts_with("Harness switched from alpha to beta")
+                && d.text.ends_with("alpha's quota is exhausted")
+        ),
+        "the human was not told"
+    );
+    let id = s.say("c1", "on beta");
+    assert!(
+        s.take_prepare(&first).is_none(),
+        "the archived session got work"
+    );
+    s.serve(&second, "answered on beta");
+    assert_eq!(s.outcome_of(&id), "settled");
+
+    // Back: a third session on alpha, never the archived first one, with
+    // the handoff it is given (the return keeps its seed too).
+    let handback = "the handoff back to alpha".to_string();
+    let third = switch(&mut s, "alpha", "the quota is back", Some(handback.clone()));
+    assert!(s.ended.contains(&second));
+    assert_ne!(third, first);
+    assert_eq!(
+        s.started.last().unwrap(),
+        &(third.clone(), HarnessName::new("alpha"))
+    );
+    s.boot(&third);
+    assert_eq!(opened_seed(&s, &third), Some(handback));
+    let o = s.obs();
+    assert_eq!(
+        (
+            o.conversations[0].revision,
+            o.conversations[0].harness.as_deref()
+        ),
+        (3, Some("alpha"))
+    );
+    assert_eq!(
+        o.goals[0].status,
+        daimon_core::model::GoalStatus::Paused,
+        "the goal stays paused"
+    );
+    assert_eq!(o.goals[0].session, third);
+    let id = s.say("c1", "back on alpha");
+    assert!(s.take_prepare(&first).is_none());
+    assert!(s.take_prepare(&second).is_none());
+    s.serve(&third, "answered on alpha");
+    assert_eq!(s.outcome_of(&id), "settled");
+
+    let switched: Vec<_> = s
+        .core
+        .store()
+        .events_after(0, 10_000)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, e)| match e.kind {
+            daimon_core::events::EventKind::HarnessSelected {
+                previous: Some(previous),
+                session,
+                by,
+                reason,
+                ..
+            } => Some((previous, session, by, reason)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        switched,
+        [
+            (
+                first.clone(),
+                second.clone(),
+                Some(operator.clone()),
+                Some("alpha's quota is exhausted".to_string())
+            ),
+            (
+                second,
+                third,
+                Some(operator),
+                Some("the quota is back".to_string())
+            ),
+        ]
+    );
+}
+
+/// Nothing of the queue is lost or stuck on the archived session when a
+/// harness is switched (the previous harness out of quota): a human message
+/// still queued and a request from another conversation still queued are
+/// offered to the new session; a message the previous harness refused for
+/// its quota (kept until a reset days away) is offered at once; one of
+/// unknown outcome is offered only when the decider names it
+/// (`send_again`). Each is offered exactly once, never to the archived
+/// session, and the reset passing later offers nothing again. Switching back
+/// opens yet another new session, never resuming an archived native one,
+/// with nothing queued against an archived session.
+#[test]
+fn harness_switch_carries_the_queue_exactly_once_and_back() {
+    let mut s = Sim::new();
+    let first = s.conversation("c1", "alpha");
+    // Refused before work for quota: kept until a reset four days away.
+    let refused = s.say("c1", "refused for quota");
+    let (turn, _) = s.take_prepare(&first).unwrap();
+    let reset = Timestamp(s.now + 4 * 24 * 3_600_000);
+    s.outcome(
+        &first,
+        &turn,
+        TurnResult::RefusedBeforeWork {
+            reason: daimon_core::model::RefusalReason::Quota,
+            reset: Some(reset),
+        },
+    );
+    assert_eq!(s.outcome_of(&refused), "retained_unsent");
+    // Exposed, and the worker died under it: of unknown outcome.
+    let unknown = s.say("c1", "exposed, outcome unknown");
+    let _ = s.start(&first);
+    s.exit(&first);
+    // Known only once another worker opened; that one goes away too.
+    s.boot(&first);
+    s.exit(&first);
+    let phase = s.outcome_of(&unknown);
+    assert!(
+        ["uncertain", "reconciliation"].contains(&phase.as_str()),
+        "{phase}"
+    );
+    // Arrive while no worker serves the session: queued.
+    let queued = s.say("c1", "queued human message");
+    let request = s.session_request("c1", "a request from another topic");
+    assert_eq!(s.outcome_of(&queued), "queued");
+    assert_eq!(s.outcome_of(&request), "queued");
+    let settled_one = {
+        let o = s.obs();
+        o.originals
+            .iter()
+            .find(|o| o.outcome == "settled")
+            .map(|o| o.id.clone())
+    };
+    let switch = |s: &mut Sim, to: &str, again: Vec<daimon_core::ids::OriginalId>| {
+        let t = s.t();
+        let r = s.core.switch_harness(
+            t,
+            &c("c1"),
+            HarnessName::new(to),
+            human(),
+            "alpha's quota is exhausted".into(),
+            None,
+            again,
+        );
+        s.drain();
+        r
+    };
+    // Only originals of unknown outcome can be sent again: refused whole.
+    if let Some(done) = settled_one {
+        assert!(switch(&mut s, "beta", vec![unknown.clone(), done]).is_err());
+    }
+    assert!(switch(&mut s, "beta", vec![queued.clone()]).is_err());
+    assert_eq!(s.obs().conversations[0].session.as_ref(), Some(&first));
+    let second = switch(&mut s, "beta", vec![unknown.clone()]).unwrap();
+    s.boot(&second);
+    let mut offered = Vec::new();
+    while let Some((turn, inputs)) = s.take_prepare(&second) {
+        s.event(&second, AdapterEvent::Prepared { turn: turn.clone() });
+        let _ = s.take_request(&second, |r| matches!(r, Request::Commit { .. }));
+        for i in &inputs {
+            s.event(
+                &second,
+                AdapterEvent::Accepted {
+                    turn: turn.clone(),
+                    attempt: i.attempt.clone(),
+                },
+            );
+        }
+        offered.extend(inputs.iter().map(|i| i.original.clone()));
+        s.complete(&second, &turn, "answered on beta");
+    }
+    let mut want = vec![
+        refused.clone(),
+        unknown.clone(),
+        queued.clone(),
+        request.clone(),
+    ];
+    want.sort();
+    let mut got = offered.clone();
+    got.sort();
+    assert_eq!(got, want, "each exactly once: {offered:?}");
+    assert!(
+        s.take_prepare(&first).is_none(),
+        "the archived session got work"
+    );
+    for id in &want {
+        assert_eq!(s.outcome_of(id), "settled", "{id}");
+    }
+    // The old harness's reset passes: nothing is offered again.
+    s.advance(5 * 24 * 3_600_000);
+    let t = s.t();
+    s.core.tick(t).unwrap();
+    s.drain();
+    assert!(
+        s.take_prepare(&second).is_none(),
+        "offered again at the reset"
+    );
+    // A repeated send-again of what is settled now is refused whole.
+    assert!(switch(&mut s, "alpha", vec![unknown.clone()]).is_err());
+    // Refused while beta's worker runs; once it is seen to end, it goes.
+    assert!(switch(&mut s, "alpha", Vec::new()).is_err());
+    s.exit(&second);
+    // Back to alpha: a new session, a new native one, nothing queued
+    // against the archived sessions.
+    let third = switch(&mut s, "alpha", Vec::new()).unwrap();
+    assert!(third != first && third != second);
+    s.boot(&third);
+    let resumed = s.resumed.iter().find(|(sid, _)| sid == &third);
+    assert_eq!(
+        resumed.map(|(_, n)| n.clone()),
+        Some(None),
+        "an archived native session was resumed"
+    );
+    let id = s.say("c1", "back on alpha");
+    assert!(s.take_prepare(&first).is_none());
+    assert!(s.take_prepare(&second).is_none());
+    s.serve(&third, "answered on alpha");
+    assert_eq!(s.outcome_of(&id), "settled");
+    let o = s.obs();
+    assert!(
+        o.originals
+            .iter()
+            .all(|x| !["queued", "retained_unsent"].contains(&x.outcome.as_str())),
+        "work stayed queued"
+    );
+}
+
+/// A harness switch needs a bound conversation at rest, a reason and
+/// another harness: refused while a turn runs or a stop is still settling,
+/// for the harness it is on, without a reason or without a harness. A
+/// refused switch changes nothing.
+#[test]
+fn harness_switch_is_refused_unless_at_rest() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let switch = |s: &mut Sim, to: &str, reason: &str| {
+        let t = s.t();
+        s.core.switch_harness(
+            t,
+            &c("c1"),
+            HarnessName::new(to),
+            human(),
+            reason.into(),
+            None,
+            Vec::new(),
+        )
+    };
+    assert!(matches!(
+        switch(&mut s, "beta", " "),
+        Err(daimon_core::CoreError::Rejected(_))
+    ));
+    assert!(matches!(
+        switch(&mut s, "alpha", "same harness"),
+        Err(daimon_core::CoreError::Rejected(_))
+    ));
+    s.say("c1", "work");
+    let (turn, _) = s.start(&sid);
+    assert!(matches!(
+        switch(&mut s, "beta", "busy"),
+        Err(daimon_core::CoreError::Busy(_))
+    ));
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert!(matches!(
+        switch(&mut s, "beta", "stopping"),
+        Err(daimon_core::CoreError::StillStopping(..) | daimon_core::CoreError::Busy(_))
+    ));
+    let o = s.obs();
+    assert_eq!(
+        (
+            o.conversations[0].revision,
+            o.conversations[0].session.as_ref(),
+            o.conversations[0].harness.as_deref()
+        ),
+        (1, Some(&sid), Some("alpha"))
+    );
+    assert!(!s.ended.contains(&sid));
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::interrupted(daimon_core::model::InterruptCause::Requested),
+    );
+    // Once at rest (the stop confirmed) and the worker seen to end, it
+    // switches.
+    assert!(switch(&mut s, "beta", "worker still up").is_err());
+    s.exit(&sid);
+    let new = switch(&mut s, "beta", "now at rest").unwrap();
+    assert_ne!(new, sid);
+    let t = s.t();
+    s.core
+        .create_conversation(
+            t,
+            daimon_core::engine::NewConversation {
+                id: c("bare"),
+                owner: "test".into(),
+                participants: Vec::new(),
+                workspace: "/w/bare".into(),
+                embodiment: daimon_core::model::Embodiment {
+                    being: "b".into(),
+                    embodiment: "e".into(),
+                },
+                arbiter: false,
+            },
+        )
+        .unwrap();
+    let t = s.t();
+    assert!(matches!(
+        s.core.switch_harness(
+            t,
+            &c("bare"),
+            HarnessName::new("beta"),
+            human(),
+            "unbound".into(),
+            None,
+            Vec::new()
+        ),
+        Err(daimon_core::CoreError::NoHarness(_))
+    ));
+}
+
+/// The human's `/renew`: while a turn runs nothing changes and the human is
+/// told why; at rest it renews with the human's reason (or a default one).
+/// Every reply goes to the command's own address, once.
+#[test]
+fn the_humans_renew_is_told_when_it_cannot_run() {
+    let here = || daimon_core::model::ReturnAddress {
+        surface: daimon_core::model::Surface::Web,
+        conversation: "c1".into(),
+        message: Some("cmd".into()),
+    };
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "work");
+    let (turn, _) = s.start(&sid);
+    let t = s.t();
+    s.core
+        .renew_or_tell(t, &c("c1"), human(), "stuck", here())
+        .unwrap();
+    let o = s.obs();
+    assert_eq!(o.conversations[0].session.as_ref(), Some(&sid));
+    assert!(
+        o.deliveries
+            .iter()
+            .any(|d| d.text.starts_with("Not renewed: a turn is running")),
+        "the human was not told"
+    );
+    s.complete(&sid, &turn, "done");
+    // Its worker runs: the session does not change beside it (the host
+    // ends it first, `Host::renew_or_tell`).
+    let t = s.t();
+    s.core
+        .renew_or_tell(t, &c("c1"), human(), "stuck", here())
+        .unwrap();
+    assert_eq!(s.obs().conversations[0].session.as_ref(), Some(&sid));
+    assert!(
+        s.obs()
+            .deliveries
+            .iter()
+            .any(|d| d.text.starts_with("Not renewed: the worker of")),
+        "the human was not told"
+    );
+    s.exit(&sid);
+    let t = s.t();
+    s.core
+        .renew_or_tell(t, &c("c1"), human(), "stuck", here())
+        .unwrap();
+    let renewed = s.obs().conversations[0].session.clone().unwrap();
+    s.exit(&renewed);
+    let t = s.t();
+    s.core
+        .renew_or_tell(t, &c("c1"), human(), " ", here())
+        .unwrap();
+    let o = s.obs();
+    assert_eq!(o.conversations[0].revision, 3);
+    let told: Vec<_> = o
+        .deliveries
+        .iter()
+        .filter(|d| d.text.starts_with("Session renewed"))
+        .map(|d| d.text.clone())
+        .collect();
+    assert!(
+        told.len() == 2
+            && told[0].ends_with("Reason: stuck")
+            && told[1].ends_with("Reason: the human asked for it"),
+        "{told:?}"
+    );
+    assert!(
+        o.deliveries
+            .iter()
+            .filter(|d| d.text.starts_with("Session renewed") || d.text.starts_with("Not renewed"))
+            .all(|d| d.destination == here()),
+        "a reply left the command's address"
+    );
 }
 
 /// C8: the human stops a conversation; the turn is interrupted, the human
@@ -930,7 +1449,7 @@ fn a_resume_before_the_stop_is_confirmed_is_refused() {
         assert_eq!(s.obs().deliveries.len(), told);
         // An entry that cannot answer tells it, once for each time it is asked.
         let t = s.t();
-        s.core.resume_or_tell(t, &c("c1")).unwrap();
+        s.core.resume_or_tell(t, &c("c1"), human()).unwrap();
         let last = s.obs().deliveries.into_iter().skip(told);
         let last: Vec<_> = last.map(|d| d.text).collect();
         assert!(
@@ -943,8 +1462,7 @@ fn a_resume_before_the_stop_is_confirmed_is_refused() {
     };
     refused(&mut s, "the alpha worker was told to end and it has not");
     // The host tried, and could not see all of it end.
-    let t = s.t();
-    s.core.on_adapter_unended(t, &sid, 4242);
+    s.core.on_adapter_unended(&sid, 4242);
     refused(&mut s, "worker process 4242 (alpha)");
     s.advance(5_000);
     refused(&mut s, "worker process 4242 (alpha)");
@@ -971,8 +1489,7 @@ fn a_resume_before_the_stop_is_confirmed_is_refused() {
 fn a_stop_waits_for_what_a_lost_worker_left() {
     let mut s = Sim::new();
     let sid = s.conversation("c1", "alpha");
-    let t = s.t();
-    s.core.on_adapter_unended(t, &sid, 4242);
+    s.core.on_adapter_unended(&sid, 4242);
     s.say("c1", "work");
     assert!(
         s.take_prepare(&sid).is_none(),
@@ -1209,7 +1726,7 @@ fn identity_and_harness_are_checked_at_open() {
     let t = s.t();
     let sid = s
         .core
-        .select_harness(t, &c("c1"), HarnessName::new("alpha"), human(), None)
+        .select_harness(t, &c("c1"), HarnessName::new("alpha"), Some(human()), None)
         .unwrap();
     s.drain();
     let descriptor = |harness: &str| daimon_core::contract::Descriptor {
@@ -1370,7 +1887,7 @@ fn return_before_the_consulting_turn_ends_answers_once() {
         let t = s.t();
         let owner = s
             .core
-            .select_harness(t, &c("c1"), HarnessName::new("alpha"), human(), None)
+            .select_harness(t, &c("c1"), HarnessName::new("alpha"), Some(human()), None)
             .unwrap();
         s.drain();
         s.caps.insert(owner.clone(), owner_caps);
@@ -1648,6 +2165,10 @@ fn recovered_continuation_without_outcome_is_uncertain() {
     let path = dir.path().join("core.sqlite");
     let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
     let sid = s.conversation("c1", "alpha");
+    // A turn just served: its stop hook asks for the goal's continuation
+    // (on an idle conversation the core would start its own at once).
+    s.say("c1", "start");
+    s.serve(&sid, "started");
     let t = s.t();
     let goal = s
         .core

@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    End, Kit, Msg, Native, OpenReq, Picture, Proc, SteerAnswer, Waited, bridge,
+    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, Waited,
+    bridge,
 };
+use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
@@ -18,19 +20,23 @@ use crate::pool::{Cut, Pool, Refusal, Session, Taken};
 use crate::transcript;
 
 /// The background work a prompt of the harness's own reports: one wake for
-/// each `<task-notification>`, by its tool call where it names one.
+/// each `<task-notification>`, by its tool call where it names one, and the
+/// task the model reads there that it ended.
 fn woken_by(prompt: &str) -> impl Iterator<Item = Native> {
     const TAG: &str = "<task-notification>";
+    fn named(one: &str, (open, close): (&str, &str)) -> Option<String> {
+        let (id, _) = one.split_once(open)?.1.split_once(close)?;
+        Some(id.trim().to_string()).filter(|id| !id.is_empty())
+    }
     prompt
         .trim_start()
         .strip_prefix(TAG)
         .into_iter()
         .flat_map(|all| all.split(TAG))
-        .map(|one| {
-            let tool = one
-                .split_once("<tool-use-id>")
-                .and_then(|(_, rest)| rest.split_once("</tool-use-id>"));
-            Native::Woken(tool.map(|(id, _)| id.trim().to_string()))
+        .flat_map(|one| {
+            let tool = named(one, ("<tool-use-id>", "</tool-use-id>"));
+            let task = named(one, ("<task-id>", "</task-id>"));
+            std::iter::once(Native::Woken(tool)).chain(task.map(Native::Told))
         })
 }
 
@@ -43,6 +49,9 @@ struct Task {
     tool: Option<String>,
     /// How it is described (its description and kind): what the core is told.
     described: String,
+    /// A command, which works for nobody. Any other kind, a subagent first of
+    /// all, is work as a turn is; so is one that Claude does not name.
+    command: bool,
 }
 
 /// Claude Code's list of background tasks: each one's ids, and how it is
@@ -70,9 +79,34 @@ fn background_tasks(tasks: &Value) -> Vec<Task> {
                 id,
                 tool,
                 described,
+                command: t["task_type"] == "local_bash",
             }
         })
         .collect()
+}
+
+/// How many ended tasks wait for Claude's word of how they ended.
+const OVER: usize = 50;
+
+/// How a task ended, by Claude's notification: its status, the exit code its
+/// summary gives ("... completed (exit code 0)") and its output file.
+fn task_ended(task: Task, v: &Value) -> TaskEnded {
+    let given = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+    let exit_code = given("summary").and_then(|s| {
+        let (_, after) = s.rsplit_once("exit code ")?;
+        let n: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        n.parse().ok()
+    });
+    TaskEnded {
+        task: task.described,
+        id: Some(task.id),
+        status: given("status"),
+        exit_code,
+        path: given("output_file"),
+    }
 }
 
 #[derive(Default)]
@@ -81,6 +115,12 @@ pub struct Sdk {
     native: String,
     workspace: PathBuf,
     args: Vec<String>,
+    /// Where `args` put the standing text, and the standing text, for the
+    /// receipt of each start.
+    placement: daimon_adapter_kit::context::Placement,
+    standing: String,
+    /// The last start resumed the session.
+    resuming: bool,
     /// What the MCP servers of each start are made from: the controller's
     /// command line and the conversation.
     mcp: Option<(Vec<String>, ConversationId)>,
@@ -119,6 +159,8 @@ pub struct Sdk {
     /// Work Claude keeps in the background, as Claude lists it; it ends
     /// with its process. A move that cuts it keeps this list (#1794).
     background: Vec<Task>,
+    /// The last ones that left that list, until Claude says how they ended.
+    over: Vec<Task>,
     /// The process a move cut: its end tells the core that its background
     /// work is over, unless a newer Claude already listed work of its own.
     cut_generation: Option<u64>,
@@ -131,6 +173,17 @@ pub struct Sdk {
     held: Option<Value>,
     /// Claude is in a turn, ours or one its background work woke.
     working: bool,
+    /// What Claude last said of its session (`session_state_changed`): idle,
+    /// once a turn and all that follows it is over, or running, from the
+    /// moment work in the background wakes it, seconds before its first word.
+    /// None: it never said.
+    idles: Option<bool>,
+    /// A task of its ended, and it has not ended a turn or said that it is
+    /// idle since: a Claude that says no state may be about to open one.
+    woken: bool,
+    /// This process was given a message: from then on only its own word says
+    /// that it is idle.
+    given: bool,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Value>>,
 }
@@ -143,11 +196,39 @@ const MAX_PICTURE_BYTES: u64 = 4 * 1024 * 1024;
 const PAST: usize = 256;
 
 impl Sdk {
+    /// Starts Claude, and records where its arguments put the standing text
+    /// once Claude answered the start (its `initialize`), refused included.
     fn start(&mut self, kit: &mut Kit, workspace: &PathBuf) -> Result<(), String> {
+        let started = self.spawn(kit, workspace);
+        let sent = self
+            .args
+            .iter()
+            .position(|a| a == "--system-prompt")
+            .and_then(|i| self.args.get(i + 1))
+            .map(String::as_str);
+        daimon_adapter_kit::context::receipt(
+            &kit.args,
+            &daimon_adapter_kit::context::Receipt {
+                harness: "claude",
+                version: &kit.version,
+                operation: if self.resuming { "resume" } else { "start" },
+                session: &self.native,
+                placement: &self.placement,
+                standing: &self.standing,
+                sent,
+                outcome: started.clone(),
+            },
+        );
+        started
+    }
+
+    fn spawn(&mut self, kit: &mut Kit, workspace: &PathBuf) -> Result<(), String> {
         self.proc = None; // nothing of the process before it is left
         self.cancels = false;
         self.background.clear();
+        self.over.clear();
         self.working = false;
+        (self.idles, self.woken, self.given) = (None, false, false);
         self.held = None;
         let mut extra = vec![
             "-p".into(),
@@ -181,10 +262,30 @@ impl Sdk {
                 ],
             );
         }
-        extra.extend(self.args.iter().cloned());
         // Checked again at each start: a grant or a secret may have changed.
         let (controller, conversation) = self.mcp.as_ref().ok_or("the session is not open")?;
         let offer = crate::mcp_config(kit, controller, conversation, &self.native)?;
+        // The standing text follows the servers this start runs with: the
+        // label only while its DMK binding is given, the DMK write line only
+        // while the curation route is.
+        if let Some(standing) = kit.standing_for(&offer)
+            && standing != self.standing
+        {
+            let (system, placed) = crate::placed_args(&kit.args, &kit.version, &standing)?;
+            let at = self
+                .args
+                .iter()
+                .position(|a| a == "--system-prompt" || a == "--append-system-prompt");
+            match at {
+                Some(at) => {
+                    self.args.splice(at..at + 2, system);
+                }
+                None => self.args.extend(system),
+            }
+            self.placement = placed;
+            self.standing = standing;
+        }
+        extra.extend(self.args.iter().cloned());
         let approved = crate::approved(offer.selected());
         if !approved.is_empty() {
             extra.extend(["--allowedTools".into(), approved.join(",")]);
@@ -205,7 +306,8 @@ impl Sdk {
             extra.extend(["--setting-sources".into(), String::new()]);
         }
         let record = transcript::find(&kit.args.env, &self.native)?;
-        if self.started || record.is_some() {
+        self.resuming = self.started || record.is_some();
+        if self.resuming {
             transcript::resume(&mut extra);
         }
         self.transcript = record.or(self.transcript.take());
@@ -337,8 +439,13 @@ impl Sdk {
             .or_else(|| req.fresh.clone())
             .unwrap_or_else(crate::new_id);
         self.native.clone_from(&native);
-        self.args = crate::common_args(kit, req, &native)?;
-        for (name, value) in crate::BILLED_ELSEWHERE {
+        (self.args, self.placement) = crate::common_args(kit, req, &native)?;
+        self.standing.clone_from(&req.identity);
+        // The second: Claude says when its session is idle (`runs`).
+        for (name, value) in crate::BILLED_ELSEWHERE
+            .into_iter()
+            .chain([("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1")])
+        {
             kit.args.env.retain(|(k, _)| k != name);
             kit.args.env.push((name.into(), value.into()));
         }
@@ -421,6 +528,8 @@ impl Sdk {
                     self.proc = None;
                 }
                 self.transcript = transcript;
+                // The slot alone: the account stays with the pool.
+                kit.report("seat.json", &json!({ "slot": pool.slot() }));
                 Ok(moved)
             }
             Err(refusal) => {
@@ -436,31 +545,76 @@ impl Sdk {
         self.proc.is_none() || (self.background.is_empty() && !self.working)
     }
 
+    /// What Claude runs, by its own word (contract 1.15): `idle` is never said
+    /// while a turn runs, nor once a task that ended opened one, nor while a
+    /// subagent works. A Claude that never said its state is not known to rest,
+    /// unless its process was given nothing and did nothing.
+    pub fn runs(&self) -> Runs {
+        if self.proc.is_none() {
+            return Runs::default();
+        }
+        let (commands, agents): (Vec<_>, Vec<_>) = self.background.iter().partition(|t| t.command);
+        let quiet = !self.given && !self.working && !self.woken && self.background.is_empty();
+        let works = match self.idles {
+            _ if !agents.is_empty() => Some("Claude has a subagent at work"),
+            Some(false) => Some("Claude is at work by itself"),
+            None if self.working || self.woken => Some("Claude is at work by itself"),
+            None if !quiet => Some("Claude does not say whether it is at work"),
+            _ => None,
+        };
+        Runs {
+            works: works.map(Into::into),
+            background: commands.iter().map(|t| t.described.clone()).collect(),
+        }
+    }
+
     /// A frame about Claude's background tasks: a new list of them, or one
     /// task's notification (it wakes the session, and the task is over
     /// whether or not a new list follows).
     fn background_frame(&mut self, v: &Value) -> Vec<Native> {
         let mut out = Vec::new();
         if v["subtype"] == "background_tasks_changed" {
-            self.background = background_tasks(&v["tasks"]);
+            let now = background_tasks(&v["tasks"]);
+            let left = std::mem::replace(&mut self.background, now);
+            self.over.extend(
+                left.into_iter()
+                    .filter(|t| !self.background.iter().any(|n| n.id == t.id)),
+            );
+            let old = self.over.len().saturating_sub(OVER);
+            self.over.drain(..old);
             out.push(Native::Background(self.tasks()));
             return out;
         }
+        self.woken = true;
         out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
+        // It may have left the list just before.
         let id = v["task_id"].as_str().unwrap_or_default();
-        let before = self.background.len();
-        self.background.retain(|task| task.id != id);
-        if self.background.len() != before {
-            out.push(Native::Background(self.tasks()));
+        let at = self.background.iter().position(|task| task.id == id);
+        let task = at.map(|i| self.background.remove(i)).or_else(|| {
+            let i = self.over.iter().position(|task| task.id == id)?;
+            Some(self.over.remove(i))
+        });
+        if let Some(task) = task {
+            out.push(Native::TaskEnded {
+                ended: task_ended(task, v),
+                tasks: self.tasks(),
+            });
         }
         out
     }
 
     /// The background tasks, as the core is told of them.
-    fn tasks(&self) -> Vec<String> {
+    fn tasks(&self) -> Vec<BackgroundTask> {
         self.background
             .iter()
-            .map(|t| t.described.clone())
+            .map(|t| BackgroundTask {
+                // One Claude gave no id is known by its place in one list only.
+                id: Some(&t.id)
+                    .filter(|id| !id.starts_with('#'))
+                    .cloned()
+                    .unwrap_or_default(),
+                what: t.described.clone(),
+            })
             .collect()
     }
 
@@ -592,6 +746,9 @@ impl Sdk {
     /// that reads what a move cut ends; its identity.
     fn send_user(&mut self, text: &str, hold: bool) -> Result<String, String> {
         let id = crate::new_id();
+        // It is about to run: what it said of its session before is over.
+        self.idles = self.idles.map(|_| false);
+        self.given = true;
         let mut content = vec![json!({ "type": "text", "text": text })];
         content.extend(self.pictures.get(text).into_iter().flatten().cloned());
         let m = json!({ "type": "user", "uuid": id, "message": { "role": "user", "content": content },
@@ -698,6 +855,15 @@ impl Sdk {
             "control_response" => out.extend(self.stopped(&v["response"])),
             "user" if v["isReplay"] == true && v["parent_tool_use_id"].is_null() => {
                 out.extend(woken_by(&transcript::text(&v["message"]["content"])));
+                // What Claude did before it read the prompt served something
+                // else, for example work its last process left (#1921).
+                if v["uuid"] == self.prompt.as_str()
+                    && !self.reached
+                    && self.steers.is_empty()
+                    && self.answered.is_empty()
+                {
+                    self.unserved = true;
+                }
                 out.extend(v["uuid"].as_str().and_then(|id| self.settled(id, true)));
             }
             "system" if v["subtype"] == "init" => {
@@ -710,6 +876,10 @@ impl Sdk {
                 let can = v["capabilities"].as_array();
                 let can = can.is_some_and(|c| c.iter().any(|x| x == "interrupt_cancel_queued_v1"));
                 self.cancels = can;
+            }
+            "system" if v["subtype"] == "session_state_changed" => {
+                self.idles = Some(v["state"] == "idle");
+                self.woken &= v["state"] != "idle";
             }
             // Claude compacted its context (auto or /compact): the core
             // gives the next prompt what the summary lost (#1802).
@@ -737,16 +907,9 @@ impl Sdk {
                 let e = &v["event"];
                 if e["type"] != "ping" {
                     self.works();
-                    // The session's own model works (a message starts,
-                    // thinks or writes): before any text or tool, that is
-                    // already native work the core must not cut (#1846 r3).
-                    out.push(Native::Working);
                 }
                 if e["type"] == "message_start" {
                     self.draft.clear();
-                    // The kit's draft ends here too: words of another native
-                    // message are never its evidence (#1846 r7).
-                    out.push(Native::MessageStarted);
                 }
                 if e["type"] == "content_block_delta" && e["delta"]["type"] == "text_delta" {
                     self.draft
@@ -764,7 +927,6 @@ impl Sdk {
                     }
                 } else {
                     self.works();
-                    out.push(Native::Working);
                     self.message = v["message"]["id"].as_str().unwrap_or_default().into();
                     let content = &v["message"]["content"];
                     let tools = transcript::tools(content, "tool_use", "id");
@@ -805,6 +967,7 @@ impl Sdk {
             }
             "result" => {
                 self.working = false;
+                self.woken = false;
                 let ids: Vec<&str> = v["user_message_uuids"]
                     .as_array()
                     .into_iter()
@@ -864,18 +1027,15 @@ impl Sdk {
 
     /// The turn's final text as its end gives it: part of the answer unless
     /// its last message, or the end of that message, said exactly the same
-    /// (`echoes`). The drafts were provisional: they are over after that
-    /// final part, which the kit attributes with its draft's evidence; with
-    /// no part they are dropped (#1846 r7).
+    /// (`echoes`). The drafts were provisional.
     fn said(&mut self, last: &Value) -> Vec<Native> {
-        let mut out = Vec::new();
+        let mut out = vec![Native::DraftsOver];
         let t = last.as_str().unwrap_or_default();
         let given = (0..self.last.len()).any(|i| echoes(&self.last[i..], t));
         if !given && !t.trim().is_empty() {
             self.last = vec![t.to_string()];
             out.push(Native::Part(t.to_string()));
         }
-        out.push(Native::DraftsOver);
         out
     }
 
@@ -901,6 +1061,7 @@ impl Sdk {
             // Nothing more goes to this process: the next turn starts another.
             self.proc = None;
             out.push(Native::Ended(End::Interrupted));
+            out.extend(self.process_ended());
         }
         out
     }
@@ -982,6 +1143,11 @@ impl Sdk {
                 })
             }
         }
+    }
+
+    /// Where Claude Code keeps this session's transcript, once it is there.
+    pub fn transcript(&self) -> Option<String> {
+        self.transcript.clone()
     }
 
     pub fn shutdown(&mut self) {

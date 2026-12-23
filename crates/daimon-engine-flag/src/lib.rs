@@ -28,6 +28,7 @@
 #![deny(missing_docs)]
 
 mod bot;
+mod commands;
 mod gateway;
 mod handover;
 mod intent;
@@ -44,6 +45,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use bot::BotBudget;
+pub use commands::{COMMAND_WAIT_MS, ClosedCommand, CommandAdmission};
 pub use gateway::{
     GatewayDelivery, GatewayFile, JournalOutcome, gateway_files, read_gateway_file,
     stage_gateway_file,
@@ -51,7 +53,9 @@ pub use gateway::{
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use intent::WithdrawalIntent;
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
-pub use obligation::{EffectAdmission, Obligation, ObligationEvent, Request, request_content};
+pub use obligation::{
+    EffectAdmission, Obligation, ObligationEvent, Request, TakenConsultation, request_content,
+};
 // The shared contract: `EventKind` is its `Disposition`, `declaration` its
 // reader, `disposition` its rule (the old engine computes the rule's four
 // inputs from its records), `declared_disposition` the rule applied to a

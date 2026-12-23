@@ -54,6 +54,8 @@ impl Core {
             .originals
             .values()
             .filter(|o| &o.conversation == conversation && is_return(o) && &o.id != id)
+            // A check of a commission is no answer.
+            .filter(|o| o.author != Author::Core)
             .max_by(|a, b| super::queue::admission(a).cmp(&super::queue::admission(b)))
             .is_some_and(|previous| previous.text == new.text);
         let Some(conv) = self.state.conversations.get(conversation) else {
@@ -206,8 +208,6 @@ impl Core {
     /// Counts a text written outside any turn. Past the bound the
     /// conversation pauses, and its later ones wait for the next message.
     pub(crate) fn count_late_text(&mut self, conversation: &ConversationId) {
-        // A text alone does not end the report: the native turn may go on
-        // (a tool after it); `Background::outside` says when it ended.
         self.background_ended(conversation);
         self.pause_spent(conversation);
         if let Some(mut c) = self.state.conversations.get(conversation).cloned() {
@@ -272,6 +272,14 @@ impl Core {
         conv.automatic.paused.is_some()
             || self.stalled(conv).is_some()
             || self.spent(conv).is_some()
+    }
+
+    /// Whether the loop brake holds the conversation (by its id).
+    pub(crate) fn brake_holds(&self, conversation: &ConversationId) -> bool {
+        self.state
+            .conversations
+            .get(conversation)
+            .is_some_and(|c| self.loop_braked(c))
     }
 
     /// Pauses if a bound of the core's own is what stops the conversation.

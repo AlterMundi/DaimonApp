@@ -1045,7 +1045,7 @@ window.Conversation = (() => {
           sending:"Sending to your conversation…", steering:"Sending to your conversation…",
           accepted:"Sent to your conversation. Work may continue.", matrix_requested:"Saved for the selected daimon; awaiting its authorized execution and reply.",
           reselection:"This attempt did not submit the message. Select the image again, then send.", not_submitted:`Not sent. ${value.refusal||"The Gateway refused this message."}`, answered:"Answer recorded for the selected question. Work may continue.",
-          retained_unsent:"Saved; not sent.", uncertain:"Saved; delivery unconfirmed. Check status."})[value.phase]
+          journaled:"Sent to your conversation. Its answer will appear here.", retained_unsent:"Saved; not sent.", uncertain:"Saved; delivery unconfirmed. Check status."})[value.phase]
         || "Submission unconfirmed. Check status before sending this message again.";
     function subscriptionLimitText(limit) {
       const window=limit.window==="five_hour" ? "5-hour usage limit"

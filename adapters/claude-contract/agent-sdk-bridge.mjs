@@ -81,6 +81,8 @@ export function parse(argv) {
       case '--plugin-dir': (o.plugins ??= []).push({ type: 'local', path: value() }); break;
       case '--permission-mode': o.permissionMode = value(); break;
       case '--append-system-prompt': o.append = value(); break;
+      // Identity first: the standing text replaces Claude Code's own prompt.
+      case '--system-prompt': o.system = value(); break;
       case '--model': o.model = value(); break;
       case '--effort': o.effort = value(); break;
       // Flag-layer settings (the adapter's auto-memory choice): JSON.
@@ -111,7 +113,11 @@ export function sdkOptions(o, { hooks, cwd, env, spawnClaude }) {
     ...(o.effort ? { effort: o.effort } : {}),
     // By default Claude records these words once and a resumed session goes on
     // with the old ones, so the owner's newer identity would not reach it.
-    systemPrompt: { type: 'preset', preset: 'claude_code', snapshot: false, ...(o.append ? { append: o.append } : {}) },
+    // Identity first gives the whole system prompt as text. A bare string
+    // would be recorded once, as a preset is by default: unrecorded, a resumed
+    // session takes the owner's newer text too.
+    systemPrompt: o.system !== undefined ? { type: 'custom', prompt: o.system, snapshot: false }
+      : { type: 'preset', preset: 'claude_code', snapshot: false, ...(o.append ? { append: o.append } : {}) },
     tools: { type: 'preset', preset: 'claude_code' },
     mcpServers,
     strictMcpConfig: true,

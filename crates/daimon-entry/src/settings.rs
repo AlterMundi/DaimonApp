@@ -8,23 +8,34 @@
 //! (`--option model=...`, `--option effort=...`, after the configured
 //! ones, so they win) when its worker starts: a change asks for the worker
 //! to be restarted once the conversation is at rest
-//! ([`daimon_core::Core::restart_worker_at_rest`]), and the next turn runs
-//! with it, in the same native session.
+//! ([`daimon_core::Core::restart_at_rest`]), and the next turn runs
+//! with it, in the same native session. They are kept for each harness: one
+//! chosen on a harness is never given to another the conversation moves to.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use daimon_core::model::ReturnAddress;
 use serde::{Deserialize, Serialize};
 
-/// What was chosen.
+/// The model and the effort chosen for one harness.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Chosen {
+pub(crate) struct Choice {
     /// The model of the next turns; none: the configured one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The reasoning effort of the next turns; none: the configured one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+}
+
+/// What was chosen.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Chosen {
+    /// The model and the effort, by the harness they were chosen for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub harnesses: BTreeMap<String, Choice>,
     /// The topic's name since the last rename Telegram took.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -47,9 +58,8 @@ pub(crate) struct Rename {
     pub key: String,
     /// The new name.
     pub name: String,
-    /// The command's message, which the answer replies to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
+    /// Where it was asked, and so answered.
+    pub reply: ReturnAddress,
     /// The writer claimed it and the Bot API call was (perhaps) made: never
     /// made again by itself. One claimed and never answered (a restart in
     /// between) is uncertain, whatever the recorded name says (#1846).
@@ -69,11 +79,11 @@ pub(crate) struct Rename {
 
 impl Rename {
     /// A rename the person asked, not yet claimed by the writer.
-    pub fn new(key: String, name: String, message: Option<String>) -> Self {
+    pub fn new(key: String, name: String, reply: ReturnAddress) -> Self {
         Self {
             key,
             name,
-            message,
+            reply,
             posting: false,
             outcome: None,
             told: false,
@@ -94,7 +104,7 @@ pub(crate) enum Outcome {
     Uncertain,
 }
 
-impl Chosen {
+impl Choice {
     /// The adapter options of a worker started now.
     pub fn options(&self) -> Vec<String> {
         let mut v = Vec::new();
@@ -108,7 +118,15 @@ impl Chosen {
     }
 }
 
+impl Chosen {
+    /// What was chosen for this harness.
+    pub fn of(&self, harness: &str) -> Choice {
+        self.harnesses.get(harness).cloned().unwrap_or_default()
+    }
+}
+
 /// The settings of this entry, shared by its threads.
+#[derive(Default)]
 pub(crate) struct Settings {
     path: PathBuf,
     chosen: Mutex<Chosen>,
@@ -162,17 +180,19 @@ mod tests {
     fn what_is_chosen_survives_a_restart_and_becomes_options() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
         let s = Settings::open(dir.path()).unwrap_or_else(|e| panic!("{e}"));
-        assert!(s.get().options().is_empty());
+        assert!(s.get().of("h").options().is_empty());
         s.update(|c| {
-            c.model = Some("m-large".into());
-            c.effort = Some("high".into());
+            let choice = c.harnesses.entry("h".into()).or_default();
+            choice.model = Some("m-large".into());
+            choice.effort = Some("high".into());
         })
         .unwrap_or_else(|e| panic!("{e}"));
         let again = Settings::open(dir.path()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
-            again.get().options(),
+            again.get().of("h").options(),
             ["--option", "model=m-large", "--option", "effort=high"]
         );
+        assert!(again.get().of("other").options().is_empty());
         std::fs::write(dir.path().join("settings.json"), "{").unwrap_or_else(|e| panic!("{e}"));
         assert!(Settings::open(dir.path()).is_err(), "a broken file is read");
     }

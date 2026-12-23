@@ -10,7 +10,7 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use rustix::process::{Pid, Signal, kill_process};
+use daimon_core::process::ProcessId;
 use serde_json::{Value, json};
 
 /// How long a server may outlive its harness's side.
@@ -131,7 +131,7 @@ fn serve(server: &mut Command, tools: &[String], hidden: &[&str]) -> std::io::Re
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let pid = Pid::from_child(&child);
+    let server = ProcessId::of_child(&child)?;
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(std::io::Error::other("no pipes"));
     };
@@ -142,7 +142,7 @@ fn serve(server: &mut Command, tools: &[String], hidden: &[&str]) -> std::io::Re
         requests(stdin, &allowed, &asking);
         // This process ends with the server: still here, it did not stop.
         std::thread::sleep(GRACE);
-        let _ = kill_process(pid, Signal::KILL);
+        let _ = server.map(|server| server.kill());
     });
     for line in BufReader::new(stdout).split(b'\n') {
         let Ok(mut message) = serde_json::from_slice::<Value>(&line?) else {

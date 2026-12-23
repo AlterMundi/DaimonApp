@@ -13,7 +13,7 @@ use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
     DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
     Obligation, ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState,
-    Shown, Surface, SurfaceEnvelope, Turn, TurnKind, TurnResult, TurnState, WakeClass,
+    Shown, Surface, SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// An original as a transport hands it to the core.
@@ -175,6 +175,7 @@ impl Core {
             declined_by: Vec::new(),
             dedup: incoming.dedup,
             envelope: incoming.envelope,
+            commission: None,
         };
         self.put_original(original);
         self.emit(EventKind::OriginalReceived {
@@ -218,6 +219,7 @@ impl Core {
     pub(crate) fn pump(&mut self) {
         let ids: Vec<ConversationId> = self.state.conversations.keys().cloned().collect();
         for id in ids {
+            self.halt(&id);
             self.confirm_stop(&id);
             self.pump_conversation(&id);
         }
@@ -231,6 +233,7 @@ impl Core {
         let conv = self.state.conversations.get(id);
         self.live_turn_of(id).is_some()
             || self.checks_out(id)
+            || self.halting(id).is_some()
             || conv.and_then(|c| c.session.as_ref()).is_some_and(|sid| {
                 self.left.contains(sid)
                     || self.links.get(sid).is_some_and(|l| l.leaving().is_some())
@@ -238,70 +241,9 @@ impl Core {
             })
     }
 
-    /// Its native session works outside any turn, as its open worker says
-    /// (`AdapterEvent::Background::outside`, #1846 r3): no turn of the core
-    /// runs, and still something does. A worker that is gone runs nothing.
-    pub(crate) fn native_runs(&self, id: &ConversationId) -> bool {
-        let sid = self
-            .state
-            .conversations
-            .get(id)
-            .and_then(|c| c.session.as_ref());
-        sid.and_then(|s| self.links.get(s)).is_some_and(|l| {
-            l.opened
-                && l.ending.is_none()
-                && (l.outside || l.background.as_ref().is_some_and(|t| !t.is_empty()))
-        })
-    }
-
-    /// A confirmed Stop, for as long as it lasts, beside native work that
-    /// was reported after it (the session working outside any turn, or a
-    /// task listed): there is no turn to interrupt, so its worker is ended,
-    /// once, the person is told, and a Resume waits for that end (#1846 r4).
-    /// Before confirmation such work is waited for instead (`confirm_stop`).
-    pub(crate) fn stop_native_work(&mut self, sid: &SessionId) {
-        let Some(conv) = self.state.sessions.get(sid).map(|s| s.conversation.clone()) else {
-            return;
-        };
-        let Some(stop) = self
-            .state
-            .conversations
-            .get(&conv)
-            .filter(|c| c.session.as_ref() == Some(sid))
-            .and_then(|c| c.stop.clone())
-        else {
-            return;
-        };
-        if stop.confirmed_at.is_none()
-            || self.live_turn_of(&conv).is_some()
-            || !self.native_runs(&conv)
-        {
-            return;
-        }
-        self.end_worker(sid);
-        self.notice_home(
-            &conv,
-            Vec::new(),
-            "The harness worked again after the stop (its own background work); its worker has been asked to end. Resume waits until it has.".into(),
-        );
-    }
-
-    /// A stopped conversation whose worker was asked to end for native work
-    /// and has not been seen to end, or that still works (#1846 r4).
-    pub(crate) fn native_unsettled(&self, id: &ConversationId) -> bool {
-        let sid = self
-            .state
-            .conversations
-            .get(id)
-            .and_then(|c| c.session.as_ref());
-        self.native_runs(id)
-            || sid
-                .and_then(|s| self.links.get(s))
-                .is_some_and(|l| l.leaving().is_some())
-    }
-
     /// What [`Core::may_run`] waits for, in words for a person.
-    pub(crate) fn waits_for(&self, id: &ConversationId) -> String {
+    #[must_use]
+    pub fn waits_for(&self, id: &ConversationId) -> String {
         let conv = self.state.conversations.get(id);
         let sid = conv.and_then(|c| c.session.as_ref());
         let harness = conv.and_then(|c| c.harness.as_ref());
@@ -321,13 +263,19 @@ impl Core {
             "the current turn was asked to stop and it has not ended".into()
         } else if self.checks_out(id) {
             "a check for its goal's wait is still running".into()
+        } else if let Some((_, halt)) = self.halting(id) {
+            let own = halt.runs.clone();
+            own.unwrap_or(format!(
+                "the {harness} worker has not said yet that no turn runs"
+            ))
         } else {
             "the last turn has not said whether it took a message".into()
         }
     }
 
     /// A requested stop is confirmed once nothing of the conversation can
-    /// still run. Only then is the human told it stopped.
+    /// still run. Only then is the human told it stopped. It holds only while
+    /// that does: with a new worker, or work seen, it is to be confirmed anew.
     fn confirm_stop(&mut self, id: &ConversationId) {
         let Some(mut conv) = self.state.conversations.get(id).cloned() else {
             return;
@@ -335,32 +283,34 @@ impl Core {
         let Some(stop) = conv.stop.as_mut() else {
             return;
         };
-        if stop.confirmed_at.is_some() || self.may_run(id) {
+        let rests = !self.may_run(id);
+        if stop.confirmed_at.is_some() == rests {
             return;
         }
-        // The harness's own background work (a listed task, the session
-        // working outside any turn, or the report it may still bring back)
-        // is not cut by a Stop: what it finds is kept and shown after a
-        // Resume. The stop is confirmed once it has ended, or the worker is
-        // gone (#1846 r3, r4).
-        if conv
-            .session
-            .as_ref()
-            .is_some_and(|sid| self.background_due(sid).is_some())
-        {
-            return;
-        }
-        stop.confirmed_at = Some(self.now);
+        let again = stop.said;
+        let resume = stop.resume.take_if(|_| rests);
+        stop.said |= !rests;
+        stop.confirmed_at = rests.then_some(self.now);
         self.put_conversation(conv);
         self.emit(EventKind::StopChanged {
             conversation: id.clone(),
             stopped: true,
         });
-        self.notice_home(
-            id,
-            Vec::new(),
-            "Stopped. Nothing more runs in this conversation until you resume it.".into(),
-        );
+        if !rests {
+            return; // Nothing the human does not know.
+        }
+        if !again || self.found.contains_key(id) {
+            let mut text = self.stopped_text(id);
+            if resume.is_some() {
+                text.push_str(" I resume it now, as you asked.");
+            }
+            self.notice_home(id, Vec::new(), text);
+        }
+        if let Some(by) = resume
+            && self.resume_as(self.now, id, by).is_ok()
+        {
+            self.halt(id); // let go of before it is given anything
+        }
     }
 
     /// This running turn declined a steer of it.
@@ -387,21 +337,8 @@ impl Core {
         // A worker that is being ended takes nothing more: what it ran may go
         // on until it is gone, also where nobody asked for a stop (a deadline).
         // So may a steer that has no answer yet.
-        if self
-            .links
-            .get(&sid)
-            .is_some_and(|l| l.end_after_hold && l.leaving().is_none())
-        {
-            if self.background_due(&sid).is_none() {
-                if let Some(l) = self.links.get_mut(&sid) {
-                    l.end_after_hold = false;
-                }
-                self.end_worker(&sid);
-            }
-            return;
-        }
         let link = self.link(&sid);
-        let busy = link.leaving().is_some() || link.steers_due.is_some();
+        let busy = link.leaving().is_some() || link.steers_since.is_some();
         if session.state != SessionState::Open || !link.opened || busy {
             return;
         }
@@ -412,27 +349,12 @@ impl Core {
             }
             return;
         }
-        // A worker asked to restart at rest goes before the next turn, which
-        // waits for the next worker meanwhile: it runs with what the person
-        // chose (#1846). Nothing the harness still runs or owes in the
-        // background is cut for it.
-        if self.links.get(&sid).is_some_and(|l| l.restart_at_rest) {
-            if self.restart_waits(id, &sid).is_none() {
-                if let Some(l) = self.links.get_mut(&sid) {
-                    l.restart_at_rest = false;
-                }
-                self.end_worker(&sid);
-            } else if conv.stop.is_some() {
-                self.resume.remove(id);
-            }
-            return;
-        }
         if conv.stop.is_some() {
             // A stop ends the goal's loop too: a resume waits for no one.
             self.resume.remove(id);
             return;
         }
-        if self.held(&conv.id, &sid) {
+        if self.held(&conv.id, &sid) || self.restart_due(id, &sid) {
             return;
         }
         if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
@@ -597,8 +519,60 @@ impl Core {
             .collect()
     }
 
+    /// The one decision of whether an original carries the paired human's
+    /// authority: a person's original that is not an unnamed member of the
+    /// tribe (a Tribu mention, also one an earlier release kept under the
+    /// paired human's identifier) and, where the owner described the paired
+    /// human, whose identifier on its client is theirs. Every consumer of
+    /// that authority asks this: the turn's authority to consult, a
+    /// consultation's link back to its human original (also one opened by an
+    /// earlier release), the corrections a return carries, and the decisions
+    /// the record after a compaction keeps.
+    pub(crate) fn human_authority(&self, o: &Original) -> bool {
+        let Author::Human { id } = &o.author else {
+            return false;
+        };
+        if o.tribe_member() {
+            return false;
+        }
+        self.config
+            .adapter
+            .base_context
+            .as_ref()
+            .and_then(|b| b.human.as_ref())
+            .is_none_or(|h| h.resolve(o.surface.client(), id.as_str()).paired)
+    }
+
+    /// Who wrote a person's original, where the owner described the paired
+    /// human: the client, its identifier, and the name only where that
+    /// identifier is the paired human's.
+    pub(crate) fn speaker(&self, o: &Original) -> Option<Box<crate::contract::Speaker>> {
+        let Author::Human { id } = &o.author else {
+            return None;
+        };
+        let evidence = o.envelope.as_ref().and_then(|e| e.author);
+        // A member of the tribe, unnamed: never resolved against the paired
+        // human, whatever identifier an earlier entry wrote, nor left to the
+        // author label.
+        if o.tribe_member() {
+            return Some(Box::new(crate::contract::Speaker {
+                client: o.surface.client().into(),
+                identifier: String::new(),
+                paired: false,
+                member: true,
+                evidence: None,
+                name: None,
+            }));
+        }
+        let human = self.config.adapter.base_context.as_ref()?.human.as_ref()?;
+        let mut speaker = human.resolve(o.surface.client(), id.as_str());
+        // Carried only where the door said so: absence is never evidence.
+        speaker.evidence = evidence;
+        Some(speaker)
+    }
+
     pub(crate) fn input_for(o: &Original, attempt: &AttemptId) -> TurnInput {
-        let author = match &o.author {
+        let author = match &o.effective_author() {
             Author::Human { id } => format!("human:{id}"),
             Author::Module { name } => format!("module:{name}"),
             Author::Conversation { id } => format!("conversation:{id}"),
@@ -625,10 +599,17 @@ impl Core {
             attempt: attempt.clone(),
             author,
             place: Some(format!(
-                "{:?} {} {:?}",
-                o.return_address.surface, o.return_address.conversation, o.audience
+                "{} conversation {}, read by {}",
+                o.return_address.surface.client(),
+                o.return_address.conversation,
+                match &o.audience {
+                    Audience::Everyone => "everyone there".to_string(),
+                    Audience::Human { id } => format!("human:{id} only"),
+                    Audience::Conversation { id } => format!("conversation {id} only"),
+                }
             )),
             surface: matches!(o.author, Author::Human { .. }).then_some(o.surface),
+            speaker: None,
             kind: o.kind.clone(),
             text: o.text.clone(),
             // One the surface kept for the session to open by its path, which
@@ -672,9 +653,13 @@ impl Core {
                 evidence: Vec::new(),
             });
             let mut input = Self::input_for(&o, &aid);
+            input.speaker = self.speaker(&o);
             let at = o.receipts.reception;
             if o.author.is_human() && rested.iter().any(|(from, to)| *from <= at && at <= *to) {
                 input.text = during_turn(&input.text);
+            }
+            if let Some(note) = self.commission_note(&o) {
+                input.text.push_str(&note);
             }
             inputs.push(input);
             o.attempts.push(aid);
@@ -693,6 +678,7 @@ impl Core {
             state: TurnState::Preparing,
             started_at: self.now,
             deadline: self.now.plus(self.config.prepare_deadline_ms),
+            clock: TurnClock::at(self.listened),
             interrupt_requested: None,
             rest_requested: None,
             progress: Vec::new(),
@@ -844,7 +830,11 @@ impl Core {
                     kind: EvidenceKind::Exposed,
                 }],
             });
-            let input = Self::input_for(&o, &aid);
+            let mut input = Self::input_for(&o, &aid);
+            input.speaker = self.speaker(&o);
+            if let Some(note) = self.commission_note(&o) {
+                input.text.push_str(&note);
+            }
             o.attempts.push(aid);
             let oid = o.id.clone();
             self.put_original(o);
@@ -987,7 +977,8 @@ impl Core {
 
     /// The address a conversation's own notices and continuations go to: the
     /// surface of its latest human original, in admission order.
-    pub(crate) fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
+    #[must_use]
+    pub fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
         self.state
             .originals
             .values()
@@ -1024,13 +1015,33 @@ impl Core {
     /// about, so that a handover waits for it (it may cover no original).
     /// About given originals, it is for their audience (one per turn), so a
     /// private one stays private. An item between conversations has no human
-    /// audience of its own.
+    /// audience of its own. One longer than a message of its surface holds is
+    /// written as ordered parts, as a turn's text is: it is always deliverable.
+    #[allow(clippy::needless_pass_by_value)] // each caller hands over what it made for it
     pub(crate) fn notice(
         &mut self,
         conversation: Option<&ConversationId>,
         address: ReturnAddress,
         covers: Vec<OriginalId>,
         text: String,
+    ) {
+        let texts = match address.surface.text_limit() {
+            Some(limit) => crate::segment::segments(&text, limit),
+            None => vec![text],
+        };
+        let parts = u32::try_from(texts.len()).unwrap_or(u32::MAX);
+        for (part, text) in (0..).zip(texts) {
+            self.notice_part(conversation, &address, &covers, text, (part, parts));
+        }
+    }
+
+    fn notice_part(
+        &mut self,
+        conversation: Option<&ConversationId>,
+        address: &ReturnAddress,
+        covers: &[OriginalId],
+        text: String,
+        (part, parts): (u32, u32),
     ) {
         let id = crate::ids::DeliveryId::new(self.next_id("d"));
         let internal = address.surface == Surface::Internal;
@@ -1044,11 +1055,11 @@ impl Core {
             id: id.clone(),
             conversation: conversation.cloned(),
             turn: None,
-            covers,
-            destination: address,
+            covers: covers.to_vec(),
+            destination: address.clone(),
             audience,
-            part: 0,
-            parts: 1,
+            part,
+            parts,
             kind: DeliveryKind::Notice,
             text,
             file: None,
@@ -1067,6 +1078,8 @@ impl Core {
         self.emit(EventKind::Delivery {
             delivery: id,
             state: "pending".into(),
+            by: None,
+            reason: None,
         });
     }
 

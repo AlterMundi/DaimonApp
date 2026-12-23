@@ -258,9 +258,9 @@ starts without it too.
 
 From that start a new consultation is refused, whatever the store allowed
 before. One that was already open (only with `cross_engine` on) is not closed:
-at its deadline (`consultation_deadline_ms`) the conversation is told that it
-expired without an answer. An answer the old engine still gives comes before
-that as the result of a session request.
+from its deadline (`consultation_deadline_ms`) on, the conversation is told that
+it is still open, and it can close it (`report`). An answer the old engine
+still gives is its result.
 
 ## 5. Verify the requirements
 

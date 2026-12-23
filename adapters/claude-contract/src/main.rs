@@ -29,8 +29,8 @@ mod transcript;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use daimon_adapter_kit::{Backend, Kit, Offer, OpenReq, Picture, Server, Transport};
-use daimon_core::contract::{Capabilities, InterruptSupport, NativeGoal};
+use daimon_adapter_kit::{Args, Backend, Kit, Offer, OpenReq, Picture, Runs, Server, Transport};
+use daimon_core::contract::{BackgroundSupport, Capabilities, InterruptSupport, NativeGoal};
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::RefusalReason;
 use serde_json::json;
@@ -49,7 +49,11 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         acceptance_receipt: true,
         work_receipt: true,
         controller_tools: true,
+        halt: true,
         attachments: vec!["image/*".into(), "audio/*".into()],
+        // Claude lists its tasks, says how each ended and reopens its own
+        // session then.
+        background: Some(BackgroundSupport { wakes: true }),
         ..Capabilities::default()
     })
 }
@@ -151,8 +155,39 @@ pub fn flag_settings(kit: &Kit) -> Result<Option<serde_json::Value>, String> {
     }
 }
 
-/// The arguments for a new session.
-pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Result<Vec<String>, String> {
+/// Where the standing text goes: replacing Claude Code's system prompt
+/// (identity first) or appended to it. Nothing without one.
+pub fn system_args(args: &Args, version: &str, standing: &str) -> Result<Vec<String>, String> {
+    placed_args(args, version, standing).map(|(a, _)| a)
+}
+
+/// [`system_args`] with the placement chosen, for the receipt of the start
+/// that carries it.
+pub fn placed_args(
+    args: &Args,
+    version: &str,
+    standing: &str,
+) -> Result<(Vec<String>, daimon_adapter_kit::context::Placement), String> {
+    if standing.is_empty() {
+        return Ok((
+            Vec::new(),
+            daimon_adapter_kit::context::Placement::default(),
+        ));
+    }
+    let placed = daimon_adapter_kit::context::placement(args, version, "claude", standing)?;
+    let a = match &placed.first {
+        Some(first) => vec!["--system-prompt".into(), first.clone()],
+        None => vec!["--append-system-prompt".into(), standing.into()],
+    };
+    Ok((a, placed))
+}
+
+/// The arguments for a new session, with where they put the standing text.
+pub fn common_args(
+    kit: &Kit,
+    req: &OpenReq,
+    native: &str,
+) -> Result<(Vec<String>, daimon_adapter_kit::context::Placement), String> {
     let mut a = vec![
         "--session-id".to_string(),
         native.to_string(),
@@ -167,10 +202,13 @@ pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Result<Vec<String>
             .unwrap_or("bypassPermissions")
             .into(),
     ];
-    if !req.identity.is_empty() {
-        a.push("--append-system-prompt".into());
-        a.push(req.identity.clone());
-    }
+    // Identity first (kit `context`): the standing text replaces Claude
+    // Code's own system prompt ("You are Claude Code..."), followed by the
+    // reviewed appendix of the version and the operating guidance. Without
+    // an appendix it is appended to that prompt, as before. Given at every
+    // start of the process, a resumed session's too.
+    let (system, placed) = placed_args(&kit.args, &kit.version, &req.identity)?;
+    a.extend(system);
     if let Some(m) = kit.args.option("model") {
         a.push("--model".into());
         a.push(m.into());
@@ -185,7 +223,7 @@ pub fn common_args(kit: &Kit, req: &OpenReq, native: &str) -> Result<Vec<String>
         a.push("--settings".into());
         a.push(settings.to_string());
     }
-    Ok(a)
+    Ok((a, placed))
 }
 
 #[derive(Default)]
@@ -271,6 +309,12 @@ impl Backend for Claude {
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
         self.0.relocate(kit, workspace)
     }
+    fn transcript(&self, _kit: &Kit) -> Option<String> {
+        self.0.transcript()
+    }
+    fn runs(&mut self, _kit: &mut Kit) -> Runs {
+        self.0.runs()
+    }
     fn shutdown(&mut self, _kit: &mut Kit) {
         self.0.shutdown();
     }
@@ -304,6 +348,71 @@ mod tests {
         assert!(
             b.check_options(&daimon_adapter_kit::Args::default())
                 .is_ok()
+        );
+    }
+
+    fn standing() -> String {
+        let base = daimon_core::contract::BaseContext {
+            engine: "the new core: daimon-entry".into(),
+            conversation_name: Some("Rewrite".into()),
+            dmk_writer: None,
+            ..Default::default()
+        };
+        let facts = daimon_adapter_kit::context::Facts {
+            harness: "claude",
+            profile: "agent-sdk",
+            version: "2.1.346 (Claude Code)",
+            model: Some("claude-opus-5-5"),
+            conversation: "160773344:483421",
+            workspace: "/w",
+            ..Default::default()
+        };
+        let block = daimon_adapter_kit::context::block(&base, &facts);
+        daimon_adapter_kit::driver::compose_standing(
+            "I am CompAII.\n\nOrientation.",
+            Some(&block),
+            None,
+        )
+    }
+
+    /// Identity first: the standing text (identity, orientation, the block
+    /// of this body) replaces Claude Code's prompt, then the appendix and the
+    /// operating guidance. The same arguments start a new session and a
+    /// resumed one (`transcript::resume` only renames the session flag).
+    #[test]
+    fn the_standing_text_replaces_claude_codes_prompt() {
+        let text = standing();
+        let a = system_args(&Args::default(), "2.1.346 (Claude Code)", &text)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(a[0], "--system-prompt");
+        assert!(a[1].starts_with("I am CompAII.\n\nOrientation.\n\n# This body\n"));
+        assert!(a[1].contains("Harness: claude (agent-sdk profile), version 2.1.346"));
+        assert!(a[1].contains("# Harness\n"), "the appendix");
+        assert!(a[1].ends_with(daimon_adapter_kit::context::CLAUDE_OPERATING_GUIDANCE));
+        assert!(!a[1].contains("You are Claude Code"));
+        let mut resumed = vec!["--session-id".to_string(), "s".into()];
+        resumed.extend(a.clone());
+        transcript::resume(&mut resumed);
+        assert_eq!(resumed[0], "--resume");
+        assert_eq!(resumed[2..], a[..]);
+        // Off, or with a version it cannot read: appended, as before.
+        let off = Args {
+            options: vec![("identity-first".into(), "off".into())],
+            ..Args::default()
+        };
+        let appended = ["--append-system-prompt".to_string(), text.clone()];
+        assert_eq!(
+            system_args(&off, "2.1.346", &text).unwrap_or_else(|e| panic!("{e}")),
+            appended
+        );
+        assert_eq!(
+            system_args(&Args::default(), "fixture-1", &text).unwrap_or_else(|e| panic!("{e}")),
+            appended
+        );
+        assert!(
+            system_args(&Args::default(), "2.1.346", "")
+                .unwrap_or_else(|e| panic!("{e}"))
+                .is_empty()
         );
     }
 

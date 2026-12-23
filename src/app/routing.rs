@@ -183,6 +183,14 @@ pub(super) fn profile(shared: &AppShared) -> Result<crate::interaction::Interact
             .context("Missing interaction profile")?,
     )
 }
+/// [`profile`] on the heap, for a function that reads it in many branches: its
+/// several kilobytes otherwise take room in that frame once per branch.
+#[inline(never)]
+pub(super) fn boxed_profile(
+    shared: &AppShared,
+) -> Result<Box<crate::interaction::InteractionConfig>> {
+    profile(shared).map(Box::new)
+}
 
 pub(super) fn enrolled(shared: &AppShared, key: SessionKey) -> bool {
     profile(shared).is_ok_and(|c| c.chat_id == key.chat_id && c.target(key.thread_id).is_some())
@@ -815,7 +823,7 @@ pub(super) fn notice_context_unavailable(
     );
 }
 
-fn human_spanish(shared: &AppShared) -> bool {
+pub(super) fn human_spanish(shared: &AppShared) -> bool {
     matches!(
         shared.config.telegram.human_request_language,
         crate::config::HumanRequestLanguage::Es
@@ -862,11 +870,29 @@ pub(super) fn is_native_session_unavailable(reason: &str) -> bool {
 /// writing it: no account had room, or the console was busy or waiting.
 pub(super) fn held_original_notice(reason: &str, spanish: bool) -> Option<&'static str> {
     let (es, en) = match reason {
-        "claude_pinned_subscription_scope_unavailable"
-        | "claude_pinned_subscription_unavailable"
-        | "claude_subscription_pool_unavailable" => (
+        "claude_pinned_subscription_scope_unavailable" => (
+            "Recibí tu mensaje y quedó guardado. Esta conversación tiene que pasar a otra cuenta de Claude, pero no se pudo probar que su sesión siga completa allí, así que no se movió y la sesión se conserva. Lo entrego cuando el traslado quede probado o su cuenta actual pueda atenderla; puede hacer falta un ajuste del operador. No hace falta que lo reenvíes. Si prefieres seguir ya, /new empieza una conversación nueva en este tema.",
+            "Your message is saved. This conversation has to move to another Claude account, but its session could not be proven to continue intact there, so it was not moved and the session is kept. It will be delivered once the move is proven or its current account can serve it; this may need an operator fix. There is no need to resend it. To continue now instead, /new starts a fresh conversation in this topic.",
+        ),
+        "claude_pinned_subscription_unavailable" | "claude_subscription_pool_unavailable" => (
             "Recibí tu mensaje y quedó guardado. Ahora no hay una cuenta de Claude con capacidad para esta conversación; lo entrego apenas haya una. No hace falta que lo reenvíes.",
             "Your message is saved. No Claude account has room for this conversation right now; it will be delivered as soon as one does. There is no need to resend it.",
+        ),
+        "claude_owner_subscription_unavailable" => (
+            "Recibí tu mensaje y quedó guardado. Esta conversación solo puede seguir en la cuenta de Claude que la empezó, y esa cuenta ahora no tiene capacidad; lo entrego apenas la tenga, sin pasarla a otra cuenta. Si Claude dio la hora de reinicio de su límite, se intenta entonces; si no la dio, se vuelve a comprobar dentro de una hora, y esa comprobación no garantiza que ya tenga capacidad. No hace falta que lo reenvíes. Si prefieres seguir ya, /new empieza una conversación nueva en este tema.",
+            "Your message is saved. This conversation can only continue on the Claude account that started it, and that account has no room right now; it will be delivered as soon as it does, without moving to another account. If Claude gave a reset time for its limit, it is tried then; if not, it is checked again within the hour, and that check does not guarantee the account has room by then. There is no need to resend it. To continue now instead, /new starts a fresh conversation in this topic.",
+        ),
+        "claude_owner_move_unavailable" => (
+            "Recibí tu mensaje y quedó guardado. Esta conversación solo puede seguir en la cuenta de Claude que la empezó, y ahora no se permite pasarla a esa cuenta (el cambio automático de cuenta está apagado o este turno no puede moverla); no la ejecuto en otra cuenta. Lo entrego cuando se pueda mover; si el cambio automático está apagado, hace falta que el operador lo encienda. No hace falta que lo reenvíes. Si prefieres seguir ya, /new empieza una conversación nueva en este tema.",
+            "Your message is saved. This conversation can only continue on the Claude account that started it, and moving it there is not allowed right now (account failover is off, or this turn cannot move it); it is not run on another account. It will be delivered once it can move; if failover is off, an operator has to turn it on. There is no need to resend it. To continue now instead, /new starts a fresh conversation in this topic.",
+        ),
+        "claude_continuation_history_unverified" => (
+            "Recibí tu mensaje y quedó guardado. No se pudo comprobar que la historia de la sesión de esta conversación esté completa en su cuenta de Claude, así que no se ejecutó ni se movió, y la sesión se conserva. Hace falta revisarla (operador). No hace falta que lo reenvíes. Si prefieres seguir ya, /new empieza una conversación nueva en este tema.",
+            "Your message is saved. This conversation's session history could not be verified complete on its Claude account, so it was neither run nor moved, and the session is kept. It needs an operator to look at it. There is no need to resend it. To continue now instead, /new starts a fresh conversation in this topic.",
+        ),
+        "console_stop_unconfirmed" => (
+            "Recibí tu mensaje y quedó guardado. Para pasar esta conversación a otra cuenta de Claude o a otra carpeta, su consola anterior tenía que terminar, y no se pudo comprobar que terminó; no se movió nada y la sesión sigue donde estaba. Se vuelve a intentar en cada nueva entrega automática del mensaje. Si esa consola no termina nunca, esto no avanza solo: un operador tiene que detenerla, o /new empieza una conversación nueva en este tema. No hace falta que lo reenvíes.",
+            "Your message is saved. To move this conversation to another Claude account or directory, its previous console had to end, and its end could not be proven; nothing moved and the session stays where it was. It is tried again at each automatic redelivery of the message. If that console never ends, this does not move on by itself: an operator has to stop it, or /new starts a fresh conversation in this topic. There is no need to resend it.",
         ),
         "claude_resume_scope_unproved" => (
             "Recibí tu mensaje y quedó guardado. La configuración actual no permite retomar la sesión de esta conversación; hace falta un ajuste del operador y la sesión se conserva. Lo entrego apenas se corrija. No hace falta que lo reenvíes.",
@@ -1727,10 +1753,13 @@ pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str)
         app.shared
             .store
             .voice_validate(Some(update), cfg.entry(), human)?;
-        let requested = if let Some(requested) = super::voice::interrupt_snapshot(target) {
+        let requested = if let Some(captured) = super::voice::captured_stop(target) {
             // Voice selected the execution present when the clip entered. It must
-            // never withdraw dependencies or cancel work begun during ASR.
-            requested
+            // never withdraw dependencies, nor cancel or mark work begun during ASR.
+            if let Some(stop) = &captured {
+                stop.order(|turn| app.shared.store.mark_person_stopped(turn));
+            }
+            captured.is_some()
         } else {
             app.interrupt_session(target).await
         };
@@ -1954,7 +1983,10 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
         .map(|value| value.rendered())
         .unwrap_or_default();
     let media_context = format!("{visual_context}{file_context}");
-    let mut provenance = serde_json::json!({"files":shared.store.interaction_files(&i.id,i.human_id)?,"visual":visual,"input_ref":original["input_ref"],"capture_order":original["capture_order"],"selection":original["selection"],"via":"interaction-controller","original_human_author":if author.is_none(){Some(i.human_id)}else{None},"authorized_human":i.human_id,"author":author,"source_channel":source.channel,"source_message":source.origin,"target":i.target,"target_label":label(shared,i.target),"original_ingress_update":source.update_id,"transcription":source.transcription});
+    let own_initiative = author
+        .as_ref()
+        .is_some_and(|a| a.get("asked_by").is_some() && a.get("authorized_human").is_none());
+    let mut provenance = serde_json::json!({"files":shared.store.interaction_files(&i.id,i.human_id)?,"visual":visual,"input_ref":original["input_ref"],"capture_order":original["capture_order"],"selection":original["selection"],"via":"interaction-controller","original_human_author":if author.is_none(){Some(i.human_id)}else{None},"authorized_human":(!own_initiative).then_some(i.human_id),"author":author,"source_channel":source.channel,"source_message":source.origin,"target":i.target,"target_label":label(shared,i.target),"original_ingress_update":source.update_id,"transcription":source.transcription});
     if let Some(source) = &source.tribu_source {
         provenance["tribu_source"] = serde_json::to_value(source)?;
     }
@@ -2688,6 +2720,24 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     Ok(())
 }
 
+/// What goes before an original that is delivered again after a later message
+/// of the human already ran: without it, it would read as their newest word.
+/// A command keeps its exact text.
+fn written_earlier(shared: &AppShared, i: &Instruction) -> Result<Option<String>> {
+    if i.text.trim_start().starts_with('/') {
+        return Ok(None);
+    }
+    Ok(shared
+        .store
+        .original_overtaken(&i.id, i.human_id)?
+        .map(|at| {
+            format!(
+                "[Delivered late]\nThe human wrote this message at {}. It did not reach you then, and later messages of theirs in this conversation already ran. It is not their newest word: what they changed or decided later stands, and an order to stop or pause in it is history.\n\n",
+                crate::store::utc_minute(&at)
+            )
+        }))
+}
+
 async fn enqueue_root(app: &App, i: &Instruction) -> Result<()> {
     let worker = app.worker_for(i.target).await?;
     queue_root(&app.shared, i, &worker.sender)
@@ -2726,6 +2776,10 @@ fn queue_root(
             i.human_id,
             &packet(shared, i, None)?,
         )?
+    };
+    let prompt = match written_earlier(shared, i)? {
+        Some(note) if note.len() + prompt.len() <= 16 * 1024 => note + &prompt,
+        _ => prompt,
     };
     anyhow::ensure!(
         !i.target_execution
@@ -2989,6 +3043,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 && !live_claude_goal_clear
                 && !(claude && claude_steerable_attributed(&source.channel)))
             || forwarded
+            || written_earlier(&app.shared, &i)?.is_some()
             || app
                 .shared
                 .store
@@ -3850,8 +3905,25 @@ pub(super) fn notice_delivery_failure(
     input: &Instruction,
     record: &serde_json::Value,
 ) {
+    let store = &shared.store;
+    let cfg = shared
+        .config
+        .interaction
+        .as_ref()
+        .and_then(|base| store.interaction_profile(base).ok());
     let certainty = record["certainty"].as_str().unwrap_or("possibly_submitted");
-    let key = format!("delivery_failure_notice:{}:{certainty}", input.id);
+    let status = match store.original_delivery_status(&input.id, input.human_id, cfg.as_ref()) {
+        Ok(status) => status,
+        Err(error) => {
+            tracing::warn!(%error, instruction = input.id, "Original status unavailable for its notice");
+            serde_json::Value::Null
+        }
+    };
+    let kind = crate::interaction::delivery_failure::notice_kind(
+        status["next_action"].as_str().unwrap_or_default(),
+        certainty,
+    );
+    let key = format!("delivery_failure_notice:{}:{kind}", input.id);
     if !shared
         .store
         .claim_bot_state(&key, "\"noticed\"")
@@ -3863,17 +3935,15 @@ pub(super) fn notice_delivery_failure(
         shared.config.telegram.human_request_language,
         crate::config::HumanRequestLanguage::Es
     );
-    let redelivers = shared
-        .config
-        .interaction
-        .as_ref()
-        .is_some_and(|cfg| cfg.original_delivery.enabled);
     let text = crate::interaction::delivery_failure::human_text(
         spanish,
         &label(&shared, input.target),
-        certainty,
+        kind,
         record["cause"].as_str(),
-        redelivers,
+        input
+            .subscription_limit
+            .as_ref()
+            .and_then(|limit| limit.resets_at),
     );
     notice_when(
         shared,
@@ -4242,6 +4312,10 @@ mod held_original_notice_tests {
             "claude_pinned_subscription_scope_unavailable",
             "claude_pinned_subscription_unavailable",
             "claude_subscription_pool_unavailable",
+            "claude_owner_subscription_unavailable",
+            "claude_owner_move_unavailable",
+            "console_stop_unconfirmed",
+            "claude_continuation_history_unverified",
             "claude_resume_scope_unproved",
             "console_quota_menu",
             "console_writer_busy",

@@ -34,11 +34,15 @@
 
 use std::path::{Path, PathBuf};
 
-use daimon_continuity_bridge::{Target, old_to_core, read_m1, write_carried_files};
+use daimon_continuity_bridge::{
+    Target, closing_message, no_goal_left, old_to_core, read_m1, write_carried_files,
+};
 use daimon_core::Core;
 use daimon_core::engine::ConversationBundle;
+use daimon_core::ids::DeliveryId;
 use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_core::model::Embodiment;
+use daimon_core::model::{Audience, Delivery, DeliveryKind, DeliveryState, ReturnAddress, Surface};
 use daimon_engine_flag::{ConversationKey, Engine, FlagError, Handover, Step};
 use serde::Deserialize;
 
@@ -51,6 +55,25 @@ pub(crate) struct HandoverConfig {
     /// The old engine's continuity bundle (M1, gzip JSON) exported at R2
     /// step 5 for the handover in progress (`telecodex continuity export`).
     pub bundle: PathBuf,
+    /// A continuity seed the operator prepared for the conversation's new
+    /// native session (who and what the conversation is for, the human's
+    /// decisions, open work, where the full history is). Read as a seed file
+    /// is (absolute, a regular file of this user, owner-only, UTF-8, at most
+    /// 4 MiB). It goes first in the seed of the session the translation opens,
+    /// before the bridge's own (the latest turns), so the first turn of the
+    /// moved conversation, also one the import carried queued, starts from
+    /// it. Without it the bridge's seed alone is given.
+    #[serde(default)]
+    pub seed_file: Option<PathBuf>,
+    /// Tell the human, once the move ends, what did not end well in the
+    /// old engine (`daimon_continuity_bridge::closing_message`): a notice
+    /// imported with the conversation, published by this core on Telegram
+    /// in the conversation's thread; its published receipt closes the move
+    /// (runbook). Sessions' and modules' requests are counted in it and the
+    /// list is offered; it is kept in `handover/ID.closed-from-sessions.txt`
+    /// (0600), which the seed names so the conversation can give it.
+    #[serde(default)]
+    pub closing_notice: bool,
 }
 
 /// How a held start ended.
@@ -98,6 +121,217 @@ fn bare(digest: &str) -> &str {
     digest.strip_prefix("sha256:").unwrap_or(digest)
 }
 
+/// The refusal of a move with a goal, with the steps out.
+fn goal_refusal(found: &[String]) -> String {
+    format!(
+        "not moved: {}. A conversation moves only without a goal, or with its goal cleared. Check the flag first \
+         (daimon-engine-flag STORE handover KEY): the held start aborts the handover itself when \
+         it can; if one is still in progress, abort it (daimon-engine-flag STORE abort ID REASON). \
+         Then keep the goal's text in the continuity seed, have it cleared on the old engine \
+         (/goal clear in the topic), read the native goal again with the harness adapter's own \
+         goal reader (which never writes \"no goal\" for a session it cannot read), export again with --native-goals FILE and begin a new handover",
+        found.join("; ")
+    )
+}
+
+/// No conversation with a goal is moved (Nicolás, 2026-12-22: "No mudemos
+/// sesiones con objetivos"): its goal is cleared first. Every source of the M1
+/// bundle is read, not only its summary: the contract's goal list (which
+/// must be there), the store's `gateway_goals` table, and the native goal
+/// of the effective native session, which must have been read and found
+/// none or cleared (`no_goal_left`, the rule of every gate). A native goal
+/// that was not read, or could not be read, is its own state and refuses: it
+/// is never taken as "no goal". A topic with no native session needs no
+/// native read.
+pub(crate) fn no_goal(m1: &serde_json::Value) -> Result<(), String> {
+    let Some(goals) = m1["contract"]["goals"].as_array() else {
+        return Err(goal_refusal(&[
+            "the bundle's contract has no goal list (contract.goals missing or not a list)".into(),
+        ]));
+    };
+    let effective = m1["contract"]["native"]["effective"]["session"].as_str();
+    // Read, and none left. A cleared goal counts only for the session that moves.
+    let none_left = |g: &serde_json::Value| {
+        let status = g["status"].as_str();
+        g["state"] == "observed"
+            && no_goal_left(status)
+            && (status == Some("none") || g["native_session"].as_str() == effective)
+    };
+    let mut found = Vec::new();
+    for g in goals {
+        match (
+            g["kind"].as_str(),
+            g["state"].as_str(),
+            g["status"].as_str(),
+        ) {
+            (Some("native"), ..) if none_left(g) => {}
+            (Some("native"), Some("observed"), status) => found.push(format!(
+                "a native goal ({}) of session {}",
+                status.unwrap_or("status not recorded"),
+                g["native_session"].as_str().unwrap_or("?")
+            )),
+            (Some("native"), state, _) => found.push(format!(
+                "the native goal of session {} was not read ({}: {})",
+                g["native_session"].as_str().unwrap_or("?"),
+                state.unwrap_or("no state"),
+                g["reason"].as_str().unwrap_or("no reason recorded")
+            )),
+            (kind, _, status) => found.push(format!(
+                "a {} goal ({})",
+                kind.unwrap_or("?"),
+                status.unwrap_or("status not recorded")
+            )),
+        }
+    }
+    let rows = &m1["tables"]["gateway_goals"]["rows"];
+    let table = rows.as_array().map_or(0, Vec::len);
+    if table > 0 {
+        found.push(format!("{table} row(s) in the store's gateway_goals table"));
+    }
+    if let Some(session) = effective {
+        let read = goals
+            .iter()
+            .any(|g| g["kind"] == "native" && g["native_session"] == session && none_left(g));
+        if !read && !found.iter().any(|f| f.contains(session)) {
+            found.push(format!(
+                "the native goal of the effective native session {session} has no reading of \"none\" or \"cleared\""
+            ));
+        }
+    }
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(goal_refusal(&found))
+    }
+}
+
+/// Only a conversation with nothing pending in the old store moves
+/// (`SabioFable`'s ruling on #1883): the engine that started the work
+/// finishes it, or the closing act closes it before the export. Pending is
+/// the old store's own: kept unsent, queued, held, or a turn still running.
+/// Uncertain and interrupted are history and move as such.
+pub(crate) fn no_pending(m1: &serde_json::Value) -> Result<(), String> {
+    let pending = daimon_continuity_bridge::pending(m1);
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let named: Vec<String> = pending
+        .iter()
+        .map(|p| {
+            format!(
+                "{} {} ({}, {})",
+                p["table"].as_str().unwrap_or("?"),
+                p["key"],
+                p["state"].as_str().unwrap_or("?"),
+                p["label"].as_str().unwrap_or("no author")
+            )
+        })
+        .collect();
+    Err(format!(
+        "not moved: {} item(s) still pending in the old store: {}. Check the flag first \
+         (daimon-engine-flag STORE handover KEY) and abort the handover if it is still in \
+         progress; then begin again and, once at rest with the writer recorded, close them with \
+         the closing act (scripts/continuity_close.py close, from daimon-continuity-bridge \
+         pending of a fresh export) before the base export",
+        pending.len(),
+        named.join("; ")
+    ))
+}
+
+/// Room for a part's number ("12/34" and a blank line).
+const PART_LABEL: usize = 24;
+
+/// The bundle with the closing notice: one notice on Telegram in the
+/// conversation's thread, pending until this core publishes it, under an id
+/// of the handover (imported once, verified with the rest). A text over the
+/// surface's limit is in ordered parts, as any answer is: the first under
+/// that id, the next ones under it with `-p000002`, `-p000003`... (a fixed width: parts
+/// are published in the order of their ids).
+pub(crate) fn with_closing_notice(
+    bundle: ConversationBundle,
+    conversation: &str,
+    handover: &str,
+    text: &str,
+) -> ConversationBundle {
+    let ConversationBundle {
+        conversation: id,
+        mut docs,
+        ..
+    } = bundle;
+    // Several parts carry their number: one sent again later can be placed.
+    let limit = Surface::Telegram.text_limit().unwrap_or(usize::MAX);
+    let mut texts = daimon_core::segment::segments(text, limit);
+    if texts.len() > 1 {
+        texts = daimon_core::segment::segments(text, limit - PART_LABEL);
+        let of = texts.len();
+        for (i, t) in texts.iter_mut().enumerate() {
+            *t = format!("{}/{of}\n\n{t}", i + 1);
+        }
+    }
+    let parts = u32::try_from(texts.len()).unwrap_or(u32::MAX);
+    let created_at = Timestamp::now();
+    for (part, text) in (0u32..).zip(texts) {
+        let first = format!("d-move-closing-{handover}");
+        let notice = Delivery {
+            id: DeliveryId::new(if part == 0 {
+                first
+            } else {
+                format!("{first}-p{:06}", part + 1)
+            }),
+            conversation: Some(id.clone()),
+            turn: None,
+            covers: Vec::new(),
+            destination: ReturnAddress {
+                surface: Surface::Telegram,
+                conversation: conversation.to_string(),
+                message: None,
+            },
+            audience: Audience::Everyone,
+            part,
+            parts,
+            kind: DeliveryKind::Notice,
+            text,
+            file: None,
+            state: DeliveryState::Pending,
+            created_at,
+            late: None,
+            said: None,
+        };
+        if let Ok(v) = serde_json::to_value(&notice) {
+            docs.entry("delivery".into())
+                .or_default()
+                .insert(notice.id.0.clone(), v);
+        }
+    }
+    ConversationBundle::new(id, docs)
+}
+
+/// No goal in what is actually imported (fresh or kept translation): any
+/// goal document of the conversation refuses, unless it was cleared.
+pub(crate) fn no_goal_imported(bundle: &ConversationBundle) -> Result<(), String> {
+    let found: Vec<String> = bundle
+        .docs
+        .get("goal")
+        .into_iter()
+        .flat_map(|goals| goals.values())
+        .filter(|g| {
+            !(g["objective"].as_str().is_none_or(str::is_empty)
+                || no_goal_left(g["status"].as_str()))
+        })
+        .map(|g| {
+            format!(
+                "an imported goal ({})",
+                g["status"].as_str().unwrap_or("status not recorded")
+            )
+        })
+        .collect();
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(goal_refusal(&found))
+    }
+}
+
 /// The bundle a held start imports for `h`: the translation kept from an
 /// earlier pass, or the old engine's M1 bundle translated now. The M1
 /// bundle must be the one the flag recorded at `exported` (its digest), and
@@ -112,6 +346,7 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
         .and_then(|b| serde_json::from_slice::<ConversationBundle>(&b).ok())
         .filter(|b| b.intact() && b.conversation == conversation)
     {
+        no_goal_imported(&b)?;
         return Ok(b);
     }
     let source = config
@@ -139,6 +374,8 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
             source.bundle.display()
         ));
     }
+    no_goal(&m1)?;
+    no_pending(&m1)?;
     let target = Target {
         conversation: config.conversation.id.clone(),
         harness: config.conversation.harness.clone(),
@@ -147,13 +384,84 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
             embodiment: config.embodiment.clone(),
         },
     };
-    let bundle = old_to_core(&m1, &target).map_err(|e| e.to_string())?;
+    let mut bundle = old_to_core(&m1, &target).map_err(|e| e.to_string())?;
+    no_goal_imported(&bundle)?;
+    if let Some(path) = &source.seed_file {
+        let prepared = crate::operator::seed_file(&path.display().to_string())?;
+        bundle = with_prepared_seed(bundle, &prepared)?;
+    }
+    if source.closing_notice {
+        let list = files(config).join(format!("{}.closed-from-sessions.txt", h.id));
+        let closing = closing_message(&m1);
+        write_whole(&list, closing.internal.as_bytes())?;
+        bundle = with_seed_note(bundle, &closing_list_note(&list));
+        bundle = with_closing_notice(bundle, &config.conversation.id, &h.id, &closing.text);
+    }
     write_carried_files(&m1, &config.attachments())?;
     write_whole(
         &kept,
         &serde_json::to_vec(&bundle).map_err(|e| e.to_string())?,
     )?;
     Ok(bundle)
+}
+
+/// The bundle with the operator's prepared seed first in the seed of the
+/// session the translation opened (the one session that carries a seed):
+/// the prepared text, then the bridge's seed. The digest is computed again.
+pub(crate) fn with_prepared_seed(
+    bundle: ConversationBundle,
+    prepared: &str,
+) -> Result<ConversationBundle, String> {
+    let ConversationBundle {
+        conversation,
+        mut docs,
+        ..
+    } = bundle;
+    let seeded: Vec<&mut serde_json::Value> = docs
+        .get_mut("session")
+        .into_iter()
+        .flat_map(|sessions| sessions.values_mut())
+        .filter(|s| s["seed"].is_string())
+        .collect();
+    let [session] = <[_; 1]>::try_from(seeded).map_err(|s| {
+        format!(
+            "the translation has {} seeded sessions: the prepared seed needs exactly one",
+            s.len()
+        )
+    })?;
+    let bridge = session["seed"].as_str().unwrap_or_default().to_string();
+    session["seed"] =
+        serde_json::Value::String(format!("{}\n\n---\n\n{bridge}", prepared.trim_end()));
+    Ok(ConversationBundle::new(conversation, docs))
+}
+
+/// What the seed says of the closing notice's list: the notice offered it
+/// ("Si querés, te paso la lista") and names no path, since the person is on
+/// another host; the conversation reads it here when asked.
+pub(crate) fn closing_list_note(list: &std::path::Path) -> String {
+    format!(
+        "Closing notice of this move: the human was told, in Spanish, what did not end well in the old engine, and offered the list of requests from sessions and modules that did not end with an answer (\"Si querés, te paso la lista\"). That list is the file {} (one line each: date in Córdoba time | who | state | what). If the human asks for it, read it and give it in the conversation; do not redo any of those requests unless asked.",
+        list.display()
+    )
+}
+
+/// The bundle with `note` after the seed of each seeded session.
+pub(crate) fn with_seed_note(bundle: ConversationBundle, note: &str) -> ConversationBundle {
+    let ConversationBundle {
+        conversation,
+        mut docs,
+        ..
+    } = bundle;
+    for session in docs
+        .get_mut("session")
+        .into_iter()
+        .flat_map(|sessions| sessions.values_mut())
+        .filter(|s| s["seed"].is_string())
+    {
+        let seed = session["seed"].as_str().unwrap_or_default().to_string();
+        session["seed"] = serde_json::Value::String(format!("{}\n\n{note}", seed.trim_end()));
+    }
+    ConversationBundle::new(conversation, docs)
 }
 
 /// A journey's crash point (debug builds only): the process dies once right
@@ -452,6 +760,294 @@ mod tests {
             );
             assert!(!events.iter().any(|e| e == "aborted"), "{events:?}");
         }
+    }
+
+    /// Only a conversation with nothing pending in the old store moves (the
+    /// ruling on #1883): each pending row is named; uncertain, interrupted
+    /// and closed-by-the-move rows are history.
+    #[test]
+    fn a_conversation_with_pending_work_is_not_moved() {
+        use serde_json::json;
+        let m1 = |phase: &str| {
+            json!({"conversation": {"chat": 100, "thread": 7, "human": 100},
+                   "tables": {"interaction_instructions": {
+                       "columns": ["id", "input_id", "session_id", "sequence", "phase", "doc", "instance_id"],
+                       "rows": [["i1", "s1", 1, 1, phase, "{\"text\": \"hola\"}", "x"]]}}})
+        };
+        for phase in ["retained_unsent", "queued"] {
+            let refused = no_pending(&m1(phase)).unwrap_err();
+            assert!(
+                refused.contains("interaction_instructions \"i1\""),
+                "{refused}"
+            );
+            assert!(refused.contains("closing act"), "{refused}");
+        }
+        for phase in ["uncertain", "cancelled", "accepted"] {
+            assert!(no_pending(&m1(phase)).is_ok(), "{phase}");
+        }
+    }
+
+    /// The closing notice is imported with the conversation and published
+    /// on Telegram in its thread by this core once it serves it: once.
+    #[test]
+    fn the_closing_notice_is_published_once_after_the_move() {
+        let r = rig("closing");
+        let list = std::path::Path::new("/state/core/handover/h1.closed-from-sessions.txt");
+        let mut docs = r.bundle.docs.clone();
+        docs.entry("session".into()).or_default().insert(
+            "b".into(),
+            serde_json::json!({"id": "b", "seed": "Continuity seed: latest turns", "state": {"state": "open"}}),
+        );
+        let seeded = ConversationBundle::new(r.bundle.conversation.clone(), docs);
+        let bundle = with_seed_note(seeded, &closing_list_note(list));
+        let seeds: Vec<String> = bundle.docs["session"]
+            .values()
+            .filter_map(|s| s["seed"].as_str().map(str::to_string))
+            .collect();
+        assert!(!seeds.is_empty(), "no seeded session");
+        assert!(
+            seeds.iter().all(
+                |s| s.ends_with("do not redo any of those requests unless asked.")
+                    && s.contains("/state/core/handover/h1.closed-from-sessions.txt")
+            ),
+            "{seeds:?}"
+        );
+        let bundle = with_closing_notice(r.bundle.clone(), KEY, "h1", "cerrados");
+        assert!(bundle.intact());
+        let mut core = r.core();
+        ok(core.import_conversation(Timestamp::now(), &bundle));
+        ok(core.import_conversation(Timestamp::now(), &bundle));
+        assert!(ok(core.verify_conversation(&bundle)).is_empty());
+        ok(core.activate_conversation(Timestamp::now(), &ConversationId::new(KEY), LOCAL));
+        let notices: Vec<_> = core
+            .pending_deliveries(Surface::Telegram)
+            .into_iter()
+            .filter(|d| d.id.0 == "d-move-closing-h1")
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].text, "cerrados");
+        assert_eq!(notices[0].destination.conversation, KEY);
+        assert_eq!(notices[0].kind, DeliveryKind::Notice);
+    }
+
+    fn notice_parts(core: &Core) -> Vec<Delivery> {
+        core.pending_deliveries(Surface::Telegram)
+            .into_iter()
+            .filter(|d| d.id.0.starts_with("d-move-closing-h1"))
+            .collect()
+    }
+
+    /// The conversation imported with a closing notice, and served here.
+    fn with_notice(r: &Rig, text: &str) -> Core {
+        let bundle = with_closing_notice(r.bundle.clone(), KEY, "h1", text);
+        assert!(bundle.intact());
+        let mut core = r.core();
+        ok(core.import_conversation(Timestamp::now(), &bundle));
+        assert!(ok(core.verify_conversation(&bundle)).is_empty());
+        ok(core.activate_conversation(Timestamp::now(), &ConversationId::new(KEY), LOCAL));
+        core
+    }
+
+    /// Telegram refuses a message over 4,096 characters, and the notice
+    /// closes the move: a long one goes in numbered parts, in order, nothing
+    /// lost (#Sensorial's was 5,924 characters, 2026-12-23), also past 100
+    /// parts. Each has its own receipt; a restart leaves only the missing.
+    #[test]
+    fn a_long_closing_notice_is_published_in_parts() {
+        let r = rig("closing-long");
+        let line = "- 03/11/2026, vos: un pedido viejo \u{1f4f7} — no sé si se hizo.\n";
+        let text = line.repeat(410_000 / line.encode_utf16().count());
+        let mut core = with_notice(&r, &text);
+        let parts = notice_parts(&core);
+        let of = parts.len();
+        assert!(of >= 101, "{of}");
+        assert_eq!(parts[0].id.0, "d-move-closing-h1");
+        let mut whole = String::new();
+        for (i, d) in (0u32..).zip(&parts) {
+            assert_eq!((d.part, d.parts as usize), (i, of));
+            assert!(d.text.encode_utf16().count() <= 4_096);
+            let label = format!("{}/{of}\n\n", i + 1);
+            whole.push_str(d.text.strip_prefix(&label).unwrap_or("no number"));
+        }
+        assert_eq!(whole, text);
+
+        for (n, part) in parts.iter().enumerate().take(3) {
+            let left: Vec<_> = notice_parts(&core).into_iter().map(|d| d.id).collect();
+            let rest: Vec<_> = parts[n..].iter().map(|d| d.id.clone()).collect();
+            assert_eq!(left, rest);
+            ok(core.delivery_sending(Timestamp::now(), &part.id));
+            ok(core.delivery_published(Timestamp::now(), &part.id, Some(format!("{n}"))));
+            drop(core);
+            core = r.core();
+        }
+        assert_eq!(notice_parts(&core).len(), of - 3);
+    }
+
+    /// A cut after `sending` is stored and before the POST: that part may
+    /// have arrived, so it is not sent again by itself and the next one goes
+    /// on. An operator settles it, once.
+    #[test]
+    fn a_part_cut_before_its_post_is_settled_by_the_operator() {
+        use daimon_core::model::ResolveAction;
+        let conv = ConversationId::new(KEY);
+        for action in [ResolveAction::SendAgain, ResolveAction::Settled] {
+            let r = rig(&format!("closing-cut-{action:?}"));
+            let mut core = with_notice(&r, &"un pedido viejo\n".repeat(600));
+            let parts = notice_parts(&core);
+            assert_eq!(parts.len(), 3);
+            ok(core.delivery_sending(Timestamp::now(), &parts[0].id));
+            drop(core);
+            let mut core = r.core();
+            let owed: Vec<_> = notice_parts(&core).into_iter().map(|d| d.id).collect();
+            assert_eq!(owed, [parts[1].id.clone(), parts[2].id.clone()]);
+            let uncertain = core.uncertain_deliveries(&conv);
+            assert_eq!(uncertain.len(), 1);
+            assert_eq!(uncertain[0].id, parts[0].id);
+            let attempt = uncertain[0].state.attempt().unwrap_or_default();
+            let mut settle = |id: &DeliveryId| {
+                let by = crate::operator::operator();
+                core.resolve_delivery(
+                    Timestamp::now(),
+                    (id, &attempt),
+                    action,
+                    by,
+                    "looked".into(),
+                )
+            };
+            assert!(settle(&parts[1].id).is_err(), "a pending one was settled");
+            ok(settle(&parts[0].id));
+            assert!(settle(&parts[0].id).is_err(), "settled twice");
+            assert!(core.uncertain_deliveries(&conv).is_empty());
+            let again = notice_parts(&core).iter().any(|d| d.id == parts[0].id);
+            assert_eq!(again, action == ResolveAction::SendAgain);
+        }
+    }
+
+    /// The operator's prepared seed goes first in the one seeded session,
+    /// with the bridge's after it, and the bundle stays intact; a bundle
+    /// with no seeded session, or more than one, is refused.
+    #[test]
+    fn a_conversation_with_a_goal_is_not_moved() {
+        use serde_json::json;
+        let read_none =
+            json!({"kind": "native", "state": "observed", "status": "none", "native_session": "n"});
+        let with = |goals: serde_json::Value, rows: serde_json::Value, session: Option<&str>| {
+            json!({"contract": {"goals": goals, "native": {"effective": {"session": session}}},
+                   "tables": {"gateway_goals": {"columns": ["status"], "rows": rows}}})
+        };
+        // Goal-free: a reading of none for the effective session, no table row.
+        assert!(no_goal(&with(json!([read_none.clone()]), json!([]), Some("n"))).is_ok());
+        // Cleared, as the refusal asks: the harness keeps the goal's record.
+        let native = |status: &str, session: &str| json!({"kind": "native", "state": "observed", "status": status, "native_session": session});
+        assert!(no_goal(&with(json!([native("cleared", "n")]), json!([]), Some("n"))).is_ok());
+        // The same rule in both gates, status by status.
+        for (status, moves) in [
+            ("none", true),
+            ("cleared", true),
+            ("active", false),
+            ("paused", false),
+            ("complete", false),
+            ("failed", false),
+        ] {
+            let listed = with(json!([native(status, "n")]), json!([]), Some("n"));
+            assert_eq!(no_goal(&listed).is_ok(), moves, "listed {status}");
+            let docs = [(
+                "goal".to_string(),
+                [("n".to_string(), json!({"objective": "o", "status": status}))].into(),
+            )];
+            let imported = ConversationBundle::new(ConversationId::new("c"), docs.into());
+            assert_eq!(
+                no_goal_imported(&imported).is_ok(),
+                moves,
+                "imported {status}"
+            );
+        }
+        // Cleared in another session says nothing of the one that moves.
+        for goals in [
+            json!([native("cleared", "m")]),
+            json!([native("cleared", "m"), read_none.clone()]),
+        ] {
+            assert!(no_goal(&with(goals, json!([]), Some("n"))).is_err());
+        }
+        // A topic with no native session needs no native read.
+        assert!(no_goal(&with(json!([]), json!([]), None)).is_ok());
+        for (why, m1) in [
+            (
+                "gateway goal in the list",
+                with(
+                    json!([{"kind": "gateway", "state": "observed", "status": "paused"}]),
+                    json!([]),
+                    None,
+                ),
+            ),
+            (
+                "active native goal",
+                with(
+                    json!([{"kind": "native", "state": "observed", "status": "active", "native_session": "n"}]),
+                    json!([]),
+                    Some("n"),
+                ),
+            ),
+            (
+                "unread native goal",
+                with(
+                    json!([{"kind": "native", "state": "unknown", "native_session": "n"}]),
+                    json!([]),
+                    Some("n"),
+                ),
+            ),
+            // SabioAstra r1: an empty list with the goal still in the table.
+            (
+                "table row, empty list",
+                with(json!([]), json!([["active"]]), None),
+            ),
+            (
+                "effective session never read",
+                with(json!([]), json!([]), Some("n")),
+            ),
+            (
+                "reading of another session",
+                with(
+                    json!([{"kind": "native", "state": "observed", "status": "none", "native_session": "m"}]),
+                    json!([]),
+                    Some("n"),
+                ),
+            ),
+            ("no goal list", json!({"contract": {}})),
+            ("goal list not a list", json!({"contract": {"goals": {}}})),
+        ] {
+            let refused = no_goal(&m1).err().unwrap_or_default();
+            assert!(
+                refused.starts_with("not moved: ") && refused.contains("abort"),
+                "{why}: {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_prepared_seed_goes_first_in_the_seeded_session() {
+        let r = rig("seed");
+        let mut docs = r.bundle.docs.clone();
+        let sessions = docs.entry("session".into()).or_default();
+        sessions.insert(
+            "a".into(),
+            serde_json::json!({"id": "a", "seed": null, "state": {"state": "archived"}}),
+        );
+        sessions.insert(
+            "b".into(),
+            serde_json::json!({"id": "b", "seed": "Continuity seed: latest turns", "state": {"state": "open"}}),
+        );
+        let bundle = ConversationBundle::new(r.bundle.conversation.clone(), docs.clone());
+        let given = ok(with_prepared_seed(bundle, "# Who you are here\n\n"));
+        assert!(given.intact());
+        assert_eq!(
+            given.docs["session"]["b"]["seed"],
+            "# Who you are here\n\n---\n\nContinuity seed: latest turns"
+        );
+        assert!(given.docs["session"]["a"]["seed"].is_null());
+        docs.entry("session".into()).or_default().remove("b");
+        let none = ConversationBundle::new(r.bundle.conversation.clone(), docs);
+        assert!(with_prepared_seed(none, "x").is_err());
     }
 
     #[test]

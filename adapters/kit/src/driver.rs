@@ -10,14 +10,15 @@ use std::time::{Duration, Instant};
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
     ControllerOp, ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn,
-    Request, SteerAck, TurnInput, WaitCondition,
+    Request, SteerAck, TaskEnded, TurnInput, WaitCondition,
 };
 use daimon_core::files::Root;
-use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, TurnId};
+use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
     ConsultScope, EarlyStop, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend,
     TurnFile, TurnResult, Visibility,
 };
+use daimon_core::process::ProcessId;
 use serde_json::{Value, json};
 
 use crate::args::{self, Args, Mode};
@@ -26,6 +27,8 @@ use crate::journal::{JAttempt, JLate, JTurn, Journal};
 use crate::words::{Asked, Words};
 use crate::{bridge, launch, mcp, render};
 
+mod halt;
+pub use halt::Runs;
 mod owner;
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
@@ -68,6 +71,10 @@ pub enum Msg {
 }
 
 /// How a wait outside the main loop ended ([`Kit::wait_msg`]).
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one message at a time, moved once: boxing it gains nothing"
+)]
 pub enum Waited {
     /// The message the caller takes.
     Took(Msg),
@@ -115,6 +122,15 @@ pub enum SteerAnswer {
     Declined,
 }
 
+/// One task the harness runs in the background.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackgroundTask {
+    /// The harness's id of it; empty where it gives none.
+    pub id: String,
+    /// How the harness describes it.
+    pub what: String,
+}
+
 /// Normalized native events.
 #[derive(Debug, Clone)]
 pub enum Native {
@@ -124,9 +140,6 @@ pub enum Native {
     NeverRan,
     /// The drafts so far were provisional: only the parts are the answer.
     DraftsOver,
-    /// A new top-level native message begins (not a subagent's): a draft
-    /// before it is not this message's, nor its evidence (#1846 r7).
-    MessageStarted,
     /// The answer to a steer, by its attempt: equal texts are different
     /// messages.
     SteerAck {
@@ -181,18 +194,25 @@ pub enum Native {
     ToolEnd(String),
     /// The model or a tool is at work, with nothing to show for it yet.
     Busy,
-    /// The native session's own top-level work began or goes on (a model
-    /// message starts, thinks or writes): unlike [`Native::Busy`], never a
-    /// keep-alive or a subagent's frame. Outside any turn it is native work
-    /// the core must not cut, before any text or tool shows it (#1846 r3).
-    Working,
+    /// The harness began a turn by itself, or a subagent did.
+    Own,
     /// Background work woke the native session: the tool that started it,
     /// where the harness names it.
     Woken(Option<String>),
+    /// The harness gave the model the end of this background task to read, by
+    /// its id. The core is told once the native turn that read it completed.
+    Told(String),
     /// The harness's own background work now, as it describes each task;
     /// empty when none is left. The core parks a goal that would continue
     /// while some is pending, and its end wakes the goal.
-    Background(Vec<String>),
+    Background(Vec<BackgroundTask>),
+    /// One of those tasks ended, as the harness said it, and the ones left.
+    TaskEnded {
+        /// How it ended, named as it was described.
+        ended: TaskEnded,
+        /// What is left.
+        tasks: Vec<BackgroundTask>,
+    },
     /// The native turn ended.
     Ended(End),
     /// The turn's prompt is proven refused before any work. Where the session
@@ -264,9 +284,7 @@ pub trait Backend {
         false
     }
     /// Whether the harness takes the options given (`model`, `effort`):
-    /// checked by `--check-config` before an entry keeps a person's choice
-    /// (#1846), so that one it would refuse at its next start or turn is
-    /// refused at once instead.
+    /// `--check-config` asks it before an entry keeps a person's choice.
     fn check_options(&self, _args: &Args) -> Result<(), String> {
         Ok(())
     }
@@ -339,6 +357,24 @@ pub trait Backend {
     fn at_rest(&self) -> bool {
         true
     }
+    /// Everything the harness runs now, whoever started it (contract 1.15,
+    /// `halt`). What it does not know to be over is at work.
+    fn runs(&mut self, _kit: &mut Kit) -> Runs {
+        Runs {
+            works: Some("the harness does not say what it runs".into()),
+            ..Runs::default()
+        }
+    }
+    /// Stops whatever turn the harness runs by itself.
+    fn halt(&mut self, kit: &mut Kit) {
+        self.interrupt(kit);
+    }
+    /// Where the harness keeps this native session's transcript, once known.
+    /// The kit tells the core after the open and after each turn, when it
+    /// changed ([`AdapterEvent::Transcript`]).
+    fn transcript(&self, _kit: &Kit) -> Option<String> {
+        None
+    }
     /// A rule of the standing identity that this profile's harness needs
     /// beside the kit's own, after them.
     fn standing_rule(&self, _profile: &str) -> Option<&'static str> {
@@ -397,8 +433,9 @@ pub struct Kit {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     backlog: VecDeque<Msg>,
-    /// Native processes started and not yet written down (`owner`).
-    started: Vec<u32>,
+    /// Native processes started and not yet written down (`owner`), as they
+    /// were when they started; one that ended is not kept.
+    started: Vec<ProcessId>,
     generation: u64,
     seq: u64,
     /// Harness version.
@@ -410,6 +447,11 @@ pub struct Kit {
     pub native_home: Option<String>,
     /// The model of the configuration: one, or a family of them.
     wanted_model: Option<String>,
+    /// The MCP offer an open told the body block from, for the harness to
+    /// start with that same result (taken once).
+    pub(crate) prepared: std::sync::Mutex<Option<crate::servers::Offer>>,
+    /// The session's standing text but the offer ([`Kit::standing_for`]).
+    pub(crate) composer: Option<crate::context::Composer>,
 }
 
 impl Kit {
@@ -423,6 +465,13 @@ impl Kit {
         self.args.options.retain(|(k, _)| k != "model");
         self.args.options.push(("model".into(), model));
         Ok(())
+    }
+
+    /// Reports the model and the effort the harness runs this turn with (an
+    /// entry's `/status`).
+    fn report_model(&self) {
+        let (model, effort) = (self.args.option("model"), self.args.option("effort"));
+        self.report("model.json", &json!({ "model": model, "effort": effort }));
     }
 
     /// The configuration as the harness gets it.
@@ -476,8 +525,26 @@ impl Kit {
             self.generation,
             tree,
         )
-        .inspect(|p| self.started.push(p.id()))
+        .inspect(|p| {
+            let known = p.process().cloned().map(|p| self.renumbered(p));
+            self.started.retain(ProcessId::runs);
+            self.started.extend(known);
+        })
         .map_err(|e| format!("cannot start {program} in {}: {e}", cwd.display()))
+    }
+
+    /// The number of a harness that ended may be somebody else's by the time
+    /// it is written down. With the test fault `reused-pid=FILE` it is: the
+    /// file has the number of another process, for one start.
+    fn renumbered(&self, mut process: ProcessId) -> ProcessId {
+        if self.args.test_faults
+            && let Some(file) = self.args.option("reused-pid")
+            && let Ok(pid) = std::fs::read_to_string(file)
+            && std::fs::remove_file(file).is_ok()
+        {
+            process.pid = pid.trim().parse().unwrap_or(process.pid);
+        }
+        process
     }
 
     /// Emits a contract event.
@@ -638,7 +705,8 @@ enum Due {
 pub(crate) struct Active {
     pub(crate) id: TurnId,
     inputs: Vec<TurnInput>,
-    prompt: String,
+    /// What it gives, composed only at each send (`Driver::composed`).
+    content: render::Content,
     committed: bool,
     /// The harness took the prompt, which was committed before.
     echoed: bool,
@@ -679,7 +747,7 @@ impl Active {
         Self {
             id,
             inputs: Vec::new(),
-            prompt: String::new(),
+            content: render::Content::default(),
             committed: continuation,
             echoed: continuation,
             accepted: continuation,
@@ -745,6 +813,11 @@ pub(crate) struct Driver<B: Backend> {
     /// What the core asked to say first in a new native session (`ready`).
     seed: Option<String>,
     config: AdapterConfig,
+    /// The block of this body after the standing identity, made at open
+    /// (`context::block`); none without the entry's base context.
+    body: Option<String>,
+    /// The transcript path last told to the core.
+    transcript: Option<String>,
     /// The directories of the turn's files, held since the session opened.
     workspace: Option<Root>,
     output_root: Option<Root>,
@@ -787,25 +860,18 @@ pub(crate) struct Driver<B: Backend> {
     /// woke it), and what it writes there.
     outside: bool,
     outside_draft: String,
-    /// The background work and outside state last reported to the core.
-    reported_background: Option<(Vec<String>, bool)>,
+    /// A person stopped the conversation: no turn runs.
+    halt: Option<halt::Halt>,
     /// The turn behind each wake since the last native result outside a turn
     /// (None: not known).
     woken: Vec<Option<TurnId>>,
-    /// How many of the first `woken` the report text outside any turn has
-    /// accounted for: what was written to the journal (`explained`), and
-    /// the pending draft (`draft_explains`, the wakes there were when its
-    /// text last changed; `draft_from`, when it began). A takeover retires
-    /// only those, and the same evidence attributes the draft: a wake after
-    /// its last new byte changes neither (#1846 r5, r6).
-    explained: usize,
-    draft_from: usize,
-    draft_explains: usize,
     /// The turn ended before the native result it is due (at its last message
     /// or its stop hook).
     result_due: bool,
     /// The harness's background work as the core was last told.
-    background: Vec<String>,
+    background: Vec<BackgroundTask>,
+    /// The ended tasks the model read of in the native turn that runs.
+    told: Vec<String>,
 }
 
 /// Runs an adapter (or one of its helpers) with this backend; returns the
@@ -855,11 +921,9 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
     }
 }
 
-/// The model a worker would resolve (its family must be known) and the
-/// backend's own check of the options.
+/// The backend's own check of the options, with the concrete model that a
+/// worker would open with (`Kit::choose_model`), not its family.
 fn check_options<B: Backend>(b: &B, args: &Args) -> Result<(), String> {
-    // The backend checks what the worker opens with: the concrete model a
-    // family or alias resolves to (`Kit::choose_model`), not the alias.
     let mut resolved = args.clone();
     if let Some(model) = args.option("model") {
         let model = crate::models::resolve(args.option("model-registry"), model)?;
@@ -888,6 +952,8 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         seq: 0,
         version: String::new(),
         from_person: false,
+        prepared: std::sync::Mutex::new(None),
+        composer: None,
     };
     kit.version = kit.ask_version();
     Kit::emit(&AdapterEvent::Descriptor {
@@ -921,13 +987,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         }
         let _ = tx.send(Msg::Closed);
     });
-    let mut d = driver(b, kit, caps);
-    d.run()
-}
-
-/// A driver in its first state, before any request.
-fn driver<B: Backend>(b: B, kit: Kit, caps: Capabilities) -> Driver<B> {
-    Driver {
+    let mut d = Driver {
         b,
         kit,
         caps,
@@ -940,6 +1000,8 @@ fn driver<B: Backend>(b: B, kit: Kit, caps: Capabilities) -> Driver<B> {
         identity: String::new(),
         seed: None,
         config: AdapterConfig::default(),
+        body: None,
+        transcript: None,
         workspace: None,
         output_root: None,
         goal: GoalView {
@@ -969,49 +1031,106 @@ fn driver<B: Backend>(b: B, kit: Kit, caps: Capabilities) -> Driver<B> {
         started_by: HashMap::new(),
         outside: false,
         outside_draft: String::new(),
-        // As the core starts: no background work, nothing outside a turn.
-        reported_background: Some((Vec::new(), false)),
+        halt: None,
         woken: Vec::new(),
-        explained: 0,
-        draft_from: 0,
-        draft_explains: 0,
         result_due: false,
         background: Vec::new(),
-    }
+        told: Vec::new(),
+    };
+    d.run()
 }
 
-/// The `goal_wait` tool's arguments as a controller call: one condition at
-/// most, in seconds as the model gives them.
-fn goal_wait(args: &Value) -> Result<ControllerOp, String> {
+/// A tool's number of seconds, in milliseconds.
+fn millis(args: &Value, key: &str) -> Option<u64> {
+    args[key].as_u64().map(|s| s.saturating_mul(1000))
+}
+
+/// What a tool waits for: `seconds`, `unit` or `units`, `file` or `files`;
+/// any of them, or all with `all`. None given: only a message.
+fn conditions(args: &Value) -> Result<WaitCondition, String> {
     // Not offered (v1): a model-chosen program on the host. Said, not
     // ignored, so the call is not taken as a wait for a message only.
     if !args["command"].is_null() {
-        return Err("command is not a goal_wait condition: wait on seconds, unit or file".into());
+        return Err(
+            "command is not a condition: wait on seconds, unit or file (run the command yourself and have it write a file at its end)"
+                .into(),
+        );
     }
-    let secs = |k: &str| args[k].as_u64().map(|s| s.saturating_mul(1000));
-    let mut on = Vec::new();
-    if let Some(after_ms) = secs("seconds") {
-        on.push(WaitCondition::Time { after_ms });
-    }
-    if let Some(unit) = args["unit"].as_str() {
-        on.push(WaitCondition::Unit {
-            unit: unit.to_string(),
-            user: args["user_unit"].as_bool().unwrap_or(false),
-        });
-    }
-    if let Some(path) = args["file"].as_str() {
-        on.push(WaitCondition::File {
-            path: path.to_string(),
-        });
-    }
-    if on.len() > 1 {
-        return Err("give one condition at most: seconds, unit or file".into());
-    }
+    let names = |one: &str, many: &str| -> Result<Vec<String>, String> {
+        let wrong = || format!("{one} is text and {many} a list of texts");
+        let mut out = Vec::new();
+        for key in [one, many] {
+            match &args[key] {
+                Value::Null => {}
+                Value::String(s) => out.push(s.clone()),
+                Value::Array(all) => {
+                    for s in all {
+                        out.push(s.as_str().ok_or_else(wrong)?.to_string());
+                    }
+                }
+                _ => return Err(wrong()),
+            }
+        }
+        Ok(out)
+    };
+    let user = args["user_unit"].as_bool().unwrap_or(false);
+    let mut of: Vec<WaitCondition> = millis(args, "seconds")
+        .map(|after_ms| WaitCondition::Time { after_ms })
+        .into_iter()
+        .collect();
+    of.extend(
+        names("unit", "units")?
+            .into_iter()
+            .map(|unit| WaitCondition::Unit { unit, user }),
+    );
+    of.extend(
+        names("file", "files")?
+            .into_iter()
+            .map(|path| WaitCondition::File { path }),
+    );
+    Ok(match of.len() {
+        0 => WaitCondition::Message,
+        1 => of.remove(0),
+        _ if args["all"].as_bool().unwrap_or(false) => WaitCondition::All { of },
+        _ => WaitCondition::Any { of },
+    })
+}
+
+/// The `goal_wait` tool's arguments as a controller call.
+fn goal_wait(args: &Value) -> Result<ControllerOp, String> {
     Ok(ControllerOp::GoalWait {
         reason: args["reason"].as_str().unwrap_or_default().to_string(),
-        on: on.pop().unwrap_or_default(),
-        deadline_ms: secs("deadline_seconds"),
-        every_ms: secs("every_seconds"),
+        on: conditions(args)?,
+        deadline_ms: millis(args, "deadline_seconds"),
+        every_ms: millis(args, "every_seconds"),
+    })
+}
+
+/// The `register_worker` tool's arguments as a controller call.
+fn register_worker(args: &Value) -> Result<ControllerOp, String> {
+    let on = conditions(args)?;
+    if on == WaitCondition::Message {
+        return Err(
+            "say what marks its end: file (an absolute path it writes at its end, best with its exit code inside), unit or seconds"
+                .into(),
+        );
+    }
+    Ok(ControllerOp::Worker {
+        label: args["label"].as_str().unwrap_or_default().to_string(),
+        on,
+        check_ms: millis(args, "check_seconds"),
+        every_ms: millis(args, "every_seconds"),
+    })
+}
+
+/// The `report` tool's arguments as a controller call.
+fn report(args: &Value) -> Result<ControllerOp, String> {
+    let state = serde_json::from_value(args["state"].clone())
+        .map_err(|_| "state is progress, done, blocked or declined")?;
+    Ok(ControllerOp::Report {
+        commission: args["commission"].as_str().unwrap_or_default().to_string(),
+        state,
+        text: args["text"].as_str().unwrap_or_default().to_string(),
     })
 }
 
@@ -1026,7 +1145,7 @@ fn refuse(turn: TurnId, reason: RefusalReason, reset: Option<u64>) {
         turn,
         result: TurnResult::RefusedBeforeWork {
             reason,
-            reset: reset.map(daimon_core::ids::Timestamp),
+            reset: reset.map(Timestamp),
         },
         ran_tool: None,
         stopped_early: None,
@@ -1108,6 +1227,7 @@ impl<B: Backend> Driver<B> {
             self.rest_due();
             self.answer_tools();
             self.words_due();
+            self.halt_due();
             if let Some((_, Some(at))) = self.sync_pending
                 && Instant::now() >= at
             {
@@ -1306,6 +1426,7 @@ impl<B: Backend> Driver<B> {
                     self.rest_due();
                 }
             }
+            Request::Halt { order, on } => self.halt = on.then(|| halt::Halt::new(order)),
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
                 let now = self.b.goal_sync(&mut self.kit, &goal);
@@ -1361,7 +1482,7 @@ impl<B: Backend> Driver<B> {
                             (true, serde_json::to_string(&reply).unwrap_or_default())
                         }
                         ControllerReply::Refused { reason } => {
-                            (false, format!("refused: {reason:?}"))
+                            (false, format!("refused: {reason:?}. {}", way_out(*reason)))
                         }
                     };
                     let _ = tx.send(json!({ "ok": ok, "text": text }));
@@ -1441,9 +1562,60 @@ impl<B: Backend> Driver<B> {
         let outputs = config.outputs.as_ref().and_then(|o| Path::new(o).parent());
         self.output_root = outputs.and_then(|dir| Root::made(dir).ok());
         self.config = config;
-        req.identity = self.standing();
+        // The model first: the body block names the one chosen.
         let model = self.kit.choose_model();
-        let native = match model.and_then(|()| self.b.open(&mut self.kit, &req)) {
+        // The owner's servers as this start gets them: the label is told only
+        // for a DMK binding they accepted, and the DMK write line only for a
+        // curation route they give; the harness then starts with this same
+        // offer.
+        let offer = self
+            .kit
+            .mcp_servers(self.b.harness(), &req.mcp, &req.conversation);
+        let taken = self.b.takes_mcp_servers(&self.kit.args.profile);
+        let servers = self.kit.args.servers.as_ref();
+        let mut composer = crate::context::Composer {
+            identity: self
+                .config
+                .standing_identity
+                .clone()
+                .unwrap_or_else(|| self.identity.clone()),
+            base: self.config.base_context.clone(),
+            harness: self.b.harness().into(),
+            profile: self.kit.args.profile.clone(),
+            version: self.kit.version.clone(),
+            model: self.kit.args.option("model").map(String::from),
+            conversation: req.conversation.as_str().into(),
+            workspace: req.workspace.clone(),
+            daimon_status: servers.and_then(|s| s.giving("foundation", "daimon_status")),
+            skills: !self.kit.args.plugins.is_empty(),
+            checkpoint: crate::context::checkpoint(Path::new(&req.workspace)),
+            project: crate::context::project(Path::new(&req.workspace)),
+            taken,
+            rule: self.b.standing_rule(&self.kit.args.profile),
+            ..crate::context::Composer::default()
+        };
+        if !(taken && offer.curates())
+            && servers.is_some_and(|s| s.giving("dmk_curate", "dmk_remember").is_some())
+        {
+            eprintln!(
+                "the DMK curation server is configured but not given to this harness now: this body is told it cannot write memory"
+            );
+        }
+        // Told from this offer; a harness that takes a server out of it, or
+        // starts again with another one, composes its standing text again
+        // from what it runs with (`Kit::standing_for`).
+        self.body = composer.body(&offer);
+        self.kit.composer = Some(composer);
+        if let Ok(mut prepared) = self.kit.prepared.lock() {
+            *prepared = Some(offer);
+        }
+        req.identity = self.standing();
+        let opened = model.and_then(|()| self.b.open(&mut self.kit, &req));
+        // What the harness did not take is never given to a later start.
+        if let Ok(mut prepared) = self.kit.prepared.lock() {
+            *prepared = None;
+        }
+        let native = match opened {
             Ok(n) => n,
             Err(reason) => {
                 self.open_failed(reason);
@@ -1482,6 +1654,19 @@ impl<B: Backend> Driver<B> {
             recovered,
         });
         self.journal.late.iter().for_each(emit_late);
+        self.tell_transcript();
+    }
+
+    /// Tells the core where the harness keeps the transcript, when that is
+    /// known and other than what it was told.
+    fn tell_transcript(&mut self) {
+        let Some(path) = self.b.transcript(&self.kit) else {
+            return;
+        };
+        if self.transcript.as_ref() != Some(&path) {
+            self.transcript = Some(path.clone());
+            Kit::emit(&AdapterEvent::Transcript { path });
+        }
     }
 
     fn open_failed(&self, reason: String) {
@@ -1491,16 +1676,17 @@ impl<B: Backend> Driver<B> {
         });
     }
 
-    /// What the harness is told it is, its owner's words or else its name, and
-    /// how it sends a file.
+    /// What the harness is told it is, its owner's words or else its name,
+    /// first; then the block of this body (`context`), and how it sends a
+    /// file.
     fn standing(&self) -> String {
         let text = self.config.standing_identity.as_ref();
         let text = text.unwrap_or(&self.identity);
-        let mut standing = format!("{}\n\n{}", text.trim_end(), crate::files::RULE);
-        if let Some(rule) = self.b.standing_rule(&self.kit.args.profile) {
-            standing = format!("{standing}\n\n{rule}");
-        }
-        standing
+        compose_standing(
+            text,
+            self.body.as_deref(),
+            self.b.standing_rule(&self.kit.args.profile),
+        )
     }
 
     /// What the journal shows of the turns the core is recovering.
@@ -1542,8 +1728,8 @@ impl<B: Backend> Driver<B> {
             std::process::exit(3);
         }
         self.kit.from_person = inputs.iter().any(render::from_person);
-        let prompt = match self.ready(&mut inputs, continuity) {
-            Ok(prompt) => prompt,
+        let content = match self.ready(&mut inputs, continuity) {
+            Ok(content) => content,
             Err(e) => {
                 eprintln!("native unavailable: {e}");
                 let (reason, reset) = self.b.refusal();
@@ -1551,7 +1737,7 @@ impl<B: Backend> Driver<B> {
             }
         };
         let mut a = Active::new(turn.clone(), false);
-        a.prompt = prompt;
+        a.content = content;
         if inputs.iter().any(render::from_person) {
             a.words.owe();
         }
@@ -1589,7 +1775,17 @@ impl<B: Backend> Driver<B> {
             return;
         };
         a.committed = true;
-        let prompt = a.prompt.clone();
+        let prompt = match self.composed(true) {
+            Ok(prompt) => prompt,
+            Err(e) => {
+                eprintln!("native unavailable: {e}");
+                let reason = RefusalReason::Unavailable;
+                return self.end_turn(TurnResult::RefusedBeforeWork {
+                    reason,
+                    reset: None,
+                });
+            }
+        };
         self.journal.busy = Some(turn.clone());
         if let Some(t) = self.journal.turn(turn) {
             t.given = true;
@@ -1608,14 +1804,15 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    /// Everything a prompt needs is there: its text. It begins with who the
-    /// harness is and what came before this session until the harness showed
-    /// that it took a turn, and so has read that: twice is harmless.
+    /// Everything a turn needs is there: its process, and its content (the
+    /// facts of the turn, kept). It begins with who the harness is and what
+    /// came before this session until the harness showed that it took a
+    /// turn, and so has read that: twice is harmless.
     fn ready(
         &mut self,
         inputs: &mut [TurnInput],
         continuity: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<render::Content, String> {
         let pictures = self.name_files(inputs)?;
         self.kit.choose_model()?;
         // What waits left in the stream is the old process's, and so before
@@ -1623,14 +1820,42 @@ impl<B: Backend> Driver<B> {
         self.dispatch_left();
         let revived = self.b.revive(&mut self.kit);
         self.dispatch_left();
+        if revived.is_err() {
+            self.kit.withdraw_reports();
+        }
         revived?;
+        self.kit.report_model();
         self.b.attach(&mut self.kit, inputs)?;
-        let owed = !self.journal.taken();
-        let seed = self.seed.as_deref().filter(|_| owed);
-        let identity = (owed && self.b.identity_in_prompt()).then(|| self.standing());
-        let prompt = render::prompt(inputs, seed, identity.as_deref(), continuity);
-        self.b.show(&prompt, pictures, false)?;
-        Ok(prompt)
+        let seed = self.seed.clone().filter(|_| !self.journal.taken());
+        let previous = self.journal.turns.last().and_then(|t| t.outcome.as_ref());
+        let note = crate::context::note(previous, inputs);
+        let (at, continuity) = (Timestamp::now().rfc3339(), continuity.map(String::from));
+        Ok(render::Content::Turn {
+            seed,
+            continuity,
+            note,
+            at,
+            pictures,
+        })
+    }
+
+    /// The turn's text for the process that receives it now, its pictures
+    /// shown with it (`first`: the turn's first send, before any steer):
+    /// the identity still owed and the label of that process's offer are
+    /// read here, at the send, never kept (#1879 rumbo).
+    fn composed(&mut self, first: bool) -> Result<String, String> {
+        let a = self.turn.as_ref().ok_or("no turn")?;
+        let identity =
+            (!self.journal.taken() && self.b.identity_in_prompt()).then(|| self.standing());
+        let served = self.kit.served();
+        let to = render::Receiver {
+            harness: self.b.harness(),
+            identity: identity.as_deref(),
+            base: served.as_ref(),
+        };
+        let (text, pictures) = render::compose(&a.content, &a.inputs, &to);
+        self.b.show(&text, pictures, !first)?;
+        Ok(text)
     }
 
     /// Names the files of each message in its text, for a model that opens
@@ -1793,8 +2018,16 @@ impl<B: Backend> Driver<B> {
             self.busy = true;
             self.sign_at = Instant::now();
         }
+        if let Some(h) = self.halt.as_mut() {
+            h.heard = true;
+        }
         for e in events {
             self.native(e);
+            if self.outside
+                && let Some(h) = self.halt.as_mut()
+            {
+                h.worked = true;
+            }
         }
         if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
             let turn = a.id.clone();
@@ -1810,32 +2043,9 @@ impl<B: Backend> Driver<B> {
 
     /// The one turn whose background work runs outside any turn, if known.
     fn origin(&self) -> Option<TurnId> {
-        self.origin_of(self.woken.len())
-    }
-
-    /// The one turn behind the first `n` wakes, if known: none behind no
-    /// wake (text with no evidence of its origin stays unattributed).
-    fn origin_of(&self, n: usize) -> Option<TurnId> {
-        let woken = &self.woken[..n.min(self.woken.len())];
-        let first = woken.first()?;
-        let one = woken.iter().all(|t| t == first);
+        let first = self.woken.first()?;
+        let one = self.woken.iter().all(|t| t == first);
         first.clone().filter(|_| one)
-    }
-
-    /// How many wakes the pending draft outside any turn accounts for: none
-    /// if it has no text, or if it began before any wake (#1846 r6).
-    fn draft_evidence(&self) -> usize {
-        if self.outside_draft.trim().is_empty() || self.draft_from == 0 {
-            0
-        } else {
-            self.draft_explains.min(self.woken.len())
-        }
-    }
-
-    fn forget_draft(&mut self) {
-        self.outside_draft.clear();
-        self.draft_from = 0;
-        self.draft_explains = 0;
     }
 
     /// Text outside any turn: it goes to the journal, then to the core.
@@ -1924,60 +2134,11 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    /// A turn takes responsibility for the native session (its prompt was
-    /// read, or a continuation goes on in the same native turn): what the
-    /// session did outside any turn until now is over for the core, its
-    /// pending text kept as late text with its attribution, the wakes
-    /// behind it retired, and the turn holds the worker from here (#1846 r3,
-    /// r4).
-    fn take_over_outside(&mut self) {
-        if self.outside {
-            let explained = self
-                .explained
-                .max(self.draft_evidence())
-                .min(self.woken.len());
-            self.outside_over();
-            // Only the wakes that text accounted for are consumed: it went
-            // to their origin. A wake no text explained yet (the session
-            // only thought, wrote nothing, or repeated what it had written
-            // before that wake) is still owed and keeps its part in a later
-            // report's origin (#1846 r4, r5, r6).
-            self.woken.drain(..explained);
-            self.explained = 0;
-        }
-    }
-
-    /// The wakes since the last native result outside a turn are over.
-    fn forget_wakes(&mut self) {
-        self.woken.clear();
-        self.explained = 0;
-        self.draft_from = 0;
-        self.draft_explains = 0;
-    }
-
     /// What the native session did outside any turn is over.
     fn outside_over(&mut self) {
-        let origin = self.origin_of(self.draft_evidence());
         let draft = std::mem::take(&mut self.outside_draft);
-        self.forget_draft();
-        self.late(origin, &draft);
+        self.late(self.origin(), &draft);
         self.outside = false;
-        self.report_background();
-    }
-
-    /// Reports the harness's background work and whether its native session
-    /// works outside any turn, when either changed (#1846): until its result
-    /// ends that, what the background work found is still being brought back,
-    /// and the core replaces no worker meanwhile.
-    fn report_background(&mut self) {
-        let now = (self.background.clone(), self.outside);
-        if self.reported_background.as_ref() != Some(&now) {
-            Kit::emit(&AdapterEvent::Background {
-                tasks: now.0.clone(),
-                outside: now.1,
-            });
-            self.reported_background = Some(now);
-        }
     }
 
     fn native(&mut self, e: Native) {
@@ -1985,53 +2146,13 @@ impl<B: Backend> Driver<B> {
             Native::Text(draft) if !self.in_turn() => {
                 self.seen();
                 self.outside = true;
-                self.report_background();
-                let before = self.outside_draft.trim().to_owned();
-                if draft.trim().is_empty() {
-                    self.draft_from = 0;
-                    self.draft_explains = 0;
-                } else {
-                    // A new draft begins with the wakes there are now; a
-                    // snapshot that adds nothing keeps its evidence: a wake
-                    // after its last new byte explains none of it (#1846 r6).
-                    if before.is_empty() || !draft.trim().starts_with(&before) {
-                        self.draft_from = self.woken.len();
-                    }
-                    if draft.trim() != before {
-                        self.draft_explains = self.woken.len();
-                    }
-                }
                 self.outside_draft = draft;
             }
             Native::Part(text) if !self.in_turn() => {
                 self.seen();
                 self.outside = true;
-                self.report_background();
-                // The final form of the pending draft carries its evidence;
-                // only bytes it adds are explained by the wakes there are now
-                // (#1846 r6).
-                let before = self.outside_draft.trim().to_owned();
-                let drafted = !before.is_empty();
-                let from = if drafted && text.trim().starts_with(&before) {
-                    self.draft_from
-                } else {
-                    self.woken.len()
-                };
-                let explains = if drafted && text.trim() == before {
-                    self.draft_explains
-                } else {
-                    self.woken.len()
-                };
-                let n = if from == 0 {
-                    0
-                } else {
-                    explains.min(self.woken.len())
-                };
-                self.forget_draft();
-                self.late(self.origin_of(n), &text);
-                if !text.trim().is_empty() {
-                    self.explained = self.explained.max(n);
-                }
+                self.outside_draft.clear();
+                self.late(self.origin(), &text);
             }
             Native::Elsewhere { tool, text } => {
                 let turn = tool.and_then(|t| self.started_by.get(&t).cloned());
@@ -2044,7 +2165,6 @@ impl<B: Backend> Driver<B> {
                     self.turn.as_ref().map(|a| a.id.clone())
                 } else {
                     self.outside = true;
-                    self.report_background();
                     self.origin()
                 };
                 if let Some(turn) = turn {
@@ -2056,16 +2176,26 @@ impl<B: Backend> Driver<B> {
                 self.busy = true;
             }
             Native::Busy => self.busy = true,
-            Native::Working => {
+            Native::Own => {
                 self.busy = true;
-                if !self.in_turn() && !self.outside {
-                    self.outside = true;
-                    self.report_background();
+                if let Some(h) = self.halt.as_mut().filter(|_| self.turn.is_none()) {
+                    h.worked = true;
                 }
             }
             Native::Background(tasks) => {
+                if tasks != self.background {
+                    self.background = tasks;
+                    self.tell_background(Vec::new(), Vec::new());
+                }
+            }
+            Native::TaskEnded { ended, tasks } => {
                 self.background = tasks;
-                self.report_background();
+                self.tell_background(vec![ended], Vec::new());
+            }
+            Native::Told(id) => {
+                if !self.told.contains(&id) {
+                    self.told.push(id);
+                }
             }
             Native::Woken(tool) => {
                 let turn = tool.and_then(|t| self.started_by.get(&t).cloned());
@@ -2075,7 +2205,6 @@ impl<B: Backend> Driver<B> {
             Native::Echoed => {
                 if let Some(a) = self.turn.as_mut().filter(|a| a.committed) {
                     a.echoed = true;
-                    self.take_over_outside();
                 }
             }
             Native::NeverRan => {
@@ -2087,16 +2216,7 @@ impl<B: Backend> Driver<B> {
                 if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
                     a.draft.clear();
                 } else {
-                    self.forget_draft();
-                }
-            }
-            // Outside any turn, the pending draft of an earlier message that
-            // no part finalized is provisional and dropped with its evidence,
-            // as a draft is replaced in a turn; wakes and the parts written
-            // stay (#1846 r7). In a turn its next text replaces the draft.
-            Native::MessageStarted => {
-                if !self.in_turn() {
-                    self.forget_draft();
+                    self.outside_draft.clear();
                 }
             }
             Native::Text(draft) => {
@@ -2130,6 +2250,10 @@ impl<B: Backend> Driver<B> {
                     self.said(&text);
                 }
             }
+            Native::ToolAsk { token, .. } if self.halt.is_some() && !self.in_turn() => {
+                let why = "A person stopped this conversation: call no tool and end your turn.";
+                self.b.answer_tool(&mut self.kit, &token, Some(why));
+            }
             Native::ToolAsk { token, step } => {
                 self.asked.push(Asked {
                     token,
@@ -2154,11 +2278,17 @@ impl<B: Backend> Driver<B> {
                 }
             }
             Native::Ended(end) => {
+                // A turn that was cut may not have taken what it read: the
+                // core tells it then.
+                let told = std::mem::take(&mut self.told);
+                if matches!(end, End::Completed) && !told.is_empty() {
+                    self.tell_background(Vec::new(), told);
+                }
                 let of_a_turn = self.in_turn() || self.result_due;
                 self.ended(&end);
                 self.result_due = false;
                 if !of_a_turn {
-                    self.forget_wakes();
+                    self.woken.clear();
                 }
             }
             Native::Refused(end) => self.refused(end),
@@ -2171,7 +2301,8 @@ impl<B: Backend> Driver<B> {
                 }
                 self.tools.clear();
                 self.outside_over();
-                self.forget_wakes();
+                self.woken.clear();
+                self.told.clear();
                 self.result_due = false;
             }
             // An answer for another revision than the current goal's says
@@ -2197,6 +2328,17 @@ impl<B: Backend> Driver<B> {
                 Kit::emit(&AdapterEvent::ControllerCall { call, turn, op });
             }
         }
+    }
+
+    /// The background work as it is now, and what changed of it.
+    fn tell_background(&self, ended: Vec<TaskEnded>, told: Vec<String>) {
+        let ids: Vec<String> = self.background.iter().map(|t| t.id.clone()).collect();
+        Kit::emit(&AdapterEvent::Background {
+            tasks: self.background.iter().map(|t| t.what.clone()).collect(),
+            ids,
+            ended,
+            told,
+        });
     }
 
     /// The turn's account refused its prompt before any work.
@@ -2258,7 +2400,6 @@ impl<B: Backend> Driver<B> {
     fn give(&mut self) {
         let Some(a) = self.turn.as_mut() else { return };
         let Some(due) = a.due.take() else { return };
-        let prompt = a.prompt.clone();
         let goal = &self.goal;
         let current = a.granted.is_none_or(|revision| {
             goal.revision == revision && goal.status == Some(GoalStatus::Active)
@@ -2266,8 +2407,12 @@ impl<B: Backend> Driver<B> {
         let end = match due {
             Due::Hook(token, here) if current && here => {
                 a.echoed = true; // the answer is all that it needs
-                self.take_over_outside();
-                return self.b.answer_stop(&mut self.kit, &token, Some(&prompt));
+                let prompt = self.composed(false);
+                self.b
+                    .answer_stop(&mut self.kit, &token, prompt.as_deref().ok());
+                let Err(e) = prompt else { return };
+                eprintln!("the continuation cannot be composed: {e}");
+                End::Unavailable
             }
             Due::Hook(token, _) => {
                 // The native turn ends; a continuation goes on in a new
@@ -2279,6 +2424,7 @@ impl<B: Backend> Driver<B> {
                 self.b.kill(&mut self.kit);
                 if let Err(e) = self.b.revive(&mut self.kit) {
                     eprintln!("the continuation has no harness: {e}");
+                    self.kit.withdraw_reports();
                     let end = self.no_account();
                     return self.native(Native::Ended(end));
                 }
@@ -2292,7 +2438,8 @@ impl<B: Backend> Driver<B> {
             Due::Submit if !current => End::Unavailable,
             Due::Submit => {
                 let known = self.record_natives().map_err(|e| format!("lock: {e}"));
-                let Err(e) = known.and_then(|()| self.b.submit(&mut self.kit, &prompt)) else {
+                let prompt = known.and_then(|()| self.composed(false));
+                let Err(e) = prompt.and_then(|p| self.b.submit(&mut self.kit, &p)) else {
                     return;
                 };
                 eprintln!("the turn's new harness is ended: {e}");
@@ -2394,10 +2541,7 @@ impl<B: Backend> Driver<B> {
             return self.ended(&End::Completed);
         }
         self.tools.clear();
-        // A terminal outcome ends what the native session did outside any
-        // turn too, also one with no second Stop hook (an error) after a
-        // turn took that work over (#1846 r3).
-        if !self.in_turn() || self.outside {
+        if !self.in_turn() {
             self.outside_over();
         }
         let Some(a) = self.turn.as_mut() else { return };
@@ -2433,7 +2577,7 @@ impl<B: Backend> Driver<B> {
             }
             End::Quota { reset, .. } => TurnResult::RefusedBeforeWork {
                 reason: RefusalReason::Quota,
-                reset: reset.map(daimon_core::ids::Timestamp),
+                reset: reset.map(Timestamp),
             },
             End::Busy if !worked => TurnResult::RefusedBeforeWork {
                 reason: RefusalReason::Busy,
@@ -2504,6 +2648,7 @@ impl<B: Backend> Driver<B> {
             });
         }
         told.iter().for_each(emit_late);
+        self.tell_transcript();
     }
 
     /// The stop hook: the native turn is ending. The outcome is written,
@@ -2595,7 +2740,8 @@ impl<B: Backend> Driver<B> {
                 let full = continuity.is_some()
                     || self.compacted
                     || self.goal_told != Some(self.goal.revision);
-                a.prompt = render::continuation(&self.goal, full, continuity.as_deref());
+                let text = render::continuation(&self.goal, full, continuity.as_deref());
+                a.content = render::Content::Continuation(text);
                 self.goal_told = Some(self.goal.revision);
                 self.compacted = false;
                 a.granted = Some(revision);
@@ -2657,7 +2803,13 @@ impl<B: Backend> Driver<B> {
                 objective: s("objective"),
             },
             "goal_clear" => ControllerOp::GoalClear,
-            "goal_wait" => match goal_wait(args) {
+            "goal_pause" => ControllerOp::GoalPause,
+            "goal_resume" => ControllerOp::GoalResume,
+            name @ ("goal_wait" | "register_worker" | "report") => match match name {
+                "goal_wait" => goal_wait(args),
+                "register_worker" => register_worker(args),
+                _ => report(args),
+            } {
                 Ok(op) => op,
                 Err(why) => {
                     let _ = reply.send(json!({ "ok": false, "text": why }));
@@ -2703,529 +2855,53 @@ impl<B: Backend> Driver<B> {
     }
 }
 
+pub use crate::context::compose_standing;
+
+/// What resolves a controller refusal: every refusal names the call (or
+/// whose decision) that gets out of it, so no goal is left without a way out.
+pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'static str {
+    use daimon_core::contract::ControllerRefusal as R;
+    match reason {
+        R::StaleCapability => {
+            "The call named a turn that already ended or an older session: call again from the turn that runs now (or outside any turn)."
+        }
+        R::NotDeclared => "This harness's adapter does not offer controller tools.",
+        R::OutOfScope => {
+            "An arbiter answers once, with no goal and no forwarding: answer in this turn; the goal tools work in this conversation's other turns."
+        }
+        R::Unreachable => {
+            "That conversation is not reachable from this one: consult one it can reach."
+        }
+        R::NoOriginal => "Consult from a turn that answers a message.",
+        R::ChainRevoked => {
+            "The human stopped this chain: answer with what you have; a new human message authorizes consulting again."
+        }
+        R::Paused => {
+            "The human stopped this conversation (or the loop brake is spent for calls made while no turn runs): nothing runs until the human sends /resume, or until the next message or result; goal_resume lifts a braked goal from any turn."
+        }
+        R::ConsultationChainTooLong => "Answer this question yourself, without forwarding it.",
+        R::InvalidArguments => "Fix the arguments and call again.",
+        R::NoGoal => {
+            "There is no active goal: goal_set sets one (goal_resume resumes a paused one). Without a goal, goal_wait needs a condition or deadline_seconds."
+        }
+        R::NoCommission => {
+            "No commission of this conversation has that id: name the one the message or the register_worker answer gave (without an id, only the one request this turn serves is meant). A plain answer in this turn still reaches whoever asked."
+        }
+        R::GoalChanged => {
+            "The goal changed while this turn ran: goal_get reads the current goal; goal_resume adopts it for this turn, then the other goal tools act on it."
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use daimon_core::contract::{ControllerOp, WaitCondition};
     use serde_json::json;
 
-    use super::goal_wait;
-    use super::{Active, Backend, Driver, Due, End, Kit, Native, OpenReq, driver};
-    use daimon_core::contract::Capabilities;
-    use daimon_core::ids::TurnId;
-    use serde_json::Value;
-    use std::collections::VecDeque;
-    use std::sync::mpsc;
-
-    /// A harness that does nothing: the driver's own decisions are tested.
-    struct Stub;
-
-    impl Backend for Stub {
-        fn harness(&self) -> &'static str {
-            "stub"
-        }
-        fn capabilities(&self, _profile: &str) -> Option<Capabilities> {
-            Some(Capabilities::default())
-        }
-        fn open(&mut self, _kit: &mut Kit, _req: &OpenReq) -> Result<String, String> {
-            Ok(String::new())
-        }
-        fn revive(&mut self, _kit: &mut Kit) -> Result<(), String> {
-            Ok(())
-        }
-        fn submit(&mut self, _kit: &mut Kit, _text: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn interrupt(&mut self, _kit: &mut Kit) {}
-        fn translate(&mut self, _kit: &mut Kit, _generation: u64, _value: Value) -> Vec<Native> {
-            Vec::new()
-        }
-        fn exited(&mut self, _kit: &mut Kit, _generation: u64) -> Vec<Native> {
-            Vec::new()
-        }
-        fn relocate(&mut self, _kit: &mut Kit, _workspace: &str) -> Result<(), String> {
-            Ok(())
-        }
-        fn shutdown(&mut self, _kit: &mut Kit) {}
-        fn kill(&mut self, _kit: &mut Kit) {}
-    }
-
-    fn idle() -> Driver<Stub> {
-        let (tx, rx) = mpsc::channel();
-        let kit = Kit {
-            args: super::Args::default(),
-            tx,
-            rx,
-            backlog: VecDeque::new(),
-            started: Vec::new(),
-            generation: 0,
-            seq: 0,
-            version: String::new(),
-            from_person: false,
-            native_home: None,
-            wanted_model: None,
-        };
-        driver(Stub, kit, Capabilities::default())
-    }
-
-    fn told_outside(d: &Driver<Stub>) -> Option<bool> {
-        d.reported_background.as_ref().map(|(_, outside)| *outside)
-    }
-
-    /// The review's parser probe, at the driver (#1846 r3): the native
-    /// session starts a message and thinks, outside any turn, before any
-    /// text or tool. That is native work, told to the core at once; a
-    /// keep-alive alone is not.
-    #[test]
-    fn native_work_before_its_first_text_is_told_outside() {
-        let mut d = idle();
-        d.native(Native::Busy);
-        assert_eq!(
-            told_outside(&d),
-            Some(false),
-            "a keep-alive is not native work"
-        );
-        d.native(Native::Working);
-        assert_eq!(told_outside(&d), Some(true));
-        d.native(Native::Ended(End::Completed));
-        assert_eq!(told_outside(&d), Some(false));
-    }
-
-    /// The review's goal-hook finding (#1846 r3): the native session works
-    /// outside any turn, then a continuation goes on in that same native
-    /// turn. It takes the hold over at once, its pending text kept; a native
-    /// result with no second hook (an error too) leaves nothing held.
-    #[test]
-    fn a_continuation_takes_over_the_outside_hold() {
-        for end in [End::Completed, End::Failed("boom".into())] {
-            let mut d = idle();
-            d.native(Native::Working);
-            d.native(Native::Text("checking the output".into()));
-            assert_eq!(told_outside(&d), Some(true));
-            let mut a = Active::new(TurnId::new("t2"), true);
-            a.echoed = false;
-            a.due = Some(Due::Hook("token".into(), true));
-            d.turn = Some(a);
-            d.give();
-            assert_eq!(told_outside(&d), Some(false), "not taken over");
-            assert!(d.outside_draft.is_empty(), "its pending text was not kept");
-            // Something outside slipped in after all; the result ends it.
-            d.outside = true;
-            d.native(Native::Ended(end.clone()));
-            assert!(!d.outside, "{end:?}: the hold outlived the continuation");
-        }
-    }
-
-    /// The review's attribution probe (#1846 r4), through both takeover
-    /// paths: tool 1 of T1 wakes the session, which writes part of its
-    /// report; T2 takes over, starts tool 2 and completes; tool 2 wakes the
-    /// session, which writes its own report. Each report goes to its own
-    /// turn: the first wake is retired with the text it explained.
-    #[test]
-    fn each_background_report_keeps_its_own_turn_after_a_takeover() {
-        for hook in [true, false] {
-            let mut d = idle();
-            d.started_by.insert("tool1".into(), TurnId::new("t1"));
-            d.native(Native::Woken(Some("tool1".into())));
-            d.native(Native::Text("the first report so far".into()));
-            if hook {
-                let mut a = Active::new(TurnId::new("t2"), true);
-                a.echoed = false;
-                a.due = Some(Due::Hook("token".into(), true));
-                d.turn = Some(a);
-                d.give();
-            } else {
-                let mut a = Active::new(TurnId::new("t2"), false);
-                a.committed = true;
-                d.turn = Some(a);
-                d.native(Native::Echoed);
-            }
-            d.native(Native::ToolStart("tool2".into()));
-            d.native(Native::Ended(End::Completed));
-            d.native(Native::Woken(Some("tool2".into())));
-            d.native(Native::Text("the second report".into()));
-            d.native(Native::Ended(End::Completed));
-            let lates: Vec<_> = d
-                .journal
-                .late
-                .iter()
-                .map(|l| (l.turn.as_ref().map(|t| t.0.clone()), l.text.clone()))
-                .collect();
-            assert_eq!(
-                lates,
-                [
-                    (
-                        Some("t1".to_string()),
-                        "the first report so far".to_string()
-                    ),
-                    (Some("t2".to_string()), "the second report".to_string())
-                ],
-                "hook {hook}"
-            );
-        }
-    }
-
-    /// A wake whose report has not begun yet is not consumed by a takeover
-    /// (journey J16 `wake=early`): it is still owed, and keeps deciding the
-    /// report's origin.
-    #[test]
-    fn a_takeover_keeps_a_wake_whose_report_has_not_begun() {
-        let mut d = idle();
-        d.started_by.insert("tool1".into(), TurnId::new("t1"));
-        d.native(Native::Woken(Some("tool1".into())));
-        let mut a = Active::new(TurnId::new("t2"), false);
-        a.committed = true;
-        d.turn = Some(a);
-        d.native(Native::Echoed);
-        assert_eq!(d.woken, [Some(TurnId::new("t1"))]);
-    }
-
-    /// The review's wake probe (#1846 r5), through both takeover paths:
-    /// T1's tool wakes the session, which only thinks (or writes an empty
-    /// chunk, or nothing) before T2 takes over; T2 starts tool 2 and
-    /// completes; tool 2 wakes the session, which reports "Only B". T1's
-    /// wake was explained by no text, so both turns may be that report's
-    /// origin: it is kept unattributed, never given to T2's audience. A
-    /// wake that real text explained is retired with it.
-    #[test]
-    fn a_wake_no_text_explained_survives_a_takeover() {
-        type Before = fn(&mut Driver<Stub>);
-        let rows: [(&str, Before, Option<&str>); 5] = [
-            (
-                "wake alone",
-                |d| d.native(Native::Woken(Some("tool1".into()))),
-                None,
-            ),
-            (
-                "wake, then thinking",
-                |d| {
-                    d.native(Native::Woken(Some("tool1".into())));
-                    d.native(Native::Working);
-                },
-                None,
-            ),
-            (
-                "wake, then an empty chunk",
-                |d| {
-                    d.native(Native::Woken(Some("tool1".into())));
-                    d.native(Native::Text(String::new()));
-                },
-                None,
-            ),
-            (
-                "a written part for T0, then T1's wake",
-                |d| {
-                    d.native(Native::Woken(Some("tool0".into())));
-                    d.native(Native::Part("for T0".into()));
-                    d.native(Native::Woken(Some("tool1".into())));
-                },
-                None,
-            ),
-            (
-                "wake, then a written part for T1",
-                |d| {
-                    d.native(Native::Woken(Some("tool1".into())));
-                    d.native(Native::Part("for T1".into()));
-                },
-                Some("t2"),
-            ),
-        ];
-        for (name, before, origin) in rows {
-            for hook in [true, false] {
-                let mut d = idle();
-                d.started_by.insert("tool0".into(), TurnId::new("t0"));
-                d.started_by.insert("tool1".into(), TurnId::new("t1"));
-                before(&mut d);
-                if hook {
-                    let mut a = Active::new(TurnId::new("t2"), true);
-                    a.echoed = false;
-                    a.due = Some(Due::Hook("token".into(), true));
-                    d.turn = Some(a);
-                    d.give();
-                } else {
-                    let mut a = Active::new(TurnId::new("t2"), false);
-                    a.committed = true;
-                    d.turn = Some(a);
-                    d.native(Native::Echoed);
-                }
-                d.native(Native::ToolStart("tool2".into()));
-                d.native(Native::Ended(End::Completed));
-                d.native(Native::Woken(Some("tool2".into())));
-                d.native(Native::Text("Only B".into()));
-                d.native(Native::Ended(End::Completed));
-                let of = |text: &str| {
-                    let found = d.journal.late.iter().find(|l| l.text == text);
-                    found.map(|l| l.turn.as_ref().map(|t| t.0.clone()))
-                };
-                assert_eq!(
-                    of("Only B"),
-                    Some(origin.map(String::from)),
-                    "{name}, hook {hook}"
-                );
-                if name.contains("T0") {
-                    assert_eq!(of("for T0"), Some(Some("t0".into())), "{name}");
-                }
-                if name.contains("part for T1") {
-                    assert_eq!(of("for T1"), Some(Some("t1".into())), "{name}");
-                }
-            }
-        }
-    }
-
-    /// The review's later-wake probe (#1846 r6), through both takeover
-    /// paths: the session writes a draft ("already here") after T0's wake,
-    /// or before any wake; T1's wake comes after its last byte, and then the
-    /// session writes no more, repeats the same cumulative snapshot,
-    /// finalizes exactly that text (also after a repeated snapshot, as the
-    /// Claude parser gives it), or drops the draft. No new text answers T1,
-    /// so its wake stays owed: the earlier draft keeps its own origin (T0,
-    /// or none without a wake before it), and the later "Only B" of T2 is
-    /// kept unattributed.
-    #[test]
-    fn a_wake_after_the_draft_changes_neither_its_origin_nor_what_it_retires() {
-        type Then = fn(&mut Driver<Stub>);
-        let rows: [(&str, Then); 5] = [
-            ("no more text", |_| {}),
-            ("the same snapshot", |d| {
-                d.native(Native::Text("already here".into()));
-            }),
-            ("a part identical to the draft", |d| {
-                d.native(Native::Part("already here".into()));
-            }),
-            ("the same snapshot, then an identical part", |d| {
-                d.native(Native::Text("already here".into()));
-                d.native(Native::Part("already here".into()));
-            }),
-            ("drafts over", |d| d.native(Native::DraftsOver)),
-        ];
-        let mut wrong = Vec::new();
-        for t0 in [true, false] {
-            for (name, then) in rows {
-                for hook in [true, false] {
-                    let mut d = idle();
-                    d.started_by.insert("tool0".into(), TurnId::new("t0"));
-                    d.started_by.insert("tool1".into(), TurnId::new("t1"));
-                    if t0 {
-                        d.native(Native::Woken(Some("tool0".into())));
-                    }
-                    d.native(Native::Working);
-                    d.native(Native::Text("already here".into()));
-                    d.native(Native::Woken(Some("tool1".into())));
-                    d.native(Native::Working);
-                    then(&mut d);
-                    if hook {
-                        let mut a = Active::new(TurnId::new("t2"), true);
-                        a.echoed = false;
-                        a.due = Some(Due::Hook("token".into(), true));
-                        d.turn = Some(a);
-                        d.give();
-                    } else {
-                        let mut a = Active::new(TurnId::new("t2"), false);
-                        a.committed = true;
-                        d.turn = Some(a);
-                        d.native(Native::Echoed);
-                    }
-                    d.native(Native::ToolStart("tool2".into()));
-                    d.native(Native::Ended(End::Completed));
-                    d.native(Native::Woken(Some("tool2".into())));
-                    d.native(Native::Text("Only B".into()));
-                    d.native(Native::Ended(End::Completed));
-                    let of = |text: &str| -> Vec<Option<String>> {
-                        let lates = d.journal.late.iter().filter(|l| l.text == text);
-                        lates
-                            .map(|l| l.turn.as_ref().map(|t| t.0.clone()))
-                            .collect()
-                    };
-                    let case = format!("t0 {t0}, {name}, hook {hook}");
-                    let earlier: Vec<_> = if name == "drafts over" {
-                        Vec::new()
-                    } else {
-                        vec![t0.then(|| "t0".to_string())]
-                    };
-                    let got = (of("already here"), of("Only B"));
-                    if got != (earlier.clone(), vec![None]) {
-                        wrong.push(format!(
-                            "{case}: {got:?}, not {:?}",
-                            (earlier, [None::<String>])
-                        ));
-                    }
-                }
-            }
-        }
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    }
-
-    /// The late texts outside any turn, by text: each with its turn.
-    fn lates(d: &Driver<Stub>) -> Vec<(String, Option<String>)> {
-        let late = d.journal.late.iter();
-        late.map(|l| (l.text.clone(), l.turn.as_ref().map(|t| t.0.clone())))
-            .collect()
-    }
-
-    /// A driver idle outside any turn: T0's wake if `t0`, then a top-level
-    /// message drafts "already here", then T1's wake, after its last byte.
-    fn drafted_then_woken(t0: bool) -> Driver<Stub> {
-        let mut d = idle();
-        d.started_by.insert("tool0".into(), TurnId::new("t0"));
-        d.started_by.insert("tool1".into(), TurnId::new("t1"));
-        if t0 {
-            d.native(Native::Woken(Some("tool0".into())));
-        }
-        d.native(Native::MessageStarted);
-        d.native(Native::Working);
-        d.native(Native::Text("already here".into()));
-        d.native(Native::Woken(Some("tool1".into())));
-        d
-    }
-
-    /// The review's closing probe (#1846 r7), as the Claude parser now
-    /// gives each path: an assistant frame then the result; the Stop hook's
-    /// last message (no assistant frame) then the result; the result alone.
-    /// The final part is attributed with its draft's evidence before the
-    /// drafts' end drops it: T0, or nobody without T0's wake, never T1.
-    #[test]
-    fn every_closing_path_attributes_the_final_part_with_its_drafts_evidence() {
-        let part = || Native::Part("already here".into());
-        let paths: [(&str, Vec<Native>); 3] = [
-            (
-                "assistant, then result",
-                vec![part(), Native::DraftsOver, Native::Ended(End::Completed)],
-            ),
-            (
-                "stop hook, then result",
-                vec![
-                    part(),
-                    Native::DraftsOver,
-                    Native::StopHook("h1".into()),
-                    Native::DraftsOver,
-                    Native::Ended(End::Completed),
-                ],
-            ),
-            (
-                "result alone",
-                vec![part(), Native::DraftsOver, Native::Ended(End::Completed)],
-            ),
-        ];
-        for t0 in [true, false] {
-            for (name, events) in &paths {
-                let mut d = drafted_then_woken(t0);
-                for e in events.clone() {
-                    d.native(e);
-                }
-                let origin = t0.then(|| "t0".to_string());
-                assert_eq!(
-                    lates(&d),
-                    [("already here".to_string(), origin)],
-                    "t0 {t0}, {name}"
-                );
-            }
-        }
-    }
-
-    /// The review's message probe (#1846 r7): after the draft and T1's wake,
-    /// a new top-level message writes the same words, or fresh ones, and its
-    /// assistant frame finalizes them. Equal words in another message are
-    /// not the first message's evidence: both wakes are outstanding (None),
-    /// or only T1's (T1).
-    #[test]
-    fn a_new_message_with_the_same_words_does_not_inherit_the_earlier_turn() {
-        for t0 in [true, false] {
-            for text in ["already here", "fresh text"] {
-                let mut d = drafted_then_woken(t0);
-                d.native(Native::MessageStarted);
-                d.native(Native::Working);
-                d.native(Native::Text(text.into()));
-                d.native(Native::Part(text.into()));
-                d.native(Native::DraftsOver);
-                d.native(Native::Ended(End::Completed));
-                let origin = (!t0).then(|| "t1".to_string());
-                assert_eq!(lates(&d), [(text.to_string(), origin)], "t0 {t0}, {text}");
-            }
-        }
-    }
-
-    /// The adversarial pass over the other ways a draft ends (#1846 r7).
-    #[test]
-    fn a_draft_ends_with_its_own_evidence_however_it_ends() {
-        let t0 = || Some("t0".to_string());
-        // Extended after T1's wake: the bytes it adds may be T1's.
-        let mut d = drafted_then_woken(true);
-        d.native(Native::Text("already here, and more".into()));
-        d.native(Native::Part("already here, and more".into()));
-        d.native(Native::Ended(End::Completed));
-        assert_eq!(
-            lates(&d),
-            [("already here, and more".into(), None)],
-            "extended"
-        );
-        // A genuine discard: no part, so nothing is written, and the wakes stay.
-        let mut d = drafted_then_woken(true);
-        d.native(Native::DraftsOver);
-        d.native(Native::Ended(End::Completed));
-        assert!(lates(&d).is_empty(), "discarded: {:?}", lates(&d));
-        // Interrupted: the draft is kept with its own evidence.
-        let mut d = drafted_then_woken(true);
-        d.native(Native::Ended(End::Interrupted));
-        assert_eq!(lates(&d), [("already here".into(), t0())], "interrupted");
-        // A new message that writes nothing drops the old draft, not the wakes:
-        // the next report has both behind it.
-        let mut d = drafted_then_woken(true);
-        d.native(Native::MessageStarted);
-        d.native(Native::Part("Only B".into()));
-        d.native(Native::Ended(End::Completed));
-        assert_eq!(lates(&d), [("Only B".into(), None)], "a new message");
-        // A part already written keeps its turn across a later message.
-        let mut d = drafted_then_woken(true);
-        d.native(Native::Part("already here".into()));
-        d.native(Native::MessageStarted);
-        d.native(Native::Text("Only B".into()));
-        d.native(Native::Ended(End::Completed));
-        assert_eq!(
-            lates(&d),
-            [("already here".into(), t0()), ("Only B".into(), None)],
-            "parts kept"
-        );
-    }
-
-    /// In a turn, a new message changes nothing of the turn's answer: its
-    /// drafts and parts are the turn's, as before (#1846 r7).
-    #[test]
-    fn a_message_boundary_in_a_turn_keeps_its_answer() {
-        let mut d = idle();
-        let mut a = Active::new(TurnId::new("t2"), false);
-        a.committed = true;
-        d.turn = Some(a);
-        d.native(Native::Echoed);
-        d.native(Native::MessageStarted);
-        d.native(Native::Text("first".into()));
-        d.native(Native::Part("first".into()));
-        d.native(Native::MessageStarted);
-        d.native(Native::Text("second".into()));
-        d.native(Native::Part("second".into()));
-        d.native(Native::DraftsOver);
-        let daimon_core::model::TurnResult::Completed { parts, .. } = d.completed() else {
-            panic!("not completed")
-        };
-        let texts: Vec<_> = parts.iter().map(|p| p.text.as_str()).collect();
-        assert_eq!(texts, ["first", "second"]);
-        assert!(lates(&d).is_empty());
-    }
-
-    /// A person's turn whose prompt the native session read takes the hold
-    /// over the same way.
-    #[test]
-    fn a_read_prompt_takes_over_the_outside_hold() {
-        let mut d = idle();
-        d.native(Native::Text("still writing".into()));
-        assert_eq!(told_outside(&d), Some(true));
-        let mut a = Active::new(TurnId::new("t3"), false);
-        a.committed = true;
-        d.turn = Some(a);
-        d.native(Native::Echoed);
-        assert_eq!(told_outside(&d), Some(false));
-    }
+    use super::{goal_wait, register_worker, report};
 
     #[test]
-    fn goal_wait_takes_one_condition_and_no_command() {
+    fn goal_wait_takes_conditions_and_no_command() {
         let op =
             goal_wait(&json!({ "reason": "CI", "unit": "ci.service", "deadline_seconds": 60 }));
         assert_eq!(
@@ -3241,6 +2917,49 @@ mod tests {
             })
         );
         assert!(goal_wait(&json!({ "reason": "x", "command": ["gh", "pr", "checks"] })).is_err());
-        assert!(goal_wait(&json!({ "reason": "x", "seconds": 5, "file": "/a" })).is_err());
+        let on = |args: serde_json::Value| match goal_wait(&args) {
+            Ok(ControllerOp::GoalWait { on, .. }) => on,
+            other => panic!("{other:?}"),
+        };
+        let (time, a, b) = (
+            WaitCondition::Time { after_ms: 5_000 },
+            WaitCondition::File { path: "/a".into() },
+            WaitCondition::File { path: "/b".into() },
+        );
+        assert_eq!(
+            on(json!({ "reason": "x", "seconds": 5, "file": "/a" })),
+            WaitCondition::Any {
+                of: vec![time, a.clone()]
+            }
+        );
+        assert_eq!(
+            on(json!({ "reason": "x", "files": ["/a", "/b"], "all": true })),
+            WaitCondition::All { of: vec![a, b] }
+        );
+        assert_eq!(on(json!({ "reason": "x" })), WaitCondition::Message);
+        assert!(goal_wait(&json!({ "reason": "x", "files": [1] })).is_err());
+    }
+
+    #[test]
+    fn a_worker_needs_a_mark_of_its_end_and_a_report_a_known_state() {
+        let op =
+            register_worker(&json!({ "label": "tests", "file": "/x/done", "check_seconds": 600 }));
+        assert_eq!(
+            op,
+            Ok(ControllerOp::Worker {
+                label: "tests".into(),
+                on: WaitCondition::File {
+                    path: "/x/done".into()
+                },
+                check_ms: Some(600_000),
+                every_ms: None,
+            })
+        );
+        assert!(register_worker(&json!({ "label": "tests" })).is_err());
+        assert!(report(&json!({ "state": "accepted" })).is_err());
+        assert!(matches!(
+            report(&json!({ "state": "done", "text": "all pass" })),
+            Ok(ControllerOp::Report { commission, .. }) if commission.is_empty()
+        ));
     }
 }

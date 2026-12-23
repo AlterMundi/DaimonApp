@@ -303,6 +303,111 @@ new slot without a second transition.
 - a stale decision;
 - a pre-work refusal against an already accepted effect.
 
+## Account owner
+
+Claude Code 2.1.346 records which login started a session: a
+`session-owner` record (`accountUuid`, `organizationUuid`) in its
+transcript. An interactive console that resumes the session under another
+login stops at a dialog ("This session belongs to another account": Exit,
+Change login, Copy to … and continue). The pool never sends a console there.
+
+Before any rule chooses a slot for a resumed console session, the broker
+reads the transcript's latest `session-owner` record and the login each slot's
+profile names (`.claude.json` `oauthAccount.accountUuid`, never a credential
+file):
+
+| Owner | Selection |
+|---|---|
+| No record, the transcript read to its end (or no transcript) | Unchanged. |
+| A slot's login | The session runs on that slot. When it is pinned elsewhere, the offer is an `owner` move by the ordinary verified transfer (`hand_off`, `export_session`: the current copy is exported, a divergent copy on the owner's slot is set aside). |
+| A slot's login, slot limited, expired or logged out | `claude_owner_subscription_unavailable` with `resetsAt`: an ordinary quota wait. It never goes to another slot. |
+| Unknown: the transcript cannot be read, a `session-owner` record is damaged, or no slot matched and a slot's login cannot be read | The pin is kept and nothing moves (journal `owner_unknown`, at most hourly). Unknown is not absent. |
+| A login in no slot | `console_account_owner_dialog` at once (journal `owner_outside_pool`). The exit is `/new`, or adding that login to the pool. |
+
+This holds for every rule that picks a slot: the pin, quota decisions and
+early (headroom) moves. When the owner is known but the move to
+its slot is not allowed now (`failover` off, or a turn that cannot move a
+console), the original is held with `claude_owner_move_unavailable`
+(journal `owner_move_held`); it never runs on another slot. Agent SDK
+sessions (`sdk`) are not affected by the owner rule: they show no dialog.
+
+A refusal that Claude reported without a reset time (`usage` `rejected`, no
+`resetsAt`) counts for `UNDATED_REJECTION_SECONDS` (one hour) after it was
+observed; the owner's wait names that time as `recheckAt`: a next check,
+not a promised recovery. Held originals are
+redelivered on their own schedule and select again without any model call,
+so the wait ends by itself; a slot still refusing is observed again by its
+next turn.
+
+### One gate for every move
+
+Every move commits only through `move_gate`, in `hand_off`. It checks all of:
+
+- **target usable**: not expired or draining, not limited, with headroom,
+  its login valid (`claude_pinned_subscription_unavailable`);
+- **history proven**: the transcript on the pinned slot is present (missing is
+  not proven; `claude_continuation_history_unverified`, held);
+- **owner** (console sessions): the latest `session-owner` of the transcript
+  the session runs on is the target slot's login or absent, read by the same `session_owner` the selection
+  uses (`console_account_owner_dialog`);
+- **writer gone** (console sessions): the worker observed the console's
+  process end before anything is exported (`observed_stop`, shared by slot
+  moves and seat proxy adoption; workspace moves ask the same evidence in
+  `relocate_history`, below). Only positive evidence
+  counts: tmux does not answer, systemd answers that the unit is inactive,
+  failed or not loaded and its cgroup holds no process (`unit_ended`), and
+  `pgrep` finds no process of this user running Claude on the session (which
+  also covers a console outside its unit). No answer from systemd, an active
+  or deactivating unit or any live process is `console_stop_unconfirmed`:
+  held, nothing moves, the pin stays, and every automatic redelivery of the
+  original tries again.
+
+The kinds of move are `quota`, `expired`, `auth`, `headroom`, `separate` and
+`owner`. Ordinary selection never chooses an unusable target either: a new
+session, a quota move or an owner move skips a slot that is expired, past
+its `drainingAt`, limited, or refused without a reset time (for an hour),
+console and Agent SDK alike. A live pin on a draining slot keeps running
+until it expires, as before.
+
+Owner continuations (`continuations` in the pool file) are retired: nothing
+chooses by them. An entry still in a pool file does not invalidate it; it is
+ignored and journaled once as `pool_configuration_leftover`. Remove it.
+
+### One guard before moving history
+
+A console worker moves a session's history to another directory only through
+`relocate_history`: a settled workspace move and a turn that carries one both
+go through it. It adds one check to the directory move and changes nothing
+else in it: before the first file of the batch is touched, whenever there is
+a previous console (one not recorded as started in the new directory), that
+console's end must be observed with `writer_ended`, the same positive
+evidence as above. tmux not answering is not proof. Not proven: nothing is
+touched, the settle refuses (`effects: false` by construction) and a turn is
+held, both with `console_stop_unconfirmed`. The message stays held and
+visible with its reason, and every automatic redelivery checks again. If the
+previous console never ends, the notice says so and names the human exits:
+an operator stops it, or /new starts a fresh conversation. After the check,
+`relocate_everywhere` runs unchanged to its end. A console already started
+in the new directory is no previous console, so a copy kept from an earlier
+finished move holds no turn.
+
+The directory move itself (`relocate_transcript`, `relocate_everywhere`,
+their conflict rules and the settle's `effects`) is the one the installed
+Gateway runs. Its remaining windows (a writer appearing between two files of
+one batch, two session directories with different subagent histories, a
+partial move, an abort that hides a subagent directory only the new
+directory holds) are tracked in #1909.
+
+The console worker recognises the dialog only by its literal text, as the
+last thing on screen in two consecutive captures with no live prompt below
+it. It then fails the turn at once with `console_account_owner_dialog`, the
+screen kept in `last-screen.txt`, and never presses a key in it. The Topic
+failure alert names the exits.
+
+When a move ends on the slot Gateway last saw (a
+move Gateway never received), the worker reports no transition: from = to
+is not a move.
+
 ## Pool breaker
 
 A runaway session must never burn the whole pool seat by seat. The breaker
@@ -510,8 +615,8 @@ Private (`0600`, owner only), at most 32 slots:
 
 `email` exists only to verify that the slot's login is the expected account.
 It stays in this private file. An unnamed account is reported as
-`slot-<position>`. Existing `continuations` entries (owner-selected moves
-bound to an exact prior scope) remain valid.
+`slot-<position>`. A leftover `continuations` entry (retired owner-selected
+moves) is ignored and journaled once; it no longer moves anything.
 
 The SDK owner profile selects the pool with `"accountPoolFile": "<path>"`
 next to its `subscriptionEmail`.
@@ -529,6 +634,12 @@ For each slot the report gives `state` (`available`, `limited`,
 lists recent transitions by slot name. With `--verify`, `login` is
 `valid`, `missing` or `other_account`, and `plan` is the subscription
 type. The report contains no account names, paths or credential data.
+
+`loginEnd` is the slot login's own end, read from the date Claude Code keeps
+in the slot's `.credentials.json` (`claudeAiOauth.refreshTokenExpiresAt`,
+never the token): `state` (`ok`, `ending`, `ended` or `unreadable`), `endsAt`,
+`earliestEndAt` and `daysLeft` until the earliest end. A slot whose login
+ended reports `login_required`. See [Login end](#login-end).
 
 When a canonical profile exists, each slot also has `profile` (`in_sync` or
 `drift`) and, on drift, `profileDrift`: the item names that differ, such as
@@ -613,6 +724,90 @@ To retire a plan, set `drainingAt` (no new sessions) and later `expiresAt`
 (no further turns) on its entry. With failover on, its pinned sessions then
 move at their next turn. Do not delete a slot directory while sessions are
 pinned to it.
+
+## Login end
+
+A slot's login lasts 30 days from the sign-in. Access refreshes (every few
+hours, by Claude Code itself or `refresh-idle`) do not move that date; only a
+person signing in again does. Claude Code 2.1.354 states it as a window, for
+example "this sign-in ends between 2026-12-30 and 2027-01-02 ... Renewing it
+does not move those dates", where the later date is the stored
+`refreshTokenExpiresAt`; the pool counts from the earlier one, three days
+before it.
+
+**Incident.** Five days before a slot's earliest end the pool opens one
+incident for that slot (key `pool-login-<slot>`, tier `login`): a breaker
+alert record that the existing drain on the `refresh-idle` timer forwards as
+a `daimon-alerts/v1` incident with phase `claude-pool-login`, `problem_code:
+authentication_failed` (a human-action code: the paired human is told, since
+only a person can sign in) and `operation_id` `claude-pool__pool-login-<slot>`.
+Its summary names the slot, both dates and the days left; its action says
+what the person does ([Login renewal](#login-renewal)).
+
+- Revision 1 opens it (`warning`); passing the earliest end raises the same
+  incident once as revision 2 (`error`); revision 3 resolves it. Every
+  opening is its own incident: its id comes from the opening's durable record
+  number, so two openings in the same second never share an id.
+- It resolves when the slot's end date moves (a person signed in again), when
+  the slot leaves the pool (`expiresAt`) no later than the earliest end, or
+  when the slot is removed from the pool file. A slot that is still in the
+  pool at its earliest end is warned, even if it leaves before the later date.
+- An unreadable date (missing, malformed, or not a finite positive number)
+  opens its own incident (the date "cannot be read", never fine), for that
+  slot only. An unreadable reading never resolves an open incident of a slot
+  that stays, so a file caught mid-write cannot close and reopen it; a slot
+  that leaves the pool lets it go.
+- If Alerts refuses a record itself (`invalid_request`, a revision or
+  provenance conflict, a resolved incident), the drain journals
+  `alert_rejected` with the record id, tier and code and goes on with the
+  next records; only an unreachable or unauthorized Alerts stops the drain
+  for a retry.
+- Deterministic: no model call and no Claude Code run; the check reads one
+  date per slot on every drain and every `breaker-alerts` read.
+
+**What a conversation sees when its slot's login ends.** The last access
+token still works for up to eight hours. After that:
+
+- A seat-proxied session (bodies outside the pool host, pool-host consoles
+  through the proxy) moves to another slot at its next request: the proxy
+  skips a slot whose access token expires within a minute, and a provider 401
+  sends the same request once to the next slot. The conversation goes on.
+- A Claude Code process running directly in the slot's directory fails its
+  next request: Claude Code says "this login reached its time limit and
+  cannot be renewed. Run `claude auth login` to sign in again". The
+  transcript stays in the slot; after a renewal in place, or a move to another
+  slot, the same session resumes.
+- `refresh-idle` reports the slot `still_expiring` and exits 1 on every run.
+
+## Login renewal
+
+A slot whose login ends needs its account owner to sign in again; the person
+only signs in and returns the one-time code through a secure drop, as in
+[Adding a plan](#adding-a-plan). The supported operator procedure for an
+enrolled slot, which must never change the login of a directory that is
+serving, is a separate change. Until it lands, renew a slot only after it has
+been drained with its own `drainingAt` and `expiresAt` and every consumer of
+it has positively finished. Then, in that slot's own directory:
+
+1. Log in once, exactly as step 2 of [Adding a plan](#adding-a-plan).
+2. Check the login without printing it:
+   `CLAUDE_CONFIG_DIR="$slot_config" claude auth status >/dev/null && echo logged-in`.
+   Do **not** run `enroll`: the slot is already enrolled, and `enroll`
+   refuses an enrolled directory (`already_enrolled`).
+3. Run `report --verify` and require that slot's entry to show
+   `"login":"valid"` (same first-party account as enrolled) and a later
+   `loginEnd`. Only then put its lifetimes back. Any other `login` value
+   (`missing`, `other_account`) leaves the slot drained.
+
+**`claude setup-token` is not a drop-in for pool slots.** It creates a
+long-lived token (documented as one year) for the same subscription, with no
+per-use billing, but it is used through `CLAUDE_CODE_OAUTH_TOKEN`, not stored
+in the slot's `.credentials.json`, which the seat proxy, `refresh-idle`,
+`report --verify` and this login check read. Claude Code also limits such a
+token to `user:inference` ("env-var and setup-token sessions default to
+user:inference only"), so anything that needs the profile, sessions or MCP
+scopes of a full login does not work with it, and the variable does not reach
+background sessions. Adopting it would be a separate pool change.
 
 ## Seat proxy for bodies outside the pool host
 

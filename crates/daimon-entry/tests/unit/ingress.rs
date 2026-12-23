@@ -1,4 +1,5 @@
 use super::*;
+use daimon_core::model::AuthorEvidence;
 use serde_json::json;
 
 fn config() -> Config {
@@ -86,7 +87,12 @@ fn stops_from_a_command_or_a_typed_stop_order_are_controls() {
                 update("/resume@bot")
             )
         ),
-        Item::Control("resume".into())
+        Item::Resume {
+            author: Author::Human {
+                id: HumanId::new("100")
+            },
+            reply: home(&c, Some(41)),
+        }
     );
     assert_eq!(
         item(
@@ -170,6 +176,7 @@ fn the_old_engines_recognition_is_applied_as_it_is() {
             ),
         );
         match want {
+            Some("resume") => assert!(matches!(got, Item::Resume { .. }), "{text}: {got:?}"),
             Some(op) => assert_eq!(got, Item::Control(op.into()), "{text}"),
             None => assert!(matches!(&got, Item::Unavailable(_)), "{text}: {got:?}"),
         }
@@ -208,7 +215,7 @@ fn the_old_engines_recognition_is_applied_as_it_is() {
 #[test]
 fn unknown_commands_are_answered_and_never_stop() {
     let c = config();
-    for text in ["/fork", "/pause@bot", "/loop ship it", "/status now"] {
+    for text in ["/status all", "/pause@bot", "/fork"] {
         for kind in [IngressKind::Human, IngressKind::Control] {
             let got = item(&c, &entry(EntryPoint::Telegram, kind, update(text)));
             assert!(
@@ -358,25 +365,25 @@ fn a_typed_app_control_is_a_control() {
             &entry(
                 EntryPoint::Web,
                 IngressKind::Human,
-                json!({"text": text, "client_id": "c"}),
+                json!({"text": text, "client_id": "c", "author": 100}),
             ),
         )
     };
-    assert_eq!(ask("/resume"), Item::Control("resume".into()));
+    assert!(matches!(ask("/resume"), Item::Resume { .. }));
     assert_eq!(ask(" /stop "), Item::Control("stop".into()));
     assert_eq!(ask("/interrupt"), Item::Control("stop".into()));
     assert!(matches!(ask("siguiente"), Item::Original(_)));
-    assert_eq!(
+    assert!(matches!(
         item(
             &config(),
             &entry(
                 EntryPoint::Web,
                 IngressKind::Control,
-                json!({"op": "resume"})
+                json!({"op": "resume", "author": 100})
             )
         ),
-        Item::Control("resume".into())
-    );
+        Item::Resume { .. }
+    ));
     // SabioAstra r6 #1797-2: an interruption names the instant it was
     // asked, never a conversation Stop.
     assert_eq!(
@@ -447,16 +454,26 @@ fn a_heartbeat_batch_is_the_heartbeats_and_shown_in_the_topic() {
 }
 
 #[test]
-fn a_tribe_request_is_the_humans_and_answered_in_the_topic() {
+fn a_tribe_request_is_a_members_and_answered_in_the_topic() {
     let p = json!({"tribe": {"id": "a"}, "dedup": "tribu:a", "text": "@daimon hola"});
     let Item::Original(o) = item(&config(), &entry(EntryPoint::Matrix, IngressKind::Human, p))
     else {
         panic!("not an original")
     };
-    assert_eq!(o.author, human(&config()));
+    // A member of the tribe, unnamed: kept under the member's own
+    // identifier, never the paired human's, with no evidence said (an
+    // earlier release reads it as someone who is not the paired human).
+    assert_eq!(
+        o.author,
+        Author::Human {
+            id: HumanId::new(daimon_core::model::TRIBE_MEMBER)
+        }
+    );
+    assert_ne!(o.author, human(&config()));
     assert_eq!(o.surface, Surface::Matrix);
     assert_eq!(o.return_address.surface, Surface::Telegram);
     assert_eq!(o.dedup.as_deref(), Some("tribu:a"));
+    assert_eq!(evidence_of(&o), None);
 }
 
 #[test]
@@ -551,6 +568,174 @@ fn reserved_items_come_before_fresh_ones() {
     assert_eq!(item(&config(), &items[1]), Item::Control("stop".into()));
 }
 
+fn telegram_renew(args: &str, from: Option<i64>) -> Item {
+    let mut u = recognized_update(
+        &format!("/renew {args}"),
+        json!({"command": "/renew", "args": args}),
+    );
+    match from {
+        Some(id) => u["message"]["from"]["id"] = json!(id),
+        None => {
+            u["message"].as_object_mut().map(|m| m.remove("from"));
+        }
+    }
+    item(
+        &config(),
+        &entry(EntryPoint::Telegram, IngressKind::Control, u),
+    )
+}
+
+/// Review of #1872, item 1: only the paired human's own command renews,
+/// recorded as his; another participant of the topic, or a sender that
+/// cannot be verified, is told so where they wrote and nothing changes.
+#[test]
+fn only_the_paired_humans_renew_counts_as_his() {
+    let c = config();
+    let topic = home(&c, Some(41));
+    assert_eq!(
+        telegram_renew("the thread is stuck", Some(100)),
+        Item::Renew {
+            author: crate::human(&c),
+            reason: "the thread is stuck".into(),
+            reply: topic.clone(),
+        }
+    );
+    for other in [Some(999), None] {
+        let got = telegram_renew("", other);
+        assert!(
+            matches!(&got, Item::Tell(at, text) if *at == topic && text.starts_with("Only the paired human")),
+            "{other:?}: {got:?}"
+        );
+    }
+    // From the app: the sender the item names, never a default.
+    let web = |payload: Value| item(&c, &entry(EntryPoint::Web, IngressKind::Control, payload));
+    let paired = web(json!({"op": "renew", "reason": "stuck", "author": "100", "client_id": "w1"}));
+    assert!(
+        matches!(&paired, Item::Renew { author, reason, .. } if *author == crate::human(&c) && reason == "stuck"),
+        "{paired:?}"
+    );
+    for payload in [
+        json!({"op": "renew", "author": "999", "client_id": "w2"}),
+        json!({"op": "renew", "client_id": "w3"}),
+        json!({"text": "/renew", "author": "999", "client_id": "w4"}),
+    ] {
+        let kind = if payload["op"].is_string() {
+            IngressKind::Control
+        } else {
+            IngressKind::Human
+        };
+        let got = item(&c, &entry(EntryPoint::Web, kind, payload.clone()));
+        assert!(matches!(&got, Item::Tell(..)), "{payload}: {got:?}");
+    }
+}
+
+/// Review of #1872, item 2: the reply goes where the command came from,
+/// once, with the effect or the refusal: an app command is answered in the
+/// app even after Telegram input, a Telegram one in its topic even after app
+/// input, and the first command of a conversation is answered too.
+#[test]
+fn a_renewal_is_answered_once_where_it_was_asked() {
+    use daimon_core::model::Surface;
+    let c = config();
+    let web_reply = |id: &str| ReturnAddress {
+        surface: Surface::Web,
+        conversation: c.conversation.id.clone(),
+        message: Some(id.to_string()),
+    };
+    let open = || {
+        let store = daimon_core::store::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+        let mut core = daimon_core::engine::Core::open(
+            store,
+            crate::core_config(&c),
+            daimon_core::ids::Timestamp(1_000),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        crate::prepare(&mut core, &c, None).unwrap_or_else(|e| panic!("{e}"));
+        core
+    };
+    let conv = ConversationId::new(&c.conversation.id);
+    let notices = |core: &daimon_core::engine::Core| {
+        core.observe()
+            .deliveries
+            .into_iter()
+            .map(|d| (d.destination, d.text))
+            .collect::<Vec<_>>()
+    };
+    // Applied as the entry applies it: once per journal item.
+    let apply = |core: &mut daimon_core::engine::Core, key: &str, what: Item, at: u64| {
+        let Item::Renew {
+            author,
+            reason,
+            reply,
+        } = what
+        else {
+            panic!("{what:?}")
+        };
+        core.apply_once(daimon_core::ids::Timestamp(at), key, |core, now| {
+            core.renew_or_tell(now, &conv, author, &reason, reply)
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    };
+    let web_renew = |id: &str| {
+        item(
+            &c,
+            &entry(
+                EntryPoint::Web,
+                IngressKind::Control,
+                json!({"op": "renew", "reason": "stuck", "author": "100", "client_id": id}),
+            ),
+        )
+    };
+    // The first command of a conversation, from the app: one reply, there.
+    let mut core = open();
+    apply(&mut core, "j1", web_renew("w1"), 2_000);
+    apply(&mut core, "j1", web_renew("w1"), 2_001);
+    let told = notices(&core);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].0, web_reply("w1"));
+    assert!(told[0].1.starts_with("Session renewed") && told[0].1.ends_with("Reason: stuck"));
+    // After Telegram input, an app command is still answered in the app...
+    let Item::Original(o) = item(
+        &c,
+        &entry(EntryPoint::Telegram, IngressKind::Human, update("hola")),
+    ) else {
+        panic!("not an original")
+    };
+    core.receive(daimon_core::ids::Timestamp(3_000), *o)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let before = notices(&core).len();
+    apply(&mut core, "j2", web_renew("w2"), 4_000);
+    let told = notices(&core);
+    assert_eq!(told.len(), before + 1, "{told:?}");
+    assert_eq!(told[before].0, web_reply("w2"));
+    // ...and after app input (the latest human original is the app's) a
+    // Telegram command is answered in its topic.
+    let p = json!({"text": "desde la app", "client_id": "in-9", "author": 100,
+                   "audience": null, "submit": "{}", "private_host_access": false});
+    let Item::Original(o) = item(&c, &entry(EntryPoint::Web, IngressKind::Human, p)) else {
+        panic!("not an original")
+    };
+    core.receive(daimon_core::ids::Timestamp(4_500), *o)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let before = notices(&core).len();
+    apply(&mut core, "j3", telegram_renew("", Some(100)), 5_000);
+    let told = notices(&core);
+    assert_eq!(told.len(), before + 1, "{told:?}");
+    assert_eq!(told[before].0, home(&c, Some(41)));
+    // A renewal another entry point journals is not the human's.
+    assert!(matches!(
+        item(
+            &c,
+            &entry(
+                EntryPoint::Matrix,
+                IngressKind::Control,
+                json!({"op": "renew", "reason": "stuck", "author": "100", "client_id": "m1"}),
+            ),
+        ),
+        Item::Refused(_)
+    ));
+}
+
 /// Review r4, item 1: no answer from the host leaves the item pending
 /// (applied again later), never a permanent refusal; a refusal by the
 /// core settles it.
@@ -609,32 +794,751 @@ fn attention_returns_are_routine_and_answers_and_humans_evidence() {
     assert_eq!(o.wake, WakeClass::Evidence);
 }
 
+fn evidence_of(o: &Incoming) -> Option<AuthorEvidence> {
+    o.envelope.as_ref().and_then(|e| e.author)
+}
+
+const CARRIED: Option<AuthorEvidence> = Some(AuthorEvidence::Carried);
+const PRESUMED: Option<AuthorEvidence> = Some(AuthorEvidence::Presumed);
+
+/// "Authenticated" only where the door carried an id: a web submission
+/// without an author is the paired human presumed, and says so; a web
+/// submission with its author does not; a Tribu mention is a member of the
+/// tribe, never presumed.
 #[test]
-fn the_offered_commands_are_applied_as_commands() {
-    let c = config();
-    for (text, want) in [
-        ("/status", Command::Status),
-        ("/goal ship it", Command::Goal("ship it".into())),
-        ("/model@bot m-large", Command::Model("m-large".into())),
-        ("/effort high", Command::Effort("high".into())),
-        ("/rename Plan B", Command::Rename("Plan B".into())),
-        ("/new", Command::New(String::new())),
+fn an_author_the_door_did_not_carry_is_presumed() {
+    let original_as = |entry_point, kind, p: Value| {
+        let Item::Original(o) = item(&config(), &entry(entry_point, kind, p)) else {
+            panic!("not an original")
+        };
+        o
+    };
+    let original = |entry_point, p: Value| original_as(entry_point, IngressKind::Human, p);
+    let without = original(
+        EntryPoint::Web,
+        json!({"text": "hola", "client_id": "in-1"}),
+    );
+    assert_eq!(without.author, human(&config()));
+    assert_eq!(evidence_of(&without), PRESUMED);
+    assert!(without.envelope.as_ref().is_some_and(|e| e.raw.is_null()));
+    let routed = |author: Value| {
+        original_as(
+            EntryPoint::SessionRequest,
+            IngressKind::Return,
+            json!({"instruction": "i3", "dedup": "instruction:i3", "text": "para Rewrite",
+                   "author": author, "return": {"surface": "web", "conversation": "100:1"}}),
+        )
+    };
+    assert_eq!(evidence_of(&routed(Value::Null)), PRESUMED);
+    assert_eq!(evidence_of(&routed(json!(100))), CARRIED);
+    let with = original(
+        EntryPoint::Web,
+        json!({"text": "hola", "client_id": "in-2", "author": 100}),
+    );
+    assert_eq!(with.author, human(&config()));
+    assert_eq!(evidence_of(&with), CARRIED);
+    assert!(with.envelope.as_ref().is_some_and(|e| e.raw.is_null()));
+    let tribe = original(
+        EntryPoint::Matrix,
+        json!({"tribe": {"id": "a"}, "dedup": "tribu:a", "text": "@daimon hola"}),
+    );
+    assert_eq!(evidence_of(&tribe), None);
+    assert_ne!(tribe.author, human(&config()));
+    // Telegram carries `from`: authenticated; without it, presumed.
+    let telegram = original(EntryPoint::Telegram, update("plain"));
+    assert_eq!(evidence_of(&telegram), CARRIED);
+    // A stranger the door carried: carried, and their own id.
+    let mut u = update("plain");
+    u["message"]["from"]["id"] = json!(999);
+    let stranger = original(EntryPoint::Telegram, u);
+    assert_eq!(evidence_of(&stranger), CARRIED);
+    assert_eq!(
+        stranger.author,
+        Author::Human {
+            id: HumanId::new("999")
+        }
+    );
+    let mut u = update("plain");
+    u["message"]["from"] = Value::Null;
+    assert_eq!(evidence_of(&original(EntryPoint::Telegram, u)), PRESUMED);
+}
+
+/// The owner's sleep harvest (DMK session harvest): a closed-list module,
+/// accepted only through the owner socket entry point. Its question is
+/// routine attention (it never lifts a goal's brake) and its answer is
+/// internal: no person's surface is addressed, so nothing is published as
+/// if someone had asked.
+#[test]
+fn a_harvest_question_is_the_harvests_routine_and_internal() {
+    let payload =
+        json!({"module": "harvest", "text": "What did you learn?", "dedup": "harvest:r1"});
+    let Item::Original(o) = item(
+        &config(),
+        &entry(
+            EntryPoint::OwnerSocket,
+            IngressKind::Return,
+            payload.clone(),
+        ),
+    ) else {
+        panic!("not an original")
+    };
+    assert_eq!(
+        o.author,
+        Author::Module {
+            name: "harvest".into()
+        }
+    );
+    assert_eq!(o.wake, WakeClass::Routine);
+    assert_eq!(o.surface, Surface::Internal);
+    assert_eq!(o.return_address.surface, Surface::Internal);
+    assert_eq!(o.return_address.message, None);
+    assert_eq!(o.dedup.as_deref(), Some("harvest:r1"));
+    // The name is not taken from any other entry point: there it is an
+    // ordinary return, never the harvest's.
+    for other in [
+        EntryPoint::Alert,
+        EntryPoint::Mailbox,
+        EntryPoint::Heartbeat,
+        EntryPoint::Web,
+        EntryPoint::SessionRequest,
+        EntryPoint::A2a,
     ] {
-        for kind in [IngressKind::Human, IngressKind::Control] {
-            let got = item(&c, &entry(EntryPoint::Telegram, kind, update(text)));
-            assert_eq!(got, Item::Command(want.clone()), "{text}");
+        let Item::Original(o) = item(
+            &config(),
+            &entry(other, IngressKind::Return, payload.clone()),
+        ) else {
+            panic!("not an original")
+        };
+        assert_eq!(
+            o.author,
+            Author::Module {
+                name: "return".into()
+            },
+            "{other:?}"
+        );
+        assert_eq!(o.return_address.surface, Surface::Internal, "{other:?}");
+    }
+    // Any other name through the owner socket is a plain return, not routine.
+    let Item::Original(o) = item(
+        &config(),
+        &entry(
+            EntryPoint::OwnerSocket,
+            IngressKind::Return,
+            json!({"module": "Harvest", "text": "x", "dedup": "x:1"}),
+        ),
+    ) else {
+        panic!("not an original")
+    };
+    assert_eq!(
+        o.author,
+        Author::Module {
+            name: "return".into()
+        }
+    );
+    assert_eq!(o.wake, WakeClass::Evidence);
+}
+
+fn telegram_goal(args: &str, from: Option<i64>) -> Item {
+    let mut u = recognized_update(
+        &format!("/goal {args}"),
+        json!({"command": "/goal", "args": args}),
+    );
+    match from {
+        Some(id) => u["message"]["from"]["id"] = json!(id),
+        None => {
+            u["message"].as_object_mut().map(|m| m.remove("from"));
         }
     }
-    // Without the old engine's recognition it is an ordinary message.
+    item(
+        &config(),
+        &entry(EntryPoint::Telegram, IngressKind::Control, u),
+    )
+}
+
+/// `/goal` reads its arguments as the old engine does: trimmed, keywords in
+/// any case, the old clear aliases, `edit OBJECTIVE`; `edit` alone is told.
+#[test]
+fn goal_arguments_are_read_as_the_old_engine_reads_them() {
+    let goal = |args: &str| match telegram_goal(args, Some(100)) {
+        Item::Goal { op, author, .. } => {
+            assert_eq!(author, Some(crate::human(&config())));
+            Ok(op)
+        }
+        Item::Tell(_, text) => Err(text),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(goal(""), Ok(HumanGoal::Show));
+    assert_eq!(goal("pause"), Ok(HumanGoal::Pause));
+    assert_eq!(goal("Resume"), Ok(HumanGoal::Resume));
+    for clear in ["clear", "stop", "off", "reset", "none", "CANCEL"] {
+        assert_eq!(goal(clear), Ok(HumanGoal::Clear), "{clear}");
+    }
+    assert_eq!(goal("ship it"), Ok(HumanGoal::Set("ship it".into())));
+    assert_eq!(goal("edit  ship it "), Ok(HumanGoal::Set("ship it".into())));
+    assert!(goal("edit").is_err_and(|t| t.contains("Nothing was changed")));
+    assert!(goal(&"x".repeat(4_001)).is_err());
+}
+
+/// `SabioAstra` #1881-5: only the keywords are folded; the objective is kept
+/// exactly as written, through each route (Telegram, typed in the app, the
+/// app's control).
+#[test]
+fn the_objective_keeps_its_case_on_every_route() {
+    let c = config();
+    let set = |i: Item| match i {
+        Item::Goal {
+            op: HumanGoal::Set(objective),
+            ..
+        } => objective,
+        other => panic!("{other:?}"),
+    };
+    for (args, want) in [
+        ("Check /Data/Foo", "Check /Data/Foo"),
+        ("EDIT Check /Data/Foo ", "Check /Data/Foo"),
+        ("edit  Ship README.md", "Ship README.md"),
+    ] {
+        assert_eq!(set(telegram_goal(args, Some(100))), want, "telegram {args}");
+        let typed = item(
+            &c,
+            &entry(
+                EntryPoint::Web,
+                IngressKind::Human,
+                json!({"text": format!("/goal {args}"), "client_id": "c", "author": 100}),
+            ),
+        );
+        assert_eq!(set(typed), want, "typed {args}");
+        let control = item(
+            &c,
+            &entry(
+                EntryPoint::Web,
+                IngressKind::Control,
+                json!({"op": "goal", "args": args, "client_id": "c", "author": 100}),
+            ),
+        );
+        assert_eq!(set(control), want, "control {args}");
+    }
+}
+
+/// Only the paired human changes the goal; another person, or a sender the
+/// door did not carry, is told where they asked and nothing changes. Anyone
+/// may see it. From the app: the sender the item names, never a default.
+#[test]
+fn only_the_paired_human_changes_the_goal() {
+    let c = config();
+    let topic = home(&c, Some(41));
+    for other in [Some(999), None] {
+        for args in ["resume", "pause", "clear", "ship it"] {
+            let got = telegram_goal(args, other);
+            assert!(
+                matches!(&got, Item::Tell(at, text) if *at == topic && text.starts_with("Only the paired human")),
+                "{other:?} {args}: {got:?}"
+            );
+        }
+        assert!(matches!(
+            telegram_goal("", other),
+            Item::Goal {
+                op: HumanGoal::Show,
+                ..
+            }
+        ));
+    }
+    let web = |kind, payload: Value| item(&c, &entry(EntryPoint::Web, kind, payload));
+    for (kind, payload) in [
+        (
+            IngressKind::Control,
+            json!({"op": "goal", "args": "resume", "author": "100", "client_id": "w1"}),
+        ),
+        (
+            IngressKind::Human,
+            json!({"text": "/goal resume", "author": 100, "client_id": "w2"}),
+        ),
+        (
+            IngressKind::Human,
+            json!({"text": "/GOAL   resume ", "author": 100, "client_id": "w3"}),
+        ),
+    ] {
+        let got = web(kind, payload.clone());
+        assert!(
+            matches!(&got, Item::Goal { op: HumanGoal::Resume, reply, .. } if reply.surface == Surface::Web),
+            "{payload}: {got:?}"
+        );
+    }
+    for (kind, payload) in [
+        (
+            IngressKind::Control,
+            json!({"op": "goal", "args": "resume", "author": "999", "client_id": "w4"}),
+        ),
+        (
+            IngressKind::Control,
+            json!({"op": "goal", "args": "resume", "client_id": "w5"}),
+        ),
+        (
+            IngressKind::Human,
+            json!({"text": "/goal resume", "client_id": "w6"}),
+        ),
+    ] {
+        let got = web(kind, payload.clone());
+        assert!(matches!(&got, Item::Tell(..)), "{payload}: {got:?}");
+    }
+    // Another entry point does not speak for the human.
     assert!(matches!(
         item(
             &c,
             &entry(
-                EntryPoint::Telegram,
-                IngressKind::Human,
-                raw_update("/status")
+                EntryPoint::Matrix,
+                IngressKind::Control,
+                json!({"op": "goal", "args": "resume", "author": "100", "client_id": "m1"})
             )
         ),
-        Item::Original(_)
+        Item::Refused(_)
     ));
+}
+
+/// Applied as the entry applies it (once per journal item, also when the
+/// item is applied again after a crash): the real result, answered where it
+/// was asked; the conversation's Resume says what became of its goal.
+#[test]
+fn goal_commands_are_answered_once_with_what_they_did() {
+    let c = config();
+    let store = daimon_core::store::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+    let mut core = daimon_core::engine::Core::open(
+        store,
+        crate::core_config(&c),
+        daimon_core::ids::Timestamp(1_000),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    crate::prepare(&mut core, &c, None).unwrap_or_else(|e| panic!("{e}"));
+    let conv = ConversationId::new(&c.conversation.id);
+    let mut at = 2_000;
+    let mut run = |core: &mut daimon_core::engine::Core, key: &str, what: Item| -> Vec<String> {
+        at += 1_000;
+        let before = core.observe().deliveries.len();
+        let now = daimon_core::ids::Timestamp(at);
+        match what {
+            Item::Goal { author, op, reply } => core.apply_once(now, key, |core, now| {
+                apply_goal(core, now, &c, &conv, op, author, reply)
+            }),
+            Item::Resume { author, reply } => core.apply_once(now, key, |core, now| {
+                resume_and_tell_goal(core, now, &conv, &author, reply)
+            }),
+            Item::Control(op) => core.apply_once(now, key, |core, now| {
+                control(core, now, &conv, &op, &crate::human(&c))
+            }),
+            other => panic!("{other:?}"),
+        }
+        .unwrap_or_else(|e| panic!("{e}"));
+        core.observe().deliveries[before..]
+            .iter()
+            .map(|d| d.text.clone())
+            .collect()
+    };
+    let told = run(&mut core, "j1", telegram_goal("", Some(100)));
+    assert!(
+        told == ["No goal is set. /goal OBJECTIVE sets one. Nothing was changed."],
+        "{told:?}"
+    );
+    let told = run(&mut core, "j2", telegram_goal("resume", Some(100)));
+    assert!(told[0].starts_with("No goal is set"), "{told:?}");
+    // No session is open in this unit core: told, nothing set.
+    let told = run(&mut core, "j3", telegram_goal("ship it", Some(100)));
+    assert!(told.len() == 1, "{told:?}");
+    // The same journal item again (a crash after it was applied): nothing more.
+    let told = run(&mut core, "j3", telegram_goal("ship it", Some(100)));
+    assert!(told.is_empty(), "{told:?}");
+    // A Resume is answered too with no goal, stopped or not (review of
+    // 0f794d9b, 1), and once.
+    let resume = |id: &str| {
+        let p = json!({"text": "/RESUME", "client_id": id, "author": 100});
+        item(&c, &entry(EntryPoint::Web, IngressKind::Human, p))
+    };
+    run(&mut core, "j3b", telegram_goal("clear", Some(100)));
+    let told = run(&mut core, "j4", resume("r1"));
+    assert!(
+        told.len() == 1 && told[0].starts_with("Nothing to resume"),
+        "{told:?}"
+    );
+    run(&mut core, "j5", Item::Control("stop".into()));
+    assert_eq!(run(&mut core, "j6", resume("r2")), ["Resumed."]);
+    assert!(run(&mut core, "j6", resume("r2")).is_empty());
+}
+
+/// A Stop is told once to whoever asked it, wherever the conversation's own
+/// notices go (review of 3c7895f4, 1).
+#[test]
+fn a_stop_is_told_once_where_it_was_asked() {
+    use daimon_core::ids::Timestamp;
+    use daimon_core::model::Surface;
+    let c = config();
+    let conv = ConversationId::new(&c.conversation.id);
+    let app = ReturnAddress {
+        surface: Surface::Web,
+        conversation: "100:1".into(),
+        message: Some("a1".into()),
+    };
+    let telegram = home(&c, Some(41));
+    for last_message in [None, Some(app.clone()), Some(telegram.clone())] {
+        for asked in [&app, &telegram] {
+            let store = daimon_core::store::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+            let mut core = daimon_core::Core::open(store, crate::core_config(&c), Timestamp(1))
+                .unwrap_or_else(|e| panic!("{e}"));
+            crate::prepare(&mut core, &c, None).unwrap_or_else(|e| panic!("{e}"));
+            if let Some(to) = last_message.clone() {
+                let message = incoming(&c, crate::human(&c), to.surface, "hi", to, "m1".into());
+                core.receive(Timestamp(2), message)
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
+            for (now, start) in [(3, "Stopped. "), (4, "Already stopped. ")] {
+                let before = core.observe().deliveries.len();
+                let already = core.stop_confirmed(&conv);
+                control(&mut core, Timestamp(now), &conv, "stop", &crate::human(&c))
+                    .unwrap_or_else(|e| panic!("{e}"));
+                match stop_answer(&core, &conv, already, asked) {
+                    Ok(Some(text)) => {
+                        let told = core.notify(Timestamp(now), asked.clone(), text);
+                        assert!(told.is_ok(), "{told:?}");
+                    }
+                    Ok(None) => {}
+                    Err(text) => panic!("nothing runs here: {text}"),
+                }
+                let seen = core.observe().deliveries;
+                let told: Vec<_> = seen[before..]
+                    .iter()
+                    .filter(|d| d.destination.surface == asked.surface)
+                    .collect();
+                assert!(
+                    told.len() == 1 && told[0].text.starts_with(start),
+                    "{last_message:?} {asked:?}: {seen:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Every spelling of a command is the same command (the Gateway's
+/// `normalize_command`), and a Stop is never one the entry does not know.
+#[test]
+fn a_typed_command_is_read_in_any_spelling() {
+    let ask = |text: &str| {
+        let p = json!({"text": text, "client_id": "c", "author": 100});
+        item(&config(), &entry(EntryPoint::Web, IngressKind::Human, p))
+    };
+    for text in ["/resume", " /RESUME ", "/Resume@some_bot", "//resume"] {
+        assert!(matches!(ask(text), Item::Resume { .. }), "{text}");
+    }
+    for text in ["/stop", "/STOP", "/Interrupt", "/stop@some_bot"] {
+        assert_eq!(ask(text), Item::Control("stop".into()), "{text}");
+    }
+    assert!(matches!(ask("/STATUS"), Item::Status { .. }));
+    assert!(matches!(ask("resume"), Item::Original(_)));
+}
+
+/// The answer names the revision, who paused it, and what holds the goal.
+#[test]
+fn the_goal_answers_say_what_happened() {
+    use daimon_core::engine::{GoalChange, GoalReport};
+    use daimon_core::model::{Goal, GoalStatus, Spend};
+    let c = config();
+    let goal = |status, paused_by: Option<Author>| Goal {
+        conversation: ConversationId::new("100:8"),
+        session: daimon_core::ids::SessionId::new("s"),
+        objective: "ship it".into(),
+        revision: 7,
+        status,
+        paused_by,
+        budget: None,
+        accounting: Spend::default(),
+        native_goal_ref: None,
+        updated_by: crate::human(&c),
+        updated_at: daimon_core::ids::Timestamp(1),
+        braked: None,
+        waiting: None,
+        woken: None,
+    };
+    let report = |change, g, stopped, running, goes_on| GoalReport {
+        change,
+        goal: Some(g),
+        stopped,
+        running,
+        braked: false,
+        goes_on,
+    };
+    let a = |r| goal_answer(&c, &r);
+    let shown = a(report(
+        GoalChange::Shown,
+        goal(GoalStatus::Paused, Some(crate::human(&c))),
+        false,
+        false,
+        false,
+    ));
+    assert!(
+        shown.contains("paused (revision 7, paused by the paired human)")
+            && shown.contains("/goal resume"),
+        "{shown}"
+    );
+    assert_eq!(
+        a(report(
+            GoalChange::Resumed,
+            goal(GoalStatus::Active, None),
+            false,
+            false,
+            true
+        )),
+        "Goal resumed at revision 7. It goes on now."
+    );
+    assert!(
+        a(report(
+            GoalChange::Resumed,
+            goal(GoalStatus::Active, None),
+            true,
+            false,
+            true
+        ))
+        .contains("send /resume too")
+    );
+    assert!(
+        a(report(
+            GoalChange::Resumed,
+            goal(GoalStatus::Active, None),
+            false,
+            true,
+            true
+        ))
+        .contains("when the current turn ends")
+    );
+    assert!(
+        a(report(
+            GoalChange::NotPaused,
+            goal(GoalStatus::Active, None),
+            false,
+            false,
+            false
+        ))
+        .starts_with("Nothing was paused")
+    );
+}
+
+/// `SabioAstra` #1881-1: the conversation's Resume (which may resume the goal
+/// the Stop paused) needs the paired human's evidence on every door: the
+/// Telegram sender, the author the app names. Anyone else, or no sender, is
+/// told, and nothing changes; no other entry point speaks for the human.
+#[test]
+fn only_the_paired_human_resumes() {
+    use daimon_core::model::Surface;
+    let c = config();
+    let tg = |from: Option<i64>| {
+        let mut u = recognized_update("/resume", json!({"command": "/resume", "args": ""}));
+        match from {
+            Some(id) => u["message"]["from"]["id"] = json!(id),
+            None => {
+                u["message"].as_object_mut().map(|m| m.remove("from"));
+            }
+        }
+        item(&c, &entry(EntryPoint::Telegram, IngressKind::Control, u))
+    };
+    let typed = |author: Value| {
+        let mut p = json!({"text": "/resume", "client_id": "c"});
+        if !author.is_null() {
+            p["author"] = author;
+        }
+        item(&c, &entry(EntryPoint::Web, IngressKind::Human, p))
+    };
+    let control = |at: EntryPoint, author: Value| {
+        let mut p = json!({"op": "resume"});
+        if !author.is_null() {
+            p["author"] = author;
+        }
+        item(&c, &entry(at, IngressKind::Control, p))
+    };
+    let paired = Author::Human {
+        id: HumanId::new("100"),
+    };
+    let told = |i: &Item| matches!(i, Item::Tell(_, text) if text.starts_with("Only the paired human can resume"));
+    // The paired human, recorded as theirs and answered where they asked.
+    assert_eq!(
+        tg(Some(100)),
+        Item::Resume {
+            author: paired.clone(),
+            reply: home(&c, Some(41)),
+        }
+    );
+    assert!(matches!(typed(json!(100)), Item::Resume { author, reply }
+        if author == paired && reply.surface == Surface::Web));
+    assert!(
+        matches!(control(EntryPoint::Web, json!("100")), Item::Resume { author, .. }
+        if author == paired)
+    );
+    // Anyone else, or no sender: told, nothing changes.
+    for i in [
+        tg(Some(999)),
+        tg(None),
+        typed(json!(999)),
+        typed(Value::Null),
+        control(EntryPoint::Web, json!(999)),
+        control(EntryPoint::Web, Value::Null),
+    ] {
+        assert!(told(&i), "{i:?}");
+    }
+    // No other entry point names the paired human.
+    assert!(matches!(
+        control(EntryPoint::Mailbox, json!(100)),
+        Item::Refused(_)
+    ));
+}
+
+/// One path per command, on every surface: asked on Telegram, typed in the
+/// app with no Topic selected, typed with this Topic selected (the Gateway
+/// routes it as an instruction) or as the app's control, `/status` and
+/// `/goal` are the same command, answered where they were asked.
+#[test]
+fn a_command_is_the_same_on_telegram_and_in_the_app() {
+    use daimon_core::model::Surface;
+    let c = config();
+    let web = |message: Option<&str>| ReturnAddress {
+        surface: Surface::Web,
+        conversation: "100:1".into(),
+        message: message.map(String::from),
+    };
+    let back = |id: &str| json!({"surface": "web", "conversation": "100:1", "message": id});
+    let typed =
+        |text: &str| json!({"text": text, "client_id": "a1", "author": 100, "return": back("a1")});
+    let selected = |text: &str| {
+        json!({"text": text, "instruction": "i9", "dedup": "instruction:i9", "author": 100,
+               "return": back("a2")})
+    };
+    let app = |kind, payload| item(&c, &entry(EntryPoint::Web, kind, payload));
+    let routed = |text: &str| {
+        let e = entry(
+            EntryPoint::SessionRequest,
+            IngressKind::Return,
+            selected(text),
+        );
+        item(&c, &e)
+    };
+    let at = |reply| Item::Status { reply };
+    // As the Gateway journals one typed with this Topic selected.
+    let recognized = |name: &str, args: &str| {
+        let p = json!({"op": "command", "command": name, "args": args, "author": 100,
+                       "client_id": "a4", "return": back("a4")});
+        app(IngressKind::Control, p)
+    };
+    assert_eq!(recognized("/status", ""), at(web(Some("a4"))));
+    assert!(matches!(
+        recognized("/goal", "pause"),
+        Item::Goal {
+            op: HumanGoal::Pause,
+            ..
+        }
+    ));
+    assert!(matches!(recognized("/fork", "x"), Item::Tell(reply, text)
+        if reply == web(Some("a4")) && text.starts_with("The command /fork x is not available")));
+    let control = json!({"command": "/status", "args": ""});
+    assert_eq!(
+        item(
+            &c,
+            &entry(
+                EntryPoint::Telegram,
+                IngressKind::Control,
+                recognized_update("/status", control)
+            )
+        ),
+        at(home(&c, Some(41)))
+    );
+    for text in ["/status", " /Status "] {
+        assert_eq!(app(IngressKind::Human, typed(text)), at(web(Some("a1"))));
+        assert_eq!(routed(text), at(web(Some("a2"))), "{text}");
+    }
+    let paired = Some(crate::human(&c));
+    assert_eq!(
+        routed("/goal pause"),
+        Item::Goal {
+            author: paired,
+            op: HumanGoal::Pause,
+            reply: web(Some("a2")),
+        }
+    );
+    assert!(matches!(routed("/renew stuck"), Item::Renew { reason, .. } if reason == "stuck"));
+    // Words about a command are words.
+    for text in ["what does /status say?", "/status of the build?", "status"] {
+        assert!(matches!(routed(text), Item::Original(_)), "{text}");
+        assert!(
+            matches!(app(IngressKind::Human, typed(text)), Item::Original(_)),
+            "{text}"
+        );
+    }
+    // No other entry point speaks for the human.
+    let e = entry(
+        EntryPoint::Mailbox,
+        IngressKind::Control,
+        json!({"op": "goal", "args": "clear"}),
+    );
+    assert!(matches!(item(&c, &e), Item::Refused(_)));
+}
+
+/// `/model`, `/effort` (also `/think`), `/rename` and `/new` change the
+/// conversation only for its paired human, whatever surface they come from;
+/// anyone may see the model. Each is the same command on Telegram, typed in
+/// the app and with this Topic selected there.
+#[test]
+fn only_the_paired_human_changes_model_name_or_session() {
+    type Door<'a> = &'a dyn Fn(Value, &str, &str) -> Item;
+    let c = config();
+    let web = |author: Value, name: &str, args: &str| {
+        let p = json!({"op": "command", "command": name, "args": args, "author": author,
+                       "client_id": "a1", "return": {"surface": "web", "conversation": "100:1", "message": "a1"}});
+        item(&c, &entry(EntryPoint::Web, IngressKind::Control, p))
+    };
+    let typed = |author: Value, name: &str, args: &str| {
+        let p = json!({"text": format!("{name} {args}"), "author": author, "client_id": "a2"});
+        item(&c, &entry(EntryPoint::Web, IngressKind::Human, p))
+    };
+    let telegram = |author: Value, name: &str, args: &str| {
+        let control = json!({"command": name, "args": args});
+        let mut u = recognized_update(&format!("{name} {args}"), control);
+        u["message"]["from"]["id"] = author;
+        item(&c, &entry(EntryPoint::Telegram, IngressKind::Control, u))
+    };
+    let doors: [Door; 3] = [&web, &typed, &telegram];
+    for (n, door) in doors.iter().enumerate() {
+        let is = |name: &str, args: &str| door(json!(100), name, args);
+        assert!(matches!(is("/model", "m-2"),
+            Item::Choose { what: Choose::Model, args, .. } if args == "m-2"));
+        for name in ["/effort", "/think"] {
+            assert!(matches!(
+                is(name, "high"),
+                Item::Choose {
+                    what: Choose::Effort,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(is("/rename", "Plan B"), Item::Rename { name, .. } if name == "Plan B"));
+        assert!(matches!(is("/new", "Plan B"), Item::New { name, .. } if name == "Plan B"));
+        assert!(matches!(is("/new", ""), Item::New { name, .. } if name.is_empty()));
+        for (name, args) in [
+            ("/model", "m-2"),
+            ("/think", "high"),
+            ("/rename", "x"),
+            ("/new", ""),
+        ] {
+            let got = door(json!(999), name, args);
+            assert!(
+                matches!(&got, Item::Tell(_, t) if t.starts_with("Only the paired human can")),
+                "door {n} {name}: {got:?}"
+            );
+        }
+        assert!(matches!(
+            door(json!(999), "/model", ""),
+            Item::Choose { .. }
+        ));
+    }
+}
+
+/// #1922 review, 4: what a person typed is echoed shortened, and a request's
+/// post counts Telegram's units, so either fits one message.
+#[test]
+fn an_echoed_text_fits_a_message() {
+    let units = |text: &str| text.encode_utf16().count();
+    assert_eq!(asked("/fork", ""), "The command /fork");
+    let long = unavailable_text(&asked("/fork", &"🐆 ñ ".repeat(8_000)));
+    assert!(units(&long) < 500 && long.contains('…'), "{long}");
 }

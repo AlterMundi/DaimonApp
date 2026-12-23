@@ -88,10 +88,10 @@ class Pool:
         time.sleep(0.3)  # what was sent meanwhile has arrived
         hold.unlink()
 
-    def worker(self, native=None, options=None, env=(), extra=()):
+    def worker(self, native=None, options=None, env=(), extra=(), config=None):
         options = self.options() if options is None else options
         w = Worker(self.target, self.route, options=options, native=native, root=self.root,
-                   env=[f'HOME={self.root}', *env], extra=extra)
+                   env=[f'HOME={self.root}', *env], extra=extra, config=config)
         self.workers.append(w)
         return w
 
@@ -170,6 +170,9 @@ def moves(p):
     assert answer == ['Served'], answer
     target = p.pin(native)
     assert target != origin, f'it stayed on {origin}'
+    # The seat an entry's /status tells: the slot, never the account.
+    reported = json.loads((w.state / 'seat.json').read_text())
+    assert reported == {'harness': 'claude', 'slot': target}, reported
     assert len(seen(w, 'outcome')) == 2 and len(seen(w, 'prepared')) == 2, w.seen
     assert times(w, 'Second') == 2, w.history()  # the refused one, and the one that ran
     said = p.prompts(target, native)
@@ -180,6 +183,29 @@ def moves(p):
     assert p.rows('SELECT resets FROM limits WHERE email=?', p.email(origin)) == [(resets,)]
     # Nothing of the accounts reaches the core.
     assert '@private.example' not in json.dumps(w.seen), w.seen
+
+
+def after_left_work(p):
+    """A new worker's Claude first ends a native turn of its own, about a
+    command the one before left, with a result that names no message (#1921).
+    The person's prompt given meanwhile is not over by it: it is answered, and
+    refused for quota it runs on another seat like any other."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    origin = p.pin(native)
+    for tid, out in (('t2', False), ('t3', True)):
+        w.close()
+        (p.seat(origin) / 'leftover').touch()
+        if out:
+            p.limit(origin, 600)
+        w = p.worker(native)
+        w.opened()
+        said = w.run(tid, f'Turn {tid} [fixture:reply=Served]')
+        assert not (p.seat(origin) / 'leftover').exists(), 'nothing was left over'
+        assert texts(said) == ['Served'], said
+        assert (p.pin(native) != origin) == out, p.pin(native)
+        assert times(w, f'Turn {tid}') == 1 + out, w.history()
 
 
 def runs(pid):
@@ -1267,6 +1293,7 @@ def through_the_core(p):
 
 CHECKS = [
     ('a turn refused before work runs once on another seat', moves),
+    ('a prompt behind work left by the last worker is served, and moves (#1921)', after_left_work),
     ('the Claude of a moved turn does not outlive its worker', worker_dies),
     ('every seat is tried before the turn is refused', every_seat),
     ('after work nothing runs again', after_work),

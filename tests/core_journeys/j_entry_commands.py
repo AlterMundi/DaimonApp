@@ -4,35 +4,22 @@ daimon-entry and its Telegram relay, with the reference adapter and a fake
 Bot API. The old engine's part (it recognizes the command and journals it
 with `x_control`) is played by `say`.
 
-C1. /status answers with the harness, model, effort, seat, running state and
-    session; never "not available", and it changes nothing.
-C2. /goal OBJECTIVE sets the goal as the person's; /goal shows it; /goal
-    pause and /goal resume pause and resume it; /goal clear completes it.
-C3. /model and /effort apply to the next turn: a turn running when they come
+C1. /model and /effort apply to the next turn: a turn running when they come
     ends as it would; the next one runs with them in the same native session,
     and a restart keeps them; /model default goes back to the configured one.
-C4. /rename renames the topic through editForumTopic (in the relay's filter,
-    only for this topic and only a name), once, also across a restart; the
-    person is told.
-C5. /new renews the native session at rest (the operator's renewal), and is
-    refused while a turn runs.
-C6. a command this entry does not offer is still answered as unavailable.
-C7. (#1846) background work of the harness: a /model, /effort or /new while
-    it may still run or report is refused and nothing is kept; one chosen
-    while a turn runs that starts such work waits for it: the worker is not
-    ended under it (the task ends and is recorded once, in the same native
-    session), a message sent meanwhile waits and runs with the choice.
-C8. (#1846) a choice the adapter refuses (/effort max on an adapter that
-    takes up to xhigh) is refused before it is kept, the earlier settings
-    stay, and `default` always goes back to the configured one.
-C9. (#1846) renames: a second /rename while one is unsettled (in a 429
-    hold) is refused as busy and never posted; a rename posted without an
-    answer, across a restart, is told as uncertain once and never posted
-    again, and /status shows the name Telegram took.
-C10. (#1846 r2) a partial reset is checked with the other choice: with the
-    configured model naming effort high, /model reset after /effort low is
-    refused with the way out and nothing is kept; /model reset all takes both
+C2. A choice never cuts background work of the harness nor holds messages for
+    it: they run as before until it ended and its result was told.
+C3. A choice the adapter refuses is refused before it is kept, and the earlier
+    one stays.
+C4. A partial reset is checked with the other choice; `reset all` takes both
     configured ones back.
+C5. /rename renames the topic through editForumTopic (in the relay's filter,
+    only for this topic and only a name), once, also across a restart.
+C6. One rename at a time; one posted without an answer, across a restart, is
+    told as uncertain once and never posted again.
+C7. /new opens a new native session at rest (the renewal of /renew), names the
+    topic when a name is given, and changes nothing while a turn runs.
+C8. A command this entry does not offer is still answered.
 
 usage: j_entry_commands.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -61,10 +48,6 @@ def topic(x):
     return next(c for c in x.observe()['conversations'] if c['id'] == f'{CHAT}:{THREAD}')
 
 
-def goal(x):
-    return next((g for g in x.observe()['goals'] if g['conversation'] == f'{CHAT}:{THREAD}'), None)
-
-
 def received(x, marker):
     """What the harness received of a message, with the options its worker had."""
     got = []
@@ -72,46 +55,6 @@ def received(x, marker):
         record = json.loads(f.read_text())
         got += [(record['id'], h) for h in record['history'] if marker in h['text']]
     return got
-
-
-def status():
-    with Rig() as x:
-        x.say('Hello')
-        wait('the answer', lambda: x.texts('Hello'))
-        asked = command(x, '/status')
-        [text] = wait('the status', lambda: replies(x, asked))
-        for line in ('Harness: reference', 'Model: ', 'Effort: ', 'Seat: none reported', 'State: at rest',
-                     'No goal.', 'Session: '):
-            assert line in text, text
-        assert 'not available' not in text
-        asked = x.say('Work [fixture:hold]')
-        wait('running', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
-        asked = command(x, '/status')
-        [text] = wait('the status', lambda: replies(x, asked))
-        assert 'State: running a turn' in text, text
-        assert not topic(x)['stopped']
-
-
-def goals():
-    with Rig() as x:
-        asked = command(x, '/goal Write the report')
-        wait('set', lambda: (goal(x) or {}).get('objective') == 'Write the report')
-        g = goal(x)
-        assert (g['status'], g['updated_by']) == ('active', {'kind': 'human', 'id': '100'}), g
-        assert wait('told', lambda: replies(x, asked)) == [
-            'Goal set: Write the report\nWork on it starts with your next message (or /goal resume).']
-        asked = command(x, '/goal')
-        assert wait('shown', lambda: replies(x, asked)) == ['Goal (active): Write the report']
-        command(x, '/goal pause')
-        wait('paused', lambda: goal(x)['status'] == 'paused')
-        command(x, '/goal resume')
-        wait('resumed', lambda: goal(x)['status'] == 'active')
-        asked = command(x, '/goal clear')
-        wait('cleared', lambda: goal(x)['status'] == 'complete')
-        assert wait('told', lambda: replies(x, asked)) == ['Goal cleared.']
-        asked = command(x, '/goal resume')
-        assert wait('told', lambda: replies(x, asked)) == ['No goal to resume: set one with /goal OBJECTIVE.']
-        assert goal(x)['status'] == 'complete'
 
 
 def model_and_effort():
@@ -125,10 +68,10 @@ def model_and_effort():
         wait('running', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
         asked = command(x, '/model m-large')
         [text] = wait('told', lambda: replies(x, asked))
-        assert text.startswith('The model is now m-large: the next turn runs with it. Its worker restarts'), text
+        assert text == 'The model is now m-large, once this ends: the turn that runs now. Until then turns run as before.', text
         asked = command(x, '/effort HIGH')
         [text] = wait('told', lambda: replies(x, asked))
-        assert text.startswith('The effort is now high: the next turn runs with it.'), text
+        assert text.startswith('The effort is now high, once this ends: '), text
         wait('the slow answer', lambda: x.texts('Slow m2'))
         slow = [t for t in x.observe()['turns'] if t['state'] == 'finished']
         assert all(t['result']['result'] == 'completed' for t in slow), slow
@@ -197,18 +140,19 @@ def new_session():
         first = topic(x)['session']
         x.say('Long [fixture:hold]')
         wait('running', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
-        asked = command(x, '/new')
+        asked = command(x, '/new Plan N')
         [text] = wait('refused', lambda: replies(x, asked))
-        assert 'a turn is running' in text, text
-        assert topic(x)['session'] == first
+        assert text.startswith('Not renewed: ') and text.endswith('Nothing was changed.'), text
+        assert topic(x)['session'] == first and not x.bot.renames
         command(x, '/stop')
         wait('stopped', lambda: topic(x)['stop_state'] == 'stopped')
         command(x, '/resume')
         wait('resumed', lambda: not topic(x)['stopped'])
-        command(x, '/new')
-        wait('renewed', lambda: topic(x)['revision'] == 2)
+        asked = command(x, '/new Plan N')
+        wait('told', lambda: len(replies(x, asked)) == 2)
+        assert [t.split(':')[0] for t in replies(x, asked)] == ['Session renewed', 'Topic renamed to "Plan N".'], replies(x, asked)
         assert topic(x)['session'] != first
-        wait('told', lambda: x.texts('Session renewed'))
+        assert [r['name'] for r in x.bot.renames] == ['Plan N'], x.bot.renames
         x.say('After new')
         wait('the answer', lambda: x.texts('After new'))
         [(native, _)] = received(x, 'After new')
@@ -221,6 +165,11 @@ def settings(x):
         if (x.root / 'entry' / 'settings.json').exists() else {}
 
 
+def chosen(x):
+    """What is kept for the harness of the conversation."""
+    return settings(x).get('harnesses', {}).get('reference', {})
+
+
 def ended_tasks(x):
     got = []
     for f in (x.root / 'entry' / 'adapter').glob('native-*.json'):
@@ -229,62 +178,41 @@ def ended_tasks(x):
 
 
 def background():
-    with Rig(core={'background_report_ms': 1500}) as x:
-        x.say('First bg1')
-        wait('the answer', lambda: x.texts('First bg1'))
-        [(native, _)] = received(x, 'First bg1')
-        session = topic(x)['session']
-        # Work that outlives its turn: nothing replaces the worker meanwhile.
-        x.say('Start bg2 [fixture:background=4000]')
-        wait('the answer', lambda: x.texts('Start bg2'))
+    with Rig() as x:
+        x.say('Start b1 [fixture:background=6000]')
+        wait('the answer', lambda: x.texts('Start b1'))
+        [(native, _)] = received(x, 'Start b1')
         asked = command(x, '/model m-large')
-        [text] = wait('refused', lambda: replies(x, asked))
-        assert text.startswith('Nothing was changed: background work of the harness runs'), text
-        assert settings(x).get('model') is None, settings(x)
-        asked = command(x, '/new')
-        [text] = wait('refused', lambda: replies(x, asked))
-        assert text.startswith('No new session was opened: background work of the harness runs'), text
-        assert topic(x)['session'] == session
-        asked = command(x, '/status')
-        [text] = wait('the status', lambda: replies(x, asked))
-        assert 'Background: background work of the harness runs' in text, text
-        wait('the task ended', lambda: len(ended_tasks(x)) == 1, timeout=20)
-        # Chosen while a turn runs that starts such work: the restart waits.
-        x.say('Slow bg3 [fixture:slow=1500,background=4000]')
-        wait('running', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
-        asked = command(x, '/effort high')
         [text] = wait('told', lambda: replies(x, asked))
-        assert text.startswith('The effort is now high: the next turn runs with it. Its worker restarts'), text
-        wait('the slow answer', lambda: x.texts('Slow bg3'))
-        x.say('Held bg4')
-        import time
-        time.sleep(2)
-        assert not x.texts('Held bg4'), 'a message ran on the worker the choice replaces'
+        assert text.startswith('The model is now m-large, once this ends: background work: fixture task of'), text
+        x.say('Meanwhile b2')
+        wait('the answer', lambda: x.texts('Meanwhile b2'))
+        assert not ended_tasks(x), 'the message waited for the background work'
+        [(same, held)] = received(x, 'Meanwhile b2')
+        assert (same, held.get('options', [])) == (native, []), held
+        wait('the task ended on its worker', lambda: len(ended_tasks(x)) == 1, timeout=20)
+        x.say('After b3')
+        wait('the answer', lambda: x.texts('After b3'))
+        [(again, after)] = received(x, 'After b3')
+        assert (again, after['options']) == (native, ['model=m-large']), after
         assert len(ended_tasks(x)) == 1
-        wait('the answer', lambda: x.texts('Held bg4'), timeout=30)
-        assert len(ended_tasks(x)) == 2, 'the worker was ended under its background work'
-        [(again, held)] = received(x, 'Held bg4')
-        assert again == native, 'not the same native session'
-        assert held['options'] == ['effort=high'], held
-        assert topic(x)['session'] == session
 
 
 def refused_choice():
     with Rig() as x:
         command(x, '/effort high')
-        wait('kept', lambda: settings(x).get('effort') == 'high')
+        wait('kept', lambda: chosen(x).get('effort') == 'high')
         asked = command(x, '/effort max')
         [text] = wait('refused', lambda: replies(x, asked))
         assert text.startswith('Nothing was changed: refused: the adapter refuses it: effort max is not one of'), text
-        kept = settings(x)
-        assert (kept.get('effort'), kept.get('restart')) == ('high', False), kept
+        assert chosen(x) == {'effort': 'high'}, settings(x)
         x.say('After max')
         wait('the answer', lambda: x.texts('After max'))
         [(_, after)] = received(x, 'After max')
         assert after['options'] == ['effort=high'], after
         asked = command(x, '/effort reset')
-        assert wait('told', lambda: replies(x, asked)) == ['The effort is the configured one again from the next turn.']
-        assert settings(x).get('effort') is None
+        assert wait('told', lambda: replies(x, asked)) == ['The effort is the configured one again, from the next turn on.']
+        assert chosen(x) == {}
 
 
 def partial_reset():
@@ -293,20 +221,18 @@ def partial_reset():
     with Rig(adapter={'program': str(pathlib.Path(ADAPTER).resolve()), 'profile': 'journey',
                       'args': ['--option', 'model=m-high']}) as x:
         asked = command(x, '/model m')
-        assert wait('told', lambda: replies(x, asked))[0].startswith('The model is now m:')
+        assert wait('told', lambda: replies(x, asked))[0].startswith('The model is now m,')
         asked = command(x, '/effort low')
-        assert wait('told', lambda: replies(x, asked))[0].startswith('The effort is now low:')
+        assert wait('told', lambda: replies(x, asked))[0].startswith('The effort is now low,')
         asked = command(x, '/model reset')
         [text] = wait('refused', lambda: replies(x, asked))
         assert text.startswith('Nothing was changed: refused: the adapter refuses it: model m-high names effort high, effort is low'), text
         assert 'send /model reset all to take both configured ones back' in text, text
-        kept = settings(x)
-        assert (kept.get('model'), kept.get('effort')) == ('m', 'low'), kept
+        assert chosen(x) == {'model': 'm', 'effort': 'low'}, settings(x)
         asked = command(x, '/model reset all')
         assert wait('told', lambda: replies(x, asked)) == [
-            'The model and the effort are the configured ones again from the next turn.']
-        kept = settings(x)
-        assert (kept.get('model'), kept.get('effort')) == (None, None), kept
+            'The model and the effort are the configured ones again, from the next turn on.']
+        assert chosen(x) == {}, settings(x)
         x.say('After reset all')
         wait('the answer', lambda: x.texts('After reset all'))
         [(_, after)] = received(x, 'After reset all')
@@ -321,7 +247,7 @@ def renames():
         wait('limited', lambda: any(w.get('x_limited') for w in x.bot.writes))
         second = command(x, '/rename Plan C')
         [text] = wait('busy', lambda: replies(x, second))
-        assert text == 'Nothing was changed: the topic is still being renamed to "Plan B". Send /rename again once that is answered.', text
+        assert text == 'Not renamed: the topic is still being renamed to "Plan B". Send /rename again once that is answered.', text
         assert wait('told', lambda: replies(x, first)) == ['Topic renamed to "Plan B".']
         with x.bot.lock:
             assert [r['name'] for r in x.bot.renames] == ['Plan B'], x.bot.renames
@@ -353,13 +279,11 @@ def unavailable():
 
 
 if __name__ == '__main__':
-    run([('C1 /status shows harness, model, seat and running state', status),
-         ('C2 /goal sets, shows, pauses, resumes and clears the person\'s goal', goals),
-         ('C3 /model and /effort apply to the next turn, in the same native session', model_and_effort),
-         ('C4 /rename renames the topic once through the relay', rename),
-         ('C5 /new renews the native session at rest only', new_session),
-         ('C6 a command not offered is still answered', unavailable),
-         ('C7 background work is never cut by a restart or a renewal', background),
-         ('C8 a choice the adapter refuses is refused before it is kept', refused_choice),
-         ('C9 one rename at a time, and an unanswered one is uncertain', renames),
-         ('C10 a partial reset is checked with the other choice; reset all restores both', partial_reset)])
+    run([('C1 /model and /effort apply to the next turn, in the same native session', model_and_effort),
+         ('C2 background work is never cut by a choice, and holds no message', background),
+         ('C3 a choice the adapter refuses is refused before it is kept', refused_choice),
+         ('C4 a partial reset is checked with the other choice; reset all restores both', partial_reset),
+         ('C5 /rename renames the topic once through the relay', rename),
+         ('C6 one rename at a time, and an unanswered one is uncertain', renames),
+         ('C7 /new opens a new native session at rest only, and names the topic', new_session),
+         ('C8 a command not offered is still answered', unavailable)])

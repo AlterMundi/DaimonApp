@@ -2827,7 +2827,7 @@ pub(super) async fn run_portable_turn(
     app: &super::App,
     request: &crate::models::TurnRequest,
     input: &crate::store::ConversationInput,
-    slot: std::sync::Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
+    slot: super::stop_orders::CancelSlot,
 ) -> Result<()> {
     use crate::{execution::Harness, interaction::MatrixDestination, store::MatrixAuthor};
     let target = input
@@ -2859,7 +2859,8 @@ pub(super) async fn run_portable_turn(
     };
     let store = &app.shared.store;
     let cancel = app.shared.shutdown.child_token();
-    *slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+    let stop = super::stop_orders::TurnStop::new(cancel.clone());
+    *slot.lock().expect("cancel mutex poisoned") = Some(stop.clone());
     // A Claude-served general's running turn takes the paired human's later
     // originals and attributed returns when its worker offers steering.
     let general_session = match cfg.general_claude(request.session_key) {
@@ -2867,6 +2868,7 @@ pub(super) async fn run_portable_turn(
         None => None,
     };
     let local = store.begin_portable_turn(input, request)?;
+    stop.bind(store, local);
     let mut steering = general_session.as_ref().map(|session| {
         WorkerSteering::general(
             app,
@@ -3155,7 +3157,11 @@ fn missing_resume_scope(outcome: &Value) -> Option<&str> {
 #[cfg(target_os = "linux")]
 fn claude_writer_recovery_source(author: Option<&Value>, human: i64) -> bool {
     author.is_none_or(|author| {
-        author["kind"] == "session_request" && author["authorized_human"].as_i64() == Some(human)
+        // One a conversation of the new engine asked on its own names no
+        // human; its source, read under `human`, says whose topic it is.
+        author["kind"] == "session_request"
+            && (author["authorized_human"].as_i64() == Some(human)
+                || (author["asked_by"].is_object() && author.get("authorized_human").is_none()))
     })
 }
 
@@ -3166,6 +3172,9 @@ fn claude_writer_recovery_accepts_an_owned_handoff_not_a_return() {
     let handoff = json!({"kind":"session_request","authorized_human":100});
     assert!(claude_writer_recovery_source(Some(&handoff), 100));
     assert!(!claude_writer_recovery_source(Some(&handoff), 101));
+    let own =
+        json!({"kind":"session_request","asked_by":{"conversation":"100:20"},"on_behalf_of":null});
+    assert!(claude_writer_recovery_source(Some(&own), 100));
     let returned = json!({"kind":"session_result","authorized_human":100});
     assert!(!claude_writer_recovery_source(Some(&returned), 100));
 }
@@ -3596,7 +3605,7 @@ pub(super) async fn recover_claude_console(
 pub(super) async fn recover_resident_turn(
     app: &super::App,
     selected: crate::store::ResidentRecovery,
-    cancel_slot: &std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
+    cancel_slot: &super::stop_orders::CancelSlot,
 ) -> Result<()> {
     use crate::{interaction::MatrixDestination, store::MatrixAuthor};
     let input = &selected.instruction;
@@ -3670,7 +3679,9 @@ pub(super) async fn recover_resident_turn(
     );
     let cancel = tokio_util::sync::CancellationToken::new();
     if targeted_interrupt && !interrupt_sent {
-        *cancel_slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+        let stop = super::stop_orders::TurnStop::new(cancel.clone());
+        stop.bind(store, local);
+        *cancel_slot.lock().expect("cancel mutex poisoned") = Some(stop);
     }
     let author = store.interaction_author(&input.id, input.human_id)?;
     let human_authored = author.is_none();
@@ -4230,7 +4241,7 @@ pub(super) async fn run_routed_portable(
     app: &super::App,
     request: &crate::models::TurnRequest,
     input: &crate::interaction::Instruction,
-    slot: std::sync::Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
+    slot: super::stop_orders::CancelSlot,
 ) -> Result<()> {
     use crate::{interaction::MatrixDestination, store::MatrixAuthor};
     let cfg = super::routing::profile(&app.shared)?;
@@ -4261,7 +4272,8 @@ pub(super) async fn run_routed_portable(
     };
     let store = &app.shared.store;
     let cancel = app.shared.shutdown.child_token();
-    *slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+    let stop = super::stop_orders::TurnStop::new(cancel.clone());
+    *slot.lock().expect("cancel mutex poisoned") = Some(stop.clone());
     let session = store
         .get_session(request.session_key)?
         .filter(|session| session.id == input.target_session)
@@ -4305,6 +4317,7 @@ pub(super) async fn run_routed_portable(
     let Some((local, routed_host_access)) = store.begin_routed_portable(input, request)? else {
         return Ok(());
     };
+    stop.bind(store, local);
     // Antigravity cannot take a message into its running turn: the human's
     // messages that queued behind it are proposed for this turn's prompt, each
     // with its own surface line, as Codex and Claude take them at a turn's
@@ -5168,6 +5181,31 @@ fn log_topic_continuation_failure(local_turn: i64, engine: ForegroundEngine, out
     }
 }
 
+/// An original or late packet that exists only in DaimonApp has no Telegram
+/// message to answer. When its automatic delivery stops, the conversation it
+/// came from says so, once.
+fn notice_stopped_without_telegram(
+    app: &super::App,
+    input: &crate::interaction::Instruction,
+    local: i64,
+    human_authored: bool,
+) -> Result<()> {
+    let store = &app.shared.store;
+    if store.original_delivery_stopped(&input.id)?
+        && (human_authored
+            || store
+                .interaction_author(&input.id, input.human_id)?
+                .is_some_and(|author| author["kind"] == crate::store::LATE_AUTHOR))
+        && let Some(instruction) = store
+            .interaction_instruction(&input.id, input.human_id)?
+            .filter(|instruction| instruction.local_turn == Some(local))
+        && let Some(record) = store.original_delivery_failure(&input.id, input.human_id)?
+    {
+        super::routing::notice_delivery_failure(app.shared.clone(), &instruction, &record);
+    }
+    Ok(())
+}
+
 fn notice_routed_outcome(
     app: &super::App,
     input: &crate::interaction::Instruction,
@@ -5176,9 +5214,10 @@ fn notice_routed_outcome(
     direct_original: bool,
 ) -> Result<()> {
     let store = &app.shared.store;
-    if input.origin.message_id.is_some()
-        && let Some(instruction) = store.interaction_instruction(&input.id, input.human_id)?
-    {
+    if input.origin.message_id.is_none() {
+        return notice_stopped_without_telegram(app, input, local, human_authored);
+    }
+    if let Some(instruction) = store.interaction_instruction(&input.id, input.human_id)? {
         if human_authored
             && instruction.local_turn == Some(local)
             && let Some(reason) = store
@@ -5237,28 +5276,28 @@ fn notice_routed_outcome(
             {
                 // Claude keeps its own subscription notice.
                 None | Some(Harness::Claude) => {
+                    let refused = instruction.phase == crate::interaction::TransportPhase::Rejected;
                     super::routing::notice(
                         app.shared.clone(),
                         input.origin.clone(),
-                        limit.message(),
+                        if refused {
+                            limit.refusal_message()
+                        } else {
+                            limit.message()
+                        },
                     );
                 }
                 // Every other provider names itself in the human's language.
                 // Muse and agy continue by themselves only after a bound
                 // refusal before work in a topic the owner selected.
                 Some(harness) => {
-                    let engine = match harness {
-                        Harness::Muse => Some(ForegroundEngine::Muse),
-                        Harness::Antigravity => Some(ForegroundEngine::Antigravity),
-                        _ => None,
-                    };
-                    let resumes = match engine {
-                        Some(engine) => {
-                            instruction.phase == crate::interaction::TransportPhase::Rejected
-                                && store.quota_continuation_bound(&instruction.id)?
-                                && app.shared.config.interaction.as_ref().is_some_and(|cfg| {
-                                    cfg.provider_quota_resume(engine, input.target.thread_id)
-                                })
+                    let resumes = match app.shared.config.interaction.as_ref() {
+                        Some(base) => {
+                            store.quota_continuation(
+                                &store.interaction_profile(base)?,
+                                &instruction.id,
+                                input.human_id,
+                            )? == crate::store::QuotaContinuation::Pending
                         }
                         None => false,
                     };
@@ -5292,8 +5331,161 @@ fn notice_routed_outcome(
         {
             // Gateway's own failure: say what happened and what happens next.
             super::routing::notice_delivery_failure(app.shared.clone(), &instruction, &record);
+        } else if instruction.local_turn == Some(local)
+            && store.original_delivery_stopped(&input.id)?
+            && store
+                .interaction_author(&input.id, input.human_id)?
+                .is_some_and(|author| author["kind"] == crate::store::LATE_AUTHOR)
+            && let Some(record) = store.original_delivery_failure(&input.id, input.human_id)?
+        {
+            // The packet that carried the human's late messages is held too.
+            super::routing::notice_delivery_failure(app.shared.clone(), &instruction, &record);
         }
     }
+    Ok(())
+}
+
+/// A late packet of messages written only in DaimonApp: after six refusals the
+/// web conversation they came from says once that the delivery stopped, without
+/// any Telegram message, and a turn that completes there brings it back.
+#[cfg(test)]
+#[tokio::test]
+async fn a_stopped_web_only_packet_is_told_once_where_it_was_written() -> Result<()> {
+    use crate::models::{SessionKey, TurnRequest};
+    use rusqlite::params;
+    let (mut app, db) = super::tests::sample_app();
+    let being = format!("dm:being:v1:{}", "A".repeat(43));
+    let cfg: crate::interaction::InteractionConfig = serde_json::from_value(json!({
+        "human_id":100,"chat_id":100,"topic_id":1,
+        "targets":[{"topic_id":7,"name":"Design","harness":"claude"}],
+        "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+            "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+    }))?;
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(cfg.clone());
+    let store = &app.shared.store;
+    let defaults = &app.shared.session_defaults;
+    let entry = store.ensure_session(SessionKey::new(100, Some(1)), 100, defaults)?;
+    let key = SessionKey::new(100, Some(7));
+    let session = store.ensure_session(key, 100, defaults)?.id;
+    let sql = rusqlite::Connection::open(db.path())?;
+    sql.busy_timeout(std::time::Duration::from_secs(5))?;
+    sql.execute(
+        "INSERT INTO interaction_sources(id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+         VALUES('web-original',100,'conversation','web-input',100,1,?1,'2026-12-06T21:12:00Z')",
+        [json!({"text":"Synthetic"}).to_string()],
+    )?;
+    sql.execute(
+        "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at)
+         VALUES('web-input',100,?1,'entry-thread','queued',?2,'test','2026-12-06T21:12:00Z')",
+        params![session, json!({"paired_actor":true}).to_string()],
+    )?;
+    sql.execute(
+        "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+         VALUES('web-instruction','web-original',?1,1,'retained_unsent',?2,'test')",
+        params![session, json!({"text":"Synthetic"}).to_string()],
+    )?;
+    let window = crate::store::LateWindow {
+        since: None,
+        before: "2100-01-01T00:00:00+00:00",
+    };
+    let header = crate::store::LateHeader {
+        spanish: false,
+        human: None,
+    };
+    let (packet, _) = store
+        .claim_late_packet(&cfg, key, window, header, "automatic")?
+        .context("packet")?;
+    assert_eq!(packet.origin.message_id, None);
+
+    let refuse = || -> Result<()> {
+        // Every dispatch binds the admission epoch before the turn begins.
+        store.interaction_bind_epoch(&packet.id, 100, &store.stop_admission_epoch(key)?)?;
+        let input = store.interaction_instruction(&packet.id, 100)?.unwrap();
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: input.text.clone(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let (local, _) = store.begin_routed_portable(&input, &request)?.unwrap();
+        sql.execute(
+            "UPDATE turns SET native_thread_id='native-1',execution_native_scope='scope',resident_attempt=?2 WHERE id=?1",
+            params![local, format!("attempt-{local}")],
+        )?;
+        sql.execute(
+            "UPDATE interaction_instructions SET phase='submitting',
+               doc=json_set(doc,'$.phase','submitting','$.native_thread','native-1') WHERE id=?1",
+            [&packet.id],
+        )?;
+        let input = store.interaction_instruction(&packet.id, 100)?.unwrap();
+        store.finish_routed_portable(
+            &input,
+            local,
+            &json!({"phase":"not_submitted","reason":"gateway_submission_not_recorded"}),
+            None,
+            None,
+        )?;
+        // Twice: a repeated settlement adds nothing.
+        notice_routed_outcome(&app, &input, local, false, false)?;
+        notice_routed_outcome(&app, &input, local, false, false)
+    };
+    // What the web conversation of origin reads.
+    let told = || -> Result<Vec<String>> {
+        let mut rows = sql.prepare(
+            "SELECT json_extract(details_json,'$.text') FROM audit_log
+             WHERE action='canonical_routing_notice' AND json_extract(details_json,'$.visible')=1
+               AND json_extract(details_json,'$.origin.chat_id')=?1
+               AND json_extract(details_json,'$.origin.thread_id')=?2",
+        )?;
+        Ok(rows
+            .query_map(params![entry.key.chat_id, entry.key.thread_id], |row| {
+                row.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    for attempt in 1..=6 {
+        refuse()?;
+        assert_eq!(told()?.len(), usize::from(attempt == 6), "{attempt}");
+        assert_eq!(
+            store.late_packets_unsent(100)?.is_empty(),
+            attempt == 6,
+            "{attempt}"
+        );
+        if attempt < 6 {
+            assert!(store.late_packet_requeue(&packet.id, 100)?);
+        }
+    }
+    let expected = crate::interaction::delivery_failure::human_text(
+        super::routing::human_spanish(&app.shared),
+        "Design",
+        "delivery_stopped",
+        None,
+        None,
+    );
+    assert_eq!(told()?, [expected]);
+
+    // Another turn of the session completes: the packet is due again and the
+    // loop's requeue takes it, with nothing more to tell.
+    let request = TurnRequest {
+        session_key: key,
+        from_user_id: 100,
+        prompt: "Synthetic".into(),
+        runtime_instructions: None,
+        attachments: vec![],
+        review_mode: None,
+        override_search_mode: None,
+    };
+    let other = store.record_turn_started(session, &request)?;
+    store.record_turn_finished(other, "completed", None)?;
+    assert_eq!(store.late_packets_unsent(100)?, [(packet.id.clone(), key)]);
+    assert!(store.late_packet_requeue(&packet.id, 100)?);
+    refuse()?;
+    assert_eq!(store.late_packets_unsent(100)?.len(), 1);
+    assert_eq!(told()?.len(), 1);
     Ok(())
 }
 

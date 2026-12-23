@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use crate::contract::AdapterEvent;
 use crate::engine::{Core, Effect, Watch, look};
 use crate::error::CoreError;
-use crate::ids::{Clock, ConversationId, HarnessName, SessionId, Timestamp};
-use crate::model::TurnState;
+use crate::ids::{Clock, ConversationId, HarnessName, OriginalId, SessionId, Timestamp};
+use crate::model::{Author, ReturnAddress, SessionState, TurnState};
 use crate::process::ProcessId;
 use crate::report::{PendingReports, Report};
 
@@ -26,6 +26,9 @@ use crate::report::{PendingReports, Report};
 pub trait Launcher: Send {
     /// The worker command for this harness, or `None` if it cannot start.
     fn command(&self, session: &SessionId, harness: &HarnessName) -> Option<Command>;
+
+    /// A worker of this harness was started with that command.
+    fn started(&self, _harness: &HarnessName) {}
 }
 
 /// A message to the host thread.
@@ -52,6 +55,8 @@ pub enum Inbound {
 
 struct Worker {
     child: Child,
+    /// Who it is, from its start on; none when it ended at once.
+    process: Option<ProcessId>,
     stdin: Option<ChildStdin>,
     generation: u64,
 }
@@ -78,12 +83,17 @@ pub struct Host {
     unreaped: Vec<Killed>,
     /// Fault injection: reaping attempts that fail.
     fail_waits: u32,
+    /// How long a session change waits for the previous worker's end
+    /// ([`SWITCH_END`]; shorter in tests).
+    switch_end: Duration,
     /// Checks of waiting goals running on their threads, with the flag that
     /// cancels each.
     watches: HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Checks that ended and whose end the core has not recorded yet
     /// ([`crate::report`]): only the record is retried, never the check.
     watched: PendingReports<Watched>,
+    /// Until when what the host did is accounted for ([`Host::listened`]).
+    accounted: Timestamp,
 }
 
 /// The end of one check of a waiting goal's condition, as the host saw it.
@@ -114,10 +124,9 @@ struct Killed {
 
 /// Ends a worker with all below it and reaps it. True only when that was seen;
 /// otherwise its process is left to find the rest by.
-fn ended(child: &mut Child, within: Duration) -> bool {
-    // It is not reaped, so its number is its own.
-    ProcessId::of(child.id()).is_ok_and(|p| p.is_none_or(|p| p.terminate(within)))
-        && matches!(child.try_wait(), Ok(Some(_)))
+fn ended(worker: &mut Worker, within: Duration) -> bool {
+    let process = worker.process.as_ref();
+    process.is_none_or(|p| p.terminate(within)) && matches!(worker.child.try_wait(), Ok(Some(_)))
 }
 
 /// A cloneable handle to the host thread.
@@ -144,14 +153,26 @@ impl HostHandle {
 }
 
 const TRACE_KEEP: usize = 400;
+/// Past this, what the host does without waiting for its workers is a pause:
+/// its disk stalled, or the machine slept ([`Core::host_listened`]).
+const STALL: Duration = Duration::from_secs(1);
 const RESTART_DELAY_MS: u64 = 100;
 /// How long the processes below a killed worker may take to end.
 const END: Duration = Duration::from_secs(2);
+/// How long a session change (a harness switch, a renewal) waits, on the
+/// host's thread, for the previous worker and everything it started to be
+/// seen to end. A harness that is a
+/// tree of processes (an adapter, its supervisor, a relay and the native
+/// server) can take longer than [`END`] on a loaded host; nothing
+/// restarts it meanwhile, since nothing else runs on this thread. Below the
+/// operator's own request timeout (30 s).
+const SWITCH_END: Duration = Duration::from_secs(20);
 
 impl Host {
     /// A host around a core.
     pub fn new(core: Core, launcher: Box<dyn Launcher>, clock: Box<dyn Clock>) -> Self {
         let (tx, rx) = mpsc::channel();
+        let accounted = clock.now();
         let mut host = Self {
             core,
             launcher,
@@ -166,8 +187,10 @@ impl Host {
             resync: Vec::new(),
             unreaped: Vec::new(),
             fail_waits: 0,
+            switch_end: SWITCH_END,
             watches: HashMap::new(),
             watched: PendingReports::new(),
+            accounted,
         };
         host.apply();
         host
@@ -311,6 +334,17 @@ impl Host {
     }
 
     fn start(&mut self, session: &SessionId, harness: &HarnessName) {
+        // An archived session never runs again: a restart asked for before
+        // it was archived (its worker's end, at a switch) is void.
+        if self
+            .core
+            .state
+            .sessions
+            .get(session)
+            .is_some_and(|s| s.state == SessionState::Archived)
+        {
+            return;
+        }
         let Some(mut cmd) = self.launcher.command(session, harness) else {
             self.note(format!("!! no adapter for {session}"));
             self.resync.push(session.clone());
@@ -325,10 +359,21 @@ impl Host {
                 return;
             }
         };
+        let process = match ProcessId::of_child(&child) {
+            Ok(process) => process,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.note(format!("!! spawn {session}: who it is cannot be read: {e}"));
+                self.resync.push(session.clone());
+                return;
+            }
+        };
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             return;
         };
+        self.launcher.started(harness);
         self.generation += 1;
         let generation = self.generation;
         *self.starts.entry(session.clone()).or_default() += 1;
@@ -362,6 +407,7 @@ impl Host {
             session.clone(),
             Worker {
                 child,
+                process,
                 stdin: Some(stdin),
                 generation,
             },
@@ -379,14 +425,14 @@ impl Host {
         let Some(mut w) = self.workers.remove(session) else {
             return false;
         };
-        let ended = ended(&mut w.child, END);
+        let ended = ended(&mut w, END);
         if self.fail_waits > 0 {
             self.fail_waits -= 1;
         } else if ended {
             return true;
         }
-        let (now, process) = (self.now(), w.child.id());
-        self.core.on_adapter_unended(now, session, process);
+        let process = w.child.id();
+        self.core.on_adapter_unended(session, process);
         self.unreaped.push(Killed {
             session: session.clone(),
             worker: w,
@@ -425,17 +471,186 @@ impl Host {
                 self.fail_waits -= 1;
                 false
             } else {
-                ended(&mut killed.worker.child, Duration::ZERO)
+                ended(&mut killed.worker, Duration::ZERO)
             };
             if !reaped {
                 self.unreaped.push(killed);
-            } else if killed.report {
+            } else if killed.report
+                || self
+                    .core
+                    .on_adapter_end_seen(&killed.session, killed.worker.child.id())
+            {
                 observed.push(killed.session);
             }
         }
         for session in observed {
             self.report_end(&session);
         }
+    }
+
+    /// [`Core::switch_harness`] once the previous session's worker is seen
+    /// to end (#1870 review): the switch is checked first
+    /// ([`Core::check_switch`]), then that worker is ended
+    /// ([`Host::end_previous`]), and only then is the new session opened
+    /// and anything offered or sent again. In one operation of the host's
+    /// thread: nothing else happens between.
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch_harness(
+        &mut self,
+        conversation: &ConversationId,
+        harness: HarnessName,
+        by: Author,
+        reason: String,
+        seed: Option<String>,
+        send_again: Vec<OriginalId>,
+    ) -> Result<SessionId, CoreError> {
+        let previous = self
+            .core
+            .check_switch(conversation, &harness, &reason, &send_again)?;
+        self.end_previous(&previous, "switched")?;
+        let now = self.now();
+        let switched =
+            self.core
+                .switch_harness(now, conversation, harness, by, reason, seed, send_again);
+        self.apply();
+        switched
+    }
+
+    /// [`Core::renew_session`] once the previous session's worker is seen
+    /// to end, as [`Host::switch_harness`] does: checked first
+    /// ([`Core::check_renew`]), that worker ended ([`Host::end_previous`]),
+    /// and only then the new session opened. In one operation of the
+    /// host's thread.
+    pub fn renew_session(
+        &mut self,
+        conversation: &ConversationId,
+        by: Author,
+        reason: String,
+        seed: Option<String>,
+    ) -> Result<SessionId, CoreError> {
+        let previous = self.core.check_renew(conversation, &reason)?;
+        self.end_previous(&previous, "renewed")?;
+        let now = self.now();
+        let renewed = self.core.renew_session(now, conversation, by, reason, seed);
+        self.apply();
+        renewed
+    }
+
+    /// The paired human's `/renew` through the session-change path, applied
+    /// once under `key` (the entry's item): the previous session's worker
+    /// is ended and seen to end first ([`Host::end_previous`]), then
+    /// [`Core::renew_or_tell`]. When that end is not observed nothing is
+    /// renewed and the human is told so where they asked. A renewal the
+    /// core would refuse anyway ends nothing: the core tells why.
+    pub fn renew_or_tell(
+        &mut self,
+        key: &str,
+        conversation: &ConversationId,
+        by: Author,
+        reason: &str,
+        reply: ReturnAddress,
+    ) -> Result<(), CoreError> {
+        if self.core.applied(key)? {
+            return Ok(());
+        }
+        let now = self.now();
+        let checked = self
+            .core
+            .check_renew(conversation, &crate::engine::human_renew_reason(reason));
+        if let Ok(previous) = checked
+            && let Err(e) = self.end_previous(&previous, "renewed")
+        {
+            return self
+                .core
+                .apply_once(now, key, |core, now| {
+                    core.tell_not_renewed(now, conversation, reply, e)
+                })
+                .map(|_| ());
+        }
+        let now = self.now();
+        let told = self
+            .core
+            .apply_once(now, key, |core, now| {
+                core.renew_or_tell(now, conversation, by, reason, reply)
+            })
+            .map(|_| ());
+        self.apply();
+        told
+    }
+
+    /// The first step of every session change: the previous session's
+    /// worker, with the harness it runs, is ended and reaped
+    /// ([`Host::end_for_change`], waiting up to `switch_end`), and the core
+    /// told, before the new session opens or anything is offered or sent
+    /// again. Fails closed: when its end is not observed nothing changes
+    /// (an error saying so), the worker stays accounted for, is reaped
+    /// later and the core told then, and the session goes on where it was
+    /// (a new worker for it). Call it after the change was checked and
+    /// before the core makes it, in the same operation of the host's
+    /// thread. `verb`: what was not done, in words.
+    pub fn end_previous(&mut self, previous: &SessionId, verb: &str) -> Result<(), CoreError> {
+        let unreaped = self.unreaped.iter().any(|k| &k.session == previous);
+        if unreaped || self.workers.contains_key(previous) {
+            if !self.end_for_change(previous) {
+                self.apply();
+                return Err(CoreError::Rejected(format!(
+                    "the worker of {previous} was told to end and its end was not observed within {} s: nothing was {verb} (the session goes on once it has ended)",
+                    self.switch_end.as_secs()
+                )));
+            }
+            self.report_end(previous);
+        }
+        Ok(())
+    }
+
+    /// Ends a session's worker for a session change (a switch, a renewal),
+    /// with all it started, and waits until that end is observed (reaped),
+    /// for at most `switch_end`: true
+    /// once it is. One already told to end and not reaped yet is waited for
+    /// the same way. The wait is on the host's thread, so nothing restarts
+    /// the worker meanwhile (#1870, live: a harness tree took longer
+    /// than [`END`], the refused switch restarted it, and every retry met the
+    /// same). When the time runs out it is kept, reaped later and reported
+    /// then, as any worker whose end was not observed.
+    fn end_for_change(&mut self, session: &SessionId) -> bool {
+        let mut worker = if let Some(w) = self.workers.remove(session) {
+            w
+        } else {
+            let Some(i) = self.unreaped.iter().position(|k| &k.session == session) else {
+                return true;
+            };
+            self.unreaped.swap_remove(i).worker
+        };
+        let deadline = Instant::now() + self.switch_end;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let ended = if self.fail_waits > 0 {
+                self.fail_waits -= 1;
+                std::thread::sleep(left.min(Duration::from_millis(20)));
+                false
+            } else {
+                ended(&mut worker, left.min(END))
+            };
+            if ended {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                let process = worker.child.id();
+                self.core.on_adapter_unended(session, process);
+                self.unreaped.push(Killed {
+                    session: session.clone(),
+                    worker,
+                    report: true,
+                });
+                return false;
+            }
+        }
+    }
+
+    /// How long a session change waits for the previous worker's end (for
+    /// tests).
+    pub fn set_switch_end_wait(&mut self, wait: Duration) {
+        self.switch_end = wait;
     }
 
     /// Fault injection: the next `n` reaping attempts fail, as a failed
@@ -455,7 +670,9 @@ impl Host {
     /// Processes one inbound message (waiting at most `wait`), the restarts
     /// due, and a tick.
     pub fn step(&mut self, wait: Duration) -> Result<(), CoreError> {
-        match self.rx.recv_timeout(wait) {
+        let received = self.rx.recv_timeout(wait);
+        self.listened(wait);
+        match received {
             Ok(msg) => self.dispatch(msg),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }
@@ -483,11 +700,31 @@ impl Host {
                 self.resync.push(session);
             }
         }
+        // The clock may have moved since the last message.
+        let now = self.listened(Duration::ZERO);
         if let Err(e) = self.core.tick(now) {
             self.note(format!("!! tick: {e}"));
         }
         self.apply();
         Ok(())
+    }
+
+    /// Tells the core how long it listened since the last call, in which the
+    /// host waited for its workers for `wait` at most: all of it, unless it
+    /// went well past that wait ([`STALL`]), and then the wait alone.
+    /// Returns the time now.
+    fn listened(&mut self, wait: Duration) -> Timestamp {
+        let now = self.now();
+        let since = Duration::from_millis(now.0.saturating_sub(self.accounted.0));
+        self.accounted = now;
+        let paused = since.saturating_sub(wait);
+        if paused > STALL {
+            self.note(format!("!! not listening for {} ms", paused.as_millis()));
+            self.core.host_listened(wait);
+        } else {
+            self.core.host_listened(since);
+        }
+        now
     }
 
     /// A core operation on behalf of a worker failed and was rolled back:
@@ -499,7 +736,7 @@ impl Host {
     }
 
     fn dispatch(&mut self, msg: Inbound) {
-        let now = self.now();
+        let now = self.listened(Duration::ZERO);
         match msg {
             Inbound::Event {
                 session,
@@ -593,7 +830,7 @@ impl Host {
         }
         for mut killed in std::mem::take(&mut self.unreaped) {
             // One that cannot be killed would keep this process for ever.
-            let _ = ended(&mut killed.worker.child, END);
+            let _ = ended(&mut killed.worker, END);
         }
     }
 }

@@ -73,7 +73,8 @@ pub(crate) use silence::{
 mod live_context;
 mod live_tasks;
 mod maintenance_writer_hold;
-pub(crate) use late_originals::{LATE_AUTHOR, LATE_CHANNEL, LateHeader, LateWindow};
+pub(crate) use late_originals::{LATE_AUTHOR, LATE_CHANNEL, LateHeader, LateWindow, utc_minute};
+pub(crate) use routed_portable::QuotaContinuation;
 mod original_delivery;
 pub use goal_controls::{GoalAction, GoalPlan};
 pub use goal_delegations::GoalDelegationUpdate;
@@ -115,8 +116,9 @@ mod session_requests;
 mod team_board;
 pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
 pub(crate) use session_requests::{
-    CrossReturn, MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit,
-    cross_instruction_on, cross_return_on, open_requests_on, reconcile_requests_on,
+    CrossReturn, MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, NewEngineStanding,
+    NewEngineState, SessionDependencyLimit, SessionRequest, cross_instruction_on, cross_return_on,
+    open_requests_on, reconcile_requests_on,
 };
 mod workflows;
 pub(crate) use workflows::{
@@ -124,6 +126,17 @@ pub(crate) use workflows::{
     rejection as workflow_rejection,
 };
 pub use workflows::{WorkflowPlan, WorkflowStep};
+
+/// [`Store::mark_person_stopped`] under a store lock already held.
+pub(crate) fn mark_person_stopped_on(conn: &Connection, turn: i64) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO bot_state(key,value)
+         SELECT 'person_stopped_turn:'||id,'true' FROM turns WHERE id=?1 AND status='running'",
+        [turn],
+    )?;
+    Ok(())
+}
+
 fn record_turn_started_on(
     conn: &Connection,
     session: i64,
@@ -316,6 +329,7 @@ pub(crate) use topic_failure_alerts::{
     TopicAlertStage, TopicFailureAlert, console_blocked as topic_console_blocked,
 };
 pub use tribu::TribuAdmission;
+pub(crate) use turn_failure_guard::NoticeVoice;
 
 use crate::{
     config::{CodexConfig, SearchMode},
@@ -1506,6 +1520,16 @@ impl Store {
         Ok(taken)
     }
 
+    /// Whether this update was taken before, whatever came of it.
+    pub fn update_taken(&self, update_id: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM incoming_updates WHERE update_id=?1)",
+            [update_id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn finish_update_dispatch(&self, update_id: i64, success: bool) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
@@ -1652,20 +1676,15 @@ impl Store {
         )? == 1)
     }
 
-    /// Whether a refused original is bound for one automatic quota continuation.
-    pub(crate) fn quota_continuation_bound(&self, id: &str) -> Result<bool> {
+    /// What becomes of the automatic quota continuation of a refused original.
+    pub(crate) fn quota_continuation(
+        &self,
+        cfg: &crate::interaction::InteractionConfig,
+        id: &str,
+        human: i64,
+    ) -> Result<QuotaContinuation> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn
-            .query_row(
-                "SELECT json_type(doc,'$.quota_recovery.profile')='text'
-                    AND json_type(doc,'$.subscription_limit.resets_at')='integer'
-                 FROM interaction_instructions WHERE id=?1",
-                [id],
-                |row| row.get::<_, Option<bool>>(0),
-            )
-            .optional()?
-            .flatten()
-            .unwrap_or(false))
+        routed_portable::quota_continuation_on(&conn, cfg, id, human, &self.instance_id)
     }
 
     pub fn save_bot_state(&self, key: &str, value: &str) -> Result<()> {
@@ -1826,18 +1845,11 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// The running local turn of a topic, read before a typed stop order.
-    pub fn stop_order_running_turn(&self, key: SessionKey) -> Result<Option<i64>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.query_row(
-            "SELECT t.id FROM turns t JOIN sessions s ON s.id=t.session_id
-             WHERE s.chat_id=?1 AND s.thread_id=?2 AND t.status='running'
-             ORDER BY t.id DESC LIMIT 1",
-            params![key.chat_id, key.thread_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(Into::into)
+    /// A person ordered this running turn to stop, whatever its harness then
+    /// reports. A coordinated Stop leaves its own `stopped_turn` receipt.
+    /// A turn that already ended keeps its own result.
+    pub(crate) fn mark_person_stopped(&self, turn: i64) -> Result<()> {
+        mark_person_stopped_on(&self.conn.lock().expect("store mutex poisoned"), turn)
     }
 
     /// Whether the harness confirmed a native interruption of a local turn:

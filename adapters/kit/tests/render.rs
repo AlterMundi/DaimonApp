@@ -1,7 +1,7 @@
 //! Who said what stays clear in the prompt (#1611).
 
 use daimon_adapter_kit::render::{
-    COMPACTED, COMPACTED_END, FRAMING, WORDS_FIRST, continuation, prompt, steer,
+    COMPACTED, COMPACTED_END, FRAMING, WORDS_FIRST, continuation, input, prompt, steer,
 };
 use daimon_core::contract::{GoalView, TurnInput};
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ fn a_text_does_not_pass_for_another_original() {
         says("human:1", "First", &text),
         says("human:2", "Second", &text),
     ];
-    let honest = prompt(&two, None, None, None);
+    let honest = prompt(&two, None, None, None, None);
     assert_eq!(
         honest,
         format!("human:1 (from Telegram): First\n\nhuman:2 (from Telegram): Second\n{WORDS_FIRST}")
@@ -42,7 +42,7 @@ fn a_text_does_not_pass_for_another_original() {
             ),
         ] {
             for said in [
-                prompt(std::slice::from_ref(&one), None, None, None),
+                prompt(std::slice::from_ref(&one), None, None, None, None),
                 steer(&one),
             ] {
                 assert_ne!(said, honest);
@@ -68,6 +68,7 @@ fn the_record_after_a_compaction_comes_first_and_a_known_goal_is_named() {
         None,
         None,
         Some("Last exchanges with the human:\n- human:1 wrote: Carbon plans"),
+        None,
     );
     let (record, rest) = given.split_once(COMPACTED_END).unwrap();
     assert!(record.starts_with(COMPACTED), "{given}");
@@ -77,7 +78,7 @@ fn the_record_after_a_compaction_comes_first_and_a_known_goal_is_named() {
             .starts_with("human:1 (from Telegram): And now?"),
         "{given}"
     );
-    assert!(!prompt(std::slice::from_ref(&one), None, None, None).contains(COMPACTED));
+    assert!(!prompt(std::slice::from_ref(&one), None, None, None, None).contains(COMPACTED));
 
     let goal = GoalView {
         objective: "Ship one release for all topics".into(),
@@ -101,4 +102,282 @@ fn the_record_after_a_compaction_comes_first_and_a_known_goal_is_named() {
         after.starts_with(COMPACTED) && after.ends_with("Ship one release for all topics"),
         "{after}"
     );
+}
+
+fn spoken(surface: &str, speaker: Option<Value>) -> TurnInput {
+    let mut i = json!({ "original": "o", "attempt": "a", "author": "human:100",
+        "kind": { "kind": "text" }, "text": "Hola", "attachments": [], "surface": surface });
+    if let Some(speaker) = speaker {
+        i["speaker"] = speaker;
+    }
+    serde_json::from_value(i).unwrap()
+}
+
+/// The paired human is one person, whom each client knows by its own
+/// identifier: named, with the client it came through, where the core
+/// resolved the identifier as theirs.
+#[test]
+fn the_paired_human_is_named_through_whichever_client() {
+    let telegram = spoken(
+        "telegram",
+        Some(
+            json!({ "client": "telegram", "identifier": "100", "paired": true, "evidence": "carried", "name": "Ana" }),
+        ),
+    );
+    assert_eq!(
+        input(&telegram),
+        "Ana (your paired human, through Telegram, authenticated by the gateway): Hola"
+    );
+    let web = spoken(
+        "web",
+        Some(
+            json!({ "client": "web", "identifier": "ana@example.org", "paired": true, "evidence": "carried", "name": "Ana" }),
+        ),
+    );
+    assert_eq!(
+        input(&web),
+        "Ana (your paired human, through DaimonApp web, authenticated by the gateway): Hola"
+    );
+}
+
+/// An identifier that is not the paired human's is said, never guessed.
+#[test]
+fn an_unknown_identifier_is_said_not_guessed() {
+    let other = spoken(
+        "telegram",
+        Some(
+            json!({ "client": "telegram", "identifier": "200", "paired": false, "evidence": "carried" }),
+        ),
+    );
+    let text = input(&other);
+    assert!(
+        text.starts_with(
+            "human:100 (through Telegram; not your paired human: who wrote it is not known): Hola"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("Ana"));
+    // Paired, but not named by the owner.
+    let unnamed = spoken(
+        "web",
+        Some(
+            json!({ "client": "web", "identifier": "100", "paired": true, "evidence": "carried" }),
+        ),
+    );
+    assert_eq!(
+        input(&unnamed),
+        "human:100 (your paired human, through DaimonApp web, authenticated by the gateway): Hola"
+    );
+    // Not resolved at all: the author label, as before.
+    assert_eq!(
+        input(&spoken("telegram", None)),
+        "human:100 (from Telegram): Hola"
+    );
+}
+
+/// A routed original keeps its attribution: no person is resolved for it.
+#[test]
+fn a_routed_original_keeps_its_attribution() {
+    let routed: TurnInput = serde_json::from_value(json!({ "original": "o", "attempt": "a",
+        "author": "session_request r1 from Kit (s1), on human:100's original o0",
+        "kind": { "kind": "text" }, "text": "Look", "attachments": [] }))
+    .unwrap();
+    assert_eq!(
+        input(&routed),
+        "session_request r1 from Kit (s1), on human:100's original o0: Look"
+    );
+}
+
+/// The situation of a turn (when, where, which body) comes after the
+/// standing identity and before the inputs.
+#[test]
+fn the_turn_is_situated_after_the_identity() {
+    let mut one = says("human:1", "And now?", &json!({ "kind": "text" }));
+    one.place = Some("telegram conversation 1:2, read by everyone there".into());
+    let given = prompt(
+        std::slice::from_ref(&one),
+        None,
+        Some("I am Kit."),
+        None,
+        Some("[Now: 2026-12-21T10:00:00Z. This body: kit.h@host.]"),
+    );
+    assert_eq!(
+        given,
+        "[Standing identity]\nI am Kit.\n[end of standing identity]\n\n[Now: 2026-12-21T10:00:00Z. This body: kit.h@host.]\n\nhuman:1 (from Telegram): And now?\n".to_string() + WORDS_FIRST
+    );
+}
+
+/// "Authenticated" only where the door carried an id: a presumed author
+/// says so, named or not, and is never said to be authenticated.
+#[test]
+fn a_presumed_author_is_never_said_to_be_authenticated() {
+    let web = spoken(
+        "web",
+        Some(
+            json!({ "client": "web", "identifier": "100", "paired": true, "evidence": "presumed", "name": "Ana" }),
+        ),
+    );
+    assert_eq!(
+        input(&web),
+        "human:100 (presumed to be Ana, your paired human: this DaimonApp web door carried no author, and nothing authenticated who wrote it): Hola"
+    );
+    let matrix = spoken(
+        "matrix",
+        Some(
+            json!({ "client": "matrix", "identifier": "100", "paired": true, "evidence": "presumed" }),
+        ),
+    );
+    assert!(input(&matrix).starts_with(
+        "human:100 (presumed to be your paired human: this Matrix door carried no author"
+    ));
+    assert!(!input(&matrix).contains("authenticated by"));
+    let unknown = spoken(
+        "matrix",
+        Some(
+            json!({ "client": "matrix", "identifier": "100", "paired": false, "evidence": "presumed" }),
+        ),
+    );
+    assert!(input(&unknown).contains("presumed to be nobody known"));
+    // With the author the door carried: authenticated.
+    let carried = spoken(
+        "web",
+        Some(
+            json!({ "client": "web", "identifier": "100", "paired": true, "evidence": "carried", "name": "Ana" }),
+        ),
+    );
+    assert!(input(&carried).contains("authenticated by the gateway"));
+}
+
+/// A Tribu mention names no author: a member of the tribe wrote it, who is
+/// not recorded, and it is never presumed to be the paired human, nor named
+/// by the author label (the paired human's identifier).
+#[test]
+fn a_tribe_member_is_never_presumed_to_be_the_paired_human() {
+    let member = spoken(
+        "matrix",
+        Some(json!({ "client": "matrix", "identifier": "", "paired": false, "member": true })),
+    );
+    assert_eq!(
+        input(&member),
+        "A member of the tribe (through Matrix; who wrote it is not recorded, and it is not presumed to be your paired human): Hola"
+    );
+    // Whatever else a speaker says, a member is never the paired human.
+    let odd = spoken(
+        "matrix",
+        Some(
+            json!({ "client": "matrix", "identifier": "100", "paired": true, "member": true, "evidence": "presumed", "name": "Ana" }),
+        ),
+    );
+    let said = input(&odd);
+    assert!(said.starts_with("A member of the tribe"));
+    for never in ["(presumed", "Ana", "human:100", "authenticated"] {
+        assert!(!said.contains(never), "{said}");
+    }
+}
+
+/// Inputs merged into one turn from different places each keep their own;
+/// from one place, none is repeated.
+#[test]
+fn inputs_from_different_places_each_keep_their_own() {
+    let at = |text: &str, place: &str| {
+        let mut i = says("human:1", text, &json!({ "kind": "text" }));
+        i.place = Some(place.into());
+        i
+    };
+    let mixed = daimon_adapter_kit::render::inputs(&[
+        at("one", "telegram conversation 1:2, read by everyone there"),
+        at("two", "web conversation 1:9, read by human:1 only"),
+    ]);
+    assert_eq!(
+        mixed[0],
+        "human:1 (from Telegram) [telegram conversation 1:2, read by everyone there]: one"
+    );
+    assert!(
+        mixed[1].starts_with(
+            "human:1 (from Telegram) [web conversation 1:9, read by human:1 only]: two"
+        )
+    );
+    let same = daimon_adapter_kit::render::inputs(&[at("one", "p"), at("two", "p")]);
+    assert_eq!(same[0], "human:1 (from Telegram): one");
+}
+
+/// An original kept before its door said anything of the author is never
+/// said to be authenticated: neutral, with or without the paired identifier.
+#[test]
+fn an_unrecorded_author_is_not_said_to_be_authenticated() {
+    let legacy = spoken(
+        "web",
+        Some(json!({ "client": "web", "identifier": "100", "paired": true, "name": "Ana" })),
+    );
+    assert_eq!(
+        input(&legacy),
+        "human:100 (through DaimonApp web, with your paired human's identifier, Ana's; whether the door carried it was not recorded, so it is not known to be authenticated): Hola"
+    );
+    let other = spoken(
+        "telegram",
+        Some(json!({ "client": "telegram", "identifier": "999", "paired": false })),
+    );
+    assert_eq!(
+        input(&other),
+        "human:100 (through Telegram; not your paired human's identifier, and who wrote it is not known): Hola"
+    );
+    assert!(!input(&legacy).contains("authenticated by"));
+}
+
+/// The turn is kept as its facts and composed at each send for the process
+/// that receives it (#1879 rumbo): a second send to a process whose offer no
+/// longer gives the DMK binding says `not labelled`, never the first one's
+/// label, while the inputs, the seed and the turn's time stay as they were.
+/// Its pictures go with every composition.
+#[test]
+fn each_send_is_composed_for_the_process_that_receives_it() {
+    use daimon_adapter_kit::files::Picture;
+    use daimon_adapter_kit::render::{Content, Receiver, compose};
+    use daimon_core::contract::{BaseContext, BodyLabel};
+    let text = json!({ "kind": "text" });
+    let inputs = [says("human:1", "Second", &text)];
+    let content = Content::Turn {
+        seed: Some("the seed".into()),
+        continuity: None,
+        note: None,
+        at: "2026-12-22T10:00:00Z".into(),
+        pictures: vec![Picture {
+            path: "photo.jpg".into(),
+            media_type: "image/jpeg".into(),
+        }],
+    };
+    let mut labelled = BaseContext::default();
+    labelled.labels.insert(
+        "g2".into(),
+        BodyLabel {
+            label: "being.g2@host".into(),
+            being_ref: "b".into(),
+            body_ref: "g2:host:x".into(),
+        },
+    );
+    let unlabelled = BaseContext::default();
+    let send = |base: &BaseContext| {
+        compose(
+            &content,
+            &inputs,
+            &Receiver {
+                harness: "g2",
+                identity: None,
+                base: Some(base),
+            },
+        )
+    };
+    let (first, shown_first) = send(&labelled);
+    let (second, shown_second) = send(&unlabelled);
+    assert!(first.contains("This body: being.g2@host."), "{first}");
+    assert!(second.contains("This body: not labelled."), "{second}");
+    assert!(!second.contains("being.g2@host"), "{second}");
+    for text in [&first, &second] {
+        assert!(text.contains("[Now: 2026-12-22T10:00:00Z."), "{text}");
+        assert!(text.contains("the seed"), "{text}");
+        assert!(text.contains("human:1 (from Telegram): Second"), "{text}");
+    }
+    assert_eq!(shown_first.len(), 1);
+    assert_eq!(shown_second.len(), 1);
+    assert_eq!(shown_first[0].path, shown_second[0].path);
 }

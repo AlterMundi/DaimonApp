@@ -3,13 +3,24 @@
 authorized write route of a new-core topic, for every harness.
 
   dmk_curate_mcp.py --memoryctl RUNTIME/scripts/memoryctl.py --binding FILE [--pool NAME]
+                    --labels REGISTRY
 
 The binding is the topic's DMK recall binding (`hmk.deep-recall.binding/v1`,
 the kit's `dmk_recall` custody adds `--binding`): the same being, body and pool
 the reader uses. Every write goes through DMK's own `memoryctl.py` (its
 revisions, history, secret scan and projection guards) on that pool, and
-carries the binding's body as `source_instance`: the record says which body
-of the being wrote it, whatever the model asks.
+carries the body's label as `source_instance`: the record says which body of
+the being wrote it, whatever the model asks.
+
+The label follows one invariant (shared with the DMK session harvest):
+`<being>.<harness>@<host>`, where `being` is the owner labels registry's name
+(`dm.labels.registry/v1`, daimon-matrix `docs/embodiment-labels.md`) for the
+binding's own `being_ref`, and harness and host are the binding's `body_ref`
+(`<harness>:<host>:<name>`): the body running this server. All of it is read
+from the binding of the pool written, each time the server starts; nothing on
+the command line names the being. A being the registry does not name, or a
+registry that is not the owner's private file, starts no server. The answer
+reports the label and the `body_ref`.
 
 Two tools, both writes and neither destructive:
 
@@ -54,17 +65,100 @@ MAX_TITLE = 200
 MAX_TAGS = 16
 TIMEOUT = 120
 UID = re.compile(r'^[A-Za-z0-9:_-]{1,128}$')
+BEING_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,30}')
+LABELS_SCHEMA = 'dm.labels.registry/v1'
+LABEL_PART = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
 TAG = re.compile(r'^[^,\s][^,]{0,63}$')
 
 
-def load_binding(path, pool_name):
-    """The binding as DMK's reader checks it, and the one pool written."""
+def private_file(path, what, limit=64 * 1024):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, 'rb') as f:
         info = os.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-            raise ValueError('binding must be a regular file of this user, not writable by others')
-        value = json.loads(f.read(64 * 1024))
+            raise ValueError(f'{what} must be a regular file of this user, not writable by others')
+        return json.loads(f.read(limit))
+
+
+BEING_REF = re.compile(r'dm:being:v1:[A-Za-z0-9_-]{43}')
+DISCRIMINATOR = re.compile(r'[a-z0-9]{2,8}')
+EMBODIMENT_ID = re.compile(r'embodiment:[A-Za-z0-9:._-]{1,180}')
+OVERRIDE_FIELDS = frozenset({'discriminator', 'harness', 'host'})
+
+
+def validate_registry(value):
+    """daimon-matrix `labels.validate_registry`, mirrored rule for rule (rule 7.2): exactly the
+    keys schema, beings and overrides; valid being refs and names, no shared name; overrides
+    keyed by embodiment ID with only discriminator, harness and host. Patterns match whole
+    strings (a trailing newline is refused)."""
+    if not isinstance(value, dict) or set(value) != {'beings', 'overrides', 'schema'} \
+            or value['schema'] != LABELS_SCHEMA:
+        raise ValueError('labels_registry_invalid')
+    beings, overrides = value['beings'], value['overrides']
+    if not isinstance(beings, dict) or not isinstance(overrides, dict):
+        raise ValueError('labels_registry_invalid')
+    for ref, name in beings.items():
+        if not BEING_REF.fullmatch(ref) or not isinstance(name, str) or not BEING_NAME.fullmatch(name):
+            raise ValueError('labels_registry_invalid')
+    if len(set(beings.values())) != len(beings):
+        raise ValueError('labels_being_name_duplicated')
+    for key, row in overrides.items():
+        if not EMBODIMENT_ID.fullmatch(key) or not isinstance(row, dict) or not row or set(row) - OVERRIDE_FIELDS:
+            raise ValueError('labels_registry_invalid')
+        for field, text in row.items():
+            pattern = DISCRIMINATOR if field == 'discriminator' else LABEL_PART
+            if not isinstance(text, str) or not pattern.fullmatch(text):
+                raise ValueError('labels_registry_invalid')
+    return value
+
+
+def registry_name(path, being_ref):
+    """The owner's name for `being_ref` in the labels registry, or why there is none.
+
+    A binding names a body (`body_ref`), not an embodiment ID, so an owner override
+    (keyed by embodiment ID) cannot be matched to it: while the registry holds any
+    override, no label is derived here rather than one that may differ from the owner's."""
+    value = validate_registry(private_file(path, 'the labels registry'))
+    if value['overrides']:
+        raise ValueError('labels_override_unresolved: the registry has embodiment overrides and a binding '
+                         'names no embodiment; no label is derived')
+    name = value['beings'].get(being_ref)
+    if name is None:
+        raise ValueError(f'labels_being_name_missing: the registry names no being for {being_ref}')
+    return name
+
+
+def label_of(body_ref, being_name):
+    """`<being>.<harness>@<host>`: harness and host from `<kind>:<host>:<name>`."""
+    parts = body_ref.split(':')
+    if len(parts) != 3 or not all(LABEL_PART.fullmatch(p) for p in parts[:2]) or not parts[2]:
+        raise ValueError('a labelled body needs a body_ref of the form <harness>:<host>:<name>')
+    label = f'{being_name}.{parts[0]}@{parts[1]}'
+    if len(label.encode()) > 128:
+        raise ValueError('the body label exceeds 128 bytes')
+    return label
+
+
+class Options(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def options():
+    """The server's options. topic_dmk.py reads a configured server's words with this same
+    parser, so both read `--pool X` and `--pool=X` alike and refuse anything else."""
+    p = Options(prog='dmk_curate_mcp.py', allow_abbrev=False)
+    p.add_argument('--memoryctl', required=True)
+    p.add_argument('--binding', required=True)
+    p.add_argument('--pool', default='')
+    p.add_argument('--labels', required=True,
+                   help="the owner's labels registry (dm.labels.registry/v1): names the binding's being")
+    return p
+
+
+def load_binding(path, pool_name, labels):
+    """The binding as DMK's reader checks it, the one pool written, and its body's label."""
+    value = private_file(path, 'binding')
     if (not isinstance(value, dict) or value.get('schema') != SCHEMA
             or not all(isinstance(value.get(k), str) and value[k] for k in ('being_ref', 'body_ref'))
             or not isinstance(value.get('pools'), list) or not 1 <= len(value['pools']) <= 8):
@@ -77,7 +171,9 @@ def load_binding(path, pool_name):
     database = pools[0].get('database')
     if not isinstance(database, str) or not os.path.isabs(database):
         raise ValueError('the pool needs an absolute database path')
-    return {'being_ref': value['being_ref'], 'body_ref': value['body_ref'],
+    body = value['body_ref']
+    return {'being_ref': value['being_ref'], 'body_ref': body,
+            'source_instance': label_of(body, registry_name(labels, value['being_ref'])),
             'pool': pools[0].get('name'), 'database': database}
 
 
@@ -123,7 +219,7 @@ def tags_of(args):
 def metadata(binding, args, kept=None):
     """Attributed source metadata: the body is the binding's, never the model's.
     A correction keeps the record's other provenance unless it changes it."""
-    meta = {**(kept or {}), 'source_instance': binding['body_ref'], 'source_version': VERSION}
+    meta = {**(kept or {}), 'source_instance': binding['source_instance'], 'source_version': VERSION}
     for key in ('subject', 'date_precision', 'correction_of'):
         value = text(args, key, limit=512)
         if value is not None:
@@ -230,6 +326,7 @@ class Curator:
 
     def answer(self, receipt, shelf, **extra):
         return json.dumps({'ok': True, 'pool': self.binding['pool'], 'body_ref': self.binding['body_ref'],
+                           'source_instance': self.binding['source_instance'],
                            'record_uid': receipt['record_uid'], 'revision': receipt['revision'], 'shelf': shelf,
                            'title': receipt.get('title'), **extra,
                            **({'embedding': f"disabled by DMK: {receipt.get('embed_disable_reason') or 'unknown'}"}
@@ -376,14 +473,18 @@ def respond(curator, msg):
 
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument('--memoryctl', required=True)
-    p.add_argument('--binding', required=True)
-    p.add_argument('--pool', default='')
-    a = p.parse_args()
+    p = options()
+    try:
+        a = p.parse_args()
+    except ValueError as e:
+        sys.exit(f'dmk_curate_mcp.py: {e}')
     if not os.path.isabs(a.memoryctl) or not os.path.isfile(a.memoryctl):
-        p.error('--memoryctl must be the absolute path of DMK runtime memoryctl.py')
-    curator = Curator(a.memoryctl, load_binding(a.binding, a.pool))
+        sys.exit('dmk_curate_mcp.py: --memoryctl must be the absolute path of DMK runtime memoryctl.py')
+    try:
+        binding = load_binding(a.binding, a.pool, a.labels)
+    except (OSError, ValueError) as e:
+        sys.exit(f'dmk_curate_mcp.py: {e}')
+    curator = Curator(a.memoryctl, binding)
     for line in sys.stdin:
         if not line.strip():
             continue
