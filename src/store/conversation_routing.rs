@@ -884,8 +884,10 @@ impl Store {
         if body.trim().is_empty() && !permits_file_only {
             bail!("Write a message after the selector");
         }
+        let interrupt = crate::telegram::normalize_command(body, None)
+            .is_some_and(|(name, args)| name == "/interrupt" && args.is_empty());
         if body.starts_with('/')
-            && body != "/interrupt"
+            && !interrupt
             && !(route.is_some_and(|(engine, _, _)| {
                 engine == crate::interaction::ForegroundEngine::Claude
             }) && input.selected_claude_goal())
@@ -915,7 +917,7 @@ impl Store {
         }
         let inherited = selected_focus.filter(|f| !f.requests.is_empty());
         // A typed stop order for the selected topic is its scoped /interrupt.
-        if body == "/interrupt" || crate::stop_phrase::is_stop_order(body) {
+        if interrupt || crate::stop_phrase::is_stop_order(body) {
             input.phase = "interruption".into();
             input.routing = Some(ConversationRouting {
                 subscription_limit: None,

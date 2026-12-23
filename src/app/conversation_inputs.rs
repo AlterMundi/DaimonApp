@@ -1548,15 +1548,24 @@ fn selected_target(
     Ok(selected)
 }
 
-/// The conversation control a typed app message is, if any: `stop` (as
-/// [`web_stop`]) or `resume`.
+/// The conversation control a typed app message is, if any, with nothing
+/// attached: `stop` (`/interrupt`, `/stop` or a stop phrase) or `resume`.
 pub(super) fn web_control(body: &str, plain: bool) -> Option<&'static str> {
-    if web_stop(body, plain) {
-        Some("stop")
-    } else if plain && body.trim() == "/resume" {
-        Some("resume")
-    } else {
-        None
+    if !plain {
+        return None;
+    }
+    if crate::stop_phrase::is_stop_order(body.trim()) {
+        return Some("stop");
+    }
+    // Read as every command is, so that no spelling of a control is taken
+    // for another command (SabioAstra on #1922).
+    match crate::telegram::normalize_command(body, None)? {
+        (_, args) if !args.is_empty() => None,
+        (name, _) => match name.as_str() {
+            "/stop" | "/interrupt" => Some("stop"),
+            "/resume" => Some("resume"),
+            _ => None,
+        },
     }
 }
 
@@ -1564,8 +1573,7 @@ pub(super) fn web_control(body: &str, plain: bool) -> Option<&'static str> {
 /// with nothing attached. One rule for the conversation's owning engine,
 /// whichever it is (SabioAstra r3 #1797-2).
 pub(super) fn web_stop(text: &str, plain: bool) -> bool {
-    let body = text.trim();
-    plain && (body == "/interrupt" || body == "/stop" || crate::stop_phrase::is_stop_order(body))
+    web_control(text, plain) == Some("stop")
 }
 
 /// Whether the worker proved a steer never reached the native session: a

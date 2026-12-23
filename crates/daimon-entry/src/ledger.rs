@@ -1003,12 +1003,25 @@ mod tests {
         let home = sim::c("100:8");
         let asks = |s: &mut sim::Sim, op: &str| {
             let (t, home) = (s.t(), home.clone());
-            let done = crate::ingress::control(&mut s.core, t, &home, op, &sim::human());
+            let done = if op == "resume" {
+                // Told where it was asked, in the app.
+                let app = daimon_core::model::ReturnAddress {
+                    surface: daimon_core::model::Surface::Web,
+                    conversation: "100:1".into(),
+                    message: Some("a1".into()),
+                };
+                crate::ingress::resume_and_tell_goal(&mut s.core, t, &home, &sim::human(), app)
+            } else {
+                crate::ingress::control(&mut s.core, t, &home, op, &sim::human())
+            };
             done.unwrap_or_else(|e| panic!("{op}: {e}"));
             s.drain();
             let view = s.obs();
             let told = view.deliveries.iter();
-            let told = told.filter(|d| d.text.starts_with("Not resumed: the current turn"));
+            let told = told.filter(|d| {
+                d.text.starts_with("Not resumed: the current turn")
+                    && d.destination.surface == daimon_core::model::Surface::Web
+            });
             (told.count(), view.conversations[0].stop_state.clone())
         };
         assert_eq!(asks(&mut s, "stop"), (0, Some("stopping".into())));

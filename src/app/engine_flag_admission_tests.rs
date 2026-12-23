@@ -1466,7 +1466,7 @@ async fn a_web_stop_is_a_control_and_a_selection_is_not_the_entry_turn() {
         }
         format!("submit {request}")
     };
-    for stop in ["/interrupt", "/stop"] {
+    for stop in ["/interrupt", "/STOP"] {
         let answer = conversation_inputs::command_input(&app, 100, &submit(stop, Value::Null))
             .await
             .unwrap();
@@ -1561,7 +1561,7 @@ async fn a_web_stop_with_a_new_core_session_selected_is_that_sessions_stop() {
     assert_eq!(answer["phase"], "journaled", "{answer}");
     // An explicit selector is a selection too.
     let answer =
-        conversation_inputs::command_input(&app, 100, &web_submit(&app, "#Bee /stop", Value::Null))
+        conversation_inputs::command_input(&app, 100, &web_submit(&app, "#Bee /Stop", Value::Null))
             .await
             .unwrap();
     assert_eq!(answer["phase"], "journaled", "{answer}");
@@ -1615,6 +1615,39 @@ async fn the_app_resumes_a_new_core_general_it_stopped() {
             (IngressKind::Human, "siguiente".to_owned()),
         ]
     );
+}
+
+/// Review of 0f794d9b, 1: a control is the same control in any spelling, for
+/// the general and for the Topic it selects, and never another command.
+#[tokio::test]
+async fn a_control_is_a_control_in_any_spelling() {
+    let (app, _db, _dir, mut driver) = general_with_bee(Engine::New);
+    entry_starts(&mut driver, A);
+    entry_starts(&mut driver, B);
+    let spellings = [
+        ("/RESUME", "resume"),
+        (" /Resume@some_bot ", "resume"),
+        ("/STOP", "stop"),
+        ("/Interrupt", "stop"),
+    ];
+    for (text, _) in spellings {
+        for text in [text.to_owned(), format!("#Bee {text}")] {
+            let answer = conversation_inputs::command_input(
+                &app,
+                100,
+                &web_submit(&app, &text, Value::Null),
+            )
+            .await
+            .unwrap();
+            assert_eq!(answer["phase"], "journaled", "{text}: {answer}");
+        }
+    }
+    for k in [A, B] {
+        assert!(driver.commands(&key(k)).unwrap().is_empty());
+        let journal = driver.journal(&key(k)).unwrap();
+        let ops: Vec<_> = journal.iter().map(|i| i.payload["op"].as_str()).collect();
+        assert_eq!(ops, spellings.map(|(_, op)| Some(op)));
+    }
 }
 
 /// SabioAstra r4 #1797-6: a fresh topic the new core owns from creation never

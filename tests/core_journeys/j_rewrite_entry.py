@@ -983,6 +983,17 @@ class App:
         assert r.status_code == 409 and r.json()['submission_attempted'] is False, (text, r.status_code, r.text)
         return r.json()['reason']
 
+    def answers(self):
+        """Every answer the app's conversation holds, page after page."""
+        found, at = [], {'delivery': 0, 'native': 0}
+        while True:
+            page = self.call(f"/api/interaction?delivery={at['delivery']}&native={at['native']}")
+            found += [i['preview'] for i in page['items'] if i['kind'] == 'integrator_answer']
+            following = {k: page['cursor'][k] for k in at}
+            if following == at:
+                return found
+            at = following
+
     def conversation(self, needle):
         """The answers with the text in the app's conversation."""
         items = self.call('/api/interaction')['items']
@@ -1165,7 +1176,85 @@ def app_commands_hold(x):
     report('B6 a command nobody takes is answered in the app and never applied', counts)
 
 
+def every_command_answers(x):
+    """C. Every command and control of the app, in any spelling, with and
+    without a goal, stopped or not, each sent twice under its id, while
+    Telegram refuses everything: one answer in the app each."""
+    app = App(x)
+    x.bot.refuse_when = lambda method, body: 502
+    # (state, what is typed for the Topic, how its answer starts)
+    nothing, offered = 'Nothing to resume: this conversation is not stopped.', 'is not available in this conversation yet'
+    asked = [('no goal', t, a) for t, a in [
+        ('/status', 'Status of'), ('/STATUS', 'Status of'), ('/goal', 'No goal is set'), ('/GOAL pause', 'No goal is set'),
+        ('/goal resume', 'No goal is set'), ('/Goal clear', 'No goal is set'), ('/goal edit', 'The goal editor'),
+        ('/resume', nothing), ('/RESUME', nothing), ('/RENEW later', offered), ('/fork x', offered), ('/resume now', offered),
+        ('/renew', '')]]
+    asked += [('no goal, stopped', t, a) for t, a in [
+        ('/STOP', 'Stopped:'), ('/stop', 'Stopped:'), ('/status', 'Status of'), ('/goal', 'No goal is set'),
+        ('/goal pause', 'No goal is set'), ('/goal clear', 'No goal is set'), ('/Renew', ''), ('/RESUME', 'Resumed.'),
+        ('/Interrupt', 'Stopped:'), ('/resume', 'Resumed.'), ('/stop', 'Stopped:')]]
+    asked += [('goal, stopped', t, a) for t, a in [
+        ('/goal keep it', 'Goal set'), ('/status', 'Status of'), ('/goal', 'Goal: '), ('/renew', ''),
+        ('/goal pause', 'Goal paused'), ('/goal pause', 'The goal is already paused'),
+        ('/RESUME', 'Resumed. The goal stays paused')]]
+    asked += [('goal paused', t, a) for t, a in [
+        ('/Resume', 'Nothing to resume'), ('/status', 'Status of'), ('/goal', 'Goal: paused'), ('/renew', '')]]
+    asked += [('goal active', t, a) for t, a in [
+        ('/goal resume', 'Goal resumed'), ('/status', 'Status of'), ('/goal', 'Goal: active'), ('/resume', nothing), ('/renew', '')]]
+    # Three continuations with nothing new make the core wait: a Resume ends
+    # the wait. One that works has nothing to resume.
+    asked += [('goal waiting', '/GOAL RESUME', 'Goal resumed')]
+    asked += [('goal working', t, a) for t, a in [
+        ('/goal edit [fixture:slow=15000] keep that', 'Goal set'), ('/GOAL RESUME', 'Nothing was paused'),
+        ('/status', 'State: working on its goal'), ('/renew', 'Not renewed: a turn is running'), ('/resume', nothing), ('/STOP', 'Stopped:')]]
+    asked += [('goal paused by the Stop', t, a) for t, a in [('/goal', 'Goal: paused'), ('/status', 'Status of')]]
+
+    def answers(ident):
+        return [d for d in x.observe()['deliveries']
+                if d['destination']['surface'] == 'web' and d['destination'].get('message') == ident]
+
+    def goal():
+        return next(g for g in x.observe()['goals'] if g['conversation'] == x.rewrite)
+    table, sent = [], []
+    for state, text, start in asked:
+        if state == 'goal waiting':
+            wait('the goal waits', lambda: goal()['waiting'], 60)
+        if state == 'goal working' and table[-1][1].startswith('/goal edit'):
+            wait('it works', lambda: any(t['continuation'] and t['state'] == 'running' and t['goal_revision'] == goal()['revision']
+                                         for t in x.observe()['turns']))
+        ident = str(uuid.uuid4())
+        for _ in range(2):
+            assert app.send(text, app.topic(x.rewrite), ident)['phase'] == 'journaled', text
+        told = wait(f'{state}: {text} is answered', lambda: answers(ident), 60)[0]['text']
+        assert start in told, (state, text, told)
+        table.append((state, text, told.splitlines()[0][:110]))
+        sent.append((text, ident))
+    # Again, all of them, once each was answered and after a restart.
+    x.kill()
+    x.start()
+    for text, ident in sent:
+        assert app.send(text, app.topic(x.rewrite), ident)['phase'] == 'journaled', text
+    def shown():
+        return [t for t in app.answers() if t.startswith('#Seed')]
+    wait('all are shown in the app', lambda: len(shown()) >= len(sent), 120)
+    time.sleep(3)
+    for row in table:
+        print('  ' + ' | '.join(row))
+    counts = {'asked': len(sent), 'one_answer': sum(len(answers(i)) == 1 for _, i in sent),
+              'in_the_app': len(shown()), 'read_by_the_model': sum(x.harness_read(t) for t in ('/RESUME', '/STOP', '/stat'))}
+    assert counts == {'asked': len(sent), 'one_answer': len(sent), 'in_the_app': len(sent), 'read_by_the_model': 0}, counts
+    report('C every command is answered once in the app in every state', counts)
+
+
 def main():
+    if len(sys.argv) > 5:  # one part alone
+        x = Rig(cross_engine=False, app=True)
+        try:
+            globals()[sys.argv[5]](x)
+        finally:
+            print(x.tail())
+            x.close()
+        return
     x = Rig(cross_engine=False, door=True)
     try:
         through_the_door(x)
@@ -1185,6 +1274,14 @@ def main():
     x = Rig(cross_engine=False, app=True)
     try:
         app_commands_hold(x)
+    except BaseException:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
+    x = Rig(cross_engine=False, app=True)
+    try:
+        every_command_answers(x)
     except BaseException:
         print(x.tail())
         raise

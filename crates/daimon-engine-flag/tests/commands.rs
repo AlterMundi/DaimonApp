@@ -191,6 +191,14 @@ fn a_reserved_command_expires_until_it_starts() {
         assert!(!s.start_command(seq, false, late).unwrap());
         let left = s.unapplied_conversation(Engine::New, &key()).unwrap();
         assert_eq!(left.len(), 1, "only the audio: {left:?}");
+        // Answered as not applied and removed since: the copy its entry kept
+        // starts nothing (review of 0f794d9b, 2).
+        s.command_answered(seq).unwrap();
+        s.compact(late + 2, 1).unwrap();
+        assert!(s.commands(&key()).unwrap().is_empty());
+        for applied in [false, true] {
+            assert!(!s.start_command(seq, applied, late + 3).unwrap());
+        }
     }
 }
 

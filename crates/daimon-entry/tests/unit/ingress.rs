@@ -1118,8 +1118,8 @@ fn goal_commands_are_answered_once_with_what_they_did() {
             Item::Goal { author, op, reply } => core.apply_once(now, key, |core, now| {
                 apply_goal(core, now, &c, &conv, op, author, reply)
             }),
-            Item::Control(op) if op == "resume" => core.apply_once(now, key, |core, now| {
-                resume_and_tell_goal(core, now, &conv, &crate::human(&c), home(&c, Some(41)))
+            Item::Resume { author, reply } => core.apply_once(now, key, |core, now| {
+                resume_and_tell_goal(core, now, &conv, &author, reply)
             }),
             Item::Control(op) => core.apply_once(now, key, |core, now| {
                 control(core, now, &conv, &op, &crate::human(&c))
@@ -1145,6 +1145,39 @@ fn goal_commands_are_answered_once_with_what_they_did() {
     // The same journal item again (a crash after it was applied): nothing more.
     let told = run(&mut core, "j3", telegram_goal("ship it", Some(100)));
     assert!(told.is_empty(), "{told:?}");
+    // A Resume is answered too with no goal, stopped or not (review of
+    // 0f794d9b, 1), and once.
+    let resume = |id: &str| {
+        let p = json!({"text": "/RESUME", "client_id": id, "author": 100});
+        item(&c, &entry(EntryPoint::Web, IngressKind::Human, p))
+    };
+    run(&mut core, "j3b", telegram_goal("clear", Some(100)));
+    let told = run(&mut core, "j4", resume("r1"));
+    assert!(
+        told.len() == 1 && told[0].starts_with("Nothing to resume"),
+        "{told:?}"
+    );
+    run(&mut core, "j5", Item::Control("stop".into()));
+    assert_eq!(run(&mut core, "j6", resume("r2")), ["Resumed."]);
+    assert!(run(&mut core, "j6", resume("r2")).is_empty());
+}
+
+/// Every spelling of a command is the same command (the Gateway's
+/// `normalize_command`), and a Stop is never one the entry does not know.
+#[test]
+fn a_typed_command_is_read_in_any_spelling() {
+    let ask = |text: &str| {
+        let p = json!({"text": text, "client_id": "c", "author": 100});
+        item(&config(), &entry(EntryPoint::Web, IngressKind::Human, p))
+    };
+    for text in ["/resume", " /RESUME ", "/Resume@some_bot", "//resume"] {
+        assert!(matches!(ask(text), Item::Resume { .. }), "{text}");
+    }
+    for text in ["/stop", "/STOP", "/Interrupt", "/stop@some_bot"] {
+        assert_eq!(ask(text), Item::Control("stop".into()), "{text}");
+    }
+    assert!(matches!(ask("/STATUS"), Item::Status { .. }));
+    assert!(matches!(ask("resume"), Item::Original(_)));
 }
 
 /// The answer names the revision, who paused it, and what holds the goal.

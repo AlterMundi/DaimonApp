@@ -385,9 +385,17 @@ fn apply(
         }),
         Item::Control(op) => {
             let author = human(config);
+            // A Stop asked in the app is also answered there: what the core
+            // says of it goes to the conversation's own surface.
+            let asked = asked_in_app(config, e);
             call(handle, move |core, now| {
                 core.apply_once(now, &key, |core, now| {
-                    control(core, now, &conv, &op, &author)
+                    control(core, now, &conv, &op, &author)?;
+                    let Some(reply) = asked else {
+                        return Ok(());
+                    };
+                    let text = "Stopped: nothing starts in this conversation until /resume. Whatever was running has been asked to stop.";
+                    core.notify(now, reply, text.into()).map(|_id| ())
                 })
                 .map(|_| ())
             })
@@ -404,7 +412,56 @@ fn apply(
             return true;
         }
     };
+    let refused = match &result {
+        Some(Err(err)) if !matches!(err, CoreError::Store(_) | CoreError::Io(_)) => {
+            who_asked(config, e)
+                .map(|(reply, name)| (reply, format!("{name} was not applied: {err}.")))
+        }
+        _ => None,
+    };
+    let result = match refused {
+        // Refused for good: whoever asked is told why, once.
+        Some((reply, text)) => {
+            eprintln!("daimon-entry: journal item {} refused: {text}", e.seq);
+            let key = item_key(e);
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |core, now| core.notify(now, reply, text))
+                    .map(|_| ())
+            })
+        }
+        None => result,
+    };
     settled(e.seq, result)
+}
+
+/// Where the app asked for this item, when it is one of the app's.
+fn asked_in_app(config: &Config, e: &JournalEntry) -> Option<ReturnAddress> {
+    let id = e.payload["client_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())?;
+    let app = e.entry == EntryPoint::Web && e.payload["return"].is_object();
+    app.then(|| web_return(config, &e.payload, Some(id)))?
+}
+
+/// The person who gave a command or a control and the name they gave it, for
+/// an answer to them.
+fn who_asked(config: &Config, e: &JournalEntry) -> Option<(ReturnAddress, String)> {
+    let p = &e.payload;
+    let command = match e.entry {
+        EntryPoint::Telegram => &p["x_control"]["command"],
+        _ => &p["command"],
+    };
+    let typed = p["text"].as_str().and_then(typed_command);
+    let name = command
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| p["op"].as_str().map(|op| format!("/{op}")))
+        .or(typed.map(|(name, _)| name))?;
+    let reply = match e.entry {
+        EntryPoint::Telegram => home(config, message_of(p)["message_id"].as_i64()),
+        _ => asked_in_app(config, e)?,
+    };
+    Some((reply, name))
 }
 
 /// A request of an old-engine conversation, from the door or the journal:
@@ -612,13 +669,15 @@ fn command(
     })
 }
 
-/// A text typed in the app read as the old engine reads a Telegram command
-/// (`normalize_command`): its name in any case, its arguments trimmed.
+/// A text typed in the app read as the Gateway reads every command
+/// (`normalize_command`): its name in any case, without the bot it may name,
+/// its arguments trimmed.
 fn typed_command(text: &str) -> Option<(String, &str)> {
     let text = text.trim();
     let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-    name.starts_with('/')
-        .then(|| (name.to_lowercase(), args.trim()))
+    let name = name.strip_prefix('/')?.trim_start_matches('/');
+    let name = name.split_once('@').map_or(name, |(name, _)| name);
+    Some((format!("/{}", name.to_lowercase()), args.trim()))
 }
 
 /// A command the paired human's app asks: answered in the app, where it was
@@ -741,10 +800,10 @@ pub(crate) fn apply_goal(
     core.notify(now, reply, text).map(|_id| ())
 }
 
-/// The conversation's Resume ([`control`]), answered at `reply` in one line
-/// about its goal: a goal the Stop paused is resumed with it (the core), and
-/// one paused apart from the Stop stays paused, which the answer says,
-/// naming `/goal resume`.
+/// The conversation's Resume, always answered once, at `reply`: resumed, not
+/// stopped at all, or still stopping. Of its goal it says that the one the
+/// Stop paused goes on with it (the core), or that one paused apart from the
+/// Stop stays paused, naming `/goal resume`.
 pub(crate) fn resume_and_tell_goal(
     core: &mut daimon_core::Core,
     now: daimon_core::ids::Timestamp,
@@ -756,13 +815,25 @@ pub(crate) fn resume_and_tell_goal(
     let paused_before = core
         .goal(conv)
         .is_some_and(|g| g.status == GoalStatus::Paused);
-    control(core, now, conv, "resume", author)?;
-    if core.stopped(conv) {
-        // Still stopping: `resume_or_tell` said why.
-        return Ok(());
+    let was_stopped = core.stopped(conv);
+    match core.resume_as(now, conv, author.clone()) {
+        Ok(()) => {}
+        Err(CoreError::StillStopping(_, why)) => {
+            let text =
+                format!("Not resumed: {why}. I tell you when it has stopped; resume it then.");
+            return core.notify(now, reply, text).map(|_id| ());
+        }
+        Err(err) => return Err(err),
     }
     let goal = core.goal(conv).map(|g| (g.status, g.revision));
     let text = match goal {
+        Some((GoalStatus::Paused, _)) if !was_stopped => {
+            "Nothing to resume: this conversation is not stopped. Its goal is paused: /goal resume continues it."
+                .to_string()
+        }
+        _ if !was_stopped => {
+            "Nothing to resume: this conversation is not stopped. Nothing was changed.".to_string()
+        }
         Some((GoalStatus::Active, revision)) if paused_before => format!(
             "Resumed. The goal the Stop paused goes on too (revision {revision})."
         ),
@@ -770,10 +841,9 @@ pub(crate) fn resume_and_tell_goal(
             "Resumed. The goal stays paused (it was paused apart from the Stop): /goal resume continues it."
                 .to_string()
         }
-        _ => return Ok(()),
+        _ => "Resumed.".to_string(),
     };
-    core.notify(now, reply, text)?;
-    Ok(())
+    core.notify(now, reply, text).map(|_id| ())
 }
 
 /// One control of the conversation. A stop withdraws the conversation's
@@ -790,7 +860,6 @@ pub(crate) fn control(
         "stop" => {
             ledger::withdraw_requested_by(conv.as_str()).and_then(|()| core.stop(now, conv, author))
         }
-        "resume" => core.resume_or_tell(now, conv, author.clone()),
         other => Err(CoreError::Rejected(format!("unknown control {other}"))),
     }
 }
@@ -950,14 +1019,14 @@ fn web(config: &Config, p: &Value) -> Item {
     // A typed control journaled as a message by an older Gateway is still
     // the conversation's control (SabioAstra r4 #1797-1).
     if no_files && p["voice"] != true {
-        if matches!(text.trim(), "/stop" | "/interrupt") {
-            return Item::Control("stop".into());
-        }
         let id = p["client_id"].as_str().filter(|id| !id.is_empty());
-        if let Some(item) =
-            typed_command(text).and_then(|(name, args)| app_command(config, p, &name, args, id))
-        {
-            return item;
+        if let Some((name, args)) = typed_command(text) {
+            if matches!(name.as_str(), "/stop" | "/interrupt") && args.is_empty() {
+                return Item::Control("stop".into());
+            }
+            if let Some(item) = app_command(config, p, &name, args, id) {
+                return item;
+            }
         }
     }
     let (files, lost) = web_files(config, p);

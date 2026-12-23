@@ -270,8 +270,8 @@ impl FlagStore {
     /// The conversation's entry is about to apply a command it reserved.
     /// `applied`: it already did (its own record), and only confirms it.
     /// False: it is closed, or closes here because it is too late or not for
-    /// this owner any more; the entry leaves it to the Gateway. An item of the
-    /// journal is not a command and always goes on.
+    /// this owner any more; the entry leaves it to the Gateway. A command that
+    /// is not in the queue is not reserved: closed, answered and removed since.
     pub fn start_command(&mut self, seq: u64, applied: bool, now: u64) -> Result<bool, FlagError> {
         let tx = self.tx()?;
         let late = i(now.saturating_sub(COMMAND_WAIT_MS));
@@ -285,10 +285,7 @@ impl FlagStore {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let go = match state {
-            None => true,
-            Some((reserved, current)) => reserved && (applied || current),
-        };
+        let go = state.is_some_and(|(reserved, current)| reserved && (applied || current));
         if go {
             tx.execute(
                 "UPDATE commands SET started = COALESCE(started, ?2) WHERE seq = ?1",
