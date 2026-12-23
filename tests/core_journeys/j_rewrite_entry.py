@@ -37,6 +37,13 @@ B. (review of #1922) A long goal: /status fits one Telegram message and says
    Topic goes back to the old engine, is answered in the app and never
    applied; so is one its entry reserved behind an unread audio of a stopped
    Topic.
+W. (DaimonApp, the real dashboard) The person writes to the Topic with eight
+   pictures in order, each with the point they marked, and a file: the new
+   core gets all of it once and answers in the app, not on Telegram. Without
+   the person's session nothing is read, sent or uploaded.
+P. "pará", "stop", "basta" and "frená", recognized by the Gateway, each
+   interrupt the turn of #Rewrite and no other; words that are no order are a
+   message.
 3. a second entry for the same key refuses to start; another topic owned by
    the new engine keeps its items untaken.
 4. a send whose answer is lost after Telegram took it: one message at the
@@ -104,16 +111,20 @@ D6. a Stop that waits in the journal goes before a request that comes while
 usage: j_rewrite_entry.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
 import contextlib
+import hashlib
 import json
 import pathlib
 import re
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
+import zlib
+from urllib.parse import quote
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -250,6 +261,11 @@ class Rig:
 
     def originals(self, pred=lambda o: True):
         return [o for o in self.observe()['originals'] if pred(o)]
+
+    def kept(self):
+        """The originals as the core keeps them, with their files."""
+        with contextlib.closing(sqlite3.connect(self.root / 'entry' / 'core.sqlite', timeout=10)) as db:
+            return [json.loads(body) for body, in db.execute("SELECT body FROM docs WHERE kind = 'original'")]
 
     def harness_read(self, needle):
         """How many inputs of the new core's harness carried the text."""
@@ -1436,6 +1452,167 @@ def every_command_answers(x):
     report('C every command is answered once in the app in every state', counts)
 
 
+def stop_phrases(x):
+    """P. A stop order in words, as the Gateway recognizes it, interrupts the
+    turn of that topic alone: Alpha, on the old engine, goes on."""
+    j = x.j
+    thread = 'native-topic-7'
+    working = j.runs[thread]
+
+    def stopped():
+        return any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite)
+
+    def results():
+        return [(t.get('result') or {}).get('result') for t in x.observe()['turns']]
+    phrases = ['pará', 'stop', 'basta', 'frená']
+    for n, phrase in enumerate(phrases, 1):
+        x.say(f'[fixture:slow=30000] long work {n}')
+        wait('it works', lambda n=n: any(t['state'] == 'running' for t in x.observe()['turns'])
+             and x.harness_read(f'long work {n}'))
+        x.say(phrase)
+        wait(f'{phrase}: it stops', lambda n=n: stopped() and results().count('interrupted') == n)
+        assert not x.harness_read(phrase), f'{phrase}: given to the model'
+        x.say('/resume')
+        wait('it is resumed', lambda: not stopped())
+    x.say('no hace falta frenar nada, seguí')
+    wait('words that are no order are a message', lambda: x.harness_read('no hace falta frenar nada'))
+    with j.lock:
+        cut = [r['params'] for r in j.rpc if r.get('method') == 'turn/interrupt']
+    counts = {'phrases': len(phrases), 'interrupted': results().count('interrupted'), 'cut_in_the_old_engine': len(cut),
+              'alpha_still_works': j.runs.get(thread) == working, 'stopped_at_the_end': stopped()}
+    assert counts == {'phrases': 4, 'interrupted': 4, 'cut_in_the_old_engine': 0, 'alpha_still_works': True,
+                      'stopped_at_the_end': False}, counts
+    report('P a stop order in words interrupts only the turn of its topic', counts)
+
+
+def picture(width, height, shade):
+    """A PNG of one colour."""
+    def chunk(kind, body):
+        return struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body))
+    lines = (b'\0' + bytes([shade, 0, 0]) * width) * height
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(lines)) + chunk(b'IEND', b''))
+
+
+def app_files(x):
+    """W. The person writes to a topic of the new core from DaimonApp with
+    eight pictures, each with the point they marked, and a file; nobody else
+    can, and the answer is in the app's history."""
+    app = App(x)
+
+    def post(path, body, headers):
+        return app.client.post(path, content=body, headers={**app.headers, **headers})
+    # Who does not prove to be the person reads, writes and uploads nothing.
+    strangers = [{'authorization': ''}, {'authorization': 'Bearer nobody'}]
+    page = app.call('/api/interaction/inputs')
+    body = {'id': str(uuid.uuid4()), 'binding': page['binding'], 'text': 'from a stranger'}
+    refused = []
+    for who in strangers:
+        headers = {**app.headers, **who}
+        refused += [app.client.get('/api/interaction', headers=headers).status_code,
+                    app.client.post('/api/interaction/inputs', json=body, headers=headers).status_code,
+                    post('/api/interaction/visual', b'x', who).status_code, post('/api/interaction/files', b'x', who).status_code]
+    refused.append(app.client.post('/api/session', json={'init_data': '101'}, headers={'origin': app.headers['origin']}).status_code)
+    refused.append(post('/api/interaction/files', b'x', {'x-dashboard-csrf': 'forged'}).status_code)
+    assert all(code in (401, 403) for code in refused), refused
+
+    ident, now = str(uuid.uuid4()), time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 2))
+    images = [picture(40 + n, 30, 20 * n) for n in range(8)]
+    visual = []
+    for n, image in enumerate(images):
+        sha = hashlib.sha256(image).hexdigest()
+        r = post('/api/interaction/visual', image, {'content-type': 'image/png', 'x-image-sha256': sha})
+        assert r.status_code == 200, r.text
+        visual.append({'source_kind': 'selected_image', 'source_id': str(uuid.uuid4()), 'image_sha256': sha, 'width': 40 + n,
+                       'height': 30, 'captured_at': now, 'selected_at': now, 'selected_revision': sha, 'state': 'selected',
+                       'point': {'x': 30 + n, 'y': n} if n != 3 else None})
+    report_file = b'the report of the topic'
+    ref = {'file_id': str(uuid.uuid4()), 'sha256': hashlib.sha256(report_file).hexdigest(), 'name': 'informe ñ.txt',
+           'mime': 'text/plain', 'size': len(report_file)}
+    r = post('/api/interaction/files', report_file, {'x-file-reference': quote(json.dumps(ref))})
+    assert r.status_code == 200, r.text
+    body = {'id': ident, 'binding': app.binding, 'text': 'Look at these [fixture:reply=I looked at them]',
+            'reply': app.topic(x.rewrite), 'visual': visual, 'files': [ref]}
+    for _ in range(2):  # sent again under its id
+        app.call('/api/interaction/inputs', body)
+    [o] = wait('the message at the topic', lambda: [o for o in x.kept() if 'Look at these' in o['text']], 60)
+    brought = [(a['name'], a['digest'].removeprefix('sha256:')) for a in o['attachments']]
+    assert brought == [*((f'selected-view-{n + 1}.png', v['image_sha256']) for n, v in enumerate(visual)),
+                       ('informe ñ.txt', ref['sha256'])], brought
+    held = [(x.root / 'entry' / 'attachments' / digest).read_bytes() for _, digest in brought]
+    assert held == [*images, report_file], 'the entry keeps other files'
+    for n, v in enumerate(visual):
+        mark = f'selected-view-{n + 1}.png: x={30 + n}, y={n} of its {40 + n} by 30 pixels'
+        assert (mark in o['text']) == (v['point'] is not None), (n, o['text'])
+    assert x.harness_read('selected-view-8.png: x=37') == 1, 'the model did not read the points'
+    wait('the answer in the app', lambda: app.conversation('I looked at them'), 60)
+    time.sleep(2)
+    counts = {'pictures_in_order': len(visual), 'files': 1, 'given_to_the_topic': len(x.originals(lambda o: 'Look at these' in o['text'])),
+              'answers_in_the_app': len(app.conversation('I looked at them')), 'telegram_posts': len(x.posts('I looked at them')),
+              'read_by_the_general': x.old_read('Look at these', 'native-topic-1'),
+              'from_a_stranger': len(x.originals(lambda o: 'stranger' in o['text']))}
+    assert counts == {'pictures_in_order': 8, 'files': 1, 'given_to_the_topic': 1, 'answers_in_the_app': 1, 'telegram_posts': 0,
+                      'read_by_the_general': 0, 'from_a_stranger': 0}, counts
+    report('W DaimonApp with pictures, their points and a file to a topic, from the person alone', counts)
+
+    # A file or a picture the Gateway's store lost: the app says which one to
+    # attach again, and nothing is sent.
+    lost, view = b'a file that is gone', picture(61, 30, 9)
+    gone = {**ref, 'file_id': str(uuid.uuid4()), 'sha256': hashlib.sha256(lost).hexdigest(), 'name': 'gone.txt', 'size': len(lost)}
+    sha = hashlib.sha256(view).hexdigest()
+    marked = {**visual[0], 'source_id': str(uuid.uuid4()), 'image_sha256': sha, 'selected_revision': sha, 'width': 61}
+
+    def upload():
+        assert post('/api/interaction/files', lost, {'x-file-reference': quote(json.dumps(gone))}).status_code == 200
+        assert post('/api/interaction/visual', view, {'content-type': 'image/png', 'x-image-sha256': sha}).status_code == 200
+
+    def lose():
+        (x.j.root / 'state.sqlite.files' / gone['sha256']).unlink()
+        (x.j.root / 'state.sqlite.visual' / sha).unlink()
+    upload()
+    lose()
+    body = {'binding': app.binding, 'text': 'Without two [fixture:reply=I miss two]', 'reply': app.topic(x.rewrite)}
+    for only, code, says in (({'files': [gone]}, 409, 'The file gone.txt is no longer kept. Attach it again.'),
+                             ({'visual': [marked]}, 400, 'Select the captured image again.')):
+        r = app.client.post('/api/interaction/inputs', json={'id': str(uuid.uuid4()), **body, **only}, headers=app.headers)
+        assert r.status_code == code and says in r.json()['detail'] and r.json()['submission_attempted'] is False, r.text
+
+    # Handed over to nobody (here the staging directory refuses), the message
+    # reads "saved; not sent" in the app, and nothing tries it again.
+    upload()
+    staging = pathlib.Path(f'{x.store}.files')
+    staging.chmod(0o755)
+    ident = str(uuid.uuid4())
+    app.client.post('/api/interaction/inputs', headers=app.headers, json={
+        'id': ident, **body, 'visual': [marked, visual[1]], 'files': [{**ref, 'file_id': str(uuid.uuid4())}, gone]})
+
+    def phase(change=()):
+        with contextlib.closing(sqlite3.connect(x.j.root / 'state.sqlite', timeout=20)) as db, db:
+            for sql in change:
+                db.execute(sql, (ident,))
+            return [p for (p,) in db.execute(
+                'SELECT i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE s.event_id=?', (ident,))]
+    wait('it is not sent', lambda: phase() == ['retained_unsent'])
+    # A Gateway that stopped between taking a message and handing it over
+    # leaves it in its queue. With its files lost there, the next look sends
+    # it with the rest: it says what is missing and leaves the queue.
+    lose()
+    staging.chmod(0o700)
+    phase(["UPDATE interaction_sources SET created_at=datetime('now', '-10 minutes') WHERE event_id=?",
+           "UPDATE interaction_instructions SET phase='queued' WHERE input_id=(SELECT id FROM interaction_sources WHERE event_id=?)"])
+    [o] = wait('the message without its lost files', lambda: [o for o in x.kept() if 'Without two' in o['text']], 90)
+    for name in ('selected-view-1.png', 'gone.txt'):
+        assert f'was not read: {name}: the Gateway no longer has it as it was sent.' in o['text'], o['text']
+    assert [a['name'] for a in o['attachments']] == ['selected-view-2.png', 'informe ñ.txt'], o['attachments']
+    wait('its answer in the app', lambda: app.conversation('I miss two'), 60)
+    assert phase() != ['queued']
+    counts = {'refused_in_the_app': 2, 'given_to_the_topic': len(x.originals(lambda o: 'Without two' in o['text'])),
+              'answers_in_the_app': len(app.conversation('I miss two'))}
+    assert counts == {'refused_in_the_app': 2, 'given_to_the_topic': 1, 'answers_in_the_app': 1}, counts
+    upload()  # the old engine's own export, at the end, wants every file
+    report('W a file the Gateway lost is told to the person, or named in the message', counts)
+
+
 def main():
     if len(sys.argv) > 5:  # one part alone
         x = Rig(cross_engine=False, app=True)
@@ -1472,6 +1649,16 @@ def main():
     x = Rig(cross_engine=False, app=True)
     try:
         every_command_answers(x)
+    except BaseException:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
+    x = Rig(cross_engine=False, app=True)
+    try:
+        app_files(x)
+        # Not before the rows below: the chat's writes of a minute are bounded.
+        stop_phrases(x)
     except BaseException:
         print(x.tail())
         raise

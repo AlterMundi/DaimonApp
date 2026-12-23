@@ -214,6 +214,51 @@ fn three_failures_of_the_session_within_the_hour_open_and_only_a_completed_turn_
 }
 
 #[test]
+fn the_person_is_told_once_of_failed_turns_with_the_way_out_and_once_of_their_end() {
+    let mut s = State::default();
+    assert_eq!(person(&s, None), None, "nothing failed");
+    let of = |s: &mut State, kind: Kind, why: &str, at: u64| {
+        let now = Failing::from([(kind, why.to_string())]);
+        decide(&alerts(), &topic(), s, &now, None, at);
+    };
+    of(&mut s, Kind::LoopBrake, "loop_brake", MIN);
+    assert_eq!(person(&s, None), None, "another kind is not told here");
+    of(&mut s, Kind::TopicTurns, "refused_unavailable", 2 * MIN);
+    let (told, text) = person(&s, None).unwrap_or_else(|| panic!("not told"));
+    assert!(
+        text.contains("session was unavailable") && text.contains("/renew"),
+        "{text}"
+    );
+    assert_eq!(
+        person(&reread(&written(&s)), Some(&told)),
+        None,
+        "told twice"
+    );
+    decide(&alerts(), &topic(), &mut s, &Failing::new(), None, 3 * MIN);
+    let (clear, text) = person(&s, Some(&told)).unwrap_or_else(|| panic!("no all-clear"));
+    assert_eq!(text, "This conversation is answering again.");
+    assert_eq!(person(&s, Some(&clear)), None, "cleared twice");
+    of(&mut s, Kind::TopicTurns, "quota_after_work", 4 * MIN);
+    let (again, text) = person(&s, Some(&clear)).unwrap_or_else(|| panic!("not told again"));
+    assert_ne!(again, told);
+    assert!(
+        text.contains("usage limit") && !text.contains("/renew") && !text.contains("send it again"),
+        "{text}"
+    );
+    // An episode opened by a release before this one names no cause.
+    let mut before = serde_json::to_value(&s).unwrap_or_else(|e| panic!("{e}"));
+    before["active"]["topic_turns"]
+        .as_object_mut()
+        .map(|a| a.remove("reason"));
+    let before: State = serde_json::from_value(before).unwrap_or_else(|e| panic!("{e}"));
+    let (_, text) = person(&before, None).unwrap_or_else(|| panic!("not told"));
+    assert!(
+        text.starts_with("This conversation failed several times in a row. "),
+        "{text}"
+    );
+}
+
+#[test]
 fn stale_or_spread_failures_and_another_sessions_open_nothing() {
     let t0 = 10 * 3_600_000;
     let mut state = State::default();

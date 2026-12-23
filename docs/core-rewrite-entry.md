@@ -381,7 +381,8 @@ written right after the topic is created and before any human message
 | `/status`, from the same places | The conversation's state, answered once where it was asked: harness, model, effort, seat of the account pool, whether it works (and for how long), is stopped, held or at rest, messages waiting, goal, session. It changes nothing and needs no sender. The model and the seat are what the adapter reported since it was last started (`model.json`, `seat.json` in its state, the slot alone, never the account); before its first turn, the configured model. The goal is shown up to 800 UTF-16 units, marked where it was cut (`/goal` shows it whole), so the answer fits a Telegram message. No usage or quota: this entry does not have it. An app answer is shown in the app's conversation (`#Topic: ...`); with `app_stream` set, also in the Topic's own view. `src/status.rs` |
 | Any other command or subcommand (`/model`, `/stop status`, `/stop release`), a control the old engine did not name, a web control | A notice at the home, once: "... is not available in this conversation yet ... keeps serving". No state change |
 | A Telegram update without `x_control` (a caption "/resume", any command-looking text) | An ordinary message. State changes only on an operation the old engine recognized; there is no fallback parse (switch-on requires a Gateway with this PR) |
-| Instruction routed by a human from another surface (DaimonApp, another topic) | Cancelled by the old engine before it is journaled (`routing::dispatch`), in both modes; the entry refuses one that still arrives. The new engine has no path to answer at that origin, and answering anywhere else is the wrong destination |
+| The person's message routed to the Topic from DaimonApp (`return.surface: "web"`, #1785) | A human original, answered in the app's conversation. Its files come with it, as with a message to the general: the pictures first, in the order they were chosen, then the others. The text says the point the person marked on each picture, and names a file that could not be read |
+| Instruction routed by a human from another Telegram topic | Cancelled by the old engine before it is journaled (`routing::dispatch`), in both modes; the entry refuses one that still arrives. The new engine has no path to answer at that origin, and answering anywhere else is the wrong destination |
 | Session request of an old-engine conversation (`obligation`, `from`) | With a door (below) it does not come through the journal. Without one, coordination off: refused by the old engine before admission (the tool's answer says so); one that still arrives is refused and logged. On: an original attributed to that conversation, answered internally |
 
 ## Cross-engine coordination is a switch
@@ -736,8 +737,18 @@ journaled for whichever engine owns the general
 `module: "alerts"`. The general's new-core entry takes it as the alerts
 module's message, as routine attention (#1840): it never lifts that
 conversation's loop brake or ends a goal's wait. The old engine retains it
-as an attention return. Nothing is sent to the human, and nothing is
-started, retried or replayed. Journey: `tests/core_journeys/j_entry_alerts.py`.
+as an attention return. Nothing is started, retried or replayed. Journey:
+`tests/core_journeys/j_entry_alerts.py`.
+
+The person is told of a `topic_turns` episode too, once, in the conversation
+itself: the cause in plain words, that the messages are kept, and the way out
+(`/renew`, or for an account at its usage limit, that it answers again once
+the limit resets). After a refusal or a quota cut it leaves whether a message is
+sent again to that message's own notice. One line follows when it answers again. The core keeps
+which incident was told (`told:topic_turns`), so a restart repeats nothing;
+an episode that ends before it was told is not told. The other episodes are
+not sent to the human by this client. Journey: case F of
+`tests/core_routes/topic_rows.py`.
 
 Rollback to an entry without the client (for example to 4103bc9b):
 

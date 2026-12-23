@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""What a topic that moves uses, through the production entry with the adapter
+of its harness (docs/ecosystem-capability-catalog.md, "The gate of a move"),
+the native fixtures and a fake Bot API. No account and no network.
+
+G. the person's /goal: set, shown, paused, resumed and cleared. The core
+   continues a goal only while it is active.
+N. the entry dies during a turn: the harness ends it with nobody there, and
+   the next start publishes that answer once. The input is given once.
+C. the session itself asks another conversation and sets and ends its own
+   goal, with the controller's tools.
+M. a topic's sessions have the servers of its list and no other, also after
+   a restart and in a new session.
+H. each topic gets its own Home grant: one without a grant has no publisher.
+P. the account pool's seat is the only way to pay a topic's Claude has, and
+   it stays with the session across a restart.
+F. failed turns in a row: the person is told once in the topic, with the
+   cause, across a restart, and once that it answers again.
+
+usage: topic_rows.py <daimon-test-entry> <daimon-reference-adapter>
+(daimon-entry, daimon-engine-flag and the adapters are taken from beside them)
+"""
+import contextlib
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+from harness import FakeBot, run  # noqa: E402
+from j_direct import Node, answers, asked, consultation, returned  # noqa: E402
+from j_entry_alerts import alerts_config, failing_turns, published  # noqa: E402
+from j_files import BIN, CHAT, Rig, wait  # noqa: E402
+from routes import entry_adapter  # noqa: E402
+
+MCP_SERVER = str(pathlib.Path(__file__).resolve().parents[1] / 'native_fixtures' / 'mcp_server.py')
+SERVER = {'command': sys.executable, 'args': [MCP_SERVER]}
+
+
+def production(entry):
+    """What serves the topic is the program a release runs, no test stand-in."""
+    assert pathlib.Path(os.readlink(f'/proc/{entry.pid}/exe')).name == 'daimon-entry'
+
+
+class Topic(Rig):
+    def start(self, program=None):
+        super().start(program)
+        production(self.entry)
+
+
+def topic(route, adapter=None, **config):
+    """A topic served by a route's own adapter."""
+    def made(root):
+        return {**entry_adapter(BIN, route), **(adapter(root) if adapter else {})}
+    thread = config.pop('thread', 8)
+    return Topic(thread=thread, adapter=made, **config,
+               conversation={'id': f'{CHAT}:{thread}', 'name': 'Moved', 'harness': route})
+
+
+def history(x):
+    """Every input the harness's sessions were given."""
+    return [h['text'] for p in (x.root / 'entry' / 'adapter').glob('native-*.json')
+            for h in json.loads(p.read_text())['history']]
+
+
+def given(x, needle):
+    return sum(needle in text for text in history(x))
+
+
+def settled(x, needle):
+    return any(needle in o['text'] and o['outcome'] == 'settled' for o in x.observe()['originals'])
+
+
+def goals(route):
+    with topic(route, core={'automatic_limit': 99, 'human_goal_limit': 99, 'wait_backoff_ms': 0}) as x:
+        def goal(args, told):
+            before = len(x.texts(told))
+            x.say(f'/goal {args}'.strip(), control={'command': '/goal', 'args': args})
+            return wait(f'/goal {args}', lambda: x.texts(told)[before:])[0]
+
+        def turns():
+            return sum(t['continuation'] for t in x.observe()['turns'])
+
+        def running():
+            return any(t['state'] == 'running' for t in x.observe()['turns'])
+
+        def rests(what):
+            wait('the turn at work ends', lambda: not running())
+            before = turns()
+            time.sleep(2)
+            assert turns() == before, f'{what} and it went on'
+
+        def goes_on(what):
+            before = turns()
+            wait(f'{what}: it goes on', lambda: turns() > before)
+        assert 'Polish the draft' in goal('Polish the draft [fixture:slow=300]', 'Goal set')
+        goes_on('set')
+        assert 'Polish the draft' in goal('', 'Goal: active')
+        goal('pause', 'Goal paused')
+        rests('paused')
+        x.restart()
+        rests('paused, after a restart')
+        goal('resume', 'Goal resumed')
+        goes_on('resumed')
+        goal('clear', 'Goal cleared')
+        rests('cleared')
+        assert not [g for g in x.observe()['goals'] if g['status'] == 'active'], x.observe()['goals']
+        goal('', 'No goal is set')
+        assert not given(x, '/goal'), 'a command was given to the model'
+
+
+def cut_by_a_crash(route):
+    with topic(route) as x:
+        x.say('Before [fixture:reply=First]')
+        wait('the first answer', lambda: x.texts('First'))
+        x.say('Long work [fixture:slow=2500,reply=Finished while nobody was there]')
+        wait('the turn at work', lambda: given(x, 'Long work') and any(
+            t['state'] == 'running' for t in x.observe()['turns']))
+        x.entry.kill()
+        x.entry.wait(10)
+        time.sleep(5)
+        assert not x.texts('Finished while'), 'answered with no entry'
+        x.start()
+        wait('its answer', lambda: x.texts('Finished while'))
+        wait('it is settled', lambda: settled(x, 'Long work'))
+        x.say('After [fixture:reply=And it goes on]')
+        wait('the next answer', lambda: x.texts('And it goes on'))
+        x.restart()
+        time.sleep(2)
+        counts = given(x, 'Long work'), len(x.texts('Finished while')), len(x.texts('cannot confirm'))
+        assert counts == (1, 1, 0), counts
+
+
+class Asker(Node):
+    """A conversation of the new core on a route's own adapter."""
+
+    def __init__(self, route, *where):
+        self.route = route
+        super().__init__(*where)
+
+    def start(self):
+        path = self.root / 'entry.json'
+        config = json.loads(path.read_text())
+        config['adapter'] = entry_adapter(BIN, self.route)
+        config['conversation']['harness'] = self.route
+        path.write_text(json.dumps(config))
+        super().start()
+        production(self.entry)
+
+
+def controller(route):
+    with tempfile.TemporaryDirectory(prefix='core-controller-') as tmp, contextlib.closing(FakeBot()) as bot:
+        root, nodes = pathlib.Path(tmp), []
+        try:
+            nodes.append(Asker(route, root / 'alpha', bot, root / 'flag.sqlite', 8, 'Alpha'))
+            nodes.append(Node(root / 'beta', bot, root / 'flag.sqlite', 9, 'Beta'))
+            alpha, beta = nodes
+            alpha.say('Is the split fair? [fixture:consult=Beta]')
+            c = wait('the consultation', lambda: consultation(alpha))
+            assert c['to'] == 'Beta', c
+            [o] = wait('the request at Beta', lambda: asked(beta))
+            assert (o['author']['id'], o['author']['name']) == (alpha.key, 'Alpha'), o
+            wait('the return', lambda: returned(alpha), 30)
+            assert len(answers(alpha, 'Beta')) == 1, answers(alpha, 'Beta')
+            alpha.say('Keep at it [fixture:goal=Finish the plan]')
+            goal = wait('its own goal', lambda: next(
+                (g for g in alpha.observe()['goals'] if g['objective'] == 'Finish the plan'), None))
+            assert goal['conversation'] == alpha.key, goal
+            # Said while a continuation runs, it is steered into that one,
+            # where the fixture calls no tool: it is said again.
+            def ended():
+                return not [g for g in alpha.observe()['goals'] if g['status'] in ('active', 'paused')]
+            for n in range(20):
+                alpha.say(f'It is finished ({n}) [fixture:goal_clear]')
+                time.sleep(1)
+                if ended():
+                    break
+            assert ended(), alpha.observe()['goals']
+            assert not beta.observe()['goals'], 'the goal of another conversation'
+        finally:
+            for n in nodes:
+                n.close()
+
+
+def listed(root, servers):
+    path = root / 'mcp-list.json'
+    path.write_text(json.dumps({'servers': servers}))
+    path.chmod(0o600)
+    return str(path)
+
+
+def used(x):
+    """The servers the harness's session was given and could list."""
+    path = x.root / 'entry' / 'adapter' / 'mcp-used.json'
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def servers(route):
+    chosen = [{'name': 'drive', **SERVER}, {'name': 'notes', **SERVER, 'tools': ['digest']}]
+    with topic(route, lambda root: {'mcp_servers': listed(root, chosen)}) as x:
+        state = x.root / 'entry' / 'adapter'
+
+        def has_them(when):
+            (state / 'mcp-used.json').unlink(missing_ok=True)
+            x.say(f'Work {when}')
+            wait(f'{when}: the answer', lambda: settled(x, f'Work {when}'))
+            got = {name: spec.get('tools') for name, spec in used(x).items() if name != 'daimon'}
+            assert got == {'drive': ['digest', 'other'], 'notes': ['digest']}, f'{when}: {got}'
+        has_them('at first')
+        x.restart()
+        has_them('after a restart')
+        x.say('/renew', control={'command': '/renew', 'args': ''})
+        wait('a new session', lambda: x.texts('Session renewed'))
+        has_them('in a new session')
+        assert len(list(state.glob('native-*.json'))) == 2, 'the same session'
+
+
+def home_grants():
+    with tempfile.TemporaryDirectory(prefix='core-grants-') as tmp:
+        grants = pathlib.Path(tmp)
+        grant = grants / '8.json'
+        grant.write_text(json.dumps({'schema': 'daimon.home-topic-publisher/v1', 'topic': '0' * 24,
+                                     'authorization': 'k' * 43, 'expires': int(time.time()) + 600}))
+        grant.chmod(0o600)
+        home = {'name': 'home', **SERVER, 'custody': {
+            'kind': 'home_publisher', 'chat_id': CHAT, 'base': 'https://home.example.org', 'grants': str(grants)}}
+        for thread, state in ((8, 'configured'), (9, 'left_out')):
+            with topic('codex', lambda root: {'mcp_servers': listed(root, [home])}, thread=thread) as x:
+                x.say('Publish it')
+                wait('the answer', lambda x=x: settled(x, 'Publish it'))
+                report = json.loads((x.root / 'entry' / 'adapter' / 'mcp-servers.json').read_text())['servers']
+                assert [(s['name'], s['state']) for s in report] == [('home', state)], report
+                assert ('home' in used(x)) == (state == 'configured'), used(x)
+                if state == 'configured':
+                    line = used(x)['home']['command']
+                    assert line[-4:] == ['--base', 'https://home.example.org', '--credential', str(grant)], line
+
+
+def seat():
+    from pool_checks import Pool
+    pool = Pool(BIN, 'claude-agent-sdk')
+    keys = ['ANTHROPIC_API_KEY=k', 'ANTHROPIC_AUTH_TOKEN=k', 'ANTHROPIC_BASE_URL=http://127.0.0.1:9',
+            'CLAUDE_CODE_OAUTH_TOKEN=k', 'CLAUDE_CODE_USE_BEDROCK=1']
+
+    def paid(root):
+        args = entry_adapter(BIN, 'claude-agent-sdk')['args']
+        more = [a for o in pool.options() for a in ('--option', o)] + [a for k in [f'HOME={pool.root}', *keys] for a in ('--env', k)]
+        return {'args': [*args, *more]}
+    try:
+        with topic('claude-agent-sdk', paid) as x:
+            state, slots = x.root / 'entry' / 'adapter', []
+            for when in ('at first', 'after a restart'):
+                x.say(f'Work {when}')
+                wait(f'{when}: the answer', lambda when=when: settled(x, f'Work {when}'))
+                env = json.loads((state / 'claude-env.json').read_text())
+                slot = json.loads((state / 'seat.json').read_text())['slot']
+                assert env['CLAUDE_CONFIG_DIR'] == str(pool.seat(slot)), env['CLAUDE_CONFIG_DIR']
+                named = {k.split('=')[0] for k in keys}
+                assert not named & set(env), sorted(named & set(env))
+                assert [e for (e,) in pool.rows('SELECT email FROM pins')] == [pool.email(slot)], pool.rows('SELECT * FROM pins')
+                slots.append(slot)
+                x.restart()
+            assert slots[0] == slots[1], slots
+    finally:
+        pool.done()
+
+
+def told_of_failures():
+    with Topic(alerts=alerts_config()) as x:
+        x.flag('assign', f'{CHAT}:7', 'old')
+        failing_turns(x, 2)
+        time.sleep(6)
+        assert not x.texts('several times in a row'), 'told before the third'
+        x.say('Work 3 [fixture:quota_after_work]')
+        [told] = wait('the person is told', lambda: x.texts('several times in a row'), 30)
+        assert 'usage limit' in told and 'Your messages are kept' in told and 'once the limit resets' in told, told
+        # The notice of the message itself rules on sending it again.
+        assert 'send it again' not in told and 'the notice of each' in told, told
+        assert x.texts('nothing is sent again automatically'), 'no notice of the message'
+        x.restart()
+        x.say('Work 4 [fixture:quota_after_work]')
+        time.sleep(8)
+        assert len(x.texts('several times in a row')) == 1, 'told again'
+        x.say('All good now')
+        wait('the all-clear', lambda: x.texts('is answering again'), 30)
+        x.restart()
+        time.sleep(7)
+        counts = len(x.texts('several times in a row')), len(x.texts('is answering again')), len({p['incident_id'] for p in published(x)})
+        assert counts == (1, 1, 1), counts
+
+
+if __name__ == '__main__':
+    run([('G Claude: /goal sets, shows, pauses, resumes and clears the goal', lambda: goals('claude-agent-sdk')),
+         ('G Codex: /goal sets, shows, pauses, resumes and clears the goal', lambda: goals('codex')),
+         ('N Claude: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('claude-agent-sdk')),
+         ('N Codex: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('codex')),
+         ('N Antigravity: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('acp-antigravity')),
+         ('N Muse: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('acp-muse')),
+         ('C Claude: its session asks another conversation and rules its own goal', lambda: controller('claude-agent-sdk')),
+         ('C Codex: its session asks another conversation and rules its own goal', lambda: controller('codex')),
+         ('C Antigravity: its session asks another conversation and rules its own goal', lambda: controller('acp-antigravity')),
+         ('C Muse: its session asks another conversation and rules its own goal', lambda: controller('acp-muse')),
+         ('M Claude: every session of the topic has the servers of its list', lambda: servers('claude-agent-sdk')),
+         ('M Codex: every session of the topic has the servers of its list', lambda: servers('codex')),
+         ('H Codex: a topic gets its own Home grant, another gets none', home_grants),
+         ("P Claude: the pool's seat is the only way to pay, across a restart", seat),
+         ('F a failure streak is told once to the person, and its end', told_of_failures)])

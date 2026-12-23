@@ -44,7 +44,12 @@
 //! old engine's `topic_failure_alert` deliveries. The receiving new core
 //! takes it as routine attention (#1840): it never lifts that
 //! conversation's loop brake or ends a goal's wait. Nothing here starts,
-//! retries or replays work, and nothing is sent to the human.
+//! retries or replays work.
+//!
+//! An episode of failed turns is also told once to the person, in the
+//! conversation itself: the cause in plain words, what happens to their
+//! messages and the way out, and one all-clear when it ends (the old
+//! guard's notice, #1900). None of the others is sent to the human here.
 //!
 //! State: `alerts.json` in the entry's directory (written whole, then
 //! renamed into place).
@@ -146,6 +151,9 @@ pub(crate) struct Active {
     /// (ms); a completed turn after it ends the episode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest_failure: Option<u64>,
+    /// The bounded reason class it opened with (what the person is told).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// The general this incident's notices go to, decided with its open and
     /// kept for its whole life, its resolution included (#1848 r3): `to`
     /// None with `pinned` is a decision to tell no general. A general named
@@ -564,6 +572,7 @@ pub(crate) fn decide(
                 newest_failure: (*kind == Kind::TopicTurns)
                     .then_some(newest_failure)
                     .flatten(),
+                reason: Some(reason.clone()),
                 pinned: true,
                 to: topic.general.map(str::to_string),
             },
@@ -672,16 +681,21 @@ pub(crate) fn general_text(topic: &Topic<'_>, incident: &str, p: &Value, stage: 
     let head = format!(
         "[Core topic alert · {incident} · {}]\nAttribution: the alerts module of the new core's entry serving topic {at}, \
 supervising this daimon's own topics. This is operational context for you in your general conversation, not \
-human speech; it was not sent to the human.",
+human speech; this text was not sent to the human.",
         stage.name()
     );
     match stage {
         Stage::Open => format!(
-            "{head}\n\n{}\n{}\n\nThe human's messages in that topic are retained; do not resend them. Keep your answer \
+            "{head}\n\n{}\n{}\n\n{}The human's messages in that topic are retained; do not resend them. Keep your answer \
 here short: what you found and did. Tell the human only if their own action is needed. You will get one more \
 notice when the episode ends.",
             p["summary"].as_str().unwrap_or_default(),
-            p["action"].as_str().unwrap_or_default()
+            p["action"].as_str().unwrap_or_default(),
+            if p["phase"] == Kind::TopicTurns.name() {
+                "The human reads one short notice of it in that topic, and another when it ends. "
+            } else {
+                ""
+            }
         ),
         Stage::Resolved => format!(
             "{head}\n\nTopic {at}: the episode of {} has ended. No action is needed for it. If you were repairing it, \
@@ -689,6 +703,73 @@ close that work; otherwise answer with at most one short line.",
             p["phase"].as_str().unwrap_or_default()
         ),
     }
+}
+
+/// What the core remembers it told the person about failed turns.
+const TOLD: &str = "topic_turns";
+/// Told, or never to be told: no episode is open.
+const ANSWERING: &str = "answering";
+
+/// The person's notice that is due, with the state it leaves told: the open
+/// episode of failed turns, or the end of one they were told of.
+pub(crate) fn person(state: &State, told: Option<&str>) -> Option<(String, String)> {
+    let told = told.unwrap_or(ANSWERING);
+    let Some(open) = state.active.get(&Kind::TopicTurns) else {
+        return (told != ANSWERING).then(|| {
+            (
+                ANSWERING.into(),
+                "This conversation is answering again.".into(),
+            )
+        });
+    };
+    if told == open.incident {
+        return None;
+    }
+    let reason = open.reason.as_deref().unwrap_or_default();
+    let quota = reason.contains("quota");
+    let why = match reason {
+        _ if quota => " (the account's usage limit was reached)",
+        "refused_busy" => " (its harness was busy with other work)",
+        "refused_unavailable" => " (its session was unavailable)",
+        "uncertain" => " (its work was cut before it ended)",
+        _ => "",
+    };
+    // The core has said of each message it refused or cut for the quota
+    // whether it is sent again: this notice does not say another thing.
+    let messages = if quota || reason.starts_with("refused_") {
+        "Your messages are kept; the notice of each says whether it is sent again."
+    } else {
+        "Your messages are kept; if you see no answer to the last one when it is back, send it again."
+    };
+    // A new session on the same account has the same limit.
+    let way_out = if quota {
+        "It answers again once the limit resets."
+    } else {
+        "If you would rather not wait, /renew opens a new session here."
+    };
+    Some((
+        open.incident.clone(),
+        format!("This conversation failed several times in a row{why}. {messages} {way_out}"),
+    ))
+}
+
+/// Tells the person what is due, once: the core writes down with the notice
+/// that it was told, so one that failed is tried at the next look.
+fn tell_person(handle: &HostHandle, config: &Config, state: &State) {
+    let (home, state) = (crate::ingress::home(config, None), state.clone());
+    let _ = call(handle, move |core, now| {
+        let due = core
+            .told_state(TOLD)
+            .map(|told| person(&state, told.as_deref()));
+        let told = match due {
+            Ok(None) => Ok(()),
+            Ok(Some((is, text))) => core.notify_state(now, home, text, (TOLD, &is)),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = told {
+            eprintln!("daimon-entry: the person is not told of the failed turns yet: {e}");
+        }
+    });
 }
 
 /// Hands a notice to the general's owner, once (its journal key).
@@ -893,6 +974,7 @@ pub(crate) fn run(
             }
             dirty = false;
         }
+        tell_person(handle, config, &state);
         let mut unwritten = false;
         deliver(
             &mut state,
