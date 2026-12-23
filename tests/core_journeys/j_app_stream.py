@@ -498,6 +498,34 @@ def acknowledged_only():
         assert user(g.thread(events), 'Dos partes').get('receipt') != 'done', g.thread(events)
 
 
+def switched_on_late():
+    with Gateway() as g, Rig() as x:
+        x.say('Before the switch [fixture:reply=Antes]')
+        wait('the first answer on Telegram', lambda: x.texts('Antes'))
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        x.say('Waits across the switch [fixture:reply=Durante]')
+        wait('the held message', lambda: any('Waits across' in o['text'] for o in x.observe()['originals']))
+        time.sleep(1)
+        assert not x.texts('Durante'), 'the stopped conversation answered'
+        entry = x.root / 'entry.json'
+        entry.write_text(json.dumps({**json.loads(entry.read_text()), 'app_stream': {'store': str(g.db)}}))
+        x.restart()
+        x.say('/resume', control={'command': '/resume', 'args': ''})
+        wait('the held message answered', lambda: x.texts('Durante'))
+        x.say('After the switch [fixture:reply=Despues]')
+
+        def both(events):
+            return sum((e['doc'] or {}).get('phase') == 'answered' for e in events) == 2
+        g.until('both answers in the stream', both)
+        x.restart()
+        time.sleep(3)
+        events = g.mine()
+        said = [e['text'].split(' [')[0] for e in events if e['kind'] == 'original']
+        assert said == ['Waits across the switch', 'After the switch'], kinds(events)
+        assert not [e for e in events if 'Antes' in (e['text'] or '')], kinds(events)
+        assert both(events), kinds(events)
+
+
 if __name__ == '__main__':
     assert OLD, 'usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>'
     run([("S1 a moved topic's message and answer reach the Mini App", answered),
@@ -511,4 +539,5 @@ if __name__ == '__main__':
          ('S9 a notice on a turn completes nothing', notice_on_turn),
          ('S10 a held message stays held after a turnless notice', held_notice),
          ('S11 a late steer: each done by its own answer; a restart replays with no conflict', late_steer),
-         ('S12 only acknowledged replies; done once the whole answer is acknowledged', acknowledged_only)])
+         ('S12 only acknowledged replies; done once the whole answer is acknowledged', acknowledged_only),
+         ('S13 switched on late: what was open and what comes, never the past', switched_on_late)])

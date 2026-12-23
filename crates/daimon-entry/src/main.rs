@@ -944,6 +944,14 @@ fn run(config: Config) -> Result<(), String> {
     let harnesses = launcher.harnesses();
     bound_harness_served(&core, &config, &harnesses)?;
     let reports = launcher.reports();
+    // Before anything is served: what is answered from here on is told. A
+    // start that cannot be kept leaves the stream alone and is told; the
+    // conversation serves.
+    let app_start = config.app_stream.as_ref().and_then(|_| {
+        stream::Start::of(&config.dir, &core, Timestamp::now())
+            .map_err(|e| eprintln!("daimon-entry: app_stream is off until the next start: {e}"))
+            .ok()
+    });
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
     let config = Arc::new(config);
@@ -983,14 +991,14 @@ fn run(config: Config) -> Result<(), String> {
             alerts::run(&handle, &config, &a, &flag, identity.as_ref(), state);
         });
     }
-    if let Some(app) = &config.app_stream {
+    if let (Some(app), Some(start)) = (&config.app_stream, app_start.map(Arc::new)) {
         let writer = stream::Writer::new(&app.store, &config.human, &config.conversation.id)?;
         let (handle, home, space) = (
             handle.clone(),
             config.conversation.id.clone(),
             core_config(&config).id_space,
         );
-        std::thread::spawn(move || stream::run(&handle, &home, &space, writer));
+        std::thread::spawn(move || stream::run(&handle, &home, &space, &start, writer));
     }
     if let Some(identity) = standing.clone() {
         let (handle, config) = (handle.clone(), config.clone());

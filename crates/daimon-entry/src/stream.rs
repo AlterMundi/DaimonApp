@@ -41,6 +41,13 @@
 //!   carries its turn only when it answers (an answer, a file of it), and
 //!   nothing that can change after it is written: the originals it covers
 //!   can grow (a steer acknowledged late), so they are not part of it.
+//! - **From where it was switched on.** The table keeps one sequence and the
+//!   app shows it in that order, so a history written late would be its
+//!   newest rows, before every other topic's recent ones. The first start
+//!   with `app_stream` writes down when it was and what was open then
+//!   ([`Start`], `app-stream.json` in the entry's directory): what was
+//!   settled before is never written, and stays readable in the topic and in
+//!   the core. What was open keeps its rows whenever it ends.
 //! - **Never the old engine's sources.** Only the read model is written: no
 //!   table the Gateway acts on (its Telegram outbox, its turns) is touched.
 //!
@@ -48,19 +55,21 @@
 //! conversation's key bound to the paired human, nothing is written and the conversation serves as
 //! before.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use daimon_core::Core;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::Timestamp;
 use daimon_core::model::{
-    Audience, Author, DeliveryKind, DeliveryState, ResolveAction, Surface, TurnResult,
+    Audience, Author, DeliveryKind, DeliveryState, Phase, ResolveAction, Surface, TurnResult,
 };
 use daimon_core::observe::Observation;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::call;
@@ -328,6 +337,96 @@ pub(crate) fn rows(
     out
 }
 
+/// Where the stream of this conversation starts, decided once: the first
+/// start with `app_stream`. Kept while `app_stream` is absent, so what
+/// happened meanwhile is written when it is set again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Start {
+    /// When (ms).
+    pub from: u64,
+    /// The messages not finished then, and the deliveries not acknowledged
+    /// then with the others of their turns.
+    #[serde(default)]
+    pub open: BTreeSet<String>,
+}
+
+impl Start {
+    /// The one kept in the entry's directory, or this moment, kept there
+    /// before anything is written to the stream.
+    pub(crate) fn of(dir: &Path, core: &Core, now: Timestamp) -> Result<Self, String> {
+        let path = dir.join("app-stream.json");
+        let failed = |e: String| format!("{}: {e}", path.display());
+        match std::fs::read(&path) {
+            Ok(b) => return serde_json::from_slice(&b).map_err(|e| failed(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(failed(e.to_string())),
+        }
+        let start = Self::at(&core.observe(), now);
+        let new = path.with_extension("json.new");
+        let write = || -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&new)?;
+            f.write_all(&serde_json::to_vec(&start)?)?;
+            f.sync_all()?;
+            std::fs::rename(&new, &path)?;
+            std::fs::File::open(dir)?.sync_all()
+        };
+        write().map_err(|e| failed(e.to_string()))?;
+        Ok(start)
+    }
+
+    fn at(obs: &Observation, now: Timestamp) -> Self {
+        let waits = |s: &DeliveryState| {
+            matches!(
+                s,
+                DeliveryState::Pending
+                    | DeliveryState::Sending { .. }
+                    | DeliveryState::Uncertain { .. }
+            )
+        };
+        let turns: HashSet<_> = obs
+            .deliveries
+            .iter()
+            .filter(|d| waits(&d.state))
+            .filter_map(|d| d.turn.as_ref())
+            .collect();
+        let originals = obs.originals.iter().filter(|o| {
+            matches!(
+                o.phase,
+                Phase::Queued | Phase::Submitting | Phase::Accepted | Phase::RetainedUnsent { .. }
+            )
+        });
+        let deliveries = obs
+            .deliveries
+            .iter()
+            .filter(|d| waits(&d.state) || d.turn.as_ref().is_some_and(|t| turns.contains(t)));
+        Self {
+            from: now.0,
+            open: originals
+                .map(|o| o.id.0.clone())
+                .chain(deliveries.map(|d| d.id.0.clone()))
+                .collect(),
+        }
+    }
+
+    /// Leaves what the stream tells: what came or was seen since, and what
+    /// was open. A message answered since is told whenever it came.
+    fn keep(&self, obs: &mut Observation) {
+        let since = |t: Timestamp| t.0 >= self.from;
+        obs.originals.retain(|o| {
+            since(o.receipts.reception)
+                || o.receipts.publication.is_some_and(since)
+                || self.open.contains(&o.id.0)
+        });
+        obs.deliveries.retain(|d| {
+            let seen = match &d.state {
+                DeliveryState::Published { at, .. } => *at,
+                _ => d.created_at,
+            };
+            since(seen) || self.open.contains(&d.id.0)
+        });
+    }
+}
+
 /// The writer's connection to the old store and what it knows is there.
 pub(crate) struct Writer {
     path: PathBuf,
@@ -524,8 +623,15 @@ fn news(core: &Core, after: Option<u64>) -> Option<(u64, Observation)> {
 }
 
 /// Writes the stream while the host runs: a pass whenever the core's outbox
-/// moved, at most every second. `space` is this core's id space.
-pub(crate) fn run(handle: &HostHandle, home: &str, space: &str, mut writer: Writer) {
+/// moved, at most every second. `space` is this core's id space, `start`
+/// where the stream starts.
+pub(crate) fn run(
+    handle: &HostHandle,
+    home: &str,
+    space: &str,
+    start: &Arc<Start>,
+    mut writer: Writer,
+) {
     let Some(wake) = call(handle, |core, _| core.wake()) else {
         return;
     };
@@ -534,8 +640,12 @@ pub(crate) fn run(handle: &HostHandle, home: &str, space: &str, mut writer: Writ
     let human = writer.human.to_string();
     loop {
         let (h, s, p) = (home.to_owned(), space.to_owned(), human.clone());
+        let start = start.clone();
         match call(handle, move |core, now| {
-            news(core, after).map(|(at, obs)| (at, rows(&obs, &h, &s, &p, now)))
+            news(core, after).map(|(at, mut obs)| {
+                start.keep(&mut obs);
+                (at, rows(&obs, &h, &s, &p, now))
+            })
         }) {
             None => return,
             Some(None) => {}
