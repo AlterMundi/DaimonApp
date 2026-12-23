@@ -326,7 +326,8 @@ def abort_not_written():
         x.close()
 
 
-run([('R2 into the production entry: held start, crash mid-import, resumed, history kept, old engine refused',
-      move_in_place),
-     ('Rollback before the flip: the held entry ends, the old engine keeps the conversation', rollback_before_the_flip),
-     ('An abort that cannot be written: the entry fails, the old engine takes nothing until it is', abort_not_written)])
+if __name__ == '__main__':
+    run([('R2 into the production entry: held start, crash mid-import, resumed, history kept, old engine refused',
+          move_in_place),
+         ('Rollback before the flip: the held entry ends, the old engine keeps the conversation', rollback_before_the_flip),
+         ('An abort that cannot be written: the entry fails, the old engine takes nothing until it is', abort_not_written)])
