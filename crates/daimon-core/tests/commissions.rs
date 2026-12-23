@@ -422,16 +422,26 @@ fn consult(s: &mut Sim, sid: &SessionId, turn: &TurnId, to: &str, question: &str
 
 /// Asker (`c1`) and executor (`c2`), with one open commission between them.
 fn asked() -> (Sim, SessionId, SessionId, String) {
+    let (s, asker, executor, id, _) = asked_of(false);
+    (s, asker, executor, id)
+}
+
+/// The same; an executor that is `busy` has a turn, and the request waits.
+fn asked_of(busy: bool) -> (Sim, SessionId, SessionId, String, Option<TurnId>) {
     let mut s = Sim::new();
     let asker = s.conversation("c1", "alpha");
     let executor = s.conversation("c2", "beta");
+    let working = busy.then(|| {
+        s.say("c2", "work");
+        s.start(&executor).0
+    });
     let t = s.t();
     s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
     s.say("c1", "get a verdict");
     let (turn, _) = s.start(&asker);
     let id = consult(&mut s, &asker, &turn, "c2", "is it ready?");
     s.complete(&asker, &turn, "asked");
-    (s, asker, executor, id)
+    (s, asker, executor, id, working)
 }
 
 /// "Not yet, tests running": the commission stays open, the executor's own
@@ -674,6 +684,86 @@ fn a_request_of_another_entry_is_reminded_and_released() {
     assert_eq!(state(&s), Some(CommissionState::Done));
     s.advance(30 * 24 * 3_600_000);
     assert!(next(&mut s, &sid).is_none(), "nobody waits for it any more");
+}
+
+/// Whoever asked withdraws its request with nobody's help. One that waits
+/// never starts; one that runs goes on, and its answer is given to nobody.
+/// Said again, nothing is left to withdraw.
+#[test]
+fn whoever_asked_withdraws_its_request() {
+    for started in [false, true] {
+        let (mut s, asker, executor, id, working) = asked_of(!started);
+        let turn = working.unwrap_or_else(|| s.start(&executor).0);
+        let reply = report(&mut s, &asker, None, &id, ReportState::Declined, "no need");
+        let ControllerReply::Ok {
+            note: Some(note), ..
+        } = &reply
+        else {
+            panic!("{reply:?}");
+        };
+        assert!(note.contains("is withdrawn"), "{note}");
+        assert_eq!(stand(&s, &id), (CommissionState::Declined, false));
+        s.complete(&executor, &turn, "it is ready");
+        assert!(next(&mut s, &executor).is_none(), "it never starts");
+        s.advance(30 * 24 * 3_600_000);
+        assert!(
+            next(&mut s, &asker).is_none(),
+            "nothing is given: {started}"
+        );
+        assert!(next(&mut s, &executor).is_none(), "nobody is reminded");
+        let again = report(&mut s, &asker, None, &id, ReportState::Declined, "");
+        let ControllerReply::Ok {
+            note: Some(note), ..
+        } = &again
+        else {
+            panic!("{again:?}");
+        };
+        assert!(note.contains("closed already"), "{note}");
+    }
+}
+
+/// Closed by its own word while the executor had not started: it can still be
+/// withdrawn, so its executor never works for nobody.
+#[test]
+fn a_request_closed_before_it_started_can_still_be_withdrawn() {
+    let (mut s, asker, executor, id, working) = asked_of(true);
+    report(&mut s, &asker, None, &id, ReportState::Done, "enough");
+    report(&mut s, &asker, None, &id, ReportState::Declined, "");
+    assert_eq!(stand(&s, &id), (CommissionState::Declined, false));
+    s.complete(&executor, &working.unwrap(), "worked");
+    assert!(next(&mut s, &executor).is_none(), "it never starts");
+}
+
+/// The executor's side of another entry: a request withdrawn while it waits
+/// is not given to the harness; one whose asker only closed it still is.
+#[test]
+fn a_request_of_another_entry_withdrawn_while_it_waits_never_starts() {
+    for withdrawn in [true, false] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "work");
+        let (turn, _) = s.start(&sid);
+        let from = Author::Session {
+            id: "100:7".into(),
+            name: None,
+            request: "r1".into(),
+            parent: None,
+            depth: 0,
+            arbiter: false,
+        };
+        let asked = s.request_from("c1", "is it ready?", from);
+        assert_eq!(s.core.commissions_owed(&c("c1")), ["r1"]);
+        let t = s.t();
+        let changed = s
+            .core
+            .commission_released(t, &c("c1"), "r1", withdrawn)
+            .unwrap();
+        assert_eq!(changed, withdrawn);
+        s.drain();
+        s.complete(&sid, &turn, "worked");
+        assert_eq!(next(&mut s, &sid).is_none(), withdrawn);
+        assert_eq!(s.outcome_of(&asked) == "interrupted", withdrawn);
+    }
 }
 
 /// A stop ends what the conversation had asked and what it waited for only as

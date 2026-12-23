@@ -600,6 +600,46 @@ impl FlagStore {
         Ok(ids.len() + pending)
     }
 
+    /// The requester withdraws one consultation: its request under this key
+    /// and the obligation it became, also one it had closed before, so what
+    /// still comes for it is suppressed and its executor learns of it on
+    /// either engine. The caller knows the request the key holds is its own.
+    /// Returns how many changed.
+    pub fn withdraw_asked(
+        &mut self,
+        requester: &ConversationKey,
+        key: &str,
+        now: u64,
+    ) -> Result<usize, FlagError> {
+        let tx = self.tx()?;
+        let who = requester.as_str();
+        // Closed before: withdrawn as an open one is.
+        tx.execute(
+            "UPDATE obligations SET state = 'open' WHERE requester = ?1 AND state = 'returned'
+             AND json_extract(author, '$.consultation') = ?2",
+            params![who, key],
+        )?;
+        let ids: Vec<String> = tx
+            .prepare(
+                "SELECT id FROM obligations WHERE requester = ?1 AND state = 'open'
+                 AND json_extract(author, '$.consultation') = ?2",
+            )?
+            .query_map(params![who, key], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut changed = 0;
+        for id in &ids {
+            changed += withdraw_in(&tx, who, Some(id), now)?.len();
+        }
+        // Not taken yet, or refused and not read yet.
+        changed += tx.execute(
+            "UPDATE requests SET state = 'withdrawn' WHERE requester = ?1 AND consultation = ?2
+             AND state IN ('pending', 'taken', 'refused')",
+            params![who, key],
+        )?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Obligations in one state (`open`, `returned`, `withdrawn`).
     pub fn obligations_in(&self, state: &str) -> Result<Vec<Obligation>, FlagError> {
         self.obligations_where("state = ?1", state)
