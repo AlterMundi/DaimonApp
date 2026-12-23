@@ -281,7 +281,8 @@ def relay_filter():
         wait('the answer', lambda: shown(x) == ['Mine.'])
         mine = x.bot.sent[0]['message_id']
         # What it knows after a restart of its own.
-        assert sent_before(str(x.relay_log), x.key) == {mine} and not sent_before(str(x.relay_log), f'{CHAT}:9')
+        wait('the relay kept it', lambda: sent_before(str(x.relay_log), x.key) == {mine})
+        assert not sent_before(str(x.relay_log), f'{CHAT}:9')
         x.bot.sent.append({'message_id': 5, 'chat_id': CHAT, 'text': 'Of another topic'})
         here = {'chat_id': CHAT, 'message_id': mine}
         got = {'its own': post('editMessageText', **here, text='Changed.'),
