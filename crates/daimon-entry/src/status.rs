@@ -128,7 +128,6 @@ fn usage(reported: Option<&Value>, now: Timestamp) -> Vec<String> {
         .flatten()
         .filter_map(|w| {
             let resets = w["resets_at"].as_u64().filter(|at| *at > seconds)?;
-            let left = (100.0 - w["used_percent"].as_f64()?).clamp(0.0, 100.0);
             let window = match w["minutes"].as_u64()? {
                 10_080 => "weekly".into(),
                 m if m % 1_440 == 0 => format!("{}-day", m / 1_440),
@@ -141,10 +140,13 @@ fn usage(reported: Option<&Value>, now: Timestamp) -> Vec<String> {
                 s => format!(" (seen {} h ago)", s / 3_600),
             };
             // Rounded down: what is left is never told as more than it is.
-            let left = left.floor();
+            let left = match w["used_percent"].as_f64() {
+                Some(used) => format!("{}% left", (100.0 - used).clamp(0.0, 100.0).floor()),
+                None => "how much is left was not told".into(),
+            };
             let at = people_time(Timestamp(resets.saturating_mul(1000)));
             Some(format!(
-                "Usage, {window} limit: {left}% left, resets at {at}{age}"
+                "Usage, {window} limit: {left}, resets at {at}{age}"
             ))
         })
         .collect();

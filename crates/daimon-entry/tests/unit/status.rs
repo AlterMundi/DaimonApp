@@ -78,12 +78,13 @@ fn the_status_says_what_runs_and_what_waits() {
     assert!(has(&told, "Model: family:one"), "another's report: {told}");
 
     // The limits: the one that started again says nothing, an old reading its age.
-    let window = |minutes: u64, used: f64, resets_at: u64, seen_at: u64| json!({"minutes": minutes, "used_percent": used, "resets_at": resets_at, "seen_at": seen_at});
+    let window = |minutes: u64, used: Option<f64>, resets_at: u64, seen_at: u64| json!({"minutes": minutes, "used_percent": used, "resets_at": resets_at, "seen_at": seen_at});
     let now = Timestamp(1_796_000_000_000);
     let windows = json!([
-        window(60, 5.0, 1_796_000_000, 1_795_999_990),
-        window(300, 90.5, 1_796_003_600, 1_795_999_990),
-        window(10_080, 120.0, 1_796_090_000, 1_795_999_100),
+        window(60, Some(5.0), 1_796_000_000, 1_795_999_990),
+        window(300, Some(90.5), 1_796_003_600, 1_795_999_990),
+        window(1_440, None, 1_796_003_600, 1_795_999_990),
+        window(10_080, Some(120.0), 1_796_090_000, 1_795_999_100),
     ]);
     write("usage.json", json!({"harness": "h", "windows": windows}));
     let told = text(&core, now, &c, &reports);
@@ -92,6 +93,7 @@ fn the_status_says_what_runs_and_what_waits() {
         usage,
         [
             "Usage, 5-hour limit: 9% left, resets at 22:53 on 2026-11-29 (UTC-3)",
+            "Usage, 1-day limit: how much is left was not told, resets at 22:53 on 2026-11-29 (UTC-3)",
             "Usage, weekly limit: 0% left, resets at 22:53 on 2026-11-30 (UTC-3) (seen 15 min ago)",
         ]
     );
