@@ -1172,13 +1172,31 @@ mod tests {
     /// so only once the abort is written.
     #[test]
     fn an_abort_that_is_not_written_is_an_error() {
-        for step in ["not accepted", "import refused", "verify failed"] {
+        for step in [
+            "not accepted",
+            "already let go",
+            "import refused",
+            "verify failed",
+        ] {
             let r = rig(&format!("unwritten-{}", step.replace(' ', "-")));
             let flag = r.flag();
             let key = ConversationKey::new(KEY);
             if step == "not accepted" {
                 ok(ok(flag
                     .with(|s| s.begin(&key, Engine::New, now(), 600_000))
+                    .ok_or("poisoned")));
+            } else if step == "already let go" {
+                // Another topic moves with its word meanwhile.
+                let word = daimon_engine_flag::acceptance::Accepted {
+                    words: [("a-row".into(), "telegram:1".into())].into(),
+                    ..accepted()
+                };
+                let other = ConversationKey::new("100:9");
+                ok(ok(flag
+                    .with(|s| {
+                        s.begin_with(&key, Engine::New, now(), 600_000, Some(&word))?;
+                        s.assign_with(&other, Engine::New, now, Some(&word))
+                    })
                     .ok_or("poisoned")));
             } else {
                 r.positioned(&flag);
