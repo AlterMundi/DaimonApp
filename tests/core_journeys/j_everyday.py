@@ -159,8 +159,10 @@ def two_topics():
         for n, other, (key, _, folder) in zip((alpha, beta), (beta, alpha), views, strict=True):
             assert key == n.key, views
             assert pathlib.Path(folder, f'{n.name}.txt').is_file() and not pathlib.Path(folder, f'{other.name}.txt').exists(), views
-            mine = [m for m in n.bot.sent if m.get('message_thread_id') == n.thread and 'text' in m]
-            assert mine and all(other.name not in m['text'] for m in mine), mine
+            # The turn is settled before its answer is sent.
+            mine = wait(f'{n.name} has its answer in the chat', lambda: [
+                m for m in n.bot.sent if m.get('message_thread_id') == n.thread and 'text' in m])
+            assert all(other.name not in m['text'] for m in mine), mine
         assert len({v for one in views for v in one}) == 6, views
         for n in (alpha, beta):
             n.restart()
