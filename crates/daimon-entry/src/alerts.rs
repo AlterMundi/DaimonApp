@@ -8,6 +8,10 @@
 //!   within an hour of the newest, itself no older than an hour, with no
 //!   completed turn after them; stops and holds are neutral. A turn that
 //!   completes after the newest failure ends it, nothing else;
+//! - `session_start`: the session did not open three times in a row (the core
+//!   tries on, later each time): its turns never begin, so none fails. A
+//!   worker that opens it ends the episode, nothing else: the count starts
+//!   again with the entry;
 //! - `identity`: the session is fenced as `IdentityRefused`, or the owner's
 //!   standing identity file is not valid (the last valid revision is
 //!   served), or there is no valid revision and the entry refuses to start
@@ -114,6 +118,7 @@ fn goal_after() -> u64 {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Kind {
     TopicTurns,
+    SessionStart,
     Identity,
     LoopBrake,
     GoalRecovery,
@@ -123,6 +128,7 @@ impl Kind {
     fn name(self) -> &'static str {
         match self {
             Kind::TopicTurns => "topic_turns",
+            Kind::SessionStart => "session_start",
             Kind::Identity => "identity",
             Kind::LoopBrake => "loop_brake",
             Kind::GoalRecovery => "goal_recovery",
@@ -289,6 +295,12 @@ pub(crate) fn failing(
     ) {
         out.insert(Kind::TopicTurns, why);
     }
+    if conv.is_some_and(|c| {
+        c.failed_opens as usize >= FAILURE_STREAK
+            || (state.active.contains_key(&Kind::SessionStart) && !c.serving)
+    }) {
+        out.insert(Kind::SessionStart, "session_does_not_open".into());
+    }
     if conv.is_some_and(|c| c.session_state == IDENTITY_FENCE) {
         out.insert(Kind::Identity, "identity_refused".into());
     } else if identity.is_some() {
@@ -417,6 +429,10 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         Kind::TopicTurns => (
             format!("Turns in the new-core topic {name} keep failing ({FAILURE_STREAK} or more in a row, no completed turn between them). Reason class: {reason}."),
             "Inspect the topic's turn outcomes (/v1/observe of its entry) and its harness. The human's messages are retained; this notice starts no work.".into(),
+        ),
+        Kind::SessionStart => (
+            format!("The session of the new-core topic {name} does not open ({FAILURE_STREAK} or more attempts in a row): it answers nothing."),
+            "Inspect the entry's log and its harness (program, login, pool, workspace). The human was told in the topic; their messages wait and are answered once it opens. The entry keeps trying.".into(),
         ),
         Kind::Identity => (
             format!("The new-core topic {name} cannot use its identity ({reason})."),

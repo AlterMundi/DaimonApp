@@ -76,6 +76,8 @@ fn conv(session: &str, session_state: &str) -> ConversationView {
         session: Some(SessionId::new(session)),
         revision: 1,
         session_state: session_state.into(),
+        failed_opens: 0,
+        serving: session_state == "open",
         stopped: false,
         stop_state: None,
         workspace: "/w".into(),
@@ -246,6 +248,37 @@ fn stale_or_spread_failures_and_another_sessions_open_nothing() {
     );
     assert!(step(&mut state, &renewed, t0 + 3 * MIN).is_empty());
     assert!(state.outbox.is_empty());
+}
+
+// ---- a session that does not open --------------------------------------
+
+/// Its turns never begin, so no failed turn tells it. The count starts again
+/// with the entry: only a worker that opened the session ends the episode.
+#[test]
+fn a_session_that_does_not_open_is_an_episode_until_one_opens_it() {
+    let mut state = State::default();
+    let at = |opens: u32, serving: bool| {
+        let mut o = obs(S1, Vec::new());
+        o.conversations[0].failed_opens = opens;
+        o.conversations[0].serving = serving;
+        o
+    };
+    let has = |f: Failing| f.contains_key(&Kind::SessionStart);
+    assert!(!has(step(&mut state, &at(2, false), 1)));
+    assert!(has(step(&mut state, &at(3, false), 2)));
+    // The entry started again: nothing counted yet, and nothing opened.
+    assert!(has(step(&mut state, &at(0, false), 3)));
+    assert!(!has(step(&mut state, &at(0, true), 4)));
+    // One that never failed is not an episode, open or not.
+    assert!(!has(step(&mut state, &at(0, false), 5)));
+    let stages: Vec<_> = state.outbox.iter().map(|p| (p.kind, p.stage)).collect();
+    assert_eq!(
+        stages,
+        [
+            (Kind::SessionStart, Stage::Open),
+            (Kind::SessionStart, Stage::Resolved)
+        ]
+    );
 }
 
 // ---- identity, loop brake, goal recovery -------------------------------
