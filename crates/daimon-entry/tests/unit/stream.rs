@@ -410,64 +410,26 @@ fn only_an_acknowledged_reply_is_written() {
     );
 }
 
-// ---- where the stream starts ------------------------------------------
-
-/// What was acknowledged before the switch is not written; what was not, its
-/// turn's other parts and what comes after are, also when it is settled by a
-/// person under its earlier date.
+/// What the app has of this conversation: its own ids, once, and no other
+/// topic's, also of one whose key starts the same.
 #[test]
-fn the_stream_starts_at_the_switch_with_what_was_open() {
-    use daimon_core::ids::{DeliveryId, TurnId};
-    use daimon_core::model::ResolveAction;
-    let part = |id: &str, turn: &str, state: DeliveryState| daimon_core::model::Delivery {
-        id: DeliveryId::new(id),
-        turn: Some(TurnId::new(turn)),
-        ..answer(&["o-e0000000001"], state)
-    };
-    let (old, sent, waits, next) = (
-        "d-e0000000001",
-        "d-e0000000002",
-        "d-e0000000003",
-        "d-e0000000004",
-    );
-    let before = observed(vec![
-        part(old, "t-e0000000001", published()),
-        part(sent, "t-e0000000002", published()),
-        part(waits, "t-e0000000002", DeliveryState::Pending),
-    ]);
-    let start = Start::at(&before, Timestamp(20));
-    assert_eq!(start.open, [sent, waits].map(String::from).into());
-    let settled = DeliveryState::Resolved {
-        action: ResolveAction::Settled,
-    };
-    let later = DeliveryState::Published {
-        message: None,
-        at: Timestamp(20),
-    };
-    let mut after = observed(vec![
-        part(old, "t-e0000000001", published()),
-        part(sent, "t-e0000000002", published()),
-        part(waits, "t-e0000000002", settled),
-        part(next, "t-e0000000003", later),
-    ]);
-    start.keep(&mut after);
-    let told: Vec<_> = after.deliveries.iter().map(|d| d.id.0.as_str()).collect();
-    assert_eq!(told, [sent, waits, next]);
-}
-
-/// The first start decides; a later one, or one after a time without the
-/// stream, reads it. One that cannot be read is told, never decided again.
-#[test]
-fn the_start_is_decided_once() {
+fn the_ids_the_app_has_are_this_conversations() {
     let dir = ok(tempfile::tempdir());
-    let core = ok(Core::open(
-        ok(daimon_core::Store::memory()),
-        daimon_core::CoreConfig::default(),
-        Timestamp(5),
+    let path = store(dir.path(), true);
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    assert_eq!(ok(w.told()).len(), 0);
+    let rows = [
+        row("original", "o-e0000000001", 1),
+        row("status", "o-e0000000001:answered:t-e0000000002", 2),
+    ];
+    assert_eq!(ok(w.write(&rows)).map(|d| d.new), Some(2));
+    ok(ok(Connection::open(&path)).execute(
+        "INSERT INTO integrator_stream(human_id,kind,source,source_key,at)
+         VALUES(100,'original','core_originals','100/-1001:80/o-e0000000009','x'),
+               (100,'original','old','100/-1001:8/o-e0000000008','x')",
+        [],
     ));
-    let first = ok(Start::of(dir.path(), &core, Timestamp(7)));
-    assert_eq!((first.from, first.open.len()), (7, 0));
-    assert_eq!(ok(Start::of(dir.path(), &core, Timestamp(9))), first);
-    ok(std::fs::write(dir.path().join("app-stream.json"), "{"));
-    assert!(Start::of(dir.path(), &core, Timestamp(9)).is_err());
+    assert_eq!(ok(w.told()), ["o-e0000000001".to_string()].into());
+    let gone = dir.path().join("none.sqlite3");
+    assert!(ok(Writer::new(&gone, "100", "-1001:8")).told().is_err());
 }

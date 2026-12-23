@@ -2637,6 +2637,27 @@ impl Core {
         self.store.meta(&format!("told:{topic}"))
     }
 
+    /// A record of the core's embedder under a name of its own, kept in this
+    /// store and changed by nothing else; an earlier release ignores and
+    /// keeps it.
+    pub fn mark(&self, name: &str) -> Result<Option<String>, CoreError> {
+        self.store.meta(&format!("mark:{name}"))
+    }
+
+    /// Writes it, in one commit.
+    pub fn set_mark(&mut self, now: Timestamp, name: &str, value: String) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.meta_writes.push((format!("mark:{name}"), value));
+            Ok(())
+        })
+    }
+
+    /// The number of the newest id this core gave: later ones are greater,
+    /// also after a restart, whatever the clock says.
+    pub fn sequence(&self) -> u64 {
+        self.state.counter
+    }
+
     /// The owner's standing identity as it is now: a session takes it when
     /// its next worker opens it. One that is open is not disturbed (#1605).
     pub fn set_standing_identity(&mut self, text: String) {
