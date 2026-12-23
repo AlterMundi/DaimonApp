@@ -1186,6 +1186,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                         | "/think"
                         | "/rename"
                         | "/new"
+                        | "/clear"
                 ))
     });
     let queued = match queued {

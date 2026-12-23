@@ -1513,8 +1513,8 @@ fn a_command_is_the_same_on_telegram_and_in_the_app() {
     assert!(matches!(item(&c, &e), Item::Refused(_)));
 }
 
-/// `/model`, `/effort` (also `/think`), `/rename` and `/new` change the
-/// conversation only for its paired human, whatever surface they come from,
+/// `/model`, `/effort` (also `/think`), `/rename` and `/new` (also
+/// `/clear`) change the conversation only for its paired human, whatever surface they come from,
 /// and `/pending` tells what waits for them to them alone;
 /// anyone may see the model. Each is the same command on Telegram, typed in
 /// the app and with this Topic selected there.
@@ -1552,8 +1552,10 @@ fn only_the_paired_human_changes_model_name_or_session() {
             ));
         }
         assert!(matches!(is("/rename", "Plan B"), Item::Rename { name, .. } if name == "Plan B"));
-        assert!(matches!(is("/new", "Plan B"), Item::New { name, .. } if name == "Plan B"));
-        assert!(matches!(is("/new", ""), Item::New { name, .. } if name.is_empty()));
+        for new in ["/new", "/clear"] {
+            assert!(matches!(is(new, "Plan B"), Item::New { name, .. } if name == "Plan B"));
+            assert!(matches!(is(new, ""), Item::New { name, .. } if name.is_empty()));
+        }
         assert!(matches!(is("/pending", ""), Item::Pending { .. }));
         for args in ["done 7", "Done  #7"] {
             assert!(
@@ -1574,6 +1576,7 @@ fn only_the_paired_human_changes_model_name_or_session() {
             ("/think", "high"),
             ("/rename", "x"),
             ("/new", ""),
+            ("/clear", ""),
         ] {
             let got = door(json!(999), name, args);
             assert!(

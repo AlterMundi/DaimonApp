@@ -1504,10 +1504,12 @@ def app_settings(x):
     old = app.refused('#Beta /status')
     told('/new PlanN', 'Session renewed')
     wait('the app shows the name given with /new', lambda: names() == ['PlanN'], 60)
+    named = run_with('D named')
+    told('/clear', 'Session renewed')  # What /new does, and the name stays.
     renewed = run_with('D renewed')
     counts = {'telegram_renames': [r['name'] for r in x.bot.renames], 'former_name_refused': old.startswith('#Beta'),
-              'new_native_session': renewed[0] != native, 'options_kept': renewed[1],
-              'read_by_the_model': sum(x.harness_read(t) for t in ('/rename', '/new', '/model'))}
+              'new_native_session': len({native, named[0], renewed[0]}) == 3, 'options_kept': renewed[1],
+              'read_by_the_model': sum(x.harness_read(t) for t in ('/rename', '/new', '/clear', '/model'))}
     assert counts == {'telegram_renames': ['PlanB', 'PlanN'], 'former_name_refused': True, 'new_native_session': True,
                       'options_kept': ['model=m-large', 'effort=high'], 'read_by_the_model': 0}, counts
     report('D2 /rename and /new typed in the app are seen in Telegram and in the app', counts)

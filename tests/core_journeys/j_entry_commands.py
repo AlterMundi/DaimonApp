@@ -25,6 +25,7 @@ C9. /pending lists what waits for the person, from the core's records: a
     apart what is not confirmed (a message with no outcome, an answer whose
     send was lost). It says what it leaves out, changes nothing and answers
     the paired human alone.
+C10. /clear does what /new does.
 
 usage: j_entry_commands.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -165,6 +166,30 @@ def new_session():
         [(native, _)] = received(x, 'After new')
         [(old, _)] = received(x, 'Before new')
         assert native != old, 'the renewed conversation ran in the archived native session'
+
+
+def cleared():
+    with Rig() as x:
+        x.say('Before clear')
+        wait('the answer', lambda: x.texts('Before clear'))
+        first = topic(x)['session']
+        x.say('Long [fixture:hold]')
+        wait('running', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+        asked = command(x, '/clear')
+        [text] = wait('refused', lambda: replies(x, asked))
+        assert text.startswith('Not renewed: ') and text.endswith('Nothing was changed.'), text
+        assert topic(x)['session'] == first
+        command(x, '/stop')
+        wait('stopped', lambda: topic(x)['stop_state'] == 'stopped')
+        command(x, '/resume')
+        wait('resumed', lambda: not topic(x)['stopped'])
+        asked = command(x, '/clear')
+        [text] = wait('told', lambda: replies(x, asked))
+        assert text.startswith('Session renewed') and topic(x)['session'] != first and not x.bot.renames, text
+        x.say('After clear')
+        wait('the answer', lambda: x.texts('After clear'))
+        assert received(x, 'After clear')[0][0] != received(x, 'Before clear')[0][0], 'the archived native session ran'
+        assert not received(x, '/clear'), 'the model read the command'
 
 
 def settings(x):
@@ -350,4 +375,5 @@ if __name__ == '__main__':
          ('C6 one rename at a time, and an unanswered one is uncertain', renames),
          ('C7 /new opens a new native session at rest only, and names the topic', new_session),
          ('C8 a command not offered is still answered', unavailable),
-         ('C9 /pending lists what waits for the person and what is not confirmed', pending)])
+         ('C9 /pending lists what waits for the person and what is not confirmed', pending),
+         ('C10 /clear does what /new does: a new native session, at rest only', cleared)])
