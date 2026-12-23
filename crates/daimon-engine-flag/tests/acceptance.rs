@@ -70,6 +70,11 @@ fn nothing_goes_to_the_new_core_without_its_report() {
         let (ok, said) = cli(&[&[store], args].concat());
         assert!(!ok, "{args:?}: {said}");
     }
+    let (_, said) = cli(&[store, "begin", KEY, "new", "60000"]);
+    assert!(
+        said["error"].as_str().unwrap().contains("--session"),
+        "{said}"
+    );
     let (_, said) = cli(&[store, "begin", KEY, "new", "60000", &bare]);
     let said = said["error"].as_str().unwrap();
     assert!(said.contains("- cmd-") && said.contains("--word"), "{said}");

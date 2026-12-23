@@ -915,7 +915,9 @@ impl Core {
                 continue;
             }
             let at = ended.iter().position(|e| same(e.id.as_ref(), &e.task));
-            let evidence = match (at.map(|at| ended.remove(at)), &m.ended) {
+            let end = at.map(|at| ended.remove(at));
+            let untold = end.is_some_and(|e| e.untold);
+            let evidence = match (end, &m.ended) {
                 (Some(e), _) => task_evidence(e),
                 (None, Some(_)) => continue,
                 (None, None) => UNTOLD.to_string(),
@@ -923,13 +925,15 @@ impl Core {
             let due = m.ended.as_ref().map_or_else(
                 || {
                     // Where the harness reopens its session at the end, the
-                    // model hears of it there first.
+                    // model hears of it there first, unless the harness says
+                    // that it told nobody.
                     let wakes = self.task_support(conversation).is_none_or(|b| b.wakes);
                     let grace = self.config.wait_background_grace_ms;
                     self.now.plus(if wakes { grace } else { 0 })
                 },
                 |e| e.due,
             );
+            let due = if untold { self.now } else { due };
             m.ended = Some(TaskEnd { evidence, due });
             self.put_consultation(c);
         }
