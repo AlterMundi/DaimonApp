@@ -588,17 +588,32 @@ impl Kit {
 
     /// What the harness itself says of the servers it was `given`: the ones it
     /// has connected, or None where it does not say, which is never deduced.
-    /// The model is told of the others with each prompt.
+    /// The model is told of the others with each prompt. One that is not of
+    /// the owner's list is the core's own, reported apart (`core`), also where
+    /// there is no list, once it was missing.
     pub fn mcp_connected(&mut self, given: &[String], connected: Option<&[String]>) {
         self.not_connected = connected.map_or_else(Vec::new, |c| {
             given.iter().filter(|n| !c.contains(n)).cloned().collect()
         });
         let path = self.args.state_dir.join(REPORT);
         let before = std::fs::read(&path).ok();
-        let Some(before) = before.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
-            return;
-        };
-        let mut report = before.clone();
+        let before = before.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        let mut report = before.clone().unwrap_or_else(|| json!({ "servers": [] }));
+        let listed: Vec<Value> = report["servers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let own = given
+            .iter()
+            .filter(|n| !listed.iter().any(|s| s["name"] == n.as_str()));
+        let own: Vec<Value> = own
+            .zip(std::iter::repeat(connected))
+            .filter_map(|(n, c)| Some(json!({ "name": n, "connected": c?.contains(n) })))
+            .collect();
+        let missing = own.iter().any(|s| s["connected"] == false);
+        report["core"] = json!(own);
         for s in report["servers"].as_array_mut().into_iter().flatten() {
             let configured = s["state"] == "configured";
             if let Some(s) = s.as_object_mut().filter(|_| configured) {
@@ -609,7 +624,8 @@ impl Kit {
                 }
             }
         }
-        if self.args.servers.is_some() && report != before {
+        let kept = before.is_some() || missing;
+        if kept && before.as_ref() != Some(&report) {
             self.report(REPORT, &report);
         }
     }

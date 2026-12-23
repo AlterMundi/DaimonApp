@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, UsageWindow,
-    Waited, bridge,
+    BackgroundTask, Continues, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer,
+    UsageWindow, Waited, bridge,
 };
 use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -240,6 +240,9 @@ const MAX_PICTURE_BYTES: u64 = 4 * 1024 * 1024;
 /// for the ones that failed to connect again.
 const CONNECT: Duration = Duration::from_secs(15);
 const RECONNECT: Duration = Duration::from_secs(5);
+
+/// How long the end of a native turn may follow its Stop hook.
+const NATIVE_END: Duration = Duration::from_secs(10);
 
 /// How many messages of earlier turns are remembered.
 const PAST: usize = 256;
@@ -779,19 +782,14 @@ impl Sdk {
 
     /// Asks Claude which of its MCP servers it has connected, for the prompt
     /// that is about to go. One that is missing never holds the turn: a new
-    /// Claude gets time to connect them, and later the ones that failed are
-    /// tried once more.
+    /// Claude gets time to connect them, and later one that is connecting gets
+    /// less, and the ones that failed are tried once more.
     fn servers(&mut self, kit: &mut Kit) {
         let Some(p) = self.proc.as_mut() else { return };
         let fresh = std::mem::take(&mut self.connecting);
         let until = Instant::now() + if fresh { CONNECT } else { RECONNECT };
         let mut now = mcp_status(kit, p, until);
-        if fresh {
-            while now.iter().flatten().any(|(_, s)| s == "pending") && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(200));
-                now = mcp_status(kit, p, until).or(now);
-            }
-        } else if now.iter().flatten().any(|(_, s)| s == "failed") {
+        if !fresh && now.iter().flatten().any(|(_, s)| s == "failed") {
             let failed = now.iter().flatten().filter(|(_, s)| s == "failed");
             for (name, _) in failed {
                 let again = json!({ "subtype": "mcp_reconnect", "serverName": name });
@@ -799,6 +797,10 @@ impl Sdk {
             }
             let soon = until.max(Instant::now() + Duration::from_secs(1));
             now = mcp_status(kit, p, soon).or(now);
+        }
+        while now.iter().flatten().any(|(_, s)| s == "pending") && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(200));
+            now = mcp_status(kit, p, until).or(now);
         }
         let connected: Option<Vec<String>> = now.map(|all| {
             let connected = all.into_iter().filter(|(_, s)| s == "connected");
@@ -949,26 +951,38 @@ impl Sdk {
         }
     }
 
-    /// Its seat may be out since the turn began, or the pool cannot say.
-    pub fn continues_here(&mut self, kit: &mut Kit) -> bool {
+    /// Its seat may be out since the turn began, or the pool cannot say. A
+    /// server never ends the process, which would connect them all again and
+    /// lose the one that took long: Claude gives the tools of one that came
+    /// back with its next native turn, not in a continuation that its Stop
+    /// hook takes (seen in 2.1.354), so that continuation is the next turn.
+    pub fn continues(&mut self, kit: &mut Kit) -> Continues {
         if self.pool.is_some() && self.sit(kit, true) != Ok(false) {
-            return false;
+            return Continues::NewProcess;
         }
         let missed = kit.not_connected.clone();
         self.servers(kit);
-        // Claude gives the tools of a server that came back only with its next
-        // turn, not in a continuation that its Stop hook takes (seen in
-        // 2.1.354): that goes to a new process, unless it would end work.
-        let still = missed.iter().all(|n| kit.not_connected.contains(n));
-        if !still && !self.background.is_empty() {
-            for name in missed {
-                if !kit.not_connected.contains(&name) {
-                    kit.not_connected.push(name);
-                }
-            }
-            return true;
+        if missed.iter().all(|n| kit.not_connected.contains(n)) {
+            Continues::AtTheHook
+        } else {
+            Continues::NextNativeTurn
         }
-        still
+    }
+
+    /// Waits for the result of the native turn that the Stop hook let end. If
+    /// it comes later it is known as an earlier turn's (`past`).
+    pub fn native_turn_over(&mut self, kit: &mut Kit) -> bool {
+        let Some(generation) = self.proc.as_ref().map(|p| p.generation) else {
+            return false;
+        };
+        match kit.wait_for_or_end(generation, NATIVE_END, |v| v["type"] == "result") {
+            Ok(result) => {
+                // Its answer was given at the hook.
+                let _ = self.frame(&result);
+                true
+            }
+            Err(ended) => !ended,
+        }
     }
 
     pub fn answer_stop(&mut self, token: &str, prompt: Option<&str>) {

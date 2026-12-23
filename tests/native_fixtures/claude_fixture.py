@@ -20,6 +20,7 @@ import uuid
 from codex_fixture import ask_server
 from directives import Mcp, Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, usage, working
 
+BEGAN = time.time()
 CONT = 'Continue working on the goal: '
 # A command given without a description: Claude Code describes it by all of it.
 SCRIPT = 'set -e\nmake all\necho "the end of the script"'
@@ -453,8 +454,11 @@ class Sdk(Harness):
 
     @staticmethod
     def connect(spec):
-        """How a server's connection ends: its `--down FILE` is there or not."""
+        """How a server's connection ends: its `--down FILE` is there or not,
+        and after its `--slow SECONDS`."""
         args = spec.get('args', [])
+        if '--slow' in args and time.time() < BEGAN + float(args[args.index('--slow') + 1]):
+            return 'pending'
         down = '--down' in args and pathlib.Path(args[args.index('--down') + 1]).exists()
         return 'failed' if down else 'connected'
 
@@ -471,6 +475,7 @@ class Sdk(Harness):
             else:
                 self.respond(ev['request_id'], {})
         elif req.get('subtype') == 'mcp_status':
+            self.states |= {n: self.connect(self.servers[n]) for n, s in self.states.items() if s == 'pending'}
             self.respond(ev['request_id'], {'mcpServers': [{'name': n, 'status': s} for n, s in self.states.items()]})
         else:
             return False
