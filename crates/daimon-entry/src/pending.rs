@@ -5,13 +5,14 @@
 //! What waits is the commissions that are blocked, one kind of line for all:
 //! what the daimon opened for the person, and what it asked of others or left
 //! running that needs somebody (each was shown to the person once). Each has
-//! a number that stays its own, and `/pending done NUMBER` takes it off with
+//! its number, also the older ones, and `/pending done NUMBER` takes it off with
 //! no turn of the model ([`done`]). Then a Stop or the loop brake, which only
 //! the person lifts, and, apart, what was not confirmed: messages with no
 //! certain outcome and answers that may not have arrived. The native
 //! questions of a harness, which the old engine lists with buttons, are not
 //! recorded: the list says so.
 
+use daimon_core::engine::Blocked;
 use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_core::model::{Audience, DeliveryKind, ReturnAddress, Surface};
 use daimon_core::segment::shortened;
@@ -22,8 +23,10 @@ use crate::settings::Chosen;
 
 /// How much of each text is shown, in Telegram's units.
 const SHOWN: usize = 160;
-/// The most lines of each part, so that the answer fits one message.
+/// How many of each part are told in full.
 const LINES: usize = 5;
+/// How much of an older one that waits is shown beside its number.
+const SHORT: usize = 60;
 
 /// What waits for the person, for an answer read at `reply`.
 pub(crate) fn text(core: &Core, config: &Config, chosen: &Chosen, reply: &ReturnAddress) -> String {
@@ -33,12 +36,8 @@ pub(crate) fn text(core: &Core, config: &Config, chosen: &Chosen, reply: &Return
     let view = seen.iter().find(|c| c.id == id);
     let cut = |text: &str| shortened(text.trim(), SHOWN, "…").replace('\n', " ");
 
-    let mut waits: Vec<String> = core
-        .blocked_commissions(&id)
-        .iter()
-        .map(|b| format!("{}. {}: {}", b.number, cut(&b.what), cut(&b.why)))
-        .collect();
-    let numbered = !waits.is_empty();
+    let items = core.blocked_commissions(&id);
+    let mut waits = Vec::new();
     if view.is_some_and(|c| c.stopped) {
         waits.push("The conversation is stopped: /resume continues it.".to_string());
     }
@@ -78,9 +77,11 @@ pub(crate) fn text(core: &Core, config: &Config, chosen: &Chosen, reply: &Return
         ));
     }
 
-    let mut lines = vec![format!("Waiting for you in {name}: {}", waits.len())];
-    lines.extend(listed(waits));
-    if numbered {
+    let count = items.len() + waits.len();
+    let mut lines = vec![format!("Waiting for you in {name}: {count}")];
+    lines.extend(waits.into_iter().map(|w| format!("- {w}")));
+    lines.extend(numbered(&items));
+    if !items.is_empty() {
         lines.push("Answer here, or take one off with /pending done NUMBER.".into());
     }
     lines.push(format!("\nNot confirmed: {}", unconfirmed.len()));
@@ -125,6 +126,21 @@ fn place(surface: Surface) -> &'static str {
         Surface::Web => "the app",
         other => other.client(),
     }
+}
+
+/// What can be taken off, newest first: each with its number, so that none
+/// is out of reach; the reason of the newest [`LINES`] alone.
+fn numbered(items: &[Blocked]) -> Vec<String> {
+    let cut = |text: &str, most| shortened(text.trim(), most, "…").replace('\n', " ");
+    let line = |(i, b): (usize, &Blocked)| {
+        if i < LINES {
+            let (what, why) = (cut(&b.what, SHOWN), cut(&b.why, SHOWN));
+            format!("- {}. {what}: {why}", b.number)
+        } else {
+            format!("- {}. {}", b.number, cut(&b.what, SHORT))
+        }
+    };
+    items.iter().rev().enumerate().map(line).collect()
 }
 
 /// The newest [`LINES`] of them, and how many are older.

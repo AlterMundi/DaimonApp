@@ -278,6 +278,6 @@ fn outside_a_later_message_of_the_person_is_never_the_reason_it_is_blocked() {
         "the return has it: {given:?}"
     );
     let waits = s.core.blocked_commissions(&c("c1"));
-    assert!(waits[0].contains("I need the key"), "{waits:?}");
-    assert!(!waits[0].contains("another place"), "{waits:?}");
+    assert!(waits[0].why.contains("I need the key"), "{waits:?}");
+    assert!(!waits[0].why.contains("another place"), "{waits:?}");
 }

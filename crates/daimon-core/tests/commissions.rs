@@ -14,7 +14,7 @@ use daimon_core::engine::Watch;
 use daimon_core::ids::{RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
     Author, CommissionState, ConsultScope, Consultation, ConsultationState, DeliveryKind,
-    RefusalReason, ReportState, TurnResult, Visibility,
+    InterruptCause, RefusalReason, ReportState, TurnResult, Visibility,
 };
 use daimon_core::{Core, Store};
 use serde_json::json;
@@ -446,20 +446,103 @@ fn the_person_takes_one_off_and_the_next_turn_is_told_once() {
     assert!(!input.text.contains("took off"), "{}", input.text);
 }
 
+/// A turn that was cut told it only if its harness had read the message with
+/// the note; else the next one says it.
+#[test]
+fn a_stop_before_the_harness_reads_does_not_lose_what_was_taken_off() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "publish it");
+    let (turn, _) = s.start(&sid);
+    let id = for_person(&mut s, &sid, &turn, "pay the domain", "it expires");
+    s.complete(&sid, &turn, "the rest is ready");
+    let t = s.t();
+    s.core.take_off(t, &c("c1"), &id).unwrap().expect("by id");
+    let cut = |s: &mut Sim, turn: &TurnId| {
+        let t = s.t();
+        s.core.stop(t, &c("c1"), &human()).unwrap();
+        s.drain();
+        let result = TurnResult::interrupted(InterruptCause::Requested);
+        s.outcome(&sid, turn, result);
+        let t = s.t();
+        s.core.resume(t, &c("c1")).unwrap();
+        s.drain();
+    };
+
+    s.say("c1", "go on");
+    let (turn, inputs) = s.take_prepare(&sid).unwrap();
+    assert!(inputs[0].text.contains("took off"), "{inputs:?}");
+    s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+    let commit = s.take_request(&sid, |r| matches!(r, Request::Commit { .. }));
+    assert!(commit.is_some());
+    cut(&mut s, &turn);
+    s.say("c1", "and now");
+    let (turn, inputs) = s.start(&sid);
+    let last = &inputs.last().unwrap().text;
+    assert!(last.contains("took off"), "never read, said again: {last}");
+    // This one was read before the cut.
+    cut(&mut s, &turn);
+    s.say("c1", "and then");
+    let (_, inputs) = s.start(&sid);
+    assert!(
+        inputs.iter().all(|i| !i.text.contains("took off")),
+        "{inputs:?}"
+    );
+}
+
+/// An adapter of an older contract would drop the note of a continuation:
+/// it is said in the next turn the core prepares.
+#[test]
+fn an_older_adapter_is_told_in_the_next_prepared_turn() {
+    let mut s = Sim::new();
+    s.contract.minor = 16;
+    let (sid, turn, note) = continued_after_taking_off(&mut s);
+    assert_eq!(note, None, "it would be lost there");
+    s.complete(&sid, &turn, "a step");
+    s.say("c1", "go on");
+    let (_, input) = next(&mut s, &sid).unwrap();
+    assert!(input.text.contains("took off"), "{}", input.text);
+}
+
+/// What waits for the person was asked of nobody: declined closes it, and
+/// said again there is nothing to withdraw.
+#[test]
+fn what_waits_for_the_person_is_closed_not_withdrawn() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "publish it");
+    let (turn, _) = s.start(&sid);
+    let id = for_person(&mut s, &sid, &turn, "pay the domain", "it expires");
+    for (state, words) in [
+        (CommissionState::Declined, "is closed (declined)"),
+        (CommissionState::Declined, "closed already"),
+    ] {
+        let reply = report(&mut s, &sid, None, &id, ReportState::Declined, "no need");
+        let ControllerReply::Ok {
+            note: Some(note), ..
+        } = &reply
+        else {
+            panic!("{reply:?}");
+        };
+        assert!(note.contains(words), "{note}");
+        assert_eq!(stand(&s, &id), (state, false));
+    }
+}
+
 /// A goal that goes on by itself is told in its next continuation too.
 #[test]
 fn a_goals_continuation_is_told_what_the_person_took_off() {
     let mut s = Sim::new();
+    let (.., note) = continued_after_taking_off(&mut s);
+    assert!(note.is_some_and(|n| n.contains("«pay the domain»")));
+}
+
+/// The note of a native continuation granted after the person took one off.
+fn continued_after_taking_off(s: &mut Sim) -> (SessionId, TurnId, Option<String>) {
     let sid = s.conversation("c1", "alpha");
     s.say("c1", "go");
     let (turn, _) = s.start(&sid);
-    let id = for_person(
-        &mut s,
-        &sid,
-        &turn,
-        "pay the domain",
-        "the site cannot go up",
-    );
+    let id = for_person(s, &sid, &turn, "pay the domain", "the site cannot go up");
     s.complete(&sid, &turn, "ok");
     let t = s.t();
     s.core
@@ -481,13 +564,13 @@ fn a_goals_continuation_is_told_what_the_person_took_off() {
     s.event(&sid, ask);
     let given = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }));
     let Some(Request::Continuation {
-        decision: ContinuationDecision::Continue { note, .. },
+        decision: ContinuationDecision::Continue { turn, note, .. },
         ..
     }) = given
     else {
         panic!("{given:?}");
     };
-    assert!(note.is_some_and(|n| n.contains("«pay the domain»")));
+    (sid, turn, note)
 }
 
 /// A goal waits for a message only; the end of a worker is one.

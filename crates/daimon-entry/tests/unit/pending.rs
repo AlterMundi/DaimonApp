@@ -1,8 +1,9 @@
-use daimon_core::ids::{ConversationId, HumanId, Timestamp};
+use daimon_core::engine::Blocked;
+use daimon_core::ids::{ConsultationId, ConversationId, HumanId, Timestamp};
 use daimon_core::model::{Audience, ReturnAddress, Surface};
 use serde_json::json;
 
-use super::{LINES, here, listed, text};
+use super::{LINES, here, listed, numbered, text};
 use crate::Config;
 use crate::settings::Chosen;
 
@@ -58,6 +59,24 @@ fn a_text_is_repeated_only_where_everyone_saw_it() {
     assert!(!here(&app, &Audience::Everyone, &topic));
     let other = address(Surface::Telegram, "100:2");
     assert!(!here(&other, &Audience::Everyone, &topic));
+}
+
+/// However many wait, each one shows the number that takes it off.
+#[test]
+fn every_one_that_waits_shows_its_number() {
+    let item = |n: usize| Blocked {
+        id: ConsultationId::new(format!("c-{n}")),
+        number: n.to_string(),
+        what: format!("task {n}\n{}", "x".repeat(200)),
+        why: "because".into(),
+    };
+    let items: Vec<Blocked> = (1..=LINES + 3).map(item).collect();
+    let out = numbered(&items);
+    assert_eq!(out.len(), LINES + 3);
+    for (line, n) in out.iter().zip((1..=LINES + 3).rev()) {
+        assert!(line.starts_with(&format!("- {n}. task {n} x")), "{line}");
+        assert_eq!(line.ends_with(": because"), n > 3, "{line}");
+    }
 }
 
 #[test]

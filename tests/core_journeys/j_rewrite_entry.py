@@ -1577,6 +1577,8 @@ def app_pending(x):
         return c['state']['state'], c['commission']['state']
 
     pay, name, key = opened('Pay the domain'), opened('Choose a name'), opened('Lend the key')
+    x.kill()  # they are kept: the next start lists them
+    x.start()
     turns = len(x.observe()['turns'])
     app.send('/pending', app.topic(x.rewrite))
     [told] = wait('the app lists the four', lambda: [t for t in app.answers() if 'Waiting for you in Rewrite: 4' in t], 60)

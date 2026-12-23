@@ -29,10 +29,16 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 16,
+    minor: 17,
 };
 
 impl ContractVersion {
+    /// Whether an adapter of this version reads the `note` of an allowed
+    /// continuation; an older one drops it.
+    pub(crate) fn reads_notes(self) -> bool {
+        (self.major, self.minor) >= (1, 17)
+    }
+
     /// True when an adapter declaring `self` can serve this core.
     pub fn compatible_with(self, core: ContractVersion) -> bool {
         self.major == core.major
@@ -433,7 +439,7 @@ pub enum ContinuationDecision {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
         /// What the core says beside the goal, given last in the prompt
-        /// (1.16). Absent: nothing to say.
+        /// (1.17). Absent: nothing to say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
@@ -516,7 +522,7 @@ pub enum ControllerOp {
         #[serde(default)]
         text: String,
     },
-    /// Something waits for the person (1.16): a commission of this
+    /// Something waits for the person (1.17): a commission of this
     /// conversation, blocked from the start and shown to them. `Report`
     /// closes it; so can the person, alone.
     ForPerson {

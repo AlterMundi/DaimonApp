@@ -30,10 +30,11 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, OriginalId, Timestamp, TurnId};
 use crate::model::{
-    Attachment, Audience, Author, Commission, CommissionState, ConsultScope, Consultation,
-    ConsultationState, Conversation, InputKind, Obligation, ObligationState, Original, Phase,
-    Receipts, Report, ReportState, ResultPart, ReturnAddress, Surface, TakenOff, TaskEnd, Turn,
-    TurnKind, TurnResult, TurnState, Visibility, Wait, WaitBy, WakeClass, WakeOn, short_time,
+    Attachment, AttemptState, AttemptVia, Audience, Author, Commission, CommissionState,
+    ConsultScope, Consultation, ConsultationState, Conversation, InputKind, Obligation,
+    ObligationState, Original, Phase, Receipts, Report, ReportState, ResultPart, ReturnAddress,
+    Surface, TakenOff, TaskEnd, Turn, TurnKind, TurnResult, TurnState, Visibility, Wait, WaitBy,
+    WakeClass, WakeOn, short_time,
 };
 
 /// The longest a check is put off.
@@ -530,22 +531,22 @@ impl Core {
 
     /// What the person took off their list since this conversation's last
     /// turn, for the turn that starts now. A turn that never did its work, or
-    /// whose end is not known, told nothing.
+    /// whose end is not known, told nothing; one that was cut told it only if
+    /// its harness had read the message that carries it ([`Core::heard`]).
     pub(crate) fn taken_off_note(
         &mut self,
         conv: &ConversationId,
         turn: &TurnId,
     ) -> Option<String> {
         let unheard = |t: &TurnId| {
-            self.state.turns.get(t).is_some_and(|t| {
-                matches!(
-                    t.state,
-                    TurnState::Withdrawn
-                        | TurnState::Finished {
-                            result: TurnResult::RefusedBeforeWork { .. } | TurnResult::Uncertain,
-                            ..
-                        }
-                )
+            self.state.turns.get(t).is_some_and(|t| match &t.state {
+                TurnState::Withdrawn => true,
+                TurnState::Finished { result, .. } => match result {
+                    TurnResult::RefusedBeforeWork { .. } | TurnResult::Uncertain => true,
+                    TurnResult::Interrupted { .. } => !self.heard(t),
+                    TurnResult::Completed { .. } => false,
+                },
+                _ => false,
             })
         };
         let mut news: Vec<Consultation> = self
@@ -577,6 +578,19 @@ impl Core {
             "\n[core: the person took off their list, as done: {}. It is closed. They said nothing else of it: check what you need before you rely on it.]",
             named.join("; ")
         ))
+    }
+
+    /// Whether a turn's harness is known to have read its last message, the one
+    /// that carries what the core adds. A continuation has no message, so
+    /// nothing proves it.
+    fn heard(&self, turn: &Turn) -> bool {
+        let given = self.attempts_of(&turn.id);
+        let last = turn.originals.iter().rev().find_map(|o| {
+            given
+                .iter()
+                .find(|a| &a.original == o && a.via == AttemptVia::Submit)
+        });
+        last.is_some_and(|a| a.state == AttemptState::Incorporated)
     }
 
     /// Why it is blocked: what the last report says, else that its checks ran
@@ -1737,7 +1751,8 @@ impl Core {
 
     /// A request to another conversation that whoever asked may still
     /// withdraw: open, or closed here (by its own word, at its deadline, or by
-    /// a release where any answer closed it) with its executor not done.
+    /// a release where any answer closed it) with its executor not done. What
+    /// waits for the person was asked of no conversation.
     fn withdrawable(&self, cid: &ConsultationId) -> Option<Consultation> {
         let c = self.state.consultations.get(cid)?;
         let over = match self.state.originals.get(&c.request) {
@@ -1752,7 +1767,8 @@ impl Core {
                         .is_some_and(|m| m.state.closes() && m.reports.is_empty())
             }
         };
-        (c.wait().is_none() && (c.state == ConsultationState::Open || !over)).then(|| c.clone())
+        (c.wait().is_none() && !for_person(c) && (c.state == ConsultationState::Open || !over))
+            .then(|| c.clone())
     }
 
     /// Whoever asked withdraws its request. One that did not start never
@@ -1862,8 +1878,8 @@ impl Core {
 pub struct Blocked {
     /// Its id.
     pub id: ConsultationId,
-    /// The number the person names it by: it never changes nor passes to
-    /// another one. The whole id where two have the same.
+    /// The number the person names it by, from its id: it does not move when
+    /// others come or go. The whole id while two that wait have the same.
     pub number: String,
     /// What it is.
     pub what: String,

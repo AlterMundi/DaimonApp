@@ -1343,7 +1343,12 @@ impl Core {
                     self.continuity_given(sid, at);
                     block
                 });
-                let note = self.taken_off_note(&session.conversation, &turn);
+                // An older adapter would drop it: the next prepared turn says it.
+                let reads = self.link(sid).descriptor;
+                let note = reads
+                    .is_some_and(|d| d.contract.reads_notes())
+                    .then(|| self.taken_off_note(&session.conversation, &turn))
+                    .flatten();
                 ContinuationDecision::Continue {
                     turn,
                     continuity,
