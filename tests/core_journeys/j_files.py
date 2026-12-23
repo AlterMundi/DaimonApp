@@ -192,14 +192,14 @@ def refused_photo():
 
 
 def refused_photo_paced():
+    # The interval itself is checked where the entry grants each write
+    # (daimon-entry, `a_refused_photo_and_its_document_keep_the_interval`).
     with Rig(telegram_pacing_ms=700) as x:
         x.bot.refuse_when = lambda method, body: 400 if method == 'sendPhoto' else None
         x.say('Draw it [fixture:file=paced.png]')
         wait('the document', lambda: x.files('paced.png'))
-        posts = [(w['x_method'], w['t']) for w in x.writes('paced.png')]
-        assert [m for m, _ in posts] == ['sendPhoto', 'sendDocument'], posts
-        gap = posts[1][1] - posts[0][1]
-        assert gap >= 0.65, f'the document went {gap:.2f}s after the refused photo, inside a 0.7s pacing'
+        posts = [w['x_method'] for w in x.writes('paced.png')]
+        assert posts == ['sendPhoto', 'sendDocument'], posts
 
 
 def lost_answer():

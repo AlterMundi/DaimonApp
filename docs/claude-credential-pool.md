@@ -635,6 +635,12 @@ lists recent transitions by slot name. With `--verify`, `login` is
 `valid`, `missing` or `other_account`, and `plan` is the subscription
 type. The report contains no account names, paths or credential data.
 
+`loginEnd` is the slot login's own end, read from the date Claude Code keeps
+in the slot's `.credentials.json` (`claudeAiOauth.refreshTokenExpiresAt`,
+never the token): `state` (`ok`, `ending`, `ended` or `unreadable`), `endsAt`,
+`earliestEndAt` and `daysLeft` until the earliest end. A slot whose login
+ended reports `login_required`. See [Login end](#login-end).
+
 When a canonical profile exists, each slot also has `profile` (`in_sync` or
 `drift`) and, on drift, `profileDrift`: the item names that differ, such as
 `settings.json`, `plugins/cache/<market>/<plugin>`, or `extra:<name>` for an
@@ -718,6 +724,90 @@ To retire a plan, set `drainingAt` (no new sessions) and later `expiresAt`
 (no further turns) on its entry. With failover on, its pinned sessions then
 move at their next turn. Do not delete a slot directory while sessions are
 pinned to it.
+
+## Login end
+
+A slot's login lasts 30 days from the sign-in. Access refreshes (every few
+hours, by Claude Code itself or `refresh-idle`) do not move that date; only a
+person signing in again does. Claude Code 2.1.354 states it as a window, for
+example "this sign-in ends between 2026-12-30 and 2027-01-02 ... Renewing it
+does not move those dates", where the later date is the stored
+`refreshTokenExpiresAt`; the pool counts from the earlier one, three days
+before it.
+
+**Incident.** Five days before a slot's earliest end the pool opens one
+incident for that slot (key `pool-login-<slot>`, tier `login`): a breaker
+alert record that the existing drain on the `refresh-idle` timer forwards as
+a `daimon-alerts/v1` incident with phase `claude-pool-login`, `problem_code:
+authentication_failed` (a human-action code: the paired human is told, since
+only a person can sign in) and `operation_id` `claude-pool__pool-login-<slot>`.
+Its summary names the slot, both dates and the days left; its action says
+what the person does ([Login renewal](#login-renewal)).
+
+- Revision 1 opens it (`warning`); passing the earliest end raises the same
+  incident once as revision 2 (`error`); revision 3 resolves it. Every
+  opening is its own incident: its id comes from the opening's durable record
+  number, so two openings in the same second never share an id.
+- It resolves when the slot's end date moves (a person signed in again), when
+  the slot leaves the pool (`expiresAt`) no later than the earliest end, or
+  when the slot is removed from the pool file. A slot that is still in the
+  pool at its earliest end is warned, even if it leaves before the later date.
+- An unreadable date (missing, malformed, or not a finite positive number)
+  opens its own incident (the date "cannot be read", never fine), for that
+  slot only. An unreadable reading never resolves an open incident of a slot
+  that stays, so a file caught mid-write cannot close and reopen it; a slot
+  that leaves the pool lets it go.
+- If Alerts refuses a record itself (`invalid_request`, a revision or
+  provenance conflict, a resolved incident), the drain journals
+  `alert_rejected` with the record id, tier and code and goes on with the
+  next records; only an unreachable or unauthorized Alerts stops the drain
+  for a retry.
+- Deterministic: no model call and no Claude Code run; the check reads one
+  date per slot on every drain and every `breaker-alerts` read.
+
+**What a conversation sees when its slot's login ends.** The last access
+token still works for up to eight hours. After that:
+
+- A seat-proxied session (bodies outside the pool host, pool-host consoles
+  through the proxy) moves to another slot at its next request: the proxy
+  skips a slot whose access token expires within a minute, and a provider 401
+  sends the same request once to the next slot. The conversation goes on.
+- A Claude Code process running directly in the slot's directory fails its
+  next request: Claude Code says "this login reached its time limit and
+  cannot be renewed. Run `claude auth login` to sign in again". The
+  transcript stays in the slot; after a renewal in place, or a move to another
+  slot, the same session resumes.
+- `refresh-idle` reports the slot `still_expiring` and exits 1 on every run.
+
+## Login renewal
+
+A slot whose login ends needs its account owner to sign in again; the person
+only signs in and returns the one-time code through a secure drop, as in
+[Adding a plan](#adding-a-plan). The supported operator procedure for an
+enrolled slot, which must never change the login of a directory that is
+serving, is a separate change. Until it lands, renew a slot only after it has
+been drained with its own `drainingAt` and `expiresAt` and every consumer of
+it has positively finished. Then, in that slot's own directory:
+
+1. Log in once, exactly as step 2 of [Adding a plan](#adding-a-plan).
+2. Check the login without printing it:
+   `CLAUDE_CONFIG_DIR="$slot_config" claude auth status >/dev/null && echo logged-in`.
+   Do **not** run `enroll`: the slot is already enrolled, and `enroll`
+   refuses an enrolled directory (`already_enrolled`).
+3. Run `report --verify` and require that slot's entry to show
+   `"login":"valid"` (same first-party account as enrolled) and a later
+   `loginEnd`. Only then put its lifetimes back. Any other `login` value
+   (`missing`, `other_account`) leaves the slot drained.
+
+**`claude setup-token` is not a drop-in for pool slots.** It creates a
+long-lived token (documented as one year) for the same subscription, with no
+per-use billing, but it is used through `CLAUDE_CODE_OAUTH_TOKEN`, not stored
+in the slot's `.credentials.json`, which the seat proxy, `refresh-idle`,
+`report --verify` and this login check read. Claude Code also limits such a
+token to `user:inference` ("env-var and setup-token sessions default to
+user:inference only"), so anything that needs the profile, sessions or MCP
+scopes of a full login does not work with it, and the variable does not reach
+background sessions. Adopting it would be a separate pool change.
 
 ## Seat proxy for bodies outside the pool host
 

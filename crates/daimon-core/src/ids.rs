@@ -86,6 +86,29 @@ ident!(
     RequestId
 );
 
+/// A value of the core's listened clock, in milliseconds: it only grows, and
+/// only while the host listens to its workers ([`Core::host_listened`]). What
+/// judges a worker by its time (its silence, a turn's limit, the grace of a
+/// stop) is the difference of two of them; it is not a date.
+///
+/// [`Core::host_listened`]: crate::Core::host_listened
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(transparent)]
+pub struct Listened(pub u64);
+
 /// Milliseconds since the Unix epoch.
 #[derive(
     Debug,
