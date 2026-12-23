@@ -366,7 +366,7 @@ def old_texts(db, human, chat):
 
 def core_texts(path, human, chat):
     """The same, as the database of a conversation of the new core keeps it."""
-    theirs, ours = {}, {}
+    theirs, ours, parts = {}, {}, {}
     with contextlib.closing(sqlite3.connect(f'{pathlib.Path(path).resolve().as_uri()}?mode=ro', uri=True, timeout=5)) as db:
         for kind, body in db.execute("SELECT kind, body FROM docs WHERE kind IN ('original', 'delivery')"):
             doc = json.loads(body)
@@ -384,8 +384,10 @@ def core_texts(path, human, chat):
                 raw = (doc.get('envelope') or {}).get('raw')
                 out[int(message)] = said(raw if isinstance(raw, dict) else {}, topic)._replace(text=doc['text'])
             else:
-                out[int(message)] = Said(topic or 1, doc['text'], True, None)
-    return theirs, ours
+                parts.setdefault(int(message), []).append((doc.get('created_at') or 0, doc.get('part') or 0, doc['text']))
+                out[int(message)] = Said(topic or 1, '', True, None)
+    # One message may hold several texts (the progress of a turn): all count.
+    return theirs, {n: m._replace(text='\n'.join(t for *_, t in sorted(parts[n]))) for n, m in ours.items()}
 
 
 def numbered(line, bare=False):
