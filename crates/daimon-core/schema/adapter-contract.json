@@ -163,7 +163,7 @@
           "type": "object"
         },
         {
-          "description": "Whether the harness's own subagents get the project this turn was\ngiven (1.16, #1914). Said once per turn that has one; never said: it\nis not known that they do.",
+          "description": "Whether the harness's own subagents get the project this turn was\ngiven (1.18, #1914). Said once per turn that has one; never said: it\nis not known that they do.",
           "properties": {
             "event": {
               "const": "project_given",
@@ -1107,7 +1107,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The project this work is for (1.16, #1914)."
+              "description": "The project this work is for (1.18, #1914)."
             },
             "turn": {
               "$ref": "#/$defs/TurnId",
@@ -1331,7 +1331,7 @@
               "type": "string"
             },
             "project": {
-              "description": "The project it is about, by id or alias (1.16, #1914). Never\nguessed: absent, none is named.",
+              "description": "The project it is about, by id or alias (1.18, #1914). Never\nguessed: absent, none is named.",
               "type": [
                 "string",
                 "null"
@@ -1364,7 +1364,7 @@
           "type": "object"
         },
         {
-          "description": "The project this conversation works for (1.16, #1914): read it with\nthe projects there are, set it or clear it. It holds from the next\nturn on.",
+          "description": "The project this conversation works for (1.18, #1914): read it with\nthe projects there are, set it or clear it. It holds from the next\nturn on.",
           "properties": {
             "clear": {
               "description": "Work for none.",
@@ -1421,7 +1421,7 @@
               "type": "string"
             },
             "project": {
-              "description": "The project it works for, by id or alias (1.16, #1914). Absent:\nthe conversation's own, if it has one.",
+              "description": "The project it works for, by id or alias (1.18, #1914). Absent:\nthe conversation's own, if it has one.",
               "type": [
                 "string",
                 "null"
@@ -1623,7 +1623,7 @@
           "type": "object"
         },
         {
-          "description": "Refused: the project it names is not one of the owner's list (1.16,\n#1914). Nothing was done.",
+          "description": "Refused: the project it names is not one of the owner's list (1.18,\n#1914). Nothing was done.",
           "properties": {
             "known": {
               "description": "The projects there are.",
@@ -2046,7 +2046,7 @@
       "type": "object"
     },
     "ProjectContext": {
-      "description": "The project a turn works for (1.16, #1914), as the core read it from the\nproject's own repository. Context for the work, attributed to its project\nand placed under the standing identity: it changes neither the identity,\nnor permissions, destination or policy, whatever its text says.",
+      "description": "The project a turn works for (1.18, #1914), as the core read it from the\nproject's own repository. Context for the work, attributed to its project\nand placed under the standing identity: it changes neither the identity,\nnor permissions, destination or policy, whatever its text says.",
       "properties": {
         "brief": {
           "description": "What the harness's own subagents are given, by the harness's own\nmechanism; the adapter answers whether it can\n([`AdapterEvent::ProjectGiven`]).",
@@ -2307,7 +2307,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The project this turn works for (1.16, #1914). Absent: none was\nnamed."
+              "description": "The project this turn works for (1.18, #1914). Absent: none was\nnamed."
             },
             "turn": {
               "$ref": "#/$defs/TurnId",
@@ -2714,6 +2714,10 @@
         "task": {
           "description": "The task, as it was described among the pending ones.",
           "type": "string"
+        },
+        "untold": {
+          "description": "The harness told nobody and will not (1.16): the subagent that started\nit was gone. The core does not wait for the harness to tell it.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -2798,6 +2802,13 @@
         "author": {
           "description": "Author label for the prompt.",
           "type": "string"
+        },
+        "forwarded": {
+          "description": "Who wrote what that person only forwarded, and when (1.15): quoted\ntext and files, not theirs. Absent: they wrote it.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "kind": {
           "$ref": "#/$defs/InputKind",

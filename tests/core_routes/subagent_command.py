@@ -5,9 +5,10 @@ which says it as Claude Code 2.1.354 does.
 
 B1. It ended before its subagent: one turn, the subagent's end.
 B2. Its subagent ended first and waits for it: the turns are the subagent's,
-    and a goal that waits is not woken in between.
+    and a goal that waits is not woken in between. The person gets the report
+    of each of its two ends (#1961).
 B3. Its subagent failed before it ended, so nobody was told: the conversation
-    is, once, by a short name.
+    is, once, by a short name, and without the wait for Claude to say it.
 B4. A command of the conversation itself: its own turn, and no other.
 B5. A Stop ends the subagent that waits and its command, and says so once.
 
@@ -28,7 +29,8 @@ def notices(x):
 
 
 def ends(route, work, turns, told):
-    with Topic(route, core={'wait_background_grace_ms': GRACE}) as x:
+    # By default it waits ten minutes: too long for what is told at once.
+    with Topic(route, core={} if told else {'wait_background_grace_ms': GRACE}) as x:
         x.say(f'Go [fixture:{work},wake=turn,wake_text={REPORT}]')
         wait('the answer', lambda: x.texts('Go'))
         wait('the end of the work', lambda: x.own_turns().count('began') == turns, 20)
@@ -37,6 +39,7 @@ def ends(route, work, turns, told):
         time.sleep(GRACE / 1000 + 4)
         assert x.own_turns().count('began') == turns, x.own_turns()
         assert len(notices(x)) == told, notices(x)
+        assert len(x.texts(REPORT)) == turns and not x.observe()['conversations'][0]['kept_texts'], 'a report was kept'
         for text in notices(x):
             assert '«set -e… (local_bash)»' in text and 'exit code 0' in text and 'make all' not in text, text
 

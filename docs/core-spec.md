@@ -934,7 +934,7 @@ or the adapter's configuration, never from the harness's ambient environment
 | Operation | Required | Meaning |
 |---|---|---|
 | `open(conversation, workspace, identity, seed?)` | yes | Create or resume the native session in that workspace; `config.outputs` (1.9) is a directory of this session alone for copies of the files its turns made; standing-identity readback (or attestation where no readback exists) is a precondition, once per session revision and not per turn; from 1.9 the configuration may carry the owner's `standing_identity` text, given to the harness while the adapter attests the name (#1605); a module (Matrix) is never a per-turn precondition, and only a body with no verified binding yet waits for its first check (F11); return `native_session` |
-| `submit(turn, originals[])` | yes | Each original names its author and, from 1.8, its `place`: equal names mean the same destination and readers; from 1.10, the `surface` where a person wrote it; from 1.13, an optional `continuity` block given before the inputs after the harness compacted its context (*Continuity after compaction* below, #1802). Two-phase: adapter sends `prepare`, Gateway records exposure, replies `commit`; only then the prompt goes to the model |
+| `submit(turn, originals[])` | yes | Each original names its author and, from 1.8, its `place`: equal names mean the same destination and readers; from 1.10, the `surface` where a person wrote it; from 1.15, who wrote what a person only forwarded, and when (`forwarded`), which the harness is told as quoted data; from 1.13, an optional `continuity` block given before the inputs after the harness compacted its context (*Continuity after compaction* below, #1802). Two-phase: adapter sends `prepare`, Gateway records exposure, replies `commit`; only then the prompt goes to the model |
 | `steer(attempt, original)` | if `steer` | Deliver into the running turn under a stable attempt id; answer `declined` (proven not sent; it stays queued), `incorporated`, or nothing (exposed, unconfirmed: never re-queued automatically, reconciled like `uncertain`) |
 | `interrupt(turn)` | yes, natively or by a proven equivalent | Stop that turn at the next safe boundary; never affects other sessions. An adapter without native interrupt proves another effective way to stop **that** turn (for example ending its worker and writing `interrupted`) in its conformance profile before it serves any conversation that promises C8 |
 | `goal_sync(goal)` | if `native_goal` | Mirror the core goal (with its revision) into the native goal; enforce a pause the harness lacks by suppressing native continuation; a continuation carrying an older revision is dropped |
@@ -1034,7 +1034,7 @@ lost:
   worker, when the revision changes and after a compaction; otherwise a short
   reference to the revision and `goal_get`.
 
-### The project of the work (contract 1.16, #1914)
+### The project of the work (contract 1.18, #1914)
 
 A turn can be for a project (ADR 0012): the one its request or commission
 names, else its conversation's current one. A batch never mixes two, and a

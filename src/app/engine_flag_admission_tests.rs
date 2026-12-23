@@ -2385,3 +2385,58 @@ async fn a_handed_over_message_of_someone_not_allowed_creates_no_session() {
         assert!(sessions_of(&db, C).is_empty());
     }
 }
+
+/// What Telegram gave of a person's `/stop` or typed Stop, written by them or
+/// only forwarded, as the poller reads it.
+fn polled(update: i64, text: &str, forwarded: bool) -> crate::telegram::Update {
+    let mut raw = tg_update(A, update, text);
+    if forwarded {
+        raw["message"]["forward_origin"] =
+            json!({"type": "hidden_user", "date": 1, "sender_user_name": "Somebody"});
+    }
+    crate::telegram::Update::from_poll(raw).unwrap()
+}
+
+/// A forwarded "/stop" is quoted text: it neither aborts a move that began
+/// nor goes ahead of what waits, as the person's own does.
+#[tokio::test]
+async fn a_forwarded_stop_never_aborts_a_move_nor_passes_what_waits() {
+    for text in ["/stop", "/interrupt", "Detente"] {
+        assert!(text.starts_with('/') || crate::stop_phrase::is_stop_order(text));
+        let (app, _db, _dir, mut driver) = flagged_app();
+        let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
+        for update in [
+            polled(1, "earlier", false),
+            polled(2, text, true),
+            polled(3, "/goal clear", true),
+        ] {
+            assert!(!telegram_ingress::stops(&app, &update));
+            Box::pin(telegram_ingress::run_journaled_update(&app, update)).await;
+        }
+        let begun = driver.handover(&key(A)).unwrap().map(|h| h.id);
+        assert_eq!(begun, Some(h.id), "{text} forwarded keeps the move");
+        let taken = given(&driver, A);
+        let shape: Vec<_> = taken
+            .iter()
+            .map(|e| (e.dedup.as_str(), e.kind, e.payload.get("x_control")))
+            .collect();
+        let human = IngressKind::Human;
+        assert_eq!(
+            shape,
+            [
+                ("tg:1", human, None),
+                ("tg:2", human, None),
+                ("tg:3", human, None)
+            ]
+        );
+        assert!(taken[1].payload["forwarded_origin"].is_object());
+
+        // The same text written by the person is their Stop.
+        let (app, _db, _dir, mut driver) = flagged_app();
+        driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
+        let own = polled(4, text, false);
+        assert_eq!(telegram_ingress::stops(&app, &own), text.starts_with('/'));
+        Box::pin(telegram_ingress::run_journaled_update(&app, own)).await;
+        assert!(driver.handover(&key(A)).unwrap().is_none(), "{text}");
+    }
+}

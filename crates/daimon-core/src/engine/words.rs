@@ -10,8 +10,8 @@ use super::turns::{authorized, surface_texts};
 use crate::contract::SteerAck;
 use crate::ids::{AttemptId, OriginalId, SessionId, TurnId};
 use crate::model::{
-    AttemptState, Audience, Delivery, DeliveryKind, Original, Phase, ResultPart, ReturnAddress,
-    Surface, Turn, TurnState,
+    AttemptState, AttemptVia, Audience, Delivery, DeliveryKind, Original, Phase, ProgressText,
+    ResultPart, ReturnAddress, Surface, Turn, TurnState,
 };
 use crate::provenance::{Born, Provenance};
 
@@ -73,12 +73,18 @@ impl Core {
 
     /// What this turn already told these originals, in words or by a notice
     /// (`words`: in words only).
-    fn told(&self, turn: &TurnId, original: &OriginalId, words: bool) -> bool {
+    pub(crate) fn told(&self, turn: &TurnId, original: &OriginalId, words: bool) -> bool {
         self.state.deliveries.values().any(|d| {
             d.turn.as_ref() == Some(turn)
                 && d.covers.contains(original)
                 && (d.said.is_some() || (!words && d.kind == DeliveryKind::Notice))
         })
+    }
+
+    /// Whether this original was sent while the turn ran.
+    pub(crate) fn steered(&self, turn: &TurnId, original: &OriginalId) -> bool {
+        (self.state.attempts.values())
+            .any(|a| &a.turn == turn && &a.original == original && a.via == AttemptVia::Steer)
     }
 
     /// The running turn of this attempt, in this session.
@@ -267,6 +273,13 @@ impl Core {
             if let Some(o) = first.and_then(|o| self.state.originals.get(o)) {
                 to.message.clone_from(&o.return_address.message);
             }
+            // What answers a message sent during the turn is a message of its
+            // own; any other text stands in the turn's progress message
+            // (#1931).
+            let progress = (self.config.progress_message
+                && to.surface == Surface::Telegram
+                && !first.is_some_and(|o| self.steered(tid, o)))
+            .then_some(ProgressText::Stands);
             let texts = surface_texts(to.surface, &text);
             if texts.iter().all(|t| t.trim().is_empty()) {
                 continue;
@@ -276,7 +289,7 @@ impl Core {
                 audience: &audience,
                 covers: &covers,
             };
-            self.deliver_message(&by, &to, number, texts);
+            self.deliver_message(&by, &to, number, texts, progress.as_ref());
         }
         // It is no draft any more.
         if let Some(mut t) = self.state.turns.get(tid).cloned() {

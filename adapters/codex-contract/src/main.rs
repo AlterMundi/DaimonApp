@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
     Args, Backend, BackgroundTask, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc,
-    Runs, Server, SteerAnswer, Transport, bridge,
+    Runs, Server, SteerAnswer, Transport, UsageWindow, bridge,
 };
 use daimon_core::contract::{
     BackgroundSupport, Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal,
@@ -523,6 +523,7 @@ impl Codex {
             status: p["turn"]["status"].as_str().map(String::from),
             exit_code: None,
             path: s.path.clone(),
+            untold: false,
         };
         Some(Native::TaskEnded {
             ended,
@@ -783,6 +784,21 @@ impl Codex {
                 }
             }
             "thread/tokenUsage/updated" => self.steps += 1,
+            "account/rateLimits/updated" => {
+                let limits = &p["rateLimits"];
+                // Others are of one model or of what the plan does not cover.
+                if limits["limitId"].as_str().is_none_or(|id| id == "codex") {
+                    let window = |w: &Value| {
+                        UsageWindow::now(
+                            w["windowDurationMins"].as_u64(),
+                            w["usedPercent"].as_f64(),
+                            w["resetsAt"].as_u64(),
+                        )
+                    };
+                    let told = [&limits["primary"], &limits["secondary"]];
+                    out.push(Native::Usage(told.into_iter().filter_map(window).collect()));
+                }
+            }
             // The older notice of a compaction (a second notice of the same
             // one only marks the session again).
             "thread/compacted" => out.push(Native::Compacted),

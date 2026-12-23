@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::control::ResumeEnd;
+use super::control::{ResumeEnd, delivery_state, settle_progress};
 use super::door::{Stage, To};
 use super::{Core, Effect, conformance_key};
 use crate::contract::{
@@ -1679,12 +1679,20 @@ impl Core {
             .cloned()
             .collect();
         for mut d in sending {
-            d.state = self.uncertain_attempt();
+            // An edit is made again; anything else may have arrived.
+            let edits = matches!(d.state, DeliveryState::Sending { edits: Some(_), .. });
+            let next = if edits {
+                DeliveryState::Pending
+            } else {
+                self.uncertain_attempt()
+            };
+            let was = std::mem::replace(&mut d.state, next);
+            settle_progress(&mut d, was, self.now);
             let id = d.id.clone();
             self.put_delivery(d.clone());
             self.emit(EventKind::Delivery {
                 delivery: id,
-                state: "uncertain".into(),
+                state: delivery_state(&d.state).into(),
                 by: None,
                 reason: None,
             });
@@ -1929,7 +1937,8 @@ fn result_name(r: &TurnResult) -> &'static str {
 
 /// A time as the people of the tribe read it (Argentina, UTC-3, as the old
 /// engine's `limits.rs`): `15:40 on 2026-12-16 (UTC-3)`.
-fn people_time(t: Timestamp) -> String {
+#[must_use]
+pub fn people_time(t: Timestamp) -> String {
     let minutes = (t.0 / 60_000).saturating_sub(3 * 60);
     // The civil date of a day count (H. Hinnant's algorithm).
     let z = minutes / 1_440 + 719_468;

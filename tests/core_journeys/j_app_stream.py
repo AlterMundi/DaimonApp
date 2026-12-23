@@ -69,6 +69,8 @@ S19. a topic on a copy of another one's directory, first without the stream:
      operator starts it from here.
 S20. the topic's session belongs to someone else: /v1/health says whom, and
      the owner is not changed.
+S21. what the stream shows is never taken as input, by either engine: not
+     when the app reads it, nor when the entry or the Gateway starts on it.
 
 usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>
 (daimon-engine-flag is taken from beside daimon-entry)
@@ -751,6 +753,27 @@ def lost_record():
         assert not [e for e in before if 'Antes' in (e['text'] or '')], kinds(before)
 
 
+def never_input():
+    with Gateway() as g, rig(g) as x:
+        x.say('Show it there too [fixture:reply=Shown in both]')
+        wait('the answer in the stream', lambda: any(
+            (e['doc'] or {}).get('phase') == 'answered' for e in g.mine()))
+        shown = g.mine()
+        assert {'original', 'reply'} <= {e['kind'] for e in shown}, kinds(shown)
+        x.restart()
+        g.j.start()
+        g.j.wait_control_socket(g.j.socket)
+        time.sleep(5)
+        assert g.mine() == shown, kinds(g.mine())
+        took = [i['dedup'] for i in x.flag('journal', x.key)]
+        read = [o['text'] for o in x.observe()['originals']]
+        assert (len(took), len(read), len(x.observe()['turns'])) == (1, 1, 1), (took, read)
+        assert len(x.texts('Shown in both')) == 1, 'published again'
+        g.j.stop()
+        with closing(sqlite3.connect(g.db)) as db:
+            assert Gateway.counts(db) == g.sources, (Gateway.counts(db), g.sources)
+
+
 if __name__ == '__main__':
     assert OLD, 'usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>'
     run([("S1 a moved topic's message and answer reach the Mini App", answered),
@@ -772,4 +795,5 @@ if __name__ == '__main__':
          ('S17 the record lost or not valid: refused and told, an operator goes on from the last row', lost_record),
          ('S18 answered while the start was not written, then a restart: it reaches the app', point_across_a_restart),
          ("S19 another topic's start in a copied directory: refused and told, nothing of before", another_topics),
-         ("S20 a session of another owner: nothing written, said in health, its owner kept", another_owner)])
+         ("S20 a session of another owner: nothing written, said in health, its owner kept", another_owner),
+         ('S21 what the app shows is never taken as input, by either engine', never_input)])

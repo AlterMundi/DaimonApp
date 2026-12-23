@@ -121,6 +121,16 @@ def take(broker, pool, *, native, home, workspace, started, idle, human, busy=Fa
             "transcript": str(path) if path.is_file() else None}
 
 
+def windows(broker, pool, answer):
+    """What the provider last said of the seat's windows, for a person to read:
+    nothing of it changes which seat a session gets."""
+    try:
+        return broker.config_status(pool, answer["directory"]).get("windows", {}) if "directory" in answer else {}
+    except Exception as error:  # noqa: BLE001
+        print(f"account pool usage: {type(error).__name__}", file=sys.stderr)
+        return {}
+
+
 def main():
     broker = load(sys.argv[1])
     pool = broker.load_pool(sys.argv[2])
@@ -130,7 +140,7 @@ def main():
         broker.record_usage(pool, None, request["windows"], directory=request["directory"])
     recorded = [out["account"] for out in request["out"] if exclude(broker, pool, **out)]
     taken = take(broker, pool, **request["take"]) if request["take"] else {}
-    print(json.dumps({**taken, "recorded": recorded}))
+    print(json.dumps({**taken, "windows": windows(broker, pool, taken), "recorded": recorded}))
 
 
 try:
