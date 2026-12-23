@@ -1960,3 +1960,81 @@ async fn the_hold_reports_stopped_only_once_bridge_work_drained() {
     assert!(workflows::deliver(&app, selected).await.is_err());
     assert_eq!(journaled(), 1);
 }
+
+/// #1917: a topic the new engine owns and this engine never served.
+const C: SessionKey = SessionKey {
+    chat_id: 100,
+    thread_id: 9,
+};
+
+fn from_sender(k: SessionKey, update: i64, sender: i64, bot: bool) -> crate::telegram::Update {
+    let mut value = tg_update(k, update, "hello");
+    value["message"]["from"]["id"] = json!(sender);
+    value["message"]["from"]["is_bot"] = json!(bot);
+    serde_json::from_value(value).unwrap()
+}
+
+/// Sessions of `k`, as (creator, native thread, fresh start forced).
+fn sessions_of(db: &NamedTempFile, k: SessionKey) -> Vec<(i64, Option<String>, bool)> {
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    let mut q = conn
+        .prepare(
+            "SELECT creator_user_id,codex_thread_id,force_fresh_thread FROM sessions
+             WHERE chat_id=?1 AND thread_id=?2",
+        )
+        .unwrap();
+    q.query_map([k.chat_id, k.thread_id], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_handed_over_message_creates_its_topics_session_once_bound_to_its_sender() {
+    let (mut app, db, dir, mut driver) = flagged_app();
+    let (api, calls) = telegram_stub().await;
+    Arc::get_mut(&mut app.shared).unwrap().telegram = TelegramClient::new("test-token".into(), api);
+    app.shared
+        .store
+        .upsert_user(101, UserRole::User, true)
+        .unwrap();
+    driver.assign(&key(C), Engine::New, now()).unwrap();
+    assert!(sessions_of(&db, C).is_empty());
+    // The first allowed sender is bound; a later one changes nothing.
+    for (update, sender) in [(1, 101), (2, 101), (3, 100)] {
+        let update = from_sender(C, update, sender, false);
+        Box::pin(telegram_ingress::run_journaled_update(&app, update)).await;
+        assert_eq!(sessions_of(&db, C), [(101, None, true)]);
+    }
+    // The new engine alone serves it: every message waits in its journal, and
+    // here there is no worker, no turn and no Telegram call.
+    let journaled: Vec<String> = flag_db(&dir)
+        .prepare("SELECT dedup FROM journal WHERE taken_by IS NULL ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(journaled, ["tg:1", "tg:2", "tg:3"]);
+    assert!(app.shared.engine_flag.foreign(C).unwrap());
+    assert!(app.workers.lock().await.is_empty());
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_handed_over_message_of_someone_not_allowed_creates_no_session() {
+    let (app, db, _dir, mut driver) = flagged_app();
+    app.shared
+        .store
+        .upsert_user(102, UserRole::User, false)
+        .unwrap();
+    driver.assign(&key(C), Engine::New, now()).unwrap();
+    // Unknown, known but not allowed, and a bot with an allowed id.
+    for (update, sender, bot) in [(1, 999, false), (2, 102, false), (3, 100, true)] {
+        let update = from_sender(C, update, sender, bot);
+        Box::pin(telegram_ingress::run_journaled_update(&app, update)).await;
+        assert!(sessions_of(&db, C).is_empty());
+    }
+}
