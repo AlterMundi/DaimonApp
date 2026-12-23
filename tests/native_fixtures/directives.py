@@ -29,7 +29,9 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # wake_late is how long it is silent before its first word;
         # with wake_unsaid Claude does not say that it runs then;
         # wake_anon names no tool, wake_text is what it says.
-        # deaf: the harness never hears an interrupt; approval: Codex asks to
+        # wake=turn: the end of such work opens a turn in Codex too, which does
+        # so for no command (its own runner of goals opens such turns).
+        # deaf: the harness never hears an interrupt, nor do its own turns; approval: Codex asks to
         # run a command, and approval.json keeps the answer.
         'deaf', 'approval',
         'long_tool', 'background', 'wake_slow', 'wake_late', 'wake_unsaid', 'end_first', 'wake', 'wake_anon', 'wake_text',
@@ -90,6 +92,12 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
 # What the Gateway gives after a compaction quotes earlier messages, their
 # directives with them: a model does not act on a quote (#1802).
 RECORD = re.compile(r'\[Gateway record after a compaction of your context\].*?\[end of the Gateway record\]', re.S)
+
+
+def mark(state, what):
+    """What a turn that nobody gave did, for the checks (`own-turns`)."""
+    with open(pathlib.Path(state) / 'own-turns', 'a') as f:
+        f.write(what + '\n')
 
 
 def parse(text):

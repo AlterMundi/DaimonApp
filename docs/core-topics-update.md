@@ -107,7 +107,7 @@ Neither release sees to a file that is missing for both.
 
 ## What rest is
 
-The adapter declares it, when the core asks (`close_at_rest`, contract 1.15): between turns of the core, never during
+The adapter declares it, when the core asks (`close_at_rest`, contract 1.16): between turns of the core, never during
 one. No answer in 30 s, or an adapter that cannot tell, is not rest. It is asked again when a turn or
 work in the background ends, and every 10 s.
 

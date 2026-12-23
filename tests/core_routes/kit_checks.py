@@ -374,7 +374,9 @@ def own(standing):
         standing = standing[:-len(SHORT_FIRST)].rstrip('\n')
     words, rule = standing.rsplit('\n\n', 1)
     assert rule.endswith('<daimon-file>PATH</daimon-file>'), standing
-    # The block of this body the entry's base context brings (kit context.rs).
+    # The block of this body the entry's base context brings (kit context.rs),
+    # and what every conversation does with its commissions (role.rs).
+    words = words.split('\n\n## Commissions: ', 1)[0]
     return words.split('\n\n# This body\n', 1)[0]
 
 
@@ -1985,7 +1987,7 @@ def k98():
 
 
 def k100():
-    """Contract 1.15: what Codex runs is asked of Codex at that moment."""
+    """Contract 1.16: what Codex runs is asked of Codex at that moment."""
     def asked(w):
         w.send({'op': 'close_at_rest'})
         return (w.wait('close', 15) or {}).get('answer')

@@ -15,3 +15,4 @@ marked superseded.
 | [0008](0008-engine-flag-and-handover-journal.md) | One engine flag, one ingress journal, one conditional write (M4) | accepted |
 | [0009](0009-production-adapters.md) | Production adapters share a kit; native fixture harnesses stand in for harnesses | accepted |
 | [0010](0010-goal-waiting.md) | A goal waits as a state; deterministic events wake it | proposed |
+| [0011](0011-commissions.md) | Work handed over is a commission: one record until it is closed | proposed |

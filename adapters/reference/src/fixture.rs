@@ -21,6 +21,11 @@
 //! | `goal=OBJECTIVE` | set the session goal through the controller |
 //! | `goal_consult=CONV` | with `goal=`: the goal's first continuation consults CONV (#1778) |
 //! | `goal_clear` | clear it |
+//! | `worker=LABEL\|PATH` | register external work whose end is the file PATH; `{FILE}` in the label is a `script=` directive, which the message of its end carries |
+//! | `report=STATE` / `report=STATE:TEXT` | report the commission the input names as still open, or else the one the turn serves |
+//! | `wait_files=PATH\|PATH` | wait for all those files (`goal_wait`) |
+//! | `script=FILE` | the directives (and text) in FILE, read when the input comes |
+//! | `consulted_script=FILE` | the consulted side follows the script FILE |
 //! | `create_topic=NAME` | ask the core to create a topic named NAME (#1778) |
 //! | `hook_delay=MS` | the stop hook asks to continue only after MS |
 //! | `background=MS` | the turn leaves work in the background for MS |
@@ -56,12 +61,12 @@ use std::time::{Duration, Instant};
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, CloseAnswer, ContinuationDecision, ControllerOp,
     ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn, Request,
-    SteerAck, TurnInput,
+    SteerAck, TurnInput, WaitCondition,
 };
 use daimon_core::ids::{AttemptId, ConversationId, HumanId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    Audience, ConsultScope, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend, TurnFile,
-    TurnResult, Visibility,
+    Audience, ConsultScope, GoalStatus, InterruptCause, RefusalReason, ReportState, ResultPart,
+    Spend, TurnFile, TurnResult, Visibility,
 };
 use serde::{Deserialize, Serialize};
 
@@ -87,6 +92,10 @@ struct Directives {
     goal: Option<String>,
     goal_clear: bool,
     create_topic: Option<String>,
+    workers: Vec<String>,
+    report: Option<String>,
+    wait_files: Option<String>,
+    consulted_script: Option<String>,
     hook_delay_ms: Option<u64>,
     background_ms: Option<u64>,
     external: Option<String>,
@@ -107,8 +116,9 @@ struct Directives {
 }
 
 fn parse(text: &str) -> Directives {
+    let text = &scripted(text);
     let mut d = Directives::default();
-    let mut rest = text;
+    let mut rest: &str = text;
     while let Some(start) = rest.find("[fixture:") {
         let after = &rest[start + 9..];
         let Some(end) = after.find(']') else { break };
@@ -134,6 +144,10 @@ fn parse(text: &str) -> Directives {
                 "goal" => d.goal = Some(value),
                 "goal_consult" => d.goal_consult = Some(value),
                 "goal_clear" => d.goal_clear = true,
+                "worker" => d.workers.push(value),
+                "report" => d.report = Some(value),
+                "wait_files" => d.wait_files = Some(value),
+                "consulted_script" => d.consulted_script = Some(value),
                 "create_topic" => d.create_topic = Some(value),
                 "hook_delay" => d.hook_delay_ms = value.parse().ok(),
                 "background" => d.background_ms = value.parse().ok(),
@@ -160,9 +174,77 @@ fn parse(text: &str) -> Directives {
     d
 }
 
+/// The text with what its `script` directives name after it.
+fn scripted(text: &str) -> String {
+    let mut out = text.to_string();
+    for part in text.split("[fixture:script=").skip(1) {
+        if let Some((path, _)) = part.split_once(']')
+            && let Ok(script) = std::fs::read_to_string(path)
+        {
+            out.push_str(&script);
+        }
+    }
+    out
+}
+
+/// The calls a turn makes about its own external work and commissions.
+fn own_work(c: &Current) -> Vec<ControllerOp> {
+    let file = |path: &str| WaitCondition::File {
+        path: path.to_string(),
+    };
+    let mut ops: Vec<ControllerOp> = c
+        .directives
+        .workers
+        .iter()
+        .filter_map(|w| w.split_once('|'))
+        .map(|(label, path)| ControllerOp::Worker {
+            label: label.replace('{', "[fixture:script=").replace('}', "]"),
+            on: file(path),
+            check_ms: None,
+            every_ms: Some(10_000),
+        })
+        .collect();
+    if let Some(paths) = &c.directives.wait_files {
+        ops.push(ControllerOp::GoalWait {
+            reason: "files of the test".into(),
+            on: WaitCondition::All {
+                of: paths.split('|').map(file).collect(),
+            },
+            deadline_ms: None,
+            every_ms: Some(10_000),
+        });
+    }
+    if let Some(report) = &c.directives.report {
+        let (state, text) = report.split_once(':').unwrap_or((report, ""));
+        let state = match state {
+            "done" => ReportState::Done,
+            "blocked" => ReportState::Blocked,
+            "declined" => ReportState::Declined,
+            _ => ReportState::Progress,
+        };
+        ops.push(ControllerOp::Report {
+            commission: c
+                .inputs
+                .iter()
+                .find_map(|i| commission_in(&i.text))
+                .unwrap_or_default(),
+            state,
+            text: text.to_string(),
+        });
+    }
+    ops
+}
+
+/// The commission an input names as still open for this conversation.
+fn commission_in(text: &str) -> Option<String> {
+    let (before, _) = text.split_once(", which is still open")?;
+    let (_, id) = before.rsplit_once("commission ")?;
+    Some(id.to_string())
+}
+
 fn strip(text: &str) -> String {
     let mut out = String::new();
-    let mut rest = text;
+    let mut rest: &str = text;
     while let Some(start) = rest.find("[fixture:") {
         out.push_str(&rest[..start]);
         match rest[start..].find(']') {
@@ -256,7 +338,7 @@ pub struct Fixture {
     record_path: Option<PathBuf>,
     lock: Option<File>,
     current: Option<Current>,
-    /// A person's Stop waits for the answer that no turn runs (1.14).
+    /// A person's Stop waits for the answer that no turn runs (1.15).
     halted: bool,
     timers: Vec<(Instant, Timer)>,
     goal: GoalView,
@@ -797,6 +879,9 @@ impl Fixture {
             if let Some(human) = &c.directives.consulted_private {
                 let _ = write!(question, " [fixture:private={human}]");
             }
+            if let Some(script) = &c.directives.consulted_script {
+                let _ = write!(question, " [fixture:script={script}]");
+            }
             if let Some(ms) = c.directives.consulted_slow {
                 let _ = write!(question, " [fixture:slow={ms}]");
             }
@@ -832,6 +917,16 @@ impl Fixture {
                 call,
                 turn: Some(turn.clone()),
                 op: ControllerOp::GoalClear,
+            });
+        }
+        for op in own_work(&c) {
+            let call = RequestId::new(self.next("call"));
+            self.calls.insert(call.clone(), turn.clone());
+            c.waiting += 1;
+            Self::emit(&AdapterEvent::ControllerCall {
+                call,
+                turn: Some(turn.clone()),
+                op,
             });
         }
         if let Some(name) = c.directives.create_topic.clone() {
@@ -1207,6 +1302,9 @@ impl Fixture {
     fn background(tasks: &[&str]) {
         Self::emit(&AdapterEvent::Background {
             tasks: tasks.iter().map(ToString::to_string).collect(),
+            ids: Vec::new(),
+            ended: Vec::new(),
+            told: Vec::new(),
         });
     }
 
@@ -1222,7 +1320,7 @@ impl Fixture {
         }
     }
 
-    /// Answers the core (contract 1.15): this, at rest; else why it stays.
+    /// Answers the core (contract 1.16): this, at rest; else why it stays.
     fn close(&self, at_rest: CloseAnswer) {
         let answer = self.unrest().map_or(at_rest, |why| CloseAnswer::Stays {
             why: why.into(),

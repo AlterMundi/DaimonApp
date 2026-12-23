@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attachment, ConsultScope, EarlyStop, GoalStatus, InputKind, Spend, TurnResult, Visibility,
+    Attachment, ConsultScope, EarlyStop, GoalStatus, InputKind, ReportState, Spend, TurnResult,
+    Visibility,
 };
 
 /// A semantic version of the contract.
@@ -28,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 15,
+    minor: 16,
 };
 
 impl ContractVersion {
@@ -103,16 +104,48 @@ pub struct Capabilities {
     #[serde(default)]
     pub interrupt_at_rest: bool,
     /// The adapter can say whether its session is at rest, and leave then
-    /// (1.15): [`Request::CloseAtRest`]. Without it the core never takes the
+    /// (1.16): [`Request::CloseAtRest`]. Without it the core never takes the
     /// session for one at rest, and an update waits.
     #[serde(default)]
     pub close_at_rest: bool,
     /// The adapter knows everything its harness runs, also a turn that nobody
     /// gave it (work in the background woke it, a subagent goes on), stops it
-    /// and says when no turn runs (1.14, [`Request::Halt`]). Without it a
+    /// and says when no turn runs (1.15, [`Request::Halt`]). Without it a
     /// Stop answers only for the turns the core gave, and says so.
     #[serde(default)]
     pub halt: bool,
+    /// The adapter reports the harness's own background work (tasks,
+    /// subagents) and its end ([`AdapterEvent::Background`], 1.14). Absent:
+    /// it does not, and the session is told so when it registers a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<BackgroundSupport>,
+}
+
+/// What an adapter reports of the harness's own background work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BackgroundSupport {
+    /// The harness reopens its native session when a task ends, so the model
+    /// hears of it by itself. Otherwise only the core tells it.
+    pub wakes: bool,
+}
+
+/// How one task of the harness ended, as the harness said it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct TaskEnded {
+    /// The task, as it was described among the pending ones.
+    pub task: String,
+    /// Its id, as among the pending ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Its status, in the harness's word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Its exit code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Where its output is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// Returned by the adapter when it starts, versioned.
@@ -453,6 +486,33 @@ pub enum ControllerOp {
         /// Agreed visibility.
         visibility: Visibility,
     },
+    /// Register external work the session started (a CLI worker, a build, a
+    /// job): a commission to a worker of its own. Its end comes back as a
+    /// result, with a goal or without one, also after a restart.
+    Worker {
+        /// Its name, as shown.
+        label: String,
+        /// What marks its end.
+        on: WaitCondition,
+        /// When it is looked at first if it has not ended (milliseconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        check_ms: Option<u64>,
+        /// How often its mark is checked (milliseconds).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        every_ms: Option<u64>,
+    },
+    /// Say where a commission stands: one this conversation serves (whoever
+    /// asked is told), or one it asked for or started (it is settled).
+    Report {
+        /// Its id, as the core named it. Empty: the one the turn serves.
+        #[serde(default)]
+        commission: String,
+        /// Where it stands. Only `done` and `declined` close it.
+        state: ReportState,
+        /// In words: the result, what is missing, or why not.
+        #[serde(default)]
+        text: String,
+    },
     /// Create a topic on this conversation's surface, owned by this core from
     /// its first moment (#1778). No human original is needed; the result
     /// comes back to the conversation as an input.
@@ -488,6 +548,16 @@ pub enum WaitCondition {
         /// Path.
         path: String,
     },
+    /// Any of several conditions (of the ones above, not a message).
+    Any {
+        /// The conditions.
+        of: Vec<WaitCondition>,
+    },
+    /// All of several conditions, each at its own moment.
+    All {
+        /// The conditions.
+        of: Vec<WaitCondition>,
+    },
 }
 
 /// Reply to a controller call.
@@ -503,6 +573,9 @@ pub enum ControllerReply {
         /// A topic creation the call requested (#1778).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         topic: Option<crate::ids::TopicCreationId>,
+        /// What the session needs to know about it, in words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Refused, with a typed reason.
     Refused {
@@ -547,6 +620,9 @@ pub enum ControllerRefusal {
     /// longer current: the goal was replaced or cleared while the turn ran.
     /// Nothing was changed (review of #1798, round 4).
     GoalChanged,
+    /// No commission of this conversation, asked or served, has that id; or
+    /// the turn serves none, or several, and the call names none.
+    NoCommission,
 }
 
 /// How the harness answered a steer.
@@ -686,17 +762,17 @@ pub enum Request {
         /// Turn.
         turn: TurnId,
     },
-    /// Contract 1.15, where `close_at_rest` is declared, with no turn of the
+    /// Contract 1.16, where `close_at_rest` is declared, with no turn of the
     /// core's running: would the end of this worker cut anything now, a turn
     /// (also one the harness opened by itself) or work in the background?
     /// Answered by [`AdapterEvent::Close`]. One that accepts changes nothing
     /// yet, and says so at once if anything begins after all; one that cannot
     /// tell stays. Anything the core gives it afterwards ends the question.
     CloseAtRest,
-    /// Contract 1.15, to an adapter that accepted: leave now, if it is still
+    /// Contract 1.16, to an adapter that accepted: leave now, if it is still
     /// at rest. Answered by [`AdapterEvent::Close`] too.
     Leave,
-    /// Contract 1.14, where `halt` is declared: a person stopped the
+    /// Contract 1.15, where `halt` is declared: a person stopped the
     /// conversation. Stop whatever turn the harness runs, whoever opened it,
     /// and let none that it opens by itself go on, until `on` is false.
     /// Answered by [`AdapterEvent::Halted`].
@@ -743,7 +819,7 @@ pub enum Request {
     },
 }
 
-/// What an adapter asked to end at rest answers (1.15). There is no answer
+/// What an adapter asked to end at rest answers (1.16). There is no answer
 /// that asks for more time: it is at rest, or it stays because of work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -896,21 +972,24 @@ pub enum AdapterEvent {
         /// Attempt.
         attempt: AttemptId,
     },
-    /// Answer to [`Request::CloseAtRest`] and [`Request::Leave`] (1.15).
+    /// Answer to [`Request::CloseAtRest`] and [`Request::Leave`] (1.16).
     Close {
         /// Answer.
         answer: CloseAnswer,
     },
-    /// Answer to [`Request::Halt`] (1.14): with `runs`, a turn that the core
-    /// did not give was asked to stop and still runs, and another answer
-    /// follows. Without it, no turn runs: evidence of the harness now, never
-    /// an assumption. An adapter that cannot tell says so in `runs`.
+    /// Answer to [`Request::Halt`] (1.15), again each time it changes until
+    /// the halt is over: with `runs`, a turn that the core did not give, or a
+    /// subagent, is at work and was asked to stop. Without it, every kind of
+    /// work is known to be over: evidence of the harness now, never an
+    /// assumption, and only for now. An adapter that cannot tell says so in
+    /// `runs`.
     Halted {
         /// What still runs, in words for a person.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runs: Option<String>,
         /// Work without a model that goes on in the background (a command):
-        /// a Stop does not end it, and its end opens no turn.
+        /// a Stop does not end it, and a turn that its end opens is told
+        /// (`runs`) and stopped. It ends with the worker.
         #[serde(default)]
         background: Vec<String>,
     },
@@ -968,6 +1047,18 @@ pub enum AdapterEvent {
     Background {
         /// The pending tasks, as the harness describes them.
         tasks: Vec<String>,
+        /// The id of each of `tasks`, in the same order (1.14): two tasks may
+        /// be described alike. Empty where the harness gives none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ids: Vec<String>,
+        /// Those that ended since the last report, where the harness says
+        /// how (1.14).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ended: Vec<TaskEnded>,
+        /// The ids of those whose end the harness itself told the model, in a
+        /// native turn that then completed (1.14). The core tells the others.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        told: Vec<String>,
     },
     /// The harness compacted the native session's context by itself: earlier
     /// messages are now its own summary (1.13, #1802). The core gives the

@@ -1595,7 +1595,7 @@ items wait (order kept).
   provider's quota or the old engine's global Stop ended, returns `final_unconfirmed`
   with why; one whose answer the ledger does not take, not taken by a door, or not started
   after ten minutes says so once, as progress. A real answer that comes
-  later is a late session result ("A request of the new core in the old
+  later returns to the commission, which is still open ("A request of the new core in the old
   Gateway", below, has every state). A Stop withdraws the
   requester's requests (pending, taken, or refused and not read) with its
   obligations: one taken after the Stop is withdrawn from the start, and the
@@ -1606,10 +1606,10 @@ items wait (order kept).
   open, read in one snapshot of the ledger, so stopped work never starts, through live admission or
   recovery. Answers and refusals follow one keyed rule: received before (a
   lost acknowledgement), the same receipt; withdrawn, nothing; an open
-  consultation, its return (an answer only when final); otherwise one late
-  session result. A refusal is closed in the ledger against its receipt.
-  Past the consultation deadline it ends with a notice that, unless a Stop
-  withdrew it, it is still asked; the request stays. A request to a moved
+  consultation, its return, which closes it only when it says so (see
+  "Commissions and their ways out"); otherwise one late session result. A refusal is closed in the ledger against its receipt.
+  Past the consultation deadline it is checked, not ended; the request
+  stays. A request to a moved
   topic goes on through its door (#1694).
 - **The old engine's earlier half** (consultations as ledger obligations,
   `cross_engine`), never switched on:
@@ -1673,8 +1673,8 @@ decided in one ledger transaction:
 | Running | `taken` | `open` | accepted, its turn running | The old engine's own recovery decides the turn; it is never sent twice. |
 | Answered | `taken` | `open`; `returned` once a completed one is delivered | the result | Before the event is written: the recovery writes it. After: the entry delivers it under the event's id, once. A ledger that keeps refusing it: told once that the answer is kept. |
 | Ended with no answer | `taken` | `open` | the turn over, or decided (quota, Stop) | After thirty seconds (none for a decision; counted again by a new process) the notice is written. |
-| Notified | `taken` | `open`, with the notice | as above | The notice is delivered once and closes the consultation. An answer is still looked for. |
-| Late answer | `taken` | `open`, with the notice; then `returned` | the result | Written as any answer, with the correction, and delivered as a late session result. |
+| Notified | `taken` | `open`, with the notice | as above | The notice is delivered once; the commission stays open ([ADR 0011](adr/0011-commissions.md)). An answer is still looked for. |
+| Late answer | `taken` | `open`, with the notice; then `returned` | the result | Written as any answer, with the correction. It returns to the commission; if the asker closed it before, it is a late session result. |
 
 The provider's quota ends such a request: resuming one by itself at the reset
 needs a caller with a turn of the old engine, which a conversation of the new
@@ -1739,6 +1739,84 @@ Results in the receipt `rewrite-entry-20261213.md`.
    for any request with no human original behind it.
 3. P2: drafts (reactions and "typing": #1776); media are answered with a note
    and not read (later: read, #1554).
+
+## Commissions and their ways out
+
+A commission is work handed over: a consultation of another conversation, or
+external work the conversation registered (ADR 0011). It stays open until
+somebody closes it.
+
+| State | What it means | Ways out the daimon has by itself |
+|---|---|---|
+| `asked` | no answer yet | the answer; at the check date the owner is told; the owner's `report` closes it |
+| `answered` | answered without a report | the executor's `report` (it is reminded at the check date) or `<daimon-result>`; the owner's `report` |
+| `progress` | something still runs | the same; a worker registered for it wakes the executor at its end, and puts the check off meanwhile |
+| `blocked` | needs somebody, or its checks ran out; shown to the human | any later answer, report or end of the work reopens it; the owner's `report` closes it |
+| `done`, `declined` | closed | a new consultation that names it (a `follow` that reopens the same one is a later change) |
+
+- **Who may say it.** Whoever serves it (`report`, `<daimon-result>`), and
+  whoever asked: `report` with `done` or `declined` settles one's own
+  commission without waiting for anybody.
+- **Checks.** The first after `consultation_deadline_ms` (2 h in Ratios), then
+  each twice as late, at most 24 h apart. After `commission_checks` (4) over
+  the commission's whole life it is `blocked`, shown once, and not checked
+  again; nothing resets that count, nor the loop brake's. A worker registered
+  by the turn that takes the end of another counts for the brake as a
+  continuation does; a braked conversation keeps the results that come in its
+  queue, says so in the conversation, and goes on with the next message.
+- **External work.** `register_worker` names a file, a unit or a time that
+  marks the end. A mark older than the registration counts. The end comes
+  back as an ordinary message with the evidence (the exit code when the file
+  holds it, or the unit's), once, with or without a goal, also after a
+  restart. Past its checks the mark is looked at once an hour, for seven days
+  from the registration.
+- **The harness's own tasks** become the same record when they outlive a
+  turn, each one under the harness's own id, so two described alike stay two.
+  Claude reports them with status, exit code and output file, and tells the
+  model first: the core stays silent only where the notification Claude gave
+  the model names that task and the native turn that read it completed. Any
+  other turn or text is no evidence, and the core tells the end after the
+  grace. Codex reports its subagents' turns, with their status and thread; it
+  has no exit code for them, and a replaced app-server leaves none behind. The ACP and Antigravity adapters report nothing: the
+  answer of `register_worker` says so, and a file mark works there.
+- **Between entries.** A report travels in the obligation ledger as an event
+  of a kind both engines know (`completed` for done and declined, `progress`
+  for progress and blocked) with `report.state` in its body. A conversation of
+  the old engine has no `report`: its `<daimon-result>`, or
+  `final_unconfirmed` without one, is read as `done` or `answered`, and at a
+  check date it is asked once more under its own key (`<consultation>~<n>`).
+  That reminder goes to the conversation that took the question, by its topic
+  id, never to whoever has the title now; if the ledger does not name one,
+  nothing is sent and the checks run out. Each check date allows one
+  reminder at most, and only if the last question had been answered when the
+  date came. A date that finds the answer still awaited is spent with no
+  reminder, and an answer that comes later sends none by itself. The date
+  that reaches the limit blocks the commission instead of asking, so there are
+  at most `commission_checks` - 1 reminders. An answer that comes after that is
+  read by whoever asked and leaves the commission `answered` (or `progress`,
+  or closed, as it says): nobody is asked again, and if it is still open at one
+  more date it is `blocked` again and shown again. A question is answered by the
+  last event of its own obligation, and never by the old Gateway's notice that
+  the request or its answer still waits there. The asker reads such a notice,
+  and it is no return of the commission.
+- **A handover** carries every result still to be read, not only the last one.
+  A return has one id for good, that of the original it was born as: every
+  copy of it is an original with that id, and the package of either side names
+  the id with its text. Taking one in, from a package or from the journal, is an
+  insertion where it is not there yet, so no order of moves gives it twice. One
+  that comes for a commission its asker closed meanwhile is read as evidence and
+  opens nothing. The check of an import reports a return its record lists and no
+  document holds.
+- **Rollback.** The records are optional fields of the consultation, the
+  goal's wait and the original, so the earlier release opens the same store.
+  There: an open commission ends at its next date with the earlier notice
+  ("expired without an answer"), workers' marks are not looked at, a wait of
+  several conditions uses only the first, answers to reminders are not
+  returned, and a record that release rewrites loses the new fields. Before
+  a rollback, list the open ones (`/v1/observe`, `consultations` in state
+  `open`). An answer keeps the event id the earlier release computes for it,
+  whatever its report says, so after a rollback no answer is given a second
+  time.
 
 ## Goal states and their ways out
 

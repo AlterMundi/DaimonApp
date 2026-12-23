@@ -18,7 +18,7 @@ import time
 import uuid
 
 from codex_fixture import ask_server
-from directives import Mcp, Native, aside, compose, controller, first_work, parse, soak_mark, strip, working
+from directives import Mcp, Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, working
 
 CONT = 'Continue working on the goal: '
 
@@ -636,8 +636,10 @@ class Sdk(Harness):
     def state_changed(self, state):
         """As Claude Code 2.1.354 tells whoever asks for it: `running` from the
         moment a task's end wakes it, `idle` once the turn gave its result. One
-        that does not know it (by workspace, #mute) says nothing."""
-        if os.environ.get('CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS') == '1' and not self.cwd.endswith('#mute'):
+        that does not know it (by workspace, #mute, or the file `mute` in the state
+        directory) says nothing."""
+        mute = self.cwd.endswith('#mute') or (self.state / 'mute').exists()
+        if os.environ.get('CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS') == '1' and not mute:
             self.emit({'type': 'system', 'subtype': 'session_state_changed', 'state': state, 'session_id': self.session})
 
     def tasks(self):
@@ -662,13 +664,24 @@ class Sdk(Harness):
         self.notified(tool, d)
         if d.get('wake') == 'notice':
             return
-        if self.nap(d.get('wake_late')):
+        mark(self.state, 'began')
+        # Its prompt is the notification, by the task's id and its tool call's.
+        named = '' if d.get('wake_anon') else f'<tool-use-id>{tool}</tool-use-id>'
+        self.call_hook('UserPromptSubmit', {'hook_event_name': 'UserPromptSubmit', 'prompt':
+                       f'<task-notification>\n<task-id>{d.get("task_id") or "task-" + tool}</task-id>\n{named}\n'
+                       '<status>completed</status>\n<summary>done</summary>\n</task-notification>'})
+        if self.latched and not d.get('deaf'):  # interrupted before its first word
+            self.latched = False
+            return self.interrupted()
+        self.latched = False
+        if self.nap(d.get('wake_late'), d.get('deaf')):
             return self.interrupted()
         self.said = '' if d.get('wake') == 'silent' else d.get('wake_text') or 'Background report'
         if self.said:
             self.draft('Reading the result')
-            if self.nap(d.get('wake_slow')):
+            if self.nap(d.get('wake_slow'), d.get('deaf')):
                 return self.interrupted()
+            mark(self.state, 'said')
             self.answer_part(self.said)
         self.stop_hook(False)
         self.finished()
@@ -685,8 +698,9 @@ class Sdk(Harness):
         else:
             self.result(subtype='success', is_error=True, api_error_status=529, result='Overloaded')
 
-    def nap(self, ms):
-        """Its own turn works for this long; true once it is interrupted."""
+    def nap(self, ms, deaf=False):
+        """Its own turn works for this long; true once it is interrupted. A
+        deaf one answers the interrupt and goes on."""
         ends = time.monotonic() + float(ms or 0) / 1000.0
         while (left := ends - time.monotonic()) > 0:
             try:
@@ -694,6 +708,8 @@ class Sdk(Harness):
             except queue.Empty:
                 break
             if self.is_interrupt(ev):
+                if deaf:
+                    continue
                 return True
             if ev == 'EOF':  # it goes on, and nobody can interrupt it
                 time.sleep(max(0, ends - time.monotonic()))
@@ -712,7 +728,7 @@ class Sdk(Harness):
 
     def end_agents(self):
         """An interrupt ends them, also with no turn; a command goes on."""
-        ended = self.agents()
+        ended = [w for w in self.agents() if not w[2].get('deaf')]
         self.wakes = [w for w in self.wakes if w not in ended]
         for _, tool, d in ended:
             self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session,

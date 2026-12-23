@@ -351,6 +351,40 @@ fn a_worker_that_was_told_to_leave_and_is_silent_is_ended() {
     }
 }
 
+/// A Stop ended the worker for what it ran by itself, and no other starts
+/// before the resume: nothing runs, so nothing waits. A resume that comes
+/// before it left withdraws that.
+#[test]
+fn a_worker_that_a_stop_ended_does_not_keep_it() {
+    let mut s = Sim::with(
+        config(),
+        Store::memory().unwrap(),
+        Capabilities {
+            halt: true,
+            ..leaves()
+        },
+    );
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "Hello");
+    s.serve(&sid, "hello");
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    s.advance(config().interrupt_grace_ms + 1);
+    s.exit(&sid);
+    assert!(confirmed(&s));
+    update(&mut s, Some("v2"));
+    let moment = s.core.resting().expect("nothing runs");
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    s.drain();
+    assert_eq!(s.core.resting(), None, "its worker comes back");
+    let t = s.t();
+    assert!(!s.core.leave(t, moment).unwrap());
+    s.boot(&sid);
+    rests(&mut s, &sid);
+}
+
 /// A version whose adapter does not start any more is left all the same,
 /// also with a message that waits.
 #[test]

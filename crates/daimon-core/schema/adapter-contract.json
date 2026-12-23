@@ -434,7 +434,7 @@
           "type": "object"
         },
         {
-          "description": "Answer to [`Request::CloseAtRest`] and [`Request::Leave`] (1.15).",
+          "description": "Answer to [`Request::CloseAtRest`] and [`Request::Leave`] (1.16).",
           "properties": {
             "answer": {
               "$ref": "#/$defs/CloseAnswer",
@@ -452,11 +452,11 @@
           "type": "object"
         },
         {
-          "description": "Answer to [`Request::Halt`] (1.14): with `runs`, a turn that the core\ndid not give was asked to stop and still runs, and another answer\nfollows. Without it, no turn runs: evidence of the harness now, never\nan assumption. An adapter that cannot tell says so in `runs`.",
+          "description": "Answer to [`Request::Halt`] (1.15), again each time it changes until\nthe halt is over: with `runs`, a turn that the core did not give, or a\nsubagent, is at work and was asked to stop. Without it, every kind of\nwork is known to be over: evidence of the harness now, never an\nassumption, and only for now. An adapter that cannot tell says so in\n`runs`.",
           "properties": {
             "background": {
               "default": [],
-              "description": "Work without a model that goes on in the background (a command):\na Stop does not end it, and its end opens no turn.",
+              "description": "Work without a model that goes on in the background (a command):\na Stop does not end it, and a turn that its end opens is told\n(`runs`) and stopped. It ends with the worker.",
               "items": {
                 "type": "string"
               },
@@ -633,12 +633,33 @@
         {
           "description": "The harness's own background work now (its background tasks),\nsent whenever it changes; empty when none is left. A continuation\nrequested while some is pending parks the goal as waiting, and its end\nwakes it: the harness's notification reopens the native turn.",
           "properties": {
+            "ended": {
+              "description": "Those that ended since the last report, where the harness says\nhow (1.14).",
+              "items": {
+                "$ref": "#/$defs/TaskEnded"
+              },
+              "type": "array"
+            },
             "event": {
               "const": "background",
               "type": "string"
             },
+            "ids": {
+              "description": "The id of each of `tasks`, in the same order (1.14): two tasks may\nbe described alike. Empty where the harness gives none.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "tasks": {
               "description": "The pending tasks, as the harness describes them.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "told": {
+              "description": "The ids of those whose end the harness itself told the model, in a\nnative turn that then completed (1.14). The core tells the others.",
               "items": {
                 "type": "string"
               },
@@ -817,6 +838,19 @@
         }
       ]
     },
+    "BackgroundSupport": {
+      "description": "What an adapter reports of the harness's own background work.",
+      "properties": {
+        "wakes": {
+          "description": "The harness reopens its native session when a task ends, so the model\nhears of it by itself. Otherwise only the core tells it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "wakes"
+      ],
+      "type": "object"
+    },
     "BaseContext": {
       "description": "What the entry tells the adapter of the body a session serves, beside\nwhat the adapter knows itself (its harness, model and workspace and the\nconversation it opens). The adapter composes from it a short block after\nthe standing identity, on open and on resume.",
       "properties": {
@@ -907,9 +941,20 @@
           },
           "type": "array"
         },
+        "background": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BackgroundSupport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The adapter reports the harness's own background work (tasks,\nsubagents) and its end ([`AdapterEvent::Background`], 1.14). Absent:\nit does not, and the session is told so when it registers a worker."
+        },
         "close_at_rest": {
           "default": false,
-          "description": "The adapter can say whether its session is at rest, and leave then\n(1.15): [`Request::CloseAtRest`]. Without it the core never takes the\nsession for one at rest, and an update waits.",
+          "description": "The adapter can say whether its session is at rest, and leave then\n(1.16): [`Request::CloseAtRest`]. Without it the core never takes the\nsession for one at rest, and an update waits.",
           "type": "boolean"
         },
         "controller_tools": {
@@ -922,7 +967,7 @@
         },
         "halt": {
           "default": false,
-          "description": "The adapter knows everything its harness runs, also a turn that nobody\ngave it (work in the background woke it, a subagent goes on), stops it\nand says when no turn runs (1.14, [`Request::Halt`]). Without it a\nStop answers only for the turns the core gave, and says so.",
+          "description": "The adapter knows everything its harness runs, also a turn that nobody\ngave it (work in the background woke it, a subagent goes on), stops it\nand says when no turn runs (1.15, [`Request::Halt`]). Without it a\nStop answers only for the turns the core gave, and says so.",
           "type": "boolean"
         },
         "identity_readback": {
@@ -1011,7 +1056,7 @@
       "type": "object"
     },
     "CloseAnswer": {
-      "description": "What an adapter asked to end at rest answers (1.15). There is no answer\nthat asks for more time: it is at rest, or it stays because of work.",
+      "description": "What an adapter asked to end at rest answers (1.16). There is no answer\nthat asks for more time: it is at rest, or it stays because of work.",
       "oneOf": [
         {
           "description": "It is not at rest, or cannot tell: the session goes on as it was. Also\nsaid of itself by one that had accepted, when something began.",
@@ -1348,6 +1393,75 @@
           "type": "object"
         },
         {
+          "description": "Register external work the session started (a CLI worker, a build, a\njob): a commission to a worker of its own. Its end comes back as a\nresult, with a goal or without one, also after a restart.",
+          "properties": {
+            "check_ms": {
+              "description": "When it is looked at first if it has not ended (milliseconds).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "every_ms": {
+              "description": "How often its mark is checked (milliseconds).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "label": {
+              "description": "Its name, as shown.",
+              "type": "string"
+            },
+            "on": {
+              "$ref": "#/$defs/WaitCondition",
+              "description": "What marks its end."
+            },
+            "op": {
+              "const": "worker",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "label",
+            "on"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Say where a commission stands: one this conversation serves (whoever\nasked is told), or one it asked for or started (it is settled).",
+          "properties": {
+            "commission": {
+              "default": "",
+              "description": "Its id, as the core named it. Empty: the one the turn serves.",
+              "type": "string"
+            },
+            "op": {
+              "const": "report",
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/ReportState",
+              "description": "Where it stands. Only `done` and `declined` close it."
+            },
+            "text": {
+              "default": "",
+              "description": "In words: the result, what is missing, or why not.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Create a topic on this conversation's surface, owned by this core from\nits first moment (#1778). No human original is needed; the result\ncomes back to the conversation as an input.",
           "properties": {
             "name": {
@@ -1424,6 +1538,11 @@
           "const": "goal_changed",
           "description": "The call comes from a continuation of a goal revision that is no\nlonger current: the goal was replaced or cleared while the turn ran.\nNothing was changed (review of #1798, round 4).",
           "type": "string"
+        },
+        {
+          "const": "no_commission",
+          "description": "No commission of this conversation, asked or served, has that id; or\nthe turn serves none, or several, and the call names none.",
+          "type": "string"
         }
       ]
     },
@@ -1454,6 +1573,13 @@
                 }
               ],
               "description": "The goal after the call."
+            },
+            "note": {
+              "description": "What the session needs to know about it, in words.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "reply": {
               "const": "ok",
@@ -1998,6 +2124,31 @@
         }
       ]
     },
+    "ReportState": {
+      "description": "What the `report` tool says of a commission.",
+      "oneOf": [
+        {
+          "const": "progress",
+          "description": "It goes on.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "Finished and checked.",
+          "type": "string"
+        },
+        {
+          "const": "blocked",
+          "description": "It needs something or someone.",
+          "type": "string"
+        },
+        {
+          "const": "declined",
+          "description": "It will not be done.",
+          "type": "string"
+        }
+      ]
+    },
     "Request": {
       "description": "Gateway → adapter.",
       "oneOf": [
@@ -2172,7 +2323,7 @@
           "type": "object"
         },
         {
-          "description": "Contract 1.15, where `close_at_rest` is declared, with no turn of the\ncore's running: would the end of this worker cut anything now, a turn\n(also one the harness opened by itself) or work in the background?\nAnswered by [`AdapterEvent::Close`]. One that accepts changes nothing\nyet, and says so at once if anything begins after all; one that cannot\ntell stays. Anything the core gives it afterwards ends the question.",
+          "description": "Contract 1.16, where `close_at_rest` is declared, with no turn of the\ncore's running: would the end of this worker cut anything now, a turn\n(also one the harness opened by itself) or work in the background?\nAnswered by [`AdapterEvent::Close`]. One that accepts changes nothing\nyet, and says so at once if anything begins after all; one that cannot\ntell stays. Anything the core gives it afterwards ends the question.",
           "properties": {
             "op": {
               "const": "close_at_rest",
@@ -2185,7 +2336,7 @@
           "type": "object"
         },
         {
-          "description": "Contract 1.15, to an adapter that accepted: leave now, if it is still\nat rest. Answered by [`AdapterEvent::Close`] too.",
+          "description": "Contract 1.16, to an adapter that accepted: leave now, if it is still\nat rest. Answered by [`AdapterEvent::Close`] too.",
           "properties": {
             "op": {
               "const": "leave",
@@ -2198,7 +2349,7 @@
           "type": "object"
         },
         {
-          "description": "Contract 1.14, where `halt` is declared: a person stopped the\nconversation. Stop whatever turn the harness runs, whoever opened it,\nand let none that it opens by itself go on, until `on` is false.\nAnswered by [`AdapterEvent::Halted`].",
+          "description": "Contract 1.15, where `halt` is declared: a person stopped the\nconversation. Stop whatever turn the harness runs, whoever opened it,\nand let none that it opens by itself go on, until `on` is false.\nAnswered by [`AdapterEvent::Halted`].",
           "properties": {
             "on": {
               "description": "False: the person resumed it.",
@@ -2470,6 +2621,48 @@
           "type": "string"
         }
       ]
+    },
+    "TaskEnded": {
+      "description": "How one task of the harness ended, as the harness said it.",
+      "properties": {
+        "exit_code": {
+          "description": "Its exit code.",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Its id, as among the pending ones.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Where its output is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "Its status, in the harness's word.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task": {
+          "description": "The task, as it was described among the pending ones.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task"
+      ],
+      "type": "object"
     },
     "Timestamp": {
       "description": "Milliseconds since the Unix epoch.",
@@ -2790,6 +2983,48 @@
           "required": [
             "kind",
             "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Any of several conditions (of the ones above, not a message).",
+          "properties": {
+            "kind": {
+              "const": "any",
+              "type": "string"
+            },
+            "of": {
+              "description": "The conditions.",
+              "items": {
+                "$ref": "#/$defs/WaitCondition"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "of"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "All of several conditions, each at its own moment.",
+          "properties": {
+            "kind": {
+              "const": "all",
+              "type": "string"
+            },
+            "of": {
+              "description": "The conditions.",
+              "items": {
+                "$ref": "#/$defs/WaitCondition"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "of"
           ],
           "type": "object"
         }

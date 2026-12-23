@@ -33,6 +33,8 @@ from j_files import ADAPTER, BIN, CHAT, RELAY, wait
 class Node:
     """One production entry and its relay, on a shared flag store."""
 
+    core = {}  # the entry's `core` settings, for a journey that changes them
+
     def __init__(self, root, bot, flag, thread, name):
         self.root, self.bot, self.flag_path = root, bot, flag
         self.thread, self.name, self.key = thread, name, f'{CHAT}:{thread}'
@@ -63,7 +65,8 @@ class Node:
             'flag_store': str(flag), 'telegram': relay, 'telegram_pacing_ms': 0,
             'relay_secret': str(root / 'secret'), 'ask_outside': True,
             'status': '127.0.0.1:0', 'ready_file': str(root / 'ready.json'),
-            'human': '100', 'being': 'test-being', 'embodiment': 'test-body'}))
+            'human': '100', 'being': 'test-being', 'embodiment': 'test-body',
+            **({'core': self.core} if self.core else {})}))
         self.start()
 
     def start(self):
@@ -137,8 +140,14 @@ def consultation(node):
 
 
 def returned(node):
+    """The consultation once it was answered. The plain answer of these
+    journeys says nothing of being the end, so it stays open (ADR 0011)."""
     c = consultation(node)
-    return c if c and c['state']['state'] == 'returned' else None
+    return c if c and last(c) else None
+
+
+def last(c):
+    return c['state'].get('original') or ((c.get('commission') or {}).get('returns') or [None])[-1]
 
 
 def answers(node, name):
@@ -168,7 +177,7 @@ def goal_asks():
         [(state, obligation)] = rows(flag, 'SELECT state, obligation FROM requests')
         assert state == 'taken' and obligation.startswith('direct:'), (state, obligation)
         [(_, receipt)] = wait('the receipt', lambda: [f for f in finals(flag) if f[1]])
-        assert receipt == c['state']['original'], (receipt, c)
+        assert receipt == last(c), (receipt, c)
         assert len(answers(alpha, 'Beta')) == 1, answers(alpha, 'Beta')
 
 
@@ -180,7 +189,7 @@ def restart_holds():
         beta.restart()
         c = wait('the return at Alpha', lambda: returned(alpha), 40)
         [(_, receipt)] = wait('the receipt', lambda: [f for f in finals(flag) if f[1]])
-        assert receipt == c['state']['original'], (receipt, c)
+        assert receipt == last(c), (receipt, c)
         assert len(asked(beta)) == 1 and len(answers(alpha, 'Beta')) == 1
 
 

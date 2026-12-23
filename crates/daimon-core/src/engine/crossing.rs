@@ -291,7 +291,9 @@ impl Core {
         // This version cannot open it (its adapter is gone, say): nothing of
         // it runs under this process, and waiting would keep it here for ever.
         let failed = self.failures.get(&sid).is_some_and(|f| f.count > 1);
-        if failed && !self.links.contains_key(&sid) {
+        // Neither does one whose worker a Stop ended, until the resume.
+        let ended = self.ended_by_stop.contains(&sid);
+        if (failed || ended) && !self.links.contains_key(&sid) {
             return Ok(None);
         }
         if let Some(t) = self.live_turn(&sid) {
@@ -331,6 +333,17 @@ impl Core {
             return Err("the harness may still go on with its goal".into());
         }
         Ok(Some(sid))
+    }
+
+    /// The conversation gets a worker again: it is no longer at rest without
+    /// one.
+    pub(crate) fn crossing_reopened(&mut self, id: &ConversationId) {
+        if let Some(ask) = self.ask(id).filter(|a| a.state == Asked::Closed) {
+            ask.state = Asked::Not;
+            if let Some(c) = self.crossing.as_mut() {
+                c.moment += 1;
+            }
+        }
     }
 
     /// A worker that was told to leave, and neither did nor said why not, is

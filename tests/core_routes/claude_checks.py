@@ -521,7 +521,7 @@ def supervisor_killed(w):
     until('something outlived its owner', lambda: not any(map(running, (bridge, claude, tool))), 3)
 
 
-# 9. Leaving at rest (contract 1.15) ------------------------------------------
+# 9. Leaving at rest (contract 1.16) ------------------------------------------
 RESTS = {'state': 'rests'}
 
 

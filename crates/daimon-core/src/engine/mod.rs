@@ -12,6 +12,7 @@
 //! reloads from the store and drops the pending effects.
 
 mod brake;
+mod commission;
 pub mod continuity;
 mod control;
 mod crossing;
@@ -40,8 +41,8 @@ use crate::ids::{
     SessionId, Timestamp, TopicCreationId, TurnId,
 };
 use crate::model::{
-    Attempt, BindingState, Consultation, Conversation, Delivery, DeliveryState, Goal, Hold,
-    ModuleRecord, Original, Phase, Session, TopicCreation, Turn,
+    Attempt, BindingState, Consultation, ConsultationState, Conversation, Delivery, DeliveryState,
+    Goal, Hold, ModuleRecord, Original, Phase, Session, TopicCreation, Turn,
 };
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
@@ -52,7 +53,7 @@ pub use control::{
 pub use crossing::CrossingView;
 pub use handover::{
     BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
-    WriterYield,
+    ReturnKey, WriterYield,
 };
 pub use module::{
     BudgetCharge, MODULE_RECORD_MAX_BYTES, ModuleCommit, ModuleCommitted, ModuleExpect,
@@ -87,8 +88,12 @@ pub struct CoreConfig {
     /// The longest retry delay of a `retained_unsent` original. The retry
     /// is never abandoned.
     pub retry_backoff_max_ms: u64,
-    /// How long the owner waits for a consultation.
+    /// When a commission (a consultation, or external work) is checked first,
+    /// if nobody closed it. Each further check comes twice as late.
     pub consultation_deadline_ms: u64,
+    /// The checks of one commission over its whole life: at the last one it
+    /// is `blocked`, shown to the human, and not checked again.
+    pub commission_checks: u32,
     /// A consultation may name a conversation this core does not serve: the
     /// host asks it through the other engine (#1728). Off by default.
     pub outside_consult: bool,
@@ -161,6 +166,7 @@ impl Default for CoreConfig {
             retry_backoff_ms: 30_000,
             retry_backoff_max_ms: 60 * 60 * 1000,
             consultation_deadline_ms: 30 * 60 * 1000,
+            commission_checks: 4,
             outside_consult: false,
             require_binding: false,
             require_conformance: false,
@@ -213,10 +219,10 @@ pub enum Effect {
         /// Start a new worker afterwards.
         restart: bool,
     },
-    /// Check a waiting goal's condition once, off the core's thread
+    /// Check a wait's condition once, off the core's thread
     /// ([`look`]), and report it with [`Core::watched`].
     Watch {
-        /// The conversation whose goal waits.
+        /// The conversation that waits.
         conversation: ConversationId,
         /// The check's number, given back in the report.
         check: u64,
@@ -285,10 +291,27 @@ pub(crate) struct Indexes {
     pub covering: HashMap<OriginalId, BTreeSet<DeliveryId>>,
     /// Deliveries still pending.
     pub pending: BTreeSet<DeliveryId>,
+    /// Consultations still open: what the clock checks.
+    pub asked: BTreeSet<ConsultationId>,
+    /// Requests of other entries whose commission has a check date here.
+    pub owed: BTreeSet<OriginalId>,
 }
 
 impl Indexes {
+    fn consultation(&mut self, c: &Consultation, add: bool) {
+        if add && c.state == ConsultationState::Open {
+            self.asked.insert(c.id.clone());
+        } else {
+            self.asked.remove(&c.id);
+        }
+    }
+
     fn original(&mut self, o: &Original, add: bool) {
+        if add && o.commission.as_ref().is_some_and(|m| m.check_at.is_some()) {
+            self.owed.insert(o.id.clone());
+        } else {
+            self.owed.remove(&o.id);
+        }
         match &o.phase {
             Phase::Queued => {
                 if add {
@@ -358,7 +381,7 @@ pub(crate) struct Link {
     /// When the core asked the host to end this worker, whose end it has not
     /// observed yet.
     pub ending: Option<Timestamp>,
-    /// It was told to leave (1.15): it takes nothing more, whatever version is
+    /// It was told to leave (1.16): it takes nothing more, whatever version is
     /// current since, and its answer or its end is due by then.
     pub closing: Option<Timestamp>,
     /// A turn of its harness's own began as it left: it takes nothing more,
@@ -377,8 +400,12 @@ pub(crate) struct Link {
     /// The harness's own background work, as this worker last reported it
     /// (`None`: it never did).
     pub background: Option<Vec<String>>,
-    /// A Stop asked its harness to end every turn (1.14).
+    /// The harness's id of each of them, where it gives them.
+    pub task_ids: Vec<String>,
+    /// A Stop asked its harness to end every turn (1.15).
     pub halt: Option<Halt>,
+    /// It is ended by a Stop, for what it ran by itself.
+    pub stays_ended: bool,
     /// The prepared turn that carries a continuity block, and the compaction
     /// it repairs (1.13): given once that turn is committed.
     pub reseed: Option<(TurnId, Timestamp)>,
@@ -388,10 +415,30 @@ pub(crate) struct Link {
 #[derive(Debug, Clone)]
 pub(crate) struct Halt {
     pub asked: Timestamp,
-    /// The turn of its own that still runs, as the adapter names it.
+    /// The work of its own that still runs, as the adapter names it.
     pub runs: Option<String>,
-    /// No turn runs; this goes on in the background.
-    pub over: Option<Vec<String>>,
+    /// The last answer is that no turn runs. The next may be another.
+    pub over: bool,
+    /// The commands in the background, as last told.
+    pub background: Vec<String>,
+    /// All that was told to run in the background since it was asked.
+    pub held: Vec<String>,
+}
+
+impl Halt {
+    pub(crate) fn hold(&mut self, tasks: &[String]) {
+        let new = tasks.iter().filter(|t| !self.held.contains(t)).cloned();
+        self.held.extend(new.collect::<Vec<_>>());
+    }
+}
+
+/// Work that was found after its conversation was told that it stopped.
+#[derive(Debug, Clone)]
+pub(crate) struct Found {
+    /// As the adapter named it.
+    pub what: String,
+    /// The worker was ended for it.
+    pub ended: bool,
 }
 
 impl Link {
@@ -450,6 +497,12 @@ pub struct Core {
     /// Sessions whose last turn was lost: it may go on in its harness until
     /// a new worker opened (not stored: see `recover`).
     pub(crate) left: BTreeSet<SessionId>,
+    /// What was found at work after its conversation was told that it stopped,
+    /// until its person is told (not stored).
+    pub(crate) found: BTreeMap<ConversationId, Found>,
+    /// Sessions whose worker a Stop ended: the resume starts another (not
+    /// stored: a core that opens starts them all).
+    pub(crate) ended_by_stop: BTreeSet<SessionId>,
     /// Writer evidence taken by [`Core::end_writer`] for a handover in
     /// progress (not stored: a restart takes it again).
     pub(crate) handover_evidence: BTreeMap<ConversationId, handover::WriterYield>,
@@ -555,6 +608,7 @@ impl State {
             state.deliveries.insert(d.id.clone(), d);
         }
         for c in decode::<Consultation>(store, "consultation")? {
+            state.idx.consultation(&c, true);
             state.consultations.insert(c.id.clone(), c);
         }
         for g in decode::<Goal>(store, "goal")? {
@@ -637,6 +691,8 @@ impl Core {
             links: BTreeMap::new(),
             failures: BTreeMap::new(),
             left: BTreeSet::new(),
+            found: BTreeMap::new(),
+            ended_by_stop: BTreeSet::new(),
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
             hook_window: BTreeMap::new(),
@@ -689,6 +745,9 @@ impl Core {
         }
         for d in self.state.deliveries.values() {
             fresh.delivery(d, true);
+        }
+        for c in self.state.consultations.values() {
+            fresh.consultation(c, true);
         }
         fresh == self.state.idx
     }
@@ -879,6 +938,7 @@ impl Core {
             // Any inbound item wakes a waiting goal, except routine
             // attention (#1823): its own turn runs, and the goal still waits.
             self.inbound_arrived(&v.conversation);
+            self.message_came(&v);
         }
         self.store_original(v);
     }
@@ -926,6 +986,7 @@ impl Core {
     }
     pub(crate) fn put_consultation(&mut self, v: Consultation) {
         self.dirty.insert(("consultation", v.id.0.clone()));
+        self.state.idx.consultation(&v, true);
         self.state.consultations.insert(v.id.clone(), v);
     }
     pub(crate) fn put_goal(&mut self, v: Goal) {

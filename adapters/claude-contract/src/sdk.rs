@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    End, Kit, Msg, Native, OpenReq, Picture, Proc, SteerAnswer, Unrest, Waited, bridge,
+    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, Unrest,
+    Waited, bridge,
 };
+use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
@@ -18,19 +20,23 @@ use crate::pool::{Cut, Pool, Refusal, Session, Taken};
 use crate::transcript;
 
 /// The background work a prompt of the harness's own reports: one wake for
-/// each `<task-notification>`, by its tool call where it names one.
+/// each `<task-notification>`, by its tool call where it names one, and the
+/// task the model reads there that it ended.
 fn woken_by(prompt: &str) -> impl Iterator<Item = Native> {
     const TAG: &str = "<task-notification>";
+    fn named(one: &str, (open, close): (&str, &str)) -> Option<String> {
+        let (id, _) = one.split_once(open)?.1.split_once(close)?;
+        Some(id.trim().to_string()).filter(|id| !id.is_empty())
+    }
     prompt
         .trim_start()
         .strip_prefix(TAG)
         .into_iter()
         .flat_map(|all| all.split(TAG))
-        .map(|one| {
-            let tool = one
-                .split_once("<tool-use-id>")
-                .and_then(|(_, rest)| rest.split_once("</tool-use-id>"));
-            Native::Woken(tool.map(|(id, _)| id.trim().to_string()))
+        .flat_map(|one| {
+            let tool = named(one, ("<tool-use-id>", "</tool-use-id>"));
+            let task = named(one, ("<task-id>", "</task-id>"));
+            std::iter::once(Native::Woken(tool)).chain(task.map(Native::Told))
         })
 }
 
@@ -43,6 +49,9 @@ struct Task {
     tool: Option<String>,
     /// How it is described (its description and kind): what the core is told.
     described: String,
+    /// A command, which works for nobody. Any other kind, a subagent first of
+    /// all, is work as a turn is; so is one that Claude does not name.
+    command: bool,
 }
 
 /// Claude Code's list of background tasks: each one's ids, and how it is
@@ -70,9 +79,34 @@ fn background_tasks(tasks: &Value) -> Vec<Task> {
                 id,
                 tool,
                 described,
+                command: t["task_type"] == "local_bash",
             }
         })
         .collect()
+}
+
+/// How many ended tasks wait for Claude's word of how they ended.
+const OVER: usize = 50;
+
+/// How a task ended, by Claude's notification: its status, the exit code its
+/// summary gives ("... completed (exit code 0)") and its output file.
+fn task_ended(task: Task, v: &Value) -> TaskEnded {
+    let given = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+    let exit_code = given("summary").and_then(|s| {
+        let (_, after) = s.rsplit_once("exit code ")?;
+        let n: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        n.parse().ok()
+    });
+    TaskEnded {
+        task: task.described,
+        id: Some(task.id),
+        status: given("status"),
+        exit_code,
+        path: given("output_file"),
+    }
 }
 
 #[derive(Default)]
@@ -125,6 +159,8 @@ pub struct Sdk {
     /// Work Claude keeps in the background, as Claude lists it; it ends
     /// with its process. A move that cuts it keeps this list (#1794).
     background: Vec<Task>,
+    /// The last ones that left that list, until Claude says how they ended.
+    over: Vec<Task>,
     /// The process a move cut: its end tells the core that its background
     /// work is over, unless a newer Claude already listed work of its own.
     cut_generation: Option<u64>,
@@ -144,8 +180,9 @@ pub struct Sdk {
     /// A task of its ended and it has not said since that it is idle, nor
     /// ended a turn: the turn that reports it may still be to come.
     woken: bool,
-    /// This Claude was given a prompt: before, it has nothing that runs.
-    prompted: bool,
+    /// This process was given a message: from then on only its own word says
+    /// that it is idle.
+    given: bool,
     /// When its list of background work last changed.
     changed: Option<Instant>,
     /// The pictures of this turn's messages, by the text they go with.
@@ -194,10 +231,10 @@ impl Sdk {
         self.proc = None; // nothing of the process before it is left
         self.cancels = false;
         self.background.clear();
+        self.over.clear();
         self.working = false;
-        (self.idles, self.changed) = (None, None);
-        self.woken = false;
-        self.prompted = false;
+        (self.idles, self.woken, self.given) = (None, false, false);
+        self.changed = None;
         self.held = None;
         let mut extra = vec![
             "-p".into(),
@@ -512,7 +549,7 @@ impl Sdk {
         self.proc.is_none() || (self.background.is_empty() && !self.working)
     }
 
-    /// Whether Claude does nothing that its end would cut (contract 1.15).
+    /// Whether Claude does nothing that its end would cut (contract 1.16).
     /// Its own word decides: `idle` is never said while a turn runs, nor once
     /// a task that ended is about to open one, before any of its words. A
     /// Claude that was given a prompt and does not say it cannot be told to be
@@ -529,7 +566,7 @@ impl Sdk {
             ));
         }
         match self.idles {
-            None if !self.prompted && !self.working => Ok(()),
+            None if !self.given && !self.working => Ok(()),
             None => Err(Unrest::Works(
                 "this Claude Code does not say whether it is idle".into(),
             )),
@@ -553,18 +590,27 @@ impl Sdk {
         true
     }
 
-    /// What Claude runs, by its own word (contract 1.14): `idle` is never said
-    /// while a turn runs, nor once a task that ended opened one.
-    pub fn runs(&self) -> Result<Vec<String>, String> {
-        let turn = match self.idles {
-            Some(idle) => !idle,
-            None => self.working || self.woken,
-        };
-        if turn && self.proc.is_some() {
-            // It is not idle either while a subagent works in the background.
-            return Err("Claude is at work by itself".into());
+    /// What Claude runs, by its own word (contract 1.15): `idle` is never said
+    /// while a turn runs, nor once a task that ended opened one, nor while a
+    /// subagent works. A Claude that never said its state is not known to rest,
+    /// unless its process was given nothing and did nothing.
+    pub fn runs(&self) -> Runs {
+        if self.proc.is_none() {
+            return Runs::default();
         }
-        Ok(self.tasks())
+        let (commands, agents): (Vec<_>, Vec<_>) = self.background.iter().partition(|t| t.command);
+        let quiet = !self.given && !self.working && !self.woken && self.background.is_empty();
+        let works = match self.idles {
+            _ if !agents.is_empty() => Some("Claude has a subagent at work"),
+            Some(false) => Some("Claude is at work by itself"),
+            None if self.working || self.woken => Some("Claude is at work by itself"),
+            None if !quiet => Some("Claude does not say whether it is at work"),
+            _ => None,
+        };
+        Runs {
+            works: works.map(Into::into),
+            background: commands.iter().map(|t| t.described.clone()).collect(),
+        }
     }
 
     /// A frame about Claude's background tasks: a new list of them, or one
@@ -574,26 +620,47 @@ impl Sdk {
         let mut out = Vec::new();
         self.changed = Some(Instant::now());
         if v["subtype"] == "background_tasks_changed" {
-            self.background = background_tasks(&v["tasks"]);
+            let now = background_tasks(&v["tasks"]);
+            let left = std::mem::replace(&mut self.background, now);
+            self.over.extend(
+                left.into_iter()
+                    .filter(|t| !self.background.iter().any(|n| n.id == t.id)),
+            );
+            let old = self.over.len().saturating_sub(OVER);
+            self.over.drain(..old);
             out.push(Native::Background(self.tasks()));
             return out;
         }
         self.woken = true;
         out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
+        // It may have left the list just before.
         let id = v["task_id"].as_str().unwrap_or_default();
-        let before = self.background.len();
-        self.background.retain(|task| task.id != id);
-        if self.background.len() != before {
-            out.push(Native::Background(self.tasks()));
+        let at = self.background.iter().position(|task| task.id == id);
+        let task = at.map(|i| self.background.remove(i)).or_else(|| {
+            let i = self.over.iter().position(|task| task.id == id)?;
+            Some(self.over.remove(i))
+        });
+        if let Some(task) = task {
+            out.push(Native::TaskEnded {
+                ended: task_ended(task, v),
+                tasks: self.tasks(),
+            });
         }
         out
     }
 
     /// The background tasks, as the core is told of them.
-    fn tasks(&self) -> Vec<String> {
+    fn tasks(&self) -> Vec<BackgroundTask> {
         self.background
             .iter()
-            .map(|t| t.described.clone())
+            .map(|t| BackgroundTask {
+                // One Claude gave no id is known by its place in one list only.
+                id: Some(&t.id)
+                    .filter(|id| !id.starts_with('#'))
+                    .cloned()
+                    .unwrap_or_default(),
+                what: t.described.clone(),
+            })
             .collect()
     }
 
@@ -726,8 +793,8 @@ impl Sdk {
     fn send_user(&mut self, text: &str, hold: bool) -> Result<String, String> {
         let id = crate::new_id();
         // It is about to run: what it said of its session before is over.
-        self.prompted = true;
         self.idles = self.idles.map(|_| false);
+        self.given = true;
         let mut content = vec![json!({ "type": "text", "text": text })];
         content.extend(self.pictures.get(text).into_iter().flatten().cloned());
         let m = json!({ "type": "user", "uuid": id, "message": { "role": "user", "content": content },
@@ -1031,6 +1098,7 @@ impl Sdk {
             // Nothing more goes to this process: the next turn starts another.
             self.proc = None;
             out.push(Native::Ended(End::Interrupted));
+            out.extend(self.process_ended());
         }
         out
     }

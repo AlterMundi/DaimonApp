@@ -1,4 +1,4 @@
-//! Leaving at rest (contract 1.15): the core asks a session with no turn of
+//! Leaving at rest (contract 1.16): the core asks a session with no turn of
 //! its own whether the end of its worker would cut anything. What the kit
 //! sees and what the backend knows must both be quiet; whatever nobody can
 //! tell is not rest. Something that is just ending (the stop hook answered,
@@ -91,7 +91,7 @@ impl<B: Backend> Driver<B> {
             let names: Vec<String> = self
                 .background
                 .iter()
-                .map(|t| t.chars().take(WORDS).collect())
+                .map(|t| t.what.chars().take(WORDS).collect())
                 .collect();
             return Some(Unrest::Works(format!(
                 "{n} task{} in the background: {}",
@@ -137,6 +137,13 @@ impl<B: Backend> Driver<B> {
             return;
         }
         let why = self.unrest();
+        if why.is_none() {
+            // What it said while it was asked is newer than some of its answers.
+            self.dispatch_left();
+            if self.heard.is_some() {
+                return; // it is looked at again
+            }
+        }
         self.close = match (self.close.take(), why) {
             (Some(Close::Asked(_)), None) => {
                 say(CloseAnswer::Rests);
