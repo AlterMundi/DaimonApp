@@ -81,9 +81,39 @@ test('a slow Matrix client is waited for, and another body is refused', async ()
   assert.equal(await probeFoundation(client(0, 'other'), PROBED, tmpdir(), signal), false);
 });
 
-test('a Matrix client that hangs ends at the limit', async () => {
+/** Runs `script` in a client that ignores SIGTERM and keeps its output open for 20 s. */
+const stubborn = script => ({ command: process.execPath, args: ['-e',
+  `process.on('SIGTERM', () => {}); setTimeout(() => {}, 20_000); ${script}`] });
+
+async function timed(probe) {
   const started = Date.now();
-  const answer = await probeFoundation(client(60_000), PROBED, tmpdir(), new AbortController().signal, 300).catch(() => false);
+  return { answer: await probe, ms: Date.now() - started };
+}
+
+test('the limit ends a client that hangs, ignores SIGTERM or left a child on its output', async () => {
+  const { signal } = new AbortController();
+  for (const server of [
+    client(20_000),
+    stubborn(''),
+    stubborn(`require('node:child_process').spawn('sleep', ['5'], { stdio: ['ignore', 'inherit', 'ignore'] });`),
+  ]) {
+    const { answer, ms } = await timed(probeFoundation(server, PROBED, tmpdir(), signal, 1_000));
+    assert.equal(answer, false);
+    assert.ok(ms < 4_000, `ended after ${ms} ms`);
+  }
+});
+
+test('a client that answered and ignores SIGTERM does not hold the turn', async () => {
+  const { args } = client(0);
+  const { answer, ms } = await timed(probeFoundation(stubborn(args[1]), PROBED, tmpdir(), new AbortController().signal));
+  assert.equal(answer, true);
+  assert.ok(ms < 5_000, `ended after ${ms} ms`);
+});
+
+test('the end of the turn ends its probe', async () => {
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), 300);
+  const { answer, ms } = await timed(probeFoundation(stubborn(''), PROBED, tmpdir(), stop.signal));
   assert.equal(answer, false);
-  assert.ok(Date.now() - started < 5_000);
+  assert.ok(ms < 4_000, `ended after ${ms} ms`);
 });

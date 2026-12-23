@@ -10,6 +10,7 @@ import { frames, writeFrame } from '../worker-pipes.mjs';
 // message, so the limit only stops one that hangs. Two of them fit in the
 // 125 s a turn has to prepare.
 const PROBE_DEADLINE_MS = 30_000;
+const CLOSE_GRACE_MS = 1_000;
 
 export function bodyMatches(status, expected) {
   return status?.schema === 'dm.runtime.status/v1'
@@ -45,8 +46,15 @@ export function createMatrixStatusBroker({ command, expectedBody, createSdkMcpSe
 /** Whether the Matrix client a turn would get still answers as the expected body. */
 export async function probeFoundation(server, body, cwd, signal, deadlineMs = PROBE_DEADLINE_MS) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(deadlineMs)]);
-  const child = spawn(server.command, server.args, { cwd, signal: deadline, stdio: ['pipe', 'pipe', 'ignore'] });
+  // At the limit the client is killed and its output closed: one that ignores
+  // SIGTERM, or leaves a child holding the pipe, cannot keep the caller waiting.
+  const child = spawn(server.command, server.args, {
+    cwd, signal: deadline, killSignal: 'SIGKILL', stdio: ['pipe', 'pipe', 'ignore'],
+  });
   const exited = once(child, 'close').catch(() => undefined);
+  const cut = () => child.stdout.destroy();
+  deadline.addEventListener('abort', cut, { once: true });
+  if (deadline.aborted) cut();
   const input = frames(child.stdout);
   const send = request => writeFrame(child.stdin, { jsonrpc: '2.0', ...request }, deadline);
   child.stdin.on('error', () => child.kill());
@@ -62,9 +70,16 @@ export async function probeFoundation(server, body, cwd, signal, deadlineMs = PR
     const status = observed?.result;
     return observed?.id === 2 && status?.isError === false && status.structuredContent?.ok === true
       && bodyMatches(status.structuredContent.result, body);
+  } catch (error) {
+    if (deadline.aborted) return false;
+    throw error;
   } finally {
+    deadline.removeEventListener('abort', cut);
     child.stdin.end();
     child.kill();
+    const grace = setTimeout(() => child.kill('SIGKILL'), CLOSE_GRACE_MS);
+    child.stdout.destroy();
     await exited;
+    clearTimeout(grace);
   }
 }
