@@ -151,6 +151,14 @@ class Rig:
         return found[0]['state']['state']
 
 
+def kept(x):
+    """What the chat shows is also in the entry's record. Telegram has a
+    message before the entry keeps its id: killed in between, the entry cannot
+    know that it arrived, which is a case of its own."""
+    wait('the receipts of what was sent', lambda: all(
+        d['state']['state'] not in ('pending', 'sending') for d in x.observe()['deliveries']))
+
+
 def breakable(root):
     """The adapter, which does not start while `broken` exists."""
     path = root / 'adapter.sh'

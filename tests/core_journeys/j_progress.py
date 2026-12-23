@@ -38,7 +38,7 @@ import urllib.request
 
 import j_files
 from harness import run
-from j_files import CHAT, RELAY, wait
+from j_files import CHAT, RELAY, kept, wait
 
 sys.path.insert(0, str(RELAY.parent))
 from telegram_relay import sent_before  # noqa: E402
@@ -207,6 +207,7 @@ def killed_in_the_middle():
     with Rig() as x:
         x.say('Go [fixture:texts=One.+Two.+Three.+Built.,every=3000,linger=100]')
         told(x, 'One.')
+        kept(x)
         x.restart()
         quiet(x)
         assert shown(x) == ['One.\n\nTwo.\n\nThree.', 'Built.'], shown(x)
