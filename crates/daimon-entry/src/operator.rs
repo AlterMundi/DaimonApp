@@ -354,6 +354,44 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
     }
 }
 
+/// Sends an operator's request to the running entry of a config, found by its
+/// `ready_file`: its answer, or the exit code and what to say.
+pub(crate) fn ask(path: &str, target: &str, body: &Value) -> Result<String, (i32, String)> {
+    let config: Config = std::fs::read(path)
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+        .map_err(|e| (2, format!("bad config: {e}")))?;
+    let secret = control_secret(&config)
+        .map_err(|e| (1, e))?
+        .ok_or_else(|| (1, "the entry has no control_secret".to_string()))?;
+    let status = ready_status(&config.ready_file).map_err(|e| (1, e))?;
+    let auth = format!("Bearer {secret}");
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let sent = http::post(
+        &format!("http://{status}{target}"),
+        &headers,
+        body.to_string().as_bytes(),
+        Duration::from_secs(30),
+    );
+    match sent {
+        http::Sent::Answered { status: 200, body } => {
+            Ok(String::from_utf8_lossy(&body).into_owned())
+        }
+        http::Sent::Answered { status, body } => Err((
+            1,
+            format!("refused ({status}): {}", String::from_utf8_lossy(&body)),
+        )),
+        http::Sent::Refused => Err((1, format!("the entry at {status} is not running"))),
+        http::Sent::Unacknowledged => Err((
+            1,
+            "sent, and no answer came back: see /v1/observe before asking again".into(),
+        )),
+    }
+}
+
 /// An absolute form of a path without resolving its final component (a
 /// symlink there stays one, and the entry refuses it as the CLI did).
 fn absolute(path: &str) -> std::io::Result<String> {

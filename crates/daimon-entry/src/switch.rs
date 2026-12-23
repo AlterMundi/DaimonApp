@@ -49,7 +49,6 @@
 use std::io::Read as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
-use std::time::Duration;
 
 use daimon_core::CoreError;
 use daimon_core::host::{Host, HostHandle};
@@ -58,8 +57,8 @@ use daimon_core::model::Author;
 use rustix::fs::OFlags;
 use serde_json::{Value, json};
 
-use crate::operator::{answer, authorized, control_secret, operator, ready_status, status_of};
-use crate::{Config, http};
+use crate::http;
+use crate::operator::{answer, ask, authorized, operator, status_of};
 
 /// The most a seed file may hold (as #1838's renewal).
 pub(crate) const MAX_SEED_FILE: u64 = 4 * 1024 * 1024;
@@ -331,39 +330,7 @@ fn cli_inner(args: &[String]) -> Result<String, (i32, String)> {
             return Err(usage());
         }
     }
-    let config: Config = std::fs::read(path)
-        .map_err(|e| e.to_string())
-        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-        .map_err(|e| (2, format!("bad config: {e}")))?;
-    let secret = control_secret(&config)
-        .map_err(|e| (1, e))?
-        .ok_or_else(|| (1, "the entry has no control_secret".to_string()))?;
-    let status = ready_status(&config.ready_file).map_err(|e| (1, e))?;
-    let auth = format!("Bearer {secret}");
-    let headers = [
-        ("Authorization", auth.as_str()),
-        ("Content-Type", "application/json"),
-    ];
-    let sent = http::post(
-        &format!("http://{status}/v1/switch-harness"),
-        &headers,
-        body.to_string().as_bytes(),
-        Duration::from_secs(30),
-    );
-    match sent {
-        http::Sent::Answered { status: 200, body } => {
-            Ok(String::from_utf8_lossy(&body).into_owned())
-        }
-        http::Sent::Answered { status, body } => Err((
-            1,
-            format!("refused ({status}): {}", String::from_utf8_lossy(&body)),
-        )),
-        http::Sent::Refused => Err((1, format!("the entry at {status} is not running"))),
-        http::Sent::Unacknowledged => Err((
-            1,
-            "sent, and no answer came back: see /v1/observe before asking again".into(),
-        )),
-    }
+    ask(path, "/v1/switch-harness", &body)
 }
 
 /// An absolute form of a path without resolving its final component (a
@@ -386,6 +353,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use daimon_core::events::EventKind;
     use daimon_core::host::{Host, Launcher};
@@ -394,6 +362,8 @@ mod tests {
     use daimon_core::{Core, Store};
 
     use super::*;
+    use crate::Config;
+    use crate::operator::control_secret;
 
     struct NoHarness;
     impl Launcher for NoHarness {

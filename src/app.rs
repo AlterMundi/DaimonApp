@@ -250,7 +250,7 @@ impl Drop for CommandActivity {
 #[derive(Clone)]
 struct SessionWorkerHandle {
     sender: mpsc::UnboundedSender<QueuedTurn>,
-    cancel: Arc<StdMutex<Option<CancellationToken>>>,
+    cancel: stop_orders::CancelSlot,
     steer: Arc<StdMutex<Option<ActiveTurnSteerHandle>>>,
 }
 
@@ -3997,7 +3997,8 @@ impl App {
                 // queued instruction into it under the existing correlation.
                 let (turn, capacity) = if turn.interaction.is_some() {
                     let wait_cancel = CancellationToken::new();
-                    *cancel.lock().expect("cancel mutex poisoned") = Some(wait_cancel.clone());
+                    *cancel.lock().expect("cancel mutex poisoned") =
+                        Some(stop_orders::TurnStop::new(wait_cancel.clone()));
                     let wait = shared.worker_budget.acquire(key, &wait_cancel);
                     tokio::pin!(wait);
                     loop {
@@ -4222,16 +4223,20 @@ impl App {
     }
 
     async fn interrupt_session(&self, key: SessionKey) -> bool {
-        let handle = self.workers.lock().await.get(&key).cloned();
-        let Some(handle) = handle else {
-            return false;
-        };
-        if let Some(cancel) = handle.cancel.lock().expect("cancel mutex poisoned").clone() {
-            cancel.cancel();
-            true
-        } else {
-            false
-        }
+        self.interrupt_worker(key).await.is_some()
+    }
+
+    /// Stop what the worker of `key` runs now. Every caller carries a
+    /// person's order.
+    async fn interrupt_worker(&self, key: SessionKey) -> Option<stop_orders::TurnStop> {
+        let handle = self.workers.lock().await.get(&key).cloned()?;
+        let stop = handle
+            .cancel
+            .lock()
+            .expect("cancel mutex poisoned")
+            .clone()?;
+        stop.order(|turn| self.shared.store.mark_person_stopped(turn));
+        Some(stop)
     }
 
     async fn render_history_page(

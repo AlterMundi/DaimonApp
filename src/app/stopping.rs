@@ -278,14 +278,17 @@ pub(super) async fn command(
         let worker = app.workers.lock().await.get(&key).cloned();
         let requested = if let Some(worker) = worker {
             let cancel = worker.cancel.lock().expect("cancel mutex poisoned");
-            let token = cancel.as_ref().filter(|token| !token.is_cancelled());
-            if let Some(token) = token
+            // The worker may already run a later turn than the named one.
+            let stop = cancel
+                .as_ref()
+                .filter(|stop| !stop.is_cancelled() && stop.turn() == Some(local_turn));
+            if let Some(stop) = stop
                 && app
                     .shared
                     .store
                     .owned_topic_turn_running(key, human, local_turn)?
             {
-                token.cancel();
+                stop.order(|turn| app.shared.store.mark_person_stopped(turn));
                 true
             } else {
                 false

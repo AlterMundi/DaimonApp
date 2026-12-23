@@ -737,7 +737,10 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
     let native = native_goal_of(m1)?;
     let gateway = table_rows(m1, "gateway_goals").into_iter().next();
     if gateway.is_none() {
-        if let Some(n) = &native {
+        if let Some(n) = native
+            .as_ref()
+            .filter(|n| !no_goal_left(n["status"].as_str()))
+        {
             return Err(BridgeError::Unrepresented(format!(
                 "a native goal ({}) with no Gateway goal row: the bundle has only its objective's digest",
                 n["status"]
@@ -841,6 +844,15 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
         )?;
     }
     Ok(ConversationBundle::new(conv, docs))
+}
+
+/// Whether a goal's recorded status says that no goal is left: the one rule
+/// of every gate a move passes. `cleared` is what `/goal clear` leaves behind:
+/// Claude's transcript keeps the goal's record, so its reader never says
+/// `none` again. Any other status refuses the move, a finished one too.
+#[must_use]
+pub fn no_goal_left(status: Option<&str>) -> bool {
+    matches!(status, Some("none" | "cleared"))
 }
 
 /// The native goal M1 recorded for the effective native session: `None`
@@ -1465,6 +1477,7 @@ fn delivery_state(phase: &str, message: Option<String>) -> DeliveryState {
         // Possibly sent: it stays uncertain, never sent again automatically.
         _ => DeliveryState::Uncertain {
             since: Timestamp(0),
+            revision: 0,
         },
     }
 }

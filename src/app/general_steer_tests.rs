@@ -520,6 +520,15 @@ async fn claude_general_stop_order_interrupts_its_steering_turn_natively() {
         let stop = submit_general_text(&app, &binding, order).await;
         let interrupted = settled_general_input(&app, entry, &first).await;
         assert_eq!(interrupted.phase, "claude_unconfirmed", "{order}");
+        // The failure guard reads this order: the turn is no failure.
+        let ordered = format!("person_stopped_turn:{local}");
+        assert!(
+            app.shared
+                .store
+                .bot_state_value(&ordered)
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(interrupted.local_turn, Some(local));
         assert!(
             app.shared.store.stop_order_native_confirmed(local).unwrap(),

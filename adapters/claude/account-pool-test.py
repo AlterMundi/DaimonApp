@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
@@ -342,7 +343,7 @@ class BrokerTest(unittest.TestCase):
                 return pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=session,
                                        origin=pinned["email"], target=target["email"],
                                        authenticate=slots.authenticate, **extra)
-            console = move(native, console_scopes=scopes)
+            console = move(native, console_scopes=scopes, writerGone=True)
             sdk = move(sdk_native, sdk_scope="c" * 64)
             # The worker dies here. A later worker reads a copy of the committed state.
             copy = Path(directory) / "restarted"
@@ -587,7 +588,8 @@ class BrokerTest(unittest.TestCase):
                 return pooler.hand_off(
                     slots.pool, home=slots.home, workspace=slots.workspace, native=native,
                     origin=origin["email"], target=slots.pool["accounts"][target_index]["email"],
-                    authenticate=slots.authenticate, console_scopes=console_scopes)
+                    authenticate=slots.authenticate, console_scopes=console_scopes,
+                    writerGone=console_scopes is not None)
             second = move(first, 1, scopes)
             self.assertTrue(pooler.console_handoff_matches(slots.pool, native, *scopes, second))
             third = move(second, 2, scopes)
@@ -768,14 +770,30 @@ class BrokerTest(unittest.TestCase):
             self.assertIn("settings.json", again["slots"][1]["changed"])
             self.assertEqual(json.loads((second / "settings.json").read_text())["hooks"], hooks)
 
-    def test_pool_file_accepts_deployed_continuations_and_rejects_bad_slots(self):
+    def test_pool_file_ignores_leftover_continuations_and_rejects_bad_slots(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory, count=2)
             path = Path(directory) / "pool.json"
-            raw = {**slots.pool, "continuations": {str(uuid4()): {"email": "1@example.invalid",
-                                                                   "previousScope": "a" * 64}}}
+            native = str(uuid4())
+            raw = {**slots.pool, "continuations": {native: {"email": "1@example.invalid", "previousScope": "a" * 64},
+                                                   "not-a-session": "anything"}}
             private_write(path, json.dumps(raw).encode())
-            self.assertEqual(len(pooler.load_pool(str(path))["continuations"]), 1)
+            # Retired: still a valid file, nothing chooses by it.
+            pool = pooler.load_pool(str(path))
+            self.assertNotIn("continuations", pool)
+            first = pooler.select_account(pool, home=slots.home, workspace=slots.workspace, native=native,
+                                          resumed=False, original={"email": "0@example.invalid",
+                                          "configurationDirectory": None, "binary": "/legacy"},
+                                          authenticate=slots.authenticate)
+            private_write(slots.transcript(0 if first["slot"] == "ai001" else 1, native)[1], b'{"turn":1}\n')
+            again = pooler.select_account(pool, home=slots.home, workspace=slots.workspace, native=native,
+                                          resumed=True, scope="a" * 64, original={"email": "0@example.invalid",
+                                          "configurationDirectory": None, "binary": "/legacy"},
+                                          authenticate=slots.authenticate)
+            self.assertEqual((again["slot"], again.get("previousScope")), (first["slot"], None))
+            with pooler.closing(pooler.database(pool)) as db:
+                self.assertEqual(db.execute("SELECT key, detail FROM journal WHERE kind='pool_configuration_leftover'")
+                                 .fetchall(), [("continuations", '{"why": "retired_and_ignored"}')])
             raw["accounts"][1]["slot"] = "ai001"
             private_write(path, json.dumps(raw).encode())
             with self.assertRaises(ValueError):
@@ -1433,6 +1451,295 @@ class FloatingFloorTest(unittest.TestCase):
                 adopt()
             kinds = [e["kind"] for e in pooler.report(slots.pool)["recentJournal"]]
             self.assertEqual(kinds, ["adopted_by_proxy", "adopted_by_proxy"])
+
+
+class AccountOwnerTest(unittest.TestCase):
+    """A resumed console session runs on the slot of its transcript's latest
+    `session-owner`, so Claude Code's account-owner dialog never appears."""
+
+    def owned(self, owner=0, pinned=2, count=3, transcript=None):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        slots = FakeSlots(directory.name, count=count)
+        self.logins = [str(uuid4()) for _ in range(count)]
+        for index, login in enumerate(self.logins):
+            self.identity(slots, index, login)
+        native = str(uuid4())
+        self.pin(slots, native, pinned)
+        self.emails = [account["email"] for account in slots.pool["accounts"]]
+        login = self.logins[owner] if isinstance(owner, int) else owner
+        private_write(slots.transcript(pinned, native)[1],
+                      transcript if transcript is not None else self.history(native, login))
+        return slots, native
+
+    @staticmethod
+    def history(native, login, *uuids):
+        owner = {"type": "session-owner", "accountUuid": login, "organizationUuid": "org", "via": "login",
+                 "sessionId": native}
+        rows = [owner] + [{"type": kind, "uuid": uuid, "sessionId": native}
+                          for kind, uuid in zip(("user", "assistant") * 8, uuids or ("u1", "a1"))] + [owner]
+        return "".join(json.dumps(row) + "\n" for row in rows).encode()
+
+    @staticmethod
+    def identity(slots, index, login):
+        config = Path(slots.pool["accounts"][index]["configurationDirectory"])
+        private_write(config / ".claude.json", json.dumps({"oauthAccount": {
+            "accountUuid": login, "emailAddress": f"{index}@example.invalid"}}).encode())
+
+    @staticmethod
+    def pin(slots, native, index):
+        account = slots.pool["accounts"][index]
+        with pooler.closing(pooler.database(slots.pool)) as db:
+            db.execute("INSERT OR REPLACE INTO pins VALUES(?,?,?,?)",
+                       (native, account["email"], account["configurationDirectory"], "/claude"))
+
+    @staticmethod
+    def limit(slots, email, resets):
+        with pooler.closing(pooler.database(slots.pool)) as db:
+            db.execute("INSERT OR REPLACE INTO limits VALUES(?,?)", (email, resets))
+
+    @staticmethod
+    def journal(slots, kind):
+        with pooler.closing(pooler.database(slots.pool)) as db:
+            return [(origin, target, json.loads(detail)) for origin, target, detail in db.execute(
+                "SELECT origin,target,detail FROM journal WHERE kind=? ORDER BY id", (kind,))]
+
+    @staticmethod
+    def pinned(slots, native):
+        with pooler.closing(pooler.database(slots.pool)) as db:
+            return db.execute("SELECT email FROM pins WHERE native=?", (native,)).fetchone()[0]
+
+    def test_a_session_on_another_slot_moves_to_its_owner_by_the_verified_export(self):
+        slots, native = self.owned(owner=0, pinned=2)
+        # The owner's slot holds an old copy that diverged: kept aside, never resumed.
+        _, stale, _ = slots.transcript(0, native)
+        private_write(stale, b'{"type":"user","uuid":"u0"}\n')
+        hours_ago = time.time() - 3 * 3600
+        os.utime(stale, (hours_ago, hours_ago))
+        offer = slots.select(native, resumed=True, scope="a" * 64)
+        self.assertEqual(offer["reason"], "claude_pool_owner_handoff")
+        self.assertEqual((offer["handoff"]["from"]["slot"], offer["handoff"]["to"]["slot"],
+                          offer["handoff"]["reason"]), ("ai003", "ai001", "owner"))
+        moved = pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=native,
+                                origin=self.emails[2], target=self.emails[0], reason="owner",
+                                console_scopes=("p" * 64, "a" * 64), authenticate=slots.authenticate,
+                                writerGone=True)
+        self.assertEqual((moved["slot"], moved["handedOff"]), ("ai001", True))
+        self.assertEqual(stale.read_bytes(), slots.transcript(2, native)[1].read_bytes())
+        aside, = stale.parent.glob(f"{native}.jsonl.diverged-*")
+        self.assertEqual(aside.read_bytes(), b'{"type":"user","uuid":"u0"}\n')
+        with pooler.closing(pooler.database(slots.pool)) as db:
+            self.assertEqual(db.execute("SELECT origin,target,reason FROM transitions WHERE native=?",
+                                        (native,)).fetchall(), [("ai003", "ai001", "owner")])
+        # On its owner's slot it stays: no dialog, no further move.
+        self.assertEqual(slots.select(native, resumed=True)["slot"], "ai001")
+        self.assertEqual([(o, t) for o, t, _ in self.journal(slots, "owner_move_offer")], [("ai003", "ai001")])
+
+    def test_its_owners_limited_slot_is_waited_for_never_another(self):
+        reset = int(time.time()) + 600
+        slots, native = self.owned(owner=0, pinned=2)
+        self.limit(slots, self.emails[0], reset)
+        self.assertEqual(slots.select(native, resumed=True, scope="a" * 64),
+                         {"reason": "claude_owner_subscription_unavailable", "slot": "ai001", "resetsAt": reset})
+        self.assertEqual(self.pinned(slots, native), self.emails[2])
+        # Pinned to its owner's slot, limited, with another slot free: the same wait.
+        slots, native = self.owned(owner=0, pinned=0)
+        self.limit(slots, self.emails[0], reset)
+        self.assertEqual(slots.select(native, resumed=True, scope="a" * 64),
+                         {"reason": "claude_owner_subscription_unavailable", "slot": "ai001", "resetsAt": reset})
+        # Logged out: a wait with no reset to name.
+        self.limit(slots, self.emails[0], 0)
+        slots.logged_out.add(self.emails[0])
+        self.assertEqual(slots.select(native, resumed=True),
+                         {"reason": "claude_owner_subscription_unavailable", "slot": "ai001"})
+        self.assertEqual(self.pinned(slots, native), self.emails[0])
+
+    def test_every_selection_rule_defers_to_the_owner(self):
+        # A quota move the broker would rank elsewhere goes to the owner instead.
+        slots, native = self.owned(owner=0, pinned=2)
+        self.limit(slots, self.emails[2], int(time.time()) + 600)
+        roomy = lambda db, email, now: .9 if email == self.emails[1] else .5
+        with patch.object(pooler, "headroom", roomy):
+            offer = slots.select(native, resumed=True, scope="a" * 64)
+        self.assertEqual((offer["handoff"]["to"]["slot"], offer["handoff"]["reason"]), ("ai001", "owner"))
+        # Without an owner record the same selection is today's quota decision.
+        slots, plain = self.owned(owner=0, pinned=2, transcript=b'{"type":"user","uuid":"u1"}\n')
+        self.limit(slots, self.emails[2], int(time.time()) + 600)
+        with patch.object(pooler, "headroom", roomy):
+            offer = slots.select(plain, resumed=True, scope="a" * 64)
+        self.assertEqual((offer["handoff"]["to"]["slot"], offer["decision"]["action"]), ("ai002", "transfer"))
+
+        # An early (headroom) move never leaves the owner's slot.
+        for transcript, expected in ((None, "ai001"), (b'{"type":"user","uuid":"u1"}\n', "claude_pool_headroom_handoff")):
+            slots, native = self.owned(owner=0, pinned=0, transcript=transcript)
+            slots.pool["proactiveMoves"] = True
+            low = lambda db, email, now: .05 if email == self.emails[0] else .9
+            with patch.object(pooler, "headroom", low):
+                chosen = slots.select(native, resumed=True, scope="a" * 64)
+            self.assertEqual(chosen.get("slot", chosen.get("reason")), expected)
+
+        # At commit, a console move to a slot that is not the owner's is refused.
+        slots, native = self.owned(owner=0, pinned=2)
+        refused = pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=native,
+                                  origin=self.emails[2], target=self.emails[1], console_scopes=("p" * 64, "a" * 64),
+                                  authenticate=slots.authenticate)
+        self.assertEqual(refused, {"reason": "console_account_owner_dialog", "owner": "owner"})
+        self.assertEqual(self.pinned(slots, native), self.emails[2])
+        # Agent SDK sessions show no dialog: the rule is not theirs.
+        self.limit(slots, self.emails[2], int(time.time()) + 600)
+        with patch.object(pooler, "headroom", roomy):
+            offer = slots.select(native, resumed=True, sdk=True)
+        self.assertEqual(offer["handoff"]["to"]["slot"], "ai002")
+
+    # Review round 3: one gate decides whether any move may commit.
+
+    def test_a_known_owner_whose_move_is_not_allowed_holds_and_never_runs_elsewhere(self):
+        slots, native = self.owned(owner=0, pinned=2)
+        slots.pool["failover"] = False
+        self.assertEqual(slots.select(native, resumed=True),
+                         {"reason": "claude_owner_move_unavailable", "slot": "ai001", "why": "failover_off"})
+        slots.pool["failover"] = True
+        self.assertEqual(slots.select(native, resumed=True, allowHandoff=False),
+                         {"reason": "claude_owner_move_unavailable", "slot": "ai001", "why": "move_not_allowed_now"})
+        self.assertEqual(self.pinned(slots, native), self.emails[2])
+        self.assertEqual([w["why"] for _, _, w in self.journal(slots, "owner_move_held")], ["failover_off"],
+                         "at most hourly")
+
+    def gate_case(self, kind, broken):
+        """A session pinned to ai003, moving to ai001 by KIND, with one gate
+        (or none) BROKEN. Returns the commit's result and the pin after it."""
+        owner = 1 if broken == "owner" else 0
+        slots, native = self.owned(owner=owner, pinned=2)
+        source = slots.transcript(2, native)[1]
+        extra = {"reason": kind, "console_scopes": ("p" * 64, "a" * 64),
+                 "writerGone": None if broken == "writer" else True}
+        if kind == "headroom":
+            slots.pool["proactiveMoves"] = True
+        if broken == "history":
+            source.unlink()
+        if broken == "target":
+            self.limit(slots, self.emails[0], int(time.time()) + 600)
+        room = lambda db, email, now: .05 if email == self.emails[2] else .9
+        with patch.object(pooler, "headroom", room):
+            result = pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=native,
+                                     origin=self.emails[2], target=self.emails[0],
+                                     authenticate=slots.authenticate, **extra)
+        return result, self.pinned(slots, native)
+
+    def test_each_gate_failing_alone_refuses_every_kind_of_move(self):
+        expected = {"owner": "console_account_owner_dialog", "writer": "console_stop_unconfirmed",
+                    "target": "claude_pinned_subscription_unavailable"}
+        for kind in ("quota", "expired", "auth", "headroom", "owner"):
+            with self.subTest(kind=kind, broken=None):
+                result, pin = self.gate_case(kind, None)
+                self.assertEqual((result.get("slot"), result.get("handedOff"), pin), ("ai001", True, self.emails[0]))
+            for broken in ("owner", "history", "writer", "target"):
+                with self.subTest(kind=kind, broken=broken):
+                    result, pin = self.gate_case(kind, broken)
+                    reason = expected.get(broken, "claude_continuation_history_unverified")
+                    self.assertEqual(result["reason"], reason)
+                    self.assertEqual(pin, self.emails[2], "the pin stays")
+
+    def test_an_undated_refusal_of_the_owners_slot_is_checked_again_within_the_hour(self):
+        slots, native = self.owned(owner=0, pinned=2)
+        now = int(time.time())
+        pooler.record_usage(slots.pool, None, [{"window": "five_hour", "status": "rejected"}], now=now,
+                            directory=slots.pool["accounts"][0]["configurationDirectory"])
+        self.assertEqual(slots.select(native, resumed=True, now=now + 60),
+                         {"reason": "claude_owner_subscription_unavailable", "slot": "ai001",
+                          "recheckAt": now + pooler.UNDATED_REJECTION_SECONDS})
+        # Eight days later with no new observation it no longer waits: the
+        # owner's slot is offered again, with no model call to find out.
+        offer = slots.select(native, resumed=True, now=now + 8 * 86400)
+        self.assertEqual(offer["handoff"]["to"]["slot"], "ai001")
+
+    def test_ordinary_selection_never_chooses_an_unusable_target(self):
+        """Expired, past its drainingAt, or refused without a reset time: no
+        new session and no move (quota or owner) chooses it, console or SDK."""
+        now = int(time.time())
+        def unusable(slots, cause):
+            account = slots.pool["accounts"][0]
+            if cause == "expired":
+                account["expiresAt"] = now - 1
+            elif cause == "draining":
+                account["drainingAt"] = now - 1
+            else:
+                pooler.record_usage(slots.pool, None, [{"window": "five_hour", "status": "rejected"}], now=now,
+                                    directory=account["configurationDirectory"])
+        for sdk in (False, True):
+            for cause in ("expired", "draining", "undated_refusal"):
+                with self.subTest(sdk=sdk, cause=cause):
+                    # A new session.
+                    slots, _ = self.owned(owner=0, pinned=2, transcript=b'{"type":"user","uuid":"u1"}\n')
+                    unusable(slots, cause)
+                    fresh = slots.select(str(uuid4()), sdk=sdk, now=now + 60)
+                    self.assertNotEqual(fresh.get("slot"), "ai001")
+                    # A quota move away from a limited pin.
+                    slots, native = self.owned(owner=0, pinned=2, transcript=b'{"type":"user","uuid":"u1"}\n')
+                    unusable(slots, cause)
+                    slots.pool["accounts"][1]["expiresAt"] = now - 1
+                    self.limit(slots, self.emails[2], now + 600)
+                    moved = slots.select(native, resumed=True, sdk=sdk, now=now + 60)
+                    self.assertNotIn("handoff", moved)
+                    self.assertEqual(moved["reason"], "claude_pinned_subscription_unavailable")
+                    # An owner move (console): the owner's unusable slot is waited for.
+                    if not sdk:
+                        slots, native = self.owned(owner=0, pinned=2)
+                        unusable(slots, cause)
+                        self.assertEqual(slots.select(native, resumed=True, now=now + 60)["reason"],
+                                         "claude_owner_subscription_unavailable")
+
+    def test_an_unknown_owner_keeps_the_pin_and_nothing_moves(self):
+        damaged = self.history(str(uuid4()), "x") + b'{"type":"session-owner","accountUuid":"ab\n'
+        slots, native = self.owned(pinned=2, transcript=damaged)
+        self.assertEqual(slots.select(native, resumed=True)["slot"], "ai003")
+        self.assertEqual(self.journal(slots, "owner_unknown"),
+                         [("ai003", None, {"kept": "pin", "why": "damaged_owner_record"})])
+        # Limited: it waits on its pin; no slot is offered.
+        reset = int(time.time()) + 600
+        self.limit(slots, self.emails[2], reset)
+        self.assertEqual(slots.select(native, resumed=True),
+                         {"reason": "claude_pinned_subscription_unavailable", "resetsAt": reset})
+        self.assertNotIn("handoff", slots.select(native, resumed=True, scope="a" * 64))
+        self.assertEqual(len(self.journal(slots, "owner_unknown")), 1, "at most hourly")
+        # A record without its login is damaged too.
+        slots, native = self.owned(pinned=2, transcript=b'{"type":"session-owner","via":"login"}\n')
+        self.assertEqual(slots.select(native, resumed=True)["slot"], "ai003")
+        # No slot matched, and one slot's login cannot be read: it may be the owner's.
+        slots, native = self.owned(owner=str(uuid4()), pinned=2)
+        (Path(slots.pool["accounts"][1]["configurationDirectory"]) / ".claude.json").write_text("{")
+        self.assertEqual(slots.select(native, resumed=True)["slot"], "ai003")
+        self.assertEqual(self.journal(slots, "owner_unknown")[0][2]["why"], "slot_login_unreadable")
+        if os.geteuid():
+            slots, native = self.owned(owner=0, pinned=2)
+            path = slots.transcript(2, native)[1]
+            path.chmod(0)
+            self.addCleanup(path.chmod, 0o600)
+            self.assertEqual(pooler.latest_session_owner(path), {"unknown": "transcript_unreadable"})
+
+    def test_an_owner_outside_the_pool_fails_at_once_with_its_exit(self):
+        slots, native = self.owned(owner=str(uuid4()), pinned=2)
+        self.assertEqual(slots.select(native, resumed=True),
+                         {"reason": "console_account_owner_dialog", "owner": "outside_pool"})
+        self.assertEqual([o for o, _, _ in self.journal(slots, "owner_outside_pool")], ["ai003"])
+        # A fresh session is not resumed: no owner, today's selection.
+        self.assertIn("slot", slots.select(str(uuid4())))
+
+    def test_the_latest_owner_record_counts_and_quoted_words_do_not(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "t.jsonl"
+            self.assertIsNone(pooler.latest_session_owner(path))
+            private_write(path, b"")
+            self.assertIsNone(pooler.latest_session_owner(path))
+            rows = [{"type": "session-owner", "accountUuid": "first", "organizationUuid": "o"},
+                    {"type": "session-owner", "accountUuid": "second", "organizationUuid": "o"},
+                    {"type": "user", "uuid": "u", "message": {"content": json.dumps(
+                        {"type": "session-owner", "accountUuid": "quoted"})}},
+                    {"type": "assistant", "uuid": "a", "note": "session-owner"}]
+            private_write(path, "".join(json.dumps(row) + "\n" for row in rows).encode())
+            self.assertEqual(pooler.latest_session_owner(path), {"accountUuid": "second", "organizationUuid": "o"})
+            private_write(path, b'{"type":"user","uuid":"u"}\n')
+            self.assertIsNone(pooler.latest_session_owner(path))
 
 
 if __name__ == "__main__":
