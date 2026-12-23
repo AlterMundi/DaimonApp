@@ -516,6 +516,7 @@ impl Codex {
         };
         Some(Native::TaskEnded {
             ended,
+            heard: false,
             tasks: self.running(),
         })
     }
@@ -1774,7 +1775,9 @@ mod tests {
             .iter()
             .filter_map(|n| match n {
                 Native::Background(tasks) => Some((tasks.clone(), None)),
-                Native::TaskEnded { ended, tasks } => Some((tasks.clone(), Some(ended.clone()))),
+                Native::TaskEnded { ended, tasks, .. } => {
+                    Some((tasks.clone(), Some(ended.clone())))
+                }
                 _ => None,
             })
             .collect();
