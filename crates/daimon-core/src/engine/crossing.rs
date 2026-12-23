@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use super::{Core, Link};
 use crate::contract::{CloseAnswer, Request};
 use crate::error::CoreError;
-use crate::ids::{ConversationId, SessionId, Timestamp};
+use crate::ids::{ConversationId, Listened, SessionId, Timestamp};
 use crate::model::{DeliveryState, GoalStatus, SessionState, TopicCreationState, TurnState};
 
 /// No answer in this time is not rest: the conversation goes on.
@@ -64,8 +64,8 @@ struct Ask {
 enum Asked {
     #[default]
     Not,
-    /// Waits for the answer, until then.
-    Out(Timestamp),
+    /// Waits for the answer, since then.
+    Out(Listened),
     /// The adapter is at rest, and says so if it no longer is.
     Rests,
     /// It was told to leave. How long that may take is its worker's own
@@ -202,7 +202,7 @@ impl Core {
                 if let Some(sid) = sid.filter(|_| ask.state == Asked::Rests) {
                     ask.state = Asked::Leaving;
                     if let Some(link) = core.links.get_mut(&sid) {
-                        link.closing = Some(now.plus(SILENT));
+                        link.closing = Some(core.listened);
                     }
                     core.send(&sid, Request::Leave);
                 }
@@ -249,7 +249,7 @@ impl Core {
         }
         let holds = match ask.state {
             Asked::Closed | Asked::Leaving | Asked::Rests => true,
-            Asked::Out(until) if now < until => true,
+            Asked::Out(since) if self.listened_since(since) < ANSWER => true,
             Asked::Out(_) => {
                 ask.stays("the adapter did not say whether it is at rest".into(), now);
                 ask.next = now.plus(AGAIN);
@@ -267,7 +267,7 @@ impl Core {
                 }
                 Ok(Some(_)) if ask.next > now => false,
                 Ok(Some(sid)) => {
-                    ask.state = Asked::Out(now.plus(ANSWER));
+                    ask.state = Asked::Out(self.listened);
                     self.send(&sid, Request::CloseAtRest);
                     true
                 }
@@ -309,7 +309,7 @@ impl Core {
             return Err("the conversation is held".into());
         }
         let link = self.link(&sid);
-        if link.steers_due.is_some() {
+        if link.steers_since.is_some() {
             return Err("a message given to the last turn has no answer yet".into());
         }
         if !link.opened {
@@ -326,7 +326,7 @@ impl Core {
         if self.state.goals.get(id).is_some_and(|g| {
             g.status == GoalStatus::Active && g.waiting.is_none() && g.braked.is_none()
         }) && link.caps().native_goal.is_some()
-            && hook.is_some_and(|at| at.plus(self.config.interrupt_grace_ms) > self.now)
+            && hook.is_some_and(|at| self.listened_since(*at) < self.config.interrupt_grace_ms)
         {
             // Its stop hook asks right after the turn: asked before that, the
             // adapter would say each time that its turn is still ending.
@@ -351,7 +351,8 @@ impl Core {
     /// needs another.
     pub(crate) fn closing_tick(&mut self) {
         let now = self.now;
-        let late = |l: &Link| l.closing.is_some_and(|by| by <= now) && l.leaving().is_none();
+        let over = |at| self.listened_since(at) >= SILENT;
+        let late = |l: &Link| l.closing.is_some_and(over) && l.leaving().is_none();
         let late: Vec<SessionId> = self
             .links
             .iter()

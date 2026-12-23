@@ -184,6 +184,24 @@ fn no_answer_and_no_capability_are_not_rest() {
     assert_eq!(why(&s), "its adapter cannot say whether it is at rest");
 }
 
+/// A pause of the host is no silence of the adapter: neither the question nor
+/// the order to leave runs out by it.
+#[test]
+fn a_host_that_did_not_listen_judges_no_adapter() {
+    let (mut s, sid) = idle();
+    update(&mut s, Some("v2"));
+    assert!(asked(&mut s, &sid));
+    s.now += 3_600_000;
+    s.advance(1);
+    answer(&mut s, &sid, CloseAnswer::Rests);
+    assert!(leave(&mut s, &sid), "the answer still counts");
+    s.now += 3_600_000;
+    s.advance(1);
+    assert!(!s.ended.contains(&sid));
+    s.advance(60_000);
+    assert!(s.ended.contains(&sid));
+}
+
 /// The version is current again before the process left: it goes on here.
 #[test]
 fn a_withdrawn_update_serves_again() {
@@ -800,6 +818,7 @@ impl Run {
                 continue;
             }
             self.s.now += 1_000;
+            self.s.core.host_listened(std::time::Duration::from_secs(1));
             self.entry(|s, t| s.core.tick(t));
         }
     }

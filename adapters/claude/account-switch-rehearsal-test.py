@@ -97,6 +97,10 @@ class Rehearsal:
             config = self.root / f"ai00{index + 1}" / "config"
             config.mkdir(parents=True, mode=0o700)
             os.chmod(config.parent, 0o700)
+            # A readable login ending in 30 days: no slot is near its login end (docs: Login end).
+            private_write(config / ".credentials.json", json.dumps({"claudeAiOauth": {
+                "expiresAt": (int(time.time()) + 8 * 3600) * 1000,
+                "refreshTokenExpiresAt": (int(time.time()) + 30 * 86400) * 1000}}).encode())
             accounts.append({"slot": f"ai00{index + 1}", "email": f"{index}@example.invalid",
                              "configurationDirectory": str(config)})
         self.pool = {"stateDirectory": str(self.root / "state"), "binary": "/claude", "accounts": accounts,
@@ -397,8 +401,11 @@ class AccountSwitchRehearsal(unittest.TestCase):
                 member, _, moved = self.r.turn(Console(self.r.native), self.prior)
                 self.assertEqual((member["reason"], moved), ("console_not_idle", False))
         self.assertEqual(self.r.alerts(), [("blocked", "open", "move_console_not_idle")])
-        record = pool_module.breaker_alerts(self.r.pool, producer_id="producer", receiving_scope="scope",
-                                            resource_ref="ref")[-1]
+        records = [r for r in pool_module.breaker_alerts(self.r.pool, producer_id="producer",
+                                                          receiving_scope="scope", resource_ref="ref")
+                   if r["key"] == self.r.native]
+        self.assertEqual(len(records), 1)
+        record = records[0]
         self.assertEqual(record["incident"]["severity"], "error")
         self.assertEqual(record["detail"]["blockedReason"], "console_not_idle")
         self.assertIn("needs a seat move", record["incident"]["summary"])

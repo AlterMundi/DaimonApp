@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId,
+    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId, Listened,
     OriginalId, SessionId, Timestamp, TopicCreationId, TurnId,
 };
 
@@ -679,8 +679,13 @@ pub struct Turn {
     pub state: TurnState,
     /// When it started.
     pub started_at: Timestamp,
-    /// When the core stops waiting for its outcome.
+    /// The date the core stops waiting for its outcome if it stays silent and
+    /// the host is not held. Not measured on ([`Turn::clock`] is), and
+    /// written because earlier releases need it.
     pub deadline: Timestamp,
+    /// What its time is measured from.
+    #[serde(default)]
+    pub clock: TurnClock,
     /// When an interrupt was requested and why, if one was.
     pub interrupt_requested: Option<(Timestamp, InterruptReason)>,
     /// When the core asked it to end at rest for a person's message that
@@ -716,6 +721,43 @@ pub struct Turn {
     /// How many messages the turn completed while it ran (`message`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub messages: u32,
+}
+
+/// The moments a turn's time is measured from, on the listened clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnClock {
+    /// It started.
+    pub started: Listened,
+    /// It last showed work.
+    pub worked: Listened,
+    /// It was asked to stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<Listened>,
+    /// Which of its times was over then, if that is why and it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<TimeOver>,
+}
+
+/// What a turn stopped at its deadline had reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeOver {
+    /// It showed no work for as long as it may.
+    Silence,
+    /// The limit of a whole turn, still at work.
+    Limit,
+}
+
+impl TurnClock {
+    /// Of a turn that starts then.
+    pub(crate) fn at(now: Listened) -> Self {
+        Self {
+            started: now,
+            worked: now,
+            stopped: None,
+            over: None,
+        }
+    }
 }
 
 impl Turn {
