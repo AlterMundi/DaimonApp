@@ -702,6 +702,16 @@ and its directory synced):
 - Each decision (its incident id, its exact projection and the general's
   notice) is written before it is offered anywhere. A state that cannot be
   written delivers nothing until it is.
+- `alerts.json` holds only the four kinds that every entry knows
+  (`topic_turns`, `identity`, `loop_brake`, `goal_recovery`): an entry refuses
+  to start with one it does not know there. Every other kind, `session_start`
+  and any new one, is kept in `alerts-later.json`, in the same form, so a new
+  kind never keeps an earlier entry from starting nor blocks a return to it.
+  An entry from before that file leaves it as it is: an alert still owed there
+  (`rollback-check` names it in `notes`) is delivered, and its episode closed,
+  by the next entry that reads the file. A later entry's kind that this one
+  does not know is delivered as it was written, and its episode is kept open
+  for an entry that knows it. `src/alert_store.rs`.
 - Deliveries wait in an ordered outbox, apart from the episodes in
   progress, so an episode that ends and comes back opens again. Each
   destination takes them in order: a resolution never goes before its open
@@ -759,7 +769,7 @@ Rollback to an entry without the client (for example to 4103bc9b):
    `alerts`, `core.automatic_limit`, `core.human_goal_limit` and any
    `core.background_report_ms` (#1846); the earlier `Config` and `Tunables`
    deny unknown fields.
-3. Keep `alerts.json` and reconcile each destination by actual receipt.
+3. Keep `alerts.json` and `alerts-later.json` and reconcile each destination by actual receipt.
    An `outbox` row is owed to the service while `accepted` is false (an
    open not yet accepted, or a resolution) and to its general (`to`) while
    `told` is false (possibly a stage the service already accepted). An
