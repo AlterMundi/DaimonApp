@@ -700,6 +700,37 @@ def j2_refused():
 
 
 # ---- J14: a record that never settles does not exhaust a shared budget -----
+def j29_lean_resume():
+    """A Muse session past the owner's threshold is left as history: the next
+    message opens a new one that is told what the topic was about, and goes on
+    in it, also after its worker is killed. Below the threshold it stays."""
+    adapter = entry_adapter(TARGET, 'acp-muse')
+    adapter['args'] = [*adapter['args'], '--option', 'lean-resume-tokens=5000']
+    e = Production('acp-muse', adapter=adapter)
+    try:
+        def answered(text, name):
+            said = e.say(text)
+            e.wait('its outcome', lambda: e.outcome(said) == 'settled')
+            e.wait('its answer', lambda: any(f': {name} (I remember' in m.get('text', '') for m in list(e.bot.sent)))
+        answered('The bridge is blue [fixture:tokens=4999]', 'The bridge is blue')
+        answered('Paint it green [fixture:tokens=5000]', 'Paint it green')
+        old, = records(e)
+        answered('What colour is it', 'What colour is it')
+        new, = (r for r in records(e) if r['id'] != old['id'])
+        kept, = (r for r in records(e) if r['id'] == old['id'])
+        assert len(kept['history']) == 2, 'the long session was given it as well'
+        seed, end, asked = new['history'][0]['text'].partition('[end Gateway continuity block]')
+        assert end and 'What colour is it' in asked and 'What colour is it' not in seed, new['history']
+        for part in ('The bridge is blue', 'Paint it green'):
+            # What was asked, and what was answered.
+            assert seed.count(f': {part}') == 2 and f': {part} (I remember' in seed, (part, seed)
+        e.kill_worker()
+        answered('And the other', 'And the other')
+        assert sorted(len(r['history']) for r in records(e)) == [2, 2], [r['history'] for r in records(e)]
+    finally:
+        e.close()
+
+
 def j14(route):
     e = entry(route)
     try:
@@ -1164,6 +1195,8 @@ def main():
     for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
         if r in SELECTED:
             cases.append((f'J27 {r}: a goal the person types goes on by itself until they clear it', lambda r=r: j27_typed_goal(r)))
+    if 'acp-muse' in SELECTED:
+        cases.append(('J29 acp-muse: a session past the threshold goes on in a new one that knows the topic', j29_lean_resume))
     if 'acp-antigravity' in SELECTED:
         cases.append(('J19 acp-antigravity: background work survives an incoming turn',
                       lambda: j19_background_survives('acp-antigravity')))
