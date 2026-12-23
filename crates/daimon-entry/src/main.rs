@@ -367,6 +367,9 @@ pub(crate) struct Tunables {
     consultation_deadline_ms: Option<u64>,
     /// The first re-check after a goal continuation that ran no tool (0: none).
     wait_backoff_ms: Option<u64>,
+    /// How long a harness that wakes its own session may take to tell its model
+    /// that a task ended, before the core does.
+    wait_background_grace_ms: Option<u64>,
     /// The loop brake's bounds (#1636): turns nobody outside asked for, and
     /// continuations of a person's goal.
     automatic_limit: Option<u32>,
@@ -749,11 +752,15 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
     let d = CoreConfig::default();
     let t = &config.core;
     CoreConfig {
+        progress_message: true,
         turn_deadline_ms: t.turn_deadline_ms.unwrap_or(d.turn_deadline_ms),
         turn_max_ms: t.turn_max_ms.unwrap_or(d.turn_max_ms),
         interrupt_grace_ms: t.interrupt_grace_ms.unwrap_or(d.interrupt_grace_ms),
         retry_backoff_ms: t.retry_backoff_ms.unwrap_or(d.retry_backoff_ms),
         wait_backoff_ms: t.wait_backoff_ms.unwrap_or(d.wait_backoff_ms),
+        wait_background_grace_ms: t
+            .wait_background_grace_ms
+            .unwrap_or(d.wait_background_grace_ms),
         automatic_limit: t.automatic_limit.unwrap_or(d.automatic_limit),
         human_goal_limit: t.human_goal_limit.unwrap_or(d.human_goal_limit),
         consultation_deadline_ms: t

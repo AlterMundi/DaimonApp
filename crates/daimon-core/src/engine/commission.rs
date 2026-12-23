@@ -7,7 +7,7 @@
 //! | `answered` (no report) | `report` of either side; a check reminds the executor |
 //! | `progress` | the same |
 //! | `blocked` | any later answer or report; `report` of whoever asked |
-//! | `done`, `declined` | closed |
+//! | `done`, `declined` | closed; `report` declined of whoever asked still withdraws it while its executor is not done |
 //!
 //! Three things end external work, and all of them come back as the same
 //! result: a mark the core checks (a file, a unit, a time; [`super::wait`]),
@@ -18,6 +18,8 @@
 //! spaced ever wider and counted over the whole life of the commission; at
 //! the limit it is `blocked` and shown to the human, and is not checked
 //! again. None of it resets the loop brake.
+
+use std::collections::BTreeSet;
 
 use super::handover::ReturnKey;
 use super::wait::{Conditions, LONGEST, Waiter, every};
@@ -913,7 +915,9 @@ impl Core {
                 continue;
             }
             let at = ended.iter().position(|e| same(e.id.as_ref(), &e.task));
-            let evidence = match (at.map(|at| ended.remove(at)), &m.ended) {
+            let end = at.map(|at| ended.remove(at));
+            let untold = end.is_some_and(|e| e.untold);
+            let evidence = match (end, &m.ended) {
                 (Some(e), _) => task_evidence(e),
                 (None, Some(_)) => continue,
                 (None, None) => UNTOLD.to_string(),
@@ -921,13 +925,15 @@ impl Core {
             let due = m.ended.as_ref().map_or_else(
                 || {
                     // Where the harness reopens its session at the end, the
-                    // model hears of it there first.
+                    // model hears of it there first, unless the harness says
+                    // that it told nobody.
                     let wakes = self.task_support(conversation).is_none_or(|b| b.wakes);
                     let grace = self.config.wait_background_grace_ms;
                     self.now.plus(if wakes { grace } else { 0 })
                 },
                 |e| e.due,
             );
+            let due = if untold { self.now } else { due };
             m.ended = Some(TaskEnd { evidence, due });
             self.put_consultation(c);
         }
@@ -1249,22 +1255,26 @@ impl Core {
         self.commission_moved(&conversation, &id, state);
     }
 
-    /// The requests of other entries served here that are still open and have
-    /// a check date.
+    /// The requests of other entries served here that are still open: with a
+    /// check date, or not given to the harness yet.
     #[must_use]
     pub fn commissions_owed(&self, conversation: &ConversationId) -> Vec<String> {
-        self.state
-            .idx
-            .owed
+        let idx = &self.state.idx;
+        idx.owed
             .iter()
+            .chain(idx.queued.get(conversation).into_iter().flatten())
+            .chain(&idx.retained)
             .filter_map(|oid| self.state.originals.get(oid))
             .filter(|o| &o.conversation == conversation)
             .filter_map(|o| outside_request(o).map(str::to_owned))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
 
     /// Whoever asked settled a request served here, or withdrew it: nobody is
-    /// reminded of it any more. False when nothing of it was open.
+    /// reminded of it any more, and one withdrawn before it started does not
+    /// start. False when nothing of it was open.
     pub fn commission_released(
         &mut self,
         now: Timestamp,
@@ -1276,19 +1286,27 @@ impl Core {
             let open = core
                 .owed(conversation, id)
                 .and_then(|oid| core.original(&oid).ok())
-                .filter(|o| o.commission.as_ref().is_some_and(|m| !m.state.closes()));
+                .filter(|o| {
+                    o.commission
+                        .as_ref()
+                        .map_or(withdrawn, |m| !m.state.closes())
+                });
             let Some(mut o) = open else {
                 return Ok(false);
             };
-            if let Some(m) = o.commission.as_mut() {
-                m.state = if withdrawn {
-                    CommissionState::Declined
-                } else {
-                    CommissionState::Done
-                };
-                m.check_at = None;
-            }
+            let mut m = o.commission.take().unwrap_or_default();
+            m.state = if withdrawn {
+                CommissionState::Declined
+            } else {
+                CommissionState::Done
+            };
+            m.check_at = None;
+            o.commission = Some(m);
+            let request = o.id.clone();
             core.put_original(o);
+            if withdrawn {
+                core.never_start(&request);
+            }
             Ok(true)
         })
     }
@@ -1415,6 +1433,11 @@ impl Core {
     /// Whoever asked for a commission, or started the worker, says where it
     /// stands for them: no answer is needed to close it.
     fn settle(&mut self, cid: &ConsultationId, state: ReportState, text: &str) -> String {
+        if state == ReportState::Declined
+            && let Some(c) = self.withdrawable(cid)
+        {
+            return self.withdraw(c, text);
+        }
         let Some(mut c) = self
             .state
             .consultations
@@ -1456,6 +1479,60 @@ impl Core {
                     "Commission {cid} is blocked and was shown to the human. An answer or the end of the work reopens it; report closes it."
                 )
             }
+        }
+    }
+
+    /// A request to another conversation that whoever asked may still
+    /// withdraw: open, or closed here (by its own word, at its deadline, or by
+    /// a release where any answer closed it) with its executor not done.
+    fn withdrawable(&self, cid: &ConsultationId) -> Option<Consultation> {
+        let c = self.state.consultations.get(cid)?;
+        let over = match self.state.originals.get(&c.request) {
+            Some(request) if self.state.conversations.contains_key(&c.to) => {
+                request.phase.is_terminal()
+            }
+            // Asked outside: closed by an answer, or withdrawn already.
+            _ => {
+                c.withdrawn()
+                    || c.commission
+                        .as_ref()
+                        .is_some_and(|m| m.state.closes() && m.reports.is_empty())
+            }
+        };
+        (c.wait().is_none() && (c.state == ConsultationState::Open || !over)).then(|| c.clone())
+    }
+
+    /// Whoever asked withdraws its request. One that did not start never
+    /// does; one that did goes on, and what it answers is not given. The
+    /// ledger pass does the same for one asked outside this core.
+    fn withdraw(&mut self, mut c: Consultation, text: &str) -> String {
+        let mut m = c.commission.take().unwrap_or_default();
+        m.state = CommissionState::Declined;
+        m.reports.push(Report {
+            state: ReportState::Declined,
+            text: text.to_string(),
+            at: self.now,
+            turn: None,
+        });
+        c.commission = Some(m);
+        let (cid, request) = (c.id.clone(), c.request.clone());
+        let last = c.last_return().unwrap_or(&request).clone();
+        self.close(c, last);
+        self.never_start(&request);
+        format!(
+            "Commission {cid} is withdrawn: if it did not start, it does not run; if it did, what it did stands, and its answer is not given to you."
+        )
+    }
+
+    /// A request withdrawn before it was given to its harness is not given.
+    fn never_start(&mut self, request: &OriginalId) {
+        let waits = |o: &Original| {
+            (is_request(o) || outside_request(o).is_some())
+                && matches!(o.phase, Phase::Queued | Phase::RetainedUnsent { .. })
+        };
+        if self.state.originals.get(request).is_some_and(waits) {
+            self.release_obligation(request);
+            self.force_phase(request, Phase::Interrupted);
         }
     }
 

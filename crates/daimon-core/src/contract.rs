@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 15,
+    minor: 16,
 };
 
 impl ContractVersion {
@@ -138,6 +138,10 @@ pub struct TaskEnded {
     /// Its exit code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// The harness told nobody and will not (1.16): the subagent that started
+    /// it was gone. The core does not wait for the harness to tell it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untold: bool,
     /// Where its output is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -1024,7 +1028,8 @@ pub enum AdapterEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ended: Vec<TaskEnded>,
         /// The ids of those whose end the harness itself told the model, in a
-        /// native turn that then completed (1.14). The core tells the others.
+        /// native turn that then completed (1.14), or tells the subagent that
+        /// started the task. The core tells the others.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         told: Vec<String>,
     },

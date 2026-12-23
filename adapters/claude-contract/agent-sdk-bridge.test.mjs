@@ -11,7 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-import { parse, sdkOptions } from './agent-sdk-bridge.mjs';
+import { parse, sdkOptions, waitGuard } from './agent-sdk-bridge.mjs';
 
 const base = ['--agent-sdk-module', '/sdk/index.mjs', '--claude-executable', '/bin/claude',
   '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
@@ -266,3 +266,22 @@ for (const end of ['', 'throw new Error("stub broke");']) {
     assert.equal(b.frames[0].text.length, 1 << 20);
   });
 }
+
+test('a blocking wait is capped, and one that was cut is refused until the turn ends', async () => {
+  const guard = waitGuard(true);
+  const [before, after] = [guard.hooks.PreToolUse, guard.hooks.PostToolUse].map(([{ hooks: [f] }]) => f);
+  const bash = (command, more = {}) => ({ tool_name: 'Bash', tool_input: { command, ...more } });
+  const loop = 'until curl -s x; do sleep 5; done';
+  assert.deepEqual(await before(bash('cargo test', { timeout: 600_000 })), {});
+  assert.deepEqual(await before(bash(loop, { timeout: 600_000, run_in_background: true })), {});
+  const capped = (await before(bash(loop, { timeout: 600_000 }))).hookSpecificOutput;
+  assert.deepEqual(capped.updatedInput, { command: loop, timeout: 120_000 });
+  // In a mode that asks, it approves nothing.
+  assert.deepEqual(await waitGuard(false).hooks.PreToolUse[0].hooks[0](bash(loop, { timeout: 600_000 })), {});
+  await after({ ...bash(loop), duration_ms: 900 });
+  assert.deepEqual(await before(bash(loop)), {});
+  await after({ ...bash(loop), duration_ms: 120_000 });
+  assert.equal((await before(bash(loop))).hookSpecificOutput.permissionDecision, 'deny');
+  guard.turnEnded();
+  assert.deepEqual(await before(bash(loop)), {});
+});

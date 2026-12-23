@@ -296,6 +296,7 @@ pub(crate) fn with_closing_notice(
             created_at,
             late: None,
             said: None,
+            progress: None,
         };
         if let Ok(v) = serde_json::to_value(&notice) {
             docs.entry("delivery".into())

@@ -1733,6 +1733,7 @@ fn carry_more(
                 created_at: Timestamp(0),
                 late: None,
                 said: None,
+                progress: None,
             };
             put(docs, "delivery", &d.id.0.clone(), &d)?;
         }
@@ -1778,6 +1779,7 @@ fn carry_more(
                 created_at: Timestamp(0),
                 late: None,
                 said: None,
+                progress: None,
             };
             put(docs, "delivery", &x.id.0.clone(), &x)?;
         }
@@ -1882,6 +1884,7 @@ fn carry_back(
     let thread = base["conversation"]["thread"].as_i64().unwrap_or(0);
     let docs = |kind: &str| core.docs.get(kind).cloned().unwrap_or_default();
     let (mut outcomes, mut cross): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
+    let arrived = inventory(base);
     let inputs: BTreeMap<String, Map<String, Value>> = table_rows(base, "conversation_inputs")
         .into_iter()
         .map(|r| (text(r.get("id")), r))
@@ -1937,16 +1940,28 @@ fn carry_back(
             // it unsent while that stop holds the topic and runs it once the
             // human lifts it.
             // Accepted in the old store with no proof of its answer, so
-            // imported uncertain, and not touched here since (never offered
-            // to the harness, never answered): the old store's row stays as
-            // it is, with no outcome to reconcile.
-            let untouched = phase == "uncertain"
+            // imported uncertain, or kept unsent there and closed by its late
+            // packet, and not touched here since (never offered to the
+            // harness, never answered): the old store's row stays as it is,
+            // with no outcome to reconcile.
+            let as_imported = arrived
+                .entries
+                .get(o["id"].as_str().unwrap_or_default())
+                .is_some_and(|e| {
+                    let same = match e.state {
+                        "settled" => phase == "answered",
+                        "uncertain" => phase == "uncertain",
+                        "refused" | "interrupted" => phase == "interrupted",
+                        _ => false,
+                    };
+                    same && match e.old_state.as_str() {
+                        "accepted" => phase == "uncertain",
+                        old => old == "retained_unsent",
+                    }
+                });
+            if as_imported
                 && o["attempts"].as_array().is_none_or(Vec::is_empty)
-                && answer_of(core, o["id"].as_str().unwrap_or_default()).is_empty();
-            if untouched
-                && table_rows(base, "interaction_instructions")
-                    .iter()
-                    .any(|r| text(r.get("id")) == id && text(r.get("phase")) == "accepted")
+                && answer_of(core, o["id"].as_str().unwrap_or_default()).is_empty()
             {
                 continue;
             }

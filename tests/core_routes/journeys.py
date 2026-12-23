@@ -714,6 +714,37 @@ def j2_refused():
 
 
 # ---- J14: a record that never settles does not exhaust a shared budget -----
+def j29_lean_resume():
+    """A Muse session past the owner's threshold is left as history: the next
+    message opens a new one that is told what the topic was about, and goes on
+    in it, also after its worker is killed. Below the threshold it stays."""
+    adapter = entry_adapter(TARGET, 'acp-muse')
+    adapter['args'] = [*adapter['args'], '--option', 'lean-resume-tokens=5000']
+    e = Production('acp-muse', adapter=adapter)
+    try:
+        def answered(text, name):
+            said = e.say(text)
+            e.wait('its outcome', lambda: e.outcome(said) == 'settled')
+            e.wait('its answer', lambda: any(f': {name} (I remember' in m.get('text', '') for m in list(e.bot.sent)))
+        answered('The bridge is blue [fixture:tokens=4999]', 'The bridge is blue')
+        answered('Paint it green [fixture:tokens=5000]', 'Paint it green')
+        old, = records(e)
+        answered('What colour is it', 'What colour is it')
+        new, = (r for r in records(e) if r['id'] != old['id'])
+        kept, = (r for r in records(e) if r['id'] == old['id'])
+        assert len(kept['history']) == 2, 'the long session was given it as well'
+        seed, end, asked = new['history'][0]['text'].partition('[end Gateway continuity block]')
+        assert end and 'What colour is it' in asked and 'What colour is it' not in seed, new['history']
+        for part in ('The bridge is blue', 'Paint it green'):
+            # What was asked, and what was answered.
+            assert seed.count(f': {part}') == 2 and f': {part} (I remember' in seed, (part, seed)
+        e.kill_worker()
+        answered('And the other', 'And the other')
+        assert sorted(len(r['history']) for r in records(e)) == [2, 2], [r['history'] for r in records(e)]
+    finally:
+        e.close()
+
+
 def j14(route):
     e = entry(route)
     try:
@@ -1129,8 +1160,33 @@ def j20_codex_read():
         e.close()
 
 
+def j28_usage(route):
+    """/status tells a person how much is left of the account's limits, as its
+    provider last told the harness."""
+    e = Production(route)
+    try:
+        def status():
+            seen = len(e.bot.sent)
+            e.say('/status', x_control={'command': '/status', 'args': ''})
+            return e.wait('its status', lambda: next(
+                (m['text'] for m in list(e.bot.sent)[seen:] if m.get('text', '').startswith('Status of')), None))
+        assert 'Usage: the harness has told none' in status().splitlines()
+        served = e.say('Hello [fixture:usage=91+34]')
+        e.wait('its answer', lambda: e.outcome(served) == 'settled')
+        usage = [line for line in status().splitlines() if line.startswith('Usage')]
+        assert len(usage) == 2, usage
+        for line, start in zip(usage, ('Usage, 5-hour limit: 9% left, resets at ',
+                                       'Usage, weekly limit: 66% left, resets at ')):
+            assert line.startswith(start) and line.endswith('(UTC-3)'), usage
+    finally:
+        e.close()
+
+
 def main():
     cases = []
+    for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
+        if r in SELECTED:
+            cases.append((f'J28 {r}: /status tells how much is left of the limits', lambda r=r: j28_usage(r)))
     for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
         if r in SELECTED:
             cases.append((f'J21 {r}: after a native compaction the next prompt has the last exchange and the open request',
@@ -1153,6 +1209,8 @@ def main():
     for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
         if r in SELECTED:
             cases.append((f'J27 {r}: a goal the person types goes on by itself until they clear it', lambda r=r: j27_typed_goal(r)))
+    if 'acp-muse' in SELECTED:
+        cases.append(('J29 acp-muse: a session past the threshold goes on in a new one that knows the topic', j29_lean_resume))
     if 'acp-antigravity' in SELECTED:
         cases.append(('J19 acp-antigravity: background work survives an incoming turn',
                       lambda: j19_background_survives('acp-antigravity')))
