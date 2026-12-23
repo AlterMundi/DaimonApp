@@ -183,6 +183,14 @@ pub(super) fn profile(shared: &AppShared) -> Result<crate::interaction::Interact
             .context("Missing interaction profile")?,
     )
 }
+/// [`profile`] on the heap, for a function that reads it in many branches: its
+/// several kilobytes otherwise take room in that frame once per branch.
+#[inline(never)]
+pub(super) fn boxed_profile(
+    shared: &AppShared,
+) -> Result<Box<crate::interaction::InteractionConfig>> {
+    profile(shared).map(Box::new)
+}
 
 pub(super) fn enrolled(shared: &AppShared, key: SessionKey) -> bool {
     profile(shared).is_ok_and(|c| c.chat_id == key.chat_id && c.target(key.thread_id).is_some())

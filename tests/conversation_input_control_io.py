@@ -760,14 +760,13 @@ def independent_telegram_polling(binary, *, named_roles=False, embedded_binary=N
                 for _ in range(4):
                     pending = control_reads.enter_context(socket.socket(socket.AF_UNIX))
                     pending.connect(str(journey.socket))
-                with socket.socket(socket.AF_UNIX) as probe:
-                    probe.settimeout(2)
-                    probe.connect(str(journey.socket))
-                    try:
-                        probe.sendall(b'{"telegram_ingress":{"operation":"ready","bot_id":123}}\n')
-                        assert probe.recv(1) == b""
-                    except (BrokenPipeError, ConnectionResetError):
-                        pass
+                # Connections that send nothing keep no place from a request.
+                assert ingress({"operation": "ready", "bot_id": 123})["ok"]
+                # Every connection the Gateway reads at a time (control_places.rs).
+                for _ in range(124):
+                    pending = control_reads.enter_context(socket.socket(socket.AF_UNIX))
+                    pending.settimeout(5)
+                    pending.connect(str(journey.socket))
                 polls = journey.telegram_methods.count("getUpdates")
                 release_owner_poll.set()
                 time.sleep(0.4)
