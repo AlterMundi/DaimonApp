@@ -862,15 +862,25 @@ pub(super) fn is_native_session_unavailable(reason: &str) -> bool {
 /// writing it: no account had room, or the console was busy or waiting.
 pub(super) fn held_original_notice(reason: &str, spanish: bool) -> Option<&'static str> {
     let (es, en) = match reason {
-        "claude_pinned_subscription_scope_unavailable"
-        | "claude_pinned_subscription_unavailable"
-        | "claude_subscription_pool_unavailable" => (
+        "claude_pinned_subscription_scope_unavailable" => (
+            "Recibí tu mensaje y quedó guardado. Esta conversación tiene que pasar a otra cuenta de Claude, pero no se pudo probar que su sesión siga completa allí, así que no se movió y la sesión se conserva. Lo entrego cuando el traslado quede probado o su cuenta actual pueda atenderla; puede hacer falta un ajuste del operador. No hace falta que lo reenvíes. Si prefieres seguir ya, /new empieza una conversación nueva en este tema.",
+            "Your message is saved. This conversation has to move to another Claude account, but its session could not be proven to continue intact there, so it was not moved and the session is kept. It will be delivered once the move is proven or its current account can serve it; this may need an operator fix. There is no need to resend it. To continue now instead, /new starts a fresh conversation in this topic.",
+        ),
+        "claude_pinned_subscription_unavailable" | "claude_subscription_pool_unavailable" => (
             "Recibí tu mensaje y quedó guardado. Ahora no hay una cuenta de Claude con capacidad para esta conversación; lo entrego apenas haya una. No hace falta que lo reenvíes.",
             "Your message is saved. No Claude account has room for this conversation right now; it will be delivered as soon as one does. There is no need to resend it.",
         ),
         "claude_owner_subscription_unavailable" => (
-            "Recibí tu mensaje y quedó guardado. Esta conversación solo puede seguir en la cuenta de Claude que la empezó, y esa cuenta ahora no tiene capacidad; lo entrego apenas la tenga, sin pasarla a otra cuenta. No hace falta que lo reenvíes. Si prefieres seguir ya, /new empieza una conversación nueva en este tema.",
-            "Your message is saved. This conversation can only continue on the Claude account that started it, and that account has no room right now; it will be delivered as soon as it does, without moving to another account. There is no need to resend it. To continue now instead, /new starts a fresh conversation in this topic.",
+            "Recibí tu mensaje y quedó guardado. Esta conversación solo puede seguir en la cuenta de Claude que la empezó, y esa cuenta ahora no tiene capacidad; lo entrego apenas la tenga, sin pasarla a otra cuenta: al reiniciarse su límite o, si Claude no dio la hora del reinicio, cuando se vuelva a comprobar, dentro de una hora. No hace falta que lo reenvíes. Si prefieres seguir ya, /new empieza una conversación nueva en este tema.",
+            "Your message is saved. This conversation can only continue on the Claude account that started it, and that account has no room right now; it will be delivered as soon as it does, without moving to another account: when its limit resets or, if Claude gave no reset time, when it is checked again within the hour. There is no need to resend it. To continue now instead, /new starts a fresh conversation in this topic.",
+        ),
+        "claude_owner_move_unavailable" => (
+            "Recibí tu mensaje y quedó guardado. Esta conversación solo puede seguir en la cuenta de Claude que la empezó, y ahora no se permite pasarla a esa cuenta (el cambio automático de cuenta está apagado o este turno no puede moverla); no la ejecuto en otra cuenta. Lo entrego cuando se pueda mover; si el cambio automático está apagado, hace falta que el operador lo encienda. No hace falta que lo reenvíes. Si prefieres seguir ya, /new empieza una conversación nueva en este tema.",
+            "Your message is saved. This conversation can only continue on the Claude account that started it, and moving it there is not allowed right now (account failover is off, or this turn cannot move it); it is not run on another account. It will be delivered once it can move; if failover is off, an operator has to turn it on. There is no need to resend it. To continue now instead, /new starts a fresh conversation in this topic.",
+        ),
+        "console_stop_unconfirmed" => (
+            "Recibí tu mensaje y quedó guardado. Para pasar esta conversación a otra cuenta de Claude su consola tenía que detenerse, y no se pudo confirmar que terminó; no se movió nada y la sesión sigue donde estaba. Lo entrego en el próximo intento. No hace falta que lo reenvíes.",
+            "Your message is saved. To move this conversation to another Claude account its console had to stop, and its end could not be confirmed; nothing moved and the session stays where it was. It will be delivered on the next attempt. There is no need to resend it.",
         ),
         "claude_resume_scope_unproved" => (
             "Recibí tu mensaje y quedó guardado. La configuración actual no permite retomar la sesión de esta conversación; hace falta un ajuste del operador y la sesión se conserva. Lo entrego apenas se corrija. No hace falta que lo reenvíes.",
@@ -4250,6 +4260,8 @@ mod held_original_notice_tests {
             "claude_pinned_subscription_unavailable",
             "claude_subscription_pool_unavailable",
             "claude_owner_subscription_unavailable",
+            "claude_owner_move_unavailable",
+            "console_stop_unconfirmed",
             "claude_resume_scope_unproved",
             "console_quota_menu",
             "console_writer_busy",

@@ -444,6 +444,14 @@ def owner_dialog(screen):
     return not any("shift+tab" in line or "for shortcuts" in line for line in tail[heads[-1] + 1:])
 
 
+def observed_stop(console):
+    """Stop a console and whether its end was observed: no tmux server answers
+    any more. A surviving writer would keep appending to a transcript that has
+    moved, so a workspace move and a slot move move nothing without it."""
+    console.stop()
+    return not console.server_alive() and console.server_pid() is None
+
+
 class Console:
     """One tmux server per topic, inside its own systemd user unit."""
 
@@ -581,6 +589,9 @@ class Console:
     def stop(self):
         subprocess.run(["systemctl", "--user", "stop", self.name], env=systemd_env(),
                        capture_output=True, timeout=20)
+
+    def stop_observed(self):
+        return observed_stop(self)
 
 
     def start(self, command, workspace, env):
@@ -3141,7 +3152,10 @@ def select_pooled_account(pool, profile, scope, prior, native, console, *, allow
         # A scope recorded by a completed turn on the pinned slot (or, for a
         # session without one, the scope its last move stored) proves the move
         # without recomputing it from today's profile or Claude binary.
-        if (prior.get("scope") not in (scope, account_scope(scope, origin))
+        # An owner continuation names the retained scope it continues; the
+        # pool matched it before offering the move.
+        if (member["handoff"].get("reason") != "continuation"
+                and prior.get("scope") not in (scope, account_scope(scope, origin))
                 and not proven_scope(pool, native, prior.get("scope"), origin)
                 and not matches_previous_handoff(pool, profile, scope, native, origin, prior.get("scope"))):
             if member["handoff"].get("reason") == "headroom":
@@ -3190,14 +3204,18 @@ def select_pooled_account(pool, profile, scope, prior, native, console, *, allow
             return kept({"reason": busy}, busy)
         if member["handoff"].get("reason") == "headroom":
             agents = active_subagents(profile, native)
-        console.stop()
+        # The writer must be observed gone before anything is exported, the
+        # same check as a workspace move; otherwise nothing moves.
+        if not console.stop_observed():
+            move_blocked(pool, native, "console_stop_unconfirmed")
+            return kept({"reason": "console_stop_unconfirmed"}, "console_stop_unconfirmed")
         if transfer is not None:
             account_pool.transfer_step(pool, transfer, "writer_retired")
         moved = account_pool.hand_off(pool, home=profile["home"], workspace=profile["workspace"],
                                       native=native, origin=origin["email"], target=target["email"],
                                       console_scopes=(scope, prior["scope"]),
                                       reason=member["handoff"].get("reason", "quota"), activeAgents=agents,
-                                      decision=decided, transfer=transfer)
+                                      decision=decided, transfer=transfer, writerGone=True)
         if "reason" in moved:
             if member["handoff"].get("reason") == "headroom":
                 return origin, scope, False
@@ -3664,9 +3682,8 @@ def _settle_workspace(path, request):
             return refused("claude_workspace_relocation_conflict")
         stopped = False
         if stale:
-            console.stop()
             stopped = True
-            if console.server_alive() or console.server_pid() is not None:
+            if not observed_stop(console):
                 # A surviving writer would keep appending to the moved file.
                 return refused("console_stop_unconfirmed")
         # The transcript moves before the profile names the new workspace: a

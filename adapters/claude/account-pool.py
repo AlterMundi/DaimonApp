@@ -323,13 +323,22 @@ class Transaction:
             self.db.close()
 
 
+# A refusal Claude reported without a reset time counts this long after it was
+# observed. Then the slot is offered again: held originals are redelivered on
+# their own schedule and select again without any model call, so such a wait
+# ends by itself, and a slot still refusing is observed again by its next turn.
+UNDATED_REJECTION_SECONDS = 3600
+
+
 def headroom(db, email, now):
     """Remaining fraction of the tightest observed window; unknown windows count as free."""
     used = 0.0
-    for window, utilization, resets, status in db.execute(
-            "SELECT window, utilization, resets, status FROM usage WHERE email=?", (email,)):
+    for window, utilization, resets, status, observed in db.execute(
+            "SELECT window, utilization, resets, status, observed FROM usage WHERE email=?", (email,)):
         if resets is not None and resets <= now:
             continue  # The window has reset since this observation.
+        if status == "rejected" and resets is None and observed + UNDATED_REJECTION_SECONDS <= now:
+            continue  # An undated refusal is checked again (UNDATED_REJECTION_SECONDS).
         if status == "rejected":
             used = max(used, 1.0)
         elif utilization is not None:
@@ -930,17 +939,81 @@ def owner_usable(db, pool, account, now, limits, *, home, workspace, authenticat
             and authenticate(pool["binary"], account, home, workspace))
 
 
-def owner_waits(account, limits):
-    """The ordinary quota wait of a session whose owner's slot cannot serve it."""
+def owner_waits(db, account, limits, now):
+    """The ordinary quota wait of a session whose owner's slot cannot serve it.
+
+    With a known reset it is `resetsAt`. A refusal without one is checked
+    again at `recheckAt` (UNDATED_REJECTION_SECONDS after it was observed),
+    so the wait is never without an end."""
     result = {"reason": OWNER_UNAVAILABLE, "slot": account["slot"]}
     if account["email"] in limits:
         result["resetsAt"] = limits[account["email"]]
+    else:
+        undated = db.execute("""SELECT max(observed) FROM usage WHERE email=? AND status='rejected'
+                                AND resets IS NULL""", (account["email"],)).fetchone()[0]
+        if undated is not None and undated + UNDATED_REJECTION_SECONDS > now:
+            result["recheckAt"] = undated + UNDATED_REJECTION_SECONDS
     return result
+
+
+OWNER_MOVE_UNAVAILABLE = "claude_owner_move_unavailable"
+STOP_UNCONFIRMED = "console_stop_unconfirmed"
+
+
+def move_gate(db, pool, native, pin, account, now, *, kind, home, workspace, authenticate, console,
+              writer_gone=True):
+    """The one check before any move changes a session's pin, or None.
+
+    Every kind of move (quota, expired, auth, headroom, separate, owner and
+    an owner continuation) passes it, at the offer where it can and always
+    at commit:
+    - the target is usable: not expired or draining, not limited, with
+      headroom, its login valid;
+    - the history is proven: the session's transcript on its pinned slot is
+      present (missing is not proven), and a continuation's staged target
+      copy holds every user and assistant message of it;
+    - for a console session, the owner: the latest `session-owner` of the
+      transcript it runs on, and of a continuation's target copy, is the
+      target slot's login (or absent), with the same `session_owner` the
+      selection uses;
+    - for a console session, its writer: the caller observed the console's
+      process end (`writer_gone`) before anything is exported."""
+    email = account["email"]
+    limited = db.execute("SELECT resets FROM limits WHERE email=? AND resets>?", (email, now)).fetchone()
+    if (not eligible(account, now, fresh=True) or limited or headroom(db, email, now) <= 0
+            or not authenticate(pool["binary"], account, home, workspace)):
+        return {"reason": "claude_pinned_subscription_unavailable", **({"resetsAt": limited[0]} if limited else {})}
+    try:
+        _, source, _ = transcript_paths(config_root(pin[1], home), workspace, native)
+        if source.resolve(strict=True) != source or not owned_regular(source):
+            return {"reason": "claude_continuation_history_unverified"}
+        if kind == "continuation":
+            if account["configurationDirectory"] is None:
+                return {"reason": "claude_continuation_history_unverified"}
+            _, staged, _ = transcript_paths(private_directory(account["configurationDirectory"]), workspace, native)
+            if staged.resolve(strict=True) != staged or not owned_regular(staged):
+                return {"reason": "claude_continuation_history_unverified"}
+            # The copy the session continues on must hold every message of
+            # the copy it runs on now: a stale target would lose them.
+            if not history_complete(source, staged):
+                return {"reason": "claude_continuation_history_incomplete"}
+    except (OSError, ValueError):
+        return {"reason": "claude_continuation_history_unverified"}
+    if console:
+        configs = (pin[1], account["configurationDirectory"]) if kind == "continuation" else (pin[1],)
+        for config in configs:
+            owner = session_owner(pool, native, config, home=home, workspace=workspace)
+            if owner is not None and (owner["state"] != "owner" or owner["account"]["email"] != email):
+                # On that slot Claude Code would show the account-owner dialog.
+                return {"reason": OWNER_DIALOG, "owner": owner["state"]}
+        if writer_gone is not True:
+            return {"reason": STOP_UNCONFIRMED}
+    return None
 
 
 def history_complete(source, target):
     """Whether the transcript TARGET holds every user and assistant message of
-    SOURCE (by uuid). A missing SOURCE has nothing to lose."""
+    SOURCE (by uuid). Either missing raises FileNotFoundError: not proven."""
     def messages(path):
         found = set()
         with open(path, "rb") as stream:
@@ -953,11 +1026,8 @@ def history_complete(source, target):
                         and isinstance(record.get("uuid"), str)):
                     found.add(record["uuid"])
         return found
-    try:
-        wanted = messages(source)
-    except FileNotFoundError:
-        return True
-    return wanted <= messages(target)
+    wanted = messages(source)
+    return bool(wanted) and wanted <= messages(target)
 
 
 def select_account(pool, *, home, workspace, native, resumed, original, scope=None, now=None,
@@ -1027,27 +1097,31 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                          why="owner_unknown" if owned is None else "not_owner_slot",
                          owner=owned and owned["slot"])
             move = None
+        if move is not None and not sdk and not allowHandoff:
+            # This turn cannot move a console (an acknowledgement or a
+            # workspace relocation): it stays on its pin, which the owner
+            # rule above already proved is no other owner's slot.
+            move = None
         if move is not None and move["previousScope"] == scope:
             account = accounts[move["email"]]
-            if account.get("expiresAt", float("inf")) <= now:
-                return {"reason": "claude_pinned_subscription_unavailable"}
-            if account["email"] in limits:
-                return {"reason": "claude_pinned_subscription_unavailable", "resetsAt": limits[account["email"]]}
-            if account["configurationDirectory"] is None:
-                return {"reason": "claude_continuation_history_unverified"}
-            try:
-                _, path, _ = transcript_paths(private_directory(account["configurationDirectory"]), workspace, native)
-                if path.resolve(strict=True) != path or not owned_regular(path):
-                    return {"reason": "claude_continuation_history_unverified"}
-                # The copy the session continues on must hold every message of
-                # the copy it runs on now: a stale target would lose them.
-                if pin is not None and pin[0] != account["email"] and not history_complete(
-                        transcript_paths(config_root(pin[1], home), workspace, native)[1], path):
-                    return {"reason": "claude_continuation_history_incomplete"}
-            except (OSError, ValueError):
-                return {"reason": "claude_continuation_history_unverified"}
-            if not authenticate(pool["binary"], account, home, workspace):
-                return {"reason": "claude_pinned_subscription_unavailable"}
+            if pin is not None and pin[0] == account["email"]:
+                # Already committed (a turn that did not complete since): no move.
+                touch(db, native, account["email"], now)
+                return account_result(account, pool["binary"], previousScope=scope)
+            source = pin if pin is not None else (None, None, None)
+            refused = move_gate(db, pool, native, source, account, now, kind="continuation", home=home,
+                                workspace=workspace, authenticate=authenticate, console=not sdk,
+                                writer_gone=True)
+            if refused is not None:
+                return refused
+            if not sdk:
+                # A console continuation commits through hand_off once the
+                # worker observed its writer end, like every other move.
+                db.execute("INSERT OR IGNORE INTO pins VALUES(?,?,?,?)", (native, *pin))
+                return {"reason": "claude_pool_continuation_handoff", "handoff": {
+                    "from": {"email": pin[0], "configurationDirectory": pin[1], "binary": pin[2],
+                             "slot": owner_slot_name(pool, pin[0])},
+                    "to": account_result(account, pool["binary"]), "reason": "continuation"}}
             db.execute("INSERT INTO pins VALUES(?,?,?,?) ON CONFLICT(native) DO UPDATE SET email=excluded.email,config=excluded.config,binary=excluded.binary",
                        (native, account["email"], account["configurationDirectory"], pool["binary"]))
             touch(db, native, account["email"], now)
@@ -1065,14 +1139,20 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                                     authenticate=authenticate):
                     journal_once(db, "owner_wait", now, key=native, origin=account["slot"] if account else "retired",
                                  target=owned["slot"])
-                    return owner_waits(owned, limits)
-                if pool.get("failover") and allowHandoff:
-                    journal_once(db, "owner_move_offer", now, key=native,
-                                 origin=account["slot"] if account else "retired", target=owned["slot"])
-                    return {"reason": "claude_pool_owner_handoff", "handoff": {
-                        "from": {"email": email, "configurationDirectory": config, "binary": binary,
-                                 "slot": account["slot"] if account else None},
-                        "to": account_result(owned, pool["binary"]), "reason": "owner"}}
+                    return owner_waits(db, owned, limits, now)
+                if not (pool.get("failover") and allowHandoff):
+                    # The move is not allowed now: hold, never run on a slot
+                    # that is not the owner's.
+                    why = "failover_off" if not pool.get("failover") else "move_not_allowed_now"
+                    journal_once(db, "owner_move_held", now, key=native,
+                                 origin=account["slot"] if account else "retired", target=owned["slot"], why=why)
+                    return {"reason": OWNER_MOVE_UNAVAILABLE, "slot": owned["slot"], "why": why}
+                journal_once(db, "owner_move_offer", now, key=native,
+                             origin=account["slot"] if account else "retired", target=owned["slot"])
+                return {"reason": "claude_pool_owner_handoff", "handoff": {
+                    "from": {"email": email, "configurationDirectory": config, "binary": binary,
+                             "slot": account["slot"] if account else None},
+                    "to": account_result(owned, pool["binary"]), "reason": "owner"}}
             if account and account.get("expiresAt", float("inf")) > now and email not in limits \
                     and authenticate(binary, effective, home, workspace):
                 # Persist legacy identity too. A later profile edit cannot move it.
@@ -1109,7 +1189,7 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                 # Its owner's slot is the pinned one and cannot serve it: an
                 # ordinary quota wait, never a move to another slot.
                 journal_once(db, "owner_wait", now, key=native, origin=owned["slot"], target=owned["slot"])
-                return owner_waits(owned, limits)
+                return owner_waits(db, owned, limits, now)
             result = {"reason": "claude_pinned_subscription_unavailable"}
             if email in limits:
                 result["resetsAt"] = limits[email]
@@ -1925,13 +2005,18 @@ def console_handoff_matches(pool, native, profile_scope, previous_scope, account
 
 
 def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", now=None, authenticate=verified,
-             console_scopes=None, sdk_scope=None, activeAgents=0, decision=None, transfer=None):
+             console_scopes=None, sdk_scope=None, activeAgents=0, decision=None, transfer=None, writerGone=None):
     """Commit an offered handoff: copy the history, then move the pin, atomically per host.
 
     With `decision`, only the latest recorded decision for this session may
     commit, toward the slot it chose. With `transfer`, the journal row the
     worker recorded before retiring its writer closes in the same transaction
     as the pin: `committed` or `refused` with the reason.
+
+    Whatever its reason, the move commits only through `move_gate`. A console
+    move (`console_scopes`) also needs `writerGone`: its caller observed the
+    console's process end. A `continuation` exports nothing: the owner staged
+    its target copy, which the gate proves complete.
     """
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
@@ -1942,7 +2027,13 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
     now = int(time.time()) if now is None else now
     accounts = {a["email"]: a for a in named(pool)["accounts"]}
     account = accounts.get(target)
-    if not pool.get("failover") or account is None or target == origin:
+    continuation = reason == "continuation"
+    if continuation:
+        move = pool.get("continuations", {}).get(native)
+        if (move is None or move["email"] != target or console_scopes is None
+                or move["previousScope"] != console_scopes[1]):
+            return {"reason": "claude_pool_decision_changed"}
+    if (not pool.get("failover") and not continuation) or account is None or target == origin:
         return {"reason": "claude_pinned_subscription_unavailable"}
     # The same rule as the offer, again at commit: an early move only when the
     # owner enabled it and no subagent of the session works.
@@ -1967,19 +2058,14 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
             if (latest is None or latest["revision"] != decision or latest.get("action") != "transfer"
                     or latest.get("target") != account["slot"]):
                 return refused({"reason": "claude_pool_decision_changed"})
-        if console_scopes is not None and console_scopes[0] != "sdk/v1":
-            # Checked again at commit: a console session moves only to its
-            # owner's slot (and anywhere when its transcript has no owner).
-            owner = session_owner(pool, native, pin[1], home=home, workspace=workspace)
-            if owner is not None and (owner["state"] != "owner" or owner["account"]["email"] != target):
-                return refused({"reason": "claude_pool_decision_changed"})
-        elif reason == "owner":
+        console = console_scopes is not None and console_scopes[0] != "sdk/v1"
+        if reason in ("owner", "continuation") and not console:
             return refused({"reason": "claude_pool_decision_changed"})
-        if (not eligible(account, now, fresh=True)
-                or db.execute("SELECT 1 FROM limits WHERE email=? AND resets>?", (target, now)).fetchone()
-                or headroom(db, target, now) <= 0
-                or not authenticate(pool["binary"], account, home, workspace)):
-            return refused({"reason": "claude_pinned_subscription_unavailable"})
+        gated = move_gate(db, pool, native, (pin[0], pin[1], None), account, now,
+                          kind="continuation" if continuation else "export", home=home, workspace=workspace,
+                          authenticate=authenticate, console=console, writer_gone=writerGone)
+        if gated is not None:
+            return refused(gated)
         if reason == "headroom":
             room = round(100 * headroom(db, origin, now))
             if (room > proactive_threshold(db, origin, now, activeAgents) or recently_moved_early(db, native, now)
@@ -1990,7 +2076,8 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
             target_root = config_root(account["configurationDirectory"], home)
             # The pin is on the origin (checked above, in this transaction):
             # a diverged copy on the target has no writer of this session.
-            export_session(source_root, target_root, workspace, native, unpinned_target=True, now=now)
+            if not continuation:
+                export_session(source_root, target_root, workspace, native, unpinned_target=True, now=now)
         except (OSError, ValueError, HistoryConflict):
             return refused({"reason": "claude_continuation_history_unverified"})
         db.execute("UPDATE pins SET email=?, config=?, binary=? WHERE native=?",
@@ -1998,7 +2085,7 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
         origin_slot = accounts[origin]["slot"] if origin in accounts else "retired"
         transition = db.execute("INSERT INTO transitions(native,origin,target,reason,at) VALUES(?,?,?,?,?)",
                                 (native, origin_slot, account["slot"],
-                                 reason if reason in {"quota", "expired", "auth", "headroom", "separate", "owner"}
+                                 reason if reason in {"quota", "expired", "auth", "headroom", "separate", "owner", "continuation"}
                                  else "quota", now)).lastrowid
         if console_scopes is not None:
             profile_scope, previous_scope = console_scopes

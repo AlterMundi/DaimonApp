@@ -83,11 +83,13 @@ native session at the quota boundary, where the account pool may move it to
 another slot with room. This holds for every Claude topic, selected or not.
 
 When the worker holds a human original before writing it, because no account
-has room for the pinned session (`claude_pinned_subscription_scope_unavailable`,
-`claude_pinned_subscription_unavailable`, `claude_subscription_pool_unavailable`;
-`claude_owner_subscription_unavailable` when only the account that started the
-session may continue it)
-or the console is busy or waiting (`console_quota_menu`, `console_writer_busy`,
+has room for the pinned session (`claude_pinned_subscription_unavailable`,
+`claude_subscription_pool_unavailable`), only the account that started the
+session may continue it and it has no room (`claude_owner_subscription_unavailable`)
+or the move to it is not allowed now (`claude_owner_move_unavailable`), a move's
+continuity is not proven (`claude_pinned_subscription_scope_unavailable`, which is
+not a lack of quota), a move found its console's end unconfirmed
+(`console_stop_unconfirmed`), or the console is busy or waiting (`console_quota_menu`, `console_writer_busy`,
 `console_workspace_busy`, `console_permission_waiting`), Gateway keeps the
 reason with the retained original and tells the human once, in the configured
 `telegram.human_request_language`, that the message is saved and why it waits.

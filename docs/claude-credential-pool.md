@@ -326,10 +326,44 @@ file):
 
 This holds for every rule that picks a slot: owner continuations (one to
 another slot is set aside, journal `continuation_set_aside`), the pin, quota
-decisions and early (headroom) moves. `hand_off` checks the owner again at
-commit: a console move ends on the owner's slot or not at all
-(`claude_pool_decision_changed`). Agent SDK sessions (`sdk`) are not
-affected: they show no dialog.
+decisions and early (headroom) moves. When the owner is known but the move to
+its slot is not allowed now (`failover` off, or a turn that cannot move a
+console), the original is held with `claude_owner_move_unavailable`
+(journal `owner_move_held`); it never runs on another slot. Agent SDK
+sessions (`sdk`) are not affected by the owner rule: they show no dialog.
+
+A refusal that Claude reported without a reset time (`usage` `rejected`, no
+`resetsAt`) counts for `UNDATED_REJECTION_SECONDS` (one hour) after it was
+observed; the owner's wait names that time as `recheckAt`. Held originals are
+redelivered on their own schedule and select again without any model call,
+so the wait ends by itself; a slot still refusing is observed again by its
+next turn.
+
+### One gate for every move
+
+Every move commits only through `move_gate`, in `hand_off` (and, for an
+owner continuation, already at the offer). It checks all of:
+
+- **target usable**: not expired or draining, not limited, with headroom,
+  its login valid (`claude_pinned_subscription_unavailable`);
+- **history proven**: the transcript on the pinned slot is present (missing is
+  not proven) and, for a continuation, the staged target copy holds every
+  user and assistant message of it (`claude_continuation_history_unverified`,
+  `claude_continuation_history_incomplete`);
+- **owner** (console sessions): the latest `session-owner` of the transcript
+  the session runs on, and of a continuation's target copy, is the target
+  slot's login or absent, read by the same `session_owner` the selection
+  uses (`console_account_owner_dialog`);
+- **writer gone** (console sessions): the worker observed the console's
+  process end (`observed_stop`, the check a workspace move uses: no tmux
+  server answers) before anything is exported (`console_stop_unconfirmed`,
+  held; nothing moves and the pin stays).
+
+The kinds of move are `quota`, `expired`, `auth`, `headroom`, `separate`,
+`owner` and `continuation`. A console continuation is offered as a move
+(`claude_pool_continuation_handoff`) and commits through `hand_off` with no
+export: the owner staged its copy, which the gate proves complete. An Agent
+SDK continuation still commits at selection, through the same gate.
 
 The console worker recognises the dialog only by its literal text, as the
 last thing on screen in two consecutive captures with no live prompt below

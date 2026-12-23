@@ -3311,6 +3311,7 @@ class ConsolePoolFailover(unittest.TestCase):
         self.idle = "────────────────\n❯ \n────────────────\n  ⏵⏵ bypass permissions on\n"
         self.console = SimpleNamespace(working=lambda: False, screen=lambda: self.idle,
                                        stop=lambda: self.events.append("stop"),
+                                       stop_observed=lambda: self.events.append("stop") or True,
                                        owned_server=lambda: True, running_session=lambda: self.native)
 
     def offer(self, *_, **__):
@@ -3562,6 +3563,37 @@ class ConsolePoolFailover(unittest.TestCase):
         self.console.working = lambda: True
         member, _, moved = self.select(prior, select=lambda *_, **__: owner)
         self.assertEqual((member["reason"], moved, self.events), ("console_writer_busy", False, []))
+
+    def test_no_kind_of_move_commits_unless_the_writer_was_observed_gone(self):
+        # SabioAstra's case: systemctl stop fails and the console lives on.
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
+        self.console.stop_observed = lambda: self.events.append("stop") or False
+        for kind in ("quota", "headroom", "owner", "continuation"):
+            self.events.clear()
+            offer = {"reason": "offer", "handoff": {"from": self.origin, "to": self.target, "reason": kind}}
+            member, _, moved = self.select(prior, select=lambda *_, **__: offer)
+            self.assertEqual((member, moved, self.events), ({"reason": "console_stop_unconfirmed"}, False, ["stop"]),
+                             kind)
+
+    def test_the_real_console_stop_is_observed_not_assumed(self):
+        console = object.__new__(self.module.Console)
+        for alive, pid, gone in ((False, None, True), (True, None, False), (False, 4242, False)):
+            console.stop, console.server_alive, console.server_pid = (lambda: None), (lambda: alive), (lambda: pid)
+            self.assertIs(console.stop_observed(), gone)
+
+    def test_an_owner_continuation_commits_through_hand_off_with_the_writer_gone(self):
+        seen = {}
+        def hand_off(pool, **kwargs):
+            seen.update(kwargs)
+            return {**self.target, "handedOff": True}
+        prior = {"sessionId": self.native, "scope": "f" * 64}
+        offer = {"reason": "claude_pool_continuation_handoff",
+                 "handoff": {"from": self.origin, "to": self.target, "reason": "continuation"}}
+        member, scope, moved = self.select(prior, select=lambda *_, **__: offer, hand_off=hand_off)
+        self.assertTrue(moved)
+        self.assertEqual((seen["reason"], seen["writerGone"], seen["console_scopes"]),
+                         ("continuation", True, ("base-scope", "f" * 64)))
+        self.assertEqual(self.events, ["stop"])
 
     def test_pinned_slot_reattests_scope_when_handoff_committed_but_start_failed(self):
         prior = {"sessionId": self.native, "scope": "retained-origin"}
