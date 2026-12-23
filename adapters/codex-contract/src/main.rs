@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
     Args, Backend, BackgroundTask, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc,
-    Runs, Server, SteerAnswer, Transport, bridge,
+    Runs, Server, SteerAnswer, Transport, UsageWindow, bridge,
 };
 use daimon_core::contract::{
     BackgroundSupport, Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal,
@@ -105,6 +105,18 @@ struct Codex {
     /// whether a turn of it runs. Codex reopens nothing when one ends, so the
     /// core tells the session of one that outlived the turn that started it.
     subagents: BTreeMap<String, Subagent>,
+    /// The models Codex listed, until they are reported.
+    models: Option<Vec<String>>,
+}
+
+/// The names in an answer to `model/list`; none where it is not whole.
+fn models(answer: &Value) -> Vec<String> {
+    if answer["nextCursor"].is_string() {
+        return Vec::new();
+    }
+    let rows = answer["data"].as_array().into_iter().flatten();
+    rows.filter_map(|m| m["model"].as_str().map(String::from))
+        .collect()
 }
 
 /// A thread of the app-server that is not the session's.
@@ -141,6 +153,8 @@ enum Pending {
         thread: String,
         revision: u64,
     },
+    /// The models Codex lists.
+    Models,
 }
 
 /// Tools a hook cannot hold where Codex starts them unasked (a web search
@@ -513,9 +527,11 @@ impl Codex {
             status: p["turn"]["status"].as_str().map(String::from),
             exit_code: None,
             path: s.path.clone(),
+            untold: false,
         };
         Some(Native::TaskEnded {
             ended,
+            heard: false,
             tasks: self.running(),
         })
     }
@@ -613,6 +629,7 @@ impl Codex {
                         out.push(Native::GoalSync { revision, ok });
                     }
                 }
+                Some(Pending::Models) => self.models = Some(models(&v["result"])),
                 None => {}
             }
             return out;
@@ -772,6 +789,21 @@ impl Codex {
                 }
             }
             "thread/tokenUsage/updated" => self.steps += 1,
+            "account/rateLimits/updated" => {
+                let limits = &p["rateLimits"];
+                // Others are of one model or of what the plan does not cover.
+                if limits["limitId"].as_str().is_none_or(|id| id == "codex") {
+                    let window = |w: &Value| {
+                        UsageWindow::now(
+                            w["windowDurationMins"].as_u64(),
+                            w["usedPercent"].as_f64(),
+                            w["resetsAt"].as_u64(),
+                        )
+                    };
+                    let told = [&limits["primary"], &limits["secondary"]];
+                    out.push(Native::Usage(told.into_iter().filter_map(window).collect()));
+                }
+            }
             // The older notice of a compaction (a second notice of the same
             // one only marks the session again).
             "thread/compacted" => out.push(Native::Compacted),
@@ -1021,6 +1053,10 @@ impl Codex {
         // A goal write to an earlier process will never be answered.
         self.goal_inflight = false;
         self.trust_hook(kit, cwd);
+        // Answered while the thread runs: no start waits for it.
+        kit.report_models(&[]);
+        let all = json!({ "limit": 1000, "includeHidden": true });
+        let _ = self.send("model/list", &all, Some(Pending::Models));
         Ok(())
     }
 
@@ -1233,7 +1269,7 @@ impl Backend for Codex {
         }
     }
 
-    fn translate(&mut self, _kit: &mut Kit, generation: u64, v: Value) -> Vec<Native> {
+    fn translate(&mut self, kit: &mut Kit, generation: u64, v: Value) -> Vec<Native> {
         if self
             .proc
             .as_ref()
@@ -1241,7 +1277,11 @@ impl Backend for Codex {
         {
             return Vec::new();
         }
-        self.frame(&v)
+        let out = self.frame(&v);
+        if let Some(models) = self.models.take() {
+            kit.report_models(&models);
+        }
+        out
     }
 
     fn goal_sync(&mut self, _kit: &mut Kit, goal: &GoalView) -> bool {
@@ -1809,7 +1849,9 @@ mod tests {
             .iter()
             .filter_map(|n| match n {
                 Native::Background(tasks) => Some((tasks.clone(), None)),
-                Native::TaskEnded { ended, tasks } => Some((tasks.clone(), Some(ended.clone()))),
+                Native::TaskEnded { ended, tasks, .. } => {
+                    Some((tasks.clone(), Some(ended.clone())))
+                }
                 _ => None,
             })
             .collect();

@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, working
+from directives import Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, usage, working
 
 
 HOOK_KEY, HOOK_HASH = '/<session-flags>/config.toml:pre_tool_use:0:0', 'sha256:fixture'
@@ -210,6 +210,8 @@ class AppServer:
                 hooks = [{'key': HOOK_KEY, 'eventName': 'preToolUse', 'command': self.hook, 'source': 'sessionFlags',
                           'currentHash': HOOK_HASH, 'trustStatus': 'untrusted'}] if self.hook else []
                 self.ok(msg, {'data': [{'cwd': self.cwd, 'hooks': hooks, 'warnings': [], 'errors': []}]})
+            elif method == 'model/list':
+                self.ok(msg, {'data': [{'id': m, 'model': m, 'hidden': m == 'two'} for m in ('one', 'two')], 'nextCursor': None})
             elif method == 'skills/list':
                 skills = [{'name': 'fixture-skill', 'description': 'd', 'scope': 'user', 'enabled': True, 'path': '/s', 'pluginId': None}]
                 self.ok(msg, {'data': [{'cwd': cwd, 'skills': skills, 'errors': []} for cwd in p['cwds']]})
@@ -274,6 +276,7 @@ class AppServer:
                             self.native.record['told'].append(entry['value'])
                 self.images(p)
                 self.native.record.setdefault('models', []).append(p.get('model'))
+                self.native.record.setdefault('efforts', []).append(p.get('effort'))
                 text = ''.join(i.get('text', '') for i in p.get('input', []))
                 tid = str(uuid.uuid4())
                 late, self.late = self.late, None
@@ -562,6 +565,13 @@ class AppServer:
                 return self.finish(turn, 'failed', err)
         self.item(turn, {'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': text}]})
         soak_mark(self.state, d, 'committed')
+        if limits := [{'usedPercent': used, 'windowDurationMins': minutes, 'resetsAt': resets}
+                      for minutes, used, resets in usage(d)]:
+            told = {'limitId': 'codex', 'primary': limits[0], 'secondary': (limits + [None])[1]}
+            self.note('account/rateLimits/updated', {'rateLimits': told})
+            # Of one model alone: not the account's.
+            self.note('account/rateLimits/updated', {'rateLimits': {
+                'limitId': 'premium', 'primary': {**limits[0], 'usedPercent': 1}, 'secondary': None}})
         if d.get('compact'):
             # Codex 0.177 reports a compaction as an item, then the older notice.
             item = {'type': 'contextCompaction', 'id': str(uuid.uuid4())}

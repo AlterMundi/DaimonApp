@@ -5,7 +5,7 @@
 //!
 //! | Directive | Behaviour |
 //! |---|---|
-//! | `reply=TEXT` | answer with TEXT |
+//! | `reply=TEXT` | answer with TEXT; `{FILE}` in it is a `script=` directive, which whoever receives the answer follows |
 //! | `slow=MS` | answer after MS milliseconds; in a goal's objective, each continuation |
 //! | `hold` | keep the turn running until interrupted; in a goal's objective, each continuation |
 //! | `parts=N` | answer in N parts |
@@ -44,6 +44,7 @@
 //! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
 //! | `background=MS` | report a background task of the harness as the turn ends, which ends (and is recorded as ended) MS later |
+//! | `texts=A+B` | complete each of these messages while it runs, `every` MS (100) apart, and end `linger` MS (40) after the last, which is the answer; `A~900` is A and filling up to 900 characters |
 //! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`session_request <id> from ...`); `uncovered` completes it without covering it |
 //!
 //! Every native session has a record (`native-<id>.json`) of what the harness
@@ -113,6 +114,9 @@ struct Directives {
     finish_after: Option<u32>,
     steer_ack_late: bool,
     draft: Option<String>,
+    texts: Vec<String>,
+    every_ms: Option<u64>,
+    linger_ms: Option<u64>,
     file: Option<String>,
     /// Work of the harness's own that outlives the turn by that long.
     background_ms: Option<u64>,
@@ -171,6 +175,9 @@ fn parse(text: &str) -> Directives {
                 "private_only" => d.private_only = Some(value),
                 "steer_ack_late" => d.steer_ack_late = true,
                 "draft" => d.draft = Some(value),
+                "texts" => d.texts = value.split('+').map(filled).collect(),
+                "every" => d.every_ms = value.parse().ok(),
+                "linger" => d.linger_ms = value.parse().ok(),
                 "file" => d.file = Some(value),
                 "background" => d.background_ms = value.parse().ok(),
                 _ => {}
@@ -179,6 +186,14 @@ fn parse(text: &str) -> Directives {
         rest = &after[end..];
     }
     d
+}
+
+/// `A~900`: A, filled up to 900 characters.
+fn filled(text: &str) -> String {
+    match text.split_once('~') {
+        Some((text, n)) => format!("{text:x<0$}", n.parse().unwrap_or(0)),
+        None => text.into(),
+    }
 }
 
 /// The text with what its `script` directives name after it.
@@ -194,6 +209,11 @@ fn scripted(text: &str) -> String {
     out
 }
 
+/// `{FILE}` as the `script=` directive that a directive cannot hold.
+fn as_script(text: &str) -> String {
+    text.replace('{', "[fixture:script=").replace('}', "]")
+}
+
 /// The calls a turn makes about its own external work and commissions.
 fn own_work(c: &Current) -> Vec<ControllerOp> {
     let file = |path: &str| WaitCondition::File {
@@ -205,7 +225,7 @@ fn own_work(c: &Current) -> Vec<ControllerOp> {
         .iter()
         .filter_map(|w| w.split_once('|'))
         .map(|(label, path)| ControllerOp::Worker {
-            label: label.replace('{', "[fixture:script=").replace('}', "]"),
+            label: as_script(label),
             on: file(path),
             check_ms: None,
             every_ms: Some(10_000),
@@ -340,6 +360,7 @@ struct Current {
 
 enum Timer {
     Complete(TurnId),
+    Text(TurnId, u32),
     Hook(u64),
     Prepared(TurnId),
     Interrupted(TurnId),
@@ -492,6 +513,7 @@ impl Fixture {
             for (_, timer) in due {
                 match timer {
                     Timer::Complete(turn) => self.complete(&turn),
+                    Timer::Text(turn, number) => self.text(&turn, number),
                     Timer::Hook(revision) => self.hook(revision),
                     Timer::Prepared(turn) => {
                         if self.current.as_ref().is_some_and(|c| c.turn == turn) {
@@ -512,6 +534,7 @@ impl Fixture {
                                 status: None,
                                 exit_code: None,
                                 path: None,
+                                untold: false,
                             }],
                         });
                     }
@@ -714,6 +737,13 @@ impl Fixture {
         if let Ok(lock) = File::create(self.state_dir.join(format!("native-{safe}.lock"))) {
             let _ = lock.lock();
             self.lock = Some(lock);
+        }
+        // The models a harness lists, as the kit reports them: the lines of a
+        // file of the test. Without it this harness gives no list.
+        if let Ok(names) = std::fs::read_to_string(self.state_dir.join("harness-models")) {
+            let names: Vec<&str> = names.lines().collect();
+            let list = serde_json::json!({ "harness": self.harness, "models": names });
+            let _ = std::fs::write(self.state_dir.join("models.json"), list.to_string());
         }
         let path = self.state_dir.join(format!("native-{safe}.json"));
         self.record = load(&path).unwrap_or_else(|| NativeRecord {
@@ -999,15 +1029,45 @@ impl Fixture {
                 text,
             });
         }
-        let hold = c.directives.hold;
+        let hold = c.directives.hold || !c.directives.texts.is_empty();
+        let texts = c.directives.texts.len();
         let delay = c.directives.slow_ms.unwrap_or(40);
         self.current = Some(c);
+        if texts > 0 {
+            self.text(turn, 0);
+        }
         if !hold {
             self.timers.push((
                 Instant::now() + Duration::from_millis(delay),
                 Timer::Complete(turn.clone()),
             ));
         }
+    }
+
+    /// Completes one of the messages of `texts`, and sets when the next one, or
+    /// the end of the turn, comes.
+    fn text(&mut self, turn: &TurnId, number: u32) {
+        let Some(c) = self.current.as_ref().filter(|c| &c.turn == turn) else {
+            return;
+        };
+        let texts = &c.directives.texts;
+        let Some(text) = texts.get(number as usize) else {
+            return;
+        };
+        Self::emit(&AdapterEvent::Message {
+            turn: turn.clone(),
+            number,
+            text: text.clone(),
+        });
+        let (after, next) = if number as usize + 1 < texts.len() {
+            let every = c.directives.every_ms.unwrap_or(100);
+            (every, Timer::Text(turn.clone(), number + 1))
+        } else {
+            let linger = c.directives.linger_ms.unwrap_or(40);
+            (linger, Timer::Complete(turn.clone()))
+        };
+        self.timers
+            .push((Instant::now() + Duration::from_millis(after), next));
     }
 
     /// Runs a helper the way a harness launches hooks: with its environment
@@ -1154,11 +1214,17 @@ impl Fixture {
         vec![TurnFile {
             path: path.display().to_string(),
             name: name.clone(),
-            media_type: if name.contains(".png") {
-                "image/png".into()
-            } else {
-                "application/octet-stream".into()
-            },
+            media_type: match name.rsplit_once('.').map_or("", |(_, end)| end) {
+                "png" => "image/png",
+                "webp" => "image/webp",
+                "mp4" => "video/mp4",
+                "mov" => "video/quicktime",
+                "mp3" => "audio/mpeg",
+                "m4a" => "audio/mp4",
+                "wav" => "audio/wav",
+                _ => "application/octet-stream",
+            }
+            .into(),
             bytes,
             digest: daimon_core::files::digest(body),
             audience: None,
@@ -1168,6 +1234,14 @@ impl Fixture {
     fn compose(&self, c: &Current) -> Vec<ResultPart> {
         if c.continuation && parse(&self.goal.objective).reply_empty {
             return Vec::new();
+        }
+        if !c.directives.texts.is_empty() {
+            return (c.directives.texts.iter())
+                .map(|text| ResultPart {
+                    text: text.clone(),
+                    audience: None,
+                })
+                .collect();
         }
         let earlier = self
             .record
@@ -1184,7 +1258,7 @@ impl Fixture {
                 self.record.continuations + 1
             )
         } else if let Some(reply) = &c.directives.reply {
-            reply.clone()
+            as_script(reply)
         } else if let Some(consulted) = &c.consulted {
             format!("Consulting ({consulted}); I will answer when it returns.")
         } else {

@@ -343,6 +343,15 @@ impl Acp {
         if self.antigravity {
             self.state = state;
             self.unsure = false;
+            let mut models = Vec::new();
+            if let Some(option) = selected(&self.state, "model") {
+                models.extend(offered(option).into_iter().map(String::from));
+                // `agy models` names a model with its effort.
+                for level in antigravity::LEVELS {
+                    models.extend(offered(option).iter().map(|m| format!("{m}-{level}")));
+                }
+            }
+            kit.report_models(&models);
             self.configure(kit)?;
         }
         Ok(())
@@ -351,24 +360,6 @@ impl Acp {
     /// Selects the model and the effort of the adapter's configuration, and
     /// reads them back.
     fn configure(&mut self, kit: &mut Kit) -> Result<(), String> {
-        fn selected<'a>(state: &'a Value, category: &str) -> Option<&'a Value> {
-            let mut of = state["configOptions"]
-                .as_array()?
-                .iter()
-                .filter(|o| o["category"] == category);
-            of.next().filter(|_| of.next().is_none())
-        }
-        /// Its values, also those in groups (ACP `SessionConfigSelectGroup`).
-        fn offered(option: &Value) -> Vec<&str> {
-            let mut values = Vec::new();
-            for o in option["options"].as_array().into_iter().flatten() {
-                match o["options"].as_array() {
-                    Some(group) => values.extend(group.iter().filter_map(|g| g["value"].as_str())),
-                    None => values.extend(o["value"].as_str()),
-                }
-            }
-            values
-        }
         let (model, effort) = antigravity::chosen(&kit.args)?;
         let wanted: Vec<(&str, String)> = [("model", model), ("thought_level", effort)]
             .into_iter()
@@ -1105,6 +1096,27 @@ impl Backend for Acp {
             p.kill();
         }
     }
+}
+
+/// The one option of this category an ACP agent gives.
+fn selected<'a>(state: &'a Value, category: &str) -> Option<&'a Value> {
+    let mut of = state["configOptions"]
+        .as_array()?
+        .iter()
+        .filter(|o| o["category"] == category);
+    of.next().filter(|_| of.next().is_none())
+}
+
+/// Its values, also those in groups (ACP `SessionConfigSelectGroup`).
+fn offered(option: &Value) -> Vec<&str> {
+    let mut values = Vec::new();
+    for o in option["options"].as_array().into_iter().flatten() {
+        match o["options"].as_array() {
+            Some(group) => values.extend(group.iter().filter_map(|g| g["value"].as_str())),
+            None => values.extend(o["value"].as_str()),
+        }
+    }
+    values
 }
 
 fn main() {

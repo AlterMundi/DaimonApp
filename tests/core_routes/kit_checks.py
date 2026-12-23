@@ -279,6 +279,8 @@ K96 A compaction of the harness's own context is told to the core with its
     turn, and the continuity block the core gives with the next prompt reaches
     the harness first, framed as the Gateway's record; a prompt without one has
     none (#1802).
+K100 The adapter reports the models that the harness itself lists, for the entry
+    to check a person's choice, and Codex gets the chosen effort.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -4278,6 +4280,32 @@ def k67():
         assert told(a) == ['chair'] * 4, a.late()
 
 
+def k100(route):
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k100-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker(route, str(state), 'h', ['--option', 'effort=high'])
+    listed = lambda: json.loads((state / 'models.json').read_text())  # noqa: E731
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'not opened'
+        runs(w, 't1')
+        want = {'codex': ['one', 'two'], 'acp-antigravity': ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-neon-high']}.get(
+            route, ['fixture-one', 'one', 'two'])
+        end = time.time() + 10
+        while not set(want) <= set(listed()['models']) and time.time() < end:
+            time.sleep(0.05)
+        got = listed()
+        assert set(want) <= set(got['models']) and got['harness'] == 'h', got
+        assert route == 'acp-antigravity' or set(got['models']) == set(want), got
+        if route == 'codex':
+            record = json.loads(next(state.glob('native-*.json')).read_text())
+            assert record['efforts'] == ['high'], record['efforts']
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def k69():
     def registry(path, **families):
         text = 'schema = "daimon.model-registry/v1"\n'
@@ -4593,6 +4621,8 @@ def main():
                      ('K68 a record that cannot be read gives no session away', k68_unknown),
                      ('K68 a harness that cannot be written down gets no work', k68_unwritten),
                      ("K69 a model family is the registry's model at each turn", k69),
+                     *((f'K100 {r}: the harness\'s own list of models is reported, and its effort chosen', lambda r=r: k100(r))
+                       for r in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-antigravity')),
                      ('K70 what may have been given is on the disk before it is given', k70),
                      ('K77 what may have been given is no proof of a native session', k77),
                      ('K78 nothing a dead worker left runs when the next one opens', k78),

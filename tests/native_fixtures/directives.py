@@ -40,6 +40,9 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # processes); list_anon: its list names no tool, only its
         # notification does.
         'task_type', 'task_id', 'list_anon',
+        # sub_command: that subagent left a command of its own, for MS (#1951);
+        # sub_fails: it fails as it ends, instead of waiting for it.
+        'sub_command', 'sub_fails',
         # #1687: how the model starts to work (see `first_work`), in a turn
         # or after the steer that carries it.
         # work_after is how long it thinks before that.
@@ -84,6 +87,9 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # #1802: the harness compacts its context during the turn (Claude's
         # compact_boundary, Codex's contextCompaction item).
         'compact',
+        # usage=A+B: its provider tells that A % of the five-hour limit and B %
+        # of the weekly one are used (Claude, Codex).
+        'usage',
         # Codex's face (#BrainStorm, 2026-12-20): the model spawns a subagent,
         # which works and answers in its own thread; it is sent a followup and
         # answers again, all before the turn's own answer.
@@ -289,6 +295,12 @@ def controller(mcp_spec, d, prompt, refuses=None):
     finally:
         m.close()
     return consulted, hook
+
+
+def usage(d):
+    """(minutes, percent used, reset in seconds) of each limit it is told."""
+    used = [int(n) for n in str(d.get('usage') or '').split('+') if n]
+    return [(m, n, int(time.time()) + m * 30) for m, n in zip((300, 10080), used)]
 
 
 def naming(d):

@@ -8,11 +8,13 @@ harnesses' native records and the core's observation view.
 
 usage: journeys.py TARGET_DIR [route...]
 """
+import contextlib
 import json
 import os
 import pathlib
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -392,27 +394,42 @@ class Production:
             'conversation': {'id': self.key, 'name': 'Killed', 'harness': route},
             'flag_store': self.store, 'telegram': self.bot.api, 'telegram_pacing_ms': 0,
             'status': '127.0.0.1:0', 'ready_file': str(ready),
-            'human': '100', 'being': 'test-being', 'embodiment': 'test-body', **more}))
+            'human': '100', 'being': 'test-being', 'embodiment': 'test-body',
+            **{k: v(self.root) if callable(v) else v for k, v in more.items()}}))
         self.log = open(self.root / 'entry.log', 'ab')
+        self.start()
+
+    def start(self):
+        ready = self.root / 'ready.json'
+        ready.unlink(missing_ok=True)
         self.proc = subprocess.Popen([str(pathlib.Path(TARGET) / 'daimon-entry'), str(self.root / 'entry.json')],
                                      stdout=self.log, stderr=self.log)
         self.wait('the entry', lambda: ready.exists() and ready.read_text().strip())
         self.status = 'http://' + json.loads(ready.read_text())['status']
 
+    def restart(self):
+        self.proc.kill()
+        self.proc.wait(10)
+        self.start()
+
     def flag(self, *args):
         subprocess.run(gated([pathlib.Path(TARGET) / 'daimon-engine-flag', self.store, *args]), check=True,
                        capture_output=True, timeout=20)
 
-    def say(self, text, **more):
+    def say(self, text, reply=None, **more):
         self.n += 1
         self.flag('admit', self.key, 'old', 'telegram', 'human', f'tg:{self.n}', json.dumps({
             'update_id': self.n, 'message': {'message_id': self.n, 'chat': {'id': -1001}, 'message_thread_id': 8,
-                                             'from': {'id': 100}, 'text': text}, **more}))
+                                             'from': {'id': 100}, 'text': text,
+                                             **({'reply_to_message': reply} if reply else {})}, **more}))
         return f'tg:{self.n}'
 
-    def outcome(self, dedup):
+    def observe(self):
         with urllib.request.urlopen(self.status + '/v1/observe', timeout=10) as r:
-            return next((o['outcome'] for o in json.loads(r.read())['originals'] if o['dedup'] == dedup), None)
+            return json.loads(r.read())
+
+    def outcome(self, dedup):
+        return next((o['outcome'] for o in self.observe()['originals'] if o['dedup'] == dedup), None)
 
     def worker(self):
         mine = subprocess.run(['pgrep', '-f', f'^[^ ]*/daimon-[a-z]*-adapter .*{self.root}'], capture_output=True, text=True).stdout
@@ -458,6 +475,167 @@ class Production:
         self.bot.close()
         self.log.close()
         shutil.rmtree(self.root, ignore_errors=True)
+
+
+# ---- J22-J27: what the harness is given, through the production entry -------
+STANDING = 'I am the fixture of these journeys, and I say so.'
+
+
+def standing(e_root):
+    path = e_root / 'identity.md'
+    path.write_text(STANDING)
+    path.chmod(0o600)
+    return str(path)
+
+
+def given(e, text):
+    """The prompts or steers of the harness that hold a text, whole."""
+    return [h['text'] for r in records(e) for h in r['history'] if text in h['text']]
+
+
+@contextlib.contextmanager
+def production(route, **more):
+    e = Production(route, **more)
+    try:
+        yield e
+    finally:
+        e.close()
+
+
+def answered(e, dedup):
+    e.wait(f'{dedup} answered', lambda: e.outcome(dedup) == 'settled')
+
+
+def j22_identity(route):
+    """Every session knows who it is before any task, also after a restart of
+    its worker: the owner's standing identity, at the harness's own rank for
+    instructions or at the head of its first prompt."""
+    with production(route, standing_identity=standing) as e:
+        answered(e, e.say('Who are you?'))
+        [r] = records(e)
+        first = r['history'][0]['text']
+        at_rank, in_prompt = STANDING in (r.get('identity') or ''), STANDING in first
+        assert at_rank or in_prompt, f'never given: {r.get("identity")!r} {first!r}'
+        assert at_rank or first.index(STANDING) < first.index('Who are you?'), first
+
+
+def j22_surface(route):
+    """A person's message says where it was written; one written in the app is
+    answered in the app and not in the topic."""
+    with production(route) as e:
+        answered(e, e.say('From the topic'))
+        e.flag('admit', e.key, 'old', 'web', 'human', 'web:a1', json.dumps({
+            'client_id': 'a1', 'text': 'From the app', 'author': '100',
+            'return': {'surface': 'web', 'conversation': e.key, 'message': 'a1'}}))
+        answered(e, 'web:a1')
+        [topic], [app] = given(e, 'From the topic'), given(e, 'From the app')
+        assert 'Telegram' in topic.split('From the topic')[0].splitlines()[-1], topic
+        assert 'DaimonApp web' in app.split('From the app')[0].splitlines()[-1], app
+
+        def handed():
+            with contextlib.closing(sqlite3.connect(e.store, timeout=10)) as db:
+                return db.execute("SELECT text, destination, message FROM gateway_answers WHERE text LIKE '%From the app%'").fetchall()
+        [(_, destination, message)] = e.wait('its answer for the app', handed)
+        assert (destination, message) == (e.key, 'a1'), handed()
+        time.sleep(0.5)
+        with e.bot.lock:
+            texts = [m.get('text', '') for m in e.bot.sent]
+        assert any('From the topic' in t for t in texts) and not any('From the app' in t for t in texts), texts
+
+
+def j23_quote(route):
+    """What a person replies to is told with their words."""
+    with production(route) as e:
+        answered(e, e.say('The blue one', reply={'message_id': 41, 'text': 'blue or "red"?'}))
+        [got] = given(e, 'The blue one')
+        assert '(replying to "blue or \\"red\\"?")' in got.split('The blue one')[0], got
+
+
+def j24_seed(route):
+    """The new session of a renewal is given its seed once: not in its later
+    turns, nor after the entry starts again."""
+    with production(route) as e:
+        answered(e, e.say('Before'))
+        [old] = [r['id'] for r in records(e)]
+        e.say('/renew', x_control={'command': '/renew', 'args': ''})
+        e.wait('the renewal', lambda: any('Session renewed' in m.get('text', '') for m in list(e.bot.sent)))
+        for text in ('First after', 'Second after'):
+            answered(e, e.say(text))
+        e.restart()
+        answered(e, e.say('Third after'))
+        [new] = [r for r in records(e) if r['id'] != old and any('First after' in h['text'] for h in r['history'])]
+        prompts = [h['text'] for h in new['history']]
+        assert sum('[Continuity seed of this conversation]' in t for t in prompts) == 1, prompts
+        assert old in prompts[0] and 'First after' in prompts[0], prompts[0]
+        assert len(prompts) == 3, prompts
+
+
+def j25_background(route):
+    """A goal waits for the work its turn left in the background; a message
+    meanwhile is answered and does not end that work, whose end wakes the
+    conversation."""
+    with production(route) as e:
+        work = int(8000 * WAIT_SCALE)
+        e.say(f'Go [fixture:goal=Wait for it,tool_steps,background={work}]')
+
+        def topic():
+            [c] = e.observe()['conversations']
+            return c
+        e.wait('the goal waits', lambda: (topic()['goal_waiting'] or '').startswith('goal waiting: 1 background task'))
+        answered(e, e.say('Meanwhile'))
+        assert not any('Background report' in m.get('text', '') for m in list(e.bot.sent)), 'it had ended'
+        e.wait('its report', lambda: any('Background report' in m.get('text', '') for m in list(e.bot.sent)))
+        e.wait('the goal going on', lambda: any(t['continuation'] for t in e.observe()['turns']))
+
+
+def j26_other_seat(route):
+    """A message the session's account refuses is answered once from another
+    account, in the same session, and the person is not troubled with it."""
+    from pool_checks import Pool
+    p = Pool(TARGET, route)
+    try:
+        adapter = entry_adapter(TARGET, route)
+        adapter['args'] += ['--env', f'HOME={p.root}', *[x for o in p.options() for x in ('--option', o)]]
+        with production(route, adapter=adapter) as e:
+            answered(e, e.say('First'))
+            [(native,)] = p.rows('SELECT native FROM pins')
+            seat = p.pin(native)
+            p.limit(seat, 600)
+            answered(e, e.say('Second [fixture:reply=Served]'))
+            assert p.pin(native) != seat and p.rows('SELECT COUNT(*) FROM pins') == [(1,)], p.rows('SELECT * FROM pins')
+            e.wait('its answer', lambda: [m for m in list(e.bot.sent) if m.get('text') == 'Served'])
+            with e.bot.lock:
+                texts = [m.get('text', '') for m in e.bot.sent]
+            assert texts.count('Served') == 1 and not any('Not started' in t for t in texts), texts
+    finally:
+        p.done()
+
+
+def j27_typed_goal(route):
+    """A goal the person types at rest goes on with nobody writing, and theirs
+    is the name on it; they can see it and change it, and once they clear it,
+    it ends."""
+    with production(route) as e:
+        answered(e, e.say('Hello'))
+        e.say('/goal Tidy the shed', x_control={'command': '/goal', 'args': 'Tidy the shed'})
+        e.wait('it goes on', lambda: sum(t['continuation'] and t['state'] == 'finished' for t in e.observe()['turns']) >= 2)
+        [goal] = e.observe()['goals']
+        assert (goal['objective'], goal['status'], goal['updated_by']) == (
+            'Tidy the shed', 'active', {'kind': 'human', 'id': '100'}), goal
+        assert given(e, 'Continue working on the goal: Tidy the shed'), records(e)
+        e.say('/goal', x_control={'command': '/goal', 'args': ''})
+        e.wait('it is shown', lambda: any('Goal: active' in m.get('text', '') and 'Objective: Tidy the shed' in m['text']
+                                          for m in list(e.bot.sent)))
+        e.say('/goal Paint the shed', x_control={'command': '/goal', 'args': 'Paint the shed'})
+        e.wait('it goes on changed', lambda: given(e, 'Continue working on the goal: Paint the shed'))
+        [goal] = e.observe()['goals']
+        assert (goal['objective'], goal['status']) == ('Paint the shed', 'active'), goal
+        e.say('/goal clear', x_control={'command': '/goal', 'args': 'clear'})
+        e.wait('no goal', lambda: all(g['status'] != 'active' for g in e.observe()['goals']))
+        e.wait('at rest', lambda: all(t['state'] == 'finished' for t in e.observe()['turns']))
+        done = len(e.observe()['turns'])
+        time.sleep(3 * WAIT_SCALE)
+        assert len(e.observe()['turns']) == done, 'it went on after it was cleared'
 
 
 def j2_killed(route):
@@ -522,6 +700,37 @@ def j2_refused():
 
 
 # ---- J14: a record that never settles does not exhaust a shared budget -----
+def j29_lean_resume():
+    """A Muse session past the owner's threshold is left as history: the next
+    message opens a new one that is told what the topic was about, and goes on
+    in it, also after its worker is killed. Below the threshold it stays."""
+    adapter = entry_adapter(TARGET, 'acp-muse')
+    adapter['args'] = [*adapter['args'], '--option', 'lean-resume-tokens=5000']
+    e = Production('acp-muse', adapter=adapter)
+    try:
+        def answered(text, name):
+            said = e.say(text)
+            e.wait('its outcome', lambda: e.outcome(said) == 'settled')
+            e.wait('its answer', lambda: any(f': {name} (I remember' in m.get('text', '') for m in list(e.bot.sent)))
+        answered('The bridge is blue [fixture:tokens=4999]', 'The bridge is blue')
+        answered('Paint it green [fixture:tokens=5000]', 'Paint it green')
+        old, = records(e)
+        answered('What colour is it', 'What colour is it')
+        new, = (r for r in records(e) if r['id'] != old['id'])
+        kept, = (r for r in records(e) if r['id'] == old['id'])
+        assert len(kept['history']) == 2, 'the long session was given it as well'
+        seed, end, asked = new['history'][0]['text'].partition('[end Gateway continuity block]')
+        assert end and 'What colour is it' in asked and 'What colour is it' not in seed, new['history']
+        for part in ('The bridge is blue', 'Paint it green'):
+            # What was asked, and what was answered.
+            assert seed.count(f': {part}') == 2 and f': {part} (I remember' in seed, (part, seed)
+        e.kill_worker()
+        answered('And the other', 'And the other')
+        assert sorted(len(r['history']) for r in records(e)) == [2, 2], [r['history'] for r in records(e)]
+    finally:
+        e.close()
+
+
 def j14(route):
     e = entry(route)
     try:
@@ -937,8 +1146,33 @@ def j20_codex_read():
         e.close()
 
 
+def j28_usage(route):
+    """/status tells a person how much is left of the account's limits, as its
+    provider last told the harness."""
+    e = Production(route)
+    try:
+        def status():
+            seen = len(e.bot.sent)
+            e.say('/status', x_control={'command': '/status', 'args': ''})
+            return e.wait('its status', lambda: next(
+                (m['text'] for m in list(e.bot.sent)[seen:] if m.get('text', '').startswith('Status of')), None))
+        assert 'Usage: the harness has told none' in status().splitlines()
+        served = e.say('Hello [fixture:usage=91+34]')
+        e.wait('its answer', lambda: e.outcome(served) == 'settled')
+        usage = [line for line in status().splitlines() if line.startswith('Usage')]
+        assert len(usage) == 2, usage
+        for line, start in zip(usage, ('Usage, 5-hour limit: 9% left, resets at ',
+                                       'Usage, weekly limit: 66% left, resets at ')):
+            assert line.startswith(start) and line.endswith('(UTC-3)'), usage
+    finally:
+        e.close()
+
+
 def main():
     cases = []
+    for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
+        if r in SELECTED:
+            cases.append((f'J28 {r}: /status tells how much is left of the limits', lambda r=r: j28_usage(r)))
     for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
         if r in SELECTED:
             cases.append((f'J21 {r}: after a native compaction the next prompt has the last exchange and the open request',
@@ -956,6 +1190,13 @@ def main():
         if r in SELECTED:
             cases.append((f'J16 {r}: a background report goes to a certain request or is kept', lambda r=r: j16_wakes(r)))
             cases.append((f'J16 {r}: a goal waits for its background work, which wakes it', lambda r=r: j16_goes_on(r)))
+            cases.append((f'J25 {r}: background work outlives a message and wakes the goal', lambda r=r: j25_background(r)))
+            cases.append((f'J26 {r}: a message its account refuses is answered from another', lambda r=r: j26_other_seat(r)))
+    for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
+        if r in SELECTED:
+            cases.append((f'J27 {r}: a goal the person types goes on by itself until they clear it', lambda r=r: j27_typed_goal(r)))
+    if 'acp-muse' in SELECTED:
+        cases.append(('J29 acp-muse: a session past the threshold goes on in a new one that knows the topic', j29_lean_resume))
     if 'acp-antigravity' in SELECTED:
         cases.append(('J19 acp-antigravity: background work survives an incoming turn',
                       lambda: j19_background_survives('acp-antigravity')))
@@ -965,6 +1206,10 @@ def main():
             cases.append((f'J20 {r}: a subagent\'s words are not the turn\'s', lambda r=r: j20_subagent(r)))
     for r in SELECTED:
         target = 'codex' if r != 'codex' else 'claude-sdk'
+        cases += [(f'J22 {r}: the production entry gives it its standing identity', lambda r=r: j22_identity(r)),
+                  (f'J22 {r}: it is told where a person wrote, and answers there only', lambda r=r: j22_surface(r)),
+                  (f'J23 {r}: it is told what a person replies to', lambda r=r: j23_quote(r)),
+                  (f'J24 {r}: a renewed session is given its seed once', lambda r=r: j24_seed(r))]
         cases += [(f'J2 {r}: the production entry goes on after its worker is killed', lambda r=r: j2_killed(r)),
                   (f'J6 {r}', lambda r=r: j6(r)),
                   (f'J7 {r}: a Stop is confirmed though the session cannot open', lambda r=r, t=target: j7_lost(r, t)),

@@ -8,21 +8,25 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, Waited,
-    bridge,
+    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, UsageWindow,
+    Waited, bridge,
 };
 use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
-use crate::pool::{Cut, Pool, Refusal, Session, Taken};
+use crate::pool::{self, Cut, Pool, Refusal, Session, Taken};
 use crate::transcript;
 
 /// The background work a prompt of the harness's own reports: one wake for
 /// each `<task-notification>`, by its tool call where it names one, and the
-/// task the model reads there that it ended.
-fn woken_by(prompt: &str) -> impl Iterator<Item = Native> {
+/// task the model reads there that it ended. `call` gives the tool call from
+/// the one the notice names, if any, and its task.
+fn woken_by(
+    prompt: &str,
+    mut call: impl FnMut(Option<String>, &str) -> Option<String>,
+) -> impl Iterator<Item = Native> {
     const TAG: &str = "<task-notification>";
     fn named(one: &str, (open, close): (&str, &str)) -> Option<String> {
         let (id, _) = one.split_once(open)?.1.split_once(close)?;
@@ -33,9 +37,10 @@ fn woken_by(prompt: &str) -> impl Iterator<Item = Native> {
         .strip_prefix(TAG)
         .into_iter()
         .flat_map(|all| all.split(TAG))
-        .flat_map(|one| {
-            let tool = named(one, ("<tool-use-id>", "</tool-use-id>"));
+        .flat_map(move |one| {
             let task = named(one, ("<task-id>", "</task-id>"));
+            let tool = named(one, ("<tool-use-id>", "</tool-use-id>"));
+            let tool = call(tool, task.as_deref().unwrap_or_default());
             std::iter::once(Native::Woken(tool)).chain(task.map(Native::Told))
         })
 }
@@ -52,6 +57,21 @@ struct Task {
     /// A command, which works for nobody. Any other kind, a subagent first of
     /// all, is work as a turn is; so is one that Claude does not name.
     command: bool,
+    /// The subagent that started it, by its task id: its end is told there.
+    owner: Option<String>,
+}
+
+/// The longest a task is called.
+const LABEL: usize = 100;
+
+/// What a task is called: its description, which is the whole command where
+/// the model gave none, so its first line, cut short.
+fn label(description: &str) -> String {
+    let mut lines = description.trim().lines();
+    let first = lines.next().unwrap_or_default().trim_end();
+    let more = lines.next().is_some() || first.chars().count() > LABEL;
+    let short: String = first.chars().take(LABEL).collect();
+    format!("{}{}", short.trim_end(), if more { "…" } else { "" })
 }
 
 /// Claude Code's list of background tasks: each one's ids, and how it is
@@ -69,8 +89,8 @@ fn background_tasks(tasks: &Value) -> Vec<Task> {
                 .map_or_else(|| format!("#{n}"), Into::into);
             let what = t["description"].as_str().filter(|d| !d.trim().is_empty());
             let described = match (what, t["task_type"].as_str()) {
-                (Some(d), Some(kind)) => format!("{} ({kind})", d.trim()),
-                (Some(d), None) => d.trim().to_string(),
+                (Some(d), Some(kind)) => format!("{} ({kind})", label(d)),
+                (Some(d), None) => label(d),
                 (None, Some(kind)) => format!("{kind} {id}"),
                 (None, None) => id.clone(),
             };
@@ -80,13 +100,24 @@ fn background_tasks(tasks: &Value) -> Vec<Task> {
                 tool,
                 described,
                 command: t["task_type"] == "local_bash",
+                owner: t["parent_task_id"].as_str().map(String::from),
             }
         })
         .collect()
 }
 
-/// How many ended tasks wait for Claude's word of how they ended.
+/// The subagents that ended their turn and wait for what they left running.
+fn waiting(list: &Value) -> impl Iterator<Item = &str> {
+    let ids = list["waiting_task_ids"].as_array().into_iter().flatten();
+    ids.filter_map(Value::as_str)
+}
+
+/// How many of each kind of thing Claude said of its tasks are remembered.
 const OVER: usize = 50;
+
+fn bound<T>(kept: &mut Vec<T>) {
+    kept.drain(..kept.len().saturating_sub(OVER));
+}
 
 /// How a task ended, by Claude's notification: its status, the exit code its
 /// summary gives ("... completed (exit code 0)") and its output file.
@@ -106,6 +137,7 @@ fn task_ended(task: Task, v: &Value) -> TaskEnded {
         status: given("status"),
         exit_code,
         path: given("output_file"),
+        untold: false,
     }
 }
 
@@ -159,6 +191,13 @@ pub struct Sdk {
     /// Work Claude keeps in the background, as Claude lists it; it ends
     /// with its process. A move that cuts it keeps this list (#1794).
     background: Vec<Task>,
+    /// The subagents Claude listed, to name those that only wait now; and the
+    /// ones it runs inside a tool call, which it never lists.
+    agents: Vec<Task>,
+    inside: Vec<String>,
+    /// The tool call each end was told by, task and call, oldest first. The
+    /// prompt that tells the model of it does not always name the call.
+    ends: Vec<(String, String)>,
     /// The last ones that left that list, until Claude says how they ended.
     over: Vec<Task>,
     /// The process a move cut: its end tells the core that its background
@@ -227,6 +266,9 @@ impl Sdk {
         self.cancels = false;
         self.background.clear();
         self.over.clear();
+        self.agents.clear();
+        self.inside.clear();
+        self.ends.clear();
         self.working = false;
         (self.idles, self.woken, self.given) = (None, false, false);
         self.held = None;
@@ -360,6 +402,20 @@ impl Sdk {
         }
         kit.mcp_applied(&offer);
         kit.plugins_applied(&plugins);
+        // Each row has the name it is chosen by and the model it is now.
+        let rows = init["response"]["response"]["models"].as_array();
+        let names = rows
+            .into_iter()
+            .flatten()
+            .flat_map(|row| [&row["value"], &row["resolvedModel"]])
+            .filter_map(|name| name.as_str().map(String::from));
+        let mut models: Vec<String> = Vec::new();
+        for name in names {
+            if name != "default" && !models.contains(&name) {
+                models.push(name);
+            }
+        }
+        kit.report_models(&models);
         self.proc = Some(p);
         self.workspace.clone_from(workspace);
         self.waking = None;
@@ -523,13 +579,18 @@ impl Sdk {
             settle_cut(kit, file, generation, &id, tasks);
         }
         match taken {
-            Ok(Taken { moved, transcript }) => {
+            Ok(Taken {
+                moved,
+                transcript,
+                usage,
+            }) => {
                 if moved {
                     self.proc = None;
                 }
                 self.transcript = transcript;
                 // The slot alone: the account stays with the pool.
                 kit.report("seat.json", &json!({ "slot": pool.slot() }));
+                kit.usage_of_account(usage);
                 Ok(moved)
             }
             Err(refusal) => {
@@ -568,35 +629,110 @@ impl Sdk {
         }
     }
 
+    /// Claude's list of background tasks, with the subagents that wait for
+    /// one of them: they go on by themselves, some milliseconds after a list
+    /// that has neither.
+    fn listed(&mut self, v: &Value) -> Vec<Task> {
+        let mut now = background_tasks(&v["tasks"]);
+        for t in now.iter().filter(|t| !t.command) {
+            self.agents.retain(|a| a.id != t.id);
+            self.agents.push(t.clone());
+        }
+        bound(&mut self.agents);
+        for id in waiting(v) {
+            if !now.iter().any(|t| t.id == id) {
+                // One never listed is work all the same: Claude says so.
+                let known = self.agents.iter().find(|a| a.id == id);
+                now.push(known.cloned().unwrap_or_else(|| Task {
+                    id: id.into(),
+                    tool: None,
+                    described: format!("local_agent {id}"),
+                    command: false,
+                    owner: None,
+                }));
+            }
+        }
+        now
+    }
+
+    /// What the model reads of the ends of tasks, each with the tool call it
+    /// is of. A subagent that Claude itself resumed ends again in a prompt
+    /// that names only the subagent (seen with 2.1.354, #1961): the frame of
+    /// that end named the call. Where two calls of one subagent could be
+    /// meant, none is: a report never goes to another request.
+    fn read(&mut self, prompt: &str) -> Vec<Native> {
+        let ends = &mut self.ends;
+        woken_by(prompt, |named, task| {
+            let mine = || ends.iter().filter(|(t, _)| t == task);
+            if let Some(call) = named {
+                // Prompts come in order: what came before it was read.
+                let before = mine().take_while(|(_, c)| *c != call).count();
+                if before < mine().count() {
+                    let mut n = 0;
+                    ends.retain(|(t, _)| {
+                        n += usize::from(t == task);
+                        t != task || n > before
+                    });
+                }
+                return Some(call);
+            }
+            let (_, call) = mine().next()?;
+            mine().all(|(_, c)| c == call).then(|| call.clone())
+        })
+        .collect()
+    }
+
+    /// Whether the subagent that started this task hears of its end (seen
+    /// with 2.1.354): while it works, and while it waits for it. One that
+    /// failed or was stopped hears nothing, and Claude tells nobody else.
+    fn heard(&self, t: &Task) -> bool {
+        t.owner.as_ref().is_some_and(|o| {
+            self.inside.contains(o) || self.background.iter().any(|a| !a.command && a.id == *o)
+        })
+    }
+
     /// A frame about Claude's background tasks: a new list of them, or one
-    /// task's notification (it wakes the session, and the task is over
-    /// whether or not a new list follows).
+    /// task's notification (the task is over whether or not a new list
+    /// follows). It wakes the session, unless a subagent started that task.
     fn background_frame(&mut self, v: &Value) -> Vec<Native> {
         let mut out = Vec::new();
         if v["subtype"] == "background_tasks_changed" {
-            let now = background_tasks(&v["tasks"]);
+            let now = self.listed(v);
             let left = std::mem::replace(&mut self.background, now);
             self.over.extend(
                 left.into_iter()
                     .filter(|t| !self.background.iter().any(|n| n.id == t.id)),
             );
-            let old = self.over.len().saturating_sub(OVER);
-            self.over.drain(..old);
+            bound(&mut self.over);
             out.push(Native::Background(self.tasks()));
             return out;
         }
-        self.woken = true;
-        out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
         // It may have left the list just before.
         let id = v["task_id"].as_str().unwrap_or_default();
+        self.inside.retain(|a| a != id);
         let at = self.background.iter().position(|task| task.id == id);
         let task = at.map(|i| self.background.remove(i)).or_else(|| {
             let i = self.over.iter().position(|task| task.id == id)?;
             Some(self.over.remove(i))
         });
+        let heard = task.as_ref().is_some_and(|t| self.heard(t));
+        if !heard && v["owned_by_subagent"] != true {
+            self.woken = true;
+            let call = v["tool_use_id"].as_str().map(String::from);
+            if let Some(call) = &call {
+                self.ends.push((id.into(), call.clone()));
+                bound(&mut self.ends);
+            }
+            out.push(Native::Woken(call));
+        }
         if let Some(task) = task {
+            let untold = !heard && v["owned_by_subagent"] == true;
             out.push(Native::TaskEnded {
-                ended: task_ended(task, v),
+                ended: TaskEnded {
+                    untold,
+                    ..task_ended(task, v)
+                },
+                heard,
                 tasks: self.tasks(),
             });
         }
@@ -831,7 +967,7 @@ impl Sdk {
                     // evidence, and follows before any answer. It only tells
                     // whose background work woke the session.
                     (Some("hook_callback"), Some("prompt")) => {
-                        out.extend(woken_by(r["input"]["prompt"].as_str().unwrap_or_default()));
+                        out.extend(self.read(r["input"]["prompt"].as_str().unwrap_or_default()));
                         self.respond(&v["request_id"], &json!({}));
                     }
                     // A subagent speaks to nobody: its tools are not held.
@@ -854,7 +990,7 @@ impl Sdk {
             }
             "control_response" => out.extend(self.stopped(&v["response"])),
             "user" if v["isReplay"] == true && v["parent_tool_use_id"].is_null() => {
-                out.extend(woken_by(&transcript::text(&v["message"]["content"])));
+                out.extend(self.read(&transcript::text(&v["message"]["content"])));
                 // What Claude did before it read the prompt served something
                 // else, for example work its last process left (#1921).
                 if v["uuid"] == self.prompt.as_str()
@@ -889,6 +1025,15 @@ impl Sdk {
                     || v["subtype"] == "background_tasks_changed" =>
             {
                 out.extend(self.background_frame(v));
+            }
+            "system" if v["subtype"] == "task_started" => {
+                if v["task_type"] == "local_agent"
+                    && v["is_backgrounded"] == false
+                    && let Some(id) = v["task_id"].as_str()
+                {
+                    self.inside.push(id.into());
+                    bound(&mut self.inside);
+                }
             }
             // A subagent works: its frames say nothing else about this
             // turn's answer or end. A message's end is not the turn's.
@@ -959,6 +1104,10 @@ impl Sdk {
                 let i = &v["rate_limit_info"];
                 self.limited = i["status"] == "rejected";
                 self.limit_reset = i["resetsAt"].as_u64().map(|s| s * 1000);
+                let window = i["rateLimitType"].as_str().and_then(pool::minutes);
+                let used = i["utilization"].as_f64().map(|u| u * 100.0);
+                let told = UsageWindow::now(window, used, i["resetsAt"].as_u64());
+                out.extend(told.map(|w| Native::Usage(vec![w])));
                 if let Some(pool) = self.pool.as_mut()
                     && pool.read(i)
                 {
@@ -1202,6 +1351,10 @@ fn entry(t: &Task, cut: &str, frame: &Value, state: &str) -> Value {
             e[to] = json!(v);
         }
     }
+    // Claude names a command by its whole script there: how it ended is enough.
+    if let Some(s) = frame["summary"].as_str().filter(|_| t.command) {
+        e["summary"] = json!(label(s.rsplit_once("\" ").map_or(s, |(_, end)| end)));
+    }
     e
 }
 
@@ -1285,7 +1438,9 @@ fn settle_frame(v: &Value, settling: &mut Vec<(Task, Option<Value>)>) {
         for (t, end) in settling.iter_mut() {
             match now.iter().find(|n| same(t, &n.id, n.tool.as_deref())) {
                 Some(n) if t.tool.is_none() => t.tool.clone_from(&n.tool),
-                None if end.is_none() => *end = Some(Value::Null),
+                None if end.is_none() && !waiting(v).any(|id| id == t.id) => {
+                    *end = Some(Value::Null);
+                }
                 _ => {}
             }
         }
