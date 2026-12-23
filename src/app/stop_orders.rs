@@ -13,6 +13,16 @@ use super::*;
 const CONFIRM_WITHIN: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(50);
 
+/// Record that a person ordered this turn to stop, so that the failure guard
+/// does not read it as a failure of the session.
+pub(super) fn mark(shared: &AppShared, turn: Option<i64>) {
+    if let Some(turn) = turn
+        && let Err(error) = shared.store.mark_person_stopped(turn)
+    {
+        tracing::warn!(turn, "The person's stop was not recorded: {error:#}");
+    }
+}
+
 impl App {
     /// Interrupt the running turn of `key` for a typed stop order. False when
     /// no turn runs there: the text is then an ordinary message.

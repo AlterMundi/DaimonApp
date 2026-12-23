@@ -469,9 +469,8 @@ const TURN_FAILURE_SCOPE: &str = r#"(p.kind='turn_failure_notice' AND t.session_
             AND o.session_id=f.session_id AND o.phase='sent'
           WHERE p.source=f.incident||':resolved' AND f.session_id=s.id
             AND f.human_id=p.human_id AND f.resolved_at IS NOT NULL)
-        AND EXISTS(SELECT 1 FROM turns l WHERE l.status='completed' AND l.id=(
-          SELECT MAX(n.id) FROM turns n WHERE n.session_id=s.id
-            AND n.status IN ('completed','failed'))))))"#;
+        AND EXISTS(SELECT 1 FROM guarded_turns l WHERE l.status='completed' AND l.id=(
+          SELECT MAX(n.id) FROM guarded_turns n WHERE n.session_id=s.id)))))"#;
 
 pub(super) fn claude_quota_notice_on(
     conn: &Connection,

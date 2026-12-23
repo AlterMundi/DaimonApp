@@ -1842,6 +1842,12 @@ impl Store {
         .map_err(Into::into)
     }
 
+    /// A person ordered this running turn to stop, whatever its harness then
+    /// reports. A coordinated Stop leaves its own `stopped_turn` receipt.
+    pub(crate) fn mark_person_stopped(&self, turn: i64) -> Result<()> {
+        self.save_bot_state(&format!("person_stopped_turn:{turn}"), "true")
+    }
+
     /// Whether the harness confirmed a native interruption of a local turn:
     /// a cancelled turn, or a routed instruction or Claude-served general
     /// original whose native interrupt was confirmed. Ending only Gateway's

@@ -138,6 +138,14 @@ impl Store {
                    incident TEXT PRIMARY KEY,session_id INTEGER NOT NULL,human_id INTEGER NOT NULL,
                    first_turn INTEGER NOT NULL,last_turn INTEGER NOT NULL,reason TEXT NOT NULL,
                    opened_at INTEGER NOT NULL,resolved_at INTEGER);
+                 -- The finished turns that say how a session does: a turn that
+                 -- a person stopped neither failed nor answered.
+                 DROP VIEW IF EXISTS guarded_turns;
+                 CREATE VIEW guarded_turns AS
+                   SELECT id,session_id,from_user_id,status,completed_at FROM turns t
+                   WHERE status='completed' OR (status='failed' AND NOT EXISTS(
+                     SELECT 1 FROM bot_state b
+                     WHERE b.key IN ('person_stopped_turn:'||t.id,'stopped_turn:'||t.id)));
                  CREATE INDEX IF NOT EXISTS turn_failure_incidents_open
                    ON turn_failure_incidents(session_id) WHERE resolved_at IS NULL;",
             )?;
@@ -160,7 +168,7 @@ impl Store {
             let mut q = tx.prepare(
                 "SELECT session_id FROM turn_failure_incidents WHERE human_id=?1 AND resolved_at IS NULL
                  UNION
-                 SELECT DISTINCT t.session_id FROM turns t JOIN sessions s ON s.id=t.session_id
+                 SELECT DISTINCT t.session_id FROM guarded_turns t JOIN sessions s ON s.id=t.session_id
                  WHERE t.id>=(SELECT COALESCE(MAX(id),0)-?2 FROM turns)
                    AND t.status='failed' AND s.creator_user_id=?1 AND t.from_user_id=?1",
             )?;
@@ -183,9 +191,8 @@ impl Store {
                 // two looks is the same episode.
                 let answered: Option<i64> = tx
                     .query_row(
-                        "SELECT t.id FROM turns t WHERE t.id>=?2 AND t.status='completed'
-                           AND t.id=(SELECT MAX(n.id) FROM turns n WHERE n.session_id=?1
-                             AND n.status IN ('completed','failed'))",
+                        "SELECT t.id FROM guarded_turns t WHERE t.id>=?2 AND t.status='completed'
+                           AND t.id=(SELECT MAX(n.id) FROM guarded_turns n WHERE n.session_id=?1)",
                         params![session, first],
                         |r| r.get(0),
                     )
@@ -232,8 +239,8 @@ impl Store {
                     // Refresh the retained episode locally; Alerts keeps one open revision.
                     tx.execute(
                         "UPDATE turn_failure_incidents SET
-                           last_turn=COALESCE((SELECT MAX(id) FROM turns WHERE session_id=?2 AND status='failed'),last_turn),
-                           reason=COALESCE((SELECT r.reason FROM turns t JOIN turn_failure_reasons r ON r.turn_id=t.id
+                           last_turn=COALESCE((SELECT MAX(id) FROM guarded_turns WHERE session_id=?2 AND status='failed'),last_turn),
+                           reason=COALESCE((SELECT r.reason FROM guarded_turns t JOIN turn_failure_reasons r ON r.turn_id=t.id
                              WHERE t.session_id=?2 AND t.status='failed' ORDER BY t.id DESC LIMIT 1),reason)
                          WHERE incident=?1",
                         params![incident, session],
@@ -243,9 +250,9 @@ impl Store {
             }
             let latest: Vec<(i64, String, Option<String>, Option<String>)> = {
                 let mut q = tx.prepare(
-                    "SELECT t.id,t.status,t.completed_at,r.reason FROM turns t
+                    "SELECT t.id,t.status,t.completed_at,r.reason FROM guarded_turns t
                      LEFT JOIN turn_failure_reasons r ON r.turn_id=t.id
-                     WHERE t.session_id=?1 AND t.status IN ('completed','failed')
+                     WHERE t.session_id=?1
                      ORDER BY t.id DESC LIMIT ?2",
                 )?;
                 q.query_map(params![session, FAILURE_STREAK as i64], |r| {
@@ -903,6 +910,69 @@ mod tests {
                     None => assert_eq!(publish(&store, key), None),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_turn_the_person_stopped_neither_opens_ends_nor_lengthens_an_episode() {
+        let key = SessionKey::new(100, Some(7));
+        let now = Utc::now().timestamp();
+        for coordinated in [false, true] {
+            let (_file, store, session) = fixture();
+            let observe = || {
+                store
+                    .turn_failure_guard_prepare(100, None, now, &voice())
+                    .unwrap()
+            };
+            let stop = || {
+                let turn = turn(&store, session, "failed", Some("interrupted"));
+                if coordinated {
+                    store
+                        .save_bot_state(&format!("stopped_turn:{turn}"), "operation")
+                        .unwrap();
+                } else {
+                    store.mark_person_stopped(turn).unwrap();
+                }
+            };
+            let fail = || turn(&store, session, "failed", Some("console_exited"));
+            let episodes = |filter: &str| {
+                count(
+                    &store,
+                    &format!("SELECT COUNT(*) FROM turn_failure_incidents WHERE {filter}"),
+                )
+            };
+            for _ in 0..3 {
+                stop();
+                assert!(observe().is_empty());
+            }
+            assert_eq!(episodes("1"), 0, "Three stops are no episode");
+
+            // Between failures it does not count for the three, nor break them.
+            fail();
+            stop();
+            fail();
+            stop();
+            assert!(observe().is_empty(), "Two failures are not three");
+            let last = fail();
+            assert_eq!(observe(), vec![key]);
+            assert!(publish(&store, key).unwrap().contains("se cerró"));
+
+            // In an open episode it is neither its end nor its last failure.
+            stop();
+            assert!(observe().is_empty());
+            assert_eq!(
+                episodes(&format!(
+                    "resolved_at IS NULL AND last_turn={last} AND reason='console_exited'"
+                )),
+                1
+            );
+
+            // After an answer it does not hold the end back.
+            turn(&store, session, "completed", None);
+            stop();
+            assert_eq!(observe(), vec![key]);
+            stop();
+            assert_eq!(publish(&store, key).unwrap(), resolved_text(true));
         }
     }
 

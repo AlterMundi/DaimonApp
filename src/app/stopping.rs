@@ -285,6 +285,7 @@ pub(super) async fn command(
                     .store
                     .owned_topic_turn_running(key, human, local_turn)?
             {
+                super::stop_orders::mark(&app.shared, Some(local_turn));
                 token.cancel();
                 true
             } else {

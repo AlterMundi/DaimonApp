@@ -4221,12 +4221,16 @@ impl App {
         self.interrupt_session(key).await
     }
 
+    /// Every caller carries a person's order.
     async fn interrupt_session(&self, key: SessionKey) -> bool {
         let handle = self.workers.lock().await.get(&key).cloned();
         let Some(handle) = handle else {
             return false;
         };
-        if let Some(cancel) = handle.cancel.lock().expect("cancel mutex poisoned").clone() {
+        let cancel = handle.cancel.lock().expect("cancel mutex poisoned").clone();
+        if let Some(cancel) = cancel {
+            let turn = self.shared.store.stop_order_running_turn(key);
+            stop_orders::mark(&self.shared, turn.ok().flatten());
             cancel.cancel();
             true
         } else {

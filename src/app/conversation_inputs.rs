@@ -1860,6 +1860,9 @@ async fn apply_route(
                     }
                 },
             )?;
+            if requested == Some(true) {
+                super::stop_orders::mark(&app.shared, turn);
+            }
             let body = crate::interaction::explicit_selector(&input.text)
                 .map_or(input.text.as_str(), |(_, body)| body);
             if requested == Some(true) && crate::stop_phrase::is_stop_order(body) {

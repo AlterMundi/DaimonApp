@@ -71,7 +71,11 @@ routes that the notice does not follow. There is one notice per episode, however
 when the latest finished turn of the session completed; a turn that completed
 between two looks and was followed by failures ends nothing. One short all-clear
 follows, only if the notice was sent; that the latest finished turn completed is
-checked again in the transaction that sends it. Neither starts, retries or
+checked again in the transaction that sends it. A turn that a person stopped
+(`/interrupt`, `/stop`, a typed stop order, the owner's `topics interrupt-turn`
+or a coordinated Stop) neither opens, ends nor lengthens an episode: the order
+is recorded when it is given (`person_stopped_turn`, `stopped_turn`), whatever
+the harness then reports. Neither starts, retries or
 replays anything.
 
 | Reasons | Cause in the notice |

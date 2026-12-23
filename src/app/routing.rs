@@ -1727,7 +1727,11 @@ pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str)
         app.shared
             .store
             .voice_validate(Some(update), cfg.entry(), human)?;
+        let turn = app.shared.store.stop_order_running_turn(target);
         let requested = if let Some(requested) = super::voice::interrupt_snapshot(target) {
+            if requested {
+                super::stop_orders::mark(&app.shared, turn.ok().flatten());
+            }
             // Voice selected the execution present when the clip entered. It must
             // never withdraw dependencies or cancel work begun during ASR.
             requested
