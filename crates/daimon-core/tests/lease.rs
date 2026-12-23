@@ -4,6 +4,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
 use daimon_core::ids::SessionId;
@@ -34,8 +35,26 @@ impl Drop for Dir {
     }
 }
 
+/// A child has, from its fork to its exec, every file its parent had open: one
+/// started by another test would hold for that moment the lock that a pass of
+/// the reaper just let go, and the next pass would skip it, as it must. No
+/// pass that a test judges runs while a child is being started.
+static STARTING: RwLock<()> = RwLock::new(());
+
+/// Returns once the child runs its own program.
+fn spawned(command: &mut Command) -> Child {
+    let _alone = STARTING.write().unwrap_or_else(PoisonError::into_inner);
+    command.spawn().unwrap()
+}
+
+/// One pass of the reaper, which finds every lock that nobody holds free.
+fn pass(dir: &Path) {
+    let _none = STARTING.read().unwrap_or_else(PoisonError::into_inner);
+    reap(dir);
+}
+
 fn started(dir: &Path) -> (Child, Lease) {
-    let child = Command::new("sleep").arg("60").spawn().unwrap();
+    let child = spawned(Command::new("sleep").arg("60"));
     let lease = Lease {
         natives: ProcessId::of_child(&child).unwrap().into_iter().collect(),
         session: Some(SessionId("gone".into())),
@@ -86,7 +105,7 @@ fn a_record_that_cannot_be_read_names_somebody_unknown() {
     for damaged in [&b""[..], b"{}", &whole[..whole.len() / 2]] {
         std::fs::write(dir.record(), damaged).unwrap();
         assert!(Lease::read(&dir.record()).is_err());
-        reap(&dir.0);
+        pass(&dir.0);
         assert!(alive(&dir.0)[0]["unknown"].is_string());
         assert_eq!(std::fs::read(dir.record()).unwrap(), damaged);
         assert!(child.try_wait().unwrap().is_none());
@@ -139,24 +158,24 @@ fn only_the_directory_a_record_was_written_in_ends_what_it_names() {
     assert_eq!(shown(&original), [(pid, false)]);
 
     copied(&original, &copy);
-    reap(&copy);
+    pass(&copy);
     assert!(runs(&mut child), "ended from a copy");
     assert_eq!(shown(&copy), [(pid, true)]);
 
     std::fs::rename(&original, &moved).unwrap();
-    reap(&moved);
+    pass(&moved);
     assert!(runs(&mut child), "ended from the moved directory");
     assert_eq!(shown(&moved), [(pid, true)]);
 
     // A copy where the original was.
     copied(&moved, &original);
-    reap(&original);
+    pass(&original);
     assert!(runs(&mut child), "ended from a copy in its place");
     assert_eq!(shown(&original), [(pid, true)]);
 
     // An earlier release did not write where it was.
     earlier(&lease, &original.join("adapter-x.owner"));
-    reap(&original);
+    pass(&original);
     assert!(runs(&mut child), "ended by a record that proves nothing");
     assert_eq!(shown(&original), [(pid, true)]);
 
@@ -164,7 +183,7 @@ fn only_the_directory_a_record_was_written_in_ends_what_it_names() {
     std::fs::remove_dir_all(&original).unwrap();
     std::fs::rename(&moved, &original).unwrap();
     let reaper = std::thread::spawn(move || child.wait().unwrap());
-    reap(&original);
+    pass(&original);
     assert!(!reaper.join().unwrap().success());
     assert!(shown(&original).is_empty() && !original.join("adapter-x.owner").exists());
 }
@@ -186,7 +205,7 @@ fn a_process_that_writes_here_proves_the_record_of_an_earlier_release() {
     std::fs::create_dir_all(&original).unwrap();
     std::fs::write(original.join(files[0]), "").unwrap();
     let log = File::create(original.join(files[2])).unwrap();
-    let mut child = Command::new("sleep").arg("60").stderr(log).spawn().unwrap();
+    let mut child = spawned(Command::new("sleep").arg("60").stderr(log));
     let lease = Lease {
         natives: ProcessId::of_child(&child).unwrap().into_iter().collect(),
         place: Some(Place::of(&root.0).unwrap()),
@@ -194,7 +213,7 @@ fn a_process_that_writes_here_proves_the_record_of_an_earlier_release() {
     };
     let pid = u64::from(child.id());
     lease.write(&original.join(files[1])).unwrap();
-    reap(&original);
+    pass(&original);
     assert!(runs(&mut child), "ended against its record");
     assert_eq!(shown(&original), [(pid, true)]);
 
@@ -204,13 +223,13 @@ fn a_process_that_writes_here_proves_the_record_of_an_earlier_release() {
     std::fs::rename(&original, &moved).unwrap();
     linked(&moved, &original);
     for other in [&copy, &original] {
-        reap(other);
+        pass(other);
         assert!(runs(&mut child), "ended from {}", other.display());
         assert_eq!(shown(other), [(pid, true)]);
     }
 
     let reaper = std::thread::spawn(move || child.wait().unwrap());
-    reap(&moved);
+    pass(&moved);
     assert!(!reaper.join().unwrap().success());
     assert!(shown(&moved).is_empty());
 }
@@ -236,11 +255,7 @@ fn a_leftover_is_ended_by_its_name_only() {
 
     // The worker that has the session now is no leftover, nor is its harness.
     let lock = File::create(dir.0.join("adapter-x.lock")).unwrap();
-    let mut worker = Command::new("sleep")
-        .arg("60")
-        .stdout(lock)
-        .spawn()
-        .unwrap();
+    let mut worker = spawned(Command::new("sleep").arg("60").stdout(lock));
     lease.worker = ProcessId::of_child(&worker).unwrap();
     lease.place = Some(Place::of(&dir.0).unwrap());
     lease.write(&dir.record()).unwrap();
@@ -262,11 +277,11 @@ fn what_a_running_worker_names_is_not_ended() {
     let (mut worker, other) = started(&dir.0);
     lease.worker = other.natives.first().cloned();
     lease.write(&dir.record()).unwrap();
-    reap(&dir.0);
+    pass(&dir.0);
     assert!(runs(&mut child) && runs(&mut worker) && dir.record().exists());
     worker.kill().unwrap();
     worker.wait().unwrap();
     let reaper = std::thread::spawn(move || child.wait().unwrap());
-    reap(&dir.0);
+    pass(&dir.0);
     assert!(!reaper.join().unwrap().success() && !dir.record().exists());
 }
