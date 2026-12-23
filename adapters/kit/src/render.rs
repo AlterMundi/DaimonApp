@@ -196,7 +196,7 @@ pub enum Content {
         /// What the harness lost when it compacted.
         continuity: Option<String>,
         /// What is told of the previous turn's end.
-        note: Option<&'static str>,
+        note: Option<String>,
         /// When the turn was given: a fact of the turn, never recomposed.
         at: String,
         /// The pictures of its files.
@@ -242,7 +242,7 @@ pub fn compose(
         } => {
             let situation = to
                 .base
-                .map(|base| crate::context::situation(base, to.harness, at, turn, *note));
+                .map(|base| crate::context::situation(base, to.harness, at, turn, note.as_deref()));
             let text = prompt(
                 turn,
                 seed.as_deref(),
@@ -253,6 +253,18 @@ pub fn compose(
             (text, pictures.clone())
         }
     }
+}
+
+/// What the model is told first, in every turn while a server of its list is
+/// missing: its tools do not exist, and nothing else says so.
+#[must_use]
+pub fn not_connected(servers: &[String]) -> Option<String> {
+    (!servers.is_empty()).then(|| {
+        format!(
+            "[MCP servers of this session that are not connected now: {}. Their tools do not exist in this turn. Do not work as if you had them; if what is asked needs one, say so.]\n\n",
+            servers.join(", ")
+        )
+    })
 }
 
 /// The continuity block the core gave after a compaction, framed as the

@@ -840,7 +840,11 @@ fields and positions, never a configured value. `GET /v1/health` gives in
 `mcp_servers` what the running harness was started with (the adapter writes it
 to `mcp-servers.json` in its state directory): `configured`, `left_out` with
 its `reason`, or `not_selected` for this harness or conversation. `configured`
-means the harness was given the server, not that it loaded it; with
+means the harness was given the server, not that it loaded it. Where the harness
+itself says which servers it connected (Claude), each also has `connected`,
+asked before every prompt; it is never deduced. A server that is not connected
+never holds a turn, whichever it is: the model is told in every turn while it is
+missing, and the person once, and once when it is back (with `alerts`). With
 `provided_by: harness` it is the harness's own definition of that same server
 that runs (Codex, below). The entry reads the reports and the processes of the
 adapter it started last, in the state directory that adapter's arguments give

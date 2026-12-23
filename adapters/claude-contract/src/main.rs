@@ -27,7 +27,7 @@ mod sdk;
 mod transcript;
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use daimon_adapter_kit::{Args, Backend, Kit, Offer, OpenReq, Picture, Runs, Server, Transport};
 use daimon_core::contract::{BackgroundSupport, Capabilities, InterruptSupport, NativeGoal};
@@ -289,6 +289,10 @@ impl Backend for Claude {
     }
     fn continues_here(&mut self, kit: &mut Kit) -> bool {
         self.0.continues_here(kit)
+    }
+    fn after_quota(&self) -> String {
+        let stopped = self.0.transcript();
+        stopped.map_or_else(String::new, |t| transcript::after_quota(Path::new(&t)))
     }
     fn answer_stop(&mut self, _kit: &mut Kit, token: &str, prompt: Option<&str>) {
         self.0.answer_stop(token, prompt);

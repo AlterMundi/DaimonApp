@@ -404,6 +404,11 @@ pub trait Backend {
     fn continues_here(&mut self, _kit: &mut Kit) -> bool {
         true
     }
+    /// What the harness can say of what a quota cut stopped, for the next
+    /// prompt: it follows the kit's own note of it. Empty: nothing.
+    fn after_quota(&self) -> String {
+        String::new()
+    }
     /// Answers a stop hook: continue with `prompt`, or let the turn end.
     fn answer_stop(&mut self, _kit: &mut Kit, _token: &str, _prompt: Option<&str>) {}
     /// Answers a tool call the harness holds ([`Native::ToolAsk`]): refused
@@ -479,6 +484,9 @@ pub struct Kit {
     /// The MCP offer an open told the body block from, for the harness to
     /// start with that same result (taken once).
     pub(crate) prepared: std::sync::Mutex<Option<crate::servers::Offer>>,
+    /// The servers the harness says that it has not connected now
+    /// ([`Kit::mcp_connected`]): each prompt tells the model.
+    pub not_connected: Vec<String>,
     /// The session's standing text but the offer ([`Kit::standing_for`]).
     pub(crate) composer: Option<crate::context::Composer>,
     /// The latest reading of each usage window.
@@ -988,6 +996,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         version: String::new(),
         from_person: false,
         prepared: std::sync::Mutex::new(None),
+        not_connected: Vec::new(),
         composer: None,
         usage: Vec::new(),
     };
@@ -1864,7 +1873,10 @@ impl<B: Backend> Driver<B> {
         self.b.attach(&mut self.kit, inputs)?;
         let seed = self.seed.clone().filter(|_| !self.journal.taken());
         let previous = self.journal.turns.last().and_then(|t| t.outcome.as_ref());
-        let note = crate::context::note(previous, inputs);
+        let note = crate::context::note(previous, inputs).map(|note| match note {
+            crate::context::QUOTA_BOUNDARY => format!("{note}{}", self.b.after_quota()),
+            note => note.to_string(),
+        });
         let (at, continuity) = (Timestamp::now().rfc3339(), continuity.map(String::from));
         Ok(render::Content::Turn {
             seed,
@@ -1889,7 +1901,10 @@ impl<B: Backend> Driver<B> {
             identity: identity.as_deref(),
             base: served.as_ref(),
         };
-        let (text, pictures) = render::compose(&a.content, &a.inputs, &to);
+        let (mut text, pictures) = render::compose(&a.content, &a.inputs, &to);
+        if let Some(missing) = render::not_connected(&self.kit.not_connected) {
+            text.insert_str(0, &missing);
+        }
         self.b.show(&text, pictures, !first)?;
         Ok(text)
     }
