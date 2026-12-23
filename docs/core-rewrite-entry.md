@@ -1863,7 +1863,8 @@ somebody closes it.
   back no move of the topic that was asked. A conversation of the old engine
   that asks still withdraws only by a Stop. The withdrawal is a fact of the
   consultation (`withdrawn`): one closed with `declined` by an earlier release
-  was only closed, and stays so. Entries of different versions: one from before
+  was only closed, and stays so; so is one withdrawn between #1968 and #1995,
+  which kept the word and not the fact. Entries of different versions: one from before
   the withdrawal runs a request that already waited in its queue, and only its
   answer is suppressed.
 - **Checks.** The first after `consultation_deadline_ms` (2 h in Ratios), then

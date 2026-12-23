@@ -595,6 +595,8 @@ impl Media {
     /// that ended before it removed them ([`Self::settled`]): kept for a day,
     /// they would hold a downgrade back for nothing. `items` are all that are
     /// not settled.
+    /// Nothing else writes here meanwhile: only the ingress loop, which calls
+    /// this, starts the readers that write receipts ([`Self::take`]).
     pub fn left_behind(&mut self, items: &[JournalEntry]) {
         if !std::mem::replace(&mut self.looked, true) {
             left_behind(&self.receipts(), |seq| items.iter().any(|e| e.seq == seq));
