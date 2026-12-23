@@ -444,12 +444,63 @@ def owner_dialog(screen):
     return not any("shift+tab" in line or "for shortcuts" in line for line in tail[heads[-1] + 1:])
 
 
-def observed_stop(console):
-    """Stop a console and whether its end was observed: no tmux server answers
-    any more. A surviving writer would keep appending to a transcript that has
-    moved, so a workspace move and a slot move move nothing without it."""
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+
+def unit_ended(name):
+    """Positive evidence that a console's systemd unit and every process in it
+    ended: systemd answers, the unit is inactive, failed or not loaded, and
+    its cgroup (the tmux server and Claude under it) holds no process. No
+    answer, an active or deactivating unit, or a populated cgroup is False."""
+    try:
+        shown = subprocess.run(["systemctl", "--user", "show", name, "-p", "LoadState", "-p", "ActiveState",
+                                "-p", "ControlGroup"], env=systemd_env(), capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    props = dict(line.split("=", 1) for line in shown.stdout.splitlines() if "=" in line)
+    if shown.returncode != 0 or not {"LoadState", "ActiveState", "ControlGroup"} <= props.keys():
+        return False
+    if props["LoadState"] != "not-found" and props["ActiveState"] not in ("inactive", "failed"):
+        return False
+    if not props["ControlGroup"]:
+        # systemd keeps a unit's cgroup while any process of it is left.
+        return True
+    try:
+        events = (CGROUP_ROOT / props["ControlGroup"].lstrip("/") / "cgroup.events").read_text()
+    except OSError:
+        return False
+    return "populated 0" in events.splitlines()
+
+
+def native_processes(native):
+    """Whether a process of this user runs Claude on NATIVE (True), none does
+    (False: pgrep scanned the process table and matched nothing), or it is
+    unknown (None)."""
+    try:
+        found = subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", "--", f"(--resume|--session-id) {native}"],
+                               capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {0: True, 1: False}.get(found.returncode)
+
+
+def observed_stop(console, native=None):
+    """Stop a console and whether its end was observed, by positive evidence
+    only. A surviving writer would keep appending to a transcript that has
+    moved, so a workspace move, a seat proxy adoption and a slot move move
+    nothing without it.
+
+    Observed means: tmux does not answer (an answer is a live server), and
+    systemd shows the unit ended with no process left in its cgroup
+    (`unit_ended`), and, with NATIVE, no process of this user runs Claude on
+    that session (that also covers a console started outside its unit, which
+    `Console.start` refuses to adopt). Silence alone proves nothing."""
     console.stop()
-    return not console.server_alive() and console.server_pid() is None
+    if console.server_alive() or console.server_pid() is not None:
+        return False
+    if not unit_ended(console.name):
+        return False
+    return native is None or native_processes(native) is False
 
 
 class Console:
@@ -590,8 +641,8 @@ class Console:
         subprocess.run(["systemctl", "--user", "stop", self.name], env=systemd_env(),
                        capture_output=True, timeout=20)
 
-    def stop_observed(self):
-        return observed_stop(self)
+    def stop_observed(self, native=None):
+        return observed_stop(self, native)
 
 
     def start(self, command, workspace, env):
@@ -3206,7 +3257,7 @@ def select_pooled_account(pool, profile, scope, prior, native, console, *, allow
             agents = active_subagents(profile, native)
         # The writer must be observed gone before anything is exported, the
         # same check as a workspace move; otherwise nothing moves.
-        if not console.stop_observed():
+        if not console.stop_observed(native):
             move_blocked(pool, native, "console_stop_unconfirmed")
             return kept({"reason": "console_stop_unconfirmed"}, "console_stop_unconfirmed")
         if transfer is not None:
@@ -3444,8 +3495,10 @@ def adopt_proxy_route(console, profile, native):
     if console.running_session() == native and console_in_use(console, profile, native, profile["workspace"]):
         profile["configurationDirectory"] = str(origin)
         return None
-    if console.server_alive():
-        console.stop()
+    # Stopped and observed gone before its history is copied (a stop that
+    # could not be observed used to be taken for done here).
+    if not observed_stop(console, native):
+        return "console_stop_unconfirmed"
     target = Path(profile["configurationDirectory"])
     try:
         account_pool.export_session(origin, target, profile["workspace"], native)
@@ -3683,7 +3736,7 @@ def _settle_workspace(path, request):
         stopped = False
         if stale:
             stopped = True
-            if not observed_stop(console):
+            if not observed_stop(console, native):
                 # A surviving writer would keep appending to the moved file.
                 return refused("console_stop_unconfirmed")
         # The transcript moves before the profile names the new workspace: a

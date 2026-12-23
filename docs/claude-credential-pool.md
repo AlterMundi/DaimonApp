@@ -334,7 +334,8 @@ sessions (`sdk`) are not affected by the owner rule: they show no dialog.
 
 A refusal that Claude reported without a reset time (`usage` `rejected`, no
 `resetsAt`) counts for `UNDATED_REJECTION_SECONDS` (one hour) after it was
-observed; the owner's wait names that time as `recheckAt`. Held originals are
+observed; the owner's wait names that time as `recheckAt`: a next check,
+not a promised recovery. Held originals are
 redelivered on their own schedule and select again without any model call,
 so the wait ends by itself; a slot still refusing is observed again by its
 next turn.
@@ -355,15 +356,27 @@ owner continuation, already at the offer). It checks all of:
   slot's login or absent, read by the same `session_owner` the selection
   uses (`console_account_owner_dialog`);
 - **writer gone** (console sessions): the worker observed the console's
-  process end (`observed_stop`, the check a workspace move uses: no tmux
-  server answers) before anything is exported (`console_stop_unconfirmed`,
-  held; nothing moves and the pin stays).
+  process end before anything is exported (`observed_stop`, shared by slot
+  moves, workspace moves and seat proxy adoption). Only positive evidence
+  counts: tmux does not answer, systemd answers that the unit is inactive,
+  failed or not loaded and its cgroup holds no process (`unit_ended`), and
+  `pgrep` finds no process of this user running Claude on the session (which
+  also covers a console outside its unit). No answer from systemd, an active
+  or deactivating unit or any live process is `console_stop_unconfirmed`:
+  held, nothing moves, the pin stays, and every automatic redelivery of the
+  original tries again.
 
 The kinds of move are `quota`, `expired`, `auth`, `headroom`, `separate`,
 `owner` and `continuation`. A console continuation is offered as a move
 (`claude_pool_continuation_handoff`) and commits through `hand_off` with no
 export: the owner staged its copy, which the gate proves complete. An Agent
-SDK continuation still commits at selection, through the same gate.
+SDK continuation still commits at selection, through the same gate. Once a
+continuation is committed, the pin naming its target means it does not move
+again, not that it may run: before each run until a turn completes, the
+target passes the gate's usable, history and owner checks again. If it
+fails, a missing history holds the original; an expired or limited target
+takes the ordinary path of a pinned slot that cannot run (a move through the
+gate, or a wait with its reason).
 
 The console worker recognises the dialog only by its literal text, as the
 last thing on screen in two consecutive captures with no live prompt below

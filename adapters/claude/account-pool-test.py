@@ -1692,6 +1692,50 @@ class AccountOwnerTest(unittest.TestCase):
         offer = slots.select(native, resumed=True, now=now + 8 * 86400)
         self.assertEqual(offer["handoff"]["to"]["slot"], "ai001")
 
+    # Review round 4: a committed continuation runs only while its slot passes the gate.
+
+    def committed_continuation(self, sdk):
+        """A continuation from ai003 to ai002 committed, its turn not completed."""
+        slots, native = self.owned(owner=1, pinned=2, transcript=b'{"type":"user","uuid":"u1"}\n')
+        private_write(slots.transcript(1, native)[1], b'{"type":"user","uuid":"u1"}\n')
+        slots.pool["continuations"] = {native: {"email": self.emails[1], "previousScope": "a" * 64}}
+        if sdk:
+            first = slots.select(native, resumed=True, scope="a" * 64, sdk=True)
+        else:
+            pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=native,
+                            origin=self.emails[2], target=self.emails[1], reason="continuation",
+                            console_scopes=("p" * 64, "a" * 64), authenticate=slots.authenticate, writerGone=True)
+            first = slots.select(native, resumed=True, scope="a" * 64)
+        self.assertEqual((first["slot"], first["previousScope"]), ("ai002", "a" * 64))
+        return slots, native
+
+    def test_a_committed_continuation_is_checked_again_before_each_run(self):
+        reset = int(time.time()) + 600
+        for sdk in (False, True):
+            for cause in ("expired", "limited", "transcript_gone"):
+                with self.subTest(sdk=sdk, cause=cause):
+                    slots, native = self.committed_continuation(sdk)
+                    if cause == "expired":
+                        slots.pool["accounts"][1]["expiresAt"] = 1
+                    elif cause == "limited":
+                        self.limit(slots, self.emails[1], reset)
+                    else:
+                        slots.transcript(1, native)[1].unlink()
+                    chosen = slots.select(native, resumed=True, scope="a" * 64, sdk=sdk)
+                    # Never run on the target that cannot serve it.
+                    self.assertIn("reason", chosen)
+                    if cause == "transcript_gone":
+                        self.assertEqual(chosen, {"reason": "claude_continuation_history_unverified"})
+                    else:
+                        # The ordinary path of a pinned slot that cannot run:
+                        # a quota move offered through the gate (failover on).
+                        self.assertEqual(chosen["reason"], "claude_pinned_subscription_unavailable")
+                        self.assertNotEqual(chosen["handoff"]["to"]["slot"], "ai002")
+                        if cause == "limited":
+                            self.assertEqual(chosen["resetsAt"], reset)
+                    self.assertEqual(self.pinned(slots, native), self.emails[1], "no move without the gate")
+                    self.assertEqual(self.journal(slots, "continuation_target_unusable")[0][0], "ai002")
+
     def test_an_unknown_owner_keeps_the_pin_and_nothing_moves(self):
         damaged = self.history(str(uuid4()), "x") + b'{"type":"session-owner","accountUuid":"ab\n'
         slots, native = self.owned(pinned=2, transcript=damaged)

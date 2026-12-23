@@ -3311,7 +3311,7 @@ class ConsolePoolFailover(unittest.TestCase):
         self.idle = "────────────────\n❯ \n────────────────\n  ⏵⏵ bypass permissions on\n"
         self.console = SimpleNamespace(working=lambda: False, screen=lambda: self.idle,
                                        stop=lambda: self.events.append("stop"),
-                                       stop_observed=lambda: self.events.append("stop") or True,
+                                       stop_observed=lambda *_: self.events.append("stop") or True,
                                        owned_server=lambda: True, running_session=lambda: self.native)
 
     def offer(self, *_, **__):
@@ -3567,7 +3567,7 @@ class ConsolePoolFailover(unittest.TestCase):
     def test_no_kind_of_move_commits_unless_the_writer_was_observed_gone(self):
         # SabioAstra's case: systemctl stop fails and the console lives on.
         prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
-        self.console.stop_observed = lambda: self.events.append("stop") or False
+        self.console.stop_observed = lambda *_: self.events.append("stop") or False
         for kind in ("quota", "headroom", "owner", "continuation"):
             self.events.clear()
             offer = {"reason": "offer", "handoff": {"from": self.origin, "to": self.target, "reason": kind}}
@@ -3575,11 +3575,81 @@ class ConsolePoolFailover(unittest.TestCase):
             self.assertEqual((member, moved, self.events), ({"reason": "console_stop_unconfirmed"}, False, ["stop"]),
                              kind)
 
-    def test_the_real_console_stop_is_observed_not_assumed(self):
+    def stop_evidence(self, *, show=None, populated=None, pgrep=1, alive=False, pid=None, raises=False):
+        """observed_stop against a fake systemd, cgroup tree and process table."""
+        root = Path(self.enterContext(TemporaryDirectory(prefix="cgroup-")))
+        group = "/user.slice/fixture.service"
+        if populated is not None:
+            (root / group.lstrip("/")).mkdir(parents=True)
+            (root / group.lstrip("/") / "cgroup.events").write_text(f"populated {populated}\nfrozen 0\n")
+        calls = []
+        def run(command, **_):
+            calls.append(command[0])
+            if command[0] == "systemctl" and command[2] == "show":
+                if raises:
+                    raise OSError("no bus")
+                code, text = show if isinstance(show, tuple) else (0, show)
+                return SimpleNamespace(returncode=code, stdout=text.replace("GROUP", group))
+            if command[0] == "pgrep":
+                return SimpleNamespace(returncode=pgrep, stdout="")
+            return SimpleNamespace(returncode=1, stdout="")  # systemctl stop failed
         console = object.__new__(self.module.Console)
-        for alive, pid, gone in ((False, None, True), (True, None, False), (False, 4242, False)):
-            console.stop, console.server_alive, console.server_pid = (lambda: None), (lambda: alive), (lambda: pid)
-            self.assertIs(console.stop_observed(), gone)
+        console.name = "fixture.service"
+        console.stop = lambda: run(["systemctl", "--user", "stop"])
+        console.server_alive, console.server_pid = (lambda: alive), (lambda: pid)
+        with patch.object(self.module.subprocess, "run", run), patch.object(self.module, "CGROUP_ROOT", root):
+            return console.stop_observed(self.native), calls
+
+    def test_a_writer_counts_as_gone_only_on_positive_evidence(self):
+        inactive = "LoadState=loaded\nActiveState=inactive\nControlGroup=GROUP\n"
+        # SabioAstra's case: stop fails, the unit is still active, tmux unreachable.
+        self.assertFalse(self.stop_evidence(show="LoadState=loaded\nActiveState=active\nControlGroup=GROUP\n",
+                                            populated=1)[0])
+        self.assertFalse(self.stop_evidence(show="LoadState=loaded\nActiveState=deactivating\nControlGroup=GROUP\n",
+                                            populated=1)[0])
+        # systemd unreachable: no answer, or an error.
+        self.assertFalse(self.stop_evidence(raises=True)[0])
+        self.assertFalse(self.stop_evidence(show=(1, ""))[0])
+        self.assertFalse(self.stop_evidence(show="LoadState=loaded\n")[0], "a partial answer")
+        # The unit inactive, but a child process left in its cgroup.
+        self.assertFalse(self.stop_evidence(show=inactive, populated=1)[0])
+        # A cgroup systemd names but nobody can read.
+        self.assertFalse(self.stop_evidence(show=inactive)[0])
+        # tmux answering is a live server, whatever systemd says.
+        self.assertFalse(self.stop_evidence(show=inactive, populated=0, alive=True)[0])
+        self.assertFalse(self.stop_evidence(show=inactive, populated=0, pid=4242)[0])
+        # A Claude process on this session outside the unit, or a process table pgrep could not scan.
+        self.assertFalse(self.stop_evidence(show=inactive, populated=0, pgrep=0)[0])
+        self.assertFalse(self.stop_evidence(show=inactive, populated=0, pgrep=2)[0])
+        # A clean stop: inactive (or failed, or unloaded), nothing left anywhere.
+        gone, calls = self.stop_evidence(show=inactive, populated=0)
+        self.assertTrue(gone)
+        self.assertEqual(calls, ["systemctl", "systemctl", "pgrep"])
+        self.assertTrue(self.stop_evidence(show="LoadState=loaded\nActiveState=failed\nControlGroup=\n")[0])
+        self.assertTrue(self.stop_evidence(show="LoadState=not-found\nActiveState=inactive\nControlGroup=\n")[0])
+
+    def test_an_unconfirmed_stop_holds_and_the_next_delivery_tries_again(self):
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
+        observed = iter([False, True])
+        self.console.stop_observed = lambda *_: self.events.append("stop") or next(observed)
+        member, _, moved = self.select(prior)
+        self.assertEqual((member, moved), ({"reason": "console_stop_unconfirmed"}, False))
+        self.assertEqual(self.events, ["stop"])
+        # The held original's redelivery selects again; the stop is now observed.
+        member, _, moved = self.select(prior)
+        self.assertTrue(moved)
+        self.assertEqual(self.events, ["stop", "stop", ("hand_off", self.origin["email"], self.target["email"],
+                                                         self.native)])
+
+    def test_a_seat_proxy_adoption_copies_nothing_before_the_writer_is_observed_gone(self):
+        exported = []
+        profile = {"configurationDirectory": "/fixture/body", "workspace": "/fixture-ws"}
+        with patch.object(self.module, "proxy_route_origin", return_value=Path("/fixture/a")), \
+                patch.object(self.module, "observed_stop", return_value=False), \
+                patch.object(self.module.account_pool, "export_session", lambda *a, **_: exported.append(a)):
+            self.assertEqual(self.module.adopt_proxy_route(self.console, profile, self.native),
+                             "console_stop_unconfirmed")
+        self.assertEqual(exported, [])
 
     def test_an_owner_continuation_commits_through_hand_off_with_the_writer_gone(self):
         seen = {}
@@ -4776,6 +4846,10 @@ class ConsoleWorkspaceSettle(unittest.TestCase):
 
         fake.stop, fake.start = stop, start
         fake.ready = lambda **_: True
+        fake.name = "fixture-console-unit"
+        # systemd and the process table agree with the fake server.
+        self.worker.unit_ended = lambda name: not running["alive"]
+        self.worker.native_processes = lambda native: running["alive"]
         return fake
 
     def transcript(self, config, workspace):

@@ -563,8 +563,14 @@ WRITER_QUIET_SECONDS = 10 * 60
 
 
 def open_elsewhere(path):
-    """Whether a process of this user holds this file open."""
+    """Whether a process of this user holds this file open. A process table
+    this process cannot read even for itself proves nothing: open."""
     wanted = os.path.realpath(path)
+    try:
+        if not any(Path(f"/proc/{os.getpid()}/fd").iterdir()):
+            return True
+    except OSError:
+        return True
     for fd in Path("/proc").glob("[0-9]*/fd/*"):
         try:
             if os.readlink(fd) == wanted:
@@ -1105,9 +1111,25 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
         if move is not None and move["previousScope"] == scope:
             account = accounts[move["email"]]
             if pin is not None and pin[0] == account["email"]:
-                # Already committed (a turn that did not complete since): no move.
-                touch(db, native, account["email"], now)
-                return account_result(account, pool["binary"], previousScope=scope)
+                # Already committed (a turn that did not complete since): it
+                # does not move again, but it runs only if its slot still
+                # passes the gate's usable, history and owner checks.
+                unusable = move_gate(db, pool, native, pin, account, now, kind="pinned", home=home,
+                                     workspace=workspace, authenticate=authenticate, console=not sdk,
+                                     writer_gone=True)
+                if unusable is None:
+                    touch(db, native, account["email"], now)
+                    return account_result(account, pool["binary"], previousScope=scope)
+                journal_once(db, "continuation_target_unusable", now, key=native, origin=account["slot"],
+                             why=unusable["reason"])
+                if unusable["reason"].startswith("claude_continuation_history"):
+                    # No copy to run or to move from: held.
+                    return unusable
+                # Otherwise the ordinary path of a pinned slot that cannot run:
+                # an allowed move through the gate, or a hold with its reason.
+                move = None
+        if move is not None and move["previousScope"] == scope:
+            account = accounts[move["email"]]
             source = pin if pin is not None else (None, None, None)
             refused = move_gate(db, pool, native, source, account, now, kind="continuation", home=home,
                                 workspace=workspace, authenticate=authenticate, console=not sdk,

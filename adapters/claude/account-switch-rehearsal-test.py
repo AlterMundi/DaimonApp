@@ -68,7 +68,7 @@ class Console:
     def stop(self):
         self.events.append("stop")
 
-    def stop_observed(self):
+    def stop_observed(self, native=None):
         self.stop()
         return True
 
