@@ -8,15 +8,15 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, Waited,
-    bridge,
+    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, UsageWindow,
+    Waited, bridge,
 };
 use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
-use crate::pool::{Cut, Pool, Refusal, Session, Taken};
+use crate::pool::{self, Cut, Pool, Refusal, Session, Taken};
 use crate::transcript;
 
 /// The background work a prompt of the harness's own reports: one wake for
@@ -565,13 +565,18 @@ impl Sdk {
             settle_cut(kit, file, generation, &id, tasks);
         }
         match taken {
-            Ok(Taken { moved, transcript }) => {
+            Ok(Taken {
+                moved,
+                transcript,
+                usage,
+            }) => {
                 if moved {
                     self.proc = None;
                 }
                 self.transcript = transcript;
                 // The slot alone: the account stays with the pool.
                 kit.report("seat.json", &json!({ "slot": pool.slot() }));
+                kit.usage_of_account(usage);
                 Ok(moved)
             }
             Err(refusal) => {
@@ -1085,6 +1090,10 @@ impl Sdk {
                 let i = &v["rate_limit_info"];
                 self.limited = i["status"] == "rejected";
                 self.limit_reset = i["resetsAt"].as_u64().map(|s| s * 1000);
+                let window = i["rateLimitType"].as_str().and_then(pool::minutes);
+                let used = i["utilization"].as_f64().map(|u| u * 100.0);
+                let told = UsageWindow::now(window, used, i["resetsAt"].as_u64());
+                out.extend(told.map(|w| Native::Usage(vec![w])));
                 if let Some(pool) = self.pool.as_mut()
                     && pool.read(i)
                 {

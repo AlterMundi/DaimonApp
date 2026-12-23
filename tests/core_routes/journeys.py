@@ -1115,8 +1115,33 @@ def j20_codex_read():
         e.close()
 
 
+def j28_usage(route):
+    """/status tells a person how much is left of the account's limits, as its
+    provider last told the harness."""
+    e = Production(route)
+    try:
+        def status():
+            seen = len(e.bot.sent)
+            e.say('/status', x_control={'command': '/status', 'args': ''})
+            return e.wait('its status', lambda: next(
+                (m['text'] for m in list(e.bot.sent)[seen:] if m.get('text', '').startswith('Status of')), None))
+        assert 'Usage: the harness has told none' in status().splitlines()
+        served = e.say('Hello [fixture:usage=91+34]')
+        e.wait('its answer', lambda: e.outcome(served) == 'settled')
+        usage = [line for line in status().splitlines() if line.startswith('Usage')]
+        assert len(usage) == 2, usage
+        for line, start in zip(usage, ('Usage, 5-hour limit: 9% left, resets at ',
+                                       'Usage, weekly limit: 66% left, resets at ')):
+            assert line.startswith(start) and line.endswith('(UTC-3)'), usage
+    finally:
+        e.close()
+
+
 def main():
     cases = []
+    for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
+        if r in SELECTED:
+            cases.append((f'J28 {r}: /status tells how much is left of the limits', lambda r=r: j28_usage(r)))
     for r in ('claude-sdk', 'claude-agent-sdk', 'codex'):
         if r in SELECTED:
             cases.append((f'J21 {r}: after a native compaction the next prompt has the last exchange and the open request',
