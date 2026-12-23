@@ -73,8 +73,16 @@ pub(crate) fn text(
                 m => format!("{doing}, for {m} min"),
             }
         }
-        (Some(c), _) if c.failures_held.is_some() => {
-            "held after failed turns until your next message".into()
+        (Some(c), _) if let Some(held) = &c.failures_held => {
+            let since = held.at.rfc3339();
+            let next = match c.failures_retry_at {
+                Some(at) if at > now => {
+                    format!("; it tries one thing that waits at {}", at.rfc3339())
+                }
+                Some(_) => "; it tries the next thing that comes".into(),
+                None => String::new(),
+            };
+            format!("held after failed turns since {since}, until your next message{next}")
         }
         (Some(c), _) if c.loop_paused.is_some() => {
             "held by the loop brake until your next message".into()

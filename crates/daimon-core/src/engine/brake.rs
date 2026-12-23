@@ -10,17 +10,20 @@
 //! A conversation whose automatic turns fail in a row is held too (#1833),
 //! or each would spend on the same failure. Then what
 //! comes by itself waits (its goal, a module's rounds and events, returns, the
-//! requests of other entries), and a person's message or a completed turn lets it go on. The
-//! two holds are apart: neither hides the other, nor is lifted with it, save
-//! by a person, who lifts both. The quota is no such failure: its own wait
-//! ends with its reset.
+//! requests of other entries), and a person's message or a completed turn lets
+//! it go on. So that a failure that ended by itself needs no person, one thing
+//! that waits is tried now and then (`CoreConfig::failure_trials_ms`): if it
+//! completes, the rest goes on. A trial passes no other brake, Stop, hold or
+//! pause. The two holds are apart: neither hides the other, nor is lifted with
+//! it, save by a person, who lifts both. The quota is no such failure: its own
+//! wait ends with its reset, and a trial that meets it waits for that.
 
 use super::Core;
 use crate::events::EventKind;
 use crate::ids::{ConversationId, OriginalId, TurnId};
 use crate::model::{
-    Author, Automatic, Brake, Conversation, GoalStatus, InterruptReason, LoopPause, Original,
-    RefusalReason, TimeOver, Turn, TurnKind, TurnResult,
+    Author, Automatic, Brake, Conversation, Failures, GoalStatus, InterruptReason, LoopPause,
+    Original, RefusalReason, TimeOver, Turn, TurnKind, TurnResult, short_time,
 };
 
 /// The return of a consultation, in the consulting conversation's queue.
@@ -86,7 +89,7 @@ impl Core {
             return automatic;
         };
         Automatic {
-            failures: c.automatic.failures,
+            failures: c.automatic.failures.clone(),
             failing: c.automatic.failing.clone(),
             ..automatic
         }
@@ -114,16 +117,17 @@ impl Core {
             return;
         };
         let was = c.automatic.clone();
-        match failed(turn, result) {
+        let outcome = failed(turn, result);
+        match outcome {
             Some(false) => {
-                c.automatic.failures = 0;
+                c.automatic.failures = Failures::default();
                 c.automatic.failing = None;
             }
-            _ if person => c.automatic.failures = 0,
-            Some(true) => c.automatic.failures += 1,
+            _ if person => c.automatic.failures.count = 0,
+            Some(true) => c.automatic.failures.count += 1,
             None => {}
         }
-        let begins = c.automatic.failures >= FAILED_LIMIT && c.automatic.failing.is_none();
+        let begins = c.automatic.failures.count >= FAILED_LIMIT && c.automatic.failing.is_none();
         let reason = format!("{FAILED_LIMIT} automatic turns in a row failed");
         if begins {
             c.automatic.failing = Some(LoopPause {
@@ -132,11 +136,67 @@ impl Core {
                 stalled: false,
             });
         }
+        // The next trial comes later after each failure. A turn that says
+        // nothing (the quota, a busy harness, a stop) leaves the wait as it
+        // was, and one it took begins again.
+        let waits = &mut c.automatic.failures;
+        if c.automatic.failing.is_some() && (outcome.is_some() || waits.retry_at.is_none()) {
+            let reset = match result {
+                TurnResult::RefusedBeforeWork {
+                    reason: RefusalReason::Quota,
+                    reset,
+                } => reset.filter(|at| *at > self.now),
+                _ => None,
+            };
+            let trials = &self.config.failure_trials_ms;
+            let step = waits.count.saturating_sub(FAILED_LIMIT) as usize;
+            let wait = trials.get(step).or(trials.last());
+            waits.retry_at = reset.or(wait.map(|ms| self.now.plus(*ms)));
+        }
+        let (retry_at, untold) = (c.automatic.failures.retry_at, c.untold_pause.clone());
+        let lifted = was.failing.is_some() && c.automatic.failing.is_none();
+        if lifted && untold.as_deref() == Some(reason.as_str()) {
+            c.untold_pause = None;
+        }
         if c.automatic != was {
             self.put_conversation(c);
         }
         if begins {
-            self.tell_pause(&turn.conversation, &reason);
+            let or = retry_at.map_or(String::new(), |at| {
+                format!(
+                    " By itself, it tries one thing that waits at {}.",
+                    short_time(at)
+                )
+            });
+            self.tell_pause(&turn.conversation, &reason, &or);
+        }
+        if lifted {
+            // No stop hook is left to ask for the goal's next step.
+            self.arm_resume(&turn.conversation);
+            if untold.is_none() {
+                self.notice_home(
+                    &turn.conversation,
+                    Vec::new(),
+                    "Going on again: a turn completed, and what waited goes on.".into(),
+                );
+            }
+        }
+    }
+
+    /// Whether a conversation held for its failed turns tries one thing now.
+    pub(crate) fn trial_due(&self, c: &Conversation) -> bool {
+        let at = c.automatic.failures.retry_at;
+        c.automatic.failing.is_some() && at.is_some_and(|at| at <= self.now)
+    }
+
+    /// A turn starts: if a trial was due, it is this one, and no other is
+    /// until it ends.
+    pub(crate) fn trial_starts(&mut self, conversation: &ConversationId) {
+        if let Some(mut c) = self.state.conversations.get(conversation).cloned()
+            && self.trial_due(&c)
+        {
+            c.automatic.failures.retry_at = None;
+            self.put_conversation(c);
         }
     }
 
@@ -206,6 +266,7 @@ impl Core {
             c.automatic.turn = Some(turn.clone());
             self.put_conversation(c);
         }
+        self.trial_starts(conversation);
     }
 
     /// Counts a continuation that completed without running a tool; one that
@@ -367,7 +428,7 @@ impl Core {
 
     /// No further continuation until something new arrives.
     pub(crate) fn loop_braked(&self, conv: &Conversation) -> bool {
-        conv.automatic.failing.is_some()
+        conv.automatic.failing.is_some() && !self.trial_due(conv)
             || conv.automatic.paused.is_some()
             || self.stalled(conv).is_some()
             || self.spent(conv).is_some()
@@ -418,11 +479,11 @@ impl Core {
             });
             self.put_goal(g);
         }
-        self.tell_pause(conversation, reason);
+        self.tell_pause(conversation, reason, "");
     }
 
     /// Shows a pause at the conversation's home, and records it.
-    fn tell_pause(&mut self, conversation: &ConversationId, reason: &str) {
+    fn tell_pause(&mut self, conversation: &ConversationId, reason: &str, or: &str) {
         self.emit(EventKind::ContinuationDecided {
             conversation: conversation.clone(),
             decision: format!("braked: {reason}"),
@@ -430,7 +491,7 @@ impl Core {
         let told = self.notice_home(
             conversation,
             Vec::new(),
-            format!("Paused: {reason}. Nothing queued is lost and no goal is marked complete; send any message to go on."),
+            format!("Paused: {reason}. Nothing queued is lost and no goal is marked complete; send any message to go on.{or}"),
         );
         if !told && let Some(mut c) = self.state.conversations.get(conversation).cloned() {
             c.untold_pause = Some(reason.to_string());

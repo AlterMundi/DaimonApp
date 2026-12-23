@@ -696,10 +696,19 @@ episodes are:
   quota (which waits for its reset), a busy harness and a turn cut at the limit
   of a whole turn, which did work, are neither failures nor successes. A
   person's message, a Resume, or a turn that completes lets it go on; a
-  person's message or Resume also begins the streak anew. In an entry, which
-  serves one conversation, nothing starts by itself while it is held, so in
-  practice a person lets it go on. Its incident is `topic_turns`, open as long
-  as the hold and until a turn completes.
+  person's message or Resume also begins the streak anew. A failure that ended
+  by itself needs no person: while held, one thing that waits is tried, the
+  first of the queue or else the goal's next step, 30 minutes after the hold
+  began, then 1 hour, 2 hours and every 6 hours after each failure
+  (`core.failure_trials_ms`, the last one repeated; the time is stored, so a
+  restart keeps it). A trial counts as any turn of its kind, passes no Stop,
+  hold, loop brake or limit of the account, and chooses no account; one that
+  meets the quota waits for its reset. If nothing waits when it is due, the
+  next thing that comes is the trial. A goal that is paused is not tried.
+  A failed trial is not told; the one that completes lets the rest go on, with
+  one notice. `/status` says since when it is held and the next trial. Its
+  incident is `topic_turns`, open as long as the hold and until a turn
+  completes.
 - `goal_recovery`: the active goal's own continuations (its revision, its
   session) keep failing for `goal_after_seconds` from the first failure
   observed. A new revision or session supersedes the chain.

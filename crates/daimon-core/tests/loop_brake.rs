@@ -13,7 +13,7 @@ use daimon_core::contract::{
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{
     Audience, Author, ConsultScope, DeliveryKind, GoalStatus, InputKind, InterruptCause, Phase,
-    ResultPart, Spend, Surface, TurnResult, Visibility,
+    RefusalReason, ResultPart, Spend, Surface, TurnResult, Visibility,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -1569,7 +1569,7 @@ fn a_streak_of_failed_turns_holds_the_automatic_ones_until_a_person_writes() {
         Audience::Everyone,
     );
     let request = s.request_from("c1", "the request", session());
-    s.advance(60 * 60 * 1000);
+    s.advance(20 * 60 * 1000);
     assert!(s.take_prepare(&sid).is_none(), "served while held");
     assert_eq!(notices(&s), told + 1, "told once");
     // A person's message is served first, and nothing was lost.
@@ -1729,4 +1729,166 @@ fn silent_turns_count_and_a_person_begins_anew() {
     assert_eq!(failing(&s), None);
     rounds_fail(&mut s, &sid, 2);
     assert_eq!(failing(&s), None, "the old failures counted");
+}
+
+fn back(s: &Sim) -> usize {
+    let all = s.obs().deliveries;
+    all.iter()
+        .filter(|d| d.kind == DeliveryKind::Notice && d.text.starts_with("Going on again"))
+        .count()
+}
+
+fn retry_at(s: &Sim) -> Option<u64> {
+    let mut all = s.obs().conversations.into_iter();
+    all.find(|v| v.id == c("c1"))?
+        .failures_retry_at
+        .map(|t| t.0)
+}
+
+const MINUTE: u64 = 60 * 1000;
+
+/// A failure that ends by itself needs no person: one thing that waits is
+/// tried, later after each failure, also after a restart, with no word of the
+/// failed trials. The one that completes lets the rest go on, told once.
+#[test]
+fn a_held_conversation_tries_one_thing_now_and_then() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::reopen(&path, limited(), caps(), 1_000_000);
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "hello");
+    s.serve(&sid, "hi");
+    let told = notices(&s);
+    rounds_fail(&mut s, &sid, 3);
+    let waiting: Vec<_> = (0..7)
+        .map(|n| s.routine("c1", &format!("waits {n}")))
+        .collect();
+    for (n, wait) in [30, 60, 120, 360, 360].into_iter().enumerate() {
+        if n == 2 {
+            let now = s.now;
+            drop(s);
+            s = Sim::reopen(&path, limited(), caps(), now);
+            s.boot(&sid);
+        }
+        s.advance(wait * MINUTE - 5 * MINUTE);
+        assert!(s.take_prepare(&sid).is_none(), "trial {n} came early");
+        s.advance(5 * MINUTE);
+        let (turn, inputs) = s
+            .take_prepare(&sid)
+            .unwrap_or_else(|| panic!("no trial {n}"));
+        let tried: Vec<_> = inputs.iter().map(|i| i.original.clone()).collect();
+        assert_eq!(tried, [waiting[n].clone()], "one, the first");
+        assert_eq!(retry_at(&s), None, "no other while it runs");
+        s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+        s.outcome(&sid, &turn, TurnResult::Uncertain);
+        s.exit(&sid);
+        s.boot(&sid);
+        assert!(failing(&s).is_some());
+    }
+    assert_eq!(
+        (notices(&s), back(&s)),
+        (told + 1, 0),
+        "failed trials are not told"
+    );
+    s.advance(360 * MINUTE);
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "done");
+    assert_eq!((failing(&s), retry_at(&s)), (None, None));
+    assert_eq!((notices(&s), back(&s)), (told + 1, 1));
+    let (_, inputs) = s.take_prepare(&sid).expect("the rest goes on");
+    assert_eq!(inputs[0].original, waiting[6]);
+}
+
+/// A trial passes no Stop, nor the loop brake, and lifts neither.
+#[test]
+fn a_trial_passes_no_stop_and_no_other_brake() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "hello");
+    s.serve(&sid, "hi");
+    rounds_fail(&mut s, &sid, 3);
+    s.routine("c1", "waits");
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    s.advance(600 * MINUTE);
+    assert!(s.take_prepare(&sid).is_none(), "tried under a Stop");
+    assert!(failing(&s).is_some());
+
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    continue_times(&mut s, &sid, LIMIT);
+    assert!(ask(&mut s, &sid).is_err());
+    rounds_fail(&mut s, &sid, 3);
+    s.request_from("c1", "the request", session());
+    s.advance(600 * MINUTE);
+    assert!(s.take_prepare(&sid).is_none(), "tried past the loop brake");
+    assert!(paused(&s).is_some() && failing(&s).is_some());
+}
+
+/// A trial that meets the quota waits for its reset, and not the next step.
+#[test]
+fn a_trial_that_meets_the_quota_waits_for_its_reset() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    rounds_fail(&mut s, &sid, 3);
+    s.routine("c1", "waits");
+    s.advance(30 * MINUTE);
+    let (turn, _) = s.take_prepare(&sid).expect("a trial");
+    let reset = s.t().plus(200 * MINUTE);
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::RefusedBeforeWork {
+            reason: RefusalReason::Quota,
+            reset: Some(reset),
+        },
+    );
+    assert_eq!(retry_at(&s), Some(reset.0));
+    s.advance(190 * MINUTE);
+    assert!(s.take_prepare(&sid).is_none());
+    s.advance(11 * MINUTE);
+    assert!(s.take_prepare(&sid).is_some());
+}
+
+/// With nothing in the queue the trial is the goal's next step, and its
+/// success lets the goal go on. A goal its person paused is not tried.
+#[test]
+fn a_trial_is_the_goals_when_nothing_else_waits() {
+    for pause in [false, true] {
+        let mut s = Sim::with(config(), Store::memory().unwrap(), caps());
+        let sid = with_goal(&mut s);
+        s.exit(&sid);
+        s.boot(&sid);
+        for n in 0..3 {
+            s.advance(10 * MINUTE);
+            let (turn, _) = s
+                .take_prepare(&sid)
+                .unwrap_or_else(|| panic!("no step {n}"));
+            let all = s.obs().turns;
+            assert!(all.iter().any(|t| t.id == turn && t.continuation));
+            let refused = TurnResult::RefusedBeforeWork {
+                reason: RefusalReason::Unavailable,
+                reset: None,
+            };
+            s.outcome(&sid, &turn, refused);
+            s.exit(&sid);
+            s.boot(&sid);
+        }
+        assert!(failing(&s).is_some());
+        if pause {
+            let t = s.t();
+            s.core.pause_goal(t, &c("c1"), &human()).unwrap();
+        }
+        assert!(s.take_prepare(&sid).is_none());
+        s.advance(31 * MINUTE);
+        let trial = s.take_prepare(&sid);
+        assert_eq!(trial.is_some(), !pause);
+        let Some((turn, _)) = trial else { continue };
+        s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+        s.complete(&sid, &turn, "a step");
+        assert_eq!(failing(&s), None);
+        s.advance(MINUTE);
+        assert!(s.take_prepare(&sid).is_some(), "the goal goes on");
+    }
 }
