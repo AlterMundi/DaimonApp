@@ -254,7 +254,10 @@ impl Config {
     /// The host's projects, if the owner lists them.
     pub fn projects(&self) -> Option<Arc<dyn daimon_core::project::Projects>> {
         let file = self.projects_registry.as_deref()?;
-        Some(Arc::new(project::Source::new(file)))
+        Some(Arc::new(project::Source::new(
+            file,
+            &self.dir.join("projects"),
+        )))
     }
 
     /// Every adapter by the harness it serves: `adapter` for

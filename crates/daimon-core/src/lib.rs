@@ -31,6 +31,7 @@ pub mod files;
 pub mod host;
 pub mod ids;
 pub mod lease;
+pub mod margin;
 pub mod model;
 pub mod observe;
 pub mod process;

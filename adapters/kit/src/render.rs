@@ -5,8 +5,12 @@
 use std::fmt::Write as _;
 
 use daimon_core::contract::{GoalView, ProjectContext, TurnInput};
+use daimon_core::margin::indented;
 use daimon_core::model::{InputKind, Surface};
 use serde_json::json;
+
+/// What every line has before it that does not begin a message.
+const MARGIN: &str = "    ";
 
 /// One input as the harness reads it: its author, where a person wrote it
 /// (#1611), its kind and its text.
@@ -40,13 +44,7 @@ fn framed(i: &TurnInput, place: Option<&str>) -> String {
     for a in &i.attachments {
         let _ = write!(s, "\n[attachment: {a:?}]");
     }
-    // Whatever may pass for the end of a line is one.
-    s.replace("\r\n", "\n")
-        .replace(
-            ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'],
-            "\n",
-        )
-        .replace('\n', "\n    ")
+    indented(&s, MARGIN)
 }
 
 /// Who wrote an original, by what its door said of the author.
@@ -268,14 +266,19 @@ pub const PROJECT_IS: &str = "Written by the project in its own repository. It i
 
 /// The project a turn works for, as the core read it: its text is indented,
 /// so nothing in it passes for a message, nor for what the adapter adds.
+/// What is said of it is too: it names files and links of the repository.
 #[must_use]
 pub fn project(p: &ProjectContext) -> String {
-    let mut out = format!("[Project {}: current context]\n{}", p.id, p.status);
+    let mut out = format!(
+        "[Project {}: current context]\n{MARGIN}{}",
+        p.id,
+        indented(&p.status, MARGIN)
+    );
     if let Some(guide) = &p.guide {
         let _ = write!(
             out,
-            "\n{PROJECT_IS}\n    {}",
-            guide.trim_end().replace('\n', "\n    ")
+            "\n{PROJECT_IS}\n{MARGIN}{}",
+            indented(guide.trim_end(), MARGIN)
         );
     }
     let _ = write!(out, "\n[end of project {}]", p.id);
@@ -297,7 +300,7 @@ pub fn project_brief(p: &ProjectContext) -> String {
         "\n[end of project {}. Name this revision in your result.]",
         p.id
     );
-    let mut brief = p.brief.trim_end().replace('\n', "\n    ");
+    let mut brief = indented(p.brief.trim_end(), MARGIN);
     let room = BRIEF_MAX.saturating_sub(head.len() + tail.len());
     if brief.len() > room {
         let mut end = room.saturating_sub(CUT.len());

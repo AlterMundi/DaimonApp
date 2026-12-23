@@ -13,18 +13,25 @@
 //!
 //! All of it is text read from git objects at one commit. Nothing is checked
 //! out and nothing of the project is loaded or run: no setting, hook, command,
-//! server or script. A symbolic link is never followed. A fetch adds objects
-//! to the local source and moves none of its refs or files.
+//! server or script. A symbolic link is never followed. What the local source
+//! does not have is fetched into a repository of the entry's own beside it
+//! ([`Git::store`]): nothing is written to the source.
+//!
+//! Whoever writes to the listed branch chooses that text, its names and its
+//! size. So names are shown as names ([`name`]), texts are indented under
+//! their titles, and what is kept, told and fetched is bounded.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Read as _;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use daimon_core::margin::{indented, name};
 use daimon_core::project::{Guide, KnownProject, Look, Projects};
 use serde::Deserialize;
 
@@ -47,6 +54,15 @@ const BRIEF_BYTES: usize = 9_000;
 const FILE_BYTES: u64 = 512 * 1024;
 const DIRECTORY_FILES: usize = 200;
 const LINKS: usize = 40;
+/// The most text kept of all files of one guide; the others are only named.
+const READ_BYTES: usize = 256 * 1024;
+/// The most told of a project's gaps, and of what changed in it.
+const GAPS_BYTES: usize = 4 * 1024;
+const CHANGED: usize = 20;
+/// The most one fetch may bring, and the most kept of all of them: past it
+/// the entry's own repository begins again.
+const FETCH_BYTES: u64 = 512 * 1024 * 1024;
+const STORE_BYTES: u64 = 2 * FETCH_BYTES;
 /// The most git may write in one answer.
 const OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -92,6 +108,10 @@ pub(crate) struct Project {
 #[derive(Debug)]
 pub(crate) struct Source {
     file: PathBuf,
+    /// Where what the sources do not have is fetched to.
+    store: PathBuf,
+    /// The most one fetch may bring.
+    fetch_bytes: u64,
     /// The last revision each project's origin gave, and since when an
     /// origin does not answer.
     seen: Mutex<HashMap<String, Seen>>,
@@ -100,13 +120,18 @@ pub(crate) struct Source {
 #[derive(Debug, Clone, Default)]
 struct Seen {
     revision: Option<String>,
+    told: Option<Instant>,
     failed: Option<(Instant, String)>,
+    /// Held while its origin is asked and fetched from: one at a time.
+    asking: Arc<Mutex<()>>,
 }
 
 impl Source {
-    pub fn new(file: &Path) -> Self {
+    pub fn new(file: &Path, store: &Path) -> Self {
         Self {
             file: file.into(),
+            store: store.into(),
+            fetch_bytes: FETCH_BYTES,
             seen: Mutex::default(),
         }
     }
@@ -118,7 +143,7 @@ impl Source {
         if registry.schema != SCHEMA {
             return Err(format!("its schema is not {SCHEMA}"));
         }
-        let mut names = std::collections::HashSet::new();
+        let mut names = HashSet::new();
         for p in &registry.projects {
             valid(p)?;
             for name in std::iter::once(&p.id).chain(&p.aliases) {
@@ -144,6 +169,8 @@ impl Source {
     fn read(&self, p: Project, until: Instant) -> Result<Reading, String> {
         let git = Git {
             source: p.source.clone(),
+            store: self.store.join(format!("{}.git", p.id)),
+            fetch_bytes: self.fetch_bytes,
             until,
         };
         let (revision, unverified) = self.current(&p, &git)?;
@@ -159,10 +186,9 @@ impl Source {
     }
 
     fn seen(&self, id: &str) -> Seen {
-        self.seen
-            .lock()
-            .ok()
-            .and_then(|s| s.get(id).cloned())
+        let mut seen = self.seen.lock().ok();
+        seen.as_mut()
+            .map(|s| s.entry(id.to_string()).or_default().clone())
             .unwrap_or_default()
     }
 
@@ -174,7 +200,14 @@ impl Source {
 
     /// The commit to read, and why it may not be the current one.
     fn current(&self, p: &Project, git: &Git) -> Result<(String, Option<String>), String> {
+        let (began, asking) = (Instant::now(), self.seen(&p.id).asking);
+        let _one = asking.lock();
         let seen = self.seen(&p.id);
+        // Another look was told while this one waited.
+        if let (Some(commit), true) = (&seen.revision, seen.told.is_some_and(|at| at > began)) {
+            return Ok((commit.clone(), None));
+        }
+        git.prepare()?;
         let failed = seen
             .failed
             .filter(|(at, _)| at.elapsed() < UNREACHABLE)
@@ -184,10 +217,9 @@ impl Source {
             None => match git.origin(p) {
                 Ok(commit) => {
                     self.see(&p.id, |s| {
-                        *s = Seen {
-                            revision: Some(commit.clone()),
-                            failed: None,
-                        };
+                        s.revision = Some(commit.clone());
+                        s.told = Some(Instant::now());
+                        s.failed = None;
                     });
                     return Ok((commit, None));
                 }
@@ -207,14 +239,14 @@ impl Source {
 }
 
 fn valid(p: &Project) -> Result<(), String> {
-    let name = |n: &str| {
+    let id = |n: &str| {
         !n.is_empty()
             && n.len() <= 64
             && n.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             && !n.starts_with(['-', '.'])
     };
-    if !name(&p.id) {
+    if !id(&p.id) {
         return Err(format!("{:?} is not a project id", p.id));
     }
     let spoken = |a: &String| !a.trim().is_empty() && !a.chars().any(char::is_control);
@@ -331,19 +363,39 @@ fn changed(since: &str, own: &Reading, map: Option<&Reading>) -> Option<Vec<Stri
         None => (since, None),
     };
     let mut files = one(own, before)?;
+    let shown = |f: &String| name(f);
     match (map, map_before) {
         (None, None) => {}
         (Some(m), Some((id, at))) if m.project.id == id => {
-            files.extend(one(m, at)?.iter().map(|f| format!("{id}: {f}")));
+            files = files.iter().map(shown).collect();
+            let theirs = one(m, at)?;
+            files.extend(theirs.iter().map(|f| format!("{id}: {}", name(f))));
+            return Some(some_of(files));
         }
         _ => return None,
     }
-    Some(files)
+    Some(some_of(files.iter().map(shown).collect()))
+}
+
+/// The first of many changed files, and how many more there are.
+fn some_of(mut files: Vec<String>) -> Vec<String> {
+    let all = files.len();
+    if all > CHANGED {
+        files.truncate(CHANGED - 1);
+        files.push(format!("{} more files", all - files.len()));
+    }
+    files
 }
 
 /// Git over the local source, within the look's time.
 struct Git {
     source: PathBuf,
+    /// The entry's own bare repository for it: it borrows the source's
+    /// objects and takes what is fetched, so nothing is written to a clone a
+    /// person may be working in, and what a fetch cut short leaves behind is
+    /// the entry's to remove.
+    store: PathBuf,
+    fetch_bytes: u64,
     until: Instant,
 }
 
@@ -357,9 +409,110 @@ struct Entry {
 }
 
 impl Git {
+    /// The entry's own repository for this source, made if it is not there.
+    fn prepare(&self) -> Result<(), String> {
+        let failed = |e: std::io::Error| format!("the store of its objects cannot be used: {e}");
+        let source = |args: &[&str]| {
+            let out = self.run_at(&self.source, args, LOOK, None)?;
+            let out = String::from_utf8(out).map_err(|_| "git answered no text")?;
+            Ok::<_, String>(out.trim_end_matches('\n').to_string())
+        };
+        let objects = source(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ])?;
+        if size(&self.store) > STORE_BYTES {
+            std::fs::remove_dir_all(&self.store).map_err(failed)?;
+        }
+        // Written last: a repository without it was not finished.
+        let borrows = self.store.join("objects/info/alternates");
+        if !borrows.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&self.store)
+                .map_err(failed)?;
+            let format = format!(
+                "--object-format={}",
+                source(&["rev-parse", "--show-object-format"])?
+            );
+            self.run(&["init", "--quiet", "--bare", "--template=", &format], LOOK)?;
+            std::fs::create_dir_all(self.store.join("objects/info")).map_err(failed)?;
+        }
+        // Where a shallow clone's history ends.
+        let shallow = Path::new(&objects).with_file_name("shallow");
+        if shallow.exists() && !self.store.join("shallow").exists() {
+            std::fs::copy(shallow, self.store.join("shallow")).map_err(failed)?;
+        }
+        let borrowed = format!("{objects}\n");
+        if std::fs::read_to_string(&borrows).ok().as_ref() != Some(&borrowed) {
+            std::fs::write(&borrows, borrowed).map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    /// Brings the origin's ref to the entry's own repository, no more than
+    /// [`FETCH_BYTES`] of it, and removes what a fetch cut short left there
+    /// (this one, or one the end of the process cut).
+    fn fetch(&self, repository: &str, reference: &str) -> Result<(), String> {
+        left_over(&self.store);
+        let to = format!("+{reference}:refs/daimon/current");
+        let got = self.run_at(
+            &self.store,
+            &[
+                // One pack, so that the limit of a file is the limit of all.
+                "-c",
+                "fetch.unpackLimit=1",
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+                "--refmap=",
+                "--",
+                repository,
+                &to,
+            ],
+            REMOTE,
+            Some(self.fetch_bytes),
+        );
+        if got.is_err() {
+            left_over(&self.store);
+        }
+        got.map(|_| ())
+    }
+
     fn run(&self, args: &[&str], within: Duration) -> Result<Vec<u8>, String> {
+        self.run_at(&self.store, args, within, None)
+    }
+
+    /// Git in one of the two repositories; `file`: the largest file it and
+    /// its helpers may write.
+    fn run_at(
+        &self,
+        at: &Path,
+        args: &[&str],
+        within: Duration,
+        file: Option<u64>,
+    ) -> Result<Vec<u8>, String> {
         let until = self.until.min(Instant::now() + within);
-        let mut cmd = Command::new("git");
+        let verb = args
+            .iter()
+            .find(|a| !a.starts_with('-') && !a.contains('='))
+            .copied()
+            .unwrap_or_default();
+        let mut cmd = match file {
+            None => Command::new("git"),
+            Some(most) => {
+                // In the shell's blocks of 512 bytes.
+                let limit = format!("ulimit -f {} && exec git \"$@\"", most.div_ceil(512));
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", &limit, "git"]);
+                cmd
+            }
+        };
         // Its environment is ours alone: neither a variable of the service
         // nor a hook of the source changes what is read.
         cmd.env_clear();
@@ -379,7 +532,7 @@ impl Git {
             ("GIT_SSH_COMMAND", "ssh -oBatchMode=yes"),
         ])
         .arg("-C")
-        .arg(&self.source)
+        .arg(at)
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -431,22 +584,22 @@ impl Git {
             err.join().unwrap_or_default(),
         );
         let Some(status) = status else {
-            return Err(format!("git {} did not end in time", args[0]));
+            return Err(format!("git {verb} did not end in time"));
         };
         if !status.success() {
+            // Its words may be the origin's, or name a path of this host:
+            // they are for the service's log, not for what people read.
             let text = String::from_utf8_lossy(&err);
             let line = text.lines().next().unwrap_or("no reason given");
-            return Err(format!("git {} failed: {}", args[0], cut(line, 200)));
+            eprintln!("daimon-entry: projects: git {verb}: {}", name(line));
+            return Err(format!(
+                "git {verb} failed (the service's log has its reason)"
+            ));
         }
         if out.len() as u64 > OUTPUT_BYTES {
-            return Err(format!("git {} answered too much", args[0]));
+            return Err(format!("git {verb} answered too much"));
         }
         Ok(out)
-    }
-
-    fn text(&self, args: &[&str]) -> Result<String, String> {
-        let out = self.run(args, LOOK)?;
-        String::from_utf8(out).map_err(|_| "git answered no text".into())
     }
 
     fn has(&self, commit: &str) -> bool {
@@ -470,20 +623,7 @@ impl Git {
             .filter(|c| hash(c))
             .ok_or_else(|| format!("its origin has no {reference}"))?;
         if !self.has(&commit) {
-            self.run(
-                &[
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    "--no-recurse-submodules",
-                    "--refmap=",
-                    "--",
-                    repository,
-                    &reference,
-                ],
-                REMOTE,
-            )?;
+            self.fetch(repository, &reference)?;
         }
         if self.has(&commit) {
             Ok(commit)
@@ -500,8 +640,10 @@ impl Git {
             .iter()
             .find_map(|r| {
                 let of = format!("{r}^{{commit}}");
-                let out = self.text(&["rev-parse", "--verify", "--quiet", "--end-of-options", &of]);
-                out.ok().map(|o| o.trim().to_string()).filter(|c| hash(c))
+                let ask = ["rev-parse", "--verify", "--quiet", "--end-of-options", &of];
+                let out = self.run_at(&self.source, &ask, LOOK, None).ok()?;
+                let out = String::from_utf8(out).ok()?.trim().to_string();
+                Some(out).filter(|c| hash(c))
             })
     }
 
@@ -553,6 +695,33 @@ impl Git {
     }
 }
 
+/// The bytes of all files below a directory.
+fn size(directory: &Path) -> u64 {
+    let all = std::fs::read_dir(directory).into_iter().flatten().flatten();
+    all.map(|e| match e.metadata() {
+        Ok(m) if m.is_dir() => size(&e.path()),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    })
+    .sum()
+}
+
+/// Removes what a git that was ended leaves in a repository of ours: its
+/// temporary files and its locks.
+fn left_over(directory: &Path) {
+    for e in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        let named = e.file_name();
+        let named = named.to_string_lossy();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            left_over(&e.path());
+        } else if named.starts_with("tmp_")
+            || Path::new(&*named).extension().is_some_and(|x| x == "lock")
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 fn hash(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -579,6 +748,41 @@ struct Declared {
     /// A document has more links than are read: what the others name could
     /// change unseen, so nothing says that this guide did not.
     partial: bool,
+    /// The bytes kept in `parts`.
+    kept: usize,
+    /// The directories taken.
+    directories: HashSet<String>,
+}
+
+impl Declared {
+    /// Whether another file may be read, and if not, only its name is kept.
+    fn may_read(&mut self, path: &str) -> bool {
+        let may = self.kept < READ_BYTES;
+        if !may {
+            self.named.push(path.into());
+        }
+        may
+    }
+
+    /// Keeps a text, no more of it than could be given.
+    fn keep(&mut self, path: &str, section: Option<&str>, mut text: String, governs: bool) {
+        let size = text.len();
+        let most = if governs { BLOCK_BYTES } else { GUIDE_BYTES };
+        if size > most {
+            // Only a governing text is given in part.
+            text.truncate(if governs { cut(&text, most).len() } else { 0 });
+        }
+        text.shrink_to_fit();
+        self.kept += text.len();
+        self.parts.push(Part {
+            path: path.into(),
+            section: section.map(str::to_string),
+            text,
+            size,
+            governs,
+            map: false,
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -586,6 +790,8 @@ struct Part {
     path: String,
     section: Option<String>,
     text: String,
+    /// Its bytes, also those not kept.
+    size: usize,
     governs: bool,
     /// It is a NORTE.md.
     map: bool,
@@ -619,13 +825,7 @@ fn declared(git: &Git, p: &Project, commit: &str) -> Result<Declared, String> {
                     }
                     map = Some(text.clone());
                 }
-                d.parts.push(Part {
-                    path: path.into(),
-                    section: None,
-                    text,
-                    governs: true,
-                    map: false,
-                });
+                d.keep(path, None, text, true);
             }
             Err(why) => d.gaps.push(format!("its {path} {why}")),
         }
@@ -634,7 +834,8 @@ fn declared(git: &Git, p: &Project, commit: &str) -> Result<Declared, String> {
         && p.map_from.is_none()
     {
         d.gaps.push(format!(
-            "its NORTE.md points to {url}, outside the repository, which is not read: the owner's list can name the project that has the map (`map_from`)"
+            "its NORTE.md points to {}, outside the repository, which is not read: the owner's list can name the project that has the map (`map_from`)",
+            name(url)
         ));
     }
     let mut inner = Vec::new();
@@ -647,7 +848,10 @@ fn declared(git: &Git, p: &Project, commit: &str) -> Result<Declared, String> {
         if section.is_none() && d.compared.contains_key(&path) {
             continue;
         }
-        take(git, commit, &mut d, &path, section.as_deref(), &mut inner)?;
+        // One link that cannot be read is a gap; the rest of the guide holds.
+        if let Err(why) = take(git, commit, &mut d, &path, section.as_deref(), &mut inner) {
+            unread(git, &mut d, &path, why)?;
+        }
     }
     // What the governing block names belongs to the guide: compared, and
     // named with the way to read it.
@@ -655,17 +859,33 @@ fn declared(git: &Git, p: &Project, commit: &str) -> Result<Declared, String> {
         if d.compared.contains_key(&path) {
             continue;
         }
-        if let Some(e) = git.entry(commit, &path)? {
-            compare(git, commit, &e, &mut d.compared)?;
-            d.named.push(path);
+        match git.entry(commit, &path) {
+            Ok(Some(e)) => {
+                compare(git, commit, &e, &mut d.compared);
+                d.named.push(path);
+            }
+            Ok(None) => {}
+            Err(why) => unread(git, &mut d, &path, why)?,
         }
     }
     for path in p.compare.iter().filter_map(|c| joined("", c)) {
         if let Some(e) = git.entry(commit, &path)? {
-            compare(git, commit, &e, &mut d.compared)?;
+            compare(git, commit, &e, &mut d.compared);
         }
     }
     Ok(d)
+}
+
+/// A link that git could not read is told, and nothing says that what it
+/// names did not change. With no time left it is not the link: the look ends.
+fn unread(git: &Git, d: &mut Declared, path: &str, why: String) -> Result<(), String> {
+    if Instant::now() >= git.until {
+        return Err(why);
+    }
+    d.partial = true;
+    d.gaps
+        .push(format!("{} could not be read: {why}", name(path)));
+    Ok(())
 }
 
 /// One link of the map: a file, its section, or the files of a directory.
@@ -679,36 +899,43 @@ fn take(
 ) -> Result<(), String> {
     let Some(e) = git.entry(commit, path)? else {
         d.gaps.push(format!(
-            "NORTE.md names {path}, which is not at this revision"
+            "NORTE.md names {}, which is not at this revision",
+            name(path)
         ));
         return Ok(());
     };
-    compare(git, commit, &e, &mut d.compared)?;
+    // A directory has no sections: named again with one, it is the same.
+    if e.mode == "040000" && !d.directories.insert(path.into()) {
+        return Ok(());
+    }
+    compare(git, commit, &e, &mut d.compared);
     if e.mode == "040000" {
         let (files, more) = files(git, commit, path)?;
         if more > 0 {
             d.gaps.push(format!(
-                "{path}/ has {more} files beyond the first {DIRECTORY_FILES}, which are not read"
+                "{}/ has {more} files beyond the first {DIRECTORY_FILES}, which are not read",
+                name(path)
             ));
         }
         for f in files {
+            if !d.may_read(&f.path) {
+                continue;
+            }
             match git.read(&f) {
-                Ok(text) => d.parts.push(Part {
-                    path: f.path,
-                    section: None,
-                    text,
-                    governs: false,
-                    map: false,
-                }),
+                Ok(text) => d.keep(&f.path, None, text, false),
                 Err(_) => d.named.push(f.path),
             }
         }
         return Ok(());
     }
+    if !d.may_read(path) {
+        return Ok(());
+    }
     let text = match git.read(&e) {
         Ok(text) => text,
         Err(why) => {
-            d.gaps.push(format!("NORTE.md names {path}, which {why}"));
+            d.gaps
+                .push(format!("NORTE.md names {}, which {why}", name(path)));
             return Ok(());
         }
     };
@@ -721,43 +948,33 @@ fn take(
                 (block, true)
             } else {
                 d.gaps.push(format!(
-                    "NORTE.md names the section #{anchor} of {path}, which has no one section of that name"
+                    "NORTE.md names the section #{} of {}, which has no one section of that name",
+                    name(anchor),
+                    name(path)
                 ));
                 (text, true)
             }
         }
     };
-    d.parts.push(Part {
-        path: path.into(),
-        section: section.map(str::to_string),
-        text: part,
-        governs,
-        map: false,
-    });
+    d.keep(path, section, part, governs);
     Ok(())
 }
 
 /// A path as it is compared: a directory by each of its files.
-fn compare(
-    git: &Git,
-    commit: &str,
-    e: &Entry,
-    to: &mut BTreeMap<String, String>,
-) -> Result<(), String> {
+fn compare(git: &Git, commit: &str, e: &Entry, to: &mut BTreeMap<String, String>) {
     if e.mode == "040000" {
-        let (files, more) = files(git, commit, &e.path)?;
+        let (files, more) = files(git, commit, &e.path).unwrap_or((Vec::new(), 1));
         for f in files {
             to.insert(f.path, f.oid);
         }
-        // Too many to name each: the directory's own tree says whether any
-        // of them changed.
+        // Too many to name each, or to list: the directory's own tree says
+        // whether any of them changed.
         if more > 0 {
             to.insert(format!("{}/", e.path), e.oid.clone());
         }
     } else {
         to.insert(e.path.clone(), e.oid.clone());
     }
-    Ok(())
 }
 
 /// The first files under a directory, and how many more there are.
@@ -797,7 +1014,8 @@ fn read_links(
     if all.len() > LINKS {
         d.partial = true;
         d.gaps.push(format!(
-            "{document} has {} links: those after the first {LINKS} are not read",
+            "{} has {} links: those after the first {LINKS} are not read",
+            name(document),
             all.len()
         ));
         all.truncate(LINKS);
@@ -927,10 +1145,10 @@ fn composed(
         };
         let _ = write!(
             head,
-            "{opening} ({}, {}), every file read at commit {rev}. Any file of it at that commit: git -C {} show {rev}:PATH",
+            "{opening} ({}, {}), every file read at commit {rev}, each text indented under its title. Any file of it at that commit: git -C {} show {rev}:PATH",
             p.repository,
             p.reference,
-            r.git.source.display(),
+            r.git.store.display(),
             rev = r.revision,
         );
         // The files of the other project are told apart by its name.
@@ -943,30 +1161,33 @@ fn composed(
         };
         parts.extend(r.declared.parts.into_iter().map(|one| Part {
             map: one.path == MAP,
-            path: of(one.path),
+            path: of(name(&one.path)),
+            section: one.section.as_deref().map(name),
             ..one
         }));
-        others.extend(r.declared.named.into_iter().map(of));
+        others.extend(r.declared.named.iter().map(|p| of(name(p))));
         gaps.extend(r.declared.gaps.into_iter().map(of));
     }
+    let gaps = bounded(gaps);
     let mut text = head.clone();
     let mut left = Vec::new();
     parts.sort_by_key(|p: &Part| !p.governs);
     for part in &parts {
         let title = part.title();
         let room = GUIDE_BYTES.saturating_sub(text.len() + title.len() + 200 + REST_BYTES);
-        if part.text.len() <= room && (!part.governs || part.text.len() <= BLOCK_BYTES) {
-            let _ = write!(text, "\n\n===== {title} =====\n{}", part.text.trim_end());
+        // Indented, so no text passes for the title of another file.
+        let given = indented(part.text.trim_end(), UNDER);
+        if part.text.len() == part.size && given.len() <= room {
+            let _ = write!(text, "\n\n===== {title} =====\n{UNDER}{given}");
             if let Some(section) = &part.section {
                 left.push(format!("{} (beyond #{section})", part.path));
             }
         } else if part.governs && room > 1_000 {
-            let kept = cut(&part.text, room.min(BLOCK_BYTES));
+            let (kept, whole) = begun(&part.text, room.min(BLOCK_BYTES));
             let _ = write!(
                 text,
-                "\n\n===== {title} (first {} of {} bytes: read the rest) =====\n{kept}",
-                kept.len(),
-                part.text.len()
+                "\n\n===== {title} (first {kept} of {} bytes: read the rest) =====\n{UNDER}{whole}",
+                part.size
             );
             left.push(part.path.clone());
         } else {
@@ -1024,21 +1245,55 @@ fn brief(head: &str, parts: &[Part], gaps: &[String]) -> String {
             let _ = write!(out, "\nGap: {gap}.");
         }
     }
-    let block = parts
+    let head_block = parts
         .iter()
         .find(|p| p.section.is_some())
         .or_else(|| parts.iter().find(|p| p.map));
-    if let Some(part) = block {
+    if let Some(part) = head_block {
         let title = format!("\n\n===== {} =====\n", part.title());
         let room = BRIEF_BYTES.saturating_sub(out.len() + title.len() + 40);
-        let kept = cut(&part.text, room);
-        out.push_str(&title);
-        out.push_str(kept);
-        if kept.len() < part.text.len() {
+        let (kept, given) = begun(&part.text, room);
+        let _ = write!(out, "{title}{UNDER}{given}");
+        if kept < part.size {
             out.push_str("\n[cut here: read the rest]");
         }
     }
     out
+}
+
+/// Before each line of a file's text, under the title of the file.
+const UNDER: &str = "  ";
+
+/// The beginning of a text that, indented, is within `most` bytes: how many
+/// of its own bytes it has, and it.
+fn begun(text: &str, most: usize) -> (usize, String) {
+    let mut kept = cut(text, most.saturating_sub(UNDER.len()));
+    loop {
+        let given = indented(kept, UNDER);
+        let over = (given.len() + UNDER.len()).saturating_sub(most);
+        if over == 0 || kept.is_empty() {
+            return (kept.len(), given);
+        }
+        kept = cut(kept, kept.len().saturating_sub(over.div_ceil(3).max(1)));
+    }
+}
+
+/// The gaps within their bound, and how many more there are.
+fn bounded(gaps: Vec<String>) -> Vec<String> {
+    let all = gaps.len();
+    let mut room = GAPS_BYTES;
+    let mut told: Vec<String> = gaps
+        .into_iter()
+        .take_while(|g| {
+            let fits = g.len() <= room;
+            room = room.saturating_sub(g.len());
+            fits
+        })
+        .collect();
+    if told.len() < all {
+        told.push(format!("{} more gaps like these", all - told.len()));
+    }
+    told
 }
 
 /// The first bytes of a text, at a character's end.
