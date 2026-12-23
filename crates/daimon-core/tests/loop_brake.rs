@@ -12,8 +12,8 @@ use daimon_core::contract::{
 };
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    Author, ConsultScope, DeliveryKind, GoalStatus, Phase, ResultPart, Spend, Surface, TurnResult,
-    Visibility,
+    Audience, Author, ConsultScope, DeliveryKind, GoalStatus, InputKind, InterruptCause, Phase,
+    ResultPart, Spend, Surface, TurnResult, Visibility,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -1517,4 +1517,100 @@ fn the_human_resume_after_the_sessions_releases_the_brake() {
         assert!(!r.braked, "{a:?}");
         assert_eq!(goes_on(&mut s, &sid), 1, "{a:?}: one step, no duplicate");
     }
+}
+
+/// A turn that ends with nobody knowing how; another worker opens.
+fn fails(s: &mut Sim, sid: &SessionId) {
+    let (turn, _) = s.start(sid);
+    s.outcome(sid, &turn, TurnResult::Uncertain);
+    s.exit(sid);
+    s.boot(sid);
+}
+
+/// #1833: each automatic turn of a conversation that fails would spend on the
+/// same failure. After three in a row what no person sent waits, the person is
+/// told once, and their message lets everything go on, in order.
+#[test]
+fn a_streak_of_failed_turns_holds_the_automatic_ones_until_a_person_writes() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "hello");
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "hi");
+    let told = notices(&s);
+    for round in ["one", "two"] {
+        s.routine("c1", round);
+        fails(&mut s, &sid);
+    }
+    assert_eq!(paused(&s), None);
+    s.routine("c1", "three");
+    fails(&mut s, &sid);
+    assert_eq!(
+        paused(&s).as_deref(),
+        Some("3 automatic turns in a row failed")
+    );
+    // Neither another round, a module's evidence nor another conversation's
+    // request goes on, or lifts it.
+    let round = s.routine("c1", "four");
+    let evidence = s.say_as(
+        "c1",
+        "the build ended",
+        Surface::Internal,
+        InputKind::Text,
+        Author::Module { name: "ci".into() },
+        Audience::Everyone,
+    );
+    let request = s.request_from("c1", "the request", session());
+    s.advance(60 * 60 * 1000);
+    assert!(s.take_prepare(&sid).is_none(), "served while held");
+    assert_eq!(notices(&s), told + 1, "told once");
+    // A person's message is served first, and nothing was lost.
+    let message = s.say("c1", "try now");
+    assert_eq!(paused(&s), None);
+    let mut served = Vec::new();
+    while let Some((turn, inputs)) = s.take_prepare(&sid) {
+        s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+        served.extend(inputs.iter().map(|i| i.original.clone()));
+        s.complete(&sid, &turn, "done");
+    }
+    assert_eq!(served[0], message);
+    for o in [round, evidence, request] {
+        assert!(served.contains(&o), "{o:?} was lost");
+    }
+    assert_eq!(notices(&s), told + 1);
+}
+
+/// The person's own failed turn does not hold the next automatic one, a
+/// success in between ends the streak, and the quota has a wait of its own.
+#[test]
+fn a_person_a_success_and_the_quota_are_no_streak() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    for _ in 0..4 {
+        s.say("c1", "again");
+        fails(&mut s, &sid);
+    }
+    assert_eq!(paused(&s), None);
+    for _ in 0..2 {
+        s.routine("c1", "round");
+        fails(&mut s, &sid);
+    }
+    s.routine("c1", "round");
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "done");
+    for _ in 0..2 {
+        s.routine("c1", "round");
+        fails(&mut s, &sid);
+    }
+    assert_eq!(paused(&s), None);
+    for _ in 0..3 {
+        s.routine("c1", "round");
+        let (turn, _) = s.start(&sid);
+        s.outcome(
+            &sid,
+            &turn,
+            TurnResult::interrupted(InterruptCause::QuotaAfterWork { observed_spend: 1 }),
+        );
+    }
+    assert_eq!(paused(&s), None);
 }

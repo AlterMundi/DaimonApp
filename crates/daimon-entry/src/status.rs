@@ -60,6 +60,9 @@ pub(crate) fn text(core: &Core, now: Timestamp, config: &Config, reports: &Repor
                 m => format!("{doing}, for {m} min"),
             }
         }
+        (Some(c), _) if c.loop_paused.as_ref().is_some_and(|p| p.failing) => {
+            "held after failed turns until your next message".into()
+        }
         (Some(c), _) if c.loop_paused.is_some() => {
             "held by the loop brake until your next message".into()
         }

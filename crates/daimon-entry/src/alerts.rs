@@ -319,7 +319,11 @@ pub(crate) fn failing(
         .iter()
         .find(|g| g.conversation.as_str() == conversation)
         .filter(|g| g.status == GoalStatus::Active);
-    if conv.is_some_and(|c| c.loop_paused.is_some()) || goal.is_some_and(|g| g.braked.is_some()) {
+    // Held for its failed turns (#1833), it has the incident of those.
+    let held = conv.and_then(|c| c.loop_paused.as_ref());
+    if !held.is_some_and(|p| p.failing)
+        && (held.is_some() || goal.is_some_and(|g| g.braked.is_some()))
+    {
         out.insert(Kind::LoopBrake, "loop_brake".into());
     }
     // The uninterrupted chain of the active goal's own failed

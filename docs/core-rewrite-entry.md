@@ -682,6 +682,12 @@ episodes are:
   incident is opened, written and offered first, and the next start that
   serves resolves it.
 - `loop_brake`: the loop brake paused the conversation or its active goal.
+  A pause for failed turns is not this: after three automatic turns in a row
+  that failed (their end is unknown, or the harness was unavailable; not the
+  quota, which waits for its reset), what no person sent waits in the queue,
+  with one notice in the topic. A person's message, or a turn that completes,
+  lets it go on. A turn that carried a person's message begins the streak
+  anew. Its incident is `topic_turns`.
 - `goal_recovery`: the active goal's own continuations (its revision, its
   session) keep failing for `goal_after_seconds` from the first failure
   observed. A new revision or session supersedes the chain.

@@ -1987,6 +1987,10 @@ pub struct LoopPause {
     /// ends also lifts the pause.
     #[serde(default)]
     pub stalled: bool,
+    /// Its turns failed in a row (#1833): whatever no person sent waits, and
+    /// a person's message, or a turn that completes, lifts the pause.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failing: bool,
 }
 
 /// Verification state of an identity binding (F11).

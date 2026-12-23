@@ -711,6 +711,7 @@ impl Core {
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
         };
+        self.count_failure(&turn, result);
         self.wake_ended(&turn, result);
         self.resume_ended(
             &turn,

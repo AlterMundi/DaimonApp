@@ -43,6 +43,9 @@ A10. a session that does not open (its adapter does not start), with
     messages waiting: one incident and the general told once, also across a
     restart of the entry while it lasts; the first worker that opens it
     resolves both, and the messages are answered.
+A12. three automatic rounds fail in a row: the next ones wait, also across a
+    restart of the entry, the person is told once, and one incident opens; a
+    person's message is answered, then what waited, and the incident resolves.
 
 usage: j_entry_alerts.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -393,6 +396,45 @@ def session_does_not_open():
         assert '· resolved]' in ended[0]['payload']['text'] and len(ended) == 1, ended
 
 
+def failure_circuit():
+    with Rig(alerts=alerts_config()) as x:
+        x.say('Hello')
+        wait('the answer', lambda: x.texts('Hello'))
+
+        def round_(n, text):
+            x.flag('admit', KEY, 'old', 'heartbeat', 'return', f'heartbeat:{n}', json.dumps(
+                {'kind': 'heartbeat', 'dedup': f'heartbeat:{n}', 'heartbeat': {}, 'text': text}))
+
+        def turns():
+            return len(x.observe()['turns'])
+
+        def held():
+            return x.observe()['conversations'][0]['loop_paused']
+        for n in (1, 2, 3):
+            assert not held(), 'held too soon'
+            round_(n, f'Round {n} [fixture:fail]')
+            wait(f'round {n} ended', lambda: sum(1 for t in x.observe()['turns'] if t['state'] == 'finished') == n + 1, 30)
+        wait('the pause', held)
+        for n in (4, 5):
+            round_(n, f'Round {n}')
+        time.sleep(3)
+        assert turns() == 4, 'an automatic round ran while held'
+        x.restart()
+        wait('the rounds are kept', lambda: len([o for o in x.observe()['originals'] if o['text'] in ('Round 4', 'Round 5')]) == 2, 30)
+        time.sleep(2)
+        assert turns() == 4 and held(), 'the restart let it go'
+        assert len(x.texts('automatic turns in a row failed')) == 1, x.texts('Paused')
+        opened = wait('the incident', lambda: published(x), 30)
+        assert [(o['phase'], o['revision']) for o in opened] == [('topic_turns', 1)], opened
+        x.say('Is it better now?')
+        wait('the person is answered', lambda: x.texts('Is it better now?'))
+        assert not held()
+        wait('what waited is served', lambda: all(o['outcome'] == 'settled' for o in x.observe()['originals']
+                                                  if o['text'] in ('Round 4', 'Round 5')), 30)
+        wait('resolved', lambda: [o['revision'] for o in published(x)] == [1, 2], 30)
+        assert len(x.texts('automatic turns in a row failed')) == 1
+
+
 if __name__ == '__main__':
     run([('A1 a failure streak opens and resolves one incident; the general is told each stage', streak),
          ('A2 a refused open is offered again unchanged; no resolution before it; restarts open nothing', refused_then_accepted),
@@ -404,4 +446,5 @@ if __name__ == '__main__':
          ('A11 an identity no longer valid: it goes on, all are told once, and once when valid', identity_kept),
          ('A8 a duplicate blocked by the writer lock leaves the producer alone', blocked_duplicate),
          ('A9 an incident keeps its general across a configuration change', destination_kept),
-         ('A10 a session that does not open is one incident, told to the general, until one opens', session_does_not_open)])
+         ('A10 a session that does not open is one incident, told to the general, until one opens', session_does_not_open),
+         ('A12 a streak of failed turns holds the automatic rounds, tells the person once, and their message lets go', failure_circuit)])

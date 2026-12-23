@@ -465,12 +465,13 @@ impl Core {
     /// A return, or a request of another engine's conversation, kept in the
     /// queue by the loop brake (#1636, #1694).
     fn waits_for_input(&self, o: &Original) -> bool {
-        waits_on_brake(o)
-            && self
-                .state
-                .conversations
-                .get(&o.conversation)
-                .is_some_and(|c| c.automatic.paused.is_some() || self.chain_spent(c))
+        self.waits_on_failures(o)
+            || waits_on_brake(o)
+                && self
+                    .state
+                    .conversations
+                    .get(&o.conversation)
+                    .is_some_and(|c| c.automatic.paused.is_some() || self.chain_spent(c))
     }
 
     /// The next turn's originals. `separate`: the adapter cannot mark parts
