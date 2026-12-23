@@ -770,14 +770,30 @@ class BrokerTest(unittest.TestCase):
             self.assertIn("settings.json", again["slots"][1]["changed"])
             self.assertEqual(json.loads((second / "settings.json").read_text())["hooks"], hooks)
 
-    def test_pool_file_accepts_deployed_continuations_and_rejects_bad_slots(self):
+    def test_pool_file_ignores_leftover_continuations_and_rejects_bad_slots(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory, count=2)
             path = Path(directory) / "pool.json"
-            raw = {**slots.pool, "continuations": {str(uuid4()): {"email": "1@example.invalid",
-                                                                   "previousScope": "a" * 64}}}
+            native = str(uuid4())
+            raw = {**slots.pool, "continuations": {native: {"email": "1@example.invalid", "previousScope": "a" * 64},
+                                                   "not-a-session": "anything"}}
             private_write(path, json.dumps(raw).encode())
-            self.assertEqual(len(pooler.load_pool(str(path))["continuations"]), 1)
+            # Retired: still a valid file, nothing chooses by it.
+            pool = pooler.load_pool(str(path))
+            self.assertNotIn("continuations", pool)
+            first = pooler.select_account(pool, home=slots.home, workspace=slots.workspace, native=native,
+                                          resumed=False, original={"email": "0@example.invalid",
+                                          "configurationDirectory": None, "binary": "/legacy"},
+                                          authenticate=slots.authenticate)
+            private_write(slots.transcript(0 if first["slot"] == "ai001" else 1, native)[1], b'{"turn":1}\n')
+            again = pooler.select_account(pool, home=slots.home, workspace=slots.workspace, native=native,
+                                          resumed=True, scope="a" * 64, original={"email": "0@example.invalid",
+                                          "configurationDirectory": None, "binary": "/legacy"},
+                                          authenticate=slots.authenticate)
+            self.assertEqual((again["slot"], again.get("previousScope")), (first["slot"], None))
+            with pooler.closing(pooler.database(pool)) as db:
+                self.assertEqual(db.execute("SELECT key, detail FROM journal WHERE kind='pool_configuration_leftover'")
+                                 .fetchall(), [("continuations", '{"why": "retired_and_ignored"}')])
             raw["accounts"][1]["slot"] = "ai001"
             private_write(path, json.dumps(raw).encode())
             with self.assertRaises(ValueError):
@@ -1553,31 +1569,6 @@ class AccountOwnerTest(unittest.TestCase):
             offer = slots.select(plain, resumed=True, scope="a" * 64)
         self.assertEqual((offer["handoff"]["to"]["slot"], offer["decision"]["action"]), ("ai002", "transfer"))
 
-        # A continuation to another slot is set aside, and the journal says why.
-        slots, native = self.owned(owner=0, pinned=2)
-        private_write(slots.transcript(1, native)[1], slots.transcript(2, native)[1].read_bytes())
-        slots.pool["continuations"] = {native: {"email": self.emails[1], "previousScope": "a" * 64}}
-        offer = slots.select(native, resumed=True, scope="a" * 64)
-        self.assertEqual(offer["handoff"]["to"]["slot"], "ai001")
-        self.assertEqual(self.journal(slots, "continuation_set_aside"),
-                         [(None, "ai002", {"owner": "ai001", "why": "not_owner_slot"})])
-        # A continuation to the owner's slot is offered as a move, which
-        # commits through hand_off without exporting over the staged copy.
-        private_write(slots.transcript(0, native)[1], slots.transcript(2, native)[1].read_bytes() + b"\n")
-        slots.pool["continuations"] = {native: {"email": self.emails[0], "previousScope": "a" * 64}}
-        offer = slots.select(native, resumed=True, scope="a" * 64)
-        self.assertEqual((offer["reason"], offer["handoff"]["to"]["slot"], offer["handoff"]["reason"]),
-                         ("claude_pool_continuation_handoff", "ai001", "continuation"))
-        moved = pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=native,
-                                origin=self.emails[2], target=self.emails[0], reason="continuation",
-                                console_scopes=("p" * 64, "a" * 64), authenticate=slots.authenticate,
-                                writerGone=True)
-        self.assertEqual((moved["slot"], moved["handedOff"]), ("ai001", True))
-        self.assertTrue(slots.transcript(0, native)[1].read_bytes().endswith(b"\n\n"), "staged copy kept")
-        # Selected again before a turn completed: committed, no second move.
-        again = slots.select(native, resumed=True, scope="a" * 64)
-        self.assertEqual((again["slot"], again["previousScope"]), ("ai001", "a" * 64))
-
         # An early (headroom) move never leaves the owner's slot.
         for transcript, expected in ((None, "ai001"), (b'{"type":"user","uuid":"u1"}\n', "claude_pool_headroom_handoff")):
             slots, native = self.owned(owner=0, pinned=0, transcript=transcript)
@@ -1614,28 +1605,6 @@ class AccountOwnerTest(unittest.TestCase):
         self.assertEqual([w["why"] for _, _, w in self.journal(slots, "owner_move_held")], ["failover_off"],
                          "at most hourly")
 
-    def test_a_continuation_without_proven_history_or_with_another_owners_copy_is_refused(self):
-        # SabioAstra's case: the origin transcript is gone, the continuation's
-        # target copy is incomplete and owned by another login.
-        slots, native = self.owned(owner=0, pinned=2)
-        private_write(slots.transcript(1, native)[1], self.history(native, self.logins[0], "u1"))
-        slots.transcript(2, native)[1].unlink()
-        slots.pool["continuations"] = {native: {"email": self.emails[1], "previousScope": "a" * 64}}
-        for sdk in (False, True):
-            self.assertEqual(slots.select(native, resumed=True, scope="a" * 64, sdk=sdk),
-                             {"reason": "claude_continuation_history_unverified"})
-        self.assertEqual(self.pinned(slots, native), self.emails[2])
-        self.assertFalse(pooler.history_complete(slots.transcript(1, native)[1], slots.transcript(1, native)[1])
-                         is None)
-        with self.assertRaises(FileNotFoundError):
-            pooler.history_complete(slots.transcript(2, native)[1], slots.transcript(1, native)[1])
-        # The origin present (no owner record) and the copy complete, but owned
-        # by another login: on that slot the dialog would appear.
-        private_write(slots.transcript(2, native)[1], b'{"type":"user","uuid":"u1"}\n')
-        self.assertEqual(slots.select(native, resumed=True, scope="a" * 64),
-                         {"reason": "console_account_owner_dialog", "owner": "owner"})
-        self.assertEqual(self.pinned(slots, native), self.emails[2])
-
     def gate_case(self, kind, broken):
         """A session pinned to ai003, moving to ai001 by KIND, with one gate
         (or none) BROKEN. Returns the commit's result and the pin after it."""
@@ -1644,15 +1613,9 @@ class AccountOwnerTest(unittest.TestCase):
         source = slots.transcript(2, native)[1]
         extra = {"reason": kind, "console_scopes": ("p" * 64, "a" * 64),
                  "writerGone": None if broken == "writer" else True}
-        if kind == "continuation":
-            private_write(slots.transcript(0, native)[1], source.read_bytes())
-            slots.pool["continuations"] = {native: {"email": self.emails[0], "previousScope": "a" * 64}}
-            if broken == "history":
-                private_write(slots.transcript(0, native)[1], self.history(native, self.logins[owner], "u1"))
-                private_write(source, self.history(native, self.logins[owner], "u1", "a1", "u2"))
         if kind == "headroom":
             slots.pool["proactiveMoves"] = True
-        if broken == "history" and kind != "continuation":
+        if broken == "history":
             source.unlink()
         if broken == "target":
             self.limit(slots, self.emails[0], int(time.time()) + 600)
@@ -1666,16 +1629,14 @@ class AccountOwnerTest(unittest.TestCase):
     def test_each_gate_failing_alone_refuses_every_kind_of_move(self):
         expected = {"owner": "console_account_owner_dialog", "writer": "console_stop_unconfirmed",
                     "target": "claude_pinned_subscription_unavailable"}
-        for kind in ("quota", "expired", "auth", "headroom", "owner", "continuation"):
+        for kind in ("quota", "expired", "auth", "headroom", "owner"):
             with self.subTest(kind=kind, broken=None):
                 result, pin = self.gate_case(kind, None)
                 self.assertEqual((result.get("slot"), result.get("handedOff"), pin), ("ai001", True, self.emails[0]))
             for broken in ("owner", "history", "writer", "target"):
                 with self.subTest(kind=kind, broken=broken):
                     result, pin = self.gate_case(kind, broken)
-                    reason = expected.get(broken) or ("claude_continuation_history_incomplete"
-                                                      if kind == "continuation"
-                                                      else "claude_continuation_history_unverified")
+                    reason = expected.get(broken, "claude_continuation_history_unverified")
                     self.assertEqual(result["reason"], reason)
                     self.assertEqual(pin, self.emails[2], "the pin stays")
 
@@ -1692,49 +1653,41 @@ class AccountOwnerTest(unittest.TestCase):
         offer = slots.select(native, resumed=True, now=now + 8 * 86400)
         self.assertEqual(offer["handoff"]["to"]["slot"], "ai001")
 
-    # Review round 4: a committed continuation runs only while its slot passes the gate.
-
-    def committed_continuation(self, sdk):
-        """A continuation from ai003 to ai002 committed, its turn not completed."""
-        slots, native = self.owned(owner=1, pinned=2, transcript=b'{"type":"user","uuid":"u1"}\n')
-        private_write(slots.transcript(1, native)[1], b'{"type":"user","uuid":"u1"}\n')
-        slots.pool["continuations"] = {native: {"email": self.emails[1], "previousScope": "a" * 64}}
-        if sdk:
-            first = slots.select(native, resumed=True, scope="a" * 64, sdk=True)
-        else:
-            pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=native,
-                            origin=self.emails[2], target=self.emails[1], reason="continuation",
-                            console_scopes=("p" * 64, "a" * 64), authenticate=slots.authenticate, writerGone=True)
-            first = slots.select(native, resumed=True, scope="a" * 64)
-        self.assertEqual((first["slot"], first["previousScope"]), ("ai002", "a" * 64))
-        return slots, native
-
-    def test_a_committed_continuation_is_checked_again_before_each_run(self):
-        reset = int(time.time()) + 600
+    def test_ordinary_selection_never_chooses_an_unusable_target(self):
+        """Expired, past its drainingAt, or refused without a reset time: no
+        new session and no move (quota or owner) chooses it, console or SDK."""
+        now = int(time.time())
+        def unusable(slots, cause):
+            account = slots.pool["accounts"][0]
+            if cause == "expired":
+                account["expiresAt"] = now - 1
+            elif cause == "draining":
+                account["drainingAt"] = now - 1
+            else:
+                pooler.record_usage(slots.pool, None, [{"window": "five_hour", "status": "rejected"}], now=now,
+                                    directory=account["configurationDirectory"])
         for sdk in (False, True):
-            for cause in ("expired", "limited", "transcript_gone"):
+            for cause in ("expired", "draining", "undated_refusal"):
                 with self.subTest(sdk=sdk, cause=cause):
-                    slots, native = self.committed_continuation(sdk)
-                    if cause == "expired":
-                        slots.pool["accounts"][1]["expiresAt"] = 1
-                    elif cause == "limited":
-                        self.limit(slots, self.emails[1], reset)
-                    else:
-                        slots.transcript(1, native)[1].unlink()
-                    chosen = slots.select(native, resumed=True, scope="a" * 64, sdk=sdk)
-                    # Never run on the target that cannot serve it.
-                    self.assertIn("reason", chosen)
-                    if cause == "transcript_gone":
-                        self.assertEqual(chosen, {"reason": "claude_continuation_history_unverified"})
-                    else:
-                        # The ordinary path of a pinned slot that cannot run:
-                        # a quota move offered through the gate (failover on).
-                        self.assertEqual(chosen["reason"], "claude_pinned_subscription_unavailable")
-                        self.assertNotEqual(chosen["handoff"]["to"]["slot"], "ai002")
-                        if cause == "limited":
-                            self.assertEqual(chosen["resetsAt"], reset)
-                    self.assertEqual(self.pinned(slots, native), self.emails[1], "no move without the gate")
-                    self.assertEqual(self.journal(slots, "continuation_target_unusable")[0][0], "ai002")
+                    # A new session.
+                    slots, _ = self.owned(owner=0, pinned=2, transcript=b'{"type":"user","uuid":"u1"}\n')
+                    unusable(slots, cause)
+                    fresh = slots.select(str(uuid4()), sdk=sdk, now=now + 60)
+                    self.assertNotEqual(fresh.get("slot"), "ai001")
+                    # A quota move away from a limited pin.
+                    slots, native = self.owned(owner=0, pinned=2, transcript=b'{"type":"user","uuid":"u1"}\n')
+                    unusable(slots, cause)
+                    slots.pool["accounts"][1]["expiresAt"] = now - 1
+                    self.limit(slots, self.emails[2], now + 600)
+                    moved = slots.select(native, resumed=True, sdk=sdk, now=now + 60)
+                    self.assertNotIn("handoff", moved)
+                    self.assertEqual(moved["reason"], "claude_pinned_subscription_unavailable")
+                    # An owner move (console): the owner's unusable slot is waited for.
+                    if not sdk:
+                        slots, native = self.owned(owner=0, pinned=2)
+                        unusable(slots, cause)
+                        self.assertEqual(slots.select(native, resumed=True, now=now + 60)["reason"],
+                                         "claude_owner_subscription_unavailable")
 
     def test_an_unknown_owner_keeps_the_pin_and_nothing_moves(self):
         damaged = self.history(str(uuid4()), "x") + b'{"type":"session-owner","accountUuid":"ab\n'
@@ -1747,9 +1700,7 @@ class AccountOwnerTest(unittest.TestCase):
         self.limit(slots, self.emails[2], reset)
         self.assertEqual(slots.select(native, resumed=True),
                          {"reason": "claude_pinned_subscription_unavailable", "resetsAt": reset})
-        slots.pool["continuations"] = {native: {"email": self.emails[0], "previousScope": "a" * 64}}
         self.assertNotIn("handoff", slots.select(native, resumed=True, scope="a" * 64))
-        self.assertEqual(self.journal(slots, "continuation_set_aside")[0][2], {"owner": None, "why": "owner_unknown"})
         self.assertEqual(len(self.journal(slots, "owner_unknown")), 1, "at most hourly")
         # A record without its login is damaged too.
         slots, native = self.owned(pinned=2, transcript=b'{"type":"session-owner","via":"login"}\n')
@@ -1789,25 +1740,6 @@ class AccountOwnerTest(unittest.TestCase):
             self.assertEqual(pooler.latest_session_owner(path), {"accountUuid": "second", "organizationUuid": "o"})
             private_write(path, b'{"type":"user","uuid":"u"}\n')
             self.assertIsNone(pooler.latest_session_owner(path))
-
-    def test_a_continuation_refuses_a_target_copy_lacking_messages_of_the_current_one(self):
-        with tempfile.TemporaryDirectory() as directory:
-            slots = FakeSlots(directory, count=2)
-            native = str(uuid4())
-            slots.select(native)
-            messages = lambda *uuids: "".join(json.dumps({"type": "user", "uuid": u}) + "\n" for u in uuids).encode()
-            private_write(slots.transcript(0, native)[1], messages("u1", "u2", "u3"))
-            private_write(slots.transcript(1, native)[1], messages("u1", "u2"))
-            slots.pool["continuations"] = {native: {"email": "1@example.invalid", "previousScope": "a" * 64}}
-            self.assertEqual(slots.select(native, resumed=True, scope="a" * 64),
-                             {"reason": "claude_continuation_history_incomplete"})
-            self.assertEqual(self.pinned(slots, native), "0@example.invalid")
-            private_write(slots.transcript(1, native)[1], messages("u1", "u2", "u3", "u4"))
-            offer = slots.select(native, resumed=True, scope="a" * 64)
-            self.assertEqual((offer["handoff"]["to"]["slot"], offer["handoff"]["reason"]), ("ai002", "continuation"))
-            # An Agent SDK session commits it at selection, through the same gate.
-            moved = slots.select(native, resumed=True, scope="a" * 64, sdk=True)
-            self.assertEqual((moved["slot"], moved["previousScope"]), ("ai002", "a" * 64))
 
 
 if __name__ == "__main__":

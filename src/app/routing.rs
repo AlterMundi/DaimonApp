@@ -878,7 +878,7 @@ pub(super) fn held_original_notice(reason: &str, spanish: bool) -> Option<&'stat
             "Recibí tu mensaje y quedó guardado. Esta conversación solo puede seguir en la cuenta de Claude que la empezó, y ahora no se permite pasarla a esa cuenta (el cambio automático de cuenta está apagado o este turno no puede moverla); no la ejecuto en otra cuenta. Lo entrego cuando se pueda mover; si el cambio automático está apagado, hace falta que el operador lo encienda. No hace falta que lo reenvíes. Si prefieres seguir ya, /new empieza una conversación nueva en este tema.",
             "Your message is saved. This conversation can only continue on the Claude account that started it, and moving it there is not allowed right now (account failover is off, or this turn cannot move it); it is not run on another account. It will be delivered once it can move; if failover is off, an operator has to turn it on. There is no need to resend it. To continue now instead, /new starts a fresh conversation in this topic.",
         ),
-        "claude_continuation_history_unverified" | "claude_continuation_history_incomplete" => (
+        "claude_continuation_history_unverified" => (
             "Recibí tu mensaje y quedó guardado. No se pudo comprobar que la historia de la sesión de esta conversación esté completa en su cuenta de Claude, así que no se ejecutó ni se movió, y la sesión se conserva. Hace falta revisarla (operador). No hace falta que lo reenvíes. Si prefieres seguir ya, /new empieza una conversación nueva en este tema.",
             "Your message is saved. This conversation's session history could not be verified complete on its Claude account, so it was neither run nor moved, and the session is kept. It needs an operator to look at it. There is no need to resend it. To continue now instead, /new starts a fresh conversation in this topic.",
         ),
@@ -4267,7 +4267,6 @@ mod held_original_notice_tests {
             "claude_owner_move_unavailable",
             "console_stop_unconfirmed",
             "claude_continuation_history_unverified",
-            "claude_continuation_history_incomplete",
             "claude_resume_scope_unproved",
             "console_quota_menu",
             "console_writer_busy",

@@ -324,9 +324,8 @@ file):
 | Unknown: the transcript cannot be read, a `session-owner` record is damaged, or no slot matched and a slot's login cannot be read | The pin is kept and nothing moves (journal `owner_unknown`, at most hourly). Unknown is not absent. |
 | A login in no slot | `console_account_owner_dialog` at once (journal `owner_outside_pool`). The exit is `/new`, or adding that login to the pool. |
 
-This holds for every rule that picks a slot: owner continuations (one to
-another slot is set aside, journal `continuation_set_aside`), the pin, quota
-decisions and early (headroom) moves. When the owner is known but the move to
+This holds for every rule that picks a slot: the pin, quota decisions and
+early (headroom) moves. When the owner is known but the move to
 its slot is not allowed now (`failover` off, or a turn that cannot move a
 console), the original is held with `claude_owner_move_unavailable`
 (journal `owner_move_held`); it never runs on another slot. Agent SDK
@@ -342,22 +341,19 @@ next turn.
 
 ### One gate for every move
 
-Every move commits only through `move_gate`, in `hand_off` (and, for an
-owner continuation, already at the offer). It checks all of:
+Every move commits only through `move_gate`, in `hand_off`. It checks all of:
 
 - **target usable**: not expired or draining, not limited, with headroom,
   its login valid (`claude_pinned_subscription_unavailable`);
 - **history proven**: the transcript on the pinned slot is present (missing is
-  not proven) and, for a continuation, the staged target copy holds every
-  user and assistant message of it (`claude_continuation_history_unverified`,
-  `claude_continuation_history_incomplete`);
+  not proven; `claude_continuation_history_unverified`, held);
 - **owner** (console sessions): the latest `session-owner` of the transcript
-  the session runs on, and of a continuation's target copy, is the target
-  slot's login or absent, read by the same `session_owner` the selection
+  the session runs on is the target slot's login or absent, read by the same `session_owner` the selection
   uses (`console_account_owner_dialog`);
 - **writer gone** (console sessions): the worker observed the console's
   process end before anything is exported (`observed_stop`, shared by slot
-  moves, workspace moves and seat proxy adoption). Only positive evidence
+  moves and seat proxy adoption; workspace moves pass the same evidence in
+  `relocate_history`, below). Only positive evidence
   counts: tmux does not answer, systemd answers that the unit is inactive,
   failed or not loaded and its cgroup holds no process (`unit_ended`), and
   `pgrep` finds no process of this user running Claude on the session (which
@@ -366,17 +362,27 @@ owner continuation, already at the offer). It checks all of:
   held, nothing moves, the pin stays, and every automatic redelivery of the
   original tries again.
 
-The kinds of move are `quota`, `expired`, `auth`, `headroom`, `separate`,
-`owner` and `continuation`. A console continuation is offered as a move
-(`claude_pool_continuation_handoff`) and commits through `hand_off` with no
-export: the owner staged its copy, which the gate proves complete. An Agent
-SDK continuation still commits at selection, through the same gate. Once a
-continuation is committed, the pin naming its target means it does not move
-again, not that it may run: before each run until a turn completes, the
-target passes the gate's usable, history and owner checks again. If it
-fails, a missing history holds the original; an expired or limited target
-takes the ordinary path of a pinned slot that cannot run (a move through the
-gate, or a wait with its reason).
+The kinds of move are `quota`, `expired`, `auth`, `headroom`, `separate` and
+`owner`. Ordinary selection never chooses an unusable target either: a new
+session, a quota move or an owner move skips a slot that is expired, past
+its `drainingAt`, limited, or refused without a reset time (for an hour),
+console and Agent SDK alike. A live pin on a draining slot keeps running
+until it expires, as before.
+
+Owner continuations (`continuations` in the pool file) are retired: nothing
+chooses by them. An entry still in a pool file does not invalidate it; it is
+ignored and journaled once as `pool_configuration_leftover`. Remove it.
+
+### One guard for every directory move
+
+A console worker moves a session's history to another directory only through
+`relocate_history`: a settled workspace move and a turn that carries one both
+go through it. Before anything moves it needs `writer_ended`, the same
+positive evidence as above, whether or not tmux answers; a caller that proved
+the console idle stops it first. Otherwise nothing moves: the settle refuses
+and a turn is held, both with `console_stop_unconfirmed`, and the next
+delivery checks again. A console that survives its stop, or a silent tmux
+with a live unit or process, is never taken for gone.
 
 The console worker recognises the dialog only by its literal text, as the
 last thing on screen in two consecutive captures with no live prompt below
@@ -384,9 +390,7 @@ it. It then fails the turn at once with `console_account_owner_dialog`, the
 screen kept in `last-screen.txt`, and never presses a key in it. The Topic
 failure alert names the exits.
 
-An owner continuation is refused (`claude_continuation_history_incomplete`)
-when the target copy lacks a user or assistant message (by uuid) of the copy
-the session runs on now. When a move ends on the slot Gateway last saw (a
+When a move ends on the slot Gateway last saw (a
 move Gateway never received), the worker reports no transition: from = to
 is not a move.
 
@@ -597,8 +601,8 @@ Private (`0600`, owner only), at most 32 slots:
 
 `email` exists only to verify that the slot's login is the expected account.
 It stays in this private file. An unnamed account is reported as
-`slot-<position>`. Existing `continuations` entries (owner-selected moves
-bound to an exact prior scope) remain valid.
+`slot-<position>`. A leftover `continuations` entry (retired owner-selected
+moves) is ignored and journaled once; it no longer moves anything.
 
 The SDK owner profile selects the pool with `"accountPoolFile": "<path>"`
 next to its `subscriptionEmail`.

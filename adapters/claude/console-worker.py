@@ -484,23 +484,49 @@ def native_processes(native):
     return {0: True, 1: False}.get(found.returncode)
 
 
+def writer_ended(console, native=None):
+    """Positive evidence that no writer of the console (or of NATIVE) is left:
+    tmux does not answer (an answer is a live server), systemd shows the unit
+    ended with no process left in its cgroup (`unit_ended`) and, with NATIVE,
+    no process of this user runs Claude on that session (which also covers a
+    console started outside its unit). Silence alone proves nothing."""
+    if console.server_alive() or console.server_pid() is not None:
+        return False
+    if not unit_ended(console.name):
+        return False
+    return native is None or native_processes(native) is False
+
+
+class WriterNotObserved(Exception):
+    """History would move while a writer of it may still run."""
+
+
+def relocate_history(console, configs, source, workspace, native):
+    """The one way a console worker moves a session's history to another
+    directory (a settled workspace move, or a turn that carries one).
+
+    Before anything moves, the console's writer must be observed gone
+    (`writer_ended`), whether or not tmux answers; callers that proved the
+    console idle stop it first (`observed_stop`). Raises WriterNotObserved
+    otherwise, so the move is refused with `console_stop_unconfirmed` and
+    tried again at the next delivery. Nothing to move needs no proof."""
+    pending = [config for config in configs
+               if (cmw.workspace_transcript(config, source, native).exists()
+                   or cmw.workspace_transcript(config, source, native).with_suffix("").exists())]
+    if pending and not writer_ended(console, native):
+        raise WriterNotObserved()
+    return cmw.relocate_everywhere(configs, source, workspace, native)
+
+
 def observed_stop(console, native=None):
     """Stop a console and whether its end was observed, by positive evidence
     only. A surviving writer would keep appending to a transcript that has
     moved, so a workspace move, a seat proxy adoption and a slot move move
     nothing without it.
 
-    Observed means: tmux does not answer (an answer is a live server), and
-    systemd shows the unit ended with no process left in its cgroup
-    (`unit_ended`), and, with NATIVE, no process of this user runs Claude on
-    that session (that also covers a console started outside its unit, which
-    `Console.start` refuses to adopt). Silence alone proves nothing."""
+    Observed is `writer_ended`; silence alone proves nothing."""
     console.stop()
-    if console.server_alive() or console.server_pid() is not None:
-        return False
-    if not unit_ended(console.name):
-        return False
-    return native is None or native_processes(native) is False
+    return writer_ended(console, native)
 
 
 class Console:
@@ -3203,10 +3229,7 @@ def select_pooled_account(pool, profile, scope, prior, native, console, *, allow
         # A scope recorded by a completed turn on the pinned slot (or, for a
         # session without one, the scope its last move stored) proves the move
         # without recomputing it from today's profile or Claude binary.
-        # An owner continuation names the retained scope it continues; the
-        # pool matched it before offering the move.
-        if (member["handoff"].get("reason") != "continuation"
-                and prior.get("scope") not in (scope, account_scope(scope, origin))
+        if (prior.get("scope") not in (scope, account_scope(scope, origin))
                 and not proven_scope(pool, native, prior.get("scope"), origin)
                 and not matches_previous_handoff(pool, profile, scope, native, origin, prior.get("scope"))):
             if member["handoff"].get("reason") == "headroom":
@@ -3741,7 +3764,12 @@ def _settle_workspace(path, request):
                 return refused("console_stop_unconfirmed")
         # The transcript moves before the profile names the new workspace: a
         # retry after a crash in between finds it already moved.
-        moved = cmw.relocate_everywhere(configs, source, workspace, native) if configs else []
+        try:
+            moved = relocate_history(console, configs, source, workspace, native) if configs else []
+        except WriterNotObserved:
+            # tmux silent with a live unit or process, or a console that
+            # survived its stop: nothing moved.
+            return refused("console_stop_unconfirmed")
         if configs and not console.server_alive():
             follow_moved_transcript(console, cmw.workspace_transcript(configs[0], source, native),
                                     cmw.workspace_transcript(configs[0], workspace, native))
@@ -3860,14 +3888,19 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             console.stop()
             restart = True
         try:
-            cmw.relocate_everywhere(transcript_configs(profile, relocation["sessionId"], first=config),
-                                    relocation["from"], workspace, relocation["sessionId"])
+            relocate_history(console, transcript_configs(profile, relocation["sessionId"], first=config),
+                             relocation["from"], workspace, relocation["sessionId"])
             if not console.server_alive():
                 follow_moved_transcript(
                     console, cmw.workspace_transcript(config, relocation["from"], relocation["sessionId"]),
                     cmw.workspace_transcript(config, workspace, relocation["sessionId"]))
         except cmw.RelocationConflict:
             outcome({"phase": "not_submitted", "reason": "claude_workspace_relocation_conflict"})
+            return
+        except WriterNotObserved:
+            # The original is held with its reason and checked again at its
+            # next delivery; nothing moved.
+            outcome({"phase": "not_submitted", "reason": "console_stop_unconfirmed"})
             return
     prior = next((item for item in selected if item and cmw.canonical_uuid(item.get("sessionId"))
                   and cmw.workspace_transcript(config, workspace, item["sessionId"]).exists()), None)

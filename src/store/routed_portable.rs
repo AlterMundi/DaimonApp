@@ -5551,7 +5551,6 @@ impl Store {
                     | "console_stop_unconfirmed"
                     // Held: the session's history is not proven; nothing ran or moved.
                     | "claude_continuation_history_unverified"
-                    | "claude_continuation_history_incomplete"
                     // Held for an owner configuration fix; the session is kept.
                     | "claude_resume_scope_unproved"
                     | "claude_subscription_pool_unavailable"
