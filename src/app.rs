@@ -33,6 +33,8 @@ mod attention;
 mod auth;
 mod backend;
 mod claude_status;
+#[cfg(unix)]
+mod control_places;
 pub(crate) mod controller;
 mod conversation_inputs;
 mod conversation_requests;
@@ -153,6 +155,14 @@ use crate::{
 };
 
 use self::{auth::*, presentation::*, support::*, turns::*};
+
+/// A future built on the heap, in this frame and not in its caller's. An async
+/// function with many branches otherwise keeps room for the future of every
+/// branch in its own poll frame, in a debug build also when it is boxed there.
+#[inline(never)]
+fn boxed<F: std::future::Future>(future: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(future())
+}
 
 #[derive(Clone)]
 pub struct App {
