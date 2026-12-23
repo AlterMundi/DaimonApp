@@ -764,3 +764,64 @@ proptest::proptest! {
         proptest::prop_assert_eq!(settle_and_count(&mut s, &sid), want, "{:?}", ops);
     }
 }
+
+/// Every Stop, Resume and goal change says in its own event who gave it, also
+/// once the stop or the goal it changed is gone, and what the door said of
+/// them. An event of an earlier release still reads.
+#[test]
+fn a_stop_a_resume_and_a_goal_change_name_who_gave_them() {
+    use daimon_core::events::EventKind;
+    use daimon_core::model::AuthorEvidence::{Carried, Presumed};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = paused(&dir.path().join("core.sqlite"), "held");
+    let other = Author::Human {
+        id: daimon_core::ids::HumanId::new("other"),
+    };
+    let after = s.core.store().outbox_bounds().unwrap().1;
+    let c1 = c("c1");
+    let t = s.t();
+    (s.core.stop_from(t, &c1, &other, Some(Carried))).unwrap();
+    s.drain();
+    let t = s.t();
+    s.core.resume_as(t, &c1, human()).unwrap();
+    let t = s.t();
+    (s.core.stop_from(t, &c1, &human(), Some(Presumed))).unwrap();
+    s.drain();
+    // An operator's resume, whose actor the core does not know.
+    let t = s.t();
+    s.core.resume(t, &c1).unwrap();
+    resume(&mut s);
+    let t = s.t();
+    s.core.pause_goal(t, &c1, &other).unwrap();
+    let t = s.t();
+    (s.core.human_goal(t, &c1, HumanGoal::Clear, human())).unwrap();
+    let (mut stops, mut goals) = (Vec::new(), Vec::new());
+    for (_, e) in s.core.store().events_after(after, 1_000).unwrap() {
+        match e.kind {
+            EventKind::StopChanged {
+                stopped,
+                by,
+                evidence,
+                ..
+            } => stops.push((stopped, by, evidence)),
+            EventKind::GoalChanged { by, .. } => goals.push(by),
+            _ => {}
+        }
+    }
+    stops.dedup(); // The confirmation of a stop says the same.
+    let by = |stopped, a: Author, e| (stopped, Some(a), e);
+    assert_eq!(
+        stops,
+        [
+            by(true, other.clone(), Some(Carried)),
+            by(false, human(), None),
+            by(true, human(), Some(Presumed)),
+            by(false, human(), Some(Presumed)),
+        ]
+    );
+    // Resumed, paused, cleared.
+    assert_eq!(goals, [human(), other, human()].map(Some));
+    let old = r#"{"event":"stop_changed","conversation":"c1","stopped":true}"#;
+    let old: EventKind = serde_json::from_str(old).unwrap();
+    assert!(matches!(old, EventKind::StopChanged { by: None, .. }));
+}

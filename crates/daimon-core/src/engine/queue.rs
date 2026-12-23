@@ -291,10 +291,13 @@ impl Core {
         let resume = stop.resume.take_if(|_| rests);
         stop.said |= !rests;
         stop.confirmed_at = rests.then_some(self.now);
+        let (by, evidence) = (Some(stop.by.clone()), stop.evidence);
         self.put_conversation(conv);
         self.emit(EventKind::StopChanged {
             conversation: id.clone(),
             stopped: true,
+            by,
+            evidence,
         });
         if !rests {
             return; // Nothing the human does not know.

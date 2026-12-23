@@ -1147,7 +1147,14 @@ fn goal_commands_are_answered_once_with_what_they_did() {
                 resume_and_tell_goal(core, now, &conv, &author, reply)
             }),
             Item::Control(op) => core.apply_once(now, key, |core, now| {
-                control(core, now, &conv, &op, &crate::human(&c))
+                control(
+                    core,
+                    now,
+                    &conv,
+                    &op,
+                    &crate::human(&c),
+                    AuthorEvidence::Carried,
+                )
             }),
             other => panic!("{other:?}"),
         }
@@ -1215,8 +1222,15 @@ fn a_stop_is_told_once_where_it_was_asked() {
             for (now, start) in [(3, "Stopped. "), (4, "Already stopped. ")] {
                 let before = core.observe().deliveries.len();
                 let already = core.stop_confirmed(&conv);
-                control(&mut core, Timestamp(now), &conv, "stop", &crate::human(&c))
-                    .unwrap_or_else(|e| panic!("{e}"));
+                control(
+                    &mut core,
+                    Timestamp(now),
+                    &conv,
+                    "stop",
+                    &crate::human(&c),
+                    AuthorEvidence::Carried,
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
                 match stop_answer(&core, &conv, already, asked) {
                     Ok(Some(text)) => {
                         let told = core.notify(Timestamp(now), asked.clone(), text);
@@ -1507,6 +1521,52 @@ fn an_echoed_text_fits_a_message() {
     assert_eq!(asked("/fork", ""), "The command /fork");
     let long = unavailable_text(&asked("/fork", &"🐆 ñ ".repeat(8_000)));
     assert!(units(&long) < 500 && long.contains('…'), "{long}");
+}
+
+/// A Stop is recorded as given by the sender its door carried. A door that
+/// names nobody still stops, and the record says that its author is presumed.
+#[test]
+fn a_stop_names_who_gave_it_or_says_it_is_presumed() {
+    let c = config();
+    let from = |door, payload| {
+        let e = entry(door, IngressKind::Control, payload);
+        assert_eq!(item(&c, &e), Item::Control("stop".into()));
+        who_gave(&c, &e)
+    };
+    let person = |id: &str| Author::Human {
+        id: HumanId::new(id),
+    };
+    let mut other = update("/stop");
+    other["message"]["from"]["id"] = json!(200);
+    let mut nobody = update("/stop");
+    nobody["message"]["from"] = Value::Null;
+    let web = json!({"op": "stop", "author": 100});
+    let socket = json!({"op": "stop", "command": "topics interrupt-turn"});
+    for (door, payload, who) in [
+        (
+            EntryPoint::Telegram,
+            update("/stop"),
+            ("100", AuthorEvidence::Carried),
+        ),
+        (
+            EntryPoint::Telegram,
+            other,
+            ("200", AuthorEvidence::Carried),
+        ),
+        (
+            EntryPoint::Telegram,
+            nobody,
+            ("100", AuthorEvidence::Presumed),
+        ),
+        (EntryPoint::Web, web, ("100", AuthorEvidence::Carried)),
+        (
+            EntryPoint::OwnerSocket,
+            socket,
+            ("100", AuthorEvidence::Presumed),
+        ),
+    ] {
+        assert_eq!(from(door, payload), (person(who.0), who.1));
+    }
 }
 
 /// What a person forwards is quoted: it is told with who wrote it, with its

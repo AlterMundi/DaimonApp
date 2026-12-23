@@ -17,11 +17,12 @@ use crate::ids::{
     OriginalId, RequestId, SessionId, Timestamp, TurnId,
 };
 use crate::model::{
-    Author, BindingState, ConsultScope, Consultation, ConsultationState, Conversation, Delivery,
-    DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold, HoldScope, InputKind,
-    InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, ProgressText,
-    Receipts, RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend,
-    StopRecord, Surface, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
+    Author, AuthorEvidence, BindingState, ConsultScope, Consultation, ConsultationState,
+    Conversation, Delivery, DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold,
+    HoldScope, InputKind, InterruptCause, InterruptReason, Obligation, ObligationState, Original,
+    Phase, ProgressText, Receipts, RefusalReason, ResolveAction, ReturnAddress, Session,
+    SessionState, Spend, StopRecord, Surface, Turn, TurnClock, TurnKind, TurnResult, TurnState,
+    WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -673,6 +674,17 @@ impl Core {
         conversation: &ConversationId,
         by: &Author,
     ) -> Result<(), CoreError> {
+        self.stop_from(now, conversation, by, None)
+    }
+
+    /// [`Core::stop`], with what the door it came through said of `by`.
+    pub fn stop_from(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        by: &Author,
+        evidence: Option<AuthorEvidence>,
+    ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
             // A chain this conversation began loses its human authority now,
@@ -692,6 +704,7 @@ impl Core {
             if conv.stop.is_none() {
                 conv.stop = Some(StopRecord {
                     by: by.clone(),
+                    evidence,
                     at: core.now,
                     confirmed_at: None,
                     said: false,
@@ -702,6 +715,8 @@ impl Core {
                 core.emit(EventKind::StopChanged {
                     conversation: conversation.clone(),
                     stopped: true,
+                    by: Some(by.clone()),
+                    evidence,
                 });
             } else if let Some(stop) = conv.stop.as_mut().filter(|s| s.resume.is_some()) {
                 stop.resume = None;
@@ -766,7 +781,7 @@ impl Core {
             .and_then(|c| c.stop.as_ref())
             .map(|s| s.by.clone());
         match by {
-            Some(by) => self.resume_as(now, conversation, by),
+            Some(by) => self.resume_from(now, conversation, by, Some(AuthorEvidence::Presumed)),
             None => self.run(now, |core| {
                 let conv = core.conversation(conversation)?;
                 core.still_stopping(&conv)
@@ -785,6 +800,16 @@ impl Core {
         conversation: &ConversationId,
         by: Author,
     ) -> Result<(), CoreError> {
+        self.resume_from(now, conversation, by, None)
+    }
+
+    fn resume_from(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        by: Author,
+        evidence: Option<AuthorEvidence>,
+    ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
             core.still_stopping(&conv)?;
@@ -799,6 +824,8 @@ impl Core {
                 core.emit(EventKind::StopChanged {
                     conversation: conversation.clone(),
                     stopped: false,
+                    by: Some(by.clone()),
+                    evidence,
                 });
                 let ours = core.state.goals.get(conversation).is_some_and(|g| {
                     g.status == GoalStatus::Paused && Some(g.revision) == stop.paused_goal
@@ -920,6 +947,7 @@ impl Core {
         self.emit(EventKind::GoalChanged {
             conversation: conversation.clone(),
             revision: goal.revision,
+            by: Some(goal.updated_by.clone()),
         });
         self.sync_goal(&goal.session);
         self.became_eligible(conversation, "the goal was set", None);
@@ -955,6 +983,7 @@ impl Core {
                 self.emit(EventKind::GoalChanged {
                     conversation: conversation.clone(),
                     revision,
+                    by: Some(by.clone()),
                 });
                 self.sync_goal(&session);
             }
@@ -1002,13 +1031,14 @@ impl Core {
         g.status = GoalStatus::Active;
         g.paused_by = None;
         g.revision += 1;
-        g.updated_by = by;
+        g.updated_by = by.clone();
         g.updated_at = self.now;
         let (session, revision) = (g.session.clone(), g.revision);
         self.put_goal(g);
         self.emit(EventKind::GoalChanged {
             conversation: conversation.clone(),
             revision,
+            by: Some(by),
         });
         self.sync_goal(&session);
         if waited.is_some() {
@@ -1181,13 +1211,14 @@ impl Core {
             g.status = GoalStatus::Complete;
             g.waiting = None;
             g.revision += 1;
-            g.updated_by = by;
+            g.updated_by = by.clone();
             g.updated_at = self.now;
             let (session, revision) = (g.session.clone(), g.revision);
             self.put_goal(g);
             self.emit(EventKind::GoalChanged {
                 conversation: conversation.clone(),
                 revision,
+                by: Some(by),
             });
             self.sync_goal(&session);
         }
@@ -1945,13 +1976,14 @@ impl Core {
                     g.status = GoalStatus::Active;
                     g.paused_by = None;
                     g.revision += 1;
-                    g.updated_by = session_author;
+                    g.updated_by = session_author.clone();
                     g.updated_at = self.now;
                     let (session, revision) = (g.session.clone(), g.revision);
                     self.put_goal(g);
                     self.emit(EventKind::GoalChanged {
                         conversation: conv.id.clone(),
                         revision,
+                        by: Some(session_author),
                     });
                     self.sync_goal(&session);
                     self.continuation_follows(live.as_ref(), &conv.id);
