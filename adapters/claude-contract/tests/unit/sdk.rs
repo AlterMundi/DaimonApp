@@ -41,6 +41,7 @@ fn what_a_move_cut_is_kept_and_told_by_its_own_ids() {
     assert_eq!(
         tasks[0],
         Task {
+            command: false,
             id: "t1".into(),
             tool: Some("toolu_1".into()),
             described: "Review the PR (local_agent)".into()
@@ -389,6 +390,7 @@ fn a_tool_id_first_given_by_the_notification_is_kept() {
 
 fn settling_one(id: &str, tool: Option<&str>) -> Vec<(Task, Option<serde_json::Value>)> {
     settling(vec![Task {
+        command: true,
         id: id.into(),
         tool: tool.map(String::from),
         described: "work".into(),

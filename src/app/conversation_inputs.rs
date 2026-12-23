@@ -452,11 +452,13 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         .context("Missing integrating entry")?;
     if let Some(body) = args.strip_prefix("commands ") {
         let reply: Option<crate::store::ConversationReply> = serde_json::from_str(body)?;
-        return super::execution_status::conversation_commands(app, human, cfg, reply.as_ref())
-            .await;
+        return boxed(|| {
+            super::execution_status::conversation_commands(app, human, cfg, reply.as_ref())
+        })
+        .await;
     }
     if args == "workspace" {
-        return super::execution_status::workspace(app, human, cfg).await;
+        return boxed(|| super::execution_status::workspace(app, human, cfg)).await;
     }
     if let Some(target) = args.strip_prefix("topic-projects ") {
         #[derive(Deserialize)]
@@ -535,7 +537,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             .store
             .live_context(human, cfg.entry(), selected)?;
         if publishes_context {
-            super::workflows::foreground(app, human, &dialogue).await?;
+            boxed(|| super::workflows::foreground(app, human, &dialogue)).await?;
         }
         return Ok(result);
     }
@@ -673,7 +675,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         // Freeze the listener-owned execution before checking the journal.
         // A later execution cannot inherit the pending request's interrupt.
         let target = if selected.live_window.is_some() {
-            avatar_interrupt_snapshot(app, cfg.entry(), human).await
+            boxed(|| avatar_interrupt_snapshot(app, cfg.entry(), human)).await
         } else {
             None
         };
@@ -724,10 +726,10 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                     delegation.live_window.is_some() && foreground_interrupt_requested(&input.text)
                 });
             if priority {
-                enqueue_avatar_interruption(app, &input, target).await?;
+                boxed(|| enqueue_avatar_interruption(app, &input, target)).await?;
             } else {
                 // Only the existing integrator decides downstream work.
-                submit(app.clone(), input.clone()).await?;
+                boxed(|| submit(app.clone(), input.clone())).await?;
             }
         }
         return response(
@@ -793,10 +795,10 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         return Ok(result);
     }
     if let Some(body) = args.strip_prefix("voice submit-human ") {
-        return voice_submit(app, human, cfg.entry(), body, false, true).await;
+        return boxed(|| voice_submit(app, human, cfg.entry(), body, false, true)).await;
     }
     if let Some(body) = args.strip_prefix("voice submit ") {
-        return voice_submit(app, human, cfg.entry(), body, false, false).await;
+        return boxed(|| voice_submit(app, human, cfg.entry(), body, false, false)).await;
     }
     if let Some(body) = args.strip_prefix("voice recover ") {
         #[derive(Deserialize)]
@@ -828,15 +830,9 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         if let Some(dialogue) = input.foreground_dialogue {
             payload["foreground_dialogue"] = json!(dialogue);
         }
-        return voice_submit(
-            app,
-            human,
-            cfg.entry(),
-            &payload.to_string(),
-            true,
-            portable_paired,
-        )
-        .await;
+        let payload = payload.to_string();
+        return boxed(|| voice_submit(app, human, cfg.entry(), &payload, true, portable_paired))
+            .await;
     }
     if let Some((body, paired)) = args
         .strip_prefix("retry-human ")
@@ -867,13 +863,11 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             &selected.instruction,
             paired,
         )?;
+        let reference = crate::interaction::InputReference::Conversation(selected.id.clone());
         if changed
-            && super::dialogue::dispatch_original(
-                app,
-                &selected.instruction,
-                human,
-                &crate::interaction::InputReference::Conversation(selected.id.clone()),
-            )
+            && boxed(|| {
+                super::dialogue::dispatch_original(app, &selected.instruction, human, &reference)
+            })
             .await
             .is_err()
         {
@@ -903,7 +897,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             .shared
             .store
             .conversation_input_read(human, cfg.entry(), &selected.id)?;
-        deliver(app, input, Some(&selected.selector)).await?;
+        boxed(|| deliver(app, input, Some(&selected.selector))).await?;
         return response(
             app,
             &app.shared
@@ -1224,8 +1218,8 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             )?;
             if fresh {
                 store.conversation_input_record_client(&mut input, request.client)?;
-                if !stop_general(app, &input).await? && !steer_general(app, &input)? {
-                    admit_portable(app, &input).await?;
+                if !boxed(|| stop_general(app, &input)).await? && !steer_general(app, &input)? {
+                    boxed(|| admit_portable(app, &input)).await?;
                 }
             }
             return response(
@@ -1272,7 +1266,8 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             let (app, cfg, origin) = (app.clone(), cfg.clone(), origin.clone());
             tokio::spawn(async move {
                 let result =
-                    super::matrix::submit_claude_original(&app, &cfg, &input, &origin).await;
+                    boxed(|| super::matrix::submit_claude_original(&app, &cfg, &input, &origin))
+                        .await;
                 if result.is_err() {
                     tracing::warn!(input_id = %input.id,
                         "Private Claude input ended before authenticated reply readback");
@@ -1308,9 +1303,10 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             .conversation_input_read(human, cfg.entry(), &request.id)
             .is_err()
     {
-        super::conversation_requests::validate_reply(app, human, request.reply.as_ref()).await?;
+        boxed(|| super::conversation_requests::validate_reply(app, human, request.reply.as_ref()))
+            .await?;
     }
-    let interruption_targets = super::voice::snapshot(app).await;
+    let interruption_targets = boxed(|| super::voice::snapshot(app)).await;
     let _ingress = app.shared.conversation_ingress.lock().await;
     let (mut input, fresh) = app.shared.store.conversation_input_capture_files(
         human,
@@ -1339,9 +1335,11 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         app.shared.handoff_ready.notify_one();
     }
     if fresh && input.phase == "retained" {
-        if let Err(error) = super::voice::INTERRUPT_TARGETS
-            .scope(interruption_targets, deliver(app, input.clone(), None))
-            .await
+        if let Err(error) = boxed(|| {
+            super::voice::INTERRUPT_TARGETS
+                .scope(interruption_targets, deliver(app, input.clone(), None))
+        })
+        .await
         {
             app.shared
                 .store

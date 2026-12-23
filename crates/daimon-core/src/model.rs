@@ -1881,7 +1881,7 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<ProjectMark>,
     /// What this native session was given back after its latest compactions,
-    /// oldest first (1.16, #1914).
+    /// oldest first (1.17, #1914).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restorations: Vec<Restoration>,
 }
@@ -1943,8 +1943,18 @@ pub struct StopRecord {
     /// When the stop was confirmed: the running turn's interrupt was
     /// acknowledged by its outcome or its worker was seen to end. Until then
     /// the human is told the conversation is stopping, not stopped.
+    /// Withdrawn again, with nothing said, whenever something may run after
+    /// all: a new worker whose harness was not asked yet, or work seen.
     #[serde(default)]
     pub confirmed_at: Option<Timestamp>,
+    /// It was confirmed before, and its human told: only what was found since
+    /// is told when it is confirmed again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub said: bool,
+    /// Its human resumed it while a new worker was asked again: done once
+    /// that one confirms, and withdrawn by another Stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Author>,
     /// The goal revision this Stop paused (it was active when the Stop came):
     /// the conversation's Resume resumes that goal too, unless it changed
     /// since. A goal paused apart from the Stop stays paused.

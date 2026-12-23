@@ -726,6 +726,8 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             confirmed_at: (text(s.get("phase")) == "stopped").then_some(at),
             by: human_author(s.get("human")),
             at,
+            said: false,
+            resume: None,
             paused_goal: None,
         }
     });

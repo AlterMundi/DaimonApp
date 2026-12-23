@@ -12,6 +12,8 @@ C.  Alpha asks Beta (new core): "not yet, tests running". The commission stays
     question.
 C2. Beta answers without a report and forgets: the check date wakes it.
 D.  the same with a topic of the old engine, which knows no commissions.
+S.  a Stop holds: a reminder to Beta and the end of Alpha's worker come while
+    each is stopped, and open a turn only once it is resumed.
 N.  a worker that never ends, and an executor that never reports: a bounded
     number of checks, then blocked and shown to the human; the owner closes
     both by itself.
@@ -175,6 +177,36 @@ def journey_d():
         assert sum(o['author']['kind'] == 'human' for o in alpha.observe()['originals']) == 1
 
 
+def under_a_stop():
+    def order(node, name):
+        node.say(f'/{name}', control={'command': f'/{name}', 'args': ''})
+
+    def turns(node):
+        return len(node.observe()['turns'])
+
+    with nodes(6_000) as (alpha, beta, flag, root):
+        does = script(root, 'does', 'reply=I will tell you later')
+        start = script(root, 'start', worker(root, 'W'), 'reply=It runs')
+        # In this order: a return repeats what the person wrote after the question.
+        alpha.say(f'Start it [fixture:script={start}]')
+        wait('the worker', lambda: answered(alpha, 'It runs'))
+        alpha.say(f'Is it ready? [fixture:consult=Beta,consulted_script={does}]')
+        wait('"later" at Alpha', lambda: settled(told(alpha, 'I will tell you later')), 40)
+        script(root, 'does', 'report=done:Yes, it is', 'reply=Finished')
+        for node, comes, what in ((beta, lambda: None, '[core] Reminder'),
+                                  (alpha, lambda: end(root, 'W'), 'Your worker «W')):
+            order(node, 'stop')
+            wait('stopped', lambda n=node: n.observe()['conversations'][0]['stop_state'] == 'stopped')
+            before = turns(node)
+            comes()
+            time.sleep(10)  # more than its check date
+            assert turns(node) == before, 'a turn under a Stop'
+            order(node, 'resume')
+            wait(f'{what}, after the resume', lambda n=node, w=what: settled(told(n, w)), 40)
+            assert len(told(node, what)) == 1, told(node, what)
+        one_question(flag)
+
+
 def never():
     with nodes(1_500) as (alpha, beta, flag, root):
         does = script(root, 'does', 'reply=later')
@@ -205,4 +237,5 @@ if __name__ == '__main__':
          ('C the verdict arrives with no second question', journey_c),
          ('C2 the check date wakes an executor that forgot', journey_c2),
          ('D a topic of the old engine is asked again at the check date', journey_d),
+         ('S neither a reminder nor a worker opens a turn under a Stop', under_a_stop),
          ('N what never ends is blocked, shown and closed by its owner', never)])

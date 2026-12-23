@@ -14,7 +14,7 @@
 //! ([`crate::direction`]); a file is a path and its digest, and its text only
 //! where it is short. The project goes beside the block, as with any turn.
 //! There are two ways to give it, and each leaves a [`Restoration`]: at once,
-//! where the harness waits for it before its model goes on (1.16), and else
+//! where the harness waits for it before its model goes on (1.17), and else
 //! with the next prompt.
 
 use std::fmt::Write as _;

@@ -262,6 +262,11 @@ impl Core {
             AdapterEvent::ExternalOriginal { id, label, text } => {
                 self.external_original(sid, id, label, text);
             }
+            AdapterEvent::Halted {
+                order,
+                runs,
+                background,
+            } => self.on_halted(sid, order, runs, background),
             AdapterEvent::Background {
                 tasks,
                 ids,
@@ -1600,7 +1605,7 @@ impl Core {
         }
         // Its stop hook went with it.
         self.hook_window.remove(&session.conversation);
-        if !restart || session.state == SessionState::Archived {
+        if !restart || session.state == SessionState::Archived || self.stays_ended(sid, &link) {
             return;
         }
         // A worker that served and went away on its own took its stop hook
@@ -1773,6 +1778,7 @@ impl Core {
         for sid in unanswered {
             self.end_worker(&sid);
         }
+        self.halts_due();
         self.tell_unended();
         let live: Vec<Turn> = self.live_turns().cloned().collect();
         for t in live {
@@ -1793,6 +1799,7 @@ impl Core {
                             .stopped
                             .is_some_and(|at| self.listened_since(at) >= grace) =>
                 {
+                    self.tell_given_ends(&t);
                     self.end_worker(&t.session);
                 }
                 _ => {}
