@@ -26,6 +26,7 @@ import sys
 import tempfile
 import urllib.request
 
+from acceptance import gated
 from harness import FakeBot, child, run
 from j_files import ADAPTER, BIN, CHAT, RELAY, wait
 
@@ -106,7 +107,7 @@ class Node:
 
 
 def flag_cli(flag, *args):
-    p = subprocess.run([str(BIN / 'daimon-engine-flag'), str(flag), *args],
+    p = subprocess.run(gated([BIN / 'daimon-engine-flag', flag, *args]),
                        capture_output=True, text=True, timeout=20)
     assert p.returncode == 0, p.stdout + p.stderr
     return json.loads(p.stdout)

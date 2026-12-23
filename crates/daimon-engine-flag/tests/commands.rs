@@ -254,7 +254,7 @@ fn a_command_does_not_survive_a_change_of_owner() {
         s.positioned(&h.id, now).unwrap();
         s.imported(&h.id, now).unwrap();
         s.verified(&h.id, true, now).unwrap();
-        s.flip(&h.id, now).unwrap();
+        s.flip(&h.id, || now).unwrap();
         s.release(&h.id, now).unwrap();
     }
     s.register_entry(&key(), "Bee", 50).unwrap();

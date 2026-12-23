@@ -64,6 +64,7 @@ import uuid
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
+from acceptance import gated  # noqa: E402
 from harness import FakeBot  # noqa: E402
 
 BIN = pathlib.Path(sys.argv[1]).resolve().parent
@@ -72,7 +73,7 @@ ENTRY, OLD, FLAG = (str(BIN / n) for n in ('daimon-entry', 'telecodex', 'daimon-
 
 
 def cli(*args):
-    p = subprocess.run([FLAG, *map(str, args)], capture_output=True, text=True, timeout=20)
+    p = subprocess.run(gated([FLAG, *args]), capture_output=True, text=True, timeout=20)
     assert p.returncode == 0, p.stdout + p.stderr
     return json.loads(p.stdout)
 
@@ -343,6 +344,7 @@ def app_submission(x):
     counts = {'journal_items': len([e for e in x.journal('web') if e['dedup'] == f'web:{body["id"]}']),
               'new_core_originals': len(web),
               'surface': web[0]['surface'] if web else None,
+              'author': web[0]['author'] if web else None,
               'destination': list(receipts[0][1:3]),
               'gateway_deliveries': len(receipts),
               'receipt_native': receipts[0][3].startswith('native:'),
@@ -351,7 +353,7 @@ def app_submission(x):
               'harness_read': x.harness_read('from the app'),
               'old_native_turns': x.native_starts() - x.old_starts}
     assert counts == {'journal_items': 1, 'new_core_originals': 1,
-                      'surface': 'web', 'destination': [x.general, body['id']],
+                      'surface': 'web', 'author': {'kind': 'human', 'id': '100'}, 'destination': [x.general, body['id']],
                       'gateway_deliveries': 1, 'receipt_native': True, 'shown_in_app': 1, 'telegram_posts': 0,
                       'harness_read': 1, 'old_native_turns': 0}, counts
     report('W DaimonApp submission answered in the app through the Gateway', counts)
@@ -529,12 +531,13 @@ def voice(x):
               'transcript_journaled': bool(items) and 'spoken to the app' in items[0]['payload']['text'],
               'new_core_originals': len(originals),
               'surface': originals[0]['surface'] if originals else None,
+              'author': originals[0]['author'] if originals else None,
               'old_phase': j.row('SELECT phase FROM conversation_inputs WHERE id=?', (ident,))[0][0],
               'shown_in_app': len(shown()),
               'telegram_posts': len(x.posts(answer)),
               'old_native_turns': x.native_starts() - x.old_starts}
     assert counts == {'journal_items': 1, 'voice': True, 'transcript_journaled': True, 'new_core_originals': 1,
-                      'surface': 'web', 'old_phase': 'journaled', 'shown_in_app': 1, 'telegram_posts': 0,
+                      'surface': 'web', 'author': {'kind': 'human', 'id': '100'}, 'old_phase': 'journaled', 'shown_in_app': 1, 'telegram_posts': 0,
                       'old_native_turns': 0}, counts
     report('V voice capture transcribed, journaled once and answered in the app', counts)
 

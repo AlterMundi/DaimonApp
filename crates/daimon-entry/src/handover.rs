@@ -477,6 +477,33 @@ fn crash_after_import() {
     }
 }
 
+/// Ends a move that must not go on: the old engine keeps the conversation.
+/// `Aborted` only once the abort is written; `None` when the handover is not
+/// where it was, and its state says what follows. One that is still there is
+/// an error: the old engine cannot take the conversation back yet.
+fn give_up(
+    flag: &Flag,
+    key: &ConversationKey,
+    h: &Handover,
+    reason: String,
+) -> Result<Option<Held>, String> {
+    let e = match flag.with(|s| s.abort(&h.id, &reason, now())) {
+        Some(Ok(_)) => return Ok(Some(Held::Aborted(reason))),
+        Some(Err(e)) => e,
+        None => return Err("engine flag store poisoned".into()),
+    };
+    match state(flag, key) {
+        Ok((_, still)) if still.as_ref().map(|s| (&s.id, s.step)) != Some((&h.id, h.step)) => {
+            Ok(None)
+        }
+        _ => Err(format!(
+            "handover {} is still in progress: {reason}, and its abort failed: {e}{}",
+            h.id,
+            std::error::Error::source(&e).map_or_else(String::new, |s| format!(": {s}"))
+        )),
+    }
+}
+
 /// The held start (R2 steps 7-10 on the incoming side). `source` gives the
 /// bundle for the handover; `wait` is called while the outgoing side's
 /// steps are not done yet. Returns once the conversation is this core's
@@ -514,6 +541,23 @@ pub(crate) fn incoming(
             );
             told = Some(h.step);
         }
+        // Only a move that began under this release's acceptance report goes
+        // on: whoever began it with another release aborts here, and the old
+        // engine keeps the conversation.
+        if h.step != Step::Flipped {
+            match flag.with(|s| s.unaccepted(&h.id, now())) {
+                Some(Ok(None)) => {}
+                Some(Ok(Some(why))) => {
+                    let reason = format!("not accepted: {why}");
+                    match give_up(flag, key, &h, reason)? {
+                        Some(ended) => return Ok(ended),
+                        None => continue,
+                    }
+                }
+                Some(Err(e)) => return Err(e.to_string()),
+                None => return Err("engine flag store poisoned".into()),
+            }
+        }
         let written = match h.step {
             // The outgoing engine's steps (the driver's): held, nothing served.
             Step::Begun | Step::AtRest | Step::WriterYielded | Step::Exported => {
@@ -529,8 +573,10 @@ pub(crate) fn incoming(
                     // R2 step 7: an import refused stops the move; the old
                     // engine keeps the conversation.
                     let reason = format!("import refused: {e}");
-                    let _ = flag.with(|s| s.abort(&h.id, &reason, now()));
-                    return Ok(Held::Aborted(reason));
+                    match give_up(flag, key, &h, reason)? {
+                        Some(ended) => return Ok(ended),
+                        None => continue,
+                    }
                 }
                 crash_after_import();
                 flag.with(|s| s.imported(&h.id, now()).map(|_| ()))
@@ -547,12 +593,14 @@ pub(crate) fn incoming(
                             Ok(d) => format!("verify was not clean: {}", d.join("; ")),
                             Err(e) => format!("verify failed: {e}"),
                         };
-                        let _ = flag.with(|s| s.verified(&h.id, false, now()));
-                        return Ok(Held::Aborted(reason));
+                        match give_up(flag, key, &h, reason)? {
+                            Some(ended) => return Ok(ended),
+                            None => continue,
+                        }
                     }
                 }
             }
-            Step::Verified => flag.with(|s| s.flip(&h.id, now()).map(|_| ())),
+            Step::Verified => flag.with(|s| s.flip(&h.id, now).map(|_| ())),
             Step::Flipped => flag.with(|s| s.release(&h.id, now()).map(|_| ())),
         };
         match written {
@@ -615,6 +663,16 @@ mod tests {
         CoreConfig {
             id_space: "e".into(),
             ..CoreConfig::default()
+        }
+    }
+
+    /// What the gate of `begin KEY new` leaves in the handover's record.
+    fn accepted() -> daimon_engine_flag::acceptance::Accepted {
+        daimon_engine_flag::acceptance::Accepted {
+            commit: daimon_engine_flag::acceptance::commit().into(),
+            report_sha256: String::new(),
+            words: std::collections::BTreeMap::new(),
+            until: u64::MAX,
         }
     }
 
@@ -701,7 +759,7 @@ mod tests {
             let key = ConversationKey::new(KEY);
             ok(ok(flag
                 .with(|s| {
-                    let h = s.begin(&key, Engine::New, now(), 600_000)?;
+                    let h = s.begin_with(&key, Engine::New, now(), 600_000, Some(&accepted()))?;
                     s.at_rest(&h.id, now())?;
                     s.writer_yielded(&h.id, Some(WriterEvidence::NotDeclared), now())?;
                     s.exported(&h.id, &self.bundle.digest, now())?;
@@ -1060,6 +1118,143 @@ mod tests {
         Rig::moved(core, &flag);
     }
 
+    /// A move begun with no acceptance report, or with another release's,
+    /// moves nothing: it aborts and the old engine keeps the conversation.
+    #[test]
+    fn a_move_with_no_acceptance_of_this_release_aborts() {
+        let word = daimon_engine_flag::acceptance::Accepted {
+            words: [("a-row".into(), "telegram:1".into())].into(),
+            ..accepted()
+        };
+        for (name, given) in [
+            ("none", None),
+            (
+                "other",
+                Some(daimon_engine_flag::acceptance::Accepted {
+                    commit: "another".into(),
+                    ..accepted()
+                }),
+            ),
+            // Valid when it began, and over since.
+            (
+                "over",
+                Some(daimon_engine_flag::acceptance::Accepted {
+                    until: now() - 1,
+                    ..accepted()
+                }),
+            ),
+            // Its word served another conversation's move meanwhile.
+            ("spent", Some(word.clone())),
+        ] {
+            let r = rig(&format!("unaccepted-{name}"));
+            let flag = r.flag();
+            let key = ConversationKey::new(KEY);
+            ok(ok(flag
+                .with(|s| s.begin_with(&key, Engine::New, now(), 600_000, given.as_ref()))
+                .ok_or("poisoned")));
+            let other = ConversationKey::new("100:9");
+            ok(ok(flag
+                .with(|s| s.assign_with(&other, Engine::New, now, Some(&word)))
+                .ok_or("poisoned")));
+            let mut core = r.core();
+            let held = r.run(&mut core, &flag);
+            assert!(
+                matches!(&held, Held::Aborted(why) if why.starts_with("not accepted")),
+                "{held:?}"
+            );
+            let owner = ok(ok(flag.with(|s| s.owner(&key)).ok_or("poisoned")));
+            assert_eq!(owner.engine, Engine::Old);
+            assert!(ok(ok(flag.with(|s| s.handover(&key)).ok_or("poisoned"))).is_none());
+        }
+    }
+
+    /// Not accepted, not imported, not verified: each ends the move, and says
+    /// so only once the abort is written.
+    #[test]
+    fn an_abort_that_is_not_written_is_an_error() {
+        for step in ["not accepted", "import refused", "verify failed"] {
+            let r = rig(&format!("unwritten-{}", step.replace(' ', "-")));
+            let flag = r.flag();
+            let key = ConversationKey::new(KEY);
+            if step == "not accepted" {
+                ok(ok(flag
+                    .with(|s| s.begin(&key, Engine::New, now(), 600_000))
+                    .ok_or("poisoned")));
+            } else {
+                r.positioned(&flag);
+            }
+            let db = ok(rusqlite::Connection::open(r.dir.join("flag.sqlite")));
+            ok(db.execute_batch(
+                "CREATE TRIGGER full BEFORE INSERT ON history WHEN NEW.event LIKE '%\"aborted\"%'
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            ));
+            // Read once for the import, never again for the verify.
+            let mut reads = 0;
+            let mut run = |core: &mut Core| {
+                incoming(
+                    core,
+                    &flag,
+                    &key,
+                    &mut |_| {
+                        reads += 1;
+                        if step == "verify failed" && reads == 1 {
+                            return Ok(r.bundle.clone());
+                        }
+                        Err("unreadable".into())
+                    },
+                    &mut || panic!("nothing to wait for"),
+                )
+            };
+            let mut core = r.core();
+            let said = run(&mut core).err().unwrap_or_default();
+            assert!(said.contains(step) && said.contains("disk full"), "{said}");
+            assert!(ok(ok(flag.with(|s| s.handover(&key)).ok_or("poisoned"))).is_some());
+            // The next start ends it.
+            ok(db.execute_batch("DROP TRIGGER full"));
+            assert!(matches!(ok(run(&mut core)), Held::Aborted(_)));
+            assert!(ok(ok(flag.with(|s| s.handover(&key)).ok_or("poisoned"))).is_none());
+        }
+    }
+
+    /// Another writer changed the handover before this one gave it up: what is
+    /// written there decides, not the reason it had.
+    #[test]
+    fn a_change_meanwhile_decides_instead_of_the_abort() {
+        for flipped in [false, true] {
+            let r = rig(&format!("meanwhile-{flipped}"));
+            let flag = r.flag();
+            let key = ConversationKey::new(KEY);
+            let id = r.positioned(&flag).id;
+            let held = ok(incoming(
+                &mut r.core(),
+                &flag,
+                &key,
+                &mut |_| {
+                    ok(ok(flag
+                        .with(|s| {
+                            if flipped {
+                                s.imported(&id, now())?;
+                                s.verified(&id, true, now())?;
+                                s.flip(&id, now).map(|_| ())
+                            } else {
+                                s.abort(&id, "human stop", now()).map(|_| ())
+                            }
+                        })
+                        .ok_or("poisoned")));
+                    Err("unreadable".into())
+                },
+                &mut || panic!("nothing to wait for"),
+            ));
+            match held {
+                Held::Serve => assert!(flipped),
+                Held::Aborted(why) => assert!(!flipped && !why.contains("unreadable"), "{why}"),
+            }
+            let owner = ok(ok(flag.with(|s| s.owner(&key)).ok_or("poisoned")));
+            assert_eq!(owner.engine == Engine::New, flipped);
+            assert!(ok(ok(flag.with(|s| s.handover(&key)).ok_or("poisoned"))).is_none());
+        }
+    }
+
     /// A held start that comes before the driver positioned the journal
     /// waits, serving nothing, then completes.
     #[test]
@@ -1068,7 +1263,7 @@ mod tests {
         let flag = r.flag();
         let key = ConversationKey::new(KEY);
         let h = ok(ok(flag
-            .with(|s| s.begin(&key, Engine::New, now(), 600_000))
+            .with(|s| s.begin_with(&key, Engine::New, now(), 600_000, Some(&accepted())))
             .ok_or("poisoned")));
         let mut core = r.core();
         let bundle = r.bundle.clone();
@@ -1125,7 +1320,7 @@ mod tests {
                         .with(|s| match *step {
                             "imported" => s.imported(&h.id, now()).map(|_| ()),
                             "verified" => s.verified(&h.id, true, now()).map(|_| ()),
-                            "flip" => s.flip(&h.id, now()).map(|_| ()),
+                            "flip" => s.flip(&h.id, now).map(|_| ()),
                             _ => s.release(&h.id, now()).map(|_| ()),
                         })
                         .ok_or("poisoned")));

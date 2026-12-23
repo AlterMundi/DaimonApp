@@ -27,6 +27,7 @@ import time
 import urllib.error
 import urllib.request
 
+from acceptance import gated
 from harness import WAIT_SCALE, FakeBot, binaries, child, run
 
 TEST_ENTRY, ADAPTER = binaries()
@@ -96,7 +97,7 @@ class Rig:
         self.tmp.cleanup()
 
     def flag(self, *args):
-        p = subprocess.run([str(BIN / 'daimon-engine-flag'), str(self.root / 'flag.sqlite'), *args],
+        p = subprocess.run(gated([BIN / 'daimon-engine-flag', self.root / 'flag.sqlite', *args]),
                            capture_output=True, text=True, timeout=20)
         assert p.returncode == 0, p.stdout + p.stderr
         return json.loads(p.stdout)
