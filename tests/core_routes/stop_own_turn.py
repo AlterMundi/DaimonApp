@@ -15,6 +15,7 @@ H6. A subagent that no interrupt reaches is ended with its worker.
 H7. A turn that begins while Codex is asked what it runs is not missed.
 H8. Work that wakes the harness at any moment of the minute after "Stopped" is
     found and ended: at once over, at work, or deaf to the interrupt.
+H9. A new worker under a Stop confirms it anew, and says nothing twice.
 
 usage: stop_own_turn.py <daimon-test-entry> <daimon-reference-adapter>
 (the other binaries are taken from beside them)
@@ -200,6 +201,22 @@ def wakes_later(route, how, after):
             assert len(x.texts(REPORT)) == 1, 'kept until the resume, and given once'
 
 
+def new_worker(route):
+    with Topic(route) as x:
+        x.say('Go')
+        wait('the answer', lambda: x.texts('Go'))
+        x.stopped()
+        told = x.told()
+        x.restart()
+        state = lambda: x.observe()['conversations'][0]['stop_state']  # noqa: E731
+        end = time.time() + 6
+        while time.time() < end:
+            assert state() in ('stopping', 'stopped'), state()
+            time.sleep(0.1)
+        assert state() == 'stopped' and x.told() == told, x.told()
+        x.goes_on()
+
+
 def at_any_moment():
     """Side by side: each waits for its own moment."""
     ones = [(r, how, round(random.uniform(4, 60), 2)) for r in (*CLAUDE, 'codex') for how in ('quick', 'at work', 'deaf')]
@@ -219,9 +236,10 @@ if __name__ == '__main__':
         ('H5 codex: no word is not stopped', lambda: says_nothing('codex')),
         *((f'H5 {r}: a state it does not say, {k}', lambda r=r, k=k, t=t: ends_with_its_worker(r, True, f'task_type={k}', t))
           for r in CLAUDE for k, t in (('local_agent', 'Not stopped yet: Claude is at work by itself'),
-                                       ('local_bash', 'This runs in its background and ends too: work (local_bash)'))),
+                                       ('local_bash', 'with it what runs in its background: work (local_bash)'))),
         *((f'H6 {r}: a deaf subagent', lambda r=r: ends_with_its_worker(r, False, 'task_type=local_agent,deaf=1', 'subagent'))
           for r in (*CLAUDE, 'codex')),
         ('H7 codex: a turn begins meanwhile', lambda: begins_between('codex')),
+        *((f'H9 {r}: a new worker', lambda r=r: new_worker(r)) for r in (*CLAUDE, 'codex')),
         ('H8 a wake at any moment after the Stop, on each route', at_any_moment),
     ])

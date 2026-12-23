@@ -27,6 +27,8 @@ pub struct Runs {
 
 #[derive(Default)]
 pub(super) struct Halt {
+    /// The Stop it is of, named in each answer.
+    order: u64,
     /// The last answer was that nothing works.
     rests: bool,
     /// The harness said something since it was looked at.
@@ -39,6 +41,15 @@ pub(super) struct Halt {
     /// Since when it works.
     since: Option<Instant>,
     stopped: Option<Instant>,
+}
+
+impl Halt {
+    pub fn new(order: u64) -> Self {
+        Self {
+            order,
+            ..Self::default()
+        }
+    }
 }
 
 impl<B: Backend> Driver<B> {
@@ -71,12 +82,14 @@ impl<B: Backend> Driver<B> {
             if h.rests && seen {
                 // It began and was over between two looks.
                 Kit::emit(&AdapterEvent::Halted {
+                    order: h.order,
                     runs: Some("the harness opened a turn by itself".into()),
                     background: now.background.clone(),
                 });
             }
             if !h.rests || seen {
                 Kit::emit(&AdapterEvent::Halted {
+                    order: h.order,
                     runs: None,
                     background: now.background,
                 });
@@ -94,6 +107,7 @@ impl<B: Backend> Driver<B> {
         if h.told.as_ref() != Some(&why) {
             h.told = Some(why.clone());
             Kit::emit(&AdapterEvent::Halted {
+                order: h.order,
                 runs: Some(why),
                 background: now.background,
             });

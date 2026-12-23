@@ -466,6 +466,12 @@
               "const": "halted",
               "type": "string"
             },
+            "order": {
+              "description": "The Stop it answers: one of an earlier Stop says nothing of the\none that holds now.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "runs": {
               "description": "What still runs, in words for a person.",
               "type": [
@@ -475,7 +481,8 @@
             }
           },
           "required": [
-            "event"
+            "event",
+            "order"
           ],
           "type": "object"
         },
@@ -2358,10 +2365,17 @@
             "op": {
               "const": "halt",
               "type": "string"
+            },
+            "order": {
+              "description": "The Stop this is of. Each Stop has another number for as long as\nthe worker lives, and the same one lets go of it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
             }
           },
           "required": [
             "op",
+            "order",
             "on"
           ],
           "type": "object"

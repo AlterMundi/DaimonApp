@@ -688,6 +688,7 @@ impl Core {
                     by: by.clone(),
                     at: core.now,
                     confirmed_at: None,
+                    said: false,
                     paused_goal: None,
                 });
                 core.put_conversation(conv.clone());
@@ -719,13 +720,8 @@ impl Core {
                 core.request_interrupt(&t, InterruptReason::Human);
             }
             // "Stopped" is said only once the stop is confirmed (pump).
-            let unconfirmed = core
-                .state
-                .conversations
-                .get(conversation)
-                .and_then(|c| c.stop.as_ref())
-                .is_some_and(|s| s.confirmed_at.is_none());
-            if unconfirmed && core.may_run(conversation) {
+            if core.may_run(conversation) {
+                core.say_stopped_again(conversation);
                 core.notice_home(
                     conversation,
                     Vec::new(),
@@ -738,8 +734,8 @@ impl Core {
 
     /// Refuses what would go on beside something that was stopped and may run.
     fn still_stopping(&self, conv: &Conversation) -> Result<(), CoreError> {
-        let unconfirmed = conv.stop.as_ref().is_some_and(|s| s.confirmed_at.is_none());
-        if unconfirmed && self.may_run(&conv.id) {
+        // Also one that was confirmed: what may run now came after that.
+        if conv.stop.is_some() && self.may_run(&conv.id) {
             let why = self.waits_for(&conv.id);
             return Err(CoreError::StillStopping(conv.id.clone(), why));
         }
@@ -820,6 +816,7 @@ impl Core {
                 let text =
                     format!("Not resumed: {why}. I tell you when it has stopped; resume it then.");
                 if core.notice_home(&id, Vec::new(), text) {
+                    core.say_stopped_again(&id);
                     Ok(())
                 } else {
                     Err(CoreError::StillStopping(id, why))

@@ -280,7 +280,8 @@ impl Core {
     }
 
     /// A requested stop is confirmed once nothing of the conversation can
-    /// still run. Only then is the human told it stopped.
+    /// still run. Only then is the human told it stopped. It holds only while
+    /// that does: with a new worker, or work seen, it is to be confirmed anew.
     fn confirm_stop(&mut self, id: &ConversationId) {
         let Some(mut conv) = self.state.conversations.get(id).cloned() else {
             return;
@@ -288,15 +289,21 @@ impl Core {
         let Some(stop) = conv.stop.as_mut() else {
             return;
         };
-        if stop.confirmed_at.is_some() || self.may_run(id) {
+        let rests = !self.may_run(id);
+        if stop.confirmed_at.is_some() == rests {
             return;
         }
-        stop.confirmed_at = Some(self.now);
+        let again = stop.said;
+        stop.said |= !rests;
+        stop.confirmed_at = rests.then_some(self.now);
         self.put_conversation(conv);
         self.emit(EventKind::StopChanged {
             conversation: id.clone(),
             stopped: true,
         });
+        if !rests || again && !self.found.contains_key(id) {
+            return; // Nothing the human does not know.
+        }
         let text = self.stopped_text(id);
         self.notice_home(id, Vec::new(), text);
     }
