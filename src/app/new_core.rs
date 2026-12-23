@@ -168,7 +168,8 @@ pub(super) fn web_return(entry: SessionKey, input: &str) -> Value {
     json!({"surface": "web", "conversation": format!("{}:{}", entry.chat_id, entry.thread_id), "message": input})
 }
 
-/// The files and the selected picture an app original brings, staged beside
+/// The files and the selected pictures an app original brings, in their
+/// order and each with the point the person marked on it, staged beside
 /// the flag store as the journal item's own files: the new core takes the
 /// bytes, never a reference into this Gateway's store (SabioAstra r4
 /// #1797-3).
@@ -179,6 +180,11 @@ pub(super) fn staged_files(
 ) -> Result<Vec<Value>> {
     let db = &app.shared.config.db_path;
     let mut staged = Vec::new();
+    let images = visual.map_or(&[][..], crate::visual::VisualSelection::images);
+    let mut marked = images.iter().map(|image| {
+        let point = image.point.as_ref()?;
+        Some(json!({"x": point.x, "y": point.y, "width": image.width, "height": image.height}))
+    });
     for local in crate::visual::attachments(db, visual)?
         .into_iter()
         .chain(crate::files::attachments(db, files)?)
@@ -186,12 +192,17 @@ pub(super) fn staged_files(
         let bytes = std::fs::read(&local.path)
             .with_context(|| format!("The file {} cannot be read", local.file_name))?;
         let sha256 = app.shared.engine_flag.stage_file(&bytes)?;
-        staged.push(json!({
+        let mut file = json!({
             "name": local.file_name,
             "media_type": local.mime_type.unwrap_or_else(|| "application/octet-stream".into()),
             "sha256": sha256,
             "bytes": bytes.len(),
-        }));
+        });
+        // The pictures come first, one for each selected image.
+        if let Some(point) = marked.next().flatten() {
+            file["point"] = point;
+        }
+        staged.push(file);
     }
     Ok(staged)
 }

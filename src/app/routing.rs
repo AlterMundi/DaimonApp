@@ -2536,6 +2536,15 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         if source.channel == "conversation" && source.origin.message_id.is_none() {
             let entry = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
             let dedup = format!("instruction:{}", i.id);
+            // Its files go with it, as with a message to the general.
+            let files = super::new_core::staged_files(
+                app,
+                &app.shared.store.interaction_files(&i.id, i.human_id)?,
+                app.shared
+                    .store
+                    .interaction_visual(&i.id, i.human_id)?
+                    .as_ref(),
+            )?;
             let route = app.shared.engine_flag.admit(
                 i.target,
                 crate::engine_flag::EntryPoint::SessionRequest,
@@ -2544,6 +2553,7 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
                 || {
                     serde_json::json!({
                         "instruction": i.id, "dedup": dedup, "text": i.text, "author": human,
+                        "files": files,
                         "return": super::new_core::web_return(entry, &source.event_id),
                     })
                 },

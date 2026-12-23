@@ -1187,6 +1187,12 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/kit_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" kit_checks
+      # Here and not with the journeys of `core`, which is at its time limit.
+      - name: What a topic that moves uses, on the production entry with each harness's adapter
+        if: matrix.part == 'soak'
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/topic_rows.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" topic_rows
       - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
         if: matrix.part == 'soak'
         run: cd tests/core_routes && python3 -B soak_evaluator_test.py
@@ -1197,7 +1203,6 @@ jobs:
         if: matrix.part == 'soak'
         run: python3 -B tests/core_routes/soak.py target/debug --smoke --report m3-soak-smoke.json
       - name: Keep the cases that passed, for the v1 acceptance check (#1638)
-        if: matrix.part != 'soak'
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: v1-ran-core-routes-${{ matrix.part }}

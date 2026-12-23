@@ -1054,13 +1054,21 @@ const MAX_WEB_FILE: u64 = 20 * 1024 * 1024;
 
 /// The files an app original brings (`SabioAstra` r4 #1797-3): staged by the
 /// Gateway beside the flag store, kept here under their digest, as a
-/// Telegram file is. A file that cannot be taken is said in the text, never
-/// silently dropped.
+/// Telegram file is. The text says which point the person marked on a
+/// picture, and which file could not be taken: never silently dropped.
 fn web_files(config: &Config, p: &Value) -> (Vec<daimon_core::model::Attachment>, Vec<String>) {
     let mut kept = Vec::new();
-    let mut lost = Vec::new();
+    let mut said = Vec::new();
     for f in p["files"].as_array().into_iter().flatten() {
         let name = f["name"].as_str().unwrap_or("file").to_owned();
+        let at = |field: &str| f["point"][field].as_u64();
+        if let (Some(x), Some(y), Some(width), Some(height)) =
+            (at("x"), at("y"), at("width"), at("height"))
+        {
+            said.push(format!(
+                "[The person marked a point on {name}: x={x}, y={y} of its {width} by {height} pixels, from the top-left corner. A mark drawn in the picture itself is part of the picture.]"
+            ));
+        }
         let taken = f["sha256"]
             .as_str()
             .ok_or_else(|| "it has no digest".to_owned())
@@ -1083,12 +1091,22 @@ fn web_files(config: &Config, p: &Value) -> (Vec<daimon_core::model::Attachment>
             });
         match taken {
             Ok(file) => kept.push(file),
-            Err(why) => lost.push(format!(
+            Err(why) => said.push(format!(
                 "[A file came with this message and was not read: {name}: {why}.]"
             )),
         }
     }
-    (kept, lost)
+    (kept, said)
+}
+
+/// The text of an app message with what is said of its files before it.
+fn with_files(said: &[String], text: &str) -> String {
+    let text = if said.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{}\n{text}", said.join("\n"))
+    };
+    text.trim_end().to_owned()
 }
 
 /// A DaimonApp submission, text or voice transcript, with its files,
@@ -1109,13 +1127,8 @@ fn web(config: &Config, p: &Value) -> Item {
             }
         }
     }
-    let (files, lost) = web_files(config, p);
-    let text = if lost.is_empty() {
-        text.to_owned()
-    } else {
-        format!("{}\n{text}", lost.join("\n"))
-    };
-    let text = text.trim_end().to_owned();
+    let (files, said) = web_files(config, p);
+    let text = with_files(&said, text);
     if text.trim().is_empty() && files.is_empty() {
         return Item::Refused("a web submission with no text".into());
     }
@@ -1205,7 +1218,8 @@ pub(crate) const HARVEST: &str = "harvest";
 /// `dedup` (the key of an attention return whose payload names none).
 fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item {
     let text = p["text"].as_str().unwrap_or_default();
-    if text.trim().is_empty() {
+    let no_files = p["files"].as_array().is_none_or(Vec::is_empty);
+    if text.trim().is_empty() && no_files {
         return Item::Refused("a return with no text".into());
     }
     if p["heartbeat"].is_object() {
@@ -1267,15 +1281,23 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
                 // A command typed with this Topic selected is the command,
                 // as with none selected, never words for the model.
                 if let Some(item) = typed_command(text)
+                    .filter(|_| no_files)
                     .and_then(|(name, args)| app_command(config, p, &name, args, None))
                 {
                     return item;
                 }
                 let (author, evidence) = app_author(config, p);
-                Item::Original(Box::new(evidenced(
-                    incoming(config, author, Surface::Web, text, address, dedup),
+                let (files, said) = web_files(config, p);
+                let text = with_files(&said, text);
+                let mut incoming = evidenced(
+                    incoming(config, author, Surface::Web, &text, address, dedup),
                     evidence,
-                )))
+                );
+                if !files.is_empty() {
+                    incoming.kind = InputKind::File;
+                }
+                incoming.attachments = files;
+                Item::Original(Box::new(incoming))
             }
             None => Item::Refused(format!("a routed instruction {dedup} with no return")),
         },
