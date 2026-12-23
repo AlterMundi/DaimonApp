@@ -130,6 +130,10 @@ impl Point {
 /// The ids the app has rows of, of this conversation.
 pub(crate) type Told = Result<BTreeSet<String>, String>;
 
+/// The entry is stopping: the core answers nothing more.
+#[derive(Debug)]
+pub(crate) struct Stopping;
+
 /// How the stream stands.
 #[derive(Debug)]
 struct Standing {
@@ -182,20 +186,19 @@ impl Switch {
     }
 
     /// The point to write from, once it is kept and the app's side agrees.
-    /// `told` reads the ids the app has of this conversation. `None` for
-    /// the outer: the entry is stopping.
+    /// `told` reads the ids the app has of this conversation.
     pub(crate) fn ready(
         self: &Arc<Self>,
         handle: &HostHandle,
         told: impl FnOnce() -> Told,
-    ) -> Option<Option<Arc<Point>>> {
+    ) -> Result<Option<Arc<Point>>, Stopping> {
         let point = {
             let now = self.standing();
             let Some(point) = now.point.clone() else {
-                return Some(None);
+                return Ok(None);
             };
             if now.saved && point.confirmed {
-                return Some(Some(point));
+                return Ok(Some(point));
             }
             point
         };
@@ -207,7 +210,7 @@ impl Switch {
             told()
         };
         let switch = self.clone();
-        call(handle, move |core, now| switch.settle(core, now, told))
+        call(handle, move |core, now| switch.settle(core, now, told)).ok_or(Stopping)
     }
 
     pub(crate) fn settle(&self, core: &mut Core, at: Timestamp, told: Told) -> Option<Arc<Point>> {

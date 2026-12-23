@@ -578,7 +578,7 @@ pub(crate) fn run(
     let human = writer.human.to_string();
     let mut from = None;
     loop {
-        let Some(point) = switch.ready(handle, || writer.told()) else {
+        let Ok(point) = switch.ready(handle, || writer.told()) else {
             return;
         };
         if point != from {

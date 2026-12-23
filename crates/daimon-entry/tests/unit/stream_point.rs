@@ -31,11 +31,18 @@ fn why(switch: &Switch) -> String {
     health["writes_nothing"].to_string()
 }
 
-fn observed(deliveries: &[Delivery], originals: &[Value]) -> Observation {
-    ok(serde_json::from_value(json!({
-        "conversations": [], "originals": originals, "turns": [], "deliveries": deliveries,
-        "consultations": [], "goals": [], "holds": [], "topics": [], "reserved_attachment_bytes": 0,
-    })))
+fn observed(deliveries: &[Delivery]) -> Observation {
+    Observation {
+        conversations: Vec::new(),
+        originals: Vec::new(),
+        turns: Vec::new(),
+        deliveries: deliveries.to_vec(),
+        consultations: Vec::new(),
+        goals: Vec::new(),
+        holds: Vec::new(),
+        topics: Vec::new(),
+        reserved_attachment_bytes: 0,
+    }
 }
 
 fn part(n: u64, turn: u64, original: u64, state: DeliveryState) -> Delivery {
@@ -87,10 +94,7 @@ fn what_was_open_is_told_with_its_whole_answer() {
     let old = part(3, 2, 1, published());
     let sent = part(6, 5, 4, published());
     let waits = part(7, 5, 4, DeliveryState::Pending);
-    let point = Point::after(
-        7,
-        &observed(&[old.clone(), sent.clone(), waits.clone()], &[]),
-    );
+    let point = Point::after(7, &observed(&[old.clone(), sent.clone(), waits.clone()]));
     assert_eq!(
         (point.first, &point.open),
         (8, &ids(&[&sent.id.0, &waits.id.0]))
@@ -103,10 +107,7 @@ fn what_was_open_is_told_with_its_whole_answer() {
     };
     let next = part(10, 9, 8, published());
     let told = [sent.id.0.clone(), settled.id.0.clone(), next.id.0.clone()];
-    assert_eq!(
-        kept(&point, observed(&[old, sent, settled, next], &[])),
-        told
-    );
+    assert_eq!(kept(&point, observed(&[old, sent, settled, next])), told);
 }
 
 /// The first start decides, by the core's sequence: a later start reads it,

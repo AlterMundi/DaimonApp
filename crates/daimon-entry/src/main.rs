@@ -1039,7 +1039,7 @@ fn run(config: Config) -> Result<(), String> {
     let listener = TcpListener::bind(&config.status).map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     {
-        let handle = handle.clone();
+        let (handle, config) = (handle.clone(), config.clone());
         let home = config.conversation.id.clone();
         let role = config.role.clone();
         let switching = switch::Switching {
