@@ -604,10 +604,16 @@ def uncertain_part():
         code, out = operator(x, 'deliveries', '--resolve', lost['id'], '--revision', revision,
                              '--as', 'arrived', '--reason', 'seen in the topic')
         assert code == 0, out
-        events = g.until('its question answered', done(1))
+
+        def both(events):
+            return len([e for e in events if e['kind'] == 'reply' and e['doc'].get('parts') == 2]) == 2
+        events = g.until('both parts', both)
         assert said(events) == ['Dos partes'], kinds(events)
-        assert len([e for e in events if e['kind'] == 'reply' and e['doc'].get('parts') == 2]) == 2, kinds(events)
-        assert user(g.thread(events), 'Dos partes')['receipt'] == 'done', g.thread(events)
+        order = [e['kind'] for e in events if e['kind'] in ('original', 'reply')]
+        assert order == ['original', 'reply', 'reply'], kinds(events)
+        x.restart()
+        time.sleep(3)
+        assert g.mine() == events, kinds(g.mine())
 
 
 def point_not_written():
