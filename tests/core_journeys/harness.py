@@ -113,6 +113,7 @@ class FakeBot:
         self.drop_when = None     # predicate: publish, then close without answering
         self.hold_when = None     # predicate: publish, then wait for release before closing
         self.release = threading.Event()
+        self.hold_reaction_when = None  # predicate: take one reaction, and answer it only after release
         self.files = {}           # what a human attached, by file id
         self.looked_up = []       # every getFile, by file id
         self.downloads = []
@@ -235,6 +236,11 @@ class FakeBot:
                 if method == 'setMessageReaction':
                     with bot.lock:
                         bot.reactions.append(dict(body, t=time.monotonic()))
+                        hold = bool(bot.hold_reaction_when and bot.hold_reaction_when(body))
+                        if hold:
+                            bot.hold_reaction_when = None
+                    if hold:
+                        bot.release.wait(30)
                     return self.reply({'ok': True, 'result': True})
                 if method == 'sendChatAction':
                     with bot.lock:

@@ -1217,11 +1217,10 @@ impl ChatPace {
     }
 
     /// Takes a write for `chat` now if its lane may; false leaves it queued.
-    fn take(&mut self, chat: &str, lane: Lane) -> bool {
+    fn take(&mut self, chat: &str, lane: Lane, now: std::time::Instant) -> bool {
         if self.pacing_ms == 0 {
             return true;
         }
-        let now = std::time::Instant::now();
         let capacity = self.capacity;
         let entry = self
             .chats
@@ -1346,7 +1345,7 @@ fn telegram_send(
                 .next()
                 .unwrap_or("0")
                 .to_string();
-            if !pace.take(&chat_of, Lane::Reply) {
+            if !pace.take(&chat_of, Lane::Reply, std::time::Instant::now()) {
                 held = true;
                 continue;
             }
@@ -1453,7 +1452,7 @@ fn telegram_send(
                 break;
             }
             let chat_of = chat_thread.split(':').next().unwrap_or("0").to_string();
-            if !pace.take(&chat_of, Lane::Draft) {
+            if !pace.take(&chat_of, Lane::Draft, std::time::Instant::now()) {
                 held = true;
                 continue;
             }
@@ -1597,5 +1596,26 @@ fn matrix_check(handle: &HostHandle, base: &str) {
         }
         // A silent or slow host changes nothing: the last verified binding stands.
         std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// J17: a draft takes one write of its chat, refused or not, and the
+    /// reply gets the next: it waits what is left of the interval, no more.
+    #[test]
+    fn a_reply_waits_one_interval_after_a_draft() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut pace = ChatPace::new(1_000, 1);
+        assert!(pace.take("a", Lane::Draft, at(0)));
+        assert!(!pace.take("a", Lane::Reply, at(400)));
+        assert_eq!(pace.next_try(), Duration::from_millis(600));
+        assert!(pace.take("b", Lane::Reply, at(400)), "another chat");
+        assert!(!pace.take("a", Lane::Reply, at(999)));
+        assert!(pace.take("a", Lane::Reply, at(1_000)));
+        assert!(!pace.take("a", Lane::Draft, at(1_999)));
     }
 }
