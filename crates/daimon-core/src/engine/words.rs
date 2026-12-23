@@ -9,8 +9,8 @@ use super::turns::{authorized, surface_texts};
 use crate::contract::SteerAck;
 use crate::ids::{AttemptId, OriginalId, SessionId, TurnId};
 use crate::model::{
-    AttemptState, Audience, Delivery, DeliveryKind, Original, Phase, ResultPart, ReturnAddress,
-    Surface, Turn, TurnState,
+    AttemptState, AttemptVia, Audience, Delivery, DeliveryKind, Original, Phase, ProgressText,
+    ResultPart, ReturnAddress, Surface, Turn, TurnState,
 };
 
 /// The notice for a correction the turn's answer was written before.
@@ -261,6 +261,17 @@ impl Core {
             if let Some(o) = first.and_then(|o| self.state.originals.get(o)) {
                 to.message.clone_from(&o.return_address.message);
             }
+            // What answers a message sent during the turn is a message of its
+            // own; any other text stands in the turn's progress message
+            // (#1931).
+            let steered = |o: &OriginalId| {
+                self.state
+                    .attempts
+                    .values()
+                    .any(|a| &a.turn == tid && &a.original == o && a.via == AttemptVia::Steer)
+            };
+            let progress = (to.surface == Surface::Telegram && !first.is_some_and(steered))
+                .then_some(ProgressText::Stands);
             let texts = surface_texts(to.surface, &text);
             if texts.iter().all(|t| t.trim().is_empty()) {
                 continue;
@@ -279,6 +290,7 @@ impl Core {
                 );
                 if let Some(mut d) = self.state.deliveries.get(&id).cloned() {
                     d.said = Some(number);
+                    d.progress.clone_from(&progress);
                     self.put_delivery(d);
                 }
             }

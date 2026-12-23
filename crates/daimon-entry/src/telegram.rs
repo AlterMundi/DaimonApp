@@ -25,6 +25,13 @@
 //! and never a text over the limit. A file of an answer (#1555) is a delivery
 //! of its own after the text, with the same receipts; the core keeps its bytes.
 //!
+//! The texts a turn completes while it runs stand in one silent message,
+//! each added to it by an edit (#1931, `daimon_core::engine::progress`); the
+//! answer is a new message, and is taken out of the progress one if it was
+//! already there. An edit is idempotent, so it is made again when nobody
+//! knows whether it arrived. Where the relay or Telegram takes no edit, each
+//! text is a message of its own.
+//!
 //! One loop owns the bot's writes for this chat (F15, J13). Replies go first:
 //! a reaction or "typing" is written only in a pass that leaves no reply
 //! owed, only on a chat idle for two pacing intervals (every write, reply or
@@ -39,9 +46,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::time::{Duration, Instant};
 
+use daimon_core::engine::progress::ProgressRemoval;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{DeliveryId, OriginalId, Timestamp, TopicCreationId};
-use daimon_core::model::{Delivery, Surface, TopicCreation, TopicCreationState, TurnFile};
+use daimon_core::model::{
+    Delivery, ReturnAddress, Surface, TopicCreation, TopicCreationState, TurnFile,
+};
 use daimon_core::observe::{ReceiptStage, SurfaceReceipt};
 use daimon_core::report::{PendingReports, Report};
 use daimon_core::{Core, CoreError};
@@ -56,6 +66,9 @@ const TEXT_WAIT: Duration = Duration::from_secs(10);
 const FILE_WAIT: Duration = Duration::from_secs(150);
 /// How long a reaction or a chat action may take.
 const PROJECTION_WAIT: Duration = Duration::from_secs(5);
+/// How often an edit with no answer that tells is made again before its text
+/// goes out as a message of its own.
+const EDIT_TRIES: u8 = 5;
 /// The largest picture Telegram takes as a photo; a larger one is a document.
 const MAX_PHOTO: u64 = 10_000_000;
 /// Telegram shows "typing" for five seconds; the old engine renews it every
@@ -213,6 +226,18 @@ pub(crate) enum Known {
     Unsent(DeliveryId),
     /// Perhaps published: never written again by itself.
     Unacknowledged(DeliveryId),
+    /// These texts stand in this progress message (#1931).
+    Progress(Vec<DeliveryId>, Option<String>),
+    /// They do not yet: owed again.
+    ProgressUnsent(Vec<DeliveryId>),
+    /// Perhaps in a new message: never written again by itself.
+    ProgressUnacknowledged(Vec<DeliveryId>),
+    /// The message they were to be added to is gone.
+    ProgressGone(Vec<DeliveryId>, String),
+    /// Their message takes no edit: owed as messages of their own.
+    ProgressApart(Vec<DeliveryId>),
+    /// Taken out of the progress message.
+    ProgressRemoved(Vec<DeliveryId>),
     /// The topic exists, with this thread.
     TopicPosted(TopicCreationId, String),
     /// Proven not created: asked again, or withdrawn after a Stop.
@@ -235,6 +260,12 @@ impl Report for Known {
             Self::Published(id, _) => format!("published {}", id.0),
             Self::Unsent(id) => format!("unsent {}", id.0),
             Self::Unacknowledged(id) => format!("unacknowledged {}", id.0),
+            Self::Progress(ids, _) => format!("progress {}", names(ids)),
+            Self::ProgressUnsent(ids) => format!("progress unsent {}", names(ids)),
+            Self::ProgressUnacknowledged(ids) => format!("progress unacknowledged {}", names(ids)),
+            Self::ProgressGone(ids, _) => format!("progress gone {}", names(ids)),
+            Self::ProgressApart(ids) => format!("progress apart {}", names(ids)),
+            Self::ProgressRemoved(ids) => format!("progress removed {}", names(ids)),
             Self::TopicPosted(id, _) => format!("topic posted {}", id.0),
             Self::TopicUnsent(id) => format!("topic unsent {}", id.0),
             Self::TopicFailed(id, _) => format!("topic failed {}", id.0),
@@ -250,6 +281,12 @@ impl Report for Known {
             Self::Published(id, message) => core.delivery_published(now, &id, message),
             Self::Unsent(id) => core.delivery_unsent(now, &id),
             Self::Unacknowledged(id) => core.delivery_unacknowledged(now, &id),
+            Self::Progress(ids, message) => core.progress_published(now, &ids, message),
+            Self::ProgressUnsent(ids) => core.progress_unsent(now, &ids),
+            Self::ProgressUnacknowledged(ids) => core.progress_unacknowledged(now, &ids),
+            Self::ProgressGone(ids, message) => core.progress_gone(now, &ids, &message),
+            Self::ProgressApart(ids) => core.progress_apart(now, &ids),
+            Self::ProgressRemoved(ids) => core.progress_removed(now, &ids),
             Self::TopicPosted(id, thread) => core.topic_posted(now, &id, thread),
             Self::TopicUnsent(id) => core.topic_unsent(now, &id),
             Self::TopicFailed(id, reason) => core.topic_failed(now, &id, reason),
@@ -259,6 +296,11 @@ impl Report for Known {
             Self::Shown(id, stage) => core.surface_receipt_shown(now, &id, stage),
         }
     }
+}
+
+fn names(ids: &[DeliveryId]) -> String {
+    let ids: Vec<&str> = ids.iter().map(|id| id.0.as_str()).collect();
+    ids.join(" ")
 }
 
 /// The operation of a final reaction's record.
@@ -290,6 +332,8 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
     };
     // Pictures, videos and sounds refused as such, owed again as documents.
     let mut as_document: BTreeSet<DeliveryId> = BTreeSet::new();
+    // Edits of a progress message with no answer, in a row.
+    let mut edits = 0;
     let mut reports: PendingReports<Known> = PendingReports::new();
     let mut seen = wake.seen();
     loop {
@@ -303,14 +347,40 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             }
             None => return,
         }
-        let pending =
-            call(handle, |core, _| core.pending_deliveries(Surface::Telegram)).unwrap_or_default();
+        // A text that may still prove to be the answer waits for that.
+        let (newest, pending): (Vec<_>, Vec<_>) = call(handle, |core, now| {
+            (core.pending_deliveries(Surface::Telegram).into_iter())
+                .partition(|d| core.may_be_last(d, now))
+        })
+        .unwrap_or_default();
         let mut held = false;
+        let mut together: BTreeSet<DeliveryId> = BTreeSet::new();
         let replies_owed = !pending.is_empty();
         for d in pending {
+            if together.contains(&d.id) {
+                continue;
+            }
             if account.held().is_some() || !pace.reply() || !account.write(false) {
                 held = true;
                 break;
+            }
+            if d.progress.is_some() {
+                match progress(
+                    handle,
+                    config,
+                    &d.id,
+                    &mut edits,
+                    &mut account,
+                    &mut reports,
+                ) {
+                    Some(Ok(ids)) => together.extend(ids),
+                    Some(Err(())) => {
+                        held = true;
+                        break;
+                    }
+                    None => return,
+                }
+                continue;
             }
             // The POST is made only once `sending` is durable: a write that
             // reached Telegram is never repeated after a restart.
@@ -408,6 +478,30 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 }
             }
         }
+        // Answers that also stand in a progress message, out of it.
+        if !replies_owed && !held {
+            let removals = call(handle, |core, _| core.progress_removals(Surface::Telegram))
+                .unwrap_or_default();
+            for r in removals {
+                if account.held().is_some() || !may_project(&mut pace, &mut account) {
+                    held = true;
+                    break;
+                }
+                if !take_out(config, &r, &mut account) {
+                    held = true;
+                    break;
+                }
+                reports.hold(Known::ProgressRemoved(r.deliveries));
+                match record(handle, &mut reports) {
+                    Some(true) => {}
+                    Some(false) => {
+                        held = true;
+                        break;
+                    }
+                    None => return,
+                }
+            }
+        }
         // What the person sees of their own messages: never while a reply or
         // a topic is owed, never in a rate limit.
         if !replies_owed && !held {
@@ -424,7 +518,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 );
             }
         }
-        let timeout = if held {
+        let timeout = if held || !newest.is_empty() {
             Duration::from_millis(100)
         } else if shown.typing.is_some() {
             TYPING_EVERY
@@ -434,6 +528,178 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             Duration::from_secs(1)
         };
         seen = wake.wait(seen, timeout);
+    }
+}
+
+/// The answer to an edit, or to a deletion, of a progress message.
+enum Edited {
+    /// It holds the text (or it did already).
+    Done,
+    /// There is no such message.
+    Gone,
+    /// Not now: a rate limit, or no connection.
+    Later,
+    /// No answer that tells.
+    Unknown,
+    /// Refused for good.
+    Refused(u16),
+}
+
+fn edited(sent: &Sent) -> Edited {
+    match sent {
+        Sent::Answered { status: 200, .. } => Edited::Done,
+        Sent::Answered { status: 429, .. } | Sent::Refused => Edited::Later,
+        Sent::Answered { status, body } if (400..500).contains(status) => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let why = v["description"].as_str().unwrap_or("").to_lowercase();
+            if why.contains("message is not modified") {
+                Edited::Done
+            } else if why.contains("message to edit not found")
+                || why.contains("message to delete not found")
+            {
+                Edited::Gone
+            } else {
+                Edited::Refused(*status)
+            }
+        }
+        _ => Edited::Unknown,
+    }
+}
+
+/// Where a progress message is, to edit or to delete it.
+fn standing(to: &ReturnAddress, message: &str) -> Value {
+    json!({
+        "chat_id": to.conversation.split_once(':').map_or("0", |(c, _)| c).parse::<i64>().unwrap_or(0),
+        "message_id": message.parse::<i64>().unwrap_or(0),
+    })
+}
+
+/// Adds this text, and those due after it, to the turn's progress message
+/// (#1931): silently, for the answer is what notifies. Which texts it wrote,
+/// an error when the caller must wait, `None` when the core is gone.
+fn progress(
+    handle: &HostHandle,
+    config: &Config,
+    id: &DeliveryId,
+    tries: &mut u8,
+    account: &mut Account,
+    reports: &mut PendingReports<Known>,
+) -> Option<Result<Vec<DeliveryId>, ()>> {
+    let id = id.clone();
+    let write = call(handle, move |core, now| {
+        let write = core.progress_write(&id, now)?;
+        Some(
+            core.progress_sending(now, &write.deliveries, write.message.is_some())
+                .map(|()| write),
+        )
+    })?;
+    let write = match write {
+        Some(Ok(write)) => write,
+        // Changed since it was read.
+        None => return Some(Ok(Vec::new())),
+        Some(Err(e)) => {
+            eprintln!("daimon-entry: a progress text not marked sending: {e}");
+            return Some(Err(()));
+        }
+    };
+    let ids = write.deliveries;
+    let mut body = write
+        .message
+        .as_ref()
+        .map_or_else(|| place(&write.to), |m| standing(&write.to, m));
+    body["text"] = json!(write.text);
+    let method = if write.message.is_some() {
+        "editMessageText"
+    } else {
+        body["disable_notification"] = json!(true);
+        "sendMessage"
+    };
+    let bytes = body.to_string();
+    let sent = post(
+        config,
+        method,
+        "application/json",
+        bytes.as_bytes(),
+        TEXT_WAIT,
+    );
+    limit(account, &sent);
+    let known = if let Some(message) = write.message {
+        let answer = edited(&sent);
+        *tries = if matches!(answer, Edited::Unknown) {
+            *tries + 1
+        } else {
+            0
+        };
+        match answer {
+            Edited::Done => Known::Progress(ids.clone(), Some(message)),
+            Edited::Gone => Known::ProgressGone(ids.clone(), message),
+            // Made again it changes nothing, so it may be; not for ever.
+            Edited::Later => Known::ProgressUnsent(ids.clone()),
+            Edited::Unknown if *tries < EDIT_TRIES => Known::ProgressUnsent(ids.clone()),
+            Edited::Unknown => {
+                *tries = 0;
+                Known::ProgressApart(ids.clone())
+            }
+            Edited::Refused(status) => {
+                eprintln!("daimon-entry: progress message {message} not edited ({status})");
+                Known::ProgressApart(ids.clone())
+            }
+        }
+    } else {
+        match sent {
+            Sent::Answered { status: 200, body } => {
+                let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let message = v["result"]["message_id"].as_i64().map(|m| m.to_string());
+                Known::Progress(ids.clone(), message)
+            }
+            Sent::Refused | Sent::Answered { status: 429, .. } => {
+                Known::ProgressUnsent(ids.clone())
+            }
+            _ => Known::ProgressUnacknowledged(ids.clone()),
+        }
+    };
+    let settled = matches!(
+        known,
+        Known::Progress(..) | Known::ProgressUnacknowledged(_)
+    );
+    reports.hold(known);
+    let recorded = record(handle, reports)?;
+    Some(if settled && recorded {
+        Ok(ids)
+    } else {
+        Err(())
+    })
+}
+
+/// Takes the answer out of a progress message. False when it is to be tried
+/// again; a message that cannot be changed any more is left as it is.
+fn take_out(config: &Config, r: &ProgressRemoval, account: &mut Account) -> bool {
+    let mut body = standing(&r.to, &r.message);
+    let method = if let Some(text) = &r.text {
+        body["text"] = json!(text);
+        "editMessageText"
+    } else {
+        "deleteMessage"
+    };
+    let bytes = body.to_string();
+    let sent = post(
+        config,
+        method,
+        "application/json",
+        bytes.as_bytes(),
+        PROJECTION_WAIT,
+    );
+    limit(account, &sent);
+    match edited(&sent) {
+        Edited::Done | Edited::Gone => true,
+        Edited::Later | Edited::Unknown => false,
+        Edited::Refused(status) => {
+            eprintln!(
+                "daimon-entry: the answer stays in progress message {} ({status})",
+                r.message
+            );
+            true
+        }
     }
 }
 
@@ -719,7 +985,10 @@ fn post(config: &Config, method: &str, kind: &str, body: &[u8], wait: Duration) 
 
 /// Where a delivery goes, as the Bot API names it.
 fn address(d: &Delivery) -> Value {
-    let to = &d.destination;
+    place(&d.destination)
+}
+
+fn place(to: &ReturnAddress) -> Value {
     let (chat, thread) = to.conversation.split_once(':').unwrap_or(("0", "0"));
     let mut body = json!({
         "chat_id": chat.parse::<i64>().unwrap_or(0),
