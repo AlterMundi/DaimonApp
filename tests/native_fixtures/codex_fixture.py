@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, working
+from directives import Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, usage, working
 
 
 HOOK_KEY, HOOK_HASH = '/<session-flags>/config.toml:pre_tool_use:0:0', 'sha256:fixture'
@@ -562,6 +562,13 @@ class AppServer:
                 return self.finish(turn, 'failed', err)
         self.item(turn, {'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': text}]})
         soak_mark(self.state, d, 'committed')
+        if limits := [{'usedPercent': used, 'windowDurationMins': minutes, 'resetsAt': resets}
+                      for minutes, used, resets in usage(d)]:
+            told = {'limitId': 'codex', 'primary': limits[0], 'secondary': (limits + [None])[1]}
+            self.note('account/rateLimits/updated', {'rateLimits': told})
+            # Of one model alone: not the account's.
+            self.note('account/rateLimits/updated', {'rateLimits': {
+                'limitId': 'premium', 'primary': {**limits[0], 'usedPercent': 1}, 'secondary': None}})
         if d.get('compact'):
             # Codex 0.177 reports a compaction as an item, then the older notice.
             item = {'type': 'contextCompaction', 'id': str(uuid.uuid4())}

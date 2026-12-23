@@ -63,7 +63,7 @@ CREATE_TOPIC = 'createForumTopic'
 CHANGES = {'editMessageText': {'chat_id', 'message_id', 'text'}, 'deleteMessage': {'chat_id', 'message_id'}}
 CREATE_TOPIC_FIELDS = {'chat_id', 'name', 'icon_color', 'icon_custom_emoji_id'}
 # The methods that upload a file, and the field that carries it.
-UPLOADS = {'sendPhoto': 'photo', 'sendDocument': 'document'}
+UPLOADS = {'sendPhoto': 'photo', 'sendVideo': 'video', 'sendAudio': 'audio', 'sendDocument': 'document'}
 # The largest file the entry is given by default (--max-download): what a local
 # Bot API server gives (2 GB); the cloud one gives no file over 20 MB.
 MAX_DOWNLOAD = 2 * 1024 * 1024 * 1024

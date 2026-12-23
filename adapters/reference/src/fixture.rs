@@ -5,7 +5,7 @@
 //!
 //! | Directive | Behaviour |
 //! |---|---|
-//! | `reply=TEXT` | answer with TEXT |
+//! | `reply=TEXT` | answer with TEXT; `{FILE}` in it is a `script=` directive, which whoever receives the answer follows |
 //! | `slow=MS` | answer after MS milliseconds |
 //! | `hold` | keep the turn running until interrupted |
 //! | `parts=N` | answer in N parts |
@@ -201,6 +201,11 @@ fn scripted(text: &str) -> String {
     out
 }
 
+/// `{FILE}` as the `script=` directive that a directive cannot hold.
+fn as_script(text: &str) -> String {
+    text.replace('{', "[fixture:script=").replace('}', "]")
+}
+
 /// The calls a turn makes about its own external work and commissions.
 fn own_work(c: &Current) -> Vec<ControllerOp> {
     let file = |path: &str| WaitCondition::File {
@@ -212,7 +217,7 @@ fn own_work(c: &Current) -> Vec<ControllerOp> {
         .iter()
         .filter_map(|w| w.split_once('|'))
         .map(|(label, path)| ControllerOp::Worker {
-            label: label.replace('{', "[fixture:script=").replace('}', "]"),
+            label: as_script(label),
             on: file(path),
             check_ms: None,
             every_ms: Some(10_000),
@@ -1147,11 +1152,17 @@ impl Fixture {
         vec![TurnFile {
             path: path.display().to_string(),
             name: name.clone(),
-            media_type: if name.contains(".png") {
-                "image/png".into()
-            } else {
-                "application/octet-stream".into()
-            },
+            media_type: match name.rsplit_once('.').map_or("", |(_, end)| end) {
+                "png" => "image/png",
+                "webp" => "image/webp",
+                "mp4" => "video/mp4",
+                "mov" => "video/quicktime",
+                "mp3" => "audio/mpeg",
+                "m4a" => "audio/mp4",
+                "wav" => "audio/wav",
+                _ => "application/octet-stream",
+            }
+            .into(),
             bytes,
             digest: daimon_core::files::digest(body),
             audience: None,
@@ -1185,7 +1196,7 @@ impl Fixture {
                 self.record.continuations + 1
             )
         } else if let Some(reply) = &c.directives.reply {
-            reply.clone()
+            as_script(reply)
         } else if let Some(consulted) = &c.consulted {
             format!("Consulting ({consulted}); I will answer when it returns.")
         } else {

@@ -235,7 +235,8 @@ def move_in_place():
         wait('answered by the new core', lambda: x.original(f'tg:{u3}')['outcome'] == 'settled', 60)
         seeds = [s for s in x.seeds() if s]
         assert len(seeds) == 1 and 'Remember the word tamarindo for later' in seeds[0], seeds
-        assert 'archived read-only' in seeds[0], seeds[0][:300]
+        # The old native session is named, and archived.
+        assert 'its native session native-topic-7 is archived read-only' in seeds[0], seeds[0][:300]
         assert x.old_answers() == 1, 'the old engine answered after the move'
         # The old engine is refused as a writer: its admission is journaled
         # for the owner, never taken directly.
