@@ -497,8 +497,7 @@ class AdmissionPause(unittest.TestCase):
     BUSY = ('echo "Error: Broken pipe (os error 32)" >&2; exit 1',
             'echo "Error: Connection reset by peer (os error 104)" >&2; exit 1',
             'echo "Error: unexpected end of file" >&2; exit 1',
-            'echo \'{"ok":false,"busy":true,"error":"Gateway control busy: nothing was done, ask again"}\';'
-            ' echo "Error: Receiving control did not confirm success" >&2; exit 1')
+            'echo "Error: Gateway control busy: nothing was done, ask again (Connection reset)" >&2; exit 1')
 
     def busy_then(self, tmp, busy, times, answer):
         """A Gateway that is busy for the first `times` calls."""

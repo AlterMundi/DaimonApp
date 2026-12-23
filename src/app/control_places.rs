@@ -4,11 +4,18 @@
 //! unread, and its client saw a reset it could not tell from a dead Gateway.
 //! Now every connection is read first, without a place, so a silent or slow
 //! client holds none; its request then waits its turn, in order, for a
-//! bounded time and in a bounded queue. Past either bound the client is told
-//! that nothing was done and it may ask again.
+//! bounded time and in a bounded queue. Past either bound nothing was done
+//! and the client may ask again: one that says it reads that answer
+//! (`"accepts": ["busy"]`) gets it. Earlier clients take any `ok: false` for a
+//! final refusal (a canary rolls back, the dashboard gives the message up), so
+//! they get the reset they already retry on.
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use std::{io, os::fd::AsRawFd, sync::Arc, time::Duration};
+use tokio::{
+    io::Interest,
+    net::UnixStream,
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
 
 /// Requests worked on at a time.
 const PLACES: usize = 4;
@@ -38,7 +45,7 @@ impl Places {
         Self::of(WAITING, WAIT)
     }
 
-    fn of(waiting: usize, wait: Duration) -> Self {
+    pub(super) fn of(waiting: usize, wait: Duration) -> Self {
         let places = |n| Arc::new(Semaphore::new(n));
         Self {
             connections: places(CONNECTIONS),
@@ -72,8 +79,62 @@ impl Places {
     }
 }
 
-/// The answer past the bounds. `busy` is for a client to read; the words
-/// "control busy" for one that only sees the error.
+/// Reads a request up to its newline, which stays unread: a connection closed
+/// like that is reset, not ended (see [`settle`]). At most `limit` + 1 bytes.
+pub(super) async fn receive(stream: &UnixStream, limit: usize) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut chunk = vec![0u8; 65536];
+    while raw.len() <= limit {
+        let room = chunk.len().min(limit + 1 - raw.len());
+        let seen = stream
+            .async_io(Interest::READABLE, || {
+                // SAFETY: `chunk` is valid for `room` bytes for the call, and
+                // the descriptor belongs to `stream`.
+                let n = unsafe {
+                    libc::recv(
+                        stream.as_raw_fd(),
+                        chunk.as_mut_ptr().cast(),
+                        room,
+                        libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                    )
+                };
+                usize::try_from(n).map_err(|_| io::Error::last_os_error())
+            })
+            .await?;
+        if seen == 0 {
+            break;
+        }
+        let line = chunk[..seen].iter().position(|b| *b == b'\n');
+        let mut left = line.unwrap_or(seen);
+        while left > 0 {
+            let took = stream.try_read(&mut chunk[..left])?;
+            if took == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            raw.extend_from_slice(&chunk[..took]);
+            left -= took;
+        }
+        if line.is_some() {
+            break;
+        }
+    }
+    Ok(raw)
+}
+
+/// Takes what [`receive`] left, so the answer is followed by an end.
+pub(super) fn settle(stream: &UnixStream) {
+    let _ = stream.try_read(&mut [0u8; 4096]);
+}
+
+/// Whether the client reads [`busy`]. Only a command says so: an earlier
+/// Gateway ignores the field there and refuses it in an envelope.
+pub(super) fn reads_busy(request: &Value) -> bool {
+    request["accepts"]
+        .as_array()
+        .is_some_and(|known| known.iter().any(|k| k == "busy"))
+}
+
+/// The answer past the bounds, for a client that reads it.
 pub(super) fn busy() -> Value {
     json!({"ok": false, "busy": true, "error": "Gateway control busy: nothing was done, ask again"})
 }

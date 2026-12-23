@@ -705,7 +705,8 @@ def watch(unit, binary, profile, others, minutes, interval=30.0, extra=None):
 
 CANARY_SCHEMA = "daimon-deploy.canary/v1"
 CANARY_CONTROL_ATTEMPTS = 5
-# A Gateway up to gateway-2026.12.23.2 drops what is over its capacity unread; later ones say "control busy".
+# What the Gateway's own client prints for a request over the capacity of the control socket. A later
+# release keeps the words of an earlier one: an installed copy of this tool reads them too.
 CANARY_CONTROL_BUSY = re.compile(r"Broken pipe|Connection reset|early eof|unexpected ?end of file|UnexpectedEof|control busy",
                                  re.IGNORECASE)
 CANARY_TARGET_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -739,8 +740,7 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
 
     def control(*args):
         # The owner socket serves four requests at a time; one over its bounds is
-        # told it is busy (earlier releases dropped it unread: a broken pipe or
-        # an early end). That is capacity, not a verdict: retry briefly. Every call here is a read or the
+        # refused unread or as busy (a broken pipe, a reset or an early end). That is capacity, not a verdict: retry briefly. Every call here is a read or the
         # submit of one fixed original ID, which the Gateway captures only once.
         for attempt in range(CANARY_CONTROL_ATTEMPTS):
             reply = run([binary, "--control", profile, *args], check=False, timeout=20)
