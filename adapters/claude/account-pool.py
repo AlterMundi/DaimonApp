@@ -1544,20 +1544,19 @@ def login_incident(record, producer_id, receiving_scope, resource_ref):
         summary = (f"Claude pool slot {slot}: the end date of its login cannot be read, so it is unknown "
                    f"whether the slot can still serve sessions.")
         action = ("Check that the slot's .credentials.json exists and is private; if the login is gone, the "
-                  "slot's account owner signs in again in place (docs/claude-credential-pool.md#login-renewal).")
+                  "slot's account owner signs in again (docs/claude-credential-pool.md#login-renewal).")
     elif state == "ended" or detail.get("state") == "ended":
         summary = (f"Claude pool slot {slot}: its login may have ended (between {utc_day(detail['earliestEndAt'])} "
                    f"and {utc_day(detail['endsAt'])}); its sessions move to other slots or fail until someone "
                    f"signs in again.")
-        action = ("The slot's account owner signs in again in place now: the operator prepares it and the person "
+        action = ("The slot's account owner signs in again now; the operator prepares the sign-in and the person "
                   "only signs in and returns the code (docs/claude-credential-pool.md#login-renewal).")
     else:
         summary = (f"Claude pool slot {slot}: its login ends between {utc_day(detail['earliestEndAt'])} and "
                    f"{utc_day(detail['endsAt'])} ({detail['daysLeft']} days left at the earliest); after that "
                    f"the slot serves no session until someone signs in again.")
-        action = ("Before then the slot's account owner signs in again in place: the operator prepares it and the "
-                  "person only signs in and returns the code; sessions and the slot's place in the pool are kept "
-                  "(docs/claude-credential-pool.md#login-renewal).")
+        action = ("Before then the slot's account owner signs in again; the operator prepares the sign-in and the "
+                  "person only signs in and returns the code (docs/claude-credential-pool.md#login-renewal).")
     ended = state == "ended" or detail.get("state") == "ended"
     return {
         "schema": "daimon-alerts/v1", "producer_id": producer_id,

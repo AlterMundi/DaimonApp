@@ -676,76 +676,15 @@ token still works for up to eight hours. After that:
 
 ## Login renewal
 
-Renewing a login in place keeps everything that is not the login: the slot
-directory, its name and pool entry, pinned sessions and transcripts
-(`projects/` in the slot), the canonical profile and usage history. Claude
-Code writes only the slot's `.credentials.json` and its account record
-(`.claude.json`).
-
-`adapters/claude/login-renewal.py` does it per slot, reversibly, with the
-account checked before the slot serves again. Run it as the Gateway user on
-the pool host; it prints slot names, states, dates and counts only.
-
-```sh
-pool_file=<private pool file>
-renew="python3 -B adapters/claude/login-renewal.py"
-$renew list "$pool_file"                       # slot names, directory names, login end
-$renew prepare "$pool_file" ai002 --wait 600 \
-  --web-root <web root of the authorized HTTPS route> --web-url <its public URL>
-# Send the person the printed signInUrl and formUrl in their own conversation.
-$renew finish "$pool_file" ai002 --envelope <received secure-drop.encrypted.json>
-$renew restore "$pool_file" ai002               # at any point, any number of times
-$renew status "$pool_file" ai002
-```
-
-A slot is named as the pool names it (`slot-1`) or by its directory
-(`ai002`, `login-ai001.<suffix>` or `ai001`).
-
-**prepare**
-
-1. Takes the slot out of selection the pool's own way: `drainingAt` and
-   `expiresAt` become now in the pool file; the previous values are saved
-   first. No new session, lease, console move or `refresh-idle` run uses the
-   slot. Its login incident resolves meanwhile (the slot is out) and reopens
-   only if the renewal is restored.
-2. Refuses to go on while anything is in flight in the slot: a transcript in
-   the slot written in the last two minutes, or a proxied request on it in
-   the last two minutes (`refused: in_flight` with the counts). The slot stays
-   out of selection; `--wait SECONDS` keeps checking every ten seconds, or run
-   prepare again later, or `restore`.
-3. Saves the login and the account record together (private copies in the
-   pool's state directory, `renewals/<slot>/`).
-4. With `--web-root`/`--web-url`, creates a one-field secure drop for the
-   code (secure-drop skill) and publishes its form. Starts
-   `claude auth login --claudeai` for the slot in a private tmux server and
-   prints `signInUrl` and `formUrl`. The person opens the sign-in URL, signs
-   in with the slot's own account, pastes the code shown into the form (not
-   into a chat), presses encrypt and sends back the encrypted file.
-
-**finish** accepts the drop, feeds the code to the waiting login through a
-tmux buffer (never on a command line), deletes it and retires the form. Then,
-before the slot serves again, it checks that the login is first-party, is the
-pool entry's account (compared with the pool file, never printed) and ends
-later than before. Only then are the slot's previous lifetimes put back
-(`renewed`, with the new end). Otherwise it restores the login and the account
-record from the saved copies, then the lifetimes (`restored` with
-`other_account`, `login_missing`, `login_not_renewed` or `login_not_waiting`):
-the slot serves again on its previous login, exactly as before. The saved
-copy of the old login is shredded after a successful renewal.
-
-**restore** puts back the saved login and account record (when saved) and the
-previous lifetimes, stops the waiting login, revokes an unused drop and
-removes its form. It reports whether the account matches the pool entry.
-
-**Running work meanwhile.** Nothing is in flight when the login starts:
-prepare refuses otherwise. Seat-proxied sessions pinned to the slot move to
-another slot at their next request (failover) and continue there. An idle
-console or worker process in the slot keeps its process; if it receives input
-while the slot is out, its worker moves the session to another slot (failover
-on), as for any retired slot. Such a move is permanent for that session; the
-first turn after it can cost more (no prompt cache). Writes an idle process
-makes to the account record during the renewal are lost if the renewal is
-restored.
+A slot whose login ends needs its account owner to sign in again; the person
+only signs in and returns the one-time code through a secure drop, as in
+[Adding a plan](#adding-a-plan). The supported operator procedure for an
+enrolled slot, which must never change the login of a directory that is
+serving, is a separate change. Until it lands, renew a slot only after it has
+been drained with its own `drainingAt` and `expiresAt` and every consumer of
+it has positively finished, then follow steps 2 to 4 of
+[Adding a plan](#adding-a-plan) in that slot's directory and confirm with
+`report --verify` before putting its lifetimes back.
 
 **`claude setup-token` is not a drop-in for pool slots.** It creates a
 long-lived token (documented as one year) for the same subscription, with no
