@@ -733,6 +733,19 @@ pub struct TurnClock {
     /// It was asked to stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<Listened>,
+    /// Which of its times was over then, if that is why and it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<TimeOver>,
+}
+
+/// What a turn stopped at its deadline had reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeOver {
+    /// It showed no work for as long as it may.
+    Silence,
+    /// The limit of a whole turn, still at work.
+    Limit,
 }
 
 impl TurnClock {
@@ -742,6 +755,7 @@ impl TurnClock {
             started: now,
             worked: now,
             stopped: None,
+            over: None,
         }
     }
 }

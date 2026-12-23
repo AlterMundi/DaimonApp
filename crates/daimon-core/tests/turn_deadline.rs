@@ -1152,3 +1152,92 @@ fn a_version_change_never_cuts_a_turn() {
         }
     }
 }
+
+/// Fourth review of #1896: the earlier release asked the turn to stop and the
+/// version changed before its worker confirmed. The notice names the cause its
+/// row proves; opened again by that release, a row no longer says that it was
+/// the limit.
+#[test]
+fn a_stop_of_an_earlier_release_tells_its_true_cause() {
+    let limited = || CoreConfig {
+        turn_max_ms: 30_000,
+        ..config()
+    };
+    let (limit, silence, either) = (
+        "the turn reached the limit of 30 seconds",
+        "the turn showed no sign of work for 10 seconds",
+        "the turn reached a time limit",
+    );
+    for (works, reopened, said) in [
+        (true, false, limit),
+        (true, true, either),
+        (false, false, silence),
+        (false, true, silence),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let mut s = Sim::with(limited(), Store::open(&path).unwrap(), caps());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "loop");
+        let (turn, _) = s.start(&sid);
+        let started = s.obs().turns[0].started_at.0;
+        let mut worked = s.now;
+        while !asked_to_stop(&mut s, &sid) {
+            if works {
+                work(&mut s, &sid, &turn);
+                worked = s.now;
+            }
+            s.advance(5_000);
+        }
+        let now = s.now;
+        drop(s);
+        earlier_release_asked(&path, (worked + 10_000).min(started + 30_000));
+        if reopened {
+            earlier_release_opened(&path, &limited(), now + 1_000, true);
+        }
+        let mut s = Sim::reopen(&path, limited(), caps(), now + 2_000);
+        s.event(
+            &sid,
+            AdapterEvent::Descriptor {
+                descriptor: daimon_core::contract::Descriptor {
+                    contract: daimon_core::contract::CONTRACT_VERSION,
+                    harness: "alpha".into(),
+                    version: "v1".into(),
+                    profile: "sim".into(),
+                    capabilities: caps(),
+                },
+            },
+        );
+        assert!(s.take_open(&sid) && asked_to_stop(&mut s, &sid));
+        s.event(
+            &sid,
+            AdapterEvent::Opened {
+                native_session: format!("native-{sid}"),
+                identity: daimon_core::contract::IdentityCheck::Attestation {
+                    identity: "b@e".into(),
+                },
+                recovered: vec![daimon_core::contract::RecoveredTurn {
+                    turn,
+                    attempts: Vec::new(),
+                    outcome: Some(interrupted("half of it")),
+                    stopped_early: None,
+                    given: None,
+                }],
+            },
+        );
+        let told = texts(&s);
+        let why = format!(
+            "[This answer is incomplete: {said}, so it was stopped. Ask the same conversation to continue.]"
+        );
+        assert_eq!(told, ["half of it", &why], "{works}, {reopened}");
+    }
+}
+
+/// The live turn as c8f3b24e leaves it when it asks it to stop at that date
+/// (compared with that core itself): running, and waited for until then.
+fn earlier_release_asked(path: &std::path::Path, deadline: u64) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let turns = "UPDATE docs SET body = json_set(json_remove(body, '$.clock'), \
+         '$.deadline', ?1) WHERE kind = 'turn'";
+    assert_eq!(db.execute(turns, [i64::try_from(deadline).unwrap()]), Ok(1));
+}

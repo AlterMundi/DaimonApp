@@ -1944,6 +1944,7 @@ impl Core {
         }
         turn.interrupt_requested = Some((self.now, reason));
         turn.clock.stopped = Some(self.listened);
+        turn.clock.over = (reason == InterruptReason::Deadline).then(|| self.over(t));
         self.put_turn(turn.clone());
         if turn.state == TurnState::Recovering {
             // Its owner is not this session's worker, which passes it on; one

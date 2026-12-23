@@ -16,8 +16,8 @@ use crate::contract::{AdapterEvent, SteerAck};
 use crate::ids::{ConversationId, DeliveryId, Listened, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Audience, Author, ConsultationState, Delivery, DeliveryKind, EarlyStop, InterruptReason,
-    KeptText, ObligationState, Phase, ResultPart, ReturnAddress, Session, Surface, Turn, TurnClock,
-    TurnState,
+    KeptText, ObligationState, Phase, ResultPart, ReturnAddress, Session, Surface, TimeOver, Turn,
+    TurnClock, TurnState,
 };
 
 /// A place to tell something: the destination and its audience, and the
@@ -58,8 +58,33 @@ impl Core {
             .collect();
         for mut t in unknown {
             t.clock = TurnClock::at(self.listened);
-            t.clock.stopped = t.interrupt_requested.map(|_| self.listened);
+            if let Some((at, _)) = t.interrupt_requested {
+                t.clock.stopped = Some(self.listened);
+                t.clock.over = self.dated_over(&t, at);
+            }
             self.put_turn(t);
+        }
+    }
+
+    /// Why an earlier release asked a turn to stop at its deadline, where its
+    /// row proves it; it only names the cause. That release waited until the
+    /// earlier of its last work plus the silence and its start plus the limit,
+    /// and kept that date from then on, unless it lost the worker or was
+    /// opened again: then the turn is recovering and the date is a new one.
+    fn dated_over(&self, t: &Turn, at: Timestamp) -> Option<TimeOver> {
+        let limit = t.started_at.plus(self.turn_max());
+        if at < limit || t.deadline < limit {
+            return Some(TimeOver::Silence);
+        }
+        (t.deadline == limit && t.state == TurnState::Running).then_some(TimeOver::Limit)
+    }
+
+    /// Which time of a turn is over now: its silence, or else its limit.
+    pub(crate) fn over(&self, t: &Turn) -> TimeOver {
+        if self.listened_since(t.clock.worked) >= self.config.turn_deadline_ms {
+            TimeOver::Silence
+        } else {
+            TimeOver::Limit
         }
     }
 
@@ -123,14 +148,15 @@ impl Core {
         let Some((_, InterruptReason::Deadline)) = turn.interrupt_requested else {
             return None;
         };
-        let stopped = turn.clock.stopped.unwrap_or(self.listened).0;
-        let silence = self.config.turn_deadline_ms;
-        let max = self.turn_max();
-        let whole = stopped.saturating_sub(turn.clock.started.0);
-        let reason = if max > silence && whole >= max {
-            format!("the turn reached the limit of {}", span(max))
-        } else {
-            format!("the turn showed no sign of work for {}", span(silence))
+        let reason = match turn.clock.over {
+            Some(TimeOver::Limit) => {
+                format!("the turn reached the limit of {}", span(self.turn_max()))
+            }
+            Some(TimeOver::Silence) => {
+                let silence = span(self.config.turn_deadline_ms);
+                format!("the turn showed no sign of work for {silence}")
+            }
+            None => "the turn reached a time limit".into(),
         };
         Some(EarlyStop {
             reason,

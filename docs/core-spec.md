@@ -794,7 +794,9 @@ opens a store; its dates cannot say what was listened, so they are not used. A
 live turn found without it begins its time whole when this version opens the
 store: a version change never cuts a turn, and one alive across it may last up
 to once more `turn_max_ms`, each time. A stop already asked for is not put off:
-the next worker is told it as it opens. A turn stopped at its deadline delivers
+the next worker is told it as it opens. Its
+notice names the silence or the limit only where the row proves which it was
+(its dates serve for that alone), and otherwise says it reached a time limit. A turn stopped at its deadline delivers
 what it had written (`interrupted {parts}`), once per destination and audience,
 and one notice per original, at its own full address (its message included) and
 for its audience, that says why and that it can be continued; a
