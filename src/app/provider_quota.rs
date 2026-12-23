@@ -232,13 +232,13 @@ fn quota_wait_text_names_the_reset_in_the_human_language() {
     assert_eq!(
         es,
         format!(
-            "Muse agotó su cuota de suscripción. Vuelve a estar disponible el {} a las {} (hora de Argentina). Tu mensaje quedó guardado y lo retomo automáticamente en ese momento. Si una hora después de ese horario no tenés respuesta, escribime de nuevo.",
+            "Muse agotó su cuota de suscripción. Se espera que vuelva a estar disponible el {} a las {} (hora de Argentina). Tu mensaje quedó guardado y voy a intentar retomarlo automáticamente cuando vuelva a haber cuota. Si una hora después de ese horario no tenés respuesta, escribime de nuevo.",
             when.format("%d/%m"),
             when.format("%H:%M")
         )
     );
     let en = quota_wait_text(En, Harness::Muse, Some(reset), false);
-    assert!(en.starts_with("Muse has used up its subscription quota. It is available again on "));
+    assert!(en.starts_with("Muse has used up its subscription quota. It is expected to be available again on "));
     assert!(en.ends_with("Your message is saved; write again once it is available to continue."));
     let unknown = quota_wait_text(En, Harness::Muse, None, true);
     assert_eq!(
@@ -246,7 +246,7 @@ fn quota_wait_text_names_the_reset_in_the_human_language() {
         "Muse has used up its subscription quota and did not say when it resets. Your message is saved; write again once it is available to continue."
     );
     let en = quota_wait_text(En, Harness::Codex, Some(reset), true);
-    assert!(en.ends_with("continue it automatically then. If you have no answer one hour after that time, write to me again."), "{en}");
+    assert!(en.ends_with("I will try to continue it automatically once there is quota again. If you have no answer one hour after that time, write to me again."), "{en}");
     // A Claude original waits for room, with a reset or without one: the way
     // out names a moment that exists in both cases.
     for resets_at in [Some(reset), None] {
