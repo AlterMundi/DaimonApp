@@ -37,6 +37,8 @@ fn turn(n: u64, session: &str, at: u64, result: TurnResult) -> TurnView {
         progress: Vec::new(),
         stopped_early: None,
         rest_requested: false,
+        project: None,
+        project_line: None,
         started_at: Timestamp(at.saturating_sub(10)),
         finished_at: Some(Timestamp(at)),
         goal_revision: None,

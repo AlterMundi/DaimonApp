@@ -277,6 +277,7 @@ fn consult(s: &mut Sim) -> (SessionId, SessionId, OriginalId, ConsultationId) {
                 question: "what does beta know?".into(),
                 scope: ConsultScope::Arbiter, // one plain answer closes it
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );
@@ -549,6 +550,7 @@ fn an_imported_requester_stop_survives_when_the_answer_here_is_ahead() {
                 question: "next hop".into(),
                 scope: ConsultScope::Arbiter, // one plain answer closes it
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );

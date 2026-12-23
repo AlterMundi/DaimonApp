@@ -13,7 +13,7 @@ use crate::ids::{ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Attempt, Author, Commission, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop,
     Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Shown,
-    Surface, TurnKind, TurnResult, TurnState,
+    Surface, TurnKind, TurnProject, TurnResult, TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -312,6 +312,12 @@ pub struct TurnView {
     /// The core asked it to end at rest for a person's message that came
     /// meanwhile (emulated steer, contract 1.11).
     pub rest_requested: bool,
+    /// The project it was worked for, and how its guide stood (#1914).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<Box<TurnProject>>,
+    /// What its result says of that, once written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_line: Option<String>,
     /// When it started.
     pub started_at: Timestamp,
     /// When it finished, once it did.
@@ -686,6 +692,8 @@ impl Core {
                 progress: t.progress.clone(),
                 stopped_early: t.stopped_early.clone(),
                 rest_requested: t.rest_requested.is_some(),
+                project: t.project.clone(),
+                project_line: t.project_line.clone(),
                 started_at: t.started_at,
                 finished_at: match &t.state {
                     TurnState::Finished { at, .. } => Some(*at),

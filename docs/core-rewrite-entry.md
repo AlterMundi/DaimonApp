@@ -638,6 +638,55 @@ placed`). Choosing a placement records nothing.
 harness with `scripts/harness_identity_appendix.py` (copy it with
 `adapters/{claude,codex}/identity-first/` into the release, same layout).
 
+## The host's projects (#1914, `src/project.rs`)
+
+`projects_registry` names one owner-held JSON file (a regular file only its
+owner can write), the same for every entry of the host and read at each use: a
+project is added, renamed or removed with no restart.
+
+```json
+{"schema": "daimon.projects/v1", "projects": [{
+  "id": "my-project", "aliases": ["My Project"],
+  "repository": "https://github.com/ORG/my-project.git", "ref": "main",
+  "source": "/path/to/a/local/clone",
+  "compare": ["scripts/check_direction.py"]}]}
+```
+
+`source` is any local clone: the entry reads commits from it, fetches the
+missing ones into it by their objects only, and moves none of its refs, its
+index or its files. `compare` (optional) lists paths whose change makes the
+guide change though the map does not link them; they are never read or run. A
+list that is not valid is used for nothing and is named in the refusal.
+`map_from` (optional) names the listed project whose guide holds this one's
+map, when the map is in another repository: the guide is then this project's
+own files at its commit and that project's guide at its own, the revision is
+written `COMMIT+PROJECT@COMMIT`, and both are compared. One level only. It is
+the owner's word: a link to another repository is never followed, and without
+`map_from` it is told as a gap.
+
+What the guide is, the project declares: `AGENTS.md`, `NORTE.md` and the
+relative links of `NORTE.md` (a link with `#section` is the block that governs,
+and what that block links is compared and named). A session is given at most
+48 KiB, governing parts first; what does not fit is named with the command that
+reads it at that commit. A symbolic link, a path outside the repository, a file
+that is not text and a missing one are not given, and are told as gaps.
+
+A conversation sets its project with the `project` tool (`set`, `clear`, or
+nothing to read it and the known ones); `consult` and `register_worker` take
+`project`. A session of the old engine names it in the first line of its
+request, `[project: ID]`.
+
+| State | Way out |
+|---|---|
+| Unknown project | Refused, or answered to another entry's request, with the known ids: ask again |
+| The list is missing, invalid or not the owner's | The same refusal says why; turns of a conversation that has a project go on, `UNVERIFIED` |
+| The origin does not answer | The last commit here is given, `UNVERIFIED`; it is asked again after a minute |
+| No `NORTE.md`, or one still to be completed | The guide is what there is, and the gap is told |
+| The guide changed under a result | It goes back to be reassessed, at most twice, then is delivered `NOT CURRENT` |
+
+`projects_registry` is refused by an earlier entry: `rollback-check` names it.
+The project of what is under way is lost there, not the work.
+
 ## The conversation's role (#1785)
 
 `role` in the entry's configuration names the conversation's role in the

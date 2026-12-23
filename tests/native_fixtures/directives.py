@@ -80,8 +80,13 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         'compact',
         # Codex's face (#BrainStorm, 2026-12-20): the model spawns a subagent,
         # which works and answers in its own thread; it is sent a followup and
-        # answers again, all before the turn's own answer.
-        'subagent'}
+        # answers again, all before the turn's own answer. Claude's face only
+        # starts one. Either record keeps what its SubagentStart hook gave it.
+        'subagent',
+        # #1914: about names the project of the consultation; works_for sets
+        # the conversation's own with the `project` tool.
+        # consulted_do=A=1+B is the directives of the question.
+        'about', 'works_for', 'consulted_do'}
 
 # What the Gateway gives after a compaction quotes earlier messages, their
 # directives with them: a model does not act on a quote (#1802).
@@ -174,6 +179,12 @@ class Native:
             if name and not name.endswith('?'):
                 (pathlib.Path(self.record['workspace']) / name).write_text(f'{name} of {self.record["id"]}')
 
+    def subagent(self, answer):
+        """What the SubagentStart hook gave a subagent that starts."""
+        given = (answer.get('hookSpecificOutput') or {}).get('additionalContext')
+        self.record.setdefault('subagents', []).append(given)
+        self.save()
+
     def once(self, key, text):
         # Once per input carrying the directive, whatever else shares its turn.
         blocks = [b for b in text.split('\n\n') if '[fixture:' in b and key in b] or [text]
@@ -244,7 +255,8 @@ def controller(mcp_spec, d, prompt, refuses=None):
     if not mcp_spec:
         return None, None
     consulted = hook = None
-    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('env_probe')
+    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('env_probe') \
+        or d.get('works_for')
     if not need:
         return None, None
     m = Mcp(*mcp_spec, refuses)
@@ -254,9 +266,12 @@ def controller(mcp_spec, d, prompt, refuses=None):
             q = strip(prompt)
             if d.get('consulted_slow'):
                 q += f" [fixture:slow={d['consulted_slow']}]"
+            if d.get('consulted_do'):
+                q += f" [fixture:{d['consulted_do'].replace('+', ',')}]"
             ok, text = m.tool('consult', {'to': target, 'question': q,
                                           'scope': 'arbiter' if d.get('arbiter') else 'conversation',
-                                          'visibility': 'private'})
+                                          'visibility': 'private',
+                                          **({'project': d['about']} if d.get('about') else {})})
             if ok:
                 try:
                     consulted = json.loads(text).get('consultation') or text
@@ -264,6 +279,8 @@ def controller(mcp_spec, d, prompt, refuses=None):
                     consulted = text
             else:
                 consulted = 'refused:' + text
+        if d.get('works_for'):
+            hook = m.tool('project', {'set': d['works_for']})[1]
         if d.get('goal'):
             m.tool('goal_set', {'objective': d['goal']})
         if d.get('goal_clear'):

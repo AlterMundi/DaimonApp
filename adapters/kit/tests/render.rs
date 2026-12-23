@@ -339,6 +339,7 @@ fn each_send_is_composed_for_the_process_that_receives_it() {
     let content = Content::Turn {
         seed: Some("the seed".into()),
         continuity: None,
+        project: None,
         note: None,
         at: "2026-12-22T10:00:00Z".into(),
         pictures: vec![Picture {

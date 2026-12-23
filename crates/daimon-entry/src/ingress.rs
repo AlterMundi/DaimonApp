@@ -294,7 +294,9 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, what: Item) -> 
             })
         }
         Item::Media(..) => return false,
-        Item::Request(request) => receive_request(handle, config, &request).map(|r| r.map(|_| ())),
+        Item::Request(request) => {
+            receive_request(handle, config, ledger::installed(), &request).map(|r| r.map(|_| ()))
+        }
         Item::Original(incoming) => call(handle, move |core, now| {
             core.receive(now, *incoming).map(|_| ())
         }),
@@ -369,8 +371,17 @@ fn reply_of(config: &Config, e: &JournalEntry) -> ReturnAddress {
 pub(crate) fn receive_request(
     handle: &HostHandle,
     config: &Config,
+    flag: Option<&Flag>,
     request: &SessionRequest,
 ) -> Option<Result<String, CoreError>> {
+    let about = match daimon_core::project::asked_about(&request.text) {
+        None => None,
+        Some(name) => match daimon_core::project::resolve(config.projects().as_deref(), name) {
+            Ok(id) => Some(id),
+            // Its sender is answered at once: nothing works on it here.
+            Err(unknown) => return Some(ledger::unknown_project(flag, config, request, &unknown)),
+        },
+    };
     let incoming = original(
         config,
         author(request),
@@ -384,7 +395,7 @@ pub(crate) fn receive_request(
     let key = format!("request:{}", request.instruction);
     call(handle, move |core, now| {
         core.apply_once(now, &key, |core, now| {
-            let fresh = !core.receive(now, incoming.clone())?.duplicate;
+            let fresh = !core.receive_about(now, incoming.clone(), about)?.duplicate;
             if let Some(post) = post.filter(|_| fresh) {
                 core.notify(now, home, post)?;
             }

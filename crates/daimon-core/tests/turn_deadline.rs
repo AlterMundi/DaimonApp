@@ -708,6 +708,7 @@ fn a_consulting_conversation_is_told_of_the_deadline() {
                 question: "what does beta know?".into(),
                 scope: ConsultScope::Conversation,
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );

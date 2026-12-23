@@ -49,7 +49,8 @@ fn tools() -> Value {
               "seconds": { "type": "integer", "minimum": 1 },
               "all": { "type": "boolean" },
               "check_seconds": { "type": "integer", "minimum": 1, "description": "When to tell you if it has not ended." },
-              "every_seconds": { "type": "integer", "minimum": 10 } }), &["label"]) },
+              "every_seconds": { "type": "integer", "minimum": 10 },
+              "project": { "type": "string", "description": "The project it works for, by id or alias; without it, the one this turn works for. Its end then says whether the project's guide changed meanwhile." } }), &["label"]) },
         { "name": "report", "description": "Say where a commission stands. One you were asked (by its id, or without id the one this turn serves): `done` only when the work is finished and you checked it, `progress` with what it still waits for, `blocked` with who or what it needs, `declined` with why; it goes to whoever asked, with this turn's answer. Only done and declined close it: an answer without a report leaves it open and you are reminded. One you asked for, or a worker you registered: done or declined closes it for you, whatever the other side says.", "annotations": writes,
           "inputSchema": obj(json!({
               "commission": { "type": "string", "description": "Its id, as the core named it." },
@@ -59,7 +60,12 @@ fn tools() -> Value {
           "inputSchema": obj(json!({
               "to": { "type": "string" }, "question": { "type": "string" },
               "scope": { "type": "string", "enum": ["conversation", "arbiter"] },
-              "visibility": { "type": "string", "enum": ["private", "shared"] } }), &["to", "question"]) },
+              "visibility": { "type": "string", "enum": ["private", "shared"] },
+              "project": { "type": "string", "description": "The project it is about, by id or alias: whoever answers gets that project's guide at its current revision, and the answer names it. Never guessed: without it no guide is given, and an arbiter's answer says so." } }), &["to", "question"]) },
+        { "name": "project", "description": "Read, set or clear the project this conversation works for, and list the projects there are. Its guide (what its own repository declares: AGENTS.md, NORTE.md and what NORTE.md links) is then given to each turn at one revision, to your own subagents too where the harness can, and each result says whether that guide is still current.", "annotations": writes,
+          "inputSchema": obj(json!({
+              "set": { "type": "string", "description": "Work for this one, by id or alias, from the next turn on." },
+              "clear": { "type": "boolean", "description": "Work for none." } }), &[]) },
         { "name": "create_topic", "description": "Create a topic on this conversation's surface (a Telegram forum topic in its chat), owned by the new core from its first moment. No human message is needed. The reply names the creation; how it ended (the new topic's thread, a refusal, or an unknown outcome) comes back to this conversation as a message of the core. Provisioning its entry is a separate host step.", "annotations": writes,
           "inputSchema": obj(json!({ "name": { "type": "string", "maxLength": 128 } }), &["name"]) },
         { "name": "status", "description": "Check that this session's adapter is reachable.", "annotations": reads,

@@ -398,6 +398,7 @@ fn asked(path: &std::path::Path, held: bool) -> (Sim, SessionId, SessionId, Stri
         question: "is it ready?".into(),
         scope: ConsultScope::Conversation,
         visibility: Visibility::Shared,
+        project: None,
     };
     a.event(
         &asker,

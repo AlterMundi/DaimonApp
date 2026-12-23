@@ -48,6 +48,55 @@ pub(crate) fn install(flag: Arc<Flag>) {
     let _ = LEDGER.set(flag);
 }
 
+/// The process's flag.
+pub(crate) fn installed() -> Option<&'static Flag> {
+    LEDGER.get().map(Arc::as_ref)
+}
+
+/// A request that names a project this host does not know is answered, with
+/// the ones it knows, and is over: nobody waits for it.
+pub(crate) fn unknown_project(
+    flag: Option<&Flag>,
+    config: &Config,
+    request: &SessionRequest,
+    unknown: &daimon_core::project::Unknown,
+) -> Result<String, CoreError> {
+    let failed = |e: String| CoreError::Io(std::io::Error::other(e));
+    let text = format!(
+        "Not worked on: {unknown}. Ask again with one of those, or without the `[project: ...]` line."
+    );
+    let o = Obligation {
+        id: request.obligation.clone(),
+        requester: ConversationKey::new(&request.from),
+        executor: ConversationKey::new(&config.conversation.id),
+        instruction: request.instruction.clone(),
+        author: json!({"kind": "session_request", "from": request.from}),
+        state: "open".into(),
+        epoch: String::new(),
+    };
+    let event = format!("{}:unknown-project", request.obligation);
+    let body = json!({"text": text, "report": {"state": ReportState::Declined}});
+    let told = flag.and_then(|f| {
+        f.with(|s| {
+            s.register_obligation(&o, now())?;
+            s.emit(
+                &o.id,
+                &event,
+                EventKind::Completed,
+                &body,
+                Engine::New,
+                now(),
+            )
+        })
+    });
+    match told {
+        // The list changed since it was told: what was told stays.
+        Some(Ok(_) | Err(FlagError::ObligationConflict(_))) => Ok(event),
+        Some(Err(e)) => Err(failed(e.to_string())),
+        None => Err(failed("engine flag store poisoned".into())),
+    }
+}
+
 /// A stop withdraws the conversation's open requests, before the stop is
 /// confirmed (review r11). A failed write is a storage failure: the stop
 /// stays in the journal and applies once the store recovers (review r12).
@@ -698,6 +747,27 @@ fn event(
     Some((kind, format!("{named}:{}", answer.result), value))
 }
 
+/// The event of an answer with the project it was worked for (#1914): the
+/// line that says at which revision and whether it is current, and the mark
+/// its receiver compares. Under the same id: an earlier release gives
+/// nothing twice.
+fn about(
+    view: &Observation,
+    result: &str,
+    (kind, id, mut value): (EventKind, String, Value),
+) -> (EventKind, String, Value) {
+    if let Some(turn) = view.turns.iter().find(|t| t.id.0 == result) {
+        if let Some(line) = &turn.project_line {
+            let text = value["text"].as_str().unwrap_or_default().trim_end();
+            value["text"] = json!(format!("{text}\n\n{line}"));
+        }
+        if let Some(p) = &turn.project {
+            value["project"] = json!({"id": p.id, "revision": p.revision});
+        }
+    }
+    (kind, id, value)
+}
+
 /// The ledger's kind of a report. A commission that is over is `completed`
 /// there, also when it was declined: the text says which.
 fn reported(state: ReportState) -> EventKind {
@@ -771,7 +841,8 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
                     .filter(|r| r.turn.as_ref().is_some_and(|t| t.0 == answer.result))
                     .collect();
                 let id = original.id.as_str();
-                events.extend(event(&answer, &of, obligation, instruction, id));
+                let said = event(&answer, &of, obligation, instruction, id);
+                events.extend(said.map(|e| about(view, &answer.result, e)));
                 carried.push(answer.result);
             }
         }
@@ -892,6 +963,12 @@ fn receive_event(
         .map(|key| ConsultationId::new(asked_as(key).0));
     // That a request waits is told, and is no return of the commission.
     let of = cid.as_ref().filter(|_| !waits(e)).map(|cid| (cid, state));
+    if let Some((cid, _)) = of
+        && why.is_none()
+        && let Ok(worked) = serde_json::from_value(e.body["project"].clone())
+    {
+        core.consultation_worked_at(now, cid, &worked)?;
+    }
     let name = format!("session_result from {}", e.obligation.executor);
     let dedup = format!("event:{}", e.event_id);
     let incoming = internal(e.obligation.requester.as_str(), &name, text.clone(), dedup);
@@ -1182,6 +1259,7 @@ mod tests {
             question: "what do you know?".into(),
             scope: daimon_core::model::ConsultScope::Conversation,
             visibility: daimon_core::model::Visibility::Private,
+            project: None,
         };
         let call = daimon_core::ids::RequestId::new("k");
         let event = daimon_core::contract::AdapterEvent::ControllerCall {

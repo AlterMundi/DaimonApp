@@ -34,7 +34,9 @@ impl Core {
         event: AdapterEvent,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
-            core.adapter_event(session, event);
+            if let Some(event) = core.hold_for_look(session, event) {
+                core.adapter_event(session, event);
+            }
             Ok(())
         })
     }
@@ -46,6 +48,7 @@ impl Core {
         session: &SessionId,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
+            core.release_held(session, "its worker ended before the guide was looked at");
             core.worker_gone(session, true);
             Ok(())
         })
@@ -77,7 +80,7 @@ impl Core {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn adapter_event(&mut self, sid: &SessionId, event: AdapterEvent) {
+    pub(crate) fn adapter_event(&mut self, sid: &SessionId, event: AdapterEvent) {
         let Some(session) = self.state.sessions.get(sid).cloned() else {
             return;
         };
@@ -152,6 +155,9 @@ impl Core {
                 self.fence(sid, FenceReason::OpenFailed { reason });
             }
             AdapterEvent::Prepared { turn } => self.on_prepared(sid, &turn),
+            AdapterEvent::ProjectGiven { turn, subagents } => {
+                self.project_given(sid, &turn, subagents);
+            }
             AdapterEvent::Accepted { turn, attempt } => {
                 self.acknowledge(sid, Some(&turn), &attempt, SteerAck::Incorporated);
             }
@@ -700,10 +706,20 @@ impl Core {
         ) {
             self.hook_window.insert(turn.conversation.clone(), self.now);
         }
+        if matches!(
+            turn.state,
+            TurnState::Finished {
+                result: TurnResult::Completed { .. },
+                ..
+            }
+        ) {
+            turn.project_line = self.project_says(&turn);
+        }
         self.put_turn(turn.clone());
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
         };
+        self.project_read(&turn, result);
         self.wake_ended(&turn, result);
         self.resume_ended(
             &turn,
@@ -766,7 +782,10 @@ impl Core {
         }
         match result {
             TurnResult::Completed { parts, files } => {
-                self.answer(&turn, parts, files);
+                if !self.reassess(&turn) {
+                    self.confirm_reports(&turn);
+                    self.answer(&turn, parts, files);
+                }
                 for oid in &not_sent {
                     let waits = self.original(oid);
                     if waits.is_ok_and(|o| o.phase == Phase::Submitting) {
@@ -815,6 +834,7 @@ impl Core {
                 }
             }
             TurnResult::Interrupted { cause, parts } => {
+                self.give_held(&turn, &mut exposed);
                 if let Some(stopped) = &turn.stopped_early {
                     self.tell_deadline(&turn, &exposed, parts, stopped);
                 }
@@ -840,6 +860,7 @@ impl Core {
                 }
             }
             TurnResult::Uncertain => {
+                self.give_held(&turn, &mut exposed);
                 if past_deadline.is_some() {
                     self.deliver_last_draft(&turn, &exposed);
                 }
@@ -868,6 +889,22 @@ impl Core {
             let due = self.now.plus(self.config.interrupt_grace_ms);
             self.links.entry(turn.session).or_default().steers_due = Some(due);
         }
+    }
+
+    /// A turn that was to reassess a held result was cut: that result is
+    /// delivered after all, marked as it stood, and what it answers is no
+    /// longer the cut turn's.
+    fn give_held(&mut self, turn: &Turn, exposed: &mut Vec<OriginalId>) {
+        let Some((mut kept, parts, files)) = self.held_result(turn) else {
+            return;
+        };
+        kept.originals.clone_from(&turn.originals);
+        self.confirm_reports(&kept);
+        self.answer(&kept, &parts, &files);
+        exposed.retain(|o| {
+            self.original(o)
+                .is_ok_and(|o| matches!(o.phase, Phase::Submitting | Phase::Accepted))
+        });
     }
 
     fn has_open(&self, turn: &TurnId) -> bool {
@@ -1070,7 +1107,9 @@ impl Core {
                 // The question and a reminder of it have one answer.
                 if !given.contains(&cid) {
                     let parts = self.naming_files(turn, parts, files);
-                    let (state, lines) = self.said_of(&cid, &o.id, turn, &parts);
+                    let (state, mut lines) = self.said_of(&cid, &o.id, turn, &parts);
+                    lines.extend(turn.project_line.clone());
+                    self.worked_at(&cid, turn);
                     let stopped = turn.stopped_early.clone();
                     self.consultation_return(&cid, &parts, stopped, state, &lines);
                     given.push(cid);
@@ -1276,6 +1315,26 @@ impl Core {
                 1,
                 DeliveryKind::Notice,
                 stopped.notice(true),
+            );
+        }
+        let warned = turn
+            .and_then(|t| self.state.turns.get(t))
+            .filter(|t| Self::project_warns(t))
+            .and_then(|t| t.project_line.clone());
+        if let Some(line) = warned
+            && n > 0
+            && kind == DeliveryKind::Answer
+            && destination.surface != Surface::Internal
+        {
+            self.create_delivery(
+                turn.cloned(),
+                covers.to_vec(),
+                destination.clone(),
+                audience.clone(),
+                0,
+                1,
+                DeliveryKind::Notice,
+                line,
             );
         }
         taken
@@ -1872,6 +1931,7 @@ impl Core {
             });
         }
         self.check_commissions();
+        self.looks_tick();
         self.retry_opens();
         let unanswered: Vec<SessionId> = self
             .links
@@ -1933,6 +1993,11 @@ impl Core {
     /// Asks a running turn to stop: natively, or by the proven equivalent
     /// (ending the session's worker, which touches no other session).
     pub(crate) fn request_interrupt(&mut self, t: &Turn, reason: InterruptReason) {
+        // Its result is here and waits only for a look at its guide.
+        self.release_held(&t.session, "it was stopped before the guide was looked at");
+        if !self.state.turns.get(&t.id).is_none_or(Turn::is_live) {
+            return;
+        }
         let mut turn = t.clone();
         if turn.interrupt_requested.is_some() && reason != InterruptReason::Human {
             return;

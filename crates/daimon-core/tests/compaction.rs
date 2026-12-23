@@ -30,6 +30,7 @@ fn prepare(s: &mut Sim, sid: &SessionId) -> (TurnId, Vec<TurnInput>, Option<Stri
             turn,
             inputs,
             continuity,
+            ..
         }) => (turn, inputs, continuity),
         other => panic!("no prepare: {other:?}"),
     }
@@ -76,7 +77,10 @@ fn continuation(s: &mut Sim, sid: &SessionId) -> (TurnId, Option<String>) {
     );
     match s.take_request(sid, |r| matches!(r, Request::Continuation { .. })) {
         Some(Request::Continuation {
-            decision: ContinuationDecision::Continue { turn, continuity },
+            decision:
+                ContinuationDecision::Continue {
+                    turn, continuity, ..
+                },
             ..
         }) => (turn, continuity),
         other => panic!("no continuation: {other:?}"),

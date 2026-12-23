@@ -28,6 +28,7 @@ fn ask_c9() -> ControllerOp {
         question: "what do you know?".into(),
         scope: ConsultScope::Conversation,
         visibility: Visibility::Private,
+        project: None,
     }
 }
 

@@ -16,3 +16,4 @@ marked superseded.
 | [0009](0009-production-adapters.md) | Production adapters share a kit; native fixture harnesses stand in for harnesses | accepted |
 | [0010](0010-goal-waiting.md) | A goal waits as a state; deterministic events wake it | proposed |
 | [0011](0011-commissions.md) | Work handed over is a commission: one record until it is closed | proposed |
+| [0012](0012-project-context.md) | The project travels with the work: its guide, at one commit, is given and checked by the core | proposed |

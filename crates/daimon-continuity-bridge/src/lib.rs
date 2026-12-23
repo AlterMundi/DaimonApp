@@ -552,6 +552,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             relocating_to: None,
             compacted: None,
             transcript: None,
+            projects: Vec::new(),
         },
     )?;
     put(
@@ -572,6 +573,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             relocating_to: None,
             compacted: None,
             transcript: None,
+            projects: Vec::new(),
         },
     )?;
     let workspace = session_row
@@ -601,6 +603,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             arbiter: false,
             // The entry sets it at every start (#1779 review).
             home_surface: None,
+            project: None,
         },
     )?;
     // The topic's durable stop decides whether it is stopped (crosscheck 7a
@@ -707,6 +710,8 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             dedup: Some(format!("tg:{update}")),
             envelope: Some(SurfaceEnvelope::telegram(&payload)),
             commission: None,
+            project: None,
+            reassess: None,
         };
         put(&mut docs, "original", &id.0, &o)?;
     }
@@ -1462,6 +1467,8 @@ fn original(
         dedup: Some(dedup),
         envelope: None,
         commission: None,
+        project: None,
+        reassess: None,
     })
 }
 
@@ -1655,6 +1662,7 @@ fn carry_more(
             depth: 0,
             stopped_early: None,
             commission: None,
+            project: None,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),

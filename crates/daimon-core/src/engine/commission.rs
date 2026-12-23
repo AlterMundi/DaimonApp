@@ -29,8 +29,8 @@ use crate::ids::{ConsultationId, ConversationId, OriginalId, Timestamp, TurnId};
 use crate::model::{
     Attachment, Audience, Author, Commission, CommissionState, ConsultScope, Consultation,
     ConsultationState, Conversation, InputKind, Obligation, ObligationState, Original, Phase,
-    Receipts, Report, ReportState, ResultPart, ReturnAddress, Surface, TaskEnd, Turn, TurnKind,
-    TurnResult, Visibility, Wait, WaitBy, WakeClass, WakeOn, short_time,
+    ProjectMark, Receipts, Report, ReportState, ResultPart, ReturnAddress, Surface, TaskEnd, Turn,
+    TurnKind, TurnResult, Visibility, Wait, WaitBy, WakeClass, WakeOn, short_time,
 };
 
 /// The longest a check is put off.
@@ -479,6 +479,7 @@ impl Core {
         o.dedup = Some(format!("{REMINDER}{id}:{n}"));
         o.envelope = None;
         o.commission = None;
+        o.reassess = None;
         self.emit(EventKind::OriginalReceived {
             original: o.id.clone(),
             conversation: o.conversation.clone(),
@@ -661,6 +662,8 @@ impl Core {
             dedup,
             envelope: None,
             commission: None,
+            project: c.project.clone(),
+            reassess: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: rid.clone(),
@@ -691,6 +694,7 @@ impl Core {
         on: WaitCondition,
         check_ms: Option<u64>,
         every_ms: Option<u64>,
+        project: Option<String>,
     ) -> ControllerReply {
         let refused = ControllerReply::Refused {
             reason: ControllerRefusal::InvalidArguments,
@@ -722,6 +726,7 @@ impl Core {
         let awaited = wait.awaited();
         let serves = live.and_then(|t| self.served_by(t));
         let cid = self.open_work(&conv.id, Some(label), serves, link, wait, check_ms);
+        self.work_for(&cid, conv, project);
         self.count_work(&conv.id, live);
         let own = match conv
             .session
@@ -745,6 +750,26 @@ impl Core {
             note: Some(format!(
                 "Registered as commission {cid}. Its end ({awaited}) comes back to you as a message, with or without a goal, also after a restart; if it has not ended by {check} you are told. You can end your turn.{own}"
             )),
+        }
+    }
+
+    /// External work is for a project, at the revision its conversation has:
+    /// its end says whether that changed meanwhile.
+    fn work_for(&mut self, cid: &ConsultationId, conv: &Conversation, project: Option<String>) {
+        let Some(id) = project else { return };
+        let session = conv.session.as_ref();
+        let live = session.and_then(|s| self.live_turn(s));
+        let revision = live
+            .and_then(|t| t.project)
+            .filter(|p| p.id == id)
+            .and_then(|p| p.revision)
+            .or_else(|| {
+                let s = self.state.sessions.get(session?)?;
+                s.projects.iter().find(|p| p.id == id)?.revision.clone()
+            });
+        if let Some(mut c) = self.state.consultations.get(cid).cloned() {
+            c.project = Some(ProjectMark { id, revision });
+            self.put_consultation(c);
         }
     }
 
@@ -807,6 +832,7 @@ impl Core {
                 serves,
                 ..Commission::default()
             }),
+            project: None,
         });
         self.emit(EventKind::ConsultationOpened {
             consultation: cid.clone(),
@@ -1141,6 +1167,85 @@ impl Core {
             .map_or(&[][..], |m| &m.reports);
         let texts: Vec<String> = parts.iter().map(|p| p.text.clone()).collect();
         said(reports, &turn.id, &texts, &[&request.0, &cid.0], &cid.0)
+    }
+
+    /// Whether an original is a request another conversation here made.
+    pub(crate) fn is_asked(&self, o: &Original) -> bool {
+        self.requested(o).is_some()
+    }
+
+    /// The revision a consultation's result was worked at.
+    pub(crate) fn worked_at(&mut self, cid: &ConsultationId, turn: &Turn) {
+        let Some(p) = &turn.project else { return };
+        if let Some(mut c) = self.state.consultations.get(cid).cloned()
+            && let Some(m) = c.project.as_mut()
+            && m.id == p.id
+        {
+            m.revision.clone_from(&p.revision);
+            self.put_consultation(c);
+        }
+    }
+
+    /// The reports a turn made on the commission of an original, taken off
+    /// it while its result is held (#1914): they go with the result.
+    pub(crate) fn take_reports(&mut self, o: &mut Original, turn: &TurnId) -> Vec<Report> {
+        let taken = |m: &mut Commission| {
+            let (of, rest) = std::mem::take(&mut m.reports)
+                .into_iter()
+                .partition(|r: &Report| r.turn.as_ref() == Some(turn));
+            m.reports = rest;
+            of
+        };
+        let mut out: Vec<Report> = o.commission.as_mut().map(taken).unwrap_or_default();
+        if let Some(mut c) = self
+            .requested(o)
+            .and_then(|c| self.state.consultations.get(&c).cloned())
+            && let Some(m) = c.commission.as_mut()
+        {
+            out.extend(taken(m));
+            self.put_consultation(c);
+        }
+        out
+    }
+
+    /// A turn that confirmed a held result and reported nothing itself
+    /// reports what the first one did.
+    pub(crate) fn confirm_reports(&mut self, turn: &Turn) {
+        for oid in &turn.originals {
+            let Some(mut o) = self.state.originals.get(oid).cloned() else {
+                continue;
+            };
+            let kept = o.reassess.as_mut().map(|r| std::mem::take(&mut r.reports));
+            let Some(kept) = kept.filter(|r| !r.is_empty()) else {
+                continue;
+            };
+            let again: Vec<Report> = kept
+                .into_iter()
+                .map(|r| Report {
+                    turn: Some(turn.id.clone()),
+                    ..r
+                })
+                .collect();
+            let said = |m: &Commission| m.reports.iter().any(|r| r.turn.as_ref() == Some(&turn.id));
+            if let Some(mut c) = self
+                .requested(&o)
+                .and_then(|c| self.state.consultations.get(&c).cloned())
+            {
+                let mut m = c.commission.take().unwrap_or_default();
+                if !said(&m) {
+                    m.reports.extend(again);
+                }
+                c.commission = Some(m);
+                self.put_consultation(c);
+            } else if outside_request(&o).is_some() {
+                let mut m = o.commission.take().unwrap_or_default();
+                if !said(&m) {
+                    m.reports.extend(again);
+                }
+                o.commission = Some(m);
+            }
+            self.put_original(o);
+        }
     }
 
     /// The commissions whose requests a turn answers.

@@ -310,6 +310,7 @@ fn a_return_of_an_own_consultation_takes_a_person_steer() {
                 question: "audit this".into(),
                 scope: ConsultScope::Conversation,
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );

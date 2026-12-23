@@ -293,6 +293,7 @@ async function run(o) {
     PreToolUse: [{ hooks: [hook('tool')] }],
     Stop: [{ hooks: [hook('stop')] }],
     UserPromptSubmit: [{ hooks: [hook('prompt')] }],
+    SubagentStart: [{ hooks: [hook('subagent')] }],
   };
 
   // Streaming input. A message is `queued` here, then handed to the SDK; it

@@ -19,9 +19,9 @@ use crate::ids::{
 use crate::model::{
     Author, BindingState, ConsultScope, Consultation, ConsultationState, Conversation, Delivery,
     DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold, HoldScope, InputKind,
-    InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, Receipts,
-    RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface,
-    Turn, TurnKind, TurnResult, TurnState, WakeClass,
+    InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, ProjectMark,
+    Receipts, RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend,
+    StopRecord, Surface, Turn, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -135,6 +135,7 @@ impl Core {
                 untold_pause: None,
                 kept_texts: Vec::new(),
                 home_surface: None,
+                project: None,
             });
             Ok(())
         })
@@ -577,6 +578,7 @@ impl Core {
             relocating_to: None,
             compacted: None,
             transcript: None,
+            projects: Vec::new(),
         });
         conv.harness = Some(harness.clone());
         conv.session = Some(sid.clone());
@@ -1289,6 +1291,10 @@ impl Core {
                 self.resume.remove(&session.conversation);
                 self.native_took_wake(&session.conversation, goal_revision);
                 let turn = TurnId::new(self.next_id("t"));
+                let named = self.conversation(&session.conversation);
+                let named = named.ok().and_then(|c| c.project);
+                let (of, project) =
+                    self.project_for_turn(sid, &session.conversation, named.as_deref(), true, &[]);
                 self.put_turn(Turn {
                     id: turn.clone(),
                     session: sid.clone(),
@@ -1308,6 +1314,8 @@ impl Core {
                     read: Vec::new(),
                     heard: Vec::new(),
                     messages: 0,
+                    project: of,
+                    project_line: None,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -1320,7 +1328,11 @@ impl Core {
                     self.continuity_given(sid, at);
                     block
                 });
-                ContinuationDecision::Continue { turn, continuity }
+                ContinuationDecision::Continue {
+                    turn,
+                    continuity,
+                    project,
+                }
             }
             Err(reason) => {
                 if reason == ContinuationRefusal::Braked
@@ -1609,6 +1621,11 @@ impl Core {
         if wake.is_none() && self.background_check(sid).is_err() {
             return;
         }
+        let named = self.conversation(conversation).ok().and_then(|c| c.project);
+        if !self.guide_ready(conversation, named.as_deref(), &[]) {
+            return;
+        }
+        let (of, project) = self.project_for_turn(sid, conversation, named.as_deref(), true, &[]);
         let turn = TurnId::new(self.next_id("t"));
         let place = self.home_address(conversation).map(|home| {
             format!(
@@ -1655,6 +1672,8 @@ impl Core {
             read: Vec::new(),
             heard: Vec::new(),
             messages: 0,
+            project: of,
+            project_line: None,
         });
         if self.wake_binds(conversation) {
             self.wake_carried(conversation, &turn);
@@ -1687,6 +1706,7 @@ impl Core {
                 turn,
                 inputs: vec![input],
                 continuity,
+                project,
             },
         );
     }
@@ -1800,7 +1820,12 @@ impl Core {
             // What it was asked is its own to report, and its work to wait for.
             let own = matches!(
                 op,
-                ControllerOp::Worker { .. } | ControllerOp::Report { .. }
+                ControllerOp::Worker { .. }
+                    | ControllerOp::Report { .. }
+                    | ControllerOp::Project {
+                        set: None,
+                        clear: false
+                    }
             );
             if arbiter_turn && !own {
                 return refused(ControllerRefusal::OutOfScope);
@@ -1954,7 +1979,12 @@ impl Core {
                 question,
                 scope,
                 visibility,
+                project,
             } => {
+                let project = match project.map(|p| self.project_named(&p)).transpose() {
+                    Ok(project) => project,
+                    Err(unknown) => return unknown.into(),
+                };
                 // A conversation this core does not serve is asked through the
                 // other engine, which decides (#1728).
                 let outside =
@@ -1997,6 +2027,7 @@ impl Core {
                     question,
                     scope,
                     visibility,
+                    project.map(|id| ProjectMark { id, revision: None }),
                 );
                 ok(None, Some(cid))
             }
@@ -2005,7 +2036,15 @@ impl Core {
                 on,
                 check_ms,
                 every_ms,
+                project,
             } => {
+                let project = match project.map(|p| self.project_named(&p)).transpose() {
+                    Ok(project) => project.or_else(|| {
+                        let turn = live.as_ref().and_then(|t| t.project.as_ref());
+                        turn.map(|p| p.id.clone()).or_else(|| conv.project.clone())
+                    }),
+                    Err(unknown) => return unknown.into(),
+                };
                 // Registering work is never refused for lack of authority:
                 // its end carries the one this turn has, or none.
                 let link = match named.map(|t| self.chain_authority(&conv, t)) {
@@ -2013,13 +2052,23 @@ impl Core {
                     Some(Authority::Goal(revision, author)) => (None, Some((revision, author))),
                     Some(Authority::Revoked | Authority::None) | None => (None, None),
                 };
-                self.register_worker(&conv, live.as_ref(), link, &label, on, check_ms, every_ms)
+                self.register_worker(
+                    &conv,
+                    live.as_ref(),
+                    link,
+                    &label,
+                    on,
+                    check_ms,
+                    every_ms,
+                    project,
+                )
             }
             ControllerOp::Report {
                 commission,
                 state,
                 text,
             } => self.report(&conv, live.as_ref(), &commission, state, &text),
+            ControllerOp::Project { set, clear } => self.project_op(&conv, set.as_deref(), clear),
             // No human original is needed (Nicolás, 2026-12-19, #1778).
             ControllerOp::CreateTopic { name } => {
                 self.request_topic(&conv, named.map(|t| &t.id), call, name)
@@ -2143,6 +2192,7 @@ impl Core {
         question: String,
         scope: ConsultScope,
         visibility: crate::model::Visibility,
+        project: Option<ProjectMark>,
     ) -> ConsultationId {
         let cid = ConsultationId::new(self.next_id("c"));
         let effective_author = original
@@ -2156,6 +2206,10 @@ impl Core {
         let request = OriginalId::new(self.next_id("o"));
         // Outside this core (#1728) the request is the other engine's to keep.
         let inside = self.state.conversations.contains_key(&to);
+        let question = match &project {
+            Some(p) if !inside => crate::project::addressed(&p.id, &question),
+            _ => question,
+        };
         let queued = Original {
             id: request.clone(),
             conversation: to.clone(),
@@ -2193,6 +2247,8 @@ impl Core {
             dedup: None,
             envelope: None,
             commission: None,
+            project: project.clone(),
+            reassess: None,
         };
         if inside {
             self.put_original(queued);
@@ -2222,6 +2278,7 @@ impl Core {
             depth: self.consult_depth(live),
             stopped_early: None,
             commission: None,
+            project,
         });
         if let Some(h) = original {
             if let Some(mut o) = self.state.originals.get(&h).cloned() {
@@ -2827,6 +2884,8 @@ impl Core {
             dedup,
             envelope: None,
             commission: None,
+            project: None,
+            reassess: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: id,

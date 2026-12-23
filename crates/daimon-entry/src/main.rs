@@ -56,6 +56,7 @@ mod ledger;
 mod leftover;
 mod media;
 mod operator;
+mod project;
 mod publication;
 mod role;
 mod rollback;
@@ -237,12 +238,23 @@ pub(crate) struct Config {
     /// None: the app does not show this conversation's turns.
     #[serde(default)]
     pub app_stream: Option<stream::AppStream>,
+    /// The host's projects (#1914, project.rs): the owner's list
+    /// (`daimon.projects/v1`) every entry of the host reads. None: no work
+    /// is given a project's guide.
+    #[serde(default)]
+    pub projects_registry: Option<PathBuf>,
 }
 
 impl Config {
     /// Where the files of messages are, each named by its SHA-256.
     pub fn attachments(&self) -> PathBuf {
         self.dir.join("attachments")
+    }
+
+    /// The host's projects, if the owner lists them.
+    pub fn projects(&self) -> Option<Arc<dyn daimon_core::project::Projects>> {
+        let file = self.projects_registry.as_deref()?;
+        Some(Arc::new(project::Source::new(file)))
     }
 
     /// Every adapter by the harness it serves: `adapter` for
@@ -732,6 +744,7 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             .consultation_deadline_ms
             .unwrap_or(d.consultation_deadline_ms),
         outside_consult: config.ask_outside,
+        projects: config.projects(),
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
             base_context: Some(body::base_context(config)),

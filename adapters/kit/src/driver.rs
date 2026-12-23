@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
-    ControllerOp, ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn,
-    Request, SteerAck, TaskEnded, TurnInput, WaitCondition,
+    ControllerOp, ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult,
+    ProjectContext, RecoveredTurn, Request, SteerAck, TaskEnded, TurnInput, WaitCondition,
 };
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
@@ -363,6 +363,11 @@ pub trait Backend {
     fn translate(&mut self, kit: &mut Kit, generation: u64, value: Value) -> Vec<Native>;
     /// A native process's output closed.
     fn exited(&mut self, kit: &mut Kit, generation: u64) -> Vec<Native>;
+    /// Whether the native process that serves now gives its own subagents
+    /// what [`Kit::project`] says (a `SubagentStart` hook it runs).
+    fn gives_subagents(&self) -> bool {
+        false
+    }
     /// A hook helper's call (harnesses with command hooks); the backend
     /// replies on `reply`, now or later.
     fn hook(
@@ -421,6 +426,9 @@ pub struct Kit {
     pub version: String,
     /// The latest turn answers a person.
     pub from_person: bool,
+    /// What the subagents of the turn that runs are given of its project
+    /// (1.15, #1914).
+    pub project: Option<String>,
     /// The HOME of the harness alone, where it is not the configuration's: an
     /// account's. What else the kit starts stays on that one.
     pub native_home: Option<String>,
@@ -904,6 +912,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         seq: 0,
         version: String::new(),
         from_person: false,
+        project: None,
         prepared: std::sync::Mutex::new(None),
         composer: None,
     };
@@ -1071,7 +1080,14 @@ fn register_worker(args: &Value) -> Result<ControllerOp, String> {
         on,
         check_ms: millis(args, "check_seconds"),
         every_ms: millis(args, "every_seconds"),
+        project: named(args, "project"),
     })
+}
+
+/// A name in a call's arguments; an empty one is none.
+fn named(args: &Value, key: &str) -> Option<String> {
+    let name = args[key].as_str()?.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// The `report` tool's arguments as a controller call.
@@ -1355,7 +1371,8 @@ impl<B: Backend> Driver<B> {
                 turn,
                 inputs,
                 continuity,
-            } => self.prepare(turn, inputs, continuity.as_deref()),
+                project,
+            } => self.prepare(turn, inputs, continuity.as_deref(), project),
             Request::Commit { turn } => self.commit(&turn),
             Request::Steer { turn, input } => self.steer(&turn, input),
             Request::Interrupt { turn } => {
@@ -1432,6 +1449,19 @@ impl<B: Backend> Driver<B> {
                         }
                         ControllerReply::Refused { reason } => {
                             (false, format!("refused: {reason:?}. {}", way_out(*reason)))
+                        }
+                        ControllerReply::UnknownProject { known, why } => {
+                            let known = if known.is_empty() {
+                                "none".to_string()
+                            } else {
+                                known.join(", ")
+                            };
+                            (
+                                false,
+                                format!(
+                                    "refused: {why}. Known projects: {known}. Nothing was done: call again with one of them, or with no project."
+                                ),
+                            )
                         }
                     };
                     let _ = tx.send(json!({ "ok": ok, "text": text }));
@@ -1662,7 +1692,25 @@ impl<B: Backend> Driver<B> {
         out
     }
 
-    fn prepare(&mut self, turn: TurnId, mut inputs: Vec<TurnInput>, continuity: Option<&str>) {
+    /// The project of a turn, as this harness gives it: its own subagents get
+    /// it, or the session is told to pass it on.
+    fn work_for(&mut self, project: Option<Box<ProjectContext>>) -> Option<Box<ProjectContext>> {
+        self.kit.project = project.as_deref().map(render::project_brief);
+        let mut project = project?;
+        if !self.b.gives_subagents() {
+            project.status.push('\n');
+            project.status.push_str(render::PROJECT_BY_HAND);
+        }
+        Some(project)
+    }
+
+    fn prepare(
+        &mut self,
+        turn: TurnId,
+        mut inputs: Vec<TurnInput>,
+        continuity: Option<&str>,
+        project: Option<Box<ProjectContext>>,
+    ) {
         if self.jpath.is_none() {
             // The session never opened: nothing is accepted here.
             return refuse(turn, RefusalReason::Unavailable, None);
@@ -1677,7 +1725,8 @@ impl<B: Backend> Driver<B> {
             std::process::exit(3);
         }
         self.kit.from_person = inputs.iter().any(render::from_person);
-        let content = match self.ready(&mut inputs, continuity) {
+        let named = project.is_some();
+        let content = match self.ready(&mut inputs, continuity, project) {
             Ok(content) => content,
             Err(e) => {
                 eprintln!("native unavailable: {e}");
@@ -1716,7 +1765,17 @@ impl<B: Backend> Driver<B> {
             self.journal.turns.pop();
             return refuse(turn, RefusalReason::Unavailable, None);
         }
+        if named {
+            self.say_subagents(&turn);
+        }
         Kit::emit(&AdapterEvent::Prepared { turn });
+    }
+
+    fn say_subagents(&self, turn: &TurnId) {
+        Kit::emit(&AdapterEvent::ProjectGiven {
+            turn: turn.clone(),
+            subagents: self.b.gives_subagents(),
+        });
     }
 
     fn commit(&mut self, turn: &TurnId) {
@@ -1761,6 +1820,7 @@ impl<B: Backend> Driver<B> {
         &mut self,
         inputs: &mut [TurnInput],
         continuity: Option<&str>,
+        project: Option<Box<ProjectContext>>,
     ) -> Result<render::Content, String> {
         let pictures = self.name_files(inputs)?;
         self.kit.choose_model()?;
@@ -1774,6 +1834,8 @@ impl<B: Backend> Driver<B> {
         }
         revived?;
         self.b.attach(&mut self.kit, inputs)?;
+        // Read once the process that serves the turn is there.
+        let project = self.work_for(project);
         let seed = self.seed.clone().filter(|_| !self.journal.taken());
         let previous = self.journal.turns.last().and_then(|t| t.outcome.as_ref());
         let note = crate::context::note(previous, inputs);
@@ -1781,6 +1843,7 @@ impl<B: Backend> Driver<B> {
         Ok(render::Content::Turn {
             seed,
             continuity,
+            project,
             note,
             at,
             pictures,
@@ -2653,7 +2716,12 @@ impl<B: Backend> Driver<B> {
                     stopped_early: None,
                 });
             }
-            ContinuationDecision::Continue { turn, continuity } => {
+            ContinuationDecision::Continue {
+                turn,
+                continuity,
+                project,
+            } => {
+                let project = self.work_for(project);
                 self.journal.push(JTurn {
                     turn: turn.clone(),
                     attempts: Vec::new(),
@@ -2670,7 +2738,10 @@ impl<B: Backend> Driver<B> {
                 let full = continuity.is_some()
                     || self.compacted
                     || self.goal_told != Some(self.goal.revision);
-                let text = render::continuation(&self.goal, full, continuity.as_deref());
+                let mut text = render::continuation(&self.goal, full, continuity.as_deref());
+                if let Some(p) = &project {
+                    text.insert_str(0, &format!("{}\n\n", render::project(p)));
+                }
                 a.content = render::Content::Continuation(text);
                 self.goal_told = Some(self.goal.revision);
                 self.compacted = false;
@@ -2694,6 +2765,11 @@ impl<B: Backend> Driver<B> {
                         stopped_early: None,
                     });
                     return;
+                }
+                if project.is_some()
+                    && let Some(id) = self.turn.as_ref().map(|a| a.id.clone())
+                {
+                    self.say_subagents(&id);
                 }
                 let here = self.b.continues_here(&mut self.kit);
                 if let Some(a) = self.turn.as_mut() {
@@ -2746,6 +2822,10 @@ impl<B: Backend> Driver<B> {
                     return;
                 }
             },
+            "project" => ControllerOp::Project {
+                set: named(args, "set"),
+                clear: args["clear"] == true,
+            },
             "create_topic" => ControllerOp::CreateTopic { name: s("name") },
             "consult" => ControllerOp::Consult {
                 to: ConversationId::new(s("to")),
@@ -2760,6 +2840,7 @@ impl<B: Backend> Driver<B> {
                 } else {
                     Visibility::Private
                 },
+                project: named(args, "project"),
             },
             other => {
                 let _ = reply.send(json!({ "ok": false, "text": format!("unknown tool {other}") }));
@@ -2883,6 +2964,7 @@ mod tests {
                 },
                 check_ms: Some(600_000),
                 every_ms: None,
+                project: None,
             })
         );
         assert!(register_worker(&json!({ "label": "tests" })).is_err());

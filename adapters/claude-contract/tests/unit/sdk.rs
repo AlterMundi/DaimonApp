@@ -214,11 +214,14 @@ fn a_repeated_init_keeps_the_running_tasks() {
     }));
     let init = json!({ "type": "system", "subtype": "init", "capabilities": [] });
     assert_eq!(
-        background(&sdk.frame(&init)),
+        background(&sdk.frame(&init, None)),
         vec![vec!["Review (local_agent)".to_string()]]
     );
     sdk.background.clear(); // as `start` leaves it for a new process
-    assert_eq!(background(&sdk.frame(&init)), vec![Vec::<String>::new()]);
+    assert_eq!(
+        background(&sdk.frame(&init, None)),
+        vec![Vec::<String>::new()]
+    );
 }
 
 fn kept(f: &std::path::Path) -> serde_json::Value {

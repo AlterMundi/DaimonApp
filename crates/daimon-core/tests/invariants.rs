@@ -391,6 +391,7 @@ fn consultation_has_one_owner() {
                 question: "fair?".into(),
                 scope: ConsultScope::Arbiter,
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );
@@ -442,6 +443,7 @@ fn consultation_has_one_owner() {
                 question: "x".into(),
                 scope: ConsultScope::Conversation,
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );
@@ -1659,6 +1661,7 @@ fn consultation_return_keeps_part_audiences() {
                     question: "q".into(),
                     scope: ConsultScope::Conversation,
                     visibility: Visibility::Private,
+                    project: None,
                 },
             },
         );
@@ -1909,6 +1912,7 @@ fn return_before_the_consulting_turn_ends_answers_once() {
                     question: "fair?".into(),
                     scope: ConsultScope::Arbiter,
                     visibility: Visibility::Private,
+                    project: None,
                 },
             },
         );
@@ -2106,6 +2110,7 @@ fn return_carries_corrections_but_no_private_message() {
                 question: "q".into(),
                 scope: ConsultScope::Conversation,
                 visibility: Visibility::Private,
+                project: None,
             },
         },
     );

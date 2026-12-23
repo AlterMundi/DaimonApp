@@ -199,6 +199,7 @@ fn own_work(c: &Current) -> Vec<ControllerOp> {
             on: file(path),
             check_ms: None,
             every_ms: Some(10_000),
+            project: None,
         })
         .collect();
     if let Some(paths) = &c.directives.wait_files {
@@ -548,6 +549,7 @@ impl Fixture {
                                 question: strip(&self.goal.objective),
                                 scope: ConsultScope::Conversation,
                                 visibility: Visibility::Private,
+                                project: None,
                             },
                         });
                     }
@@ -868,6 +870,7 @@ impl Fixture {
                     question,
                     scope,
                     visibility: Visibility::Private,
+                    project: None,
                 },
             });
         }

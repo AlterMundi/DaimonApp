@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::brake::waits_on_brake;
+use super::commission::is_request;
 use super::{Core, Effect, binding_key};
 use crate::contract::{InterruptSupport, Request, TurnInput, during_turn};
 use crate::error::CoreError;
@@ -12,8 +13,9 @@ use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, Timestamp, Tu
 use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
     DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
-    Obligation, ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState,
-    Shown, Surface, SurfaceEnvelope, Turn, TurnKind, TurnResult, TurnState, WakeClass,
+    Obligation, ObligationState, Original, Phase, ProjectMark, Receipts, ReturnAddress, Session,
+    SessionState, Shown, Surface, SurfaceEnvelope, Turn, TurnKind, TurnResult, TurnState,
+    WakeClass,
 };
 
 /// An original as a transport hands it to the core.
@@ -124,6 +126,30 @@ impl Core {
         self.run(now, |core| core.receive_inner(incoming))
     }
 
+    /// Receives an original that is about a project (#1914), by its id as the
+    /// registry gives it.
+    ///
+    /// # Errors
+    /// As [`Core::receive`].
+    pub fn receive_about(
+        &mut self,
+        now: crate::ids::Timestamp,
+        incoming: Incoming,
+        project: Option<String>,
+    ) -> Result<Received, CoreError> {
+        self.run(now, |core| {
+            let received = core.receive_inner(incoming)?;
+            if let Some(id) = project
+                && !received.duplicate
+                && let Ok(mut o) = core.original(&received.original)
+            {
+                o.project = Some(ProjectMark { id, revision: None });
+                core.store_original(o);
+            }
+            Ok(received)
+        })
+    }
+
     pub(crate) fn receive_inner(&mut self, incoming: Incoming) -> Result<Received, CoreError> {
         self.conversation(&incoming.conversation)?;
         if let Some(key) = &incoming.dedup {
@@ -176,6 +202,8 @@ impl Core {
             dedup: incoming.dedup,
             envelope: incoming.envelope,
             commission: None,
+            project: None,
+            reassess: None,
         };
         self.put_original(original);
         self.emit(EventKind::OriginalReceived {
@@ -341,9 +369,28 @@ impl Core {
         let batch = self.next_batch(&conv.id, separate);
         if batch.is_empty() {
             self.resume_goal_turn(&conv.id, &sid);
-        } else {
+        } else if self.batch_ready(&conv.id, &batch) {
             self.start_turn(&sid, &conv.id, &batch);
         }
+    }
+
+    /// The project a batch is for: one per turn, that of its first original.
+    fn batch_project(&self, batch: &[OriginalId]) -> (Option<String>, Vec<ProjectMark>) {
+        let of = |id: &OriginalId| self.state.originals.get(id);
+        let project = batch.first().and_then(of).and_then(|o| self.project_of(o));
+        let marks = batch
+            .iter()
+            .filter_map(of)
+            .filter(|o| o.consultation.is_some() && !is_request(o))
+            .filter_map(|o| o.project.clone())
+            .filter(|m| Some(&m.id) == project.as_ref())
+            .collect();
+        (project, marks)
+    }
+
+    fn batch_ready(&mut self, conv: &ConversationId, batch: &[OriginalId]) -> bool {
+        let (project, marks) = self.batch_project(batch);
+        self.guide_ready(conv, project.as_deref(), &marks)
     }
 
     /// Sends `open` when the worker is up. Returns false while the session
@@ -489,7 +536,10 @@ impl Core {
         class
             .iter()
             .filter(|o| {
-                o.audience == lead.audience && destination(o) == destination(lead) && !alone(o)
+                o.audience == lead.audience
+                    && destination(o) == destination(lead)
+                    && !alone(o)
+                    && self.project_of(o) == self.project_of(lead)
             })
             .take_while(|o| fits(o))
             .map(|o| o.id.clone())
@@ -615,6 +665,13 @@ impl Core {
         let cut = self.last_was_cut(conv);
         let rested = self.rested_spans(conv);
         let turn_id = TurnId::new(self.next_id("t"));
+        let (named, marks) = self.batch_project(batch);
+        // Returned work names its project; whether this conversation works
+        // for it is another matter.
+        let own = self.conversation(conv).ok().and_then(|c| c.project);
+        let works = marks.is_empty() || own == named;
+        let (of, project) = self.project_for_turn(sid, conv, named.as_deref(), works, &marks);
+        let mut again = None;
         let mut inputs = Vec::new();
         for oid in batch {
             let Some(mut o) = self.state.originals.get(oid).cloned() else {
@@ -639,12 +696,16 @@ impl Core {
                 input.text.push_str(&note);
             }
             inputs.push(input);
+            again = again.or_else(|| Self::reassess_note(&o));
             o.attempts.push(aid);
             self.put_original(o);
             self.set_phase(oid, Phase::Submitting);
         }
         if cut && let Some(last) = inputs.last_mut() {
             last.text.push_str(CUT_BEFORE);
+        }
+        if let (Some(note), Some(last)) = (again, inputs.last_mut()) {
+            last.text.push_str(&note);
         }
         self.put_turn(Turn {
             id: turn_id.clone(),
@@ -665,6 +726,8 @@ impl Core {
             read: Vec::new(),
             heard: Vec::new(),
             messages: 0,
+            project: of,
+            project_line: None,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),
@@ -682,6 +745,7 @@ impl Core {
                 turn: turn_id,
                 inputs,
                 continuity,
+                project,
             },
         );
     }
@@ -772,6 +836,10 @@ impl Core {
                     && !self.waits_for_input(o)
                     && o.audience == turn_audience
                     && !self.answered_elsewhere(turn, o)
+                    // Work for another project gets a turn of its own.
+                    && o.project.as_ref().is_none_or(|p| {
+                        turn.project.as_ref().is_some_and(|t| t.id == p.id)
+                    })
                     && turn_destination
                         .as_ref()
                         .is_none_or(|(surface, conversation)| {

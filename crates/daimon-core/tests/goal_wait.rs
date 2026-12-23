@@ -406,7 +406,7 @@ fn goal_wait_needs_an_active_goal_and_sane_arguments() {
     s.conversation("c1", "alpha");
     let refused = |r: ControllerReply| match r {
         ControllerReply::Refused { reason } => reason,
-        ok @ ControllerReply::Ok { .. } => panic!("{ok:?}"),
+        other => panic!("{other:?}"),
     };
     assert_eq!(
         refused(wait(&mut s, WaitCondition::Message, None)),

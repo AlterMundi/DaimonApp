@@ -19,6 +19,7 @@ mod deadline;
 mod files;
 mod handover;
 mod module;
+mod project;
 mod queue;
 mod topics;
 mod turns;
@@ -56,6 +57,7 @@ pub use module::{
     BudgetCharge, MODULE_RECORD_MAX_BYTES, ModuleCommit, ModuleCommitted, ModuleExpect,
     ModuleRefusal, ModuleSet,
 };
+pub use project::{LOOK_MAX_MS, REASSESS_MAX};
 pub use queue::{Incoming, Received};
 pub use wait::{Watch, look};
 
@@ -151,6 +153,9 @@ pub struct CoreConfig {
     /// ([`Core::ingress_accounted`]), so neither the human nor a Stop is
     /// overtaken by it. False (no journal): it goes on at once.
     pub ingress_gate: bool,
+    /// Where projects and their guides are read (#1914). None: no project
+    /// can be named here.
+    pub projects: Option<std::sync::Arc<dyn crate::project::Projects>>,
 }
 
 impl Default for CoreConfig {
@@ -183,6 +188,7 @@ impl Default for CoreConfig {
             wait_background_grace_ms: 10 * 60 * 1000,
             wait_background_max_ms: 2 * 60 * 60 * 1000,
             ingress_gate: false,
+            projects: None,
         }
     }
 }
@@ -231,6 +237,18 @@ pub enum Effect {
     Unwatch {
         /// The check's number.
         check: u64,
+    },
+    /// Read a project's guide ([`crate::project::Projects::look`]), off the
+    /// core's thread, and report it with [`Core::looked`].
+    Look {
+        /// The conversation it is read for.
+        conversation: ConversationId,
+        /// The look's number, given back in the report.
+        look: u64,
+        /// The project.
+        project: String,
+        /// The revisions whose changes since are asked for.
+        since: Vec<String>,
     },
 }
 
@@ -470,6 +488,9 @@ pub struct Core {
     /// The checks and wake prompts of waiting goals (not stored: derived
     /// from the goals' durable waits).
     pub(crate) waits: wait::Waits,
+    /// The looks at projects' guides asked for, and what waits for them
+    /// (not stored: asked again).
+    pub(crate) looks: project::Looks,
     effects: Vec<Effect>,
     events: Vec<CoreEvent>,
     dirty: BTreeSet<(&'static str, String)>,
@@ -640,6 +661,7 @@ impl Core {
             resume: BTreeMap::new(),
             ingress_owed: BTreeSet::new(),
             waits: wait::Waits::default(),
+            looks: project::Looks::default(),
             effects: Vec::new(),
             events: Vec::new(),
             dirty: BTreeSet::new(),
@@ -734,6 +756,7 @@ impl Core {
         let resume = self.resume.clone();
         let waits = self.waits.clone();
         let owed = self.ingress_owed.clone();
+        let looks = self.looks.clone();
         self.depth = 1;
         let outcome = f(self).and_then(|value| {
             self.pump();
@@ -766,6 +789,7 @@ impl Core {
             self.resume = resume;
             self.waits = waits;
             self.ingress_owed = owed;
+            self.looks = looks;
             self.state = State::load(&self.store)?;
         }
         outcome

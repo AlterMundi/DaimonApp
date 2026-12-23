@@ -486,6 +486,84 @@ pub struct Original {
     /// entry's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commission: Option<Commission>,
+    /// The project it is about (#1914), and for returned work the revision
+    /// that work was done at. Absent: the conversation's own, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectMark>,
+    /// Its result was held: it is worked on again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reassess: Option<Box<Reassess>>,
+}
+
+/// A project, and the revision of its guide some work was done at (#1914).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectMark {
+    /// The project's id.
+    pub id: String,
+    /// The revision, where it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
+
+/// How the guide a turn worked with stood when its result came back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ProjectState {
+    /// Nothing of the guide changed.
+    Current,
+    /// The guide changed since.
+    Changed {
+        /// The revision it is at now.
+        revision: String,
+        /// Its files that changed.
+        files: Vec<String>,
+    },
+    /// It could not be compared.
+    Unverified {
+        /// Why.
+        reason: String,
+    },
+}
+
+/// The project a turn works for (#1914).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnProject {
+    /// The project's id.
+    pub id: String,
+    /// The revision of the guide it has. Absent: none could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Why that revision was not known to be current when it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified: Option<String>,
+    /// The session has the guide at that revision once the turn read it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub given: bool,
+    /// The harness compacted while it ran: what it was given is a summary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compacted: bool,
+    /// Whether the harness's own subagents get it. Absent: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<bool>,
+    /// How it stood at the return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_return: Option<ProjectState>,
+}
+
+/// A result that was held for its guide (#1914): its original is worked on
+/// once more, and this is what is delivered if that turn is cut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Reassess {
+    /// The turn whose result is held.
+    pub turn: TurnId,
+    /// How many times it was given back.
+    pub rounds: u32,
+    /// Why, as the harness reads it.
+    pub why: String,
+    /// What that turn reported of the commission, for a turn that confirms
+    /// it and reports nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<Report>,
 }
 
 /// The wake class of an original (#1823, heartbeat design §9.3, §10.1).
@@ -716,6 +794,13 @@ pub struct Turn {
     /// How many messages the turn completed while it ran (`message`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub messages: u32,
+    /// The project it works for (#1914).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Box<TurnProject>>,
+    /// What its result says of its project, as it stood when it came back:
+    /// written once, so every reader of the result is told the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_line: Option<String>,
 }
 
 impl Turn {
@@ -1208,6 +1293,10 @@ pub struct Consultation {
     /// one an earlier release closed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commission: Option<Commission>,
+    /// The project it is about (#1914), and the revision its result was
+    /// worked at, where this core knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectMark>,
 }
 
 impl Consultation {
@@ -1759,6 +1848,10 @@ pub struct Session {
     /// adapter told it: named in the seed of the session that follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
+    /// The guides this native session has read whole, each at the revision
+    /// it has it at (#1914); emptied when the harness compacts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ProjectMark>,
 }
 
 /// A conversation stop requested by the human (C8).
@@ -1834,6 +1927,9 @@ pub struct Conversation {
     /// has written yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_surface: Option<Surface>,
+    /// The project it works for unless an original names another (#1914).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// A text a native session wrote outside any turn, kept until the request
