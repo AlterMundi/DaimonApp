@@ -9,9 +9,11 @@ use std::collections::BTreeMap;
 use common::{Sim, caps};
 use daimon_core::contract::{AdapterEvent, Capabilities, Request, SteerAck};
 use daimon_core::engine::status_line::StatusEnd;
-use daimon_core::ids::{SessionId, Timestamp, TurnId};
+use daimon_core::ids::{HumanId, SessionId, Timestamp, TurnId};
 use daimon_core::model::Spend;
-use daimon_core::model::{DeliveryState, ResultPart, Surface, TurnResult};
+use daimon_core::model::{
+    Author, Delivery, DeliveryState, ProgressText, ResolveAction, ResultPart, Surface, TurnResult,
+};
 use daimon_core::{CoreConfig, Store};
 
 fn plain() -> Capabilities {
@@ -207,6 +209,33 @@ fn an_answer_shown_early_is_never_missing_from_the_chat() {
         assert_eq!(chat.all(&mut s), expected);
         assert_eq!(s.outcome_of(&o), "settled");
         assert!(s.core.progress_removals(Surface::Telegram).is_empty());
+    }
+}
+
+#[test]
+fn a_person_who_settles_an_answer_that_may_be_lost_ends_its_removal() {
+    for action in [ResolveAction::Settled, ResolveAction::Dismissed] {
+        let (mut s, mut chat) = (sim(), Chat::default());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "build it");
+        let (turn, _) = s.start(&sid);
+        told(&mut s, &mut chat, &sid, &turn, &["One.", "Built."]);
+        s.outcome(&sid, &turn, completed(&["One.", "Built."]));
+        let now = s.t();
+        let id = s.core.pending_deliveries(Surface::Telegram)[0].id.clone();
+        s.core.delivery_sending(now, &id).unwrap();
+        s.core.delivery_unacknowledged(now, &id).unwrap();
+        let lost = s.delivery(&id);
+        let attempt = lost.state.attempt().unwrap().to_string();
+        let by = Author::Human {
+            id: HumanId::new("100"),
+        };
+        s.core
+            .resolve_delivery(now, (&id, &attempt), action, by, "seen".into())
+            .unwrap();
+        assert_eq!(chat.all(&mut s), ["One.\n\nBuilt."]);
+        let moved = |d: &Delivery| matches!(d.progress, Some(ProgressText::Moved { .. }));
+        assert!(!s.core.observe().deliveries.iter().any(moved));
     }
 }
 

@@ -2614,6 +2614,9 @@ impl Core {
                 DeliveryState::Resolved { action }
             };
             core.put_delivery(d);
+            if !again {
+                core.stays_in_progress(id);
+            }
             core.emit(EventKind::Delivery {
                 delivery: id.clone(),
                 state: if again { "pending" } else { "resolved" }.into(),

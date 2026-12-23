@@ -300,8 +300,9 @@ pub(crate) struct Indexes {
     pub of_turn: HashMap<TurnId, BTreeSet<DeliveryId>>,
     /// Deliveries still pending.
     pub pending: BTreeSet<DeliveryId>,
-    /// Answers still to be taken out of a progress message (#1931).
-    pub moved: BTreeSet<DeliveryId>,
+    /// Answers that also stand in a progress message, by the delivery that
+    /// carries them now (#1931).
+    pub moved: HashMap<DeliveryId, BTreeSet<DeliveryId>>,
     /// Consultations still open: what the clock checks.
     pub asked: BTreeSet<ConsultationId>,
     /// Requests of other entries whose commission has a check date here.
@@ -390,10 +391,15 @@ impl Indexes {
         } else if !add {
             self.pending.remove(&d.id);
         }
-        if add && matches!(d.progress, Some(ProgressText::Moved { .. })) {
-            self.moved.insert(d.id.clone());
-        } else if !add {
-            self.moved.remove(&d.id);
+        if let Some(ProgressText::Moved { to }) = &d.progress {
+            if add {
+                (self.moved.entry(to.clone()).or_default()).insert(d.id.clone());
+            } else if let Some(set) = self.moved.get_mut(to) {
+                set.remove(&d.id);
+                if set.is_empty() {
+                    self.moved.remove(to);
+                }
+            }
         }
     }
 }
@@ -520,6 +526,10 @@ pub struct Core {
     /// How many tools each live turn runs, by its adapter's last word (not
     /// stored: a worker that opens says it again).
     pub(crate) tools: BTreeMap<TurnId, u32>,
+    /// Texts to take out of a progress message now: their answer arrived
+    /// (not stored: derived). One whose answer may not have arrived costs a
+    /// pass nothing.
+    pub(crate) to_take_out: BTreeSet<DeliveryId>,
     /// Sessions whose last turn was lost: it may go on in its harness until
     /// a new worker opened (not stored: see `recover`).
     pub(crate) left: BTreeSet<SessionId>,
@@ -729,6 +739,7 @@ impl Core {
             links: BTreeMap::new(),
             failures: BTreeMap::new(),
             tools: BTreeMap::new(),
+            to_take_out: BTreeSet::new(),
             left: BTreeSet::new(),
             found: BTreeMap::new(),
             ended_by_stop: BTreeSet::new(),
@@ -755,6 +766,7 @@ impl Core {
             volatile: false,
             wake: std::sync::Arc::default(),
         };
+        core.see_all_taken_out();
         core.run(now, |core| {
             core.adopt_turns();
             core.recover();
@@ -873,6 +885,7 @@ impl Core {
             self.waits = waits;
             self.ingress_owed = owed;
             self.state = State::load(&self.store)?;
+            self.see_all_taken_out();
         }
         outcome
     }
@@ -1041,7 +1054,9 @@ impl Core {
             self.state.idx.delivery(&old, false);
         }
         self.state.idx.delivery(&v, true);
-        self.state.deliveries.insert(v.id.clone(), v);
+        let id = v.id.clone();
+        self.state.deliveries.insert(id.clone(), v);
+        self.see_taken_out(&id);
     }
     pub(crate) fn put_consultation(&mut self, v: Consultation) {
         self.dirty.insert(("consultation", v.id.0.clone()));
