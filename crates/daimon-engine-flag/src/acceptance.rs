@@ -312,7 +312,8 @@ pub fn without_report(key: &str) -> String {
         .collect();
     format!(
         "moving {key} to the new core needs its acceptance report as the last argument: \
-`scripts/topic_acceptance.py {key} --entry ENTRY_JSON --flag THIS_BINARY --store OLD_STORE --gateway GATEWAY_TOML --out REPORT`. \
+`scripts/topic_acceptance.py {key} --entry ENTRY_JSON --flag THIS_BINARY --store OLD_STORE --gateway GATEWAY_TOML --out REPORT --session TRANSCRIPT...`, \
+with every old session whose transcript has to be read (the report names the ones not given). \
 It keeps to the rows this conversation uses, among the {} not shown on the production entry of {}: {}. {HOW}",
         missing.len(),
         commit(),

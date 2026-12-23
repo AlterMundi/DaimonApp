@@ -200,13 +200,13 @@ def evidence(db, terms, entry, human, chat, topic):
 # itself gives the controller (`gateway`); the body's status, a server of its
 # own there, is a tool of the foundation's.
 RENAMED = {'gateway': None, 'hmk': ('hmk', 'dmk', 'dmk_recall'), 'matrix': ('matrix', 'matrix_foundation'),
-           'home_publisher': ('home_publisher', 'home')}
+           'home_publisher': ('home_publisher', 'home'), 'hmk (writing)': ('dmk_curate',)}
 # The fields of a worker's profile that give a server, with its name. The old
 # engine's two Claude workers and its Muse one name them alike.
 FIELDS = {'sharedDmk': 'hmk', 'matrixFoundation': 'matrix_foundation', 'matrixMessaging': 'matrix_chat',
           'matrixStatusCommand': 'matrix'}
 # Servers this cannot name: they count as any, and nothing stands for them.
-UNKNOWN = 'unreadable: the own list of '
+UNKNOWN = 'unreadable: '
 CONSOLES = pathlib.Path.home() / '.config/dm-claude-console/topics.json'
 
 
@@ -236,7 +236,7 @@ def old_servers(db, gateway, consoles, chat, topic):
         worker = config.get('interaction', {}).get(f'{family}_foreground') if family in ('claude', 'muse') else None
         if not worker:
             # Its servers are in the harness's own files, which differ per route.
-            out.add(f'{UNKNOWN}{family}')
+            out.add(f'{UNKNOWN}the own list of {family}')
             continue
         command = worker['worker_command']
         owner = json.loads(pathlib.Path(command[command.index('--profile') + 1]).read_text())
@@ -245,17 +245,38 @@ def old_servers(db, gateway, consoles, chat, topic):
                 if family == 'claude' and pathlib.Path(consoles).is_file() else None
             profile = json.loads(pathlib.Path(selected).read_text()) if isinstance(selected, str) else owner
             out |= {n for field, n in FIELDS.items() if profile.get(field)} | set(profile.get('mcpServers') or {})
+            # `hmk` only reads. Its writer is a command, which the worker names
+            # to the model when it has Bash (`sharedDmkWriter`).
+            tools = profile.get('hostToolDirectory')
+            if profile.get('sharedDmk') and tools and 'Bash' in profile.get('hostTools', ['Bash']) \
+                    and os.access(pathlib.Path(tools) / 'dmk', os.X_OK):
+                out.add('hmk (writing)')
             if granted(owner.get('homePublisher') if profile is owner else None, session):
                 out.add('home_publisher')
     return out
 
 
+def not_read(db, sessions, chat, topic):
+    """The native sessions of a topic in the old engine that no transcript of
+    `sessions` is of (a transcript's file has its session's id), as
+    (harness, what it is)."""
+    read = {pathlib.Path(p).stem for p in sessions}
+    ran = db.execute(f'SELECT DISTINCT execution_harness, native_thread_id FROM turns WHERE session_id IN {S}',
+                     {'chat': chat, 'topic': topic}).fetchall()
+    ran = {(FAMILIES.get(h or 'codex', h), native) for h, native in ran}
+    out = sorted((h, f'the {h} session {native}') for h, native in ran if native and native not in read)
+    # Turns that name no session, in a topic with none read.
+    if not read and ('claude', None) in ran and not any(h == 'claude' for h, _ in out):
+        out.append(('claude', 'a claude session that the store does not name'))
+    return out
+
+
 def session_servers(path):
-    """{server: calls} of a Claude session's own transcript: every MCP server it
-    was ever offered. Names only."""
-    out, name = {}, re.compile(r'mcp__(.+?)__')
-    with open(path) as lines:
-        for line in lines:
+    """{server: calls} of a Claude session's own transcript and its subagents':
+    every MCP server it was ever offered. Names only."""
+    out, name, path = {}, re.compile(r'mcp__(.+?)__'), pathlib.Path(path)
+    for file in (path, *sorted((path.with_suffix('') / 'subagents').glob('**/*.jsonl'))):
+        for line in file.read_text().splitlines():
             if '"mcp__' not in line:
                 continue
             said = json.loads(line)
@@ -340,9 +361,13 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
         found = [evidence(db, terms - servers, entry if place == measured[0] else None, human, *place) for place in measured]
         # Declared for a topic, or used by its session: it must have it. The rest
         # a session was offered (its account's connectors, a plugin's) is only named.
-        had, seen_there = set(), {}
+        had, seen_there, unread = set(), {}, set()
         for place in measured:
             had |= old_servers(db, gateway, consoles, *place)
+            unread |= set(not_read(db, sessions, *place))
+        # Only its own transcript tells what a Claude session used beyond its
+        # configuration: one not read may have used any server.
+        had |= {f'{UNKNOWN}{what}, not given with --session' for harness, what in unread if harness == 'claude'}
         for path in sessions:
             for n, calls in session_servers(path).items():
                 seen_there[n] = seen_there.get(n, 0) + calls
@@ -358,6 +383,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
                          for s in sorted({s for r in wanted['rows'] for s in r['settings']})},
             'words': words(given, db, human, chat),
             'mcp_servers': {'old': sorted(had), 'new': sorted(listed(entry)), 'lost': missing,
+                            'sessions_not_read': sorted(what for _, what in unread),
                             'offered_unused': lost({n for n, calls in seen_there.items() if not calls} - had, listed(entry))},
         }
 
@@ -382,8 +408,9 @@ def main():
         p.add_argument(name, required=True)
     p.add_argument('--replaces', metavar='KEY', help='the conversation a fresh topic takes over: its use counts too')
     p.add_argument('--word', action='append', default=[], metavar='ROW=MESSAGE_ID')
-    p.add_argument('--session', action='append', default=[], metavar='TRANSCRIPT',
-                   help="a native Claude session of the topic: a server it used counts too, also one its configuration no longer gives")
+    p.add_argument('--session', action='extend', nargs='+', default=[], metavar='TRANSCRIPT',
+                   help="the native Claude sessions of the topic, all of them, each with its copy in every account: a server"
+                        " that one used counts too. With one not given, mcp_servers is not set")
     p.add_argument('--consoles', default=CONSOLES, help="the old engine's selection of consoles (%(default)s)")
     p.add_argument('--record', help='the acceptance record, when it is already here (else fetched with gh)')
     a = p.parse_args()
@@ -396,9 +423,14 @@ def main():
         if not any(n for e, n in report['evidence'].items() if not e.startswith(('command:', 'harness:', 'surface:'))):
             print(f'{" and ".join(report["measured"])}: no use in the store. If it takes over another conversation, name that one with --replaces', file=sys.stderr)
         servers = report['mcp_servers']
-        if servers['lost']:
-            print(f'{a.key} loses MCP servers that the old engine gives it: {", ".join(servers["lost"])}. Add them to'
+        unknown = [n for n in servers['lost'] if n.startswith(UNKNOWN)]
+        if lacks := [n for n in servers['lost'] if n not in unknown]:
+            print(f'{a.key} loses MCP servers that the old engine gives it: {", ".join(lacks)}. Add them to'
                   " the entry's adapter.mcp_servers, or the person lets go of mcp-per-topic", file=sys.stderr)
+        if unknown:
+            print(f'{a.key} may lose MCP servers this cannot read, so mcp_servers is not set: {"; ".join(unknown)}', file=sys.stderr)
+        if other := [w for w in servers['sessions_not_read'] if not w.startswith(('the claude', 'a claude'))]:
+            print(f'not read, of another harness (its servers are not compared): {", ".join(other)}', file=sys.stderr)
         if servers['offered_unused']:
             print(f'its session was also offered, and never used: {", ".join(servers["offered_unused"])}', file=sys.stderr)
         pathlib.Path(a.out).write_text(json.dumps(report, indent=1) + '\n')

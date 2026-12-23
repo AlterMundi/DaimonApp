@@ -125,9 +125,13 @@ Gateway's configuration, the topic's console profile, its Home grant) with the
 entry's list, and prints the ones that are lost. With one lost, or an old list
 it cannot read (a harness whose servers are in its own files), `mcp_servers` is
 not set, so `mcp-per-topic` holds the move. A `used` cell `mcp:NAME` counts the
-servers of that name that the topic had. For a Claude topic,
-`--session TRANSCRIPT` adds the servers its session called, also when its
-configuration no longer gives them, and names those it was only offered.
+servers of that name that the topic had. A Claude session also gets servers from
+its account or a plugin, which no configuration of the Gateway names: only its
+transcript tells which it used. So a topic that Claude ever served needs
+`--session TRANSCRIPT...` with every one of its Claude sessions. The report counts
+the servers they called, names those they were only offered, and, for each one not
+given, says so and does not set `mcp_servers`. Sessions of another harness are
+named as not read.
 
 A conversation the new core creates by itself has nothing to lose and is not
 gated. The report is evidence honestly gathered, not a signature: whoever can
