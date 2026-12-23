@@ -155,6 +155,7 @@ fn paced(s: &mut Sim, sid: &SessionId, n: u32, ran_tool: Option<bool>, ms: u64) 
                 },
                 ran_tool,
                 stopped_early: None,
+                pool_hold: None,
             },
         );
     }
@@ -186,6 +187,7 @@ fn set_own_goal(s: &mut Sim) {
             },
             ran_tool: Some(true),
             stopped_early: None,
+            pool_hold: None,
         },
     );
 }
@@ -904,6 +906,7 @@ fn a_corrected_continuation_is_not_idle() {
                 },
                 ran_tool: Some(false),
                 stopped_early: None,
+                pool_hold: None,
             },
         );
         if ack == SteerAck::Declined {

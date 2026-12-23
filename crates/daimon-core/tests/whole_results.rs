@@ -301,6 +301,7 @@ fn the_status_goes_only_to_those_who_receive_the_answer() {
                     can_continue: true,
                     ..EarlyStop::default()
                 }),
+                pool_hold: None,
             },
         );
     }

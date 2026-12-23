@@ -1841,6 +1841,7 @@ fn dissociated_receipts_change_nothing() {
             result: TurnResult::Uncertain,
             ran_tool: None,
             stopped_early: None,
+            pool_hold: None,
         },
     );
     let after = serde_json::to_string(

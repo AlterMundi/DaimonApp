@@ -715,6 +715,7 @@ impl Fixture {
                 },
                 ran_tool: Some(false),
                 stopped_early: None,
+                pool_hold: None,
             });
             return;
         }
@@ -727,6 +728,7 @@ impl Fixture {
                 },
                 ran_tool: Some(false),
                 stopped_early: None,
+                pool_hold: None,
             });
             return;
         }
@@ -838,6 +840,7 @@ impl Fixture {
                 result,
                 ran_tool: Some(true),
                 stopped_early: None,
+                pool_hold: None,
             });
             return;
         }
@@ -1047,6 +1050,7 @@ impl Fixture {
             result,
             ran_tool: None,
             stopped_early: None,
+            pool_hold: None,
         });
     }
 
@@ -1230,6 +1234,7 @@ impl Fixture {
             result,
             ran_tool: Some(ran_tool),
             stopped_early: None,
+            pool_hold: None,
         });
         for attempt in late_acks {
             Self::emit(&AdapterEvent::Steered {

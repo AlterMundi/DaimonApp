@@ -276,6 +276,7 @@ fn a_failed_commit_keeps_no_file() {
         result: done("Done", vec![f.clone()]),
         ran_tool: None,
         stopped_early: None,
+        pool_hold: None,
     };
     let t = p.s.t();
     assert!(p.s.core.on_adapter(t, &p.sid, event()).is_err());

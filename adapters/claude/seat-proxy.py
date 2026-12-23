@@ -495,11 +495,19 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
             try:
                 value = json.loads(self.rfile.read(length) or b"{}")
                 session = value["session"]
-                if not isinstance(session, str) or not SESSION.fullmatch(session) or set(value) != {
-                        "session", "textSha256", "origin"}:
+                # A typed turn's origin, the proof of the person's message it
+                # answers (its Gateway input id, for the pool's brake), or both.
+                declared = set(value) - {"session", "proof"}
+                if not isinstance(session, str) or not SESSION.fullmatch(session) or declared not in (
+                        set(), {"textSha256", "origin"}) or not (declared or "proof" in value) or (
+                        "proof" in value and value.get("origin", "human") != "human"):
                     raise ValueError
-                pooler.declare_origin(pooler.load_pool(pool_path), key=body_name + ":" + session,
-                                      digest=value["textSha256"], origin=value["origin"])
+                pool = pooler.load_pool(pool_path)
+                if declared:
+                    pooler.declare_origin(pool, key=body_name + ":" + session,
+                                          digest=value["textSha256"], origin=value["origin"])
+                if "proof" in value:
+                    pooler.declare_proof(pool, key=body_name + ":" + session, proof=value["proof"])
             except (ValueError, KeyError, TypeError):
                 return self.refuse(400, "invalid_turn_origin")
             self.send_response(204)
@@ -532,6 +540,13 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                                "judged this session's loop stuck or repeating, so the Claude pool does not move "
                                "it to another seat. It waits for its own seat, a human message in this "
                                "session, a progress verdict, or the owner's release.", refusal.get("resetsAt"))
+
+        def depleted(self, refusal):
+            log({"body": body_name, "event": "depleted_held", "status": 429})
+            return self.refuse(429, f"{pooler.DEPLETED_HELD}: {refusal.get('exhausted')} of the pool's Claude "
+                               "accounts are exhausted, so only a turn that answers a person's message gets "
+                               "another account. This session keeps its own account and waits for its quota, "
+                               "a person's message, or the owner's pass.", refusal.get("resetsAt"))
 
         def held(self, refusal):
             log({"body": body_name, "event": "breaker_held", "reason": refusal.get("held"), "status": 403})
@@ -572,6 +587,8 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                     return self.held(lease)
                 if lease.get("reason") == pooler.FAILOVER_REFUSED:
                     return self.failover_refused(lease)
+                if lease.get("reason") == pooler.DEPLETED_HELD:
+                    return self.depleted(lease)
                 if "slot" not in lease:
                     if limited or not (tried or skipped):
                         return self.refuse(429, "claude_subscription_pool_unavailable", lease.get("resetsAt"))
@@ -608,11 +625,11 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                             continue
                         limited = True
                         if not any(o["status"] == "rejected" for o in observed):
+                            # Without a reset date the account still counts as exhausted (the pool's brake).
                             reset = refusal_reset(received)
-                            if reset:
-                                pooler.record_usage(pool, None, [{"window": "five_hour", "status": "rejected",
-                                                                  "resetsAt": reset}],
-                                                    directory=lease["configurationDirectory"])
+                            pooler.record_usage(pool, None, [{"window": "five_hour", "status": "rejected",
+                                                              **({"resetsAt": reset} if reset else {})}],
+                                                directory=lease["configurationDirectory"])
                         tried.append(lease["slot"])
                         continue
                     self.headers_sent = True

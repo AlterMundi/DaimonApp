@@ -3,6 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { constants } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { access, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
@@ -490,6 +491,21 @@ async function sharedSkillPlugin(root, names, directory) {
     { mode: 0o600, flag: 'wx' });
   await symlink(root, join(path, 'skills'), 'dir');
   return { path, names };
+}
+
+// A proxied session's turn answers a person's message: its Gateway input id
+// is the pool brake's proof for the seat proxy (seat-proxy.py turn-origin).
+async function declareProof(profile, native, proof) {
+  if (!profile.seatProxy) return false;
+  const body = JSON.stringify({ session: native, proof });
+  return new Promise(resolve => {
+    const request = httpRequest({ socketPath: profile.seatProxy.socket, method: 'POST', path: '/daimon/turn-origin',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }, timeout: 3000 },
+    response => { response.resume(); resolve(response.statusCode === 204); });
+    request.on('error', () => resolve(false));
+    request.on('timeout', () => { request.destroy(); resolve(false); });
+    request.end(body);
+  });
 }
 
 async function providerEnvironment(profile, signal) {
@@ -1336,6 +1352,8 @@ async function main() {
         allowHandoff: !relocation && !handoffAcknowledgement && !nativeGoalCommand,
         // Gateway's turn marker arms the pool breaker (account-pool.py select_account).
         humanOriginal: first?.humanOriginal === true,
+        // The person's message (Gateway's input id): the pool brake's proof.
+        ...(first?.humanOriginal === true ? { humanProof: first.inputId } : {}),
         original: { email: profile.subscriptionEmail,
           configurationDirectory: profile.configurationDirectory ?? null, binary: profile.binary },
       };
@@ -1498,6 +1516,7 @@ async function main() {
           home: profile.home, workspace: profile.cwd, native: prior.sessionId,
           origin: handoff.from.email, target: handoff.to.email,
           reason: handoff.reason ?? 'quota', sdk_scope: prior.scope,
+          ...(first.humanOriginal === true ? { humanProof: first.inputId } : {}),
           ...(Number.isSafeInteger(handoff.decision) ? { decision: handoff.decision, transfer: journal.transfer } : {}),
         }, stop.signal)
         : prior && { reason: 'claude_pool_decision_changed' };
@@ -1579,6 +1598,7 @@ async function main() {
     const scope = handedOff?.scope ?? (continuedAccount ? continuityScope : (retained?.scope ?? continuityScope));
     const resume = retained !== undefined;
     const nativeSessionId = retained?.sessionId ?? first.freshNativeSessionId;
+    if (first.humanOriginal === true) await declareProof(profile, nativeSessionId, first.inputId);
     async function scopeStillActive() {
       let current = await ownerProfile(path);
       if (subscriptionRequired && !subscribed(current)) return false;
@@ -1841,9 +1861,10 @@ async function main() {
         configurationDirectory: account.configurationDirectory ?? null,
       }, stop.signal).catch(() => {});
     }
-    if (account && outcome.phase === 'subscription_limited' && outcome.limit?.resets_at) {
+    if (account && outcome.phase === 'subscription_limited') {
+      // Without a reset date the pool still counts the account as exhausted (its brake).
       await subscriptionPool(profile, 'limit', {
-        native: nativeSessionId, resetsAt: outcome.limit.resets_at,
+        native: nativeSessionId, resetsAt: Number.isSafeInteger(outcome.limit?.resets_at) ? outcome.limit.resets_at : null,
       }, stop.signal).catch(() => {});
     }
     await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome }, stop.signal);

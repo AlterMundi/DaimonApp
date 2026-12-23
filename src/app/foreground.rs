@@ -4184,6 +4184,7 @@ pub(super) async fn recover_resident_turn(
         && !cancel.is_cancelled()
         && !app.shared.shutdown.is_cancelled()
         && reconcile_retired_handoff(app, input.human_id, &input.id).await;
+    super::routing::notice_depleted_hold(app.shared.clone(), input, &outcome);
     if !receipt_reconciled {
         notice_routed_outcome(
             app,
@@ -5143,6 +5144,7 @@ pub(super) async fn run_routed_portable(
         && reconcile_retired_handoff(app, input.human_id, &input.id).await;
     #[cfg(not(target_os = "linux"))]
     let handoff_reconciled = false;
+    super::routing::notice_depleted_hold(app.shared.clone(), input, &outcome);
     if !handoff_reconciled {
         notice_routed_outcome(app, input, local, human_authored, direct_original)?;
     }

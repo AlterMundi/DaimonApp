@@ -5549,6 +5549,9 @@ impl Store {
                     | "claude_owner_move_unavailable"
                     // Held: a move found its console's end unconfirmed; nothing moved.
                     | "console_stop_unconfirmed"
+                    // Held by the pool's brake: enough accounts are exhausted
+                    // that only a person's turn gets a new one (account-pool.py).
+                    | "claude_pool_depleted_held"
                     // Held: the session's history is not proven; nothing ran or moved.
                     | "claude_continuation_history_unverified"
                     // Held for an owner configuration fix; the session is kept.

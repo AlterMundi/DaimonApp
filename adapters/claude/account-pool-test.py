@@ -1924,5 +1924,291 @@ class AccountOwnerTest(unittest.TestCase):
             self.assertIsNone(pooler.latest_session_owner(path))
 
 
+class PoolBrakeTest(unittest.TestCase):
+    """The pool's brake: while `depletedAccounts` (3) or more accounts are
+    exhausted, no caller is handed an account it is not already on unless it
+    proves a person's message, and each proof buys one. The closed list of
+    acceptance cases of #1911 (synthetic slots only)."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.slots = FakeSlots(directory.name, count=8)
+        self.now = int(time.time())
+        self.seat_source = str(Path(__file__).parents[1] / "claude-contract" / "src" / "seat.py")
+
+    # -- the fixture -------------------------------------------------------
+    def account(self, slot):
+        return next(a for a in self.slots.pool["accounts"] if a["slot"] == slot)
+
+    def exhaust(self, *slots, reset=None):
+        for slot in slots:
+            pooler.record_usage(self.slots.pool, None, [{"window": "five_hour", "status": "rejected",
+                                                         "resetsAt": reset or self.now + 3600}],
+                                directory=self.account(slot)["configurationDirectory"], now=self.now)
+
+    def pinned(self, native):
+        with pooler.closing(pooler.database(self.slots.pool)) as db:
+            found = db.execute("SELECT email FROM pins WHERE native=?", (native,)).fetchone()
+        return found and next(a["slot"] for a in self.slots.pool["accounts"] if a["email"] == found[0])
+
+    def history(self, slot, native):
+        private_write(self.slots.transcript(int(slot[-1]) - 1, native)[1],
+                      transcript_rows(user_text("Fix it"), answer(str(uuid4()))))
+
+    def start(self, native, **marker):
+        chosen = self.slots.select(native, now=self.now, **marker)
+        if "slot" in chosen:
+            self.history(chosen["slot"], native)
+        return chosen.get("reason") or chosen["slot"]
+
+    # -- the movers --------------------------------------------------------
+    def turn(self, native, sdk=False, commit_proof=None, **marker):
+        """Console or SDK worker: select_account, then hand_off as they commit."""
+        offered = self.slots.select(native, resumed=True, scope="a" * 64, now=self.now, sdk=sdk, **marker)
+        if "handoff" not in offered:
+            return offered.get("reason") or offered["slot"]
+        handoff = offered["handoff"]
+        proof = marker.get("humanProof") if commit_proof is None else commit_proof
+        moved = pooler.hand_off(self.slots.pool, home=self.slots.home, workspace=self.slots.workspace,
+                                native=native, origin=handoff["from"]["email"], target=handoff["to"]["email"],
+                                decision=handoff.get("decision"), authenticate=self.slots.authenticate,
+                                humanProof=proof, now=self.now,
+                                **({"sdk_scope": "b" * 64} if sdk else {}))
+        return moved.get("reason") or moved["slot"]
+
+    def core(self, native, human=None, person=None, started=True):
+        """The new core: seat.py as pool.rs runs it."""
+        test = self
+
+        class Broker:
+            def __getattr__(self, name):
+                return getattr(pooler, name)
+
+            def select_account(self, *args, **kwargs):
+                return pooler.select_account(*args, authenticate=test.slots.authenticate, now=test.now, **kwargs)
+
+            def hand_off(self, *args, **kwargs):
+                return pooler.hand_off(*args, authenticate=test.slots.authenticate, now=test.now, **kwargs)
+        namespace = {"__name__": "claude_seat"}
+        exec(compile(Path(self.seat_source).read_text().split("\ntry:\n    main()")[0], self.seat_source, "exec"),
+             namespace)
+        taken = namespace["take"](Broker(), self.slots.pool, native=native, home=self.slots.home,
+                                  workspace=self.slots.workspace, started=started, idle=True, human=human,
+                                  person=person)
+        if "slot" in taken and not started:
+            self.history(taken["slot"], native)
+        self.taken = taken
+        return taken.get("refused") or taken["slot"]
+
+    def lease(self, key, **extra):
+        leased = pooler.lease(self.slots.pool, key=key, now=self.now, **extra)
+        return leased.get("reason") or leased["slot"]
+
+    def call(self, exclude=()):
+        chosen = pooler.select_call(self.slots.pool, exclude=exclude, now=self.now)
+        return chosen.get("reason") or chosen["slot"]
+
+    HELD = "claude_pool_depleted_held"
+
+    # -- the cases ---------------------------------------------------------
+    def test_1_fewer_than_n_exhausted_moves_as_today(self):
+        self.assertEqual(pooler.BREAKER_DEFAULTS["depletedAccounts"], 3)
+        native = str(uuid4())
+        self.assertEqual(self.start(native), "ai001")
+        self.exhaust("ai006", "ai001")  # two exhausted
+        self.assertEqual(self.turn(native, humanOriginal=False), "ai002")
+        self.assertEqual(self.call(), "ai003")
+
+    def test_2_n_exhausted_an_automatic_session_is_held_and_told_when(self):
+        native = str(uuid4())
+        self.start(native)
+        self.exhaust("ai006", reset=self.now + 900)
+        self.exhaust("ai007", "ai001")
+        refused = self.slots.select(native, resumed=True, scope="a" * 64, humanOriginal=False, now=self.now)
+        self.assertEqual((refused["reason"], refused["exhausted"], refused["depletedAccounts"], refused["resetsAt"]),
+                         (self.HELD, 3, 3, self.now + 900))
+        self.assertEqual(self.pinned(native), "ai001")
+        with pooler.closing(pooler.database(self.slots.pool)) as db:
+            entry = [e for e in pooler.journal_entries(db) if e["kind"] == "depleted_held"][-1]
+        self.assertEqual((entry["key"], entry["resetsAt"]), (native, self.now + 900))
+        self.assertTrue(pooler.report(self.slots.pool, now=self.now)["brake"]["holding"])
+
+    def test_3_no_entry_point_hands_a_new_account_to_any_mover(self):
+        """Each of the four entry points, for each mover, with and without a declaration."""
+        for marker in ({}, {"humanOriginal": False}, {"humanOriginal": True}, {"humanOriginal": None}):
+            with self.subTest(marker=marker):
+                self.setUp()
+                console, sdk, core, key = str(uuid4()), str(uuid4()), str(uuid4()), "body-a:" + str(uuid4())
+                self.start(console)
+                self.start(sdk, sdk=True)
+                self.core(core, started=False)
+                leased = self.lease(key)
+                # An offer made before the pool ran out, committed after: hand_off asks again.
+                self.exhaust("ai005", "ai006", "ai007")
+                pinned = {n: self.pinned(n) for n in (console, sdk, core)}
+                for slot in set(pinned.values()):
+                    self.exhaust(slot)
+                self.assertEqual(self.turn(console, **marker), self.HELD)                      # select_account
+                self.assertEqual(self.turn(sdk, sdk=True, **marker), self.HELD)
+                self.assertEqual(self.core(core, human=marker.get("humanOriginal")), "claude_pool_depleted_held")
+                self.assertEqual(self.start(str(uuid4()), **marker), self.HELD)               # first placement
+                self.exhaust(leased)
+                self.assertEqual(self.lease(key, exclude=[leased]), self.HELD)                 # lease
+                self.assertEqual(self.lease("body-b:" + str(uuid4())), self.HELD)
+                self.assertEqual(self.call(), self.HELD)                                       # select_call
+                for native, slot in pinned.items():
+                    self.assertEqual(self.pinned(native), slot)
+                # hand_off: an offer made before the pool ran out, committed after, asks again.
+                self.setUp()
+                self.start(console)
+                self.exhaust("ai001")
+                stale = self.slots.select(console, resumed=True, scope="a" * 64, now=self.now, **marker)["handoff"]
+                self.exhaust(*[s for s in ("ai006", "ai007", "ai008") if s != stale["to"]["slot"]][:2])
+                self.assertEqual(pooler.hand_off(
+                    self.slots.pool, home=self.slots.home, workspace=self.slots.workspace, native=console,
+                    origin=stale["from"]["email"], target=stale["to"]["email"], decision=stale["decision"],
+                    authenticate=self.slots.authenticate, now=self.now)["reason"], self.HELD)
+                self.assertEqual(self.pinned(console), "ai001")
+
+    def test_4_one_proof_buys_one_account_and_its_later_turns_stay_there(self):
+        native = str(uuid4())
+        self.start(native)
+        self.exhaust("ai005", "ai006", "ai007", "ai001")
+        self.assertEqual(self.turn(native, humanOriginal=True, humanProof="in-1"), "ai002")
+        self.assertEqual(self.turn(native, humanOriginal=False), "ai002")  # later automatic turns
+        self.assertEqual(self.turn(native, humanOriginal=True, humanProof="in-1"), "ai002")  # redelivered
+        self.exhaust("ai002")
+        self.assertEqual(self.turn(native, humanOriginal=True, humanProof="in-1"), self.HELD)  # spent
+        self.assertEqual(self.turn(native, humanOriginal=True, humanProof="in-2"), "ai003")  # a new message
+        # The core: a person's original buys one; its retakes and later turns get no other.
+        core = str(uuid4())
+        self.assertEqual(self.core(core, human=True, person="o-a0000000001", started=False), "ai004")
+        self.exhaust("ai004")
+        bought = self.core(core, human=True, person="o-a0000000002")
+        self.assertNotEqual(bought, self.HELD)
+        self.exhaust(bought)
+        self.assertEqual(self.core(core, human=None, person="o-a0000000002"), self.HELD)
+
+    def test_4_a_human_turn_with_eight_subagents_buys_one_account(self):
+        key = "body-a:" + str(uuid4())
+        self.assertEqual(self.lease(key), "ai001")
+        self.exhaust("ai005", "ai006", "ai007", "ai001")
+        pooler.declare_proof(self.slots.pool, key=key, proof="in-1", now=self.now)
+        with ThreadPoolExecutor(9) as threads:
+            slots = list(threads.map(lambda _: self.lease(key, exclude=["ai001"], agents=8), range(9)))
+        self.assertEqual(set(slots), {"ai002"})
+        self.exhaust("ai002")
+        with ThreadPoolExecutor(9) as threads:
+            slots = list(threads.map(lambda _: self.lease(key, exclude=["ai002"], agents=8), range(9)))
+        self.assertEqual(set(slots), {self.HELD})
+
+    def test_5_a_refusal_without_a_reset_date_counts_as_exhausted(self):
+        native = str(uuid4())
+        self.start(native)
+        self.exhaust("ai006", "ai007")
+        pooler.record_limit(self.slots.pool, native, None)  # ai001 refused, no date
+        self.assertEqual(pooler.report(self.slots.pool)["brake"]["undated"], ["ai001"])
+        self.now = int(time.time())
+        self.assertEqual(self.start(str(uuid4()), humanOriginal=False, separate=True), self.HELD)
+        # An answer on that account is evidence it serves again.
+        pooler.record_usage(self.slots.pool, None, [{"window": "five_hour", "status": "allowed",
+                                                     "utilization": 0.2}],
+                            directory=self.account("ai001")["configurationDirectory"], now=self.now + 60)
+        self.now += 60
+        self.assertEqual(pooler.report(self.slots.pool, now=self.now)["brake"]["undated"], [])
+        self.assertNotEqual(self.start(str(uuid4()), humanOriginal=False, separate=True), self.HELD)
+
+    def test_6_a_session_on_a_usable_account_continues_across_renewal_and_redelivery(self):
+        native, key = str(uuid4()), "body-a:" + str(uuid4())
+        self.start(native)
+        self.assertEqual(self.lease(key), "ai002")
+        self.exhaust("ai005", "ai006", "ai007")
+        self.assertEqual(self.turn(native, humanOriginal=False), "ai001")
+        self.assertEqual(self.turn(native, humanOriginal=False), "ai001")  # redelivered
+        self.assertEqual(self.start(str(uuid4()), humanOriginal=False), "ai001")  # renewal, same workspace
+        self.assertEqual(self.lease(key), "ai002")
+        self.assertEqual(self.lease("body-a:" + str(uuid4())), "ai002")  # renewal of the body's session
+
+    def test_7_quota_returns_at_its_date_and_automatic_work_resumes(self):
+        native = str(uuid4())
+        self.start(native)
+        self.exhaust("ai006", reset=self.now + 600)
+        self.exhaust("ai007", "ai001")
+        self.assertEqual(self.turn(native, humanOriginal=False), self.HELD)
+        self.now += 601  # nobody acts; the state changed by itself
+        self.assertNotIn(self.turn(native, humanOriginal=False), (self.HELD, "ai001", "ai007"))
+
+    def test_7_the_core_waits_for_the_brake_to_lift_not_for_its_own_account(self):
+        """The real sequence: the session's own account is out for days; the
+        brake lifts once so few accounts are out, and the held answer the core
+        waits on says that date and the count."""
+        native, start = str(uuid4()), self.now
+        self.assertEqual(self.core(native, started=False), "ai001")
+        self.exhaust("ai001", reset=start + 3 * 86400)
+        self.exhaust("ai006", reset=start + 600)
+        self.exhaust("ai007", reset=start + 1200)
+        self.exhaust("ai005", reset=start + 7200)
+        held = self.slots.select(native, resumed=True, scope="a" * 64, humanOriginal=False, now=self.now)
+        # Four out, three hold: the brake lifts when the second one returns.
+        self.assertEqual((held["reason"], held["resetsAt"]), (self.HELD, start + 1200))
+        self.assertEqual(self.core(native), self.HELD)
+        self.assertEqual(self.taken, {"refused": self.HELD, "resetsAt": start + 1200,
+                                      "held": {"exhausted": 4, "depletedAccounts": 3}})
+        self.now = start + 1201
+        self.assertNotIn(self.core(native), (self.HELD, "ai001", "ai005"))
+
+    def test_8_an_older_caller_without_a_proof_is_automatic(self):
+        native, key = str(uuid4()), "body-a:" + str(uuid4())
+        self.start(native)
+        self.lease(key)
+        self.exhaust("ai005", "ai006", "ai007", "ai001", "ai002")
+        self.assertEqual(self.turn(native, humanOriginal=True), self.HELD)  # a marker without an id
+        pooler.declare_origin(self.slots.pool, key=key, digest="c" * 64, origin="human", now=self.now)
+        self.assertEqual(self.lease(key, exclude=["ai002"]), self.HELD)
+
+    def test_9_restart_gives_the_same_answers(self):
+        native = str(uuid4())
+        self.start(native)
+        self.exhaust("ai005", "ai006", "ai007", "ai001")
+        self.assertEqual(self.turn(native, humanOriginal=True, humanProof="in-1"), "ai002")
+        self.exhaust("ai002")
+        before = self.turn(native, humanOriginal=True, humanProof="in-1")
+        spec = importlib.util.spec_from_file_location("claude_account_pool_again", Path(__file__).with_name("account-pool.py"))
+        again = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(again)
+        with patch.dict(globals(), {"pooler": again}):
+            self.assertEqual((before, self.turn(native, humanOriginal=True, humanProof="in-1")),
+                             (self.HELD, again.DEPLETED_HELD))
+
+    def test_10_an_unproven_human_turn_is_refused_in_words_and_a_pass_with_expiry_lets_it_through(self):
+        native = str(uuid4())
+        self.start(native)
+        self.exhaust("ai005", "ai006", "ai007", "ai001")
+        refused = self.slots.select(native, resumed=True, scope="a" * 64, humanOriginal=True, now=self.now)
+        self.assertEqual((refused["reason"], refused["proof"]), (self.HELD, "none"))
+        with self.assertRaises(ValueError):
+            pooler.brake_pass(self.slots.pool, key=native, minutes=0, now=self.now)
+        pooler.brake_pass(self.slots.pool, key=native, minutes=30, now=self.now)
+        self.assertEqual(self.turn(native, humanOriginal=True), "ai002")
+        self.exhaust("ai002")
+        self.assertEqual(self.turn(native, humanOriginal=True), self.HELD)  # one account, like a message
+        passes = pooler.report(self.slots.pool, now=self.now)["brake"]["passes"]
+        self.assertEqual([(p["key"], p["until"], p["bought"]) for p in passes], [(native, self.now + 1800, "ai002")])
+        self.now += 1801
+        self.assertEqual(pooler.report(self.slots.pool, now=self.now)["brake"]["passes"], [])
+
+    def test_11_a_request_or_continuation_that_reads_like_a_person_gets_no_new_account(self):
+        native, key = str(uuid4()), "body-a:" + str(uuid4())
+        self.start(native)
+        self.lease(key)
+        self.exhaust("ai005", "ai006", "ai007", "ai001", "ai002")
+        # The seat proxy's text heuristic (`humanSignal: "heuristic"`) is not proof.
+        pooler.breaker_observe(self.slots.pool, key=key, kind="human", now=self.now)
+        self.assertEqual(self.lease(key, exclude=["ai002"]), self.HELD)
+        # A turn marked automatic proves nothing, whatever id it carries.
+        self.assertEqual(self.turn(native, humanOriginal=False, humanProof="looks-like-a-person"), self.HELD)
+
+
 if __name__ == "__main__":
     unittest.main()

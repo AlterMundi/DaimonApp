@@ -146,6 +146,7 @@ fn idle_outcome(s: &mut Sim, sid: &SessionId, turn: &TurnId) {
             },
             ran_tool: Some(false),
             stopped_early: None,
+            pool_hold: None,
         },
     );
 }
@@ -577,6 +578,7 @@ fn text_only_steps_are_not_slowed_by_the_back_off() {
                 },
                 ran_tool: Some(false),
                 stopped_early: None,
+                pool_hold: None,
             },
         );
         assert!(s.obs().goals[0].waiting.is_none(), "step {n} was slowed");
@@ -604,6 +606,7 @@ fn a_working_continuation_is_not_backed_off() {
             },
             ran_tool: Some(true),
             stopped_early: None,
+            pool_hold: None,
         },
     );
     assert!(s.obs().goals[0].waiting.is_none());

@@ -907,6 +907,79 @@ pub(super) fn held_original_notice(reason: &str, spanish: bool) -> Option<&'stat
     Some(if spanish { es } else { en })
 }
 
+/// The pool's brake held this conversation on its Claude account: enough
+/// accounts are exhausted that only a person's turn gets another
+/// (account-pool.py `brake`). What it says once in the Topic.
+pub(super) fn depleted_hold_notice(spanish: bool, resets_at: Option<i64>) -> String {
+    let when = resets_at
+        .and_then(|reset| chrono::DateTime::from_timestamp(reset, 0))
+        .map(crate::limits::people_time)
+        .map(|t| t.format("%Y-%m-%d %H:%M").to_string());
+    let (why, now) = if spanish {
+        (
+            "Esta conversación quedó en pausa en su cuenta de Claude: hay tantas cuentas del pool sin cuota que solo un turno que responde al mensaje de una persona recibe otra.",
+            "Un pedido retenido de otra conversación no se vuelve a enviar. Si escribís un mensaje acá, sigue ahora.",
+        )
+    } else {
+        (
+            "This conversation is paused on its Claude account: so many of the pool's accounts are out of quota that only a turn answering a person's message gets another one.",
+            "A held request from another conversation is not sent again. A message from you here continues it now.",
+        )
+    };
+    let when = match (spanish, when) {
+        (true, Some(when)) => format!(
+            "La primera cuota vuelve hacia el {when} (hora de Argentina); entonces el trabajo automático sigue solo."
+        ),
+        (false, Some(when)) => format!(
+            "The first quota returns around {when} (Argentina time); automatic work then resumes by itself."
+        ),
+        (true, None) => "No se sabe cuándo vuelve la primera cuota.".into(),
+        (false, None) => "When the first quota returns is not known.".into(),
+    };
+    format!("{why} {when} {now}")
+}
+
+/// Tell the Topic once per hold that the pool's brake holds it, whoever's
+/// turn met it (an automatic turn has no person to tell otherwise).
+pub(super) fn notice_depleted_hold(
+    shared: Arc<AppShared>,
+    input: &Instruction,
+    outcome: &serde_json::Value,
+) {
+    if outcome["phase"] != "not_submitted" || outcome["reason"] != "claude_pool_depleted_held" {
+        return;
+    }
+    // Workers report the reset in seconds or milliseconds.
+    let resets = outcome["nextAccountReset"].as_i64().map(|reset| {
+        if reset > 100_000_000_000 {
+            reset / 1000
+        } else {
+            reset
+        }
+    });
+    let key = format!(
+        "depleted_hold_notice:{}:{}",
+        input.target_session,
+        resets.unwrap_or_default()
+    );
+    if !shared
+        .store
+        .claim_bot_state(&key, "\"noticed\"")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let spanish = matches!(
+        shared.config.telegram.human_request_language,
+        crate::config::HumanRequestLanguage::Es
+    );
+    notice(
+        shared,
+        input.origin.clone(),
+        depleted_hold_notice(spanish, resets),
+    );
+}
+
 /// Tell the human once per held original why it waits. Retries of the same
 /// original stay silent; a failed notice never affects the input.
 pub(super) fn notice_held_original(shared: Arc<AppShared>, input: &Instruction, reason: &str) {
@@ -4259,6 +4332,18 @@ pub(super) fn declaration(shared: Arc<AppShared>, root: &str, human: i64, regist
 #[cfg(test)]
 mod held_original_notice_tests {
     use super::*;
+
+    #[test]
+    fn the_depleted_hold_notice_says_why_when_and_that_a_message_continues_it() {
+        let dated = depleted_hold_notice(false, Some(1_798_000_000));
+        assert!(dated.contains("out of quota") && dated.contains("around 2026-12-23 01:26"));
+        assert!(dated.contains("resumes by itself"));
+        assert!(dated.ends_with("A message from you here continues it now."));
+        let undated = depleted_hold_notice(false, None);
+        assert!(undated.contains("is not known") && undated.ends_with("continues it now."));
+        let es = depleted_hold_notice(true, Some(1_798_000_000));
+        assert!(es.contains("hacia el 2026-12-23 01:26") && es.ends_with("sigue ahora."));
+    }
 
     #[test]
     fn every_held_reason_has_one_notice_per_original_in_the_human_language() {

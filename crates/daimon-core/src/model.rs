@@ -829,6 +829,17 @@ impl TurnResult {
     }
 }
 
+/// A refusal before work that a pool of accounts held by its brake, not by
+/// the account's own quota (#1911): so many of the pool's accounts are out
+/// that only a turn answering a person's message gets another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PoolHold {
+    /// How many of the pool's accounts are out.
+    pub exhausted: u32,
+    /// From how many out the brake holds.
+    pub threshold: u32,
+}
+
 /// The harness ended a completed turn before its answer's own end (an
 /// output or request limit, a refusal), as the adapter reports it (#1637);
 /// or the core stopped the turn at its deadline (#1680).

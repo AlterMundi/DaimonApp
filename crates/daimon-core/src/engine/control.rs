@@ -414,7 +414,7 @@ impl Core {
     /// Offers now, in order, what was refused before work for such a reason
     /// and waits for its time (no handover hold is in place: every session
     /// change checks that).
-    fn offer_retained(
+    pub(crate) fn offer_retained(
         &mut self,
         conversation: &ConversationId,
         reasons: impl Fn(RefusalReason) -> bool,

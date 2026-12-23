@@ -596,6 +596,75 @@ cannot change seats and only the owner can release a velocity hold.
   Gateway turn, not per request: there is no per-request velocity hold for
   them.
 
+## Pool brake
+
+One rule keeps automatic work from running the pool's accounts out one after
+another: **while `breaker.depletedAccounts` or more accounts are exhausted, no
+caller is handed an account it is not already on unless it proves a
+person's message.** The default is 3, a whole number from 1 in the pool
+file's `breaker` object.
+
+- **Exhausted** is the state now, read from what the pool already keeps:
+  a `limits` row with a later reset, or a refusal without a reset date
+  (`usage`) that the account has not answered since, for at most
+  `UNDATED_REJECTION_SECONDS` (one hour). A later reading that is not a
+  refusal is the evidence the account serves again (the seat proxy's
+  response headers, the SDK worker's rate limits, the console's status
+  line, the core's windows, pool-call). With nobody on an account, nothing
+  reads it, so its undated refusal counts the full hour. Expired and retired
+  accounts are not exhausted: they are out of the pool. There is no counter
+  and no identity to keep.
+- **One place.** `ranked()`, which every selection uses (`select_account`
+  with `decide_on`, `lease`, `select_call`), is told which account the
+  caller is on and its proof, and narrows the candidates to that account
+  (and to the one its proof bought). `hand_off` asks `ranked()` again in the
+  transaction that commits, so an offer made before the state changed never
+  commits. A console's return to its owner's slot (`owner`, #1899) is a new
+  account like any other: held, with `move: "owner"`.
+- **Already on.** A pinned session's slot; for a new native session (a
+  renewal, restart or compaction), the account whose configuration holds its
+  workspace's latest history, on the pool's own disk; for a new seat-proxy
+  session, its body's latest seat (the body is the proxy's authenticated
+  peer). First placement and pool-call otherwise count as a new account.
+- **Proof** is only the id of the person's original that the Gateway or the
+  core authenticated: the old Gateway's input id with `humanOriginal: true`
+  (console and SDK workers, and their seat-proxy `turn-origin` `proof`), the
+  core's `human:` original (`seat.py` `person`). A turn marked automatic
+  proves nothing, a marker without an id proves nothing (an older caller is
+  automatic), and the seat proxy's text heuristic is never proof. **One proof
+  buys one account**, recorded in the committing transaction
+  (`human_buys`): the same id asking again (a redelivery, a restart, the
+  turn's subagents) gets that account while it serves, and is held when it
+  does not. A new message buys another.
+- **Held** answers `claude_pool_depleted_held` with `exhausted`,
+  `depletedAccounts`, `resetsAt` and `proof` (`none` or `spent`), journaled
+  `depleted_held` per session. `resetsAt` is the earliest the caller can go
+  on: when so few accounts are out that the brake lifts, or when its own
+  account returns, if sooner (never the later date of the account it was
+  on). The seat proxy answers it with a 429 in words. The old Gateway
+  retains the input and tells the Topic once per hold. In the core, `seat.py`
+  adds `held` (the count) and the adapter reports it as the outcome's
+  `pool_hold` (contract 1.15): the core tells the conversation once per hold
+  (the brake, the count, the earliest time, and that a message continues
+  it), retains the work, and asks the pool again every ten minutes until
+  that date, so a pass takes effect; a turn the pool refuses starts no
+  Claude process. Any completed turn of the conversation offers its quota
+  refusals again once (a person's message, whose turn bought an account,
+  releases the held work after it), and a plain account-quota wait is
+  released the same way.
+- **Exits.** When an account's quota returns the count drops and the next
+  request passes, with nobody acting and no model waiting. A person's
+  message buys one account. The owner's pass, `account-pool.py pass POOL KEY
+  MINUTES` (1 to 1440 minutes, required), counts as a proof for that
+  session until it expires and buys one account like a message; `report`
+  shows it under `brake.passes`.
+- **Cost.** While the pool is depleted, automatic work that needs a new
+  account waits for a person in its conversation or for quota to return,
+  whoever exhausted the accounts, and pool-call (session-free) waits too.
+
+`report` shows `brake`: the exhausted slots, the bound, whether it holds, the
+earliest reset, the undated ones and the open passes.
+
 ## Pool file
 
 Private (`0600`, owner only), at most 32 slots:

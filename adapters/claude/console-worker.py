@@ -217,18 +217,20 @@ def seat_proxy_environment(profile):
             "CLAUDE_CODE_SUBSCRIPTION_TYPE": seat["subscriptionType"]}
 
 
-def declare_turn_origin(profile, native, text, human):
+def declare_turn_origin(profile, native, text, human, proof=None):
     """Tell the seat proxy who started this typed turn, from Gateway's humanOriginal marker.
 
     The pool breaker counts a typed turn as human only when it was declared so.
-    Only the session, the text's hash and the origin cross the body channel.
-    Best effort: an undeclared turn counts as automatic, never as human.
+    Only the session, the text's hash, the origin and, for a person's
+    message, its Gateway input id (the pool brake's proof) cross the body
+    channel. Best effort: an undeclared turn counts as automatic, never as human.
     """
     seat = profile.get("seatProxy")
     if not seat or not isinstance(text, str) or not cmw.canonical_uuid(native):
         return False
     body = json.dumps({"session": native, "textSha256": account_pool.turn_digest(text),
-                       "origin": "human" if human else "automatic"}).encode()
+                       "origin": "human" if human else "automatic",
+                       **({"proof": proof} if human and proof else {})}).encode()
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
             channel.settimeout(3)
@@ -3184,7 +3186,8 @@ def move_blocked(pool, native, reason):
         return None
 
 
-def pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True, human_original=None):
+def pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True, human_original=None,
+                   human_proof=None):
     """Select this turn's subscription slot; return (member, scope, moved).
 
     A move reports the scope Gateway retained as the previous one. Where that
@@ -3192,7 +3195,8 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
     Gateway last saw, after a move Gateway never received), nothing moved for
     Gateway: from = to is no transition, so none is reported."""
     member, bound, moved = select_pooled_account(pool, profile, scope, prior, native, console,
-                                                 allow_handoff=allow_handoff, human_original=human_original)
+                                                 allow_handoff=allow_handoff, human_original=human_original,
+                                                 human_proof=human_proof)
     if moved and prior and prior.get("scope") == bound:
         member = {key: value for key, value in member.items() if key != "previousScope"}
         moved = False
@@ -3200,7 +3204,7 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
 
 
 def select_pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True,
-                          human_original=None):
+                          human_original=None, human_proof=None):
     """Select this turn's subscription slot; return (member, scope, moved).
 
     With failover on, a resumed session whose pinned slot is limited, expired
@@ -3220,6 +3224,8 @@ def select_pooled_account(pool, profile, scope, prior, native, console, *, allow
         # Gateway's turn marker arms the pool breaker: a human original clears it,
         # an automatic turn of a runaway session is held instead of moved.
         humanOriginal=human_original,
+        # The person's message (Gateway's input id): the pool brake's proof.
+        humanProof=human_proof if human_original else None,
         # An arbiter console starts on a slot no other session is using (no move on resume: it would restart).
         separate=profile.get("separateSeat") is True,
     )
@@ -3289,7 +3295,8 @@ def select_pooled_account(pool, profile, scope, prior, native, console, *, allow
                                       native=native, origin=origin["email"], target=target["email"],
                                       console_scopes=(scope, prior["scope"]),
                                       reason=member["handoff"].get("reason", "quota"), activeAgents=agents,
-                                      decision=decided, transfer=transfer, writerGone=True)
+                                      decision=decided, transfer=transfer, writerGone=True,
+                                      humanProof=human_proof if human_original else None)
         if "reason" in moved:
             if member["handoff"].get("reason") == "headroom":
                 return origin, scope, False
@@ -3386,7 +3393,8 @@ def main(path):
             # combines with a slot move, as in the SDK worker.
             member, scope, moved = pooled_account(pool, profile, scope, prior, native, console,
                                                   allow_handoff=not acknowledgement and "relocation" not in start,
-                                                  human_original=start.get("humanOriginal") is True)
+                                                  human_original=start.get("humanOriginal") is True,
+                                                  human_proof=start.get("inputId"))
             if "reason" in member:
                 refused = {"phase": "not_submitted", "reason": member["reason"]}
                 if "resetsAt" in member:
@@ -4204,7 +4212,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             if command_turn:
                 console.command(packet)
             else:
-                declare_turn_origin(profile, native, packet, human_turn)
+                declare_turn_origin(profile, native, packet, human_turn, start["inputId"])
                 submission = original_paste(console, packet, transcript, native, start["inputId"])
                 if submission == "not_submitted":
                     if opening_created:

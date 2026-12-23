@@ -320,6 +320,17 @@
               "const": "outcome",
               "type": "string"
             },
+            "pool_hold": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PoolHold"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A `refused_before_work` held by the account pool's brake, not by\nthe account's own quota (1.15, #1911). Absent: not the brake."
+            },
             "ran_tool": {
               "description": "Whether a tool ran in the turn, when the adapter can tell (1.4,\n#1636). Absent means unknown, never \"no\".",
               "type": [
@@ -1863,6 +1874,28 @@
       },
       "required": [
         "identifiers"
+      ],
+      "type": "object"
+    },
+    "PoolHold": {
+      "description": "A refusal before work that a pool of accounts held by its brake, not by\nthe account's own quota (#1911): so many of the pool's accounts are out\nthat only a turn answering a person's message gets another one.",
+      "properties": {
+        "exhausted": {
+          "description": "How many of the pool's accounts are out.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "threshold": {
+          "description": "From how many out the brake holds.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "exhausted",
+        "threshold"
       ],
       "type": "object"
     },

@@ -65,7 +65,7 @@ def stay(broker, pool, native, current):
     return current
 
 
-def take(broker, pool, *, native, home, workspace, started, idle, human, busy=False):
+def take(broker, pool, *, native, home, workspace, started, idle, human, busy=False, person=None):
     """The session's own seat while it has quota, or else the one it moved to.
 
     `idle`: Claude runs nothing that its end would cut. `busy`: Claude has
@@ -92,6 +92,8 @@ def take(broker, pool, *, native, home, workspace, started, idle, human, busy=Fa
     # headroom. The broker keeps every rule of it.
     chosen = broker.select_account(
         pool, **session, resumed=bool(held), sdk=True, humanOriginal=human,
+        # The person's original: the pool brake's proof, one account per message.
+        humanProof=person,
         original=original and {**original, "binary": pool["binary"]},
         allowHandoff=True, allowProactive=True)
     offer = chosen.get("handoff")
@@ -103,17 +105,21 @@ def take(broker, pool, *, native, home, workspace, started, idle, human, busy=Fa
                 "to": offer["to"]["slot"]}
     elif early:
         moved = broker.hand_off(pool, **session, origin=offer["from"]["email"], target=offer["to"]["email"],
-                                reason="headroom")
+                                reason="headroom", humanProof=person)
         chosen = stay(broker, pool, native, offer["from"]) if "reason" in moved else moved
     elif offer:
         transfer = broker.begin_transfer(
             pool, native=native, decision=offer["decision"], origin=offer["from"]["slot"], target=offer["to"]["slot"])
         chosen = {"reason": "claude_pool_decision_changed"} if transfer is None else broker.hand_off(
             pool, **session, origin=offer["from"]["email"], target=offer["to"]["email"],
-            decision=offer["decision"], transfer=transfer)
+            decision=offer["decision"], transfer=transfer, humanProof=person)
     if "reason" in chosen:
         resets = (chosen.get("decision") or {}).get("resetsAt") or chosen.get("resetsAt")
-        return {"refused": chosen["reason"], "resetsAt": resets}
+        refused = {"refused": chosen["reason"], "resetsAt": resets}
+        if chosen["reason"] == "claude_pool_depleted_held":
+            # The pool's brake, not the account's quota: the core tells it.
+            refused["held"] = {"exhausted": chosen["exhausted"], "depletedAccounts": chosen["depletedAccounts"]}
+        return refused
     tell(lambda: unblock(broker, pool, native))
     path = history(chosen)
     account = next(a for a in pool["accounts"] if a["slot"] == chosen["slot"])

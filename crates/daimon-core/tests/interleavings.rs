@@ -415,6 +415,7 @@ impl World {
             result,
             ran_tool: None,
             stopped_early: None,
+            pool_hold: None,
         });
     }
 

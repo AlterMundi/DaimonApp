@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use daimon_adapter_kit::Args;
-use daimon_core::model::RefusalReason;
+use daimon_core::model::{PoolHold, RefusalReason};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -47,6 +47,9 @@ pub struct Session<'a> {
     pub busy: bool,
     /// A person wrote what it is about to answer (the pool's breaker).
     pub human: bool,
+    /// That person's original, while its turn runs: the pool brake's proof,
+    /// which buys one account however often the turn asks.
+    pub person: Option<&'a str>,
 }
 
 /// An account that is out `until` then (seconds since the epoch). Its name is
@@ -98,6 +101,8 @@ pub struct Pool {
     kept: PathBuf,
     /// The last turn got no seat while Claude worked: its message comes again.
     held_up: bool,
+    /// The last refusal was the pool's brake (#1911), with its count.
+    pub hold: Option<PoolHold>,
 }
 
 /// Variables that would take Claude off the seat's own login, to a key, a
@@ -158,6 +163,7 @@ impl Pool {
             out: Vec::new(),
             kept,
             held_up: false,
+            hold: None,
         }))
     }
 
@@ -292,8 +298,10 @@ impl Pool {
         // must not: the broker is told nothing of who wrote it.
         let human = (!self.held_up || session.idle || !session.human).then_some(session.human);
         self.held_up = false;
+        self.hold = None;
         let take = json!({ "native": session.native, "home": self.home, "workspace": workspace, "started": session.started,
-                           "idle": session.idle, "busy": session.busy, "human": human });
+                           "idle": session.idle, "busy": session.busy, "human": human,
+                           "person": session.person });
         let mut answer = self.answer(&take);
         let mut was_cut = false;
         if let (Some(why), Some(to)) = (answer["cut"].as_str(), answer["to"].as_str()) {
@@ -334,6 +342,7 @@ impl Pool {
             eprintln!("no Claude seat: {why}");
             self.held_up = !session.idle && !was_cut;
             let reset = answer["resetsAt"].as_u64().map(|s| s * 1000);
+            self.hold = held(&answer["held"]);
             return Err(if reset.is_some() || !session.idle {
                 (RefusalReason::Quota, reset)
             } else {
@@ -379,5 +388,37 @@ impl Pool {
                 json!({ "refused": "what is known of the seats cannot be read" })
             }
         }
+    }
+}
+
+/// The pool's brake in a refusal (#1911): how many accounts are out, and
+/// from how many it holds.
+fn held(v: &Value) -> Option<PoolHold> {
+    let count = |field: &str| v[field].as_u64().and_then(|n| u32::try_from(n).ok());
+    Some(PoolHold {
+        exhausted: count("exhausted")?,
+        threshold: count("depletedAccounts")?,
+    })
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    /// The brake's count reaches the core with the refusal; any other
+    /// refusal carries none (#1911).
+    #[test]
+    fn a_held_answer_carries_the_brakes_count() {
+        let held_answer = json!({ "refused": "claude_pool_depleted_held", "resetsAt": 1_798_000_000,
+                                  "held": { "exhausted": 4, "depletedAccounts": 3 } });
+        assert_eq!(
+            held(&held_answer["held"]),
+            Some(PoolHold {
+                exhausted: 4,
+                threshold: 3
+            })
+        );
+        let quota = json!({ "refused": "claude_pinned_subscription_unavailable", "resetsAt": 1 });
+        assert_eq!(held(&quota["held"]), None);
     }
 }
