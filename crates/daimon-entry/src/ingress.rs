@@ -200,6 +200,9 @@ pub(crate) fn run(
             stops.retain(|s| *s != e.seq);
         }
         // After the items: a Stop among them never waits for it.
+        if drained {
+            media.left_behind(&items);
+        }
         media.sweep(&items);
         if drained && stops.is_empty() && !gate.is_open() {
             gate.open();
