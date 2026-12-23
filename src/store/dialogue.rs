@@ -436,6 +436,22 @@ impl Store {
         Ok(input.files)
     }
 
+    /// The files and the selected pictures of an app original as it was
+    /// captured, whether this store still holds their bytes or not.
+    pub(crate) fn interaction_captured_media(
+        &self,
+        id: &str,
+        human: i64,
+    ) -> Result<(
+        Vec<crate::files::FileReference>,
+        Option<crate::visual::VisualSelection>,
+    )> {
+        let source = self.interaction_source(id, human)?;
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let input = super::conversation_inputs::read_on(&conn, &source.event_id, human)?;
+        Ok((input.files, input.visual))
+    }
+
     pub fn interaction_source_order(&self, source: &SourceInput) -> Result<Option<i64>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         original_order_on(&conn, source)

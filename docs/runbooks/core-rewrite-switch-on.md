@@ -73,8 +73,12 @@ sqlite3 -readonly ~/.local/share/daimon-gateway/state.sqlite \
   "SELECT count(*) FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.chat_id=$CHAT AND s.thread_id=$THREAD"   # 0
 # Write entry.json (step 4) first: the report reads it. It refuses until every row the topic uses is
 # shown or has the person's word (../ecosystem-capability-catalog.md, "The gate of a move").
+# A topic that Claude ever served: give --session every transcript of its Claude sessions, the copy in each
+# account's folder too (ACCOUNTS/*/projects/*/SESSION_ID.jsonl). Without them the report names each session
+# it did not read and does not set mcp_servers, so mcp-per-topic holds the move. Leave it out for another topic.
 python3 -B $W/scripts/topic_acceptance.py $KEY --entry $ST/entry.json --flag $PKG/bin/daimon-engine-flag \
-  --store ~/.local/share/daimon-gateway/state.sqlite --out $ST/acceptance.json
+  --store ~/.local/share/daimon-gateway/state.sqlite --gateway $R/gateway.toml --out $ST/acceptance.json \
+  --session TRANSCRIPT...
 $PKG/bin/daimon-engine-flag "$FLAG" assign $KEY new $ST/acceptance.json      # {"engine":"new","revision":0,...}
 $PKG/bin/daimon-engine-flag "$FLAG" owner $KEY           # new, revision 0
 ```

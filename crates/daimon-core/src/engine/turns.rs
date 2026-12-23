@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::control::ResumeEnd;
+use super::control::{ResumeEnd, delivery_state, settle_progress};
 use super::{Core, Effect, conformance_key};
 use crate::contract::{
     AdapterEvent, CONTRACT_VERSION, InterruptSupport, RecoveredTurn, Request, SteerAck,
@@ -1217,7 +1217,8 @@ impl Core {
     /// with the result, before anything is posted: each part gets its own
     /// receipt, and the originals they cover are settled only once every
     /// part is published (`publication_receipt`). A part delivered while the
-    /// turn ran takes its place in the answer and is not sent again (#1687);
+    /// turn ran takes its place in the answer and is not sent again (#1687),
+    /// save the last one when it stands in the progress message (#1931);
     /// true when one did: the whole answer may be published already, which the
     /// caller settles when every delivery of it exists.
     pub(crate) fn deliver_parts(
@@ -1230,21 +1231,33 @@ impl Core {
         parts: &[&ResultPart],
     ) -> bool {
         let mut said = turn.map_or_else(Vec::new, |t| self.said(t, destination, audience));
-        let pieces: Vec<(String, Option<Delivery>)> = parts
+        let last = parts.iter().rposition(|p| !p.text.trim().is_empty());
+        let on = turn.and_then(|t| self.progress_goes_on(t, covers, &said));
+        let pieces: Vec<(String, Option<Delivery>, bool, Option<u32>)> = parts
             .iter()
-            .flat_map(|p| {
+            .enumerate()
+            .flat_map(|(i, p)| {
                 let texts = surface_texts(destination.surface, &p.text);
                 let sent = said
                     .iter()
                     .position(|m| m.iter().map(|d| &d.text).eq(&texts))
                     .map_or_else(Vec::new, |i| said.remove(i));
+                let mut sent = sent;
+                let apart = Some(i) == last && self.answer_apart(&mut sent);
+                // One that only the outcome brought (the entry was down).
+                let number = on
+                    .filter(|_| last.is_some_and(|l| i < l))
+                    .and_then(|n| n.checked_add(u32::try_from(i).ok()?));
                 let sent = sent.into_iter().map(Some).chain(std::iter::repeat(None));
-                texts.into_iter().zip(sent).collect::<Vec<_>>()
+                (texts.into_iter().zip(sent))
+                    .map(|(text, sent)| (text, sent, apart, number))
+                    .collect::<Vec<_>>()
             })
             .collect();
         let n = u32::try_from(pieces.len()).unwrap_or(u32::MAX);
         let mut taken = false;
-        for (i, (text, sent)) in (0..n).zip(pieces) {
+        for (i, (text, sent, apart, number)) in (0..n).zip(pieces) {
+            let (sent, moved) = if apart { (None, sent) } else { (sent, None) };
             match sent {
                 Some(mut d) if kind == DeliveryKind::Answer => {
                     d.kind = kind;
@@ -1253,9 +1266,9 @@ impl Core {
                     self.put_delivery(d);
                     taken = true;
                 }
-                Some(_) => {}
+                Some(d) => self.put_delivery(d),
                 None => {
-                    self.create_delivery(
+                    let id = self.create_delivery(
                         turn.cloned(),
                         covers.to_vec(),
                         destination.clone(),
@@ -1265,6 +1278,11 @@ impl Core {
                         kind,
                         text,
                     );
+                    if let Some(d) = moved {
+                        self.move_out(d, id);
+                    } else if let Some(number) = number {
+                        self.goes_on(&id, number);
+                    }
                 }
             }
         }
@@ -1421,6 +1439,7 @@ impl Core {
             created_at: self.now,
             late: None,
             said: None,
+            progress: None,
         });
         self.emit(EventKind::Delivery {
             delivery: id.clone(),
@@ -1796,12 +1815,20 @@ impl Core {
             .cloned()
             .collect();
         for mut d in sending {
-            d.state = self.uncertain_attempt();
+            // An edit is made again; anything else may have arrived.
+            let edits = matches!(d.state, DeliveryState::Sending { edits: Some(_), .. });
+            let next = if edits {
+                DeliveryState::Pending
+            } else {
+                self.uncertain_attempt()
+            };
+            let was = std::mem::replace(&mut d.state, next);
+            settle_progress(&mut d, was, self.now);
             let id = d.id.clone();
             self.put_delivery(d.clone());
             self.emit(EventKind::Delivery {
                 delivery: id,
-                state: "uncertain".into(),
+                state: delivery_state(&d.state).into(),
                 by: None,
                 reason: None,
             });
@@ -2040,7 +2067,8 @@ fn result_name(r: &TurnResult) -> &'static str {
 
 /// A time as the people of the tribe read it (Argentina, UTC-3, as the old
 /// engine's `limits.rs`): `15:40 on 2026-12-16 (UTC-3)`.
-fn people_time(t: Timestamp) -> String {
+#[must_use]
+pub fn people_time(t: Timestamp) -> String {
     let minutes = (t.0 / 60_000).saturating_sub(3 * 60);
     // The civil date of a day count (H. Hinnant's algorithm).
     let z = minutes / 1_440 + 719_468;

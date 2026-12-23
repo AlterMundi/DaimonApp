@@ -230,6 +230,9 @@ pub enum Native {
     /// The harness compacted its context by itself (1.13, #1802): earlier
     /// messages are now its own summary.
     Compacted,
+    /// How much of the account's usage windows is used, as the harness hears
+    /// it from its provider (an entry's `/status`).
+    Usage(Vec<UsageWindow>),
     /// The harness changed its own goal (a model tool): the session's
     /// controller call for it.
     Controller(ControllerOp),
@@ -424,6 +427,34 @@ pub trait Backend {
     }
 }
 
+/// A window of an account's usage limit, as its provider told it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct UsageWindow {
+    /// How long it is: 300 (five hours), 10080 (a week).
+    pub minutes: u64,
+    /// How much of it is used, in percent.
+    pub used_percent: f64,
+    /// When it starts again, in seconds.
+    pub resets_at: u64,
+    /// When this was told, in seconds.
+    pub seen_at: u64,
+}
+
+impl UsageWindow {
+    /// A reading told now; None where it does not say how much, of what or
+    /// until when.
+    #[must_use]
+    pub fn now(minutes: Option<u64>, used: Option<f64>, resets_at: Option<u64>) -> Option<Self> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        Some(Self {
+            minutes: minutes?,
+            used_percent: used.filter(|u| *u >= 0.0)?,
+            resets_at: resets_at?,
+            seen_at: now.map_or(0, |d| d.as_secs()),
+        })
+    }
+}
+
 /// The runtime the backend works with.
 pub struct Kit {
     /// The adapter's configuration.
@@ -450,6 +481,8 @@ pub struct Kit {
     pub(crate) prepared: std::sync::Mutex<Option<crate::servers::Offer>>,
     /// The session's standing text but the offer ([`Kit::standing_for`]).
     pub(crate) composer: Option<crate::context::Composer>,
+    /// The latest reading of each usage window.
+    usage: Vec<UsageWindow>,
 }
 
 impl Kit {
@@ -470,6 +503,28 @@ impl Kit {
     fn report_model(&self) {
         let (model, effort) = (self.args.option("model"), self.args.option("effort"));
         self.report("model.json", &json!({ "model": model, "effort": effort }));
+    }
+
+    /// New readings of the account's windows, each in place of its earlier one.
+    pub fn used(&mut self, windows: Vec<UsageWindow>) {
+        if windows.is_empty() {
+            return;
+        }
+        for w in windows {
+            self.usage.retain(|u| u.minutes != w.minutes);
+            self.usage.push(w);
+        }
+        self.usage.sort_by_key(|u| u.minutes);
+        self.report("usage.json", &json!({ "windows": self.usage }));
+    }
+
+    /// The harness runs on this account from now, with these readings: those
+    /// of another say nothing of it.
+    pub fn usage_of_account(&mut self, windows: Vec<UsageWindow>) {
+        if windows != self.usage {
+            self.usage = windows;
+            self.report("usage.json", &json!({ "windows": self.usage }));
+        }
     }
 
     /// The configuration as the harness gets it.
@@ -934,6 +989,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         from_person: false,
         prepared: std::sync::Mutex::new(None),
         composer: None,
+        usage: Vec::new(),
     };
     kit.version = kit.ask_version();
     Kit::emit(&AdapterEvent::Descriptor {
@@ -2303,6 +2359,7 @@ impl<B: Backend> Driver<B> {
                 let turn = self.turn.as_ref().map(|a| a.id.clone());
                 Kit::emit(&AdapterEvent::Compacted { turn });
             }
+            Native::Usage(windows) => self.kit.used(windows),
             Native::Controller(op) => {
                 let call = RequestId::new(self.kit.next_id("native"));
                 let turn = self
