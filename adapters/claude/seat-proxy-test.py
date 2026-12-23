@@ -374,8 +374,11 @@ class SeatProxyTest(unittest.TestCase):
         class FakeConsole:
             def __init__(self, alive, working):
                 self.state, self.alive, self.busy, self.stopped = state, alive, working, False
+            name = "fixture-console-unit"
             def server_alive(self):
                 return self.alive
+            def server_pid(self):
+                return 4242 if self.alive else None
             def running_session(self):
                 return native if self.alive else None
             def screen(self):
@@ -394,6 +397,9 @@ class SeatProxyTest(unittest.TestCase):
         self.assertEqual((busy.stopped, route["configurationDirectory"]), (False, str(slot)))
         self.assertFalse(Path(console.cmw.workspace_transcript(str(body), workspace, native)).exists())
         # Idle: stopped once, history adopted, the forwarder continues at its offset in the copy.
+        # systemd and the process table show it ended (the worker's observed_stop).
+        console.unit_ended = lambda name: True
+        console.native_processes = lambda session: False
         old.write_bytes(b'{"turn":1}\n{"turn":2}\n')
         idle = FakeConsole(alive=False, working=False)
         route = dict(profile)

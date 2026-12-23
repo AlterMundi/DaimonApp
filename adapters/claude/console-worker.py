@@ -409,6 +409,126 @@ def systemd_env():
                 DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{uid}/bus")
 
 
+# Claude Code's account-owner dialog (2.1.346), recognised by its literal
+# text only so the turn fails at once instead of after the 60 s start wait.
+# Nothing is ever pressed in it: the pool runs a resumed session on its
+# owner's slot, so a console that still meets the dialog is one the pool
+# could not place (owner outside the pool, owner unknown, move not allowed).
+OWNER_TITLE = "This session belongs to another account"
+OWNER_CONFIRM_TITLE = re.compile(r"Copy this session to \S+@\S+ \(.+\)\?")
+OWNER_FOOTERS = ("enter to confirm · esc to exit", "enter to confirm · esc to cancel")
+# The dialog is the last thing on screen: its title within these last lines.
+OWNER_TAIL_LINES = 10
+
+
+class OwnerDialog(ValueError):
+    """The account-owner dialog holds the console; nothing was chosen in it."""
+
+    def __init__(self):
+        super().__init__("Console account owner dialog")
+
+
+def owner_dialog(screen):
+    """Whether Claude Code's account-owner dialog is the last thing on SCREEN.
+
+    Its title must be among the last lines, the last line its own footer and
+    no live prompt below the title: the same words earlier in a conversation
+    (above a prompt, or anywhere but at the very end) are history."""
+    lines = [line.strip() for line in screen.splitlines() if line.strip()]
+    if not lines or lines[-1] not in OWNER_FOOTERS:
+        return False
+    tail = lines[-OWNER_TAIL_LINES:]
+    heads = [index for index, line in enumerate(tail) if line == OWNER_TITLE or OWNER_CONFIRM_TITLE.fullmatch(line)]
+    if not heads:
+        return False
+    return not any("shift+tab" in line or "for shortcuts" in line for line in tail[heads[-1] + 1:])
+
+
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+
+def unit_ended(name):
+    """Positive evidence that a console's systemd unit and every process in it
+    ended: systemd answers, the unit is inactive, failed or not loaded, and
+    its cgroup (the tmux server and Claude under it) holds no process. No
+    answer, an active or deactivating unit, or a populated cgroup is False."""
+    try:
+        shown = subprocess.run(["systemctl", "--user", "show", name, "-p", "LoadState", "-p", "ActiveState",
+                                "-p", "ControlGroup"], env=systemd_env(), capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    props = dict(line.split("=", 1) for line in shown.stdout.splitlines() if "=" in line)
+    if shown.returncode != 0 or not {"LoadState", "ActiveState", "ControlGroup"} <= props.keys():
+        return False
+    if props["LoadState"] != "not-found" and props["ActiveState"] not in ("inactive", "failed"):
+        return False
+    if not props["ControlGroup"]:
+        # systemd keeps a unit's cgroup while any process of it is left.
+        return True
+    try:
+        events = (CGROUP_ROOT / props["ControlGroup"].lstrip("/") / "cgroup.events").read_text()
+    except OSError:
+        return False
+    return "populated 0" in events.splitlines()
+
+
+def native_processes(native):
+    """Whether a process of this user runs Claude on NATIVE (True), none does
+    (False: pgrep scanned the process table and matched nothing), or it is
+    unknown (None)."""
+    try:
+        found = subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", "--", f"(--resume|--session-id) {native}"],
+                               capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {0: True, 1: False}.get(found.returncode)
+
+
+def writer_ended(console, native=None):
+    """Positive evidence that no writer of the console (or of NATIVE) is left:
+    tmux does not answer (an answer is a live server), systemd shows the unit
+    ended with no process left in its cgroup (`unit_ended`) and, with NATIVE,
+    no process of this user runs Claude on that session (which also covers a
+    console started outside its unit). Silence alone proves nothing."""
+    if console.server_alive() or console.server_pid() is not None:
+        return False
+    if not unit_ended(console.name):
+        return False
+    return native is None or native_processes(native) is False
+
+
+class WriterNotObserved(Exception):
+    """History would move while a writer of it may still run."""
+
+
+def relocate_history(console, configs, source, workspace, native):
+    """The one way a console worker moves a session's history to another
+    directory (a settled workspace move, or a turn that carries one).
+
+    One check, before the first file of the batch is touched, whenever there
+    is a previous console (one not recorded as started in WORKSPACE): its end
+    must be observed (`writer_ended`: positive evidence that the process is
+    gone; tmux not answering is not proof). Not proven: WriterNotObserved,
+    with nothing touched; the move is refused with `console_stop_unconfirmed`
+    and tried again at the next delivery. Then cmw.relocate_everywhere runs
+    unchanged to its end. A console already started in WORKSPACE is no
+    previous one, so a copy kept from an earlier finished move holds no turn."""
+    if console_workspace(console) != workspace and not writer_ended(console, native):
+        raise WriterNotObserved()
+    return cmw.relocate_everywhere(configs, source, workspace, native)
+
+
+def observed_stop(console, native=None):
+    """Stop a console and whether its end was observed, by positive evidence
+    only. A surviving writer would keep appending to a transcript that has
+    moved, so a workspace move, a seat proxy adoption and a slot move move
+    nothing without it.
+
+    Observed is `writer_ended`; silence alone proves nothing."""
+    console.stop()
+    return writer_ended(console, native)
+
+
 class Console:
     """One tmux server per topic, inside its own systemd user unit."""
 
@@ -546,6 +666,9 @@ class Console:
     def stop(self):
         subprocess.run(["systemctl", "--user", "stop", self.name], env=systemd_env(),
                        capture_output=True, timeout=20)
+
+    def stop_observed(self, native=None):
+        return observed_stop(self, native)
 
 
     def start(self, command, workspace, env):
@@ -718,6 +841,15 @@ class Console:
             if "CLAUDE_EXITED=" in visible:
                 (self.state / "last-screen.txt").write_text(self.screen())
                 raise ValueError("Console exited")
+            if owner_dialog(screen):
+                # Two consecutive captures, so a screen drawn half-way is not
+                # read as the dialog. Fail at once; never press a key in it.
+                time.sleep(.3)
+                again = self.screen()
+                if owner_dialog(again):
+                    (self.state / "last-screen.txt").write_text(again)
+                    raise OwnerDialog()
+                continue
             if ("Code Mode (experimental)" in screen and "Yes, turn on Code Mode" in screen
                     and "No, start without it" in screen):
                 if not code_mode:
@@ -3055,6 +3187,22 @@ def move_blocked(pool, native, reason):
 def pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True, human_original=None):
     """Select this turn's subscription slot; return (member, scope, moved).
 
+    A move reports the scope Gateway retained as the previous one. Where that
+    is already the scope the session now runs under (it returns to the slot
+    Gateway last saw, after a move Gateway never received), nothing moved for
+    Gateway: from = to is no transition, so none is reported."""
+    member, bound, moved = select_pooled_account(pool, profile, scope, prior, native, console,
+                                                 allow_handoff=allow_handoff, human_original=human_original)
+    if moved and prior and prior.get("scope") == bound:
+        member = {key: value for key, value in member.items() if key != "previousScope"}
+        moved = False
+    return member, bound, moved
+
+
+def select_pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True,
+                          human_original=None):
+    """Select this turn's subscription slot; return (member, scope, moved).
+
     With failover on, a resumed session whose pinned slot is limited, expired
     or logged out is offered another slot. As in the SDK worker, the move
     commits only after Gateway's retained scope is proven to belong to the
@@ -3130,14 +3278,18 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
             return kept({"reason": busy}, busy)
         if member["handoff"].get("reason") == "headroom":
             agents = active_subagents(profile, native)
-        console.stop()
+        # The writer must be observed gone before anything is exported, the
+        # same check as a workspace move; otherwise nothing moves.
+        if not console.stop_observed(native):
+            move_blocked(pool, native, "console_stop_unconfirmed")
+            return kept({"reason": "console_stop_unconfirmed"}, "console_stop_unconfirmed")
         if transfer is not None:
             account_pool.transfer_step(pool, transfer, "writer_retired")
         moved = account_pool.hand_off(pool, home=profile["home"], workspace=profile["workspace"],
                                       native=native, origin=origin["email"], target=target["email"],
                                       console_scopes=(scope, prior["scope"]),
                                       reason=member["handoff"].get("reason", "quota"), activeAgents=agents,
-                                      decision=decided, transfer=transfer)
+                                      decision=decided, transfer=transfer, writerGone=True)
         if "reason" in moved:
             if member["handoff"].get("reason") == "headroom":
                 return origin, scope, False
@@ -3366,8 +3518,10 @@ def adopt_proxy_route(console, profile, native):
     if console.running_session() == native and console_in_use(console, profile, native, profile["workspace"]):
         profile["configurationDirectory"] = str(origin)
         return None
-    if console.server_alive():
-        console.stop()
+    # Stopped and observed gone before its history is copied (a stop that
+    # could not be observed used to be taken for done here).
+    if not observed_stop(console, native):
+        return "console_stop_unconfirmed"
     target = Path(profile["configurationDirectory"])
     try:
         account_pool.export_session(origin, target, profile["workspace"], native)
@@ -3611,7 +3765,12 @@ def _settle_workspace(path, request):
                 return refused("console_stop_unconfirmed")
         # The transcript moves before the profile names the new workspace: a
         # retry after a crash in between finds it already moved.
-        moved = cmw.relocate_everywhere(configs, source, workspace, native) if configs else []
+        try:
+            moved = relocate_history(console, configs, source, workspace, native) if configs else []
+        except WriterNotObserved:
+            # tmux silent with a live unit or process, or a console that
+            # survived its stop: nothing moved.
+            return refused("console_stop_unconfirmed")
         if configs and not console.server_alive():
             follow_moved_transcript(console, cmw.workspace_transcript(configs[0], source, native),
                                     cmw.workspace_transcript(configs[0], workspace, native))
@@ -3730,14 +3889,19 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             console.stop()
             restart = True
         try:
-            cmw.relocate_everywhere(transcript_configs(profile, relocation["sessionId"], first=config),
-                                    relocation["from"], workspace, relocation["sessionId"])
+            relocate_history(console, transcript_configs(profile, relocation["sessionId"], first=config),
+                             relocation["from"], workspace, relocation["sessionId"])
             if not console.server_alive():
                 follow_moved_transcript(
                     console, cmw.workspace_transcript(config, relocation["from"], relocation["sessionId"]),
                     cmw.workspace_transcript(config, workspace, relocation["sessionId"]))
         except cmw.RelocationConflict:
             outcome({"phase": "not_submitted", "reason": "claude_workspace_relocation_conflict"})
+            return
+        except WriterNotObserved:
+            # The original is held with its reason and checked again at its
+            # next delivery; nothing moved.
+            outcome({"phase": "not_submitted", "reason": "console_stop_unconfirmed"})
             return
     prior = next((item for item in selected if item and cmw.canonical_uuid(item.get("sessionId"))
                   and cmw.workspace_transcript(config, workspace, item["sessionId"]).exists()), None)
@@ -3843,6 +4007,13 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 outcome({"phase": "not_submitted", "reason": "console_native_active_after_quota"})
                 return
             packet = quota_continuation_packet(packet, transcript)
+    except OwnerDialog as error:
+        # The pool could not place the session on its owner's slot; the
+        # reason names the exit (topic_failure_alerts.rs).
+        print(f"Console startup failed: {error}", file=sys.stderr, flush=True)
+        record_startup_failure(console, error)
+        outcome({"phase": "not_submitted", "reason": "console_account_owner_dialog"})
+        return
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"Console startup failed: {error if isinstance(error, ValueError) else type(error).__name__}",
               file=sys.stderr, flush=True)
