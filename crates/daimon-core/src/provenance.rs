@@ -25,13 +25,13 @@ pub enum Born<'a> {
         /// Why no turn answers for it.
         why: &'a str,
     },
-    /// Another entry gave it: what that entry said of it, already told in its
-    /// text. Nothing said is told as nothing known.
+    /// Another entry gave it: what that entry said of it, told in its text.
+    /// Nothing said is told as nothing known.
     Received {
         /// The project it was asked about, if any.
         asked: Option<&'a str>,
-        /// What came with it.
-        said: Option<&'a ProjectMark>,
+        /// What came with it: the project's mark, and what was said of it.
+        said: Option<(&'a ProjectMark, &'a str)>,
     },
     /// It comes along from another engine, told when it was first given.
     Carried {
@@ -121,8 +121,9 @@ impl Provenance {
             },
             Born::Apart { project, why } => none(project, Some(why)),
             Born::Received { asked, said } => match (asked, said) {
-                (Some(asked), Some(said)) if said.id == asked => Self {
-                    project: Some(said.clone()),
+                (Some(asked), Some((mark, says))) if mark.id == asked => Self {
+                    project: Some(mark.clone()),
+                    says: Some(says.to_string()),
                     ..none(None, None)
                 },
                 _ => none(asked, Some("whoever did it did not say at which revision")),
@@ -149,13 +150,17 @@ impl Provenance {
         self.says.as_deref().filter(|_| due)
     }
 
-    /// This text as it is given to whoever is no person.
+    /// This text as it is given to whoever is no person. What another entry
+    /// already told at its end is not told twice.
     #[must_use]
     pub fn tells(&self, text: &str) -> Told {
         let (work, text) = match (&self.says, text.trim_end()) {
             (None, _) => (text.len(), text.to_string()),
             (Some(says), "") => (0, says.clone()),
-            (Some(says), text) => (text.len(), format!("{text}\n\n{says}")),
+            (Some(says), text) => match text.strip_suffix(says.as_str()) {
+                Some(work) => (work.trim_end().len(), text.to_string()),
+                None => (text.len(), format!("{text}\n\n{says}")),
+            },
         };
         Told {
             work: work.min(text.len()),
@@ -180,7 +185,8 @@ impl Told {
         if short == work.trim() {
             return self.text.clone();
         }
-        // What another entry said of it is in its text, which was cut.
+        // What it came along with from another engine is in its text, which
+        // was cut.
         match &self.project {
             Some(p) if says.is_empty() => format!(
                 "{short}\n\n[Project {}: worked at {}.]",
@@ -191,6 +197,12 @@ impl Told {
             ),
             _ => format!("{short}{says}"),
         }
+    }
+
+    /// What it says of its provenance.
+    #[must_use]
+    pub fn says(&self) -> &str {
+        self.text[self.work..].trim()
     }
 
     /// The project it was worked on for, at the revision that is known.

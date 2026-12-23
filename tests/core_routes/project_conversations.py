@@ -63,12 +63,14 @@ class Projects:
 def entries(*served, parallel=3):
     """The projects, and an entry per (name, route); one whose name ends in
     `*` keeps a conversation per project."""
+    from j_direct import Node  # here, where the catalog's check reads which entry a case runs
     tmp = tempfile.TemporaryDirectory(prefix='core-projects-')
     root, bot, nodes = pathlib.Path(tmp.name), FakeBot(), []
     try:
         projects = Projects(root / 'projects')
         for n, (name, route) in enumerate(served):
             kind, own, name = served_by(route, projects), name.endswith('*'), name.rstrip('*')
+            assert issubclass(kind, Node), 'every case runs the production entry'
             if own:
                 secret = root / f'{name.lower()}.secret'
                 secret.write_text('s' * 40)
@@ -298,16 +300,37 @@ def handed(route):
             assert operator(judge, *bad).returncode == 1, bad
 
 
-def each(f):
-    return lambda: [f(r) for r in BOTH]
+def stopped_on_each():
+    for route in BOTH:
+        stopped(route)
+
+
+def restarted_on_each():
+    for route in BOTH:
+        restarted(route)
+
+
+def compacted_on_each():
+    for route in BOTH:
+        compacted(route)
+
+
+def told_on_each():
+    for route in BOTH:
+        told(route)
+
+
+def handed_on_each():
+    for route in BOTH:
+        handed(route)
 
 
 if __name__ == '__main__':
     run([('S1 two projects at once in two arbiters, without mixing', at_once),
-         ('S2 a Stop reaches the conversations of the projects', each(stopped)),
-         ('S3 a restart in the middle of a ruling', each(restarted)),
-         ('S4 a compaction in the middle of a ruling', each(compacted)),
+         ('S2 a Stop reaches the conversations of the projects', stopped_on_each),
+         ('S3 a restart in the middle of a ruling', restarted_on_each),
+         ('S4 a compaction in the middle of a ruling', compacted_on_each),
          ('S5 a project with no guide of its own', no_guide),
-         ("S6 a person's words go to the project's own conversation", each(told)),
+         ("S6 a person's words go to the project's own conversation", told_on_each),
          ('S7 more requests than turns at once', crowded),
-         ('S8 a project worked in the main conversation and back', each(handed))])
+         ('S8 a project worked in the main conversation and back', handed_on_each)])

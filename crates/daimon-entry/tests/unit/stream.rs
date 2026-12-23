@@ -420,6 +420,23 @@ fn only_an_acknowledged_reply_is_written() {
     );
 }
 
+/// Asked in the app with this topic selected, it is answered in the app's
+/// general: the topic's own view has the answer too. One asked in the app's
+/// general itself is the Gateway's to record, never written twice.
+#[test]
+fn an_answer_in_the_app_to_this_topic_is_in_its_view() {
+    let shown = |conversation: &str| {
+        let mut told = answer(&[], published());
+        told.kind = DeliveryKind::Notice;
+        told.turn = None;
+        told.destination.surface = Surface::Web;
+        told.destination.conversation = conversation.into();
+        rows(&observed(vec![told]), "-1001:8", "e", "100", Timestamp(20)).len()
+    };
+    assert_eq!(shown("-1001:1"), 1, "asked from the general");
+    assert_eq!(shown("-1001:8"), 0, "the general itself");
+}
+
 /// What the app has of this conversation: its own ids, once, and no other
 /// topic's, also of one whose key starts the same.
 #[test]

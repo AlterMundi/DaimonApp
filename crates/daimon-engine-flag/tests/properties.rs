@@ -114,7 +114,7 @@ proptest! {
                         }
                     }
                 }
-                Op::Flip => { if let Some(id) = &handover { let _ = s.flip(id, now); } }
+                Op::Flip => { if let Some(id) = &handover { let _ = s.flip(id, || now); } }
                 Op::Release => { if let Some(id) = &handover { let _ = s.release(id, now); } }
                 Op::Stop => { s.stop(&key, now).unwrap(); }
                 Op::DriverCrash => {

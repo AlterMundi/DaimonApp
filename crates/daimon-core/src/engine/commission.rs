@@ -1503,7 +1503,11 @@ impl Core {
             ReportState::Blocked => {
                 self.put_consultation(c.clone());
                 if !shown {
-                    self.show(&c, text);
+                    let by = Provenance::of(Born::Apart {
+                        project: c.project.as_ref().map(|p| p.id.as_str()),
+                        why: REPORTED_APART,
+                    });
+                    self.show(&c, by.tells(text).text());
                 }
                 format!(
                     "Commission {cid} is blocked and was shown to the human. An answer or the end of the work reopens it; report closes it."

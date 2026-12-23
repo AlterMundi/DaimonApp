@@ -479,6 +479,13 @@ impl Kit {
         Ok(())
     }
 
+    /// Reports the model and the effort the harness runs this turn with (an
+    /// entry's `/status`).
+    fn report_model(&self) {
+        let (model, effort) = (self.args.option("model"), self.args.option("effort"));
+        self.report("model.json", &json!({ "model": model, "effort": effort }));
+    }
+
     /// The configuration as the harness gets it.
     pub fn native_args(&self) -> Args {
         match &self.native_home {
@@ -1924,6 +1931,7 @@ impl<B: Backend> Driver<B> {
             self.kit.withdraw_reports();
         }
         revived?;
+        self.kit.report_model();
         self.b.attach(&mut self.kit, inputs)?;
         // Read once the process that serves the turn is there.
         let project = self.work_for(project);

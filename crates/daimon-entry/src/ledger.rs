@@ -725,8 +725,38 @@ pub(crate) fn disposition(
     Some((kind, body.trim().to_string()))
 }
 
-/// An event to write: its kind, its id's suffix and its body.
-type Event = (EventKind, String, Value);
+use outgoing::{Draft, Event};
+
+/// What leaves for another entry.
+mod outgoing {
+    use super::{EventKind, Provenance, Value, json};
+
+    /// An event with nothing said of its provenance yet: its kind, its id's
+    /// suffix and its body.
+    pub(super) type Draft = (EventKind, String, Value);
+
+    /// An event to write. [`Event::told`] is the only way to one.
+    pub(super) struct Event(Draft);
+
+    impl Event {
+        /// The event of a piece of work, with its provenance (#1914): what
+        /// its text says of its project, and what its receiver keeps of that.
+        /// Under the same id: an earlier release gives nothing twice.
+        pub(super) fn told(by: &Provenance, (kind, id, mut value): Draft) -> Self {
+            let told = by.tells(value["text"].as_str().unwrap_or_default());
+            value["text"] = json!(told.text());
+            if let Some(p) = told.project() {
+                value["project"] = json!({"id": p.id, "revision": p.revision, "says": told.says()});
+            }
+            Self((kind, id, value))
+        }
+
+        pub(super) fn parts(&self) -> (EventKind, &str, &Value) {
+            let (kind, id, body) = &self.0;
+            (*kind, id, body)
+        }
+    }
+}
 
 /// The event one logical answer is: its kind, its id's suffix and its body.
 /// The disposition is read from the authored text alone, unless its turn
@@ -742,7 +772,7 @@ fn event(
     obligation: &str,
     instruction: &str,
     original: &str,
-) -> Option<Event> {
+) -> Option<Draft> {
     let declared = disposition(&answer.text(), obligation, instruction, original);
     let named = declared.as_ref().map(|(kind, _)| *kind);
     let (kind, body) = match reports.last() {
@@ -775,18 +805,6 @@ fn event(
     }
     let named = named.unwrap_or(kind).as_str();
     Some((kind, format!("{named}:{}", answer.result), value))
-}
-
-/// The event of a piece of work, with its provenance (#1914): what its text
-/// says of its project, and the mark its receiver compares. Every event goes
-/// through here. Under the same id: an earlier release gives nothing twice.
-fn told(by: &Provenance, (kind, id, mut value): Event) -> Event {
-    let told = by.tells(value["text"].as_str().unwrap_or_default());
-    value["text"] = json!(told.text());
-    if let Some(p) = told.project() {
-        value["project"] = json!({"id": p.id, "revision": p.revision});
-    }
-    (kind, id, value)
 }
 
 /// The provenance of what `turn` gave for a request, or of what was given
@@ -879,7 +897,7 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
                 let id = original.id.as_str();
                 let said = event(&answer, &of, obligation, instruction, id);
                 let by = provenance(view, original, Some(&answer.result));
-                events.extend(said.map(|e| told(&by, e)));
+                events.extend(said.map(|e| Event::told(&by, e)));
                 carried.push(answer.result);
             }
         }
@@ -891,16 +909,17 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
             if due {
                 let body = json!({"text": r.line(), "report": {"state": r.state},
                     "history": format!("core:{}", original.id)});
-                let event = (reported(r.state), format!("report:{n}"), body);
+                let draft = (reported(r.state), format!("report:{n}"), body);
                 let turn = r.turn.as_ref().map(|t| t.0.as_str());
-                events.push(told(&provenance(view, original, turn), event));
+                events.push(Event::told(&provenance(view, original, turn), draft));
             }
         }
-        for (kind, suffix, body) in events {
+        for event in &events {
+            let (kind, suffix, body) = event.parts();
             let event = format!("{obligation}:{suffix}");
             let r = flag.with(|s| {
                 s.register_obligation(&o, now())?;
-                s.emit(obligation, &event, kind, &body, Engine::New, now())
+                s.emit(obligation, &event, kind, body, Engine::New, now())
             });
             all &= match r {
                 Some(Ok(_)) => true,
@@ -1005,11 +1024,11 @@ fn receive_event(
     let asked = cid
         .as_ref()
         .and_then(|cid| project_of(&core.observe(), cid));
+    let mark = serde_json::from_value::<ProjectMark>(e.body["project"].clone()).ok();
+    let says = e.body["project"]["says"].as_str();
     let by = Provenance::of(Born::Received {
         asked: asked.as_ref().map(|p| p.id.as_str()),
-        said: serde_json::from_value(e.body["project"].clone())
-            .ok()
-            .as_ref(),
+        said: mark.as_ref().zip(says.filter(|s| !s.trim().is_empty())),
     });
     let name = format!("session_result from {}", e.obligation.executor);
     let dedup = format!("event:{}", e.event_id);
@@ -1099,6 +1118,7 @@ mod sim;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use daimon_core::model::Visibility;
     use daimon_engine_flag::FlagStore;
 
     fn flag() -> Flag {
@@ -1254,12 +1274,14 @@ mod tests {
                 assert_eq!(text.matches("[Project").count(), 1, "{case}: {text}");
                 assert!(text.contains(says), "{case}: {text}");
                 let revision = (way != "apart").then_some("alpha-0");
-                let mark = json!({"id": "alpha", "revision": revision});
+                let end = text.rfind("[Project").map(|at| &text[at..]);
+                let mark = json!({"id": "alpha", "revision": revision, "says": end});
                 assert_eq!(e.body["project"], mark, "{case}");
 
                 // Its receiver.
                 let store = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
-                let (mut one, cid) = asking_for(store, "Alpha", config, Some("alpha"));
+                let (mut one, cid) =
+                    asking_for(store, "Alpha", config, Some("alpha"), Visibility::Private);
                 let mut given = answer(&cid, 1, e.kind, &text);
                 given.body = e.body.clone();
                 let t = one.t();
@@ -1276,7 +1298,9 @@ mod tests {
         // Whoever says nothing of it, or speaks of another project.
         for body in [
             json!({"text": "judged"}),
-            json!({"text": "judged", "project": {"id": "beta", "revision": "beta-0"}}),
+            json!({"text": "judged", "project": {"id": "alpha", "revision": "alpha-0"}}),
+            json!({"text": "judged", "project": {"id": "beta", "revision": "beta-0",
+                "says": "[Project beta: current.]"}}),
         ] {
             let store = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
             let source = Arc::new(Alpha(std::sync::Mutex::new((0, false))));
@@ -1284,7 +1308,8 @@ mod tests {
                 projects: Some(source),
                 ..sim::config()
             };
-            let (mut one, cid) = asking_for(store, "Alpha", config, Some("alpha"));
+            let (mut one, cid) =
+                asking_for(store, "Alpha", config, Some("alpha"), Visibility::Private);
             let mut given = answer(&cid, 1, EventKind::Completed, "");
             given.body = body;
             let t = one.t();
@@ -1301,6 +1326,45 @@ mod tests {
         }
     }
 
+    /// Review of #1924: the first blocked return of another entry is cut
+    /// where a person reads it; what is said of its guide is whole there,
+    /// once, and the asker has it all.
+    #[test]
+    fn a_blocked_return_of_another_entry_is_cut_and_its_warning_is_not() {
+        let config = || daimon_core::CoreConfig {
+            projects: Some(Arc::new(Alpha(std::sync::Mutex::new((0, false))))),
+            ..sim::config()
+        };
+        for says in [
+            "[Project alpha, guide at revision alpha-0: NOT CURRENT: the guide changed to revision alpha-1 (NORTE.md).]",
+            "[Project alpha, guide at revision alpha-0: UNVERIFIED at its return: its origin is away.]",
+        ] {
+            let store = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+            let (mut one, cid) =
+                asking_for(store, "Alpha", config(), Some("alpha"), Visibility::Shared);
+            let work = "w".repeat(1_100);
+            let mut given = answer(&cid, 1, EventKind::Progress, "");
+            given.body = json!({"text": format!("{work}\n\n{says}"), "report": {"state": "blocked"},
+                "project": {"id": "alpha", "revision": "alpha-0", "says": says}});
+            let t = one.t();
+            let id = receive_event(&mut one.core, t, &given, None, None);
+            let id = id.unwrap_or_else(|e| panic!("{e}"));
+            let view = one.obs();
+            let back = view.originals.iter().find(|o| o.id.0 == id);
+            assert_eq!(back.map(|o| &o.text), Some(&format!("{work}\n\n{says}")));
+            let shown: Vec<_> = view
+                .deliveries
+                .iter()
+                .filter(|d| d.text.starts_with("Blocked: "))
+                .collect();
+            assert_eq!(shown.len(), 1);
+            let text = &shown[0].text;
+            assert!(!text.contains(&work) && text.contains("www…"), "{text}");
+            assert!(text.ends_with(says), "{text}");
+            assert_eq!(text.matches("[Project").count(), 1, "{text}");
+        }
+    }
+
     /// The journal has no answer to give: a resume that comes before what was
     /// stopped has ended is told in the conversation, and the stop stays.
     #[test]
@@ -1312,12 +1376,25 @@ mod tests {
         let home = sim::c("100:8");
         let asks = |s: &mut sim::Sim, op: &str| {
             let (t, home) = (s.t(), home.clone());
-            let done = crate::ingress::control(&mut s.core, t, &home, op, &sim::human());
+            let done = if op == "resume" {
+                // Told where it was asked, in the app.
+                let app = daimon_core::model::ReturnAddress {
+                    surface: daimon_core::model::Surface::Web,
+                    conversation: "100:1".into(),
+                    message: Some("a1".into()),
+                };
+                crate::ingress::resume_and_tell_goal(&mut s.core, t, &home, &sim::human(), app)
+            } else {
+                crate::ingress::control(&mut s.core, t, &home, op, &sim::human())
+            };
             done.unwrap_or_else(|e| panic!("{op}: {e}"));
             s.drain();
             let view = s.obs();
             let told = view.deliveries.iter();
-            let told = told.filter(|d| d.text.starts_with("Not resumed: the current turn"));
+            let told = told.filter(|d| {
+                d.text.starts_with("Not resumed: the current turn")
+                    && d.destination.surface == daimon_core::model::Surface::Web
+            });
             (told.count(), view.conversations[0].stop_state.clone())
         };
         assert_eq!(asks(&mut s, "stop"), (0, Some("stopping".into())));
@@ -1327,6 +1404,82 @@ mod tests {
         );
         s.outcome(&sid, &turn, ended);
         assert_eq!(asks(&mut s, "resume"), (1, None));
+    }
+
+    /// A Stop whose confirmation is awaited, and a Resume meanwhile (#1901),
+    /// asked on the conversation's own surface or in the app: each is told
+    /// once where it was asked, and "Stopped" only on evidence.
+    #[test]
+    fn a_resume_during_a_stop_is_told_where_it_was_asked() {
+        use crate::ingress::{control, resume_and_tell_goal, stop_answer};
+        use daimon_core::contract::{AdapterEvent, Capabilities};
+        use daimon_core::model::{ReturnAddress, Surface};
+        let caps = Capabilities {
+            halt: true,
+            ..sim::caps()
+        };
+        let halted = |s: &mut sim::Sim, sid: &daimon_core::ids::SessionId, runs: Option<&str>| {
+            let event = AdapterEvent::Halted {
+                order: s.halts.get(sid).copied().unwrap_or_default(),
+                runs: runs.map(Into::into),
+                background: Vec::new(),
+            };
+            s.event(sid, event);
+        };
+        for (in_app, work) in [(false, false), (true, false), (false, true), (true, true)] {
+            let store = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+            let mut s = sim::Sim::with(sim::config(), store, caps.clone());
+            let sid = s.conversation("100:8", "alpha");
+            s.say("100:8", "hello");
+            s.serve(&sid, "hi");
+            let conv = sim::c("100:8");
+            let home = s.core.home_address(&conv).unwrap_or_else(|| panic!());
+            let app = ReturnAddress {
+                surface: Surface::Web,
+                conversation: "100:1".into(),
+                message: Some("a1".into()),
+            };
+            let reply = if in_app { app } else { home };
+            let t = s.t();
+            control(&mut s.core, t, &conv, "stop", &sim::human()).unwrap_or_else(|e| panic!("{e}"));
+            s.drain();
+            let answer = |s: &sim::Sim| stop_answer(&s.core, &conv, false, &reply);
+            // Not confirmed: the app is not told "Stopped".
+            assert_eq!(answer(&s).is_err(), in_app);
+            halted(&mut s, &sid, None);
+            assert_eq!(
+                answer(&s),
+                Ok(in_app.then(|| s.core.stopped_words(&conv))),
+                "the core told it at home"
+            );
+            // A new worker is asked again, or work is seen after "Stopped".
+            if work {
+                halted(&mut s, &sid, Some("a late wake"));
+            } else {
+                s.exit(&sid);
+                s.boot(&sid);
+            }
+            let before = s.obs().deliveries.len();
+            let t = s.t();
+            resume_and_tell_goal(&mut s.core, t, &conv, &sim::human(), reply.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            s.drain();
+            let seen = s.obs().deliveries.split_off(before);
+            let told: Vec<_> = seen
+                .iter()
+                .filter(|d| d.destination.surface == reply.surface)
+                .map(|d| d.text.as_str())
+                .collect();
+            let start = if work {
+                "Not resumed: a late wake"
+            } else {
+                "Not resumed yet: "
+            };
+            assert!(told.len() == 1 && told[0].starts_with(start), "{seen:?}");
+            assert!(s.core.stopped(&conv));
+            halted(&mut s, &sid, None);
+            assert_eq!(s.core.stopped(&conv), work, "a kept resume is done");
+        }
     }
 
     /// The history is read again only once the core wrote something, and what
@@ -1478,7 +1631,7 @@ mod tests {
         to: &str,
         config: daimon_core::CoreConfig,
     ) -> (sim::Sim, ConsultationId) {
-        asking_for(store, to, config, None)
+        asking_for(store, to, config, None, Visibility::Private)
     }
 
     fn asking_for(
@@ -1486,6 +1639,7 @@ mod tests {
         to: &str,
         config: daimon_core::CoreConfig,
         project: Option<&str>,
+        visibility: Visibility,
     ) -> (sim::Sim, ConsultationId) {
         let config = daimon_core::CoreConfig {
             outside_consult: true,
@@ -1499,7 +1653,7 @@ mod tests {
             to: sim::c(to),
             question: "what do you know?".into(),
             scope: daimon_core::model::ConsultScope::Conversation,
-            visibility: daimon_core::model::Visibility::Private,
+            visibility,
             project: project.map(Into::into),
         };
         let call = daimon_core::ids::RequestId::new("k");

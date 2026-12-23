@@ -289,7 +289,8 @@ impl Core {
     }
 
     /// What [`Core::may_run`] waits for, in words for a person.
-    pub(crate) fn waits_for(&self, id: &ConversationId) -> String {
+    #[must_use]
+    pub fn waits_for(&self, id: &ConversationId) -> String {
         if !self.may_run(id) {
             let of = self.children_of(id).into_iter().find(|c| self.may_run(c));
             if let Some(child) = of {
@@ -1081,7 +1082,8 @@ impl Core {
 
     /// The address a conversation's own notices and continuations go to: the
     /// surface of its latest human original, in admission order.
-    pub(crate) fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
+    #[must_use]
+    pub fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
         self.state
             .originals
             .values()

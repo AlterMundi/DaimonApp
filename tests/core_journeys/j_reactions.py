@@ -26,11 +26,20 @@ R9. the entry stops after Telegram took the final reaction and before its
     answer: nothing says it is shown, so the next start shows it once more
     (Telegram changes nothing for the same reaction), and no later one does
     (#1907).
+R10. the entry dies while a turn runs: started again, it takes the end its
+    worker left and answers once. The worker dies too: how the turn ended is not
+    known, and that is told once. Both ways the message is one original, read
+    once by the harness, also after another start.
+R11. twenty-six messages in a row: their last reactions alone are more than the
+    24 the bot may write in a minute. What is over waits, never over 40 writes in
+    a minute, no 429, every message answered, and reactions in between left out.
 
 usage: j_reactions.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
 """
 import json
+import signal
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -67,6 +76,17 @@ def stages():
         time.sleep(5)
         assert len(typing(x)) == before, 'typing after the turn'
         assert shown(x, asked) == got, 'a reaction after the last stage'
+
+        def stages_kept():
+            seen = x.observe()
+            [o] = [o for o in seen['originals'] if 'Think' in o['text']]
+            [d] = [d for d in seen['deliveries'] if d['kind'] == 'answer']
+            return o['receipts'], d['state']
+        receipts, published = stages_kept()
+        times = [receipts[k] for k in ('reception', 'incorporation', 'publication')]
+        assert all(times) and times == sorted(times) and published['state'] == 'published', (receipts, published)
+        x.restart()
+        assert stages_kept() == (receipts, published), stages_kept()
 
 
 def held():
@@ -230,6 +250,52 @@ def restarted_before_the_final_reaction_is_recorded():
         assert shown(x, asked) == before + ['👌'], f'not once more: {before}, then {shown(x, asked)}'
 
 
+def killed_at_work():
+    for worker_too in (False, True):
+        with Rig() as x:
+            asked = x.say('Work [fixture:hold]')
+            wait('working', lambda: '✍' in shown(x, asked))
+            if worker_too:
+                x.entry.send_signal(signal.SIGSTOP)
+                subprocess.run(['pkill', '-KILL', '-f', f'daimon-reference-adapter .*{x.root}'], check=True)
+            x.entry.kill()
+            x.entry.wait(10)
+            x.start()
+
+            def told():
+                return x.texts('cannot confirm')
+
+            def answered():
+                return [t for t in x.texts('Work') if t.startswith('Reply')]
+            wait('its end', told if worker_too else answered, 40)
+            x.restart()
+            x.say('And now?')
+            wait('the next answer', lambda: x.texts('And now?'))
+            time.sleep(1)
+            kept = [o['outcome'] for o in x.observe()['originals'] if 'Work' in o['text']]
+            read = sum('Work' in (h.get('text') or '') for p in (x.root / 'entry' / 'adapter').glob('native-*.json')
+                       for h in json.loads(p.read_text())['history'])
+            got = (kept, read, len(told()), len(answered()))
+            assert got == ((['uncertain'], 1, 1, 0) if worker_too else (['settled'], 1, 0, 1)), got
+
+
+def burst():
+    with Rig() as x:
+        began = time.time()
+        asked = [x.say(f'Number {n:02}.') for n in range(26)]
+        wait('every answer', lambda: all(x.texts(f'Number {n:02}.') for n in range(26)), 150)
+        wait('the last reaction', lambda: '👌' in shown(x, asked[-1]), 150)
+        with x.bot.lock:
+            writes = list(x.bot.writes)
+        at = [w['t'] for w in writes]
+        most = max(sum(t <= u < t + 59 for u in at) for t in at)
+        react = [w['t'] for w in writes if w['x_method'] == 'setMessageReaction']
+        reactions, together = len(react), max(sum(t <= u < t + 59 for u in react) for t in react)
+        print(f'R11: {len(writes)} writes, {reactions} reactions, {most} and {together} in a minute, {time.time() - began:.0f} s', flush=True)
+        assert most <= 40 and not any(w['x_limited'] for w in writes), most
+        assert together <= 24 < reactions < 3 * len(asked), 'nothing waited, or was left out'
+
+
 if __name__ == '__main__':
     run([('R1 received, incorporated, answered; typing while it works', stages),
          ('R2 a quota refusal shows held', held),
@@ -239,4 +305,6 @@ if __name__ == '__main__':
          ('R6 a restart before the publication still shows answered', restarted_before_publication),
          ('R7 a 429 holds every process of the bot', hold_across_processes),
          ('R8 a restart before the final reaction still shows answered', restarted_before_the_final_reaction),
-         ('R9 a final reaction not known to be shown is shown once more', restarted_before_the_final_reaction_is_recorded)])
+         ('R9 a final reaction not known to be shown is shown once more', restarted_before_the_final_reaction_is_recorded),
+         ('R10 killed at work: one original, read once, answered once or told once as not confirmed', killed_at_work),
+         ('R11 a burst stays under the bot\'s budget; every answer goes, reactions are left out', burst)])
