@@ -41,6 +41,10 @@
 //!   carries its turn only when it answers (an answer, a file of it), and
 //!   nothing that can change after it is written: the originals it covers
 //!   can grow (a steer acknowledged late), so they are not part of it.
+//! - **From where it was switched on.** The table keeps one sequence and the
+//!   app shows it in that order, so a history written late would be its
+//!   newest rows, before every other topic's recent ones. What was settled
+//!   before the switch is never written (`stream_point.rs`).
 //! - **Never the old engine's sources.** Only the read model is written: no
 //!   table the Gateway acts on (its Telegram outbox, its turns) is touched.
 //!
@@ -50,6 +54,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use daimon_core::Core;
@@ -64,6 +69,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::call;
+use crate::stream_point::{Switch, Told};
 
 /// What the stream keeps of a text, as the old engine's triggers do; the
 /// core keeps the whole text.
@@ -111,6 +117,15 @@ pub(crate) fn made_here(id: &str, space: &str) -> bool {
                 .strip_prefix(space)
                 .is_some_and(|n| n.len() == 10 && n.bytes().all(|b| b.is_ascii_digit()))
     })
+}
+
+/// The number of an id of the core, from its sequence.
+pub(crate) fn number(id: &str) -> Option<u64> {
+    let digits = id.get(id.len().checked_sub(10)?..)?;
+    digits
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| digits.parse().ok())?
 }
 
 fn bounded(text: &str) -> String {
@@ -343,7 +358,8 @@ pub(crate) struct Writer {
     /// Keys found holding something else, told once and never taken as
     /// written.
     conflicts: HashSet<(&'static str, String, &'static str)>,
-    missing_told: bool,
+    /// The session the rows would go under, if it is not there: why.
+    lacks: Option<String>,
 }
 
 /// A stored row as the writer compares it: human, session, text and doc.
@@ -392,8 +408,13 @@ impl Writer {
             conn: None,
             written: HashSet::new(),
             conflicts: HashSet::new(),
-            missing_told: false,
+            lacks: None,
         })
+    }
+
+    /// Whose rows it writes: what every key of them starts with.
+    pub(crate) fn scope(&self) -> &str {
+        &self.scope
     }
 
     /// The key a row is stored under.
@@ -418,6 +439,28 @@ impl Writer {
             .ok_or_else(|| "no connection".to_string())
     }
 
+    /// The ids of this conversation the app has rows of.
+    pub(crate) fn told(&mut self) -> Told {
+        let scope = self.scope.clone();
+        // Every key of the scope: `0` follows the `/` it ends with.
+        let end = format!("{}0", scope.trim_end_matches('/'));
+        let read = |conn: &Connection| -> rusqlite::Result<_> {
+            conn.prepare(
+                "SELECT source_key FROM integrator_stream
+                 WHERE source IN ('core_originals','core_deliveries','core_turns')
+                 AND source_key>=?1 AND source_key<?2",
+            )?
+            .query_map([&scope, &end], |r| r.get::<_, String>(0))?
+            .map(|key| {
+                let key = key?;
+                let id = key[scope.len()..].split(':').next();
+                Ok(id.unwrap_or_default().to_owned())
+            })
+            .collect()
+        };
+        read(self.conn()?).map_err(|e| e.to_string())
+    }
+
     /// Writes the rows not written yet. Nothing is written (`Ok(None)`)
     /// while the store has no session of the conversation that the paired
     /// human created and may still use, the binding the dashboard shows a
@@ -435,25 +478,40 @@ impl Writer {
         let failed = |e: rusqlite::Error| e.to_string();
         let conn = self.conn()?;
         let tx = conn.transaction().map_err(failed)?;
-        let session: Option<i64> = tx
+        // The paired human's own first; else whose it is, to say so.
+        let found: Option<(i64, i64, bool)> = tx
             .query_row(
-                "SELECT s.id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
-                 WHERE s.chat_id=?1 AND s.thread_id IS ?2 AND s.creator_user_id=?3 AND u.allowed=1
-                 ORDER BY s.id LIMIT 1",
+                "SELECT s.id, s.creator_user_id, ifnull(u.allowed,0)=1
+                 FROM sessions s LEFT JOIN users u ON u.tg_user_id=s.creator_user_id
+                 WHERE s.chat_id=?1 AND s.thread_id IS ?2
+                 ORDER BY s.creator_user_id=?3 DESC, s.id LIMIT 1",
                 params![chat, thread, human],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(failed)?;
-        let Some(session) = session else {
-            drop(tx);
-            if !self.missing_told {
-                eprintln!(
-                    "daimon-entry: app_stream: the Gateway store has no session of this conversation bound to the paired human; the stream waits"
-                );
-                self.missing_told = true;
+        let session = match found {
+            Some((id, owner, true)) if owner == human => Ok(id),
+            Some((_, owner, _)) if owner == human => Err(format!(
+                "waits: the Gateway does not allow {human}, the paired human, any more"
+            )),
+            Some((_, owner, _)) => Err(format!(
+                "waits: the session of this conversation in the Gateway belongs to {owner}, and the paired human here is {human}; its owner is never changed from here"
+            )),
+            None => Err(format!(
+                "waits: the Gateway has no session of this conversation yet; the first message of {human} there makes it"
+            )),
+        };
+        let session = match session {
+            Ok(id) => id,
+            Err(why) => {
+                drop(tx);
+                if self.lacks.as_ref() != Some(&why) {
+                    eprintln!("daimon-entry: app_stream {why}");
+                }
+                self.lacks = Some(why);
+                return Ok(None);
             }
-            return Ok(None);
         };
         let mut done = Written::default();
         let (mut known, mut conflicting) = (Vec::new(), Vec::new());
@@ -506,6 +564,7 @@ impl Writer {
             }
         }
         tx.commit().map_err(failed)?;
+        self.lacks = None;
         self.written.extend(known);
         for (id, key) in conflicting {
             eprintln!(
@@ -524,25 +583,52 @@ fn news(core: &Core, after: Option<u64>) -> Option<(u64, Observation)> {
 }
 
 /// Writes the stream while the host runs: a pass whenever the core's outbox
-/// moved, at most every second. `space` is this core's id space.
-pub(crate) fn run(handle: &HostHandle, home: &str, space: &str, mut writer: Writer) {
+/// moved, at most every second. `space` is this core's id space. Nothing is
+/// written while `switch` has no point to start from.
+pub(crate) fn run(
+    handle: &HostHandle,
+    home: &str,
+    space: &str,
+    switch: &Arc<Switch>,
+    mut writer: Writer,
+) {
     let Some(wake) = call(handle, |core, _| core.wake()) else {
         return;
     };
     let mut seen = wake.seen();
     let mut after = None;
     let human = writer.human.to_string();
+    let mut from = None;
     loop {
+        let Ok(point) = switch.ready(handle, || writer.told()) else {
+            return;
+        };
+        if point != from {
+            // Another point: the whole view is looked at again.
+            (from, after) = (point, None);
+        }
+        let Some(start) = from.clone() else {
+            writer.conn = None;
+            seen = wake.wait(seen, Duration::from_secs(1));
+            continue;
+        };
         let (h, s, p) = (home.to_owned(), space.to_owned(), human.clone());
         match call(handle, move |core, now| {
-            news(core, after).map(|(at, obs)| (at, rows(&obs, &h, &s, &p, now)))
+            news(core, after).map(|(at, mut obs)| {
+                start.keep(&mut obs);
+                (at, rows(&obs, &h, &s, &p, now))
+            })
         }) {
             None => return,
             Some(None) => {}
             Some(Some((at, rows))) => match writer.write(&rows) {
-                Ok(Some(_)) => after = Some(at),
-                Ok(None) => {}
+                Ok(Some(_)) => {
+                    after = Some(at);
+                    switch.waits(None);
+                }
+                Ok(None) => switch.waits(writer.lacks.clone()),
                 Err(e) => {
+                    switch.waits(Some(format!("the last rows are not written yet: {e}")));
                     eprintln!(
                         "daimon-entry: app_stream {}: {e}; written again later",
                         writer.path.display()
