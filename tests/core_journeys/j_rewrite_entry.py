@@ -8,7 +8,7 @@ human (tests/session_requests_io.py): Alpha (topic 7) plays the Integradora
 and stays on the old engine; Beta (topic 8) plays #Rewrite and is owned by
 the new core from the start (`daimon-engine-flag assign KEY new`), served by
 daimon-entry with the reference adapter. The old engine is the only Telegram
-poller; #Rewrite's replies go through a fake Bot API standing in for the
+poller (but for 3b, where TeleDaimon is); #Rewrite's replies go through a fake Bot API standing in for the
 loopback relay.
 
 Rows with cross-engine coordination off (the isolated start):
@@ -65,6 +65,12 @@ Rows with coordination on:
 3. lost journal ack: a human message the entry applied is marked unapplied
    (the ack was lost) and the entry restarts: one original, answered once.
    The restart resumes the same native session; the seed was given once.
+3b. a message the old engine's store refuses: the poll cursor stays before it,
+   the poller asks again after a pause, and once the store takes it the
+   message is answered once, with nothing started again (#1943). With the
+   poller inside the Gateway, and in a rig of its own with TeleDaimon as a
+   separate process, which also dies meanwhile and is started again as its
+   unit does.
 2b. a later turn quotes such a request (SabioAstra's #1582 review, item
    5): the Integradora's turn for it ends while its retained
    row is held (a phase no selector reads); a human message to the
@@ -100,10 +106,12 @@ usage: j_rewrite_entry.py <daimon-entry> <daimon-reference-adapter> <telecodex> 
 import contextlib
 import json
 import pathlib
+import re
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -437,6 +445,97 @@ def lost_ack(x):
     assert counts == {'originals': 1, 'harness_read': 1, 'telegram_answers': 1, 'same_native_session': True,
                       'next_message_literal_human': True, 'seeded_sessions': 1, 'seed_given': True}, counts
     report('3 lost journal ack, restart', counts)
+
+
+class TeleDaimon:
+    """TeleDaimon as a process of its own, as a host runs it: the Gateway has
+    `external_polling`, no token and no Bot API. What its unit does is done here
+    (`Restart=on-failure`, `RestartSec=3s`)."""
+    RESTART_SEC = 3
+
+    def __init__(self, j):
+        config = j.config.read_text().replace('[telegram]\n', '[telegram]\nexternal_polling=true\nexternal_bot_id=123\n')
+        self.profile, self.program = j.root / 'teledaimon.toml', j.root / 'teledaimon'
+        self.profile.write_text(config)
+        self.profile.chmod(0o600)
+        self.program.symlink_to(OLD)
+        config = re.sub(r'^(?:bot_token_file|api_base)=.*\n', '', config, flags=re.M)
+        j.stop()
+        j.config.write_text(config.replace('[telegram]\n', '[telegram]\napi_base="http://127.0.0.1:1"\n'))
+        j.start()
+        j.wait_control_socket(j.socket)
+        self.env = {'PATH': '/usr/bin:/bin', 'HOME': str(j.root), 'LANG': 'C.UTF-8', 'RUST_LOG': 'warn'}
+        self.log = j.root / 'teledaimon.log'
+        self.pids, self.over = [], threading.Event()
+        self.unit = threading.Thread(target=self.run, daemon=True)
+        self.unit.start()
+        wait('TeleDaimon', lambda: self.pids)
+
+    def run(self):
+        while not self.over.is_set():
+            with open(self.log, 'ab') as log:
+                self.process = subprocess.Popen([str(self.program), str(self.profile)], env=self.env, stdout=log, stderr=log)
+            self.pids.append(self.process.pid)
+            if self.process.wait() == 0:
+                return
+            self.over.wait(self.RESTART_SEC)
+
+    def close(self):
+        self.over.set()
+        if self.process.poll() is None:
+            self.process.kill()
+        self.unit.join(10)
+
+
+def refused_poll(x, poller=None):
+    """While the old engine's store takes no update, the cursor stays before the
+    message, and whoever polls asks for it again, a pause after each refusal.
+    Once the store takes it, the production entry answers it, once. Nothing is
+    started again for it. The poller is the Gateway itself, or `poller`, a
+    TeleDaimon of its own: that one also dies meanwhile, its unit starts it
+    again, and it asks from the same cursor."""
+    j = x.j
+    state = j.root / 'state.sqlite'
+
+    def cursor():
+        with sqlite3.connect(state) as db:
+            return int(db.execute("SELECT value FROM bot_state WHERE key='last_update_id'").fetchone()[0])
+
+    def asked_again(times):
+        """Waits for that many more polls; the seconds they took."""
+        j.poll_offsets, start = [], time.time()
+        wait('asked again', lambda: len(j.poll_offsets) >= times)
+        return time.time() - start
+    before, j.acknowledged_updates, gateway = cursor(), True, j.process.pid
+    with sqlite3.connect(state) as db:
+        db.execute("CREATE TRIGGER refuse_input BEFORE INSERT ON incoming_updates BEGIN SELECT RAISE(ABORT, 'refused'); END")
+    text = f'said while nothing can be kept {time.time_ns()}'
+    x.say(text)
+    update = j.sequence
+    wait('the update handed to the poller', lambda: update in j.delivered_updates)
+    took = asked_again(2)
+    assert took > 4, f'no pause between refusals: {took:.1f} s for two'
+    if poller:
+        assert f'update {update} was not admitted' in poller.log.read_text(), poller.log.read_text()[-2000:]
+        assert len(poller.pids) == 1, 'TeleDaimon ended on a refused update'
+        poller.process.kill()
+        wait('its unit starts it again', lambda: len(poller.pids) == 2)
+        asked_again(1)
+    kept = [p for (p,) in sqlite3.connect(x.store).execute('SELECT payload FROM journal') if text in p]
+    refused = {'cursor_moved': cursor() != before, 'asked_past_it': any(o > update for o in j.poll_offsets),
+               'journaled': len(kept), 'originals': len(x.originals(lambda o: o['text'] == text))}
+    assert refused == {'cursor_moved': False, 'asked_past_it': False, 'journaled': 0, 'originals': 0}, refused
+    with sqlite3.connect(state) as db:
+        db.execute('DROP TRIGGER refuse_input')
+    wait('#Rewrite answered it', lambda: x.posts(text), 60)
+    wait('asked past it', lambda: any(o == update + 1 for o in list(j.poll_offsets)))
+    time.sleep(2)
+    counts = {'cursor': cursor() - update, 'originals': len(x.originals(lambda o: o['text'] == text)),
+              'harness_read': x.harness_read(text), 'telegram_answers': len(x.posts(text))}
+    assert counts == {'cursor': 0, 'originals': 1, 'harness_read': 1, 'telegram_answers': 1}, counts
+    assert j.process.pid == gateway and j.process.poll() is None, 'the Gateway was started again'
+    report('3 a TeleDaimon of its own asks again for an update that was not kept' if poller
+           else '3 the poll cursor waits for the update to be kept', {**refused, **counts})
 
 
 def stop_with_return_pending(x):
@@ -1395,14 +1494,26 @@ def main():
         lost_receipt(x)
         quoted_obligation(x)
         lost_ack(x)
+        refused_poll(x)
         stop_with_return_pending(x)
         owners = cli(x.store, 'owners')
         assert [k for k, _ in owners] == [x.rewrite], owners
+    except BaseException:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
+    x, poller = Rig(cross_engine=True), None
+    try:
+        poller = TeleDaimon(x.j)
+        refused_poll(x, poller)
         print('j_rewrite_entry: all rows passed')
     except BaseException:
         print(x.tail())
         raise
     finally:
+        if poller:
+            poller.close()
         x.close()
 
 
