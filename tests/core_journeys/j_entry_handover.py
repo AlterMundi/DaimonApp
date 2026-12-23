@@ -41,6 +41,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 from goals_io import Goals  # noqa: E402  the old engine's journey fixture
+from acceptance import gated  # noqa: E402
 from harness import run  # noqa: E402
 
 ENTRY, ADAPTER, OLD, FLAG = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:5])
@@ -49,7 +50,7 @@ ANSWER = 'Initial goal turn delivered.'   # what the old fixture answers
 
 
 def cli(*args, ok=True):
-    r = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=120)
+    r = subprocess.run(gated(args), capture_output=True, text=True, timeout=120)
     out = json.loads(r.stdout) if r.stdout.strip().startswith(('{', '[', 'null')) else r.stdout
     if ok:
         assert r.returncode == 0, (args[:3], r.stdout[-3000:], r.stderr[-2000:])

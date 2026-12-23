@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""What the acceptance report of a conversation counts, and what it refuses."""
+import json
+import pathlib
+import sqlite3
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import topic_acceptance as report  # noqa: E402
+import v1_acceptance  # noqa: E402
+
+COMMIT = 'a' * 40
+SCHEMA = '''
+CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, creator_user_id INTEGER);
+CREATE TABLE incoming_updates(update_id INTEGER, payload_json TEXT, forwarded_origin_json TEXT, legacy_forward_context_json TEXT);
+CREATE TABLE conversation_inputs(human_id INTEGER, session_id INTEGER, doc TEXT);
+CREATE TABLE live_context(chat INTEGER, topic INTEGER);
+CREATE TABLE interaction_matrix_inbox(entry_session INTEGER);
+CREATE TABLE interaction_matrix_requests(entry_session INTEGER);
+CREATE TABLE conversation_matrix_publications(entry_session INTEGER);
+CREATE TABLE tribu_admissions(chat_id INTEGER, topic_id INTEGER);
+CREATE TABLE topic_publications(session_id INTEGER, kind TEXT);
+CREATE TABLE interaction_goal_controls(entry_chat INTEGER, entry_topic INTEGER, target_chat INTEGER, target_topic INTEGER);
+CREATE TABLE gateway_goals(chat_id INTEGER, thread_id INTEGER);
+CREATE TABLE interaction_session_requests(caller_chat INTEGER, caller_topic INTEGER, target_instruction INTEGER);
+CREATE TABLE interaction_instructions(id INTEGER, session_id INTEGER);
+CREATE TABLE arbiter_consultations(caller_chat INTEGER, caller_topic INTEGER);
+CREATE TABLE interaction_creations(entry_chat INTEGER, entry_topic INTEGER, doc TEXT, topic INTEGER);
+CREATE TABLE new_topic_harness(session_id INTEGER, harness TEXT);
+CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, execution_harness TEXT);
+CREATE TABLE interaction_workflows(entry_chat INTEGER, entry_topic INTEGER);
+CREATE TABLE team_tasks(chat_id INTEGER, owner_topic INTEGER, created_by_topic INTEGER);
+INSERT INTO sessions VALUES(1, 100, 8, 100), (2, 100, 9, 100);
+'''
+
+
+class Report(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+        self.store = self.dir / 'old.sqlite3'
+        self.db = sqlite3.connect(self.store)
+        self.addCleanup(self.db.close)
+        self.db.executescript(SCHEMA)
+        self.n = 0
+        self.entry = {'conversation': {'id': '100:8', 'harness': 'codex'}, 'human': '100', 'adapter': {}}
+        table, _ = v1_acceptance.rows(v1_acceptance.CATALOG.read_text())
+        self.wanted = {'schema': 's', 'commit': COMMIT, 'catalogue_sha256': 'c', 'rows': [
+            {'used': r.used, 'settings': r.settings, 'surfaces': {s: bool(n) for s, n in r.production.items()}}
+            for r in table if r.v1]}
+        self.record = {'commit': COMMIT, 'catalogue_sha256': 'c'}
+
+    def say(self, topic=8, who=100, forwarded=None, **message):
+        self.n += 1
+        message = {'message_id': self.n, 'chat': {'id': 100}, 'from': {'id': who}, 'message_thread_id': topic, **message}
+        self.db.execute('INSERT INTO incoming_updates VALUES(?, ?, ?, NULL)', (self.n, json.dumps({'message': message}), forwarded))
+        return self.n
+
+    def make(self, words=(), **more):
+        self.db.commit()
+        return report.make('100:8', self.entry, self.store, self.wanted, self.record, words, now=5, **more)
+
+    def test_a_topic_has_one_spelling(self):
+        for key in ('+100:8', '0100:8', '100:08', ' 100:8', '#100:8'):
+            self.entry['conversation']['id'] = key
+            with self.assertRaisesRegex(ValueError, 'not how a topic is written'):
+                report.make(key, self.entry, self.store, self.wanted, self.record, (), now=5)
+
+    def test_every_use_the_catalog_names_is_measured(self):
+        terms = {p for r in self.wanted['rows'] for u in r['used'] for p in u.split('+')}
+        self.assertEqual([t for t in terms if not report.measurable(t)], [])
+        self.assertTrue(all(n == 0 for t, n in self.make()['evidence'].items() if t != 'harness:codex'))
+
+    def test_a_command_counts_in_any_topic_and_the_rest_in_this_one(self):
+        self.say(topic=9, text='/status')
+        self.say(topic=9, voice={'file_id': 'x'})
+        self.say(who=7, text='/model')
+        self.say(photo=[{}], forwarded='{}')
+        self.say(text='x', reply_to_message={'message_id': 8})
+        got = self.make()['evidence']
+        self.assertEqual([got[k] for k in ('command:status', 'command:model', 'kind:voice', 'kind:media', 'kind:forward', 'kind:quote')],
+                         [1, 0, 0, 1, 1, 0])
+        self.say(text='x', reply_to_message={'message_id': 1, 'text': 'before'})
+        self.say(text='/goal go on')
+        self.say(topic=9, text='/goal go on')
+        got = self.make()['evidence']
+        self.assertEqual([got[k] for k in ('kind:quote', 'goal', 'command:goal')], [1, 1, 2])
+
+    def test_the_app_counts_in_any_topic(self):
+        self.db.execute("INSERT INTO conversation_inputs VALUES(100, 2, '{\"client\":{\"surface\":\"telegram\"}}')")
+        self.assertEqual(self.make()['evidence']['surface:web'], 0)
+        self.db.execute("INSERT INTO conversation_inputs VALUES(100, 2, '{\"client\":{\"surface\":\"daimonapp-web\"}}')")
+        self.assertEqual(self.make()['evidence']['surface:web'], 1)
+
+    def test_nothing_the_person_wrote_is_in_the_report(self):
+        self.say(text='/goal a secret plan')
+        self.assertNotIn('secret', json.dumps(self.make()))
+
+    def test_a_fresh_topic_is_measured_by_the_one_it_replaces(self):
+        self.db.execute('INSERT INTO interaction_creations VALUES(100, 9, "{}", NULL)')
+        self.assertEqual(self.make()['evidence']['creation'], 0)
+        got = self.make(replaces='100:9')
+        self.assertEqual((got['evidence']['creation'], got['measured'], got['conversation']), (1, ['100:8', '100:9'], '100:8'))
+        # What the topic uses itself is not hidden by the one it replaces.
+        self.say(voice={'file_id': 'x'})
+        self.assertEqual([self.make(**m)['evidence']['kind:voice'] for m in ({}, {'replaces': '100:9'}, {'replaces': '100:8'})], [1, 1, 1])
+
+    def test_a_command_counts_under_every_name_the_gateway_gives_it(self):
+        same = report.aliases()
+        for names in (('topic', 'new-topic', 'new_topic'), ('think', 'effort')):
+            self.assertTrue(set(names) <= same[names[0]], names)
+        for n, said in enumerate(('/topic x', '/new-topic x', '/new_topic', '/New_Topic@some_bot x', '  /topic x'), 1):
+            self.say(topic=9, text=said)
+            self.assertEqual(self.make()['evidence']['command:new_topic'], n, said)
+        self.say(caption='/think high', photo=[{}])
+        self.assertEqual(self.make()['evidence']['command:effort'], 1)
+        self.say(text='a /think in the middle')
+        self.assertEqual(self.make()['evidence']['command:effort'], 1)
+        with self.assertRaises(ValueError):
+            report.aliases('fn other() {}')
+
+    def used(self, **more):
+        return sorted(t.split(':')[1] for t, n in self.make(**more)['evidence'].items() if t.startswith('harness:') and n)
+
+    def test_the_harness_of_both_topics_counts(self):
+        # Codex 100:8 takes over 100:9, which the old engine recorded on Claude.
+        self.db.execute("INSERT INTO new_topic_harness VALUES(2, 'claude')")
+        self.assertEqual(self.used(), ['codex'])
+        self.assertEqual(self.used(replaces='100:9'), ['claude', 'codex'])
+        # What its last turn ran with, and what it was created with, count too.
+        for name in ('codex', 'antigravity'):
+            self.db.execute('INSERT INTO turns(session_id, execution_harness) VALUES(2, ?)', (name,))
+        self.db.execute("DELETE FROM new_topic_harness")
+        self.assertEqual(self.used(replaces='100:9'), ['antigravity', 'codex'])
+        self.db.execute("INSERT INTO new_topic_harness VALUES(2, 'claude')")
+        self.db.execute('INSERT INTO interaction_creations VALUES(100, 1, ?, 9)',
+                        (json.dumps({'context': {'empty_profile': {'harness': 'muse'}}}),))
+        self.assertEqual(self.used(replaces='100:9'), ['antigravity', 'claude', 'codex', 'muse'])
+
+    def test_a_route_is_its_harness_and_an_unknown_one_is_any(self):
+        every = ['antigravity', 'claude', 'codex', 'muse']
+        for name, want in (('claude-agent-sdk', ['claude']), ('claude-sdk', ['claude']), ('codex', ['codex']),
+                           ('acp-antigravity', ['antigravity']), ('agy-sdk', ['antigravity']), ('acp-muse', ['muse']),
+                           ('acp-goose', every), ('something', every), (None, every)):
+            self.entry['conversation']['harness'] = name
+            self.assertEqual(self.used(), want, name)
+        self.entry['conversation']['harness'] = 'codex'
+        self.entry['adapters'] = {'acp-muse': {}}
+        self.assertEqual(self.used(), ['codex', 'muse'])
+        # The old engine says nothing of the topic it takes over.
+        self.assertEqual(self.used(replaces='100:9'), every)
+
+    def test_the_settings_are_the_entrys(self):
+        off = self.make()['settings']
+        self.assertFalse(any(off.values()), off)
+        servers = self.dir / 'mcp.json'
+        servers.write_text(json.dumps({'servers': [{'name': 'home'}]}))
+        self.entry.update(alerts={'general': '100:1'}, app_stream={'store': 'x'}, voice={'c': 1}, adapter={'mcp_servers': str(servers)})
+        on = self.make()['settings']
+        self.assertEqual({s for s, v in on.items() if v}, {'alerts', 'alerts.general', 'app_stream', 'voice', 'mcp_servers', 'mcp:home'})
+        # The stream writes nothing for a topic with no session of the person.
+        self.db.execute('UPDATE sessions SET creator_user_id = 7')
+        self.assertFalse(self.make()['settings']['app_stream'])
+
+    def test_a_word_is_a_message_the_person_wrote(self):
+        mine, theirs = self.say(topic=9, text='x'), self.say(who=7, text='x')
+        self.assertEqual(self.make([f'cmd-status={mine}'])['words'], {'cmd-status': f'telegram:{mine}'})
+        for given in ([f'cmd-status={theirs}'], ['cmd-status=999'], ['cmd-status=yes'], [f'r={mine}', f'r={mine}'],
+                      [f'r=0{mine}'], [f'r=+{mine}'], ['r=١'], [f'r={mine}', f's={mine}'], [f'r={mine}', f's=0{mine}']):
+            with self.assertRaises(ValueError):
+                self.make(given)
+
+    def test_a_report_is_of_its_entry_its_commit_and_its_run(self):
+        for change in (lambda: self.entry['conversation'].update(id='100:9'), lambda: self.record.update(commit='b' * 40),
+                       lambda: self.record.update(catalogue_sha256='d'), lambda: self.wanted.update(commit='unstamped'),
+                       lambda: self.wanted.update(commit=COMMIT + '-dirty')):
+            self.setUp()
+            change()
+            with self.assertRaises(ValueError):
+                self.make()
+
+    def test_a_store_it_cannot_read_is_an_error_not_no_use(self):
+        self.db.execute('DROP TABLE team_tasks')
+        with self.assertRaises(sqlite3.OperationalError):
+            self.make()
+
+
+if __name__ == '__main__':
+    unittest.main()

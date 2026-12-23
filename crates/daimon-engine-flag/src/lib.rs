@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod acceptance;
 mod bot;
 mod commands;
 mod gateway;
@@ -193,6 +194,10 @@ pub enum FlagError {
         /// Where the handover is.
         at: Step,
     },
+    /// Its acceptance report does not speak for the conversation any more, or
+    /// a word of it served another move: the owner did not change.
+    #[error("{0} does not go to the new core: {1}")]
+    Unaccepted(String, String),
     /// The conditional write found owner, revision or position changed.
     #[error("conversation {0}: owner, revision or journal position changed; nothing was written")]
     Conflict(ConversationKey),

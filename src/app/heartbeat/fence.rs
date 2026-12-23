@@ -444,7 +444,7 @@ mod tests {
         driver.positioned(&h.id, now).unwrap();
         driver.imported(&h.id, now).unwrap();
         driver.verified(&h.id, true, now).unwrap();
-        driver.flip(&h.id, now).unwrap();
+        driver.flip(&h.id, || now).unwrap();
         driver.release(&h.id, now).unwrap();
     }
 
