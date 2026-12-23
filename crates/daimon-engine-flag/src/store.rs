@@ -8,6 +8,7 @@
 //! owner has claimed and applied them and they are older than the
 //! retention given.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -152,6 +153,69 @@ fn acceptance_in(conn: &Connection, h: &Handover) -> Result<Value, FlagError> {
         }
     }
     Ok(Value::Null)
+}
+
+/// Why this acceptance does not let its conversation go to the new core: it is
+/// over, or a word of it let another loss go already. Asked by whoever changes
+/// the owner, in that same transaction.
+fn unfit(
+    conn: &Connection,
+    key: &ConversationKey,
+    accepted: &Value,
+    now: u64,
+) -> Result<Option<String>, FlagError> {
+    Ok(match over(accepted, now) {
+        None => spent(conn, key, accepted)?,
+        why => why,
+    })
+}
+
+/// The word of this acceptance that already let go of another row, or of the
+/// same one of another conversation. Only a move that changed the owner uses a
+/// word, and its history says which: `assigned`, or the `begun` of a handover
+/// that `flipped`. A message is its chat's: other chats count from one too.
+fn spent(
+    conn: &Connection,
+    key: &ConversationKey,
+    accepted: &Value,
+) -> Result<Option<String>, FlagError> {
+    let Some(words) = accepted["words"].as_object().filter(|w| !w.is_empty()) else {
+        return Ok(None);
+    };
+    let chat = |k: &str| k.split(':').next().map(str::to_string);
+    let events = conn
+        .prepare("SELECT conversation, event FROM history ORDER BY seq")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut begun = BTreeMap::new();
+    for (moved, event) in events {
+        if chat(&moved) != chat(key.as_str()) {
+            continue;
+        }
+        let mut e: Value = serde_json::from_str(&event)?;
+        let id = e["handover"].as_str().unwrap_or_default().to_string();
+        let used = match e["event"].as_str() {
+            Some("begun") => {
+                begun.insert(id, e["acceptance"]["words"].take());
+                continue;
+            }
+            Some("flipped") => begun.remove(&id).unwrap_or(Value::Null),
+            Some("assigned") => e["acceptance"]["words"].take(),
+            _ => continue,
+        };
+        for (row, citation) in used.as_object().into_iter().flatten() {
+            if let Some((now_for, _)) = words
+                .iter()
+                .find(|(r, c)| *c == citation && (*r != row || moved != key.as_str()))
+            {
+                return Ok(Some(format!(
+                    "{}, given as the word for {now_for}, already let go of {row} when {moved} moved: a word is for one conversation and one row, so ask for a message of its own",
+                    citation.as_str().unwrap_or_default()
+                )));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Why this acceptance does not speak for its conversation any more.
@@ -513,7 +577,8 @@ impl FlagStore {
 
     /// Why a handover into the new core must not go on to its flip: it did
     /// not begin under an acceptance report of this release (an earlier
-    /// `daimon-engine-flag` began it, say), or the report is over. `None` when
+    /// `daimon-engine-flag` began it, say), the report is over, or another move
+    /// used a word of it. `None` when
     /// it may, and for any other handover. Never asked of one whose owner has
     /// changed: that one only goes on.
     pub fn unaccepted(&self, id: &str, now: u64) -> Result<Option<String>, FlagError> {
@@ -526,7 +591,7 @@ impl FlagStore {
         let given = acceptance_in(&self.conn, &h)?;
         let here = crate::acceptance::commit();
         Ok(match given["commit"].as_str() {
-            Some(c) if c == here => over(&given, now),
+            Some(c) if c == here => unfit(&self.conn, &h.conversation, &given, now)?,
             Some(c) => Some(format!(
                 "it began under an acceptance report of {c}, and this release is {here}"
             )),
@@ -574,7 +639,7 @@ impl FlagStore {
             }
             return Err(FlagError::Conflict(key.clone()));
         }
-        if let Some(why) = over(&serde_json::to_value(accepted)?, now) {
+        if let Some(why) = unfit(&tx, key, &serde_json::to_value(accepted)?, now)? {
             return Err(FlagError::Unaccepted(key.as_str().into(), why));
         }
         tx.execute(
@@ -1085,6 +1150,10 @@ impl FlagStore {
         if crate::intent::stop_open(&tx, key)? {
             return Err(FlagError::StopSettling(key.clone()));
         }
+        // Before the conversation is held, not only at its flip.
+        if let Some(why) = spent(&tx, key, &serde_json::to_value(accepted)?)? {
+            return Err(FlagError::Unaccepted(key.as_str().into(), why));
+        }
         let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
         let h = Handover {
             id: format!("hv-{}-{}-{}", owner.revision + 1, now, n + 1),
@@ -1248,10 +1317,10 @@ impl FlagStore {
             });
         }
         let key = h.conversation.clone();
-        // In the transaction that changes the owner: a report that ended
-        // since the last look moves nothing.
+        // In the transaction that changes the owner: a report that ended, or
+        // a word another move used, since the last look moves nothing.
         if h.to == Engine::New
-            && let Some(why) = over(&acceptance_in(&tx, &h)?, now)
+            && let Some(why) = unfit(&tx, &key, &acceptance_in(&tx, &h)?, now)?
         {
             return Err(FlagError::Unaccepted(id.into(), why));
         }

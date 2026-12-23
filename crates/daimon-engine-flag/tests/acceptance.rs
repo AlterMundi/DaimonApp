@@ -261,3 +261,125 @@ fn the_time_spent_waiting_for_the_store_counts() {
     }
     s.abort(&h.id, "over", 102).unwrap();
 }
+
+fn letting_go(words: &[(&str, &str)]) -> Accepted {
+    Accepted {
+        commit: daimon_engine_flag::acceptance::commit().into(),
+        report_sha256: String::new(),
+        words: (words.iter())
+            .map(|(row, citation)| ((*row).into(), (*citation).into()))
+            .collect(),
+        until: u64::MAX,
+    }
+}
+
+/// A handover as far as its flip.
+fn ready(s: &mut FlagStore, key: &str, to: Engine, accepted: Option<&Accepted>) -> String {
+    let h = s
+        .begin_with(&ConversationKey::new(key), to, 1, u64::MAX / 4, accepted)
+        .unwrap();
+    s.at_rest(&h.id, 2).unwrap();
+    s.writer_yielded(&h.id, Some(WriterEvidence::NotDeclared), 3)
+        .unwrap();
+    s.exported(&h.id, "d", 4).unwrap();
+    s.positioned(&h.id, 5).unwrap();
+    s.imported(&h.id, 6).unwrap();
+    s.verified(&h.id, true, 7).unwrap();
+    h.id
+}
+
+fn used_up<T: std::fmt::Debug>(got: Result<T, FlagError>) {
+    match got {
+        Err(FlagError::Unaccepted(_, why)) => assert!(why.contains("already let go"), "{why}"),
+        got => panic!("{got:?}"),
+    }
+}
+
+/// One message let a topic go without a row: no other topic and no other row
+/// goes with it, whichever way either of them moves.
+#[test]
+fn a_word_lets_go_of_one_row_of_one_conversation() {
+    let first = letting_go(&[("tg-poll-ingress", "telegram:1")]);
+    let others = [
+        (
+            "100:9",
+            letting_go(&[("tg-topic-conversation", "telegram:1")]),
+        ),
+        ("100:9", first.clone()),
+    ];
+    for flips in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = FlagStore::open(&dir.path().join("flag.sqlite")).unwrap();
+        // Begun while the word was still free: it is the flip that uses it.
+        let waiting: Vec<_> = (others.iter().zip(["100:10", "100:11"]))
+            .map(|((_, a), key)| (key, ready(&mut s, key, Engine::New, Some(a))))
+            .collect();
+        if flips {
+            let id = ready(&mut s, KEY, Engine::New, Some(&first));
+            s.flip(&id, || 8).unwrap();
+            s.release(&id, 9).unwrap();
+        } else {
+            s.assign_with(&ConversationKey::new(KEY), Engine::New, || 8, Some(&first))
+                .unwrap();
+        }
+        for (key, id) in waiting {
+            // What the entry that drives it asks, to end it instead of trying on.
+            let why = s.unaccepted(&id, 10).unwrap().unwrap();
+            assert!(why.contains("already let go"), "{why}");
+            used_up(s.flip(&id, || 10));
+            s.abort(&id, "no", 11).unwrap();
+            assert_eq!(
+                s.owner(&ConversationKey::new(key)).unwrap().engine,
+                Engine::Old
+            );
+        }
+        for (key, accepted) in &others {
+            let key = ConversationKey::new(*key);
+            used_up(s.assign_with(&key, Engine::New, || 12, Some(accepted)));
+            used_up(s.begin_with(&key, Engine::New, 12, 9, Some(accepted)));
+        }
+        // The same number in another chat is another message.
+        s.assign_with(
+            &ConversationKey::new("200:9"),
+            Engine::New,
+            || 13,
+            Some(&first),
+        )
+        .unwrap();
+    }
+}
+
+/// What was aborted or refused used nothing, and a topic that went back moves
+/// again with its own word, though not for another row.
+#[test]
+fn a_word_serves_the_same_move_again_and_no_attempt_uses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = FlagStore::open(&dir.path().join("flag.sqlite")).unwrap();
+    let word = letting_go(&[("tg-poll-ingress", "telegram:1")]);
+    let id = ready(&mut s, "100:9", Engine::New, Some(&word));
+    s.abort(&id, "no", 8).unwrap();
+    let ended = Accepted {
+        until: 5,
+        ..word.clone()
+    };
+    let other = ConversationKey::new("100:9");
+    assert!(
+        s.assign_with(&other, Engine::New, || 8, Some(&ended))
+            .is_err()
+    );
+    for _ in 0..2 {
+        for (to, accepted) in [(Engine::New, Some(&word)), (Engine::Old, None)] {
+            let id = ready(&mut s, KEY, to, accepted);
+            s.flip(&id, || 9).unwrap();
+            s.release(&id, 10).unwrap();
+        }
+    }
+    let second = letting_go(&[("tg-topic-conversation", "telegram:1")]);
+    used_up(s.begin_with(
+        &ConversationKey::new(KEY),
+        Engine::New,
+        11,
+        9,
+        Some(&second),
+    ));
+}

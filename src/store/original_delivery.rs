@@ -72,6 +72,17 @@ fn schedule_on(conn: &Connection, key: &str, outcome: &str) -> Result<Value> {
     Ok(receipt)
 }
 
+/// Over an instruction `i`: its workers ended before writing it six times,
+/// with no completed turn of its session since. The automatic delivery stops,
+/// and the human is told; a turn that completes shows that the session takes
+/// messages again, and starts the count anew.
+pub(super) const DELIVERY_STOPPED: &str = "(SELECT count(*) FROM turns refused
+    JOIN turn_failure_reasons why ON why.turn_id=refused.id
+      AND why.reason IN ('gateway_submission_not_recorded','console_draft_not_submitted')
+    JOIN bot_state root ON root.key='execution_root:'||refused.id AND root.value=json_quote(i.id)
+    WHERE refused.session_id=i.session_id AND refused.id>coalesce((SELECT max(done.id) FROM turns done
+      WHERE done.session_id=i.session_id AND done.status='completed'),0))>=6";
+
 pub(crate) fn retry_delay(attempts: i64) -> i64 {
     let exponent = attempts.saturating_sub(1).clamp(0, 16) as u32;
     FIRST_DELAY_SECONDS
@@ -94,7 +105,7 @@ pub(crate) const OWNER_RETIRED_UNSENT: &str = "owner_retired_unsent";
 
 /// Instruction fields that are bindings or Gateway bookkeeping, never
 /// evidence that the native session saw the original.
-const RETIRE_NEUTRAL_FIELDS: &[&str] = &["native_thread"];
+const RETIRE_NEUTRAL_FIELDS: &[&str] = &["native_thread", "console_unreleased_attempt"];
 
 /// Any native or console receipt on the original blocks retirement.
 fn exposure_evidence(instruction: &Value) -> Option<String> {
@@ -115,6 +126,83 @@ fn exposure_evidence(instruction: &Value) -> Option<String> {
         None | Some("not_submitted") => None,
         Some(other) => Some(format!("gateway_failure.certainty={other}")),
     }
+}
+
+fn delivery_stopped_on(conn: &Connection, id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM interaction_instructions i
+             WHERE i.id=?1 AND i.phase='retained_unsent' AND {DELIVERY_STOPPED})"
+        ),
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+/// The only writer of an instruction's failure record. It decides from the
+/// receipts of the row as it is now; the record already there for the same
+/// turn is never lowered.
+///
+/// A rejected input counts as never exposed only when no resident attempt
+/// could have written it and no receipt, native turn, fence or correction of
+/// its turn speaks of exposure, whatever the worker said.
+pub(super) fn record_failure_on(
+    conn: &Connection,
+    id: &str,
+    human: i64,
+    stage: &str,
+    cause: Option<&str>,
+    detail: &str,
+) -> Result<Option<Value>> {
+    type Row = (String, bool, Option<i64>, bool, Option<String>);
+    let row: Option<Row> = conn
+        .query_row(
+            "SELECT i.phase,coalesce(json_extract(i.doc,'$.native_input_accepted'),0),
+                    json_extract(i.doc,'$.local_turn'),
+                    json_extract(i.doc,'$.native_turn') IS NULL
+                      AND coalesce(json_extract(i.doc,'$.native_claude_resume_fenced'),0)=0
+                      AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.id=json_extract(i.doc,'$.local_turn')
+                                     AND t.resident_attempt IS NOT NULL)
+                      AND NOT EXISTS(SELECT 1 FROM native_input_receipts n WHERE n.update_id=s.update_id)
+                      AND NOT EXISTS(SELECT 1 FROM interaction_instructions steer
+                                     WHERE steer.session_id=i.session_id AND steer.id<>i.id
+                                       AND json_extract(steer.doc,'$.local_turn')=json_extract(i.doc,'$.local_turn')),
+                    json_extract(i.doc,'$.gateway_failure')
+             FROM interaction_instructions i
+             JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2 WHERE i.id=?1",
+            params![id, human],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((phase, accepted, local, never_exposed, settled)) = row else {
+        return Ok(None);
+    };
+    let settled: Option<Value> = settled.map(|raw| serde_json::from_str(&raw)).transpose()?;
+    let record = crate::interaction::delivery_failure::record(
+        stage,
+        cause,
+        detail,
+        &crate::interaction::delivery_failure::Exposure {
+            phase: serde_json::from_value(Value::String(phase))?,
+            accepted,
+            never_exposed,
+            settled: settled.as_ref(),
+        },
+        local,
+    );
+    conn.execute(
+        "UPDATE interaction_instructions SET doc=json_set(doc,'$.gateway_failure',json(?2)) WHERE id=?1",
+        params![id, record.to_string()],
+    )?;
+    Ok(Some(record))
 }
 
 fn retirement_result(id: &str, receipt: &Value) -> Value {
@@ -305,6 +393,7 @@ impl Store {
                    AND c.last_failure_at>CAST(strftime('%s','now') AS INTEGER)-({probe}))
                AND NOT EXISTS(SELECT 1 FROM native_input_receipts r WHERE r.update_id=s.update_id)
                AND (b.value IS NULL OR julianday(json_extract(b.value,'$.next_at'))<=julianday(?3))
+               AND NOT ({DELIVERY_STOPPED})
                -- An armed rollout fence deferred this original; the successor's
                -- rollout requeue delivers it. Requeueing now would admit new work
                -- into the Gateway replacement window the fence protects.
@@ -517,6 +606,35 @@ impl Store {
         schedule_on(&conn, &format!("{REATTACH_PREFIX}{id}"), outcome)
     }
 
+    /// The automatic delivery of this unsent input stopped (`DELIVERY_STOPPED`).
+    pub(crate) fn original_delivery_stopped(&self, id: &str) -> Result<bool> {
+        delivery_stopped_on(&self.conn.lock().expect("store mutex poisoned"), id)
+    }
+
+    /// When the human wrote an original that is delivered again after a later
+    /// message of theirs already ran in the same session; None for any other.
+    pub(crate) fn original_overtaken(&self, id: &str, human: i64) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT s.created_at FROM interaction_instructions i
+                 JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+                 WHERE i.id=?1 AND (s.channel LIKE 'telegram:%' OR s.channel='conversation')
+                   AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=s.id)
+                   AND EXISTS(SELECT 1 FROM turns t JOIN bot_state root
+                       ON root.key='execution_root:'||t.id AND root.value=json_quote(i.id)
+                     WHERE t.session_id=i.session_id AND t.status='failed')
+                   AND EXISTS(SELECT 1 FROM interaction_instructions later
+                     JOIN interaction_sources x ON x.id=later.input_id
+                     WHERE later.session_id=i.session_id AND later.sequence>i.sequence
+                       AND later.phase IN ('submitting','steering','accepted','uncertain')
+                       AND (x.channel LIKE 'telegram:%' OR x.channel='conversation'))",
+                params![id, human],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Gateway's retained account of the last failure of this original.
     pub(crate) fn original_delivery_failure(&self, id: &str, human: i64) -> Result<Option<Value>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -541,39 +659,24 @@ impl Store {
         stage: &str,
         detail: &str,
     ) -> Result<Option<Value>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let row: Option<(String, bool, Option<i64>)> = conn
-            .query_row(
-                "SELECT i.phase,coalesce(json_extract(i.doc,'$.native_input_accepted'),0),
-                        json_extract(i.doc,'$.local_turn')
-                 FROM interaction_instructions i
-                 JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2 WHERE i.id=?1",
-                params![id, human],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let Some((phase, accepted, local)) = row else {
-            return Ok(None);
-        };
-        let phase: crate::interaction::TransportPhase =
-            serde_json::from_value(Value::String(phase))?;
-        let record = crate::interaction::delivery_failure::record(
+        record_failure_on(
+            &self.conn.lock().expect("store mutex poisoned"),
+            id,
+            human,
             stage,
             crate::interaction::delivery_failure::classify(detail),
             detail,
-            phase,
-            accepted,
-            local,
-        );
-        conn.execute(
-            "UPDATE interaction_instructions SET doc=json_set(doc,'$.gateway_failure',json(?2)) WHERE id=?1",
-            params![id, record.to_string()],
-        )?;
-        Ok(Some(record))
+        )
     }
 
     /// Reception, incorporation and publication receipts of one original.
-    pub(crate) fn original_delivery_status(&self, id: &str, human: i64) -> Result<Value> {
+    /// `next_action` is what Gateway will do; the notice is written from it.
+    pub(crate) fn original_delivery_status(
+        &self,
+        id: &str,
+        human: i64,
+        cfg: Option<&crate::interaction::InteractionConfig>,
+    ) -> Result<Value> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let (doc, phase, captured, channel): (String, String, String, String) = conn
             .query_row(
@@ -609,13 +712,68 @@ impl Store {
             late,
             publication,
         );
-        // The delivery loop redelivers only paired Telegram and web originals.
-        let next = if next == "gateway_redelivers_automatically"
-            && !(channel.starts_with("telegram:") || channel == "conversation")
-        {
-            "retained_without_automatic_delivery"
-        } else {
-            next
+        let paired = conn
+            .query_row(
+                &format!(
+                    "SELECT CASE WHEN {} THEN 1 ELSE 0 END FROM interaction_instructions i {}
+                     WHERE i.id=?1",
+                    super::routing::PAIRED_ORIGINAL,
+                    super::routing::PAIRED_ORIGINAL_SOURCES,
+                ),
+                params![id, human],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        let next = match next {
+            // The loops redeliver paired Telegram and web originals and the
+            // late packets, never an input its session already received.
+            "gateway_redelivers_automatically" => {
+                let received: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM interaction_instructions i
+                     JOIN interaction_sources s ON s.id=i.input_id
+                     JOIN native_input_receipts r ON r.update_id=s.update_id WHERE i.id=?1)",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                if received {
+                    "kept_uncertain_never_replayed"
+                } else if !(paired || channel == super::late_originals::LATE_CHANNEL) {
+                    "retained_without_automatic_delivery"
+                } else if cfg.is_some_and(|cfg| !cfg.original_delivery.enabled) {
+                    "automatic_delivery_disabled"
+                } else if delivery_stopped_on(&conn, id)? {
+                    "waits_until_the_session_takes_another_message"
+                } else {
+                    next
+                }
+            }
+            "held_until_provider_capacity"
+            | "kept_uncertain_never_replayed"
+            | "recover_native_reply_without_replay" => {
+                use super::routed_portable::{QuotaContinuation, quota_continuation_on};
+                let continuation = match cfg {
+                    Some(cfg) => quota_continuation_on(&conn, cfg, id, human, &self.instance_id)?,
+                    None => QuotaContinuation::None,
+                };
+                let certainty = instruction["gateway_failure"]["certainty"].as_str();
+                match continuation {
+                    QuotaContinuation::Pending => "continues_after_quota_reset",
+                    QuotaContinuation::Done => "continued_after_quota_reset",
+                    _ if next != "held_until_provider_capacity" => next,
+                    // The action the notice of a rejected input names.
+                    _ => match certainty {
+                        Some("refused_before_work") => "human_sends_it_again",
+                        Some("possibly_submitted") => "kept_uncertain_never_replayed",
+                        // Told by its quota notice: nothing continues it.
+                        _ if paired && !instruction["subscription_limit"].is_null() => {
+                            "human_writes_again_after_quota_reset"
+                        }
+                        _ => next,
+                    },
+                }
+            }
+            next => next,
         };
         let mut status = json!({
             "instruction": id,
@@ -821,12 +979,16 @@ mod tests {
         );
 
         // Three stages remain separately visible.
-        let status = store.original_delivery_status(&first.id, 100)?;
+        let status = store.original_delivery_status(&first.id, 100, None)?;
         assert_eq!(status["reception"]["retained"], true);
         assert_eq!(status["incorporation"]["state"], "pending");
         assert_eq!(status["publication"]["state"], "not_started");
         assert_eq!(status["gateway_recovery"]["attempts"], 2);
-        assert!(store.original_delivery_status(&first.id, 101).is_err());
+        assert!(
+            store
+                .original_delivery_status(&first.id, 101, None)
+                .is_err()
+        );
 
         // A conversation requeue never selects a Telegram original.
         assert!(!store.original_delivery_requeue_conversation(&first.id, 100)?);
@@ -950,7 +1112,7 @@ mod tests {
         // Before the native write: known unsent, redelivered automatically.
         let (before, local) = routed_original(&store, key, session, 51)?;
         failed(&before, local)?;
-        let status = store.original_delivery_status(&before.id, 100)?;
+        let status = store.original_delivery_status(&before.id, 100, None)?;
         assert_eq!(status["incorporation"]["phase"], "retained_unsent");
         assert_eq!(status["failure"]["stage"], "preparation");
         assert_eq!(status["failure"]["certainty"], "not_submitted");
@@ -970,7 +1132,7 @@ mod tests {
         expose(&lost.id, false)?;
         let lost = store.interaction_instruction(&lost.id, 100)?.unwrap();
         failed(&lost, local)?;
-        let status = store.original_delivery_status(&lost.id, 100)?;
+        let status = store.original_delivery_status(&lost.id, 100, None)?;
         assert_eq!(status["incorporation"]["phase"], "uncertain");
         assert_eq!(status["failure"]["stage"], "native_submission");
         assert_eq!(status["failure"]["certainty"], "possibly_submitted");
@@ -983,7 +1145,7 @@ mod tests {
         expose(&taken.id, true)?;
         let taken = store.interaction_instruction(&taken.id, 100)?.unwrap();
         failed(&taken, local)?;
-        let status = store.original_delivery_status(&taken.id, 100)?;
+        let status = store.original_delivery_status(&taken.id, 100, None)?;
         assert_eq!(status["failure"]["stage"], "native_turn");
         assert_eq!(status["failure"]["certainty"], "accepted");
         assert_eq!(status["next_action"], "recover_native_reply_without_replay");
@@ -1007,7 +1169,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            store.original_delivery_status(&taken.id, 100)?["collector_recovery"]["outcome"],
+            store.original_delivery_status(&taken.id, 100, None)?["collector_recovery"]["outcome"],
             "no_terminal_receipt"
         );
 
@@ -1031,9 +1193,343 @@ mod tests {
             [&before.id],
         )?;
         assert_eq!(
-            store.original_delivery_status(&before.id, 100)?["next_action"],
+            store.original_delivery_status(&before.id, 100, None)?["next_action"],
             "retained_without_automatic_delivery"
         );
+        Ok(())
+    }
+
+    /// A worker that ended after the commit and before the write (#1921): the
+    /// original is unsent, is redelivered in the session it had, and starts
+    /// again. Where something speaks of exposure it never is.
+    #[test]
+    fn a_committed_original_its_worker_never_wrote_is_delivered_again() -> Result<()> {
+        for reason in [
+            "gateway_submission_not_recorded",
+            "console_draft_not_submitted",
+        ] {
+            for (earlier, exposure, resident, phase, certainty, action) in [
+                (
+                    true,
+                    "",
+                    true,
+                    "retained_unsent",
+                    "not_submitted",
+                    "gateway_redelivers_automatically",
+                ),
+                // The first turn of its session.
+                (
+                    false,
+                    "",
+                    true,
+                    "retained_unsent",
+                    "not_submitted",
+                    "gateway_redelivers_automatically",
+                ),
+                (
+                    true,
+                    "receipt",
+                    true,
+                    "rejected",
+                    "possibly_submitted",
+                    "kept_uncertain_never_replayed",
+                ),
+                (
+                    true,
+                    "receipt",
+                    false,
+                    "rejected",
+                    "possibly_submitted",
+                    "kept_uncertain_never_replayed",
+                ),
+                (
+                    true,
+                    "correction",
+                    true,
+                    "rejected",
+                    "possibly_submitted",
+                    "kept_uncertain_never_replayed",
+                ),
+                (
+                    true,
+                    "correction",
+                    false,
+                    "rejected",
+                    "possibly_submitted",
+                    "kept_uncertain_never_replayed",
+                ),
+                (
+                    true,
+                    "accepted",
+                    true,
+                    "uncertain",
+                    "accepted",
+                    "recover_native_reply_without_replay",
+                ),
+                // No attempt and no exposure: only the person can send it again.
+                (
+                    true,
+                    "",
+                    false,
+                    "rejected",
+                    "refused_before_work",
+                    "human_sends_it_again",
+                ),
+            ] {
+                let case = format!("{reason} {earlier} {exposure:?} {resident}");
+                let (_file, store, key, session) = fixture_store()?;
+                let cutoff = store.original_delivery_cutoff(None)?;
+                let run = |id: &str, local: i64, resident: bool, accepted: bool| -> Result<()> {
+                    let conn = store.conn.lock().unwrap();
+                    conn.execute(
+                        "UPDATE turns SET native_thread_id='native-1',execution_native_scope='scope',resident_attempt=?2 WHERE id=?1",
+                        params![local, resident.then(|| format!("attempt-{local}"))],
+                    )?;
+                    conn.execute(
+                        "UPDATE interaction_instructions SET phase='submitting',
+                           doc=json_set(doc,'$.phase','submitting','$.native_input_accepted',json(?2),'$.native_thread','native-1')
+                         WHERE id=?1",
+                        params![id, if accepted { "true" } else { "false" }],
+                    )?;
+                    Ok(())
+                };
+                if earlier {
+                    let (first, local) = routed_original(&store, key, session, 61)?;
+                    run(&first.id, local, true, true)?;
+                    let conn = store.conn.lock().unwrap();
+                    conn.execute(
+                        "UPDATE turns SET status='completed',completed_at=?2 WHERE id=?1",
+                        params![local, now_string()],
+                    )?;
+                    conn.execute("UPDATE sessions SET busy=0 WHERE id=?1", [session])?;
+                    conn.execute(
+                        "UPDATE interaction_instructions SET phase='accepted',
+                           doc=json_set(doc,'$.phase','accepted','$.native_turn','n-1') WHERE id=?1",
+                        [&first.id],
+                    )?;
+                }
+                let (input, local) = routed_original(&store, key, session, 62)?;
+                run(&input.id, local, resident, exposure == "accepted")?;
+                if exposure == "receipt" {
+                    store.conn.lock().unwrap().execute(
+                        "INSERT INTO native_input_receipts(update_id,native_thread,native_turn,observed_at) VALUES(62,'native-1','n-2',?1)",
+                        [now_string()],
+                    )?;
+                }
+                if exposure == "correction" {
+                    let conn = store.conn.lock().unwrap();
+                    conn.execute(
+                        "INSERT INTO interaction_sources(id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                         VALUES('steer',100,'telegram:123','63',100,7,'{}',?1)",
+                        [now_string()],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+                         SELECT 'steer','steer',session_id,sequence+1000,'accepted',
+                                json_object('local_turn',?2),instance_id
+                         FROM interaction_instructions WHERE id=?1",
+                        params![input.id, local],
+                    )?;
+                }
+                let input = store.interaction_instruction(&input.id, 100)?.unwrap();
+                store.finish_routed_portable(
+                    &input,
+                    local,
+                    &json!({"phase":"not_submitted","reason":reason,"sessionId":"native-1"}),
+                    None,
+                    None,
+                )?;
+                for later in [false, true] {
+                    let case = format!("{case} later={later}");
+                    // A later failure of the same turn (a read after the commit)
+                    // is recorded over the worker's: it knows nothing new.
+                    let returned = later.then(|| {
+                        store.original_delivery_record_failure(
+                            &input.id,
+                            100,
+                            "dispatch",
+                            "disk I/O error",
+                        )
+                    });
+                    let status = store.original_delivery_status(&input.id, 100, None)?;
+                    if let Some(returned) = returned {
+                        assert_eq!(returned?.unwrap(), status["failure"], "{case}");
+                        assert_eq!(status["failure"]["stage"], "dispatch", "{case}");
+                    }
+                    assert_eq!(status["incorporation"]["phase"], phase, "{case}");
+                    assert_eq!(status["failure"]["certainty"], certainty, "{case}");
+                    assert_eq!(status["failure"]["local_turn"], local, "{case}");
+                    assert_eq!(status["next_action"], action, "{case}");
+                    // The notice written from this record. Whoever may have been
+                    // heard is never asked to send the message again.
+                    let told = |spanish: bool| {
+                        crate::interaction::delivery_failure::human_text(
+                            spanish,
+                            "Design",
+                            crate::interaction::delivery_failure::notice_kind(
+                                status["next_action"].as_str().unwrap(),
+                                status["failure"]["certainty"].as_str().unwrap(),
+                            ),
+                            status["failure"]["cause"].as_str(),
+                            None,
+                        )
+                    };
+                    let (es, en) = (told(true), told(false));
+                    let again = action == "human_sends_it_again";
+                    assert_eq!(es.contains("que lo envíes de nuevo"), again, "{case}: {es}");
+                    assert_eq!(en.contains("Please send it again"), again, "{case}: {en}");
+                    let exposed = matches!(certainty, "possibly_submitted" | "accepted");
+                    assert_eq!(
+                        es.contains("no llegó a la sesión"),
+                        !exposed,
+                        "{case}: {es}"
+                    );
+                    assert_eq!(
+                        es.contains("No lo reenvío para no duplicar"),
+                        exposed,
+                        "{case}: {es}"
+                    );
+                    assert_eq!(
+                        en.contains("not resent, to avoid duplicate"),
+                        exposed,
+                        "{case}: {en}"
+                    );
+                }
+                let due = store.original_delivery_candidates(100, &cutoff, None, 16)?;
+                assert_eq!(
+                    due.iter().any(|c| c.id == input.id),
+                    phase == "retained_unsent",
+                    "{case}"
+                );
+                assert_eq!(
+                    store.interaction_recover_telegram_owner(&input.id, 100)?,
+                    phase == "retained_unsent",
+                    "{case}"
+                );
+                if phase == "retained_unsent" {
+                    let again = store.interaction_instruction(&input.id, 100)?.unwrap();
+                    assert_eq!(again.phase, TransportPhase::Queued);
+                    assert_eq!(
+                        again.recovered_claude_session.as_deref(),
+                        earlier.then_some("native-1"),
+                        "{case}"
+                    );
+                    let request = TurnRequest {
+                        session_key: key,
+                        from_user_id: 100,
+                        prompt: again.text.clone(),
+                        runtime_instructions: None,
+                        attachments: vec![],
+                        review_mode: None,
+                        override_search_mode: None,
+                    };
+                    let (next, _) = store.begin_routed_portable(&again, &request)?.unwrap();
+                    assert!(next > local, "{case}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The refusal repeats: after six in a row no path tries again, live or
+    /// late, and the status says so. A turn that completes frees it, and the
+    /// original then says when it was written, as a later message ran before it.
+    #[test]
+    fn repeated_refusals_end_and_a_later_message_brings_the_original_back() -> Result<()> {
+        let (_file, store, key, session) = fixture_store()?;
+        let cutoff = store.original_delivery_cutoff(None)?;
+        let write = |id: &str, local: i64, accepted: bool| -> Result<()> {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE turns SET native_thread_id='native-1',execution_native_scope='scope',resident_attempt=?2 WHERE id=?1",
+                params![local, format!("attempt-{local}")],
+            )?;
+            conn.execute(
+                "UPDATE interaction_instructions SET phase='submitting',
+                   doc=json_set(doc,'$.phase','submitting','$.native_input_accepted',json(?2),'$.native_thread','native-1')
+                 WHERE id=?1",
+                params![id, if accepted { "true" } else { "false" }],
+            )?;
+            Ok(())
+        };
+        let candidate = |id: &str| -> Result<bool> {
+            Ok(store
+                .original_delivery_candidates(100, &cutoff, None, 16)?
+                .iter()
+                .any(|c| c.id == id))
+        };
+        let later = "2100-01-01T00:00:00+00:00";
+        let window = super::super::LateWindow {
+            since: None,
+            before: later,
+        };
+        let (first, mut local) = routed_original(&store, key, session, 71)?;
+        for attempt in 1..=6 {
+            write(&first.id, local, false)?;
+            let input = store.interaction_instruction(&first.id, 100)?.unwrap();
+            store.finish_routed_portable(
+                &input,
+                local,
+                &json!({"phase":"not_submitted","reason":"gateway_submission_not_recorded"}),
+                None,
+                None,
+            )?;
+            let stopped = attempt == 6;
+            assert_eq!(
+                store.original_delivery_stopped(&first.id)?,
+                stopped,
+                "{attempt}"
+            );
+            assert_eq!(candidate(&first.id)?, !stopped, "{attempt}");
+            assert_eq!(
+                store.late_original_sessions(100, window)?.is_empty(),
+                stopped,
+                "{attempt}"
+            );
+            assert_eq!(store.original_overtaken(&first.id, 100)?, None);
+            if !stopped {
+                assert!(store.interaction_recover_telegram_owner(&first.id, 100)?);
+                let again = store.interaction_instruction(&first.id, 100)?.unwrap();
+                let request = TurnRequest {
+                    session_key: key,
+                    from_user_id: 100,
+                    prompt: again.text.clone(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                };
+                local = store.begin_routed_portable(&again, &request)?.unwrap().0;
+            }
+        }
+        let status = store.original_delivery_status(&first.id, 100, None)?;
+        assert_eq!(
+            status["next_action"],
+            "waits_until_the_session_takes_another_message"
+        );
+
+        let (second, local) = routed_original(&store, key, session, 72)?;
+        assert_eq!(store.original_overtaken(&second.id, 100)?, None);
+        write(&second.id, local, true)?;
+        assert!(store.original_overtaken(&first.id, 100)?.is_some());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE turns SET status='completed',completed_at=?2 WHERE id=?1",
+                params![local, now_string()],
+            )?;
+            conn.execute(
+                "UPDATE interaction_instructions SET phase='accepted',
+                   doc=json_set(doc,'$.phase','accepted','$.native_turn','n-1') WHERE id=?1",
+                [&second.id],
+            )?;
+            conn.execute("UPDATE sessions SET busy=0 WHERE id=?1", [session])?;
+        }
+        assert!(!store.original_delivery_stopped(&first.id)?);
+        assert!(candidate(&first.id)?);
+        assert_eq!(store.late_original_sessions(100, window)?.len(), 1);
+        assert_eq!(store.original_overtaken(&second.id, 100)?, None);
+        assert!(store.interaction_recover_telegram_owner(&first.id, 100)?);
         Ok(())
     }
 
@@ -1054,7 +1550,7 @@ mod tests {
         )?;
         let state = || -> Result<String> {
             Ok(
-                store.original_delivery_status(&first.id, 100)?["publication"]["state"]
+                store.original_delivery_status(&first.id, 100, None)?["publication"]["state"]
                     .as_str()
                     .unwrap()
                     .to_owned(),
@@ -1111,7 +1607,7 @@ mod tests {
             "UPDATE topic_publications SET phase='uncertain' WHERE id=?1",
             [answer],
         )?;
-        let status = store.original_delivery_status(&first.id, 100)?;
+        let status = store.original_delivery_status(&first.id, 100, None)?;
         assert_eq!(status["publication"]["state"], "uncertain");
         assert_eq!(status["next_action"], "publication_uncertain_not_repeated");
         // A complete answer of another native turn proves nothing here.
@@ -1143,7 +1639,7 @@ mod tests {
             "UPDATE interaction_deliveries SET phase='delivered',message_id=802 WHERE id='delivery-first'",
             [],
         )?;
-        let status = store.original_delivery_status(&first.id, 100)?;
+        let status = store.original_delivery_status(&first.id, 100, None)?;
         assert_eq!(status["publication"]["state"], "published", "{status}");
         assert_eq!(status["next_action"], "none");
         let reply = status["publication"]["receipts"]
@@ -1163,7 +1659,7 @@ mod tests {
         );
         // The other original is not proven by the first one's reply either.
         assert_ne!(
-            store.original_delivery_status(&other.id, 100)?["publication"]["state"],
+            store.original_delivery_status(&other.id, 100, None)?["publication"]["state"],
             "published"
         );
         Ok(())
@@ -1250,7 +1746,7 @@ mod tests {
             kept.owner_retirement.as_ref().unwrap()["reason"],
             OWNER_RETIRED_UNSENT
         );
-        let status = store.original_delivery_status(&held.id, 100)?;
+        let status = store.original_delivery_status(&held.id, 100, None)?;
         assert_eq!(status["reception"]["retained"], true);
         assert_eq!(status["incorporation"]["state"], "cancelled");
         assert_eq!(status["next_action"], "none");
@@ -1431,7 +1927,7 @@ mod tests {
             assert!(!store.interaction_recover(&held.id, 100, None)?);
             assert!(!store.interaction_recover_telegram_owner(&held.id, 100)?);
             assert!(!store.interaction_cancel_unsent(&held.id, 100)?);
-            let status = store.original_delivery_status(&held.id, 100)?;
+            let status = store.original_delivery_status(&held.id, 100, None)?;
             assert_eq!(status["incorporation"]["state"], "cancelled");
             assert_eq!(status["next_action"], "none");
             // The owner's own retirement does not take it over.

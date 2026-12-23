@@ -1567,7 +1567,7 @@ mod tests {
                 "turn_failure_notice"
             );
             assert_eq!(
-                store.original_delivery_status(&original.id, 100)?["supervision"]["status"],
+                store.original_delivery_status(&original.id, 100, None)?["supervision"]["status"],
                 "turn_failure_notice"
             );
         }
