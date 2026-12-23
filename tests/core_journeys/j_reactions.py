@@ -20,12 +20,17 @@ R7. a 429 holds every process writing as that bot: another entry process
     it lifts.
 R8. the answer is published and the entry stops before the final reaction
     is written: started again, the message still shows answered, and once
-    shown it is not shown again by a later start (review of #1777, round 2).
-R9. the entry dies while a turn runs: started again, it takes the end its
+    recorded as shown it is not shown again by a later start (review of
+    #1777, round 2).
+R9. the entry stops after Telegram took the final reaction and before its
+    answer: nothing says it is shown, so the next start shows it once more
+    (Telegram changes nothing for the same reaction), and no later one does
+    (#1907).
+R10. the entry dies while a turn runs: started again, it takes the end its
     worker left and answers once. The worker dies too: how the turn ended is not
     known, and that is told once. Both ways the message is one original, read
     once by the harness, also after another start.
-R10. fourteen messages in a row, whose reactions are more than the bot may
+R11. fourteen messages in a row, whose reactions are more than the bot may
     write in a minute: what is over waits, never over 40 writes in a minute, no
     429, every message answered, and reactions in between left out.
 
@@ -190,13 +195,31 @@ def hold_across_processes():
         assert gap >= 3.9, f'{after[0]["x_method"]} written {gap:.1f}s into a 4s hold by another process'
 
 
-def restarted_before_the_final_reaction():
-    def final(method, body):
-        reaction = body.get('reaction') or [{}]
-        return 502 if method == 'setMessageReaction' and reaction[0].get('emoji') == '👌' else None
+def is_final(body):
+    return (body.get('reaction') or [{}])[0].get('emoji') == '👌'
 
+
+def recorded(x, text):
+    """The final stage the entry has recorded as shown on this message. The bot
+    has a reaction before that: its answer comes first."""
+    [o] = [o for o in x.observe()['originals'] if o['text'] == text]
+    return (o['receipts'].get('shown') or {}).get('stage')
+
+
+def not_shown_again(x, asked, text):
+    """Recorded as shown, the reactions on a message stay as they are over a
+    restart. What a start owes goes in order, so before the next message's."""
+    wait('the final reaction recorded', lambda: recorded(x, text) == 'answered')
+    before = shown(x, asked)
+    x.restart()
+    after = x.say('And now?')
+    wait('the next message answered', lambda: '👌' in shown(x, after))
+    assert shown(x, asked) == before, f'shown again after a restart: {shown(x, asked)}'
+
+
+def restarted_before_the_final_reaction():
     with Rig() as x:
-        x.bot.refuse_when = final
+        x.bot.refuse_when = lambda method, body: 502 if method == 'setMessageReaction' and is_final(body) else None
         asked = x.say('Hello')
         wait('the answer', lambda: x.texts('Hello'))
         wait('the final reaction refused', lambda: any(
@@ -207,12 +230,24 @@ def restarted_before_the_final_reaction():
         x.bot.refuse_when = None
         x.start()
         wait('answered after the restart', lambda: shown(x, asked)[-1:] == ['👌'], timeout=15)
-        before = len(shown(x, asked))
-        x.restart()
-        x.say('And now?')
-        wait('the next answer', lambda: x.texts('And now?'))
-        time.sleep(1)
-        assert len(shown(x, asked)) == before, f'shown again after a restart: {shown(x, asked)}'
+        not_shown_again(x, asked, 'Hello')
+        assert shown(x, asked).count('👌') == 1, shown(x, asked)
+
+
+def restarted_before_the_final_reaction_is_recorded():
+    with Rig() as x:
+        x.bot.hold_reaction_when = is_final
+        asked = x.say('Hello')
+        wait('the final reaction taken', lambda: '👌' in shown(x, asked))
+        assert recorded(x, 'Hello') is None, 'recorded before Telegram answered'
+        x.entry.kill()
+        x.entry.wait(10)
+        x.bot.release.set()
+        before = shown(x, asked)
+        assert before.count('👌') == 1 and before[-1] == '👌', before
+        x.start()
+        not_shown_again(x, asked, 'Hello')
+        assert shown(x, asked) == before + ['👌'], f'not once more: {before}, then {shown(x, asked)}'
 
 
 def killed_at_work():
@@ -255,7 +290,7 @@ def burst():
         at = [w['t'] for w in writes]
         most = max(sum(t <= u < t + 59 for u in at) for t in at)
         reactions = sum(w['x_method'] == 'setMessageReaction' for w in writes)
-        print(f'R10: {len(writes)} writes, {reactions} reactions, {most} in a minute, {time.time() - began:.0f} s', flush=True)
+        print(f'R11: {len(writes)} writes, {reactions} reactions, {most} in a minute, {time.time() - began:.0f} s', flush=True)
         assert most <= 40 and not any(w['x_limited'] for w in writes), most
         assert most < len(writes) and reactions < 3 * len(asked), 'nothing waited, or was left out'
 
@@ -269,5 +304,6 @@ if __name__ == '__main__':
          ('R6 a restart before the publication still shows answered', restarted_before_publication),
          ('R7 a 429 holds every process of the bot', hold_across_processes),
          ('R8 a restart before the final reaction still shows answered', restarted_before_the_final_reaction),
-         ('R9 killed at work: one original, read once, answered once or told once as not confirmed', killed_at_work),
-         ('R10 a burst stays under the bot\'s budget; every answer goes, reactions are left out', burst)])
+         ('R9 a final reaction not known to be shown is shown once more', restarted_before_the_final_reaction_is_recorded),
+         ('R10 killed at work: one original, read once, answered once or told once as not confirmed', killed_at_work),
+         ('R11 a burst stays under the bot\'s budget; every answer goes, reactions are left out', burst)])
