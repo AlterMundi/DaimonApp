@@ -252,6 +252,12 @@ def new_view():
     return {o['dedup']: o for o in obs.get('originals', []) if o.get('conversation') == KEY}
 
 
+def acceptance_report():
+    """The conversation's acceptance report (scripts/topic_acceptance.py), the
+    last argument of what gives it to the new core. The way back (r3) has none."""
+    return [PLAN['acceptance']] if PLAN.get('acceptance') else []
+
+
 def preflight():
     own = owner()
     handover = flag('handover', KEY)
@@ -265,6 +271,9 @@ def preflight():
         result['new_core'] = http('GET', '/v1/health')
     except (OSError, Anomaly) as e:
         result['new_core'] = f'unreachable: {e}'
+    # What r2 would be told: refused with the rows it would lose, or accepted.
+    judged = cli(PLAN['flag'], 'acceptance', KEY, *acceptance_report(), ok=False)
+    result['acceptance'] = judged if 'error' in judged else {'accepted': judged.get('commit'), 'words': judged.get('words')}
     record('preflight', **{k: v for k, v in result.items() if k != 'owner'}, owner_engine=own.get('engine'),
            revision=own.get('revision'))
     return result
@@ -279,7 +288,7 @@ def r2():
     if not serve['servable']:
         raise Anomaly(f'the old engine cannot serve this conversation: {serve["reasons"]}')
     ledger = check_obligations('r2.before')
-    h = flag('begin', KEY, 'new', 600000)
+    h = flag('begin', KEY, 'new', 600000, *acceptance_report())
     hid = h['id']
     record('r2.begin', handover=hid, revision=rev)
     try:

@@ -14,6 +14,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
+use crate::acceptance::Accepted;
 use crate::handover::{Handover, Step, StopOutcome, WriterEvidence};
 use crate::journal::{Admission, EntryPoint, IngressKind, JournalEntry};
 use crate::{ConversationKey, Engine, FlagError, Owner};
@@ -485,6 +486,32 @@ impl FlagStore {
             .collect()
     }
 
+    /// Why a handover into the new core must not go on to its flip: it did
+    /// not begin under an acceptance report of this release (an earlier
+    /// `daimon-engine-flag` began it, say). `None` when it did, and for any
+    /// other handover.
+    pub fn unaccepted(&self, id: &str) -> Result<Option<String>, FlagError> {
+        let Some(h) = handover_by_id(&self.conn, id)? else {
+            return Ok(None);
+        };
+        if h.to != Engine::New {
+            return Ok(None);
+        }
+        let at = self.history(&h.conversation)?.into_iter().find_map(|e| {
+            (e["event"] == "begun" && e["handover"] == h.id.as_str())
+                .then(|| e["acceptance"]["commit"].as_str().map(str::to_string))
+                .flatten()
+        });
+        let here = crate::acceptance::commit();
+        Ok(match at {
+            Some(c) if c == here => None,
+            Some(c) => Some(format!(
+                "it began under an acceptance report of {c}, and this release is {here}"
+            )),
+            None => Some("it began without an acceptance report".into()),
+        })
+    }
+
     /// Names the owner of a conversation that was never moved and has
     /// nothing journaled (a conversation created on that engine). Refused
     /// with [`FlagError::Conflict`] otherwise: a conversation with history
@@ -496,6 +523,17 @@ impl FlagStore {
         key: &ConversationKey,
         engine: Engine,
         now: u64,
+    ) -> Result<Owner, FlagError> {
+        self.assign_with(key, engine, now, None)
+    }
+
+    /// [`Self::assign`] under an accepted report, which its history keeps.
+    pub fn assign_with(
+        &mut self,
+        key: &ConversationKey,
+        engine: Engine,
+        now: u64,
+        accepted: Option<&Accepted>,
     ) -> Result<Owner, FlagError> {
         let tx = self.tx()?;
         let existing = owner_in(&tx, key)?;
@@ -520,7 +558,7 @@ impl FlagStore {
             &tx,
             key,
             now,
-            &json!({"event": "assigned", "owner": engine.as_str()}),
+            &json!({"event": "assigned", "owner": engine.as_str(), "acceptance": accepted}),
         )?;
         tx.commit()?;
         Ok(Owner {
@@ -994,6 +1032,19 @@ impl FlagStore {
         now: u64,
         lease_ms: u64,
     ) -> Result<Handover, FlagError> {
+        self.begin_with(key, to, now, lease_ms, None)
+    }
+
+    /// [`Self::begin`] under an accepted report, which its history keeps:
+    /// the incoming entry moves nothing into the new core without it.
+    pub fn begin_with(
+        &mut self,
+        key: &ConversationKey,
+        to: Engine,
+        now: u64,
+        lease_ms: u64,
+        accepted: Option<&Accepted>,
+    ) -> Result<Handover, FlagError> {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let owner = owner_in(&tx, key)?;
@@ -1027,7 +1078,7 @@ impl FlagStore {
             key,
             now,
             &json!({"handover": h.id, "event": "begun", "from": h.from.as_str(), "to": to.as_str(),
-                    "revision": owner.revision}),
+                    "revision": owner.revision, "acceptance": accepted}),
         )?;
         tx.commit()?;
         Ok(h)

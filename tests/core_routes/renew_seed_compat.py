@@ -29,6 +29,7 @@ import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from acceptance import gated  # noqa: E402
 from harness import FakeBot  # noqa: E402
 from routes import ROUTES, adapter_args  # noqa: E402
 
@@ -42,7 +43,7 @@ class Running:
         self.target = target
         self.root = pathlib.Path(tempfile.mkdtemp(prefix='renew-seed-compat-'))
         self.store, self.bot = str(self.root / 'flag.sqlite'), FakeBot()
-        subprocess.run([str(target / 'daimon-engine-flag'), self.store, 'assign', KEY, 'new'],
+        subprocess.run(gated([target / 'daimon-engine-flag', self.store, 'assign', KEY, 'new']),
                        check=True, capture_output=True, timeout=20)
         secret = self.root / 'control.secret'
         secret.write_text('k' * 40 + '\n')

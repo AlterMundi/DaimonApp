@@ -98,8 +98,11 @@ steps; the entry takes the new core's (import, verify, flip, release) by
 itself, from the flag (a *held start*, docs/core-rewrite-entry.md,
 "Handover"). `WORK` is a new 0700 directory on the build storage.
 
-1. Begin: `$PKG/bin/daimon-engine-flag "$FLAG" begin $KEY new 600000`; note
-   `ID`. From here every ingress of the Integradora is journaled.
+1. Make the acceptance report `$WORK/acceptance.json`
+   ([The gate of a move](../ecosystem-capability-catalog.md#the-gate-of-a-move)),
+   then begin:
+   `$PKG/bin/daimon-engine-flag "$FLAG" begin $KEY new 600000 $WORK/acceptance.json`;
+   note `ID`. From here every ingress of the Integradora is journaled.
 2. The old engine at rest: no native turn running and no active goal on
    the general (step 2 above). Then `at-rest ID` (refused while a direct
    admission or a reserved item is unsettled: wait and retry).
@@ -150,10 +153,12 @@ the conversation's latest turns, given once.
 
 **3b. A fresh topic (the 2026-12-05 decision of
 [general-conversation-cutover](../general-conversation-cutover.md)).** Create the
-topic, set `THREAD` to it, check the old store has no turn for it, then:
+topic, set `THREAD` to it, check the old store has no turn for it, make its
+acceptance report with `--replaces` naming the topic it takes over (a fresh topic
+has no use of its own to measure), then:
 
 ```sh
-$PKG/bin/daimon-engine-flag "$FLAG" assign $KEY new
+$PKG/bin/daimon-engine-flag "$FLAG" assign $KEY new $WORK/acceptance.json
 $PKG/bin/daimon-engine-flag "$FLAG" owner $KEY      # new
 ```
 

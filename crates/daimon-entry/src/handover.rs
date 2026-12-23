@@ -514,6 +514,21 @@ pub(crate) fn incoming(
             );
             told = Some(h.step);
         }
+        // Only a move that began under this release's acceptance report goes
+        // on: whoever began it with another release aborts here, and the old
+        // engine keeps the conversation.
+        if h.step != Step::Flipped {
+            match flag.with(|s| s.unaccepted(&h.id)) {
+                Some(Ok(None)) => {}
+                Some(Ok(Some(why))) => {
+                    let reason = format!("not accepted: {why}");
+                    let _ = flag.with(|s| s.abort(&h.id, &reason, now()));
+                    return Ok(Held::Aborted(reason));
+                }
+                Some(Err(e)) => return Err(e.to_string()),
+                None => return Err("engine flag store poisoned".into()),
+            }
+        }
         let written = match h.step {
             // The outgoing engine's steps (the driver's): held, nothing served.
             Step::Begun | Step::AtRest | Step::WriterYielded | Step::Exported => {
@@ -618,6 +633,15 @@ mod tests {
         }
     }
 
+    /// What the gate of `begin KEY new` leaves in the handover's record.
+    fn accepted() -> daimon_engine_flag::acceptance::Accepted {
+        daimon_engine_flag::acceptance::Accepted {
+            commit: daimon_engine_flag::acceptance::commit().into(),
+            report_sha256: String::new(),
+            words: std::collections::BTreeMap::new(),
+        }
+    }
+
     /// The old engine's conversation with history, as a core bundle (what
     /// the bridge gives from its M1 export): two human messages.
     fn rig(name: &str) -> Rig {
@@ -701,7 +725,7 @@ mod tests {
             let key = ConversationKey::new(KEY);
             ok(ok(flag
                 .with(|s| {
-                    let h = s.begin(&key, Engine::New, now(), 600_000)?;
+                    let h = s.begin_with(&key, Engine::New, now(), 600_000, Some(&accepted()))?;
                     s.at_rest(&h.id, now())?;
                     s.writer_yielded(&h.id, Some(WriterEvidence::NotDeclared), now())?;
                     s.exported(&h.id, &self.bundle.digest, now())?;
@@ -1060,6 +1084,38 @@ mod tests {
         Rig::moved(core, &flag);
     }
 
+    /// A move begun with no acceptance report, or with another release's,
+    /// moves nothing: it aborts and the old engine keeps the conversation.
+    #[test]
+    fn a_move_with_no_acceptance_of_this_release_aborts() {
+        for (name, given) in [
+            ("none", None),
+            (
+                "other",
+                Some(daimon_engine_flag::acceptance::Accepted {
+                    commit: "another".into(),
+                    ..accepted()
+                }),
+            ),
+        ] {
+            let r = rig(&format!("unaccepted-{name}"));
+            let flag = r.flag();
+            let key = ConversationKey::new(KEY);
+            ok(ok(flag
+                .with(|s| s.begin_with(&key, Engine::New, now(), 600_000, given.as_ref()))
+                .ok_or("poisoned")));
+            let mut core = r.core();
+            let held = r.run(&mut core, &flag);
+            assert!(
+                matches!(&held, Held::Aborted(why) if why.starts_with("not accepted")),
+                "{held:?}"
+            );
+            let owner = ok(ok(flag.with(|s| s.owner(&key)).ok_or("poisoned")));
+            assert_eq!(owner.engine, Engine::Old);
+            assert!(ok(ok(flag.with(|s| s.handover(&key)).ok_or("poisoned"))).is_none());
+        }
+    }
+
     /// A held start that comes before the driver positioned the journal
     /// waits, serving nothing, then completes.
     #[test]
@@ -1068,7 +1124,7 @@ mod tests {
         let flag = r.flag();
         let key = ConversationKey::new(KEY);
         let h = ok(ok(flag
-            .with(|s| s.begin(&key, Engine::New, now(), 600_000))
+            .with(|s| s.begin_with(&key, Engine::New, now(), 600_000, Some(&accepted())))
             .ok_or("poisoned")));
         let mut core = r.core();
         let bundle = r.bundle.clone();

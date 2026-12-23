@@ -30,7 +30,9 @@ FLAG=$(sed -nE 's/^store *= *"(.*)"/\1/p' $R/gateway.toml | head -1)
 ```sh
 W=/srv/development/debian/worktrees/core-rewrite-entry   # or a fresh worktree of master after the merge
 C=$(git -C $W rev-parse --short=8 HEAD)
+python3 -B $W/scripts/v1_acceptance.py --release HEAD || exit 1    # the commit's whole run passed on master
 (cd $W && CARGO_TARGET_DIR=/srv/development/debian/build/rewrite-entry-target \
+  DAIMON_SOURCE_COMMIT=$(git rev-parse HEAD) \
   cargo build --locked --release -p daimon-entry -p daimon-adapter-claude -p daimon-engine-flag)
 PKG=/srv/development/debian/releases/daimon-core/rewrite-$C
 mkdir -p $PKG/bin $PKG/scripts $PKG/seed $PKG/adapters/claude-contract
@@ -67,7 +69,11 @@ Immediately after creation, before anyone writes in the topic:
 ```sh
 sqlite3 -readonly ~/.local/share/daimon-gateway/state.sqlite \
   "SELECT count(*) FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.chat_id=$CHAT AND s.thread_id=$THREAD"   # 0
-$PKG/bin/daimon-engine-flag "$FLAG" assign $KEY new      # {"engine":"new","revision":0,...}
+# Write entry.json (step 4) first: the report reads it. It refuses until every row the topic uses is
+# shown or has the person's word (../ecosystem-capability-catalog.md, "The gate of a move").
+python3 -B $W/scripts/topic_acceptance.py $KEY --entry $ST/entry.json --flag $PKG/bin/daimon-engine-flag \
+  --store ~/.local/share/daimon-gateway/state.sqlite --out $ST/acceptance.json
+$PKG/bin/daimon-engine-flag "$FLAG" assign $KEY new $ST/acceptance.json      # {"engine":"new","revision":0,...}
 $PKG/bin/daimon-engine-flag "$FLAG" owner $KEY           # new, revision 0
 ```
 

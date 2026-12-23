@@ -61,6 +61,7 @@ import uuid
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
+from acceptance import gated  # noqa: E402
 from harness import FakeBot  # noqa: E402
 
 BIN = pathlib.Path(sys.argv[1]).resolve().parent
@@ -69,7 +70,7 @@ ENTRY, OLD, FLAG = (str(BIN / n) for n in ('daimon-entry', 'telecodex', 'daimon-
 
 
 def cli(*args):
-    p = subprocess.run([FLAG, *map(str, args)], capture_output=True, text=True, timeout=20)
+    p = subprocess.run(gated([FLAG, *args]), capture_output=True, text=True, timeout=20)
     assert p.returncode == 0, p.stdout + p.stderr
     return json.loads(p.stdout)
 

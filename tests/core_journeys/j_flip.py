@@ -32,6 +32,7 @@ import threading
 import time
 import urllib.request
 
+from acceptance import gated
 from harness import TOPIC, Entry, FakeBot, answers, quiesce_new_engine, run
 
 ENTRY, ADAPTER = sys.argv[1], sys.argv[2]
@@ -59,7 +60,7 @@ class Pair:
         self.watcher.start()
 
     def flag(self, *args, ok=True):
-        r = subprocess.run([FLAG, self.store, *map(str, args)], capture_output=True, text=True)
+        r = subprocess.run(gated([FLAG, self.store, *args]), capture_output=True, text=True)
         out = json.loads(r.stdout or '{}')
         if ok:
             assert r.returncode == 0, f'flag {args}: {out}'

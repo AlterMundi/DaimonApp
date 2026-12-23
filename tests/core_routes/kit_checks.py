@@ -306,6 +306,7 @@ from routes import FIXTURE, ROUTES, adapter_args, program
 
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
 import run_scope  # noqa: E402
+from acceptance import gated  # noqa: E402
 
 # Fixtures (tmux servers, native_fixture.py, adapters) run in this run's own
 # process group with a per-run TMPDIR; both are gone when the run ends.
@@ -1141,7 +1142,7 @@ def k10():
 def entry_health(root, cmd, field):
     """The health of an entry once its adapter reported `field` and its harness's
     process, which it records after the reports, when it owns the session."""
-    subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), str(root / 'flag.sqlite'), 'assign', '100:8', 'new'],
+    subprocess.run(gated([pathlib.Path(TARGET) / 'daimon-engine-flag', root / 'flag.sqlite', 'assign', '100:8', 'new']),
                    check=True, stdout=subprocess.DEVNULL)
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -3605,7 +3606,7 @@ def k54_entry():
     (root / 'entry.json').write_text(json.dumps({**config, 'standing_identity': str(file)}))
     file.write_text('I am Kit.')
     file.chmod(0o600)
-    subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), str(root / 'flag.sqlite'), 'assign', '100:8', 'new'],
+    subprocess.run(gated([pathlib.Path(TARGET) / 'daimon-engine-flag', root / 'flag.sqlite', 'assign', '100:8', 'new']),
                    check=True, stdout=subprocess.DEVNULL)
 
     def served(check):

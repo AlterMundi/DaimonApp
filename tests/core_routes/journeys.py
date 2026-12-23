@@ -20,6 +20,7 @@ import time
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+from acceptance import gated  # noqa: E402
 from harness import GENERAL, OTHER, TOPIC, WAIT_SCALE, Entry, FakeBot, answers, check_j1_invariants  # noqa: E402
 from routes import ROUTES, entry_adapter  # noqa: E402
 
@@ -399,7 +400,7 @@ class Production:
         self.status = 'http://' + json.loads(ready.read_text())['status']
 
     def flag(self, *args):
-        subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), self.store, *args], check=True,
+        subprocess.run(gated([pathlib.Path(TARGET) / 'daimon-engine-flag', self.store, *args]), check=True,
                        capture_output=True, timeout=20)
 
     def say(self, text, **more):

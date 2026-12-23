@@ -932,6 +932,10 @@ class Gateway:
             if git(str(tree), "status", "--porcelain").stdout.strip():
                 raise Refused(f"build worktree {tree} has local changes")
             git(str(tree), "checkout", "-q", "--detach", commit)
+        # A keep row that fails on master stops the release here: the commit
+        # needs a whole passing run (docs/ecosystem-capability-catalog.md).
+        run([sys.executable, "-B", str(tree / "scripts" / "v1_acceptance.py"), "--release", commit], cwd=str(tree),
+            timeout=600)
         log(f"building {tag} ({commit[:8]}) in {tree}")
         build_env = {"CARGO_TARGET_DIR": str(target_dir)}
         if self.cfg.get("toolchain_bin"):  # the pinned rust-toolchain.toml channel, when rustup is not on PATH

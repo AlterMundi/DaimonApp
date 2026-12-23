@@ -90,6 +90,7 @@ import time
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
+from acceptance import gated  # noqa: E402
 from harness import FakeBot  # noqa: E402
 
 ENTRY, ADAPTER, OLD, FLAG = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:5])
@@ -97,7 +98,7 @@ SEED = 'Rewrite seed fixture: continue the migration from the verified state.'
 
 
 def cli(*args):
-    p = subprocess.run([FLAG, *map(str, args)], capture_output=True, text=True, timeout=20)
+    p = subprocess.run(gated([FLAG, *args]), capture_output=True, text=True, timeout=20)
     assert p.returncode == 0, p.stdout + p.stderr
     return json.loads(p.stdout)
 

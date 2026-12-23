@@ -1,0 +1,175 @@
+use super::*;
+
+const HEAD: &str = "| a | s | o | keep | P | core | — |";
+const NOW: u64 = 1_000_000_000;
+
+fn catalog(lines: &[&str]) -> String {
+    lines.join("\n")
+}
+
+/// `open | production | status | used | set | decision` after the first cells.
+fn row(id: &str, rest: &str) -> String {
+    format!(
+        "{} {rest} |",
+        HEAD.replacen("| a |", &format!("| {id} |"), 1)
+    )
+}
+
+fn report(catalog: &str, change: impl FnOnce(&mut Value)) -> String {
+    let mut r = json!({"schema": SCHEMA, "conversation": "1:2", "commit": "c1", "accepted_commit": "c1",
+        "catalogue_sha256": catalogue_sha256(catalog), "made_at": NOW,
+        "evidence": {"command:status": 3, "surface:web": 0, "goal": 2, "harness:one": 0},
+        "settings": {"alerts": true, "app_stream": false}});
+    change(&mut r);
+    r.to_string()
+}
+
+fn judge(catalog: &str, change: impl FnOnce(&mut Value)) -> Result<Accepted, String> {
+    judged(catalog, "c1", "1:2", &report(catalog, change), NOW)
+}
+
+fn refusal(r: Result<Accepted, String>) -> String {
+    match r {
+        Ok(a) => panic!("accepted: {a:?}"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn a_used_row_with_nothing_to_show_it_refuses_and_says_how_to_clear_it() {
+    let c = row(
+        "cmd-status",
+        "— | telegram: missing | missing | command:status | — | —",
+    );
+    let why = refusal(judge(&c, |_| {}));
+    for part in [
+        "- cmd-status (used: command:status 3)",
+        "no production scenario on telegram",
+        "--word",
+        "aborting need no report",
+    ] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    assert!(judge(&c, |r| r["evidence"]["command:status"] = json!(0)).is_ok());
+    // A use nobody measured is not "unused".
+    let gone = |r: &mut Value| {
+        r["evidence"]
+            .as_object_mut()
+            .map(|e| e.remove("command:status"));
+    };
+    assert!(refusal(judge(&c, gone)).contains("does not say how much command:status"));
+}
+
+#[test]
+fn a_surface_counts_when_it_is_used() {
+    let c = row(
+        "web",
+        "— | telegram: `a::b`<br>web: missing | missing | always | — | —",
+    );
+    assert!(judge(&c, |_| {}).is_ok());
+    assert!(refusal(judge(&c, |r| r["evidence"]["surface:web"] = json!(1))).contains("on web"));
+}
+
+#[test]
+fn an_open_part_or_a_setting_that_is_off_is_not_shown() {
+    let open = row(
+        "o",
+        "half of it | telegram: `a::b` | shown | always | — | —",
+    );
+    assert!(refusal(judge(&open, |_| {})).contains("open: half of it"));
+    let set = row(
+        "s",
+        "— | telegram: `a::b` | shown | always | alerts, app_stream | —",
+    );
+    assert!(refusal(judge(&set, |_| {})).contains("no app_stream"));
+    assert!(judge(&set, |r| r["settings"]["app_stream"] = json!(true)).is_ok());
+    let gone = |r: &mut Value| {
+        r["settings"]
+            .as_object_mut()
+            .map(|e| e.remove("app_stream"));
+    };
+    assert!(refusal(judge(&set, gone)).contains("whether app_stream is set"));
+}
+
+#[test]
+fn a_word_lets_go_of_its_row_only_and_never_in_bulk() {
+    let c = catalog(&[
+        &row("x", "— | telegram: missing | missing | always | — | —"),
+        &row("y", "— | telegram: missing | missing | always | — | —"),
+    ]);
+    let one = refusal(judge(&c, |r| {
+        r["words"] = json!({"x": "telegram:7"});
+    }));
+    assert!(one.contains("- y ") && !one.contains("- x "), "{one}");
+    let bulk = |r: &mut Value| r["words"] = json!({"x": "telegram:7", "y": "telegram:7"});
+    assert!(refusal(judge(&c, bulk)).contains("more than one row"));
+    let nobody = |r: &mut Value| r["words"] = json!({"x": "they said so", "y": "telegram:8"});
+    assert!(refusal(judge(&c, nobody)).contains("cites no message"));
+    let other = |r: &mut Value| r["words"] = json!({"all": "telegram:7"});
+    assert!(refusal(judge(&c, other)).contains("names no row"));
+    let both = judge(&c, |r| {
+        r["words"] = json!({"x": "telegram:7", "y": "telegram:8"});
+    });
+    assert_eq!(both.map(|a| a.words.len()), Ok(2));
+}
+
+#[test]
+fn a_standing_word_is_the_rows_move_decision_and_no_other() {
+    let move_ = row(
+        "x",
+        "— | telegram: missing | missing | always | — | 2026-12-23 telegram:9 missing, move",
+    );
+    assert_eq!(
+        judge(&move_, |_| {}).map(|a| a.words["x"].clone()),
+        Ok("telegram:9".into())
+    );
+    let listed = row(
+        "x",
+        "— | telegram: missing | missing | always | — | 2026-12-23 telegram:9 missing",
+    );
+    assert!(judge(&listed, |_| {}).is_err());
+}
+
+#[test]
+fn two_uses_together_count_only_together() {
+    let c = row(
+        "g",
+        "— | telegram: missing | missing | goal+harness:one | — | —",
+    );
+    assert!(judge(&c, |_| {}).is_ok());
+    assert!(judge(&c, |r| r["evidence"]["harness:one"] = json!(1)).is_err());
+}
+
+#[test]
+fn a_report_speaks_for_its_topic_its_commit_its_catalog_and_its_day() {
+    let c = row("x", "— | telegram: `a::b` | shown | always | — | —");
+    assert!(judge(&c, |_| {}).is_ok());
+    for (field, value) in [
+        ("conversation", json!("1:3")),
+        ("commit", json!("c2")),
+        ("accepted_commit", json!("c2")),
+        ("catalogue_sha256", json!("0")),
+        ("made_at", json!(NOW - VALID_MS - 1)),
+        ("made_at", json!(NOW + 120_000)),
+        ("schema", json!("x")),
+    ] {
+        assert!(judge(&c, |r| r[field] = value).is_err(), "{field}");
+    }
+    assert!(judged(&c, "c1", "1:2", "", NOW).is_err());
+}
+
+#[test]
+fn a_row_that_is_not_whole_is_used_and_not_shown() {
+    let c = "| x | s | o | keep | P | core | — | — |";
+    assert!(refusal(judge(c, |_| {})).contains("- x "));
+}
+
+#[test]
+fn the_catalog_of_this_build_has_its_rows() {
+    let rows = rows(CATALOG);
+    assert!(rows.len() > 100, "{}", rows.len());
+    assert!(
+        rows.iter()
+            .all(|r| !r.surfaces.is_empty() && !r.used.is_empty())
+    );
+}

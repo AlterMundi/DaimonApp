@@ -1,0 +1,153 @@
+//! The command that gives a conversation to the new core refuses without its
+//! acceptance report; going back and aborting never ask for one.
+
+use std::path::Path;
+use std::process::Command;
+
+use daimon_engine_flag::acceptance::Accepted;
+use daimon_engine_flag::{ConversationKey, Engine, FlagStore, WriterEvidence};
+use serde_json::{Value, json};
+
+const KEY: &str = "100:8";
+
+fn cli(args: &[&str]) -> (bool, Value) {
+    let out = Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"))
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        serde_json::from_slice(&out.stdout).unwrap(),
+    )
+}
+
+/// A report that finds every use, with `words` for every row not shown.
+fn report(dir: &Path, words: bool) -> String {
+    let (_, wanted) = cli(&["acceptance"]);
+    let (mut evidence, mut settings, mut said) = (json!({}), json!({}), json!({}));
+    for (n, row) in wanted["rows"].as_array().unwrap().iter().enumerate() {
+        for used in row["used"].as_array().unwrap() {
+            for part in used.as_str().unwrap().split('+') {
+                evidence[part] = json!(1);
+            }
+        }
+        for (surface, _) in row["surfaces"].as_object().unwrap() {
+            evidence[format!("surface:{surface}")] = json!(1);
+        }
+        for s in row["settings"].as_array().unwrap() {
+            settings[s.as_str().unwrap()] = json!(true);
+        }
+        if words {
+            said[row["id"].as_str().unwrap()] = json!(format!("telegram:{n}"));
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let made = json!({"schema": wanted["schema"], "conversation": KEY, "commit": wanted["commit"],
+        "accepted_commit": wanted["commit"], "catalogue_sha256": wanted["catalogue_sha256"],
+        "made_at": u64::try_from(now).unwrap(), "evidence": evidence, "settings": settings, "words": said});
+    let path = dir.join(format!("report-{words}.json"));
+    std::fs::write(&path, made.to_string()).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+#[test]
+fn nothing_goes_to_the_new_core_without_its_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("flag.sqlite");
+    let store = store.to_str().unwrap();
+    let bare = report(dir.path(), false);
+    for args in [
+        &["assign", KEY, "new"][..],
+        &["begin", KEY, "new", "60000"],
+        &["assign", KEY, "new", &bare],
+        &["begin", KEY, "new", "60000", &bare],
+        &["assign", KEY, "new", "/nowhere"],
+        &["begin", KEY, "new", "60000", "--force"],
+    ] {
+        let (ok, said) = cli(&[&[store], args].concat());
+        assert!(!ok, "{args:?}: {said}");
+    }
+    let (_, said) = cli(&[store, "begin", KEY, "new", "60000", &bare]);
+    let said = said["error"].as_str().unwrap();
+    assert!(said.contains("- cmd-") && said.contains("--word"), "{said}");
+    // Nothing was written: no owner, no handover.
+    assert_eq!(cli(&[store, "owners"]).1, json!([]));
+    assert_eq!(cli(&[store, "handover", KEY]).1, Value::Null);
+    // Another conversation's report is not this one's.
+    let given = report(dir.path(), true);
+    assert!(!cli(&[store, "assign", "100:9", "new", &given]).0);
+    assert!(cli(&[store, "assign", KEY, "new", &given]).0);
+    let history = cli(&[store, "history", KEY]).1;
+    assert!(
+        !history[0]["acceptance"]["words"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_way_back_and_an_abort_need_no_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("flag.sqlite");
+    let store = store.to_str().unwrap();
+    let given = report(dir.path(), true);
+    let (ok, h) = cli(&[store, "begin", KEY, "new", "60000", &given]);
+    assert!(ok, "{h}");
+    assert!(cli(&[store, "abort", h["id"].as_str().unwrap(), "no"]).0);
+    assert!(cli(&[store, "assign", "100:9", "old"]).0);
+    assert!(
+        cli(&[store, "assign", "100:10", "new", &{
+            let text = std::fs::read_to_string(&given)
+                .unwrap()
+                .replace(KEY, "100:10");
+            let path = dir.path().join("other.json");
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        }])
+        .0
+    );
+    assert!(cli(&[store, "begin", "100:10", "old", "60000"]).0);
+    assert!(cli(&[store, "recover"]).0);
+    assert!(cli(&[store, "stop", KEY]).0);
+}
+
+#[test]
+fn a_handover_begun_some_other_way_does_not_flip_and_can_be_aborted() {
+    for other in [None, Some("another")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let accepted = other.map(|commit| Accepted {
+            commit: commit.into(),
+            report_sha256: String::new(),
+            words: std::collections::BTreeMap::new(),
+        });
+        let id = {
+            let mut s = FlagStore::open(&path).unwrap();
+            let key = ConversationKey::new(KEY);
+            let far = u64::MAX / 4;
+            let h = s
+                .begin_with(&key, Engine::New, 1, far, accepted.as_ref())
+                .unwrap();
+            s.at_rest(&h.id, 2).unwrap();
+            s.writer_yielded(&h.id, Some(WriterEvidence::NotDeclared), 3)
+                .unwrap();
+            s.exported(&h.id, "d", 4).unwrap();
+            s.positioned(&h.id, 5).unwrap();
+            s.imported(&h.id, 6).unwrap();
+            s.verified(&h.id, true, 7).unwrap();
+            h.id
+        };
+        let store = path.to_str().unwrap();
+        let (ok, said) = cli(&[store, "flip", &id]);
+        assert!(
+            !ok && said["error"].as_str().unwrap().contains("does not flip"),
+            "{said}"
+        );
+        assert!(cli(&[store, "abort", &id, "no"]).0);
+        assert_eq!(cli(&[store, "owner", KEY]).1["engine"], "old");
+    }
+}

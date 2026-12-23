@@ -5,12 +5,16 @@
 //! ```text
 //! daimon-engine-flag STORE owner KEY
 //! daimon-engine-flag STORE owners
-//! daimon-engine-flag STORE assign KEY old|new
+//! daimon-engine-flag acceptance
+//! daimon-engine-flag acceptance KEY REPORT
+//! daimon-engine-flag STORE assign KEY old
+//! daimon-engine-flag STORE assign KEY new REPORT
 //! daimon-engine-flag STORE handover KEY
 //! daimon-engine-flag STORE journal KEY
 //! daimon-engine-flag STORE history KEY
 //! daimon-engine-flag STORE obligations KEY
-//! daimon-engine-flag STORE begin KEY old|new LEASE_MS
+//! daimon-engine-flag STORE begin KEY old LEASE_MS
+//! daimon-engine-flag STORE begin KEY new LEASE_MS REPORT
 //! daimon-engine-flag STORE renew ID LEASE_MS
 //! daimon-engine-flag STORE at-rest ID
 //! daimon-engine-flag STORE writer ID none|not-declared|EVIDENCE
@@ -25,11 +29,19 @@
 //! daimon-engine-flag STORE admit KEY old|new ENTRY human|return|control DEDUP PAYLOAD_JSON
 //! daimon-engine-flag STORE recover
 //! ```
+//!
+//! What gives a conversation to the new core (`assign KEY new`, `begin KEY
+//! new`, and the flip of such a handover) refuses without the conversation's
+//! acceptance report for this binary's commit (`scripts/topic_acceptance.py`).
+//! `begin KEY old`, `abort`, `stop` and `recover` never ask for one.
+//! `acceptance` alone prints what a report is made for; with KEY and REPORT it
+//! judges one and moves nothing.
 
 #![forbid(unsafe_code)]
 
 use std::path::Path;
 
+use daimon_engine_flag::acceptance::{self, Accepted};
 use daimon_engine_flag::{ConversationKey, Engine, FlagError, FlagStore, WriterEvidence};
 use serde_json::{Value, json};
 
@@ -56,6 +68,44 @@ fn value<T: serde::Serialize>(r: Result<T, FlagError>) -> Result<Value, String> 
         .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
 }
 
+/// The report at `args[n]`, judged for moving `key` to `to`: nothing for a
+/// move to the old engine.
+fn gate(
+    key: &ConversationKey,
+    to: Engine,
+    args: &[String],
+    n: usize,
+) -> Result<Option<Accepted>, String> {
+    if to == Engine::Old {
+        return Ok(None);
+    }
+    let path = args
+        .get(n)
+        .ok_or_else(|| acceptance::without_report(key.as_str()))?;
+    let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    acceptance::accepted(key.as_str(), &report, now()).map(Some)
+}
+
+/// `acceptance`: what a report is made for, or the judgement of one.
+fn judged(args: &[String]) -> Result<Value, String> {
+    if args.len() == 1 {
+        return Ok(acceptance::wanted());
+    }
+    let key = ConversationKey::new(arg(args, 1)?);
+    serde_json::to_value(gate(&key, Engine::New, args, 2)?).map_err(|e| e.to_string())
+}
+
+/// The flip. A handover into the new core that did not begin under a report
+/// of this release does not flip; it can still be aborted.
+fn flip(store: &mut FlagStore, id: &str, t: u64) -> Result<Value, String> {
+    match store.unaccepted(id).map_err(|e| e.to_string())? {
+        Some(why) => Err(format!(
+            "handover {id} does not flip: {why}; abort it and begin again with this release"
+        )),
+        None => value(store.flip(id, t)),
+    }
+}
+
 fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
     let t = now();
     let cmd = arg(args, 0)?;
@@ -65,18 +115,20 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
         "owners" => value(store.owners()),
         // A conversation created for an engine owns it from its creation
         // (refused once anything of it is recorded: that moves only by R2).
-        "assign" => value(store.assign(
-            &key()?,
-            Engine::parse(arg(args, 2)?).map_err(|e| e.to_string())?,
-            t,
-        )),
+        "assign" => {
+            let to = Engine::parse(arg(args, 2)?).map_err(|e| e.to_string())?;
+            let accepted = gate(&key()?, to, args, 3)?;
+            value(store.assign_with(&key()?, to, t, accepted.as_ref()))
+        }
         "handover" => value(store.handover(&key()?)),
         "journal" => value(store.journal(&key()?)),
         "history" => value(store.history(&key()?)),
         "obligations" => value(store.obligation_events(&key()?)),
         "begin" => {
             let to = Engine::parse(arg(args, 2)?).map_err(|e| e.to_string())?;
-            value(store.begin(&key()?, to, t, num(args, 3)?))
+            let lease = num(args, 3)?;
+            let accepted = gate(&key()?, to, args, 4)?;
+            value(store.begin_with(&key()?, to, t, lease, accepted.as_ref()))
         }
         "renew" => value(store.renew(arg(args, 1)?, t, num(args, 2)?)),
         "at-rest" => value(store.at_rest(arg(args, 1)?, t)),
@@ -94,7 +146,7 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
         "positioned" => value(store.positioned(arg(args, 1)?, t)),
         "imported" => value(store.imported(arg(args, 1)?, t)),
         "verified" => value(store.verified(arg(args, 1)?, arg(args, 2)? == "clean", t)),
-        "flip" => value(store.flip(arg(args, 1)?, t)),
+        "flip" => flip(store, arg(args, 1)?, t),
         "release" => value(store.release(arg(args, 1)?, t)),
         "abort" => value(store.abort(arg(args, 1)?, arg(args, 2)?, t)),
         "stop" => value(store.stop(&key()?, t)),
@@ -123,9 +175,13 @@ fn main() {
         eprintln!("usage: daimon-engine-flag STORE COMMAND ...");
         std::process::exit(2);
     };
-    let result = FlagStore::open(Path::new(path))
-        .map_err(|e| e.to_string())
-        .and_then(|mut store| command(&mut store, &args[1..]));
+    let result = if path == "acceptance" {
+        judged(&args)
+    } else {
+        FlagStore::open(Path::new(path))
+            .map_err(|e| e.to_string())
+            .and_then(|mut store| command(&mut store, &args[1..]))
+    };
     match result {
         Ok(v) => println!("{v}"),
         Err(e) => {

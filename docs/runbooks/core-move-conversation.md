@@ -33,7 +33,11 @@ record.
 Each step is recorded in the flag store before the next one may be taken; a
 step taken out of order is refused.
 
-1. **Begin.** `daimon-engine-flag STORE begin KEY new 600000`. From this
+1. **Begin.** `daimon-engine-flag STORE begin KEY new 600000 REPORT`. REPORT
+   is the conversation's acceptance report for this release
+   ([The gate of a move](../ecosystem-capability-catalog.md#the-gate-of-a-move));
+   without it, or with a row the conversation uses and would lose, the command
+   refuses, names the rows and says how to clear each. From this
    instant every ingress item of the conversation, on every entry point of
    either engine, goes to the durable ingress journal; neither engine accepts
    an original except from it. Note the handover `id`. Renew the lease
