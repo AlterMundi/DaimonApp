@@ -2281,6 +2281,19 @@ async fn a_waiting_command_nobody_takes_is_answered_in_the_app() {
             .claim_conversation(Engine::New, &key(B), now(), 50)
             .unwrap();
         assert!(late.is_empty(), "{back}: {late:?}");
+        // Compacted, and the same id sent again from the page of now: it is
+        // that command, already answered, and never clears a later goal
+        // (review of 3c7895f4, 2).
+        assert_eq!(driver.compact(now() + 10_000, 1).unwrap(), 1, "{back}");
+        let again = submitted(&app, &id, &page_binding(&app), "#Bee /goal clear").await;
+        assert_eq!(again.unwrap()["phase"], "journaled", "{back}");
+        Box::pin(super::telegram_ingress::engine_flag_pass(&app)).await;
+        let late = driver
+            .claim_conversation(Engine::New, &key(B), now(), 50)
+            .unwrap();
+        assert!(late.is_empty(), "{back}: {late:?}");
+        assert_eq!(given(&driver, B).len(), 1, "{back}");
+        assert_eq!(shown(&app).len(), 1, "{back}");
     }
 }
 

@@ -1042,6 +1042,69 @@ def app_status(x):
                       'telegram_posts': 0, 'read_by_the_model': 0, 'still_stopped': True}, (counts, told)
     report('A /status is answered in DaimonApp and in its view of the Topic', counts)
 
+    # A2. A new /stop of a stopped conversation is answered on Telegram; the
+    # same one, delivered again to either side, is not.
+    def store(*statements):
+        with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
+            return [db.execute(sql).fetchall() for sql in statements][-1]
+    with x.j.lock:
+        x.j.sequence += 1
+        again = {'update_id': x.j.sequence, 'message': {
+            'message_id': x.j.sequence, 'message_thread_id': 8, 'text': '/stop', 'chat': {'id': 100, 'type': 'private'},
+            'from': {'id': 100, 'is_bot': False, 'first_name': 'Fixture'}}}
+        x.j.updates.append(again)
+    wait('the new /stop is answered', lambda: x.posts('Already stopped'), 60)
+    x.j.updates.append(again)
+    last = "FROM journal WHERE entry = 'telegram'"
+    store(f'UPDATE journal SET applied = 0 WHERE seq = (SELECT max(seq) {last})')
+    wait('it was applied again', lambda: store(f'SELECT 1 {last} AND applied = 0') == [])
+    time.sleep(2)
+    counts = {'already_stopped': len(x.posts('Already stopped')), 'stopped': len(x.posts('Stopped. Nothing more runs'))}
+    assert counts == {'already_stopped': 1, 'stopped': 1}, counts
+    report('A2 a new /stop of a stopped conversation is answered once', counts)
+
+    # A3. The entry applies a command and is lost before the queue knows, for
+    # longer than a command waits. With its answer lost too, the person reads
+    # that the result is not confirmed yet, then the result; with its answer
+    # already shown, nothing more.
+    def told(needle):
+        return [t for t in app.answers() if needle in t]
+
+    def goal():
+        return next((g for g in x.observe()['goals'] if g['conversation'] == x.rewrite), None)
+    refuse = "BEGIN SELECT RAISE(ABORT, 'journey'); END"
+    no_ack = f"CREATE TRIGGER no_ack BEFORE UPDATE OF applied ON commands WHEN NEW.applied = 1 AND NEW.taken_by = 'new' {refuse}"
+    no_answer = f'CREATE TRIGGER no_answer BEFORE INSERT ON gateway_answers {refuse}'
+    late = 'UPDATE commands SET at = at - 300001, started = started - 300001 WHERE applied = 0'
+    app.send('/goal A3', app.topic(x.rewrite))
+    wait('the goal is set', lambda: told('Goal set'), 60)
+    store(no_ack, no_answer)
+    app.send('/goal pause', app.topic(x.rewrite))
+    wait('it is paused', lambda: goal()['status'] == 'paused')
+    revision = goal()['revision']
+    x.kill()
+    store('DROP TRIGGER no_ack', 'DROP TRIGGER no_answer', late)
+    wait('the person is told it is not confirmed', lambda: told('/goal: its result is not confirmed yet'), 60)
+    before = len(told('Goal paused'))
+    x.start()
+    wait('the result follows', lambda: told('Goal paused'), 60)
+    applied_once = goal()['revision'] == revision
+    store(no_ack)
+    app.send('/goal clear', app.topic(x.rewrite))
+    wait('the answer is shown', lambda: told('Goal cleared'), 60)
+    x.kill()
+    store('DROP TRIGGER no_ack', late)
+    wait('it is over', lambda: store('SELECT 1 FROM commands WHERE applied = 0') == [], 60)
+    x.start()
+    time.sleep(3)
+    notices = told('its result is not confirmed yet')
+    counts = {'result_before_the_notice': before, 'results': len(told('Goal paused')), 'applied_once': applied_once,
+              'says_it_may_follow': 'If its answer arrives, it follows here' in notices[0],
+              'cleared': len(told('Goal cleared')), 'notices': len(notices)}
+    assert counts == {'result_before_the_notice': 0, 'results': 1, 'applied_once': True, 'says_it_may_follow': True,
+                      'cleared': 1, 'notices': 1}, counts
+    report('A3 a result not confirmed in time is told as such, and follows', counts)
+
 
 def app_commands_hold(x):
     """B. The cases of the review of #1922, on what the person sees."""
@@ -1190,9 +1253,9 @@ def every_command_answers(x):
         ('/resume', nothing), ('/RESUME', nothing), ('/RENEW later', offered), ('/fork x', offered), ('/resume now', offered),
         ('/renew', '')]]
     asked += [('no goal, stopped', t, a) for t, a in [
-        ('/STOP', 'Stopped:'), ('/stop', 'Stopped:'), ('/status', 'Status of'), ('/goal', 'No goal is set'),
+        ('/STOP', 'Stopped. Nothing more runs'), ('/stop', 'Already stopped.'), ('/status', 'Status of'), ('/goal', 'No goal is set'),
         ('/goal pause', 'No goal is set'), ('/goal clear', 'No goal is set'), ('/Renew', ''), ('/RESUME', 'Resumed.'),
-        ('/Interrupt', 'Stopped:'), ('/resume', 'Resumed.'), ('/stop', 'Stopped:')]]
+        ('/Interrupt', 'Stopped. '), ('/resume', 'Resumed.'), ('/stop', 'Stopped. ')]]
     asked += [('goal, stopped', t, a) for t, a in [
         ('/goal keep it', 'Goal set'), ('/status', 'Status of'), ('/goal', 'Goal: '), ('/renew', ''),
         ('/goal pause', 'Goal paused'), ('/goal pause', 'The goal is already paused'),
@@ -1206,7 +1269,7 @@ def every_command_answers(x):
     asked += [('goal waiting', '/GOAL RESUME', 'Goal resumed')]
     asked += [('goal working', t, a) for t, a in [
         ('/goal edit [fixture:slow=15000] keep that', 'Goal set'), ('/GOAL RESUME', 'Nothing was paused'),
-        ('/status', 'State: working on its goal'), ('/renew', 'Not renewed: a turn is running'), ('/resume', nothing), ('/STOP', 'Stopped:')]]
+        ('/status', 'State: working on its goal'), ('/renew', 'Not renewed: a turn is running'), ('/resume', nothing), ('/STOP', 'Stopping: the current turn')]]
     asked += [('goal paused by the Stop', t, a) for t, a in [('/goal', 'Goal: paused'), ('/status', 'Status of')]]
 
     def answers(ident):

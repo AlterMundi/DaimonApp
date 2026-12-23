@@ -1162,6 +1162,55 @@ fn goal_commands_are_answered_once_with_what_they_did() {
     assert!(run(&mut core, "j6", resume("r2")).is_empty());
 }
 
+/// A Stop is told once to whoever asked it, wherever the conversation's own
+/// notices go (review of 3c7895f4, 1).
+#[test]
+fn a_stop_is_told_once_where_it_was_asked() {
+    use daimon_core::ids::Timestamp;
+    use daimon_core::model::Surface;
+    let c = config();
+    let conv = ConversationId::new(&c.conversation.id);
+    let app = ReturnAddress {
+        surface: Surface::Web,
+        conversation: "100:1".into(),
+        message: Some("a1".into()),
+    };
+    let telegram = home(&c, Some(41));
+    for last_message in [None, Some(app.clone()), Some(telegram.clone())] {
+        for asked in [&app, &telegram] {
+            let store = daimon_core::store::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+            let mut core = daimon_core::Core::open(store, crate::core_config(&c), Timestamp(1))
+                .unwrap_or_else(|e| panic!("{e}"));
+            crate::prepare(&mut core, &c, None).unwrap_or_else(|e| panic!("{e}"));
+            if let Some(to) = last_message.clone() {
+                let message = incoming(&c, crate::human(&c), to.surface, "hi", to, "m1".into());
+                core.receive(Timestamp(2), message)
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
+            for (now, start) in [(3, "Stopped. "), (4, "Already stopped. ")] {
+                let before = core.observe().deliveries.len();
+                stop_and_tell(
+                    &mut core,
+                    Timestamp(now),
+                    &conv,
+                    &crate::human(&c),
+                    Some(asked.clone()),
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
+                let seen = core.observe().deliveries;
+                let told: Vec<_> = seen[before..]
+                    .iter()
+                    .filter(|d| d.destination.surface == asked.surface)
+                    .collect();
+                assert!(
+                    told.len() == 1 && told[0].text.starts_with(start),
+                    "{last_message:?} {asked:?}: {seen:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Every spelling of a command is the same command (the Gateway's
 /// `normalize_command`), and a Stop is never one the entry does not know.
 #[test]

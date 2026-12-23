@@ -954,7 +954,8 @@ impl Core {
 
     /// The address a conversation's own notices and continuations go to: the
     /// surface of its latest human original, in admission order.
-    pub(crate) fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
+    #[must_use]
+    pub fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
         self.state
             .originals
             .values()

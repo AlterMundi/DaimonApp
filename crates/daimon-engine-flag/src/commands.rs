@@ -247,6 +247,16 @@ impl FlagStore {
             &format!("COALESCE(started, at) < ?1 OR NOT {TAKES} OR NOT ({SAME_OWNER})"),
             &i(now.saturating_sub(COMMAND_WAIT_MS)),
         )?;
+        // One started whose real answer was already handed over has it.
+        tx.execute(
+            &format!(
+                "UPDATE commands SET applied = 1 WHERE applied = 0 AND taken_by = '{GATEWAY}'
+                   AND started IS NOT NULL AND EXISTS(SELECT 1 FROM gateway_answers g
+                     WHERE g.conversation = commands.conversation
+                       AND g.message = json_extract(commands.payload, '$.client_id'))"
+            ),
+            [],
+        )?;
         let mut closed = Vec::new();
         for uncertain in [false, true] {
             let found = entries(
@@ -271,7 +281,7 @@ impl FlagStore {
     /// `applied`: it already did (its own record), and only confirms it.
     /// False: it is closed, or closes here because it is too late or not for
     /// this owner any more; the entry leaves it to the Gateway. A command that
-    /// is not in the queue is not reserved: closed, answered and removed since.
+    /// is not in the queue is not reserved.
     pub fn start_command(&mut self, seq: u64, applied: bool, now: u64) -> Result<bool, FlagError> {
         let tx = self.tx()?;
         let late = i(now.saturating_sub(COMMAND_WAIT_MS));

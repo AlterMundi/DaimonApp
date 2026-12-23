@@ -1002,7 +1002,9 @@ impl FlagStore {
     /// Deletes journal items older than `keep_ms` that their owner already
     /// claimed and applied, outside any handover. Returns how many. A
     /// claimed item not yet applied stays: its engine applies it again
-    /// after a crash or a failed pass (cross-check item 3).
+    /// after a crash or a failed pass (cross-check item 3). A finished
+    /// command loses only its payload: its id and how it ended stay, so the
+    /// same id sent again is never a new command.
     pub fn compact(&mut self, now: u64, keep_ms: u64) -> Result<u64, FlagError> {
         let tx = self.tx()?;
         let n = tx.execute(
@@ -1012,7 +1014,7 @@ impl FlagStore {
                    AND c.engine = COALESCE((SELECT engine FROM owners o WHERE o.conversation = journal.conversation), 'old')), 0)",
             params![i(now.saturating_sub(keep_ms))],
         )? + tx.execute(
-            "DELETE FROM commands WHERE at < ?1 AND applied = 1",
+            "UPDATE commands SET payload = 'null' WHERE at < ?1 AND applied = 1 AND payload <> 'null'",
             params![i(now.saturating_sub(keep_ms))],
         )?;
         tx.commit()?;

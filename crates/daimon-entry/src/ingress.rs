@@ -385,17 +385,16 @@ fn apply(
         }),
         Item::Control(op) => {
             let author = human(config);
-            // A Stop asked in the app is also answered there: what the core
-            // says of it goes to the conversation's own surface.
-            let asked = asked_in_app(config, e);
+            let asked = match e.entry {
+                EntryPoint::Telegram => {
+                    Some(home(config, message_of(&e.payload)["message_id"].as_i64()))
+                }
+                _ => asked_in_app(config, e),
+            };
             call(handle, move |core, now| {
-                core.apply_once(now, &key, |core, now| {
-                    control(core, now, &conv, &op, &author)?;
-                    let Some(reply) = asked else {
-                        return Ok(());
-                    };
-                    let text = "Stopped: nothing starts in this conversation until /resume. Whatever was running has been asked to stop.";
-                    core.notify(now, reply, text.into()).map(|_id| ())
+                core.apply_once(now, &key, |core, now| match op.as_str() {
+                    "stop" => stop_and_tell(core, now, &conv, &author, asked),
+                    op => control(core, now, &conv, op, &author),
                 })
                 .map(|_| ())
             })
@@ -432,6 +431,42 @@ fn apply(
         None => result,
     };
     settled(e.seq, result)
+}
+
+/// The conversation's Stop, answered to whoever asked it (`asked`). The core
+/// tells it at the conversation's home, the surface of its latest message;
+/// one asked elsewhere, before any message, or again once confirmed, which
+/// the core does not tell, is answered here in the same words.
+pub(crate) fn stop_and_tell(
+    core: &mut daimon_core::Core,
+    now: daimon_core::ids::Timestamp,
+    conv: &ConversationId,
+    author: &Author,
+    asked: Option<ReturnAddress>,
+) -> Result<(), CoreError> {
+    let already = core.stopped(conv)
+        && core
+            .observe()
+            .conversations
+            .iter()
+            .any(|c| c.id == *conv && c.stop_state.as_deref() == Some("stopped"));
+    control(core, now, conv, "stop", author)?;
+    let Some(reply) = asked else {
+        return Ok(());
+    };
+    let text = if already {
+        "Already stopped. Nothing runs in this conversation until you resume it."
+    } else if core
+        .home_address(conv)
+        .is_some_and(|h| (h.surface, &h.conversation) == (reply.surface, &reply.conversation))
+    {
+        return Ok(());
+    } else if core.stopping(conv) {
+        "Stopping: the current turn has been asked to stop."
+    } else {
+        "Stopped. Nothing more runs in this conversation until you resume it."
+    };
+    core.notify(now, reply, text.into()).map(|_id| ())
 }
 
 /// Where the app asked for this item, when it is one of the app's.

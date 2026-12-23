@@ -191,11 +191,18 @@ fn a_reserved_command_expires_until_it_starts() {
         assert!(!s.start_command(seq, false, late).unwrap());
         let left = s.unapplied_conversation(Engine::New, &key()).unwrap();
         assert_eq!(left.len(), 1, "only the audio: {left:?}");
-        // Answered as not applied and removed since: the copy its entry kept
-        // starts nothing (review of 0f794d9b, 2).
+        // Answered as not applied and compacted since: the copy its entry kept
+        // starts nothing (review of 0f794d9b, 2), and the same id sent again
+        // is that command, over, never a new one (review of 3c7895f4, 2).
         s.command_answered(seq).unwrap();
         s.compact(late + 2, 1).unwrap();
-        assert!(s.commands(&key()).unwrap().is_empty());
+        let kept = s.commands(&key()).unwrap();
+        assert!(kept.len() == 1 && kept[0].payload.is_null(), "{kept:?}");
+        assert_eq!(s.admitted("c").unwrap().unwrap().seq, seq);
+        let again = command(&mut s, "c", late + 3);
+        assert_eq!(again, CommandAdmission::Queued { seq });
+        assert_eq!(taken(&mut s, late + 3, 50), Vec::<String>::new());
+        assert!(s.closed_commands(late + 3).unwrap().is_empty());
         for applied in [false, true] {
             assert!(!s.start_command(seq, applied, late + 3).unwrap());
         }

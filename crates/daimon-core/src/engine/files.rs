@@ -77,6 +77,13 @@ impl Core {
         found.is_some_and(|c| c.stop.is_some())
     }
 
+    /// Whether a stopped conversation may still run something: until it may
+    /// not, a person is told "Stopping", never "Stopped".
+    #[must_use]
+    pub fn stopping(&self, conversation: &ConversationId) -> bool {
+        self.stopped(conversation) && self.may_run(conversation)
+    }
+
     /// The digests of the files that originals not settled yet still carry,
     /// those a human may still send again included.
     #[must_use]

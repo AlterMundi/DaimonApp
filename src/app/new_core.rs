@@ -283,7 +283,7 @@ pub(super) fn answer_closed_commands(app: &App) {
             .unwrap_or_default();
         let text = if closed.uncertain {
             format!(
-                "{name} may not have been applied: the conversation changed release or engine while it was being taken. Check it before sending it again."
+                "{name}: its result is not confirmed yet. The conversation was interrupted, or changed release or engine, while it was being applied. If its answer arrives, it follows here; look at /status before sending it again."
             )
         } else {
             format!(
