@@ -613,7 +613,8 @@ def j26_other_seat(route):
 
 def j27_typed_goal(route):
     """A goal the person types at rest goes on with nobody writing, and theirs
-    is the name on it; typed again to clear it, it ends."""
+    is the name on it; they can see it and change it, and once they clear it,
+    it ends."""
     with production(route) as e:
         answered(e, e.say('Hello'))
         e.say('/goal Tidy the shed', x_control={'command': '/goal', 'args': 'Tidy the shed'})
@@ -622,6 +623,13 @@ def j27_typed_goal(route):
         assert (goal['objective'], goal['status'], goal['updated_by']) == (
             'Tidy the shed', 'active', {'kind': 'human', 'id': '100'}), goal
         assert given(e, 'Continue working on the goal: Tidy the shed'), records(e)
+        e.say('/goal', x_control={'command': '/goal', 'args': ''})
+        e.wait('it is shown', lambda: any('Goal: active' in m.get('text', '') and 'Objective: Tidy the shed' in m['text']
+                                          for m in list(e.bot.sent)))
+        e.say('/goal Paint the shed', x_control={'command': '/goal', 'args': 'Paint the shed'})
+        e.wait('it goes on changed', lambda: given(e, 'Continue working on the goal: Paint the shed'))
+        [goal] = e.observe()['goals']
+        assert (goal['objective'], goal['status']) == ('Paint the shed', 'active'), goal
         e.say('/goal clear', x_control={'command': '/goal', 'args': 'clear'})
         e.wait('no goal', lambda: all(g['status'] != 'active' for g in e.observe()['goals']))
         e.wait('at rest', lambda: all(t['state'] == 'finished' for t in e.observe()['turns']))
