@@ -127,14 +127,27 @@ class Status(unittest.TestCase):
                      '2026-12-23 https://github.com/a/b/issues/1 class'):
             self.assertTrue(errors(row(decision=said), None), said)
         for said in ('telegram:07', 'telegram:0', 'telegram:٧', 'telegram:+7', 'https://github.com/a/b/issues/1#issuecomment-02'):
-            self.assertTrue(errors(row(decision=f'2026-12-23 {said} move'), None), said)
-        self.assertEqual(errors(row(decision='2026-12-23 https://github.com/a/b/issues/1#issuecomment-2 class, move'), None), [])
-        one = '\n'.join(row(rid=r, decision=f'2026-12-23 https://github.com/a/b/{kind}/1#issuecomment-2 move')
+            self.assertTrue(errors(row(decision=f'2026-12-23 {said} set'), None), said)
+        self.assertEqual(errors(row(decision='2026-12-23 https://github.com/a/b/issues/1#issuecomment-2 class, set'), None), [])
+        one = '\n'.join(row(rid=r, decision=f'2026-12-23 https://github.com/a/b/{kind}/1#issuecomment-2 set')
                         for r, kind in (('r1', 'issues'), ('r2', 'pull')))
         self.assertTrue(any('one word decides one row' in e for e in errors(one, None)))
-        bulk = '\n'.join(row(rid=r, decision=SAID + 'move') for r in ('r1', 'r2'))
+        bulk = '\n'.join(row(rid=r, decision=SAID + 'set') for r in ('r1', 'r2'))
         self.assertTrue(any('one word decides one row' in e for e in errors(bulk, None)))
 
+    def test_the_catalog_grants_no_move(self):
+        self.assertTrue(any('want `YYYY' in e for e in errors(row(decision=SAID + 'move'), None)))
+        # One change that hands a citation of the base to another row, and one
+        # that adds to the same row's, on the catalog itself.
+        text = gate.CATALOG.read_text()
+
+        def deciding(rid, decision):
+            [line] = [x for x in text.splitlines() if x.startswith(f'| {rid} |')]
+            return text.replace(line, line.rsplit(' | ', 1)[0] + f' | {decision} |')
+        self.assertEqual(gate.check(text=deciding('tg-voice-ingress', '2026-12-22 telegram:123 set'))[0], [])
+        for rid in ('h-claude-sdk', 'tg-voice-ingress'):
+            got = gate.check(text=deciding(rid, '2026-12-22 telegram:123 set, move'))[0]
+            self.assertTrue(len(got) == 1 and f'{rid}: decision' in got[0], got)
 
     def test_a_case_is_named_whole(self):
         path, name = S1.split('::')
@@ -225,7 +238,7 @@ class Base(unittest.TestCase):
                              (shown(S1, settings='alerts'), 'set'), (shown(S1, S2), 'production on telegram')):
             for a, b in ((head, change), (change, head)):
                 self.assertTrue(any(f'(shown) changes its {cell}' in c for c in gate.claims(a, b)), cell)
-        self.assertIn('telegram:7', gate.claims(row(), row(decision=SAID + 'move'))[0])
+        self.assertIn('telegram:7', gate.claims(row(), row(decision=SAID + 'set'))[0])
 
     def test_a_surface_a_use_or_a_setting_does_not_go(self):
         two = 'telegram: missing<br>web: missing'
@@ -244,7 +257,7 @@ class Base(unittest.TestCase):
         # The base keeps `voice` under message 123; only the date changes.
         old = '2026-12-22 telegram:123 set'
         base = shown(S1, settings='voice', decision=old)
-        for said in (old, '2026-12-23 telegram:123 set', '2026-12-22 telegram:123 set, move'):
+        for said in (old, '2026-12-23 telegram:123 set', '2026-12-22 telegram:123 set, used'):
             self.assertTrue(gate.compare(base, shown(S1, decision=said)), said)
         self.assertEqual(gate.compare(base, shown(S1, decision='2026-12-22 telegram:124 set')), [])
         # Nor is one another row cites, nor the other link of a comment.

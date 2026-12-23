@@ -133,21 +133,26 @@ fn a_word_lets_go_of_its_row_only_and_never_in_bulk() {
     assert_eq!(both.map(|a| a.words.len()), Ok(2));
 }
 
+/// No row carries the word for a move: it is given at the move, in a message
+/// the catalog cites nowhere, the row's own decision included.
 #[test]
-fn a_standing_word_is_the_rows_move_decision_and_no_other() {
-    let move_ = row(
-        "x",
-        "— | telegram: missing | missing | always | — | 2026-12-23 telegram:9 missing, move",
-    );
-    assert_eq!(
-        judge(&move_, |_| {}).map(|a| a.words["x"].clone()),
-        Ok("telegram:9".into())
-    );
-    let listed = row(
-        "x",
-        "— | telegram: missing | missing | always | — | 2026-12-23 telegram:9 missing",
-    );
-    assert!(judge(&listed, |_| {}).is_err());
+fn the_catalog_grants_no_move_and_its_messages_none_either() {
+    for (what, message) in [("set", 123), ("set, move", 123), ("missing, move", 9)] {
+        let c = row(
+            "h-claude-sdk",
+            &format!(
+                "half | telegram: `a::b` | missing | always | — | 2026-12-22 telegram:{message} {what}"
+            ),
+        );
+        assert!(refusal(judge(&c, |_| {})).contains("- h-claude-sdk "));
+        let word = |n: u64| {
+            judge(&c, |r| {
+                r["words"] = json!({"h-claude-sdk": format!("telegram:{n}")});
+            })
+        };
+        assert!(refusal(word(message)).contains("already decides h-claude-sdk"));
+        assert!(word(message + 1).is_ok());
+    }
 }
 
 #[test]

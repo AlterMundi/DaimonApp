@@ -79,13 +79,14 @@ SURFACES = ('telegram', 'web', 'miniapp', 'voice', 'daimon', 'owner', 'matrix')
 USED = re.compile(r'(always|none|[a-z]+(:[a-z_]+)?(\+[a-z]+(:[a-z_]+)?)*)')
 SETTING = re.compile(r'[a-z_]+([.:][a-z_-]+)?')
 STATEMENT = re.compile(r'Given \S.*\bthen \S.*')
-# A human decision about one row: its date, where it is written, and what it
-# allows. One citation decides one row; a word given in bulk decides none. A
+# A human decision about one row: its date, where it is written, and what the
+# catalog may lose by it. A topic's move without a row is not one: that word is
+# given at the move (`topic_acceptance.py --word`). One citation decides one row; a word given in bulk decides none. A
 # message has one way to be written, with no leading zero (as acceptance.rs).
 DECISION = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2} '
                       r'(telegram:[1-9][0-9]*|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull)/[1-9][0-9]*'
                       r'#(?:issuecomment-|discussion_r)[1-9][0-9]*)'
-                      r' ((?:class|missing|scenario|open|surface|used|set|move)(?:, (?:class|missing|scenario|open|surface|used|set|move))*)')
+                      r' ((?:class|missing|scenario|open|surface|used|set)(?:, (?:class|missing|scenario|open|surface|used|set))*)')
 RECORD = 'daimon-acceptance-record/1'
 
 
@@ -317,7 +318,7 @@ def check(ran=None, not_run=(), text=None):
             m = DECISION.fullmatch(r.decision)
             if not m:
                 fail(f'decision {r.decision!r}: want `YYYY-MM-DD CITATION WHAT`, CITATION telegram:MESSAGE or a GitHub comment link, '
-                     'WHAT of class, missing, scenario, open, surface, used, set, move')
+                     'WHAT of class, missing, scenario, open, surface, used, set')
             elif (said := citation(m[1])) in cited:
                 fail(f'its citation already decides {cited[said]}: one word decides one row')
             else:

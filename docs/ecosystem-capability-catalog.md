@@ -49,9 +49,10 @@ receipts; this file keeps the scenario, the owner and the class.
   there. Merged code that no entry turns on is not a live capability.
 - **decision**: a person's word about this row, as `YYYY-MM-DD CITATION WHAT`.
   CITATION is `telegram:MESSAGE_ID` or the link of a GitHub comment, never the
-  person's words. WHAT names what it allows: `class`, `missing`, `scenario`,
-  `open`, `surface`, `used`, `set` (the losses below), `move` (conversations may
-  move without the row). One citation decides one row.
+  person's words. WHAT names what the catalog may lose by it: `class`, `missing`,
+  `scenario`, `open`, `surface`, `used`, `set` (the losses below). One citation
+  decides one row. The word to move a conversation without a row is not written
+  here: it is given at the move ("The gate of a move").
 
 A row outside the v1 list may leave out the last five cells.
 
@@ -68,13 +69,15 @@ changes its class and cites the decision.
 
 **Nothing is lost against the base branch.** The same script compares the
 catalog with the base's (`--base-ref`). Without a decision of a person, new in
-that change and in that row (a message the base cites nowhere), it refuses: a row that disappears; a class that
-goes down; a v1 row that was shown and is missing, or a new one that nothing
+that change and in that row (a message the base cites nowhere), it refuses: a
+row that disappears; a class that goes down; a v1 row that was shown and is missing, or a new one that nothing
 shows; a scenario that goes while its suite still runs it, or with none in its
 place; a production scenario less on its surface, also when another surface
 names it, or a surface less; one more open part, or one closed with no new
-production scenario; a `used` or a `set` that asks for less. The rows missing when the gate was added are its starting point:
-they may only go down. Whether a scenario shows what its row says is a judgement
+production scenario; a `used` or a `set` that asks for less. Only the base is
+read: a citation deleted in one change could be used again in a later one
+(#1941). The rows missing when the gate was added are its starting point: they may
+only go down. Whether a scenario shows what its row says is a judgement
 no script makes: every change of a row's statement, owner, class, scenarios, open
 parts, use or settings is printed as a `review:` line, also from shown to shown.
 
@@ -102,11 +105,12 @@ $PKG/bin/daimon-engine-flag acceptance $KEY $WORK/acceptance.json   # judges it,
 ```
 
 Each row the conversation uses, or its person uses towards it, is shown on the
-surfaces it is used from and has its settings on, or carries the person's word for
-that row. The refusal lists the rows that do not, and the three ways to clear
+surfaces it is used from and has its settings on, or the person
+lets go of that row for this conversation. The refusal lists the rows that do not, and the three ways to clear
 each: a production scenario in a new release, the setting, or the word
 (`--word ROW=MESSAGE_ID`, a message the person wrote, one per row, and none that
-the catalog cites already). With `--replaces KEY`, a fresh topic is held to what
+the catalog cites, in that row or any other). There is no other way to move
+without a row. With `--replaces KEY`, a fresh topic is held to what
 it uses itself and to what the one it takes over uses, each with its own harness;
 a harness the report cannot tell counts as any. `begin KEY
 old`, `abort`, `stop` and `recover` never ask for a report.

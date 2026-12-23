@@ -37,8 +37,6 @@ struct Row {
     open: String,
     used: Vec<String>,
     settings: Vec<String>,
-    /// The person's standing word that conversations may move without it.
-    word: Option<String>,
 }
 
 fn list(cell: &str) -> Vec<String> {
@@ -67,20 +65,12 @@ fn rows(catalog: &str) -> Vec<Row> {
                     surfaces.insert(surface.to_string(), proof != "missing");
                 }
             }
-            let decision: Vec<&str> = cell(12).splitn(3, ' ').collect();
-            let word = match decision[..] {
-                [_, citation, what] if what.split(", ").any(|w| w == "move") => {
-                    Some(citation.to_string())
-                }
-                _ => None,
-            };
             Some(Row {
                 id: cell(0).to_string(),
                 surfaces,
                 open: cell(7).trim_matches('—').to_string(),
                 used: list(cell(10)),
                 settings: list(cell(11)),
-                word,
             })
         })
         .collect()
@@ -129,8 +119,8 @@ pub struct Accepted {
 }
 
 const HOW: &str = "Clear a row by a production scenario that shows it (its catalog row, then a new release), \
-by turning on the setting it names, or by the person's word for that row alone: \
-`scripts/topic_acceptance.py ... --word ROW=MESSAGE_ID`, or `YYYY-MM-DD CITATION move` in the row's decision cell. \
+by turning on the setting it names, or by the person's word for that row alone, in a message the catalog does not cite: \
+`scripts/topic_acceptance.py ... --word ROW=MESSAGE_ID`. \
 Going back to the old engine and aborting need no report.";
 
 /// Whether a use was found. `a+b` is both; a use the report did not measure
@@ -243,9 +233,9 @@ fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result
                 "the word for {id} cites no message of the person ({citation})"
             ));
         }
-        if let Some(row) = decided.get(citation.as_str()).filter(|row| *row != id) {
+        if let Some(row) = decided.get(citation.as_str()) {
             return Err(format!(
-                "{citation}, given as the word for {id}, already decides {row} in the catalog: one word lets go of one row"
+                "{citation}, given as the word for {id}, already decides {row} in the catalog, and nothing else: a move without a row takes a message of its own"
             ));
         }
         if !cited.insert(citation) {
@@ -275,7 +265,7 @@ fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result
         if why.is_empty() {
             continue;
         }
-        if let Some(citation) = report.words.get(&row.id).or(row.word.as_ref()) {
+        if let Some(citation) = report.words.get(&row.id) {
             words.insert(row.id.clone(), citation.clone());
         } else {
             missing.push(format!(
@@ -317,9 +307,7 @@ pub fn accepted(key: &str, report: &str, now: u64) -> Result<Accepted, String> {
 pub fn without_report(key: &str) -> String {
     let missing: Vec<String> = rows(CATALOG)
         .into_iter()
-        .filter(|r| {
-            r.word.is_none() && (!r.open.is_empty() || r.surfaces.values().any(|shown| !shown))
-        })
+        .filter(|r| !r.open.is_empty() || r.surfaces.values().any(|shown| !shown))
         .map(|r| r.id)
         .collect();
     format!(
