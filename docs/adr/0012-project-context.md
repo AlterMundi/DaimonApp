@@ -25,14 +25,25 @@ changed, and nothing in it said so (#1914, part of #1784).
    back. No watcher, no timer, no model turn.
 5. **A session gets it whole once**, again when its files changed and after a
    compaction. In between it is told the revision.
-6. **A result whose guide changed goes back once per change** to be reassessed,
-   at most twice, and is then delivered marked not current. Commits that touch
-   none of the guide's files change nothing.
+6. **A result is delivered once and says how its guide stands**: the revision
+   it used and `current`, `NOT CURRENT` with the files that changed, or
+   `UNVERIFIED` with the reason. Whoever asked decides whether to ask again.
+   Commits that touch none of the guide's files change nothing. The wait for
+   that comparison has a time limit; past it the result goes out `UNVERIFIED`.
 7. **What is not known is said.** A guide whose origin did not answer is
    `UNVERIFIED`; a map nobody wrote is a gap; a harness that does not give its
    subagents the guide is named in the result.
 8. **The context grants nothing.** It is attributed, comes after the identity
    and the doctrine, and changes no permission, destination or policy.
+
+## Rejected
+
+- **Holding a finished result and sending it back to be done again** when its
+  guide changed. It was built first and removed in review: the core then
+  decides for whoever asked, an interrupted second round can answer what
+  nobody worked on, an earlier release that takes over repeats work that was
+  done, and reports have to be carried from one round to the next. The issue
+  asks that an old result never reads as current, and the line on it does that.
 
 ## Consequences
 

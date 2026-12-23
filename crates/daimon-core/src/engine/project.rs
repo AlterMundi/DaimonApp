@@ -15,9 +15,8 @@ use crate::contract::{AdapterEvent, ControllerReply, ProjectContext};
 use crate::error::CoreError;
 use crate::ids::{ConsultationId, ConversationId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Author, ConsultScope, ConsultationState, Conversation, ObligationState, Original, Phase,
-    ProjectMark, ProjectState, Reassess, ResultPart, Turn, TurnFile, TurnProject, TurnResult,
-    TurnState,
+    AttemptState, Author, ConsultScope, ConsultationState, Conversation, Original, ProjectMark,
+    ProjectState, Turn, TurnProject, TurnResult,
 };
 use crate::project::{Look, Unknown, resolve};
 
@@ -25,8 +24,6 @@ use crate::project::{Look, Unknown, resolve};
 pub const LOOK_MAX_MS: u64 = 60_000;
 /// A look a turn did not take at once is asked again after this.
 const LOOK_FRESH_MS: u64 = 30_000;
-/// How many times one result is given back to be reassessed.
-pub const REASSESS_MAX: u32 = 2;
 /// Projects whose guide a session is remembered to have.
 const GIVEN_MAX: usize = 8;
 /// Changed files named one by one.
@@ -262,11 +259,12 @@ impl Core {
                 why.as_deref().unwrap_or("its source said nothing")
             )),
         }
-        let mut whole = false;
+        let (mut whole, mut same) = (false, false);
         if let Some(g) = &guide {
             status.extend(g.gaps.iter().map(|gap| format!("Gap: {gap}.")));
             match had.as_ref().map(|had| (had, g.changed.get(had))) {
                 Some((_, Some(files))) if files.is_empty() => {
+                    same = true;
                     status.push("It has not changed since it was given to you.".into());
                 }
                 Some((had, files)) if works => {
@@ -288,7 +286,7 @@ impl Core {
                 match g.changed.get(m) {
                     Some(files) if files.is_empty() => {}
                     Some(files) => status.push(format!(
-                        "NOT CURRENT: work that comes back to you here was done at revision {m}, and the guide changed since ({}). Reassess only what that affects before you use it.",
+                        "NOT CURRENT: work that comes back to you here was done at revision {m}, and the guide changed since ({}). Judge whether that affects it, and ask again if it does.",
                         named(files)
                     )),
                     None => status.push(format!(
@@ -311,7 +309,7 @@ impl Core {
                 id: project.to_string(),
                 revision: revision.clone(),
                 unverified: look.unverified,
-                given: guide.is_some() && (whole || had.is_some()),
+                given: whole || same,
                 compacted: false,
                 subagents: None,
                 at_return: None,
@@ -487,11 +485,50 @@ impl Core {
         })
     }
 
-    /// What waited for a look goes on with this one: the result it was asked
-    /// for first, then what came after it.
+    /// What waited for a look goes on with this one: the event it was asked
+    /// for is taken as it is, whatever the look brought, and only what came
+    /// after it may wait for a look of its own. So each event waits once.
     fn take_held(&mut self, sid: &SessionId, look: &Look) {
+        let mut events = self.compared_held(sid, look).into_iter();
+        if let Some(first) = events.next() {
+            self.adapter_event(sid, first);
+        }
+        for event in events {
+            if let Some(event) = self.hold_for_look(sid, event) {
+                self.adapter_event(sid, event);
+            }
+        }
+    }
+
+    /// Nothing waits for a look any more here: a stop, a deadline or the end
+    /// of the worker comes first. All that was held goes on at once, and none
+    /// of it is held again.
+    pub(crate) fn release_held(&mut self, sid: &SessionId, why: &str) {
+        for event in self.compared_held(sid, &Look::unverified(why)) {
+            self.adapter_event(sid, event);
+        }
+    }
+
+    /// A session's worker ended: its results that waited go on, a request to
+    /// continue has nobody left to answer (the goal is resumed by its own
+    /// way), and a look a start waited for is asked again for the next one.
+    pub(crate) fn looks_end(&mut self, sid: &SessionId) {
+        if let Some(held) = self.looks.held.get_mut(sid) {
+            held.events
+                .retain(|e| !matches!(e, AdapterEvent::ContinuationRequest { .. }));
+        }
+        self.release_held(sid, "its worker ended before the guide was looked at");
+        if let Some(s) = self.state.sessions.get(sid) {
+            let conv = s.conversation.clone();
+            self.looks.starts.remove(&conv);
+        }
+    }
+
+    /// The events a session holds, taken off it, with the turn whose result
+    /// waited marked by this look.
+    fn compared_held(&mut self, sid: &SessionId, look: &Look) -> Vec<AdapterEvent> {
         let Some(held) = self.looks.held.remove(sid) else {
-            return;
+            return Vec::new();
         };
         if let Some(mut t) = held
             .turn
@@ -503,20 +540,7 @@ impl Core {
             p.at_return = Some(compared(p, look));
             self.put_turn(t);
         }
-        for event in held.events {
-            if let Some(event) = self.hold_for_look(sid, event) {
-                self.adapter_event(sid, event);
-            }
-        }
-    }
-
-    /// Nothing waits for a look any more here: a stop, a deadline or the end
-    /// of the worker comes first. What was held goes on, unverified.
-    pub(crate) fn release_held(&mut self, sid: &SessionId, why: &str) {
-        // Each of the held events may be a result that would be held again.
-        while self.looks.held.contains_key(sid) {
-            self.take_held(sid, &Look::unverified(why));
-        }
+        held.events
     }
 
     /// A look that never answered holds nothing for ever.
@@ -542,13 +566,18 @@ impl Core {
         }
     }
 
-    /// A turn ended: the session has the guide it was given, unless the
-    /// harness refused the turn before reading it or compacted since.
+    /// A turn ended: the session has the guide it was given, if the harness
+    /// read it and did not compact since.
     pub(crate) fn project_read(&mut self, turn: &Turn, result: &TurnResult) {
         let Some(p) = turn.project.as_ref().filter(|p| p.given && !p.compacted) else {
             return;
         };
-        if matches!(result, TurnResult::RefusedBeforeWork { .. }) {
+        // Only what the harness is known to have read: it finished the turn,
+        // or took one of its messages.
+        let taken = |a: &crate::model::Attempt| a.state == AttemptState::Incorporated;
+        if !matches!(result, TurnResult::Completed { .. })
+            && !self.attempts_of(&turn.id).iter().any(taken)
+        {
             return;
         }
         let Some(mut s) = self.state.sessions.get(&turn.session).cloned() else {
@@ -567,7 +596,9 @@ impl Core {
     /// What this turn's result says of its project: written with the result.
     pub(crate) fn project_says(&self, turn: &Turn) -> Option<String> {
         let Some(p) = &turn.project else {
-            return self.no_project(turn);
+            return self
+                .unnamed(turn)
+                .then(|| "[No project was named: this answer had no project's guide.]".into());
         };
         let at = p
             .revision
@@ -576,7 +607,7 @@ impl Core {
         let state = match (&p.at_return, &p.unverified) {
             (Some(ProjectState::Current), _) => "current at its return".to_string(),
             (Some(ProjectState::Changed { revision, files }), _) => format!(
-                "NOT CURRENT: the guide changed to revision {revision} ({}) and this result was not reassessed at it",
+                "NOT CURRENT: the guide changed to revision {revision} ({})",
                 named(files)
             ),
             (Some(ProjectState::Unverified { reason }), _) => {
@@ -595,15 +626,20 @@ impl Core {
             Some(false) => " This harness did not give the guide to its own subagents.",
             None => " Whether its own subagents were given the guide is not known.",
         };
+        let unnamed = if self.unnamed(turn) {
+            " No project was named in the request: this is the one this conversation works for."
+        } else {
+            ""
+        };
         Some(format!(
-            "[Project {}{at}: {state}.{compacted}{subagents}]",
+            "[Project {}{at}: {state}.{compacted}{subagents}{unnamed}]",
             p.id
         ))
     }
 
-    /// An arbiter asked without a project says so: it had no project's guide.
-    fn no_project(&self, turn: &Turn) -> Option<String> {
-        self.config.projects.as_ref()?;
+    /// Whether an arbiter was asked without naming a project, which its
+    /// answer says, also where the arbiter has one of its own.
+    fn unnamed(&self, turn: &Turn) -> bool {
         let arbiter = |o: &Original| {
             matches!(o.author, Author::Session { arbiter: true, .. })
                 || self
@@ -611,11 +647,12 @@ impl Core {
                     .and_then(|c| self.state.consultations.get(&c))
                     .is_some_and(|c| c.scope == ConsultScope::Arbiter)
         };
-        turn.originals
-            .iter()
-            .filter_map(|o| self.state.originals.get(o))
-            .any(arbiter)
-            .then(|| "[No project was named: this answer had no project's guide.]".into())
+        self.config.projects.is_some()
+            && turn
+                .originals
+                .iter()
+                .filter_map(|o| self.state.originals.get(o))
+                .any(|o| o.project.is_none() && arbiter(o))
     }
 
     /// Whether this turn's project is not known to be current, which a
@@ -624,109 +661,6 @@ impl Core {
         turn.project
             .as_ref()
             .is_some_and(|p| p.at_return != Some(ProjectState::Current))
-    }
-
-    /// The guide changed while the turn worked, or a request's turn lost it
-    /// to a compaction: its result goes back once to be reassessed, and is
-    /// not delivered. False: it is delivered as it is, marked.
-    pub(crate) fn reassess(&mut self, turn: &Turn) -> bool {
-        let Some(p) = &turn.project else { return false };
-        let originals: Vec<Original> = turn
-            .originals
-            .iter()
-            .filter_map(|o| self.state.originals.get(o))
-            .filter(|o| matches!(o.phase, Phase::Submitting | Phase::Accepted))
-            .cloned()
-            .collect();
-        let rounds = originals
-            .iter()
-            .filter_map(|o| o.reassess.as_ref())
-            .map(|r| r.rounds)
-            .max()
-            .unwrap_or(0);
-        let asked = |o: &Original| matches!(o.author, Author::Session { .. }) || self.is_asked(o);
-        let why = match &p.at_return {
-            Some(ProjectState::Changed { revision, files }) => format!(
-                "the guide of project {} changed while you worked, to revision {revision} ({}). Reassess only what that change affects",
-                p.id,
-                named(files)
-            ),
-            // Once: a turn that compacts each time would never end.
-            _ if p.compacted
-                && p.revision.is_some()
-                && rounds == 0
-                && originals.iter().any(asked) =>
-            {
-                format!(
-                    "your harness compacted your context while you worked, so you finished from a summary. The guide of project {} is given whole again: check your result against it",
-                    p.id
-                )
-            }
-            _ => return false,
-        };
-        let stopped = self
-            .state
-            .conversations
-            .get(&turn.conversation)
-            .is_none_or(|c| c.stop.is_some());
-        let waits = |o: &Original| {
-            matches!(
-                o.obligation.as_ref().map(|ob| &ob.state),
-                Some(ObligationState::AwaitingConsultation { .. })
-            )
-        };
-        if originals.is_empty()
-            || stopped
-            || turn.interrupt_requested.is_some()
-            || rounds >= REASSESS_MAX
-            || originals.iter().any(waits)
-        {
-            return false;
-        }
-        for mut o in originals {
-            let reports = self.take_reports(&mut o, &turn.id);
-            o.reassess = Some(Box::new(Reassess {
-                turn: turn.id.clone(),
-                rounds: rounds + 1,
-                why: why.clone(),
-                reports,
-            }));
-            let id = o.id.clone();
-            self.put_original(o);
-            self.force_phase(&id, Phase::Queued);
-        }
-        true
-    }
-
-    /// What the harness reads after the inputs of a turn that reassesses.
-    pub(crate) fn reassess_note(o: &Original) -> Option<String> {
-        let r = o.reassess.as_ref()?;
-        Some(format!(
-            "\n[core: you already worked on this and your result is held, not delivered (what you wrote to a person while you worked may have been read): {}. Do not repeat the rest. Then write the whole result again, corrected or confirmed, and say which.]",
-            r.why
-        ))
-    }
-
-    /// The result kept for the originals of a turn that was to reassess it
-    /// and was cut.
-    pub(crate) fn held_result(
-        &self,
-        turn: &Turn,
-    ) -> Option<(Turn, Vec<ResultPart>, Vec<TurnFile>)> {
-        let first = turn
-            .originals
-            .iter()
-            .filter_map(|o| self.state.originals.get(o))
-            .find_map(|o| o.reassess.as_ref())?;
-        let kept = self.state.turns.get(&first.turn)?;
-        let TurnState::Finished {
-            result: TurnResult::Completed { parts, files },
-            ..
-        } = &kept.state
-        else {
-            return None;
-        };
-        Some((kept.clone(), parts.clone(), files.clone()))
     }
 }
 
@@ -754,7 +688,9 @@ fn compared(p: &TurnProject, look: &Look) -> ProjectState {
         .zip(p.revision.as_ref())
         .and_then(|(g, had)| Some((g, g.changed.get(had)?)));
     match files {
-        None => unverified("the revision it worked at cannot be compared with the one there now"),
+        None => {
+            unverified("the revision it worked at cannot be compared whole with the one there now")
+        }
         Some((_, files)) if files.is_empty() => ProjectState::Current,
         Some((g, files)) => ProjectState::Changed {
             revision: g.revision.clone(),

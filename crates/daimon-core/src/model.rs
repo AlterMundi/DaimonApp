@@ -490,9 +490,6 @@ pub struct Original {
     /// that work was done at. Absent: the conversation's own, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<ProjectMark>,
-    /// Its result was held: it is worked on again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reassess: Option<Box<Reassess>>,
 }
 
 /// A project, and the revision of its guide some work was done at (#1914).
@@ -548,22 +545,6 @@ pub struct TurnProject {
     /// How it stood at the return.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_return: Option<ProjectState>,
-}
-
-/// A result that was held for its guide (#1914): its original is worked on
-/// once more, and this is what is delivered if that turn is cut.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Reassess {
-    /// The turn whose result is held.
-    pub turn: TurnId,
-    /// How many times it was given back.
-    pub rounds: u32,
-    /// Why, as the harness reads it.
-    pub why: String,
-    /// What that turn reported of the commission, for a turn that confirms
-    /// it and reports nothing.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reports: Vec<Report>,
 }
 
 /// The wake class of an original (#1823, heartbeat design §9.3, §10.1).

@@ -203,7 +203,6 @@ impl Core {
             envelope: incoming.envelope,
             commission: None,
             project: None,
-            reassess: None,
         };
         self.put_original(original);
         self.emit(EventKind::OriginalReceived {
@@ -671,7 +670,6 @@ impl Core {
         let own = self.conversation(conv).ok().and_then(|c| c.project);
         let works = marks.is_empty() || own == named;
         let (of, project) = self.project_for_turn(sid, conv, named.as_deref(), works, &marks);
-        let mut again = None;
         let mut inputs = Vec::new();
         for oid in batch {
             let Some(mut o) = self.state.originals.get(oid).cloned() else {
@@ -696,16 +694,12 @@ impl Core {
                 input.text.push_str(&note);
             }
             inputs.push(input);
-            again = again.or_else(|| Self::reassess_note(&o));
             o.attempts.push(aid);
             self.put_original(o);
             self.set_phase(oid, Phase::Submitting);
         }
         if cut && let Some(last) = inputs.last_mut() {
             last.text.push_str(CUT_BEFORE);
-        }
-        if let (Some(note), Some(last)) = (again, inputs.last_mut()) {
-            last.text.push_str(&note);
         }
         self.put_turn(Turn {
             id: turn_id.clone(),
@@ -836,10 +830,10 @@ impl Core {
                     && !self.waits_for_input(o)
                     && o.audience == turn_audience
                     && !self.answered_elsewhere(turn, o)
-                    // Work for another project gets a turn of its own.
-                    && o.project.as_ref().is_none_or(|p| {
-                        turn.project.as_ref().is_some_and(|t| t.id == p.id)
-                    })
+                    // Work for another project, or for one where the turn has
+                    // none, gets a turn of its own.
+                    && self.project_of(o).as_deref()
+                        == turn.project.as_ref().map(|p| p.id.as_str())
                     && turn_destination
                         .as_ref()
                         .is_none_or(|(surface, conversation)| {

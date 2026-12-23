@@ -322,7 +322,9 @@ fn changed(since: &str, own: &Reading, map: Option<&Reading>) -> Option<Vec<Stri
             return Some(Vec::new());
         }
         let before = declared(&r.git, &r.project, before).ok()?;
-        Some(differ(&before.compared, &r.declared.compared))
+        let files = differ(&before.compared, &r.declared.compared);
+        let unseen = files.is_empty() && (before.partial || r.declared.partial);
+        (!unseen).then_some(files)
     };
     let (before, map_before) = match since.split_once('+') {
         Some((own, map)) => (own, map.rsplit_once('@')),
@@ -513,7 +515,8 @@ impl Git {
         Ok(out
             .split(|b| *b == 0)
             .filter_map(|row| {
-                let row = std::str::from_utf8(row).ok()?;
+                // A name that is not text is still compared.
+                let row = String::from_utf8_lossy(row);
                 let (meta, path) = row.split_once('\t')?;
                 let mut meta = meta.split_whitespace();
                 let (mode, _, oid) = (meta.next()?, meta.next()?, meta.next()?);
@@ -573,6 +576,9 @@ struct Declared {
     gaps: Vec<String>,
     /// Every path of it, with what git has there.
     compared: BTreeMap<String, String>,
+    /// A document has more links than are read: what the others name could
+    /// change unseen, so nothing says that this guide did not.
+    partial: bool,
 }
 
 #[derive(Debug)]
@@ -632,7 +638,7 @@ fn declared(git: &Git, p: &Project, commit: &str) -> Result<Declared, String> {
         ));
     }
     let mut inner = Vec::new();
-    for (path, section) in links(MAP, map.as_deref().unwrap_or_default()) {
+    for (path, section) in read_links(&mut d, MAP, map.as_deref().unwrap_or_default()) {
         let Some(path) = path else {
             d.gaps
                 .push("NORTE.md names a path outside the repository, which is not read".into());
@@ -679,7 +685,13 @@ fn take(
     };
     compare(git, commit, &e, &mut d.compared)?;
     if e.mode == "040000" {
-        for f in files(git, commit, path)? {
+        let (files, more) = files(git, commit, path)?;
+        if more > 0 {
+            d.gaps.push(format!(
+                "{path}/ has {more} files beyond the first {DIRECTORY_FILES}, which are not read"
+            ));
+        }
+        for f in files {
             match git.read(&f) {
                 Ok(text) => d.parts.push(Part {
                     path: f.path,
@@ -704,7 +716,7 @@ fn take(
         None => (text, false),
         Some(anchor) => {
             if let Some(block) = block(&text, anchor) {
-                let of = links(path, &block);
+                let of = read_links(d, path, &block);
                 inner.extend(of.into_iter().filter_map(|(path, _)| path));
                 (block, true)
             } else {
@@ -733,8 +745,14 @@ fn compare(
     to: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
     if e.mode == "040000" {
-        for f in files(git, commit, &e.path)? {
+        let (files, more) = files(git, commit, &e.path)?;
+        for f in files {
             to.insert(f.path, f.oid);
+        }
+        // Too many to name each: the directory's own tree says whether any
+        // of them changed.
+        if more > 0 {
+            to.insert(format!("{}/", e.path), e.oid.clone());
         }
     } else {
         to.insert(e.path.clone(), e.oid.clone());
@@ -742,10 +760,12 @@ fn compare(
     Ok(())
 }
 
-fn files(git: &Git, commit: &str, directory: &str) -> Result<Vec<Entry>, String> {
+/// The first files under a directory, and how many more there are.
+fn files(git: &Git, commit: &str, directory: &str) -> Result<(Vec<Entry>, usize), String> {
     let mut all = git.list(commit, &format!("{directory}/"), true)?;
+    let more = all.len().saturating_sub(DIRECTORY_FILES);
     all.truncate(DIRECTORY_FILES);
-    Ok(all)
+    Ok((all, more))
 }
 
 fn differ(before: &BTreeMap<String, String>, now: &BTreeMap<String, String>) -> Vec<String> {
@@ -767,6 +787,24 @@ fn unwritten(map: &str) -> bool {
         .is_none_or(|l| l.starts_with(PLACEHOLDER))
 }
 
+/// The first links of a document of the guide. The rest is told as a gap.
+fn read_links(
+    d: &mut Declared,
+    document: &str,
+    text: &str,
+) -> Vec<(Option<String>, Option<String>)> {
+    let mut all = links(document, text);
+    if all.len() > LINKS {
+        d.partial = true;
+        d.gaps.push(format!(
+            "{document} has {} links: those after the first {LINKS} are not read",
+            all.len()
+        ));
+        all.truncate(LINKS);
+    }
+    all
+}
+
 /// The relative links of a document, each once: the path from the root of
 /// the repository (`None`: outside it) and its section.
 fn links(document: &str, text: &str) -> Vec<(Option<String>, Option<String>)> {
@@ -786,7 +824,7 @@ fn links(document: &str, text: &str) -> Vec<(Option<String>, Option<String>)> {
             continue;
         }
         let one = (joined(base, &path.replace("%20", " ")), section);
-        if !out.contains(&one) && out.len() < LINKS {
+        if !out.contains(&one) {
             out.push(one);
         }
     }

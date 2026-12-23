@@ -711,7 +711,6 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             envelope: Some(SurfaceEnvelope::telegram(&payload)),
             commission: None,
             project: None,
-            reassess: None,
         };
         put(&mut docs, "original", &id.0, &o)?;
     }
@@ -1468,7 +1467,6 @@ fn original(
         envelope: None,
         commission: None,
         project: None,
-        reassess: None,
     })
 }
 

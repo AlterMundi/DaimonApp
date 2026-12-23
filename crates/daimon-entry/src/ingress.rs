@@ -374,9 +374,12 @@ pub(crate) fn receive_request(
     flag: Option<&Flag>,
     request: &SessionRequest,
 ) -> Option<Result<String, CoreError>> {
-    let about = match daimon_core::project::asked_about(&request.text) {
+    // Without a list of projects no line of a request names one: it is text.
+    let projects = config.projects();
+    let named = daimon_core::project::asked_about(&request.text).filter(|_| projects.is_some());
+    let about = match named {
         None => None,
-        Some(name) => match daimon_core::project::resolve(config.projects().as_deref(), name) {
+        Some(name) => match daimon_core::project::resolve(projects.as_deref(), name) {
             Ok(id) => Some(id),
             // Its sender is answered at once: nothing works on it here.
             Err(unknown) => return Some(ledger::unknown_project(flag, config, request, &unknown)),

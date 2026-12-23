@@ -382,3 +382,22 @@ fn each_send_is_composed_for_the_process_that_receives_it() {
     assert_eq!(shown_second.len(), 1);
     assert_eq!(shown_first[0].path, shown_second[0].path);
 }
+
+/// A subagent's text never goes over what the harnesses give whole, however
+/// long its lines or wide its characters; what is cut says so.
+#[test]
+fn a_subagents_brief_fits_what_a_hook_may_give() {
+    use daimon_adapter_kit::render::{BRIEF_MAX, project_brief};
+    use daimon_core::contract::ProjectContext;
+    for (line, cut) in [("a\n", true), ("\u{f1}", true), ("a short line\n", false)] {
+        let times = if cut { 9_000 / line.len() } else { 100 };
+        let brief = project_brief(&ProjectContext {
+            id: "alpha".into(),
+            brief: line.repeat(times),
+            ..ProjectContext::default()
+        });
+        assert!(brief.len() <= BRIEF_MAX, "{}", brief.len());
+        assert_eq!(brief.contains("[cut here"), cut && line != "\u{f1}");
+        assert!(brief.ends_with("Name this revision in your result.]"));
+    }
+}

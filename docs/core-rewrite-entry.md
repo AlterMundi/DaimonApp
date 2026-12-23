@@ -682,10 +682,13 @@ request, `[project: ID]`.
 | The list is missing, invalid or not the owner's | The same refusal says why; turns of a conversation that has a project go on, `UNVERIFIED` |
 | The origin does not answer | The last commit here is given, `UNVERIFIED`; it is asked again after a minute |
 | No `NORTE.md`, or one still to be completed | The guide is what there is, and the gap is told |
-| The guide changed under a result | It goes back to be reassessed, at most twice, then is delivered `NOT CURRENT` |
+| The guide changed under a result | It is delivered once, `NOT CURRENT` with the files: whoever asked decides whether to ask again |
+| The comparison at the return does not end | After 60 seconds the result is delivered `UNVERIFIED` |
+| More links or files than are read | A gap; what is not read is compared by its directory, or the result is `UNVERIFIED` |
 
 `projects_registry` is refused by an earlier entry: `rollback-check` names it.
-The project of what is under way is lost there, not the work.
+The project of what is under way is lost there, not the work
+(`tests/core_routes/project_rollback.py` takes a conversation there and back).
 
 ## The conversation's role (#1785)
 

@@ -282,15 +282,32 @@ pub fn project(p: &ProjectContext) -> String {
     out
 }
 
+/// The most a subagent is given, in bytes, all told: measured on Claude Code
+/// 2.1.354 and Codex 0.177.4, a hook's text of 9,000 arrives whole and one of
+/// 12,000 is replaced by a preview (Claude) or cut in the middle (Codex, past
+/// about 10,000).
+pub const BRIEF_MAX: usize = 9_800;
+
 /// What a subagent of the harness is given of it.
 #[must_use]
 pub fn project_brief(p: &ProjectContext) -> String {
-    format!(
-        "[Project {}: current context]\n{PROJECT_IS}\n    {}\n[end of project {}. Name this revision in your result.]",
-        p.id,
-        p.brief.trim_end().replace('\n', "\n    "),
+    const CUT: &str = "\n    [cut here: read the rest]";
+    let head = format!("[Project {}: current context]\n{PROJECT_IS}\n    ", p.id);
+    let tail = format!(
+        "\n[end of project {}. Name this revision in your result.]",
         p.id
-    )
+    );
+    let mut brief = p.brief.trim_end().replace('\n', "\n    ");
+    let room = BRIEF_MAX.saturating_sub(head.len() + tail.len());
+    if brief.len() > room {
+        let mut end = room.saturating_sub(CUT.len());
+        while !brief.is_char_boundary(end) {
+            end -= 1;
+        }
+        brief.truncate(end);
+        brief.push_str(CUT);
+    }
+    format!("{head}{brief}{tail}")
 }
 
 /// What the session is told where its harness gives its subagents nothing.

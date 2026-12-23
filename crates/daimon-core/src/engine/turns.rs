@@ -48,7 +48,7 @@ impl Core {
         session: &SessionId,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
-            core.release_held(session, "its worker ended before the guide was looked at");
+            core.looks_end(session);
             core.worker_gone(session, true);
             Ok(())
         })
@@ -782,10 +782,7 @@ impl Core {
         }
         match result {
             TurnResult::Completed { parts, files } => {
-                if !self.reassess(&turn) {
-                    self.confirm_reports(&turn);
-                    self.answer(&turn, parts, files);
-                }
+                self.answer(&turn, parts, files);
                 for oid in &not_sent {
                     let waits = self.original(oid);
                     if waits.is_ok_and(|o| o.phase == Phase::Submitting) {
@@ -834,7 +831,6 @@ impl Core {
                 }
             }
             TurnResult::Interrupted { cause, parts } => {
-                self.give_held(&turn, &mut exposed);
                 if let Some(stopped) = &turn.stopped_early {
                     self.tell_deadline(&turn, &exposed, parts, stopped);
                 }
@@ -860,7 +856,6 @@ impl Core {
                 }
             }
             TurnResult::Uncertain => {
-                self.give_held(&turn, &mut exposed);
                 if past_deadline.is_some() {
                     self.deliver_last_draft(&turn, &exposed);
                 }
@@ -889,22 +884,6 @@ impl Core {
             let due = self.now.plus(self.config.interrupt_grace_ms);
             self.links.entry(turn.session).or_default().steers_due = Some(due);
         }
-    }
-
-    /// A turn that was to reassess a held result was cut: that result is
-    /// delivered after all, marked as it stood, and what it answers is no
-    /// longer the cut turn's.
-    fn give_held(&mut self, turn: &Turn, exposed: &mut Vec<OriginalId>) {
-        let Some((mut kept, parts, files)) = self.held_result(turn) else {
-            return;
-        };
-        kept.originals.clone_from(&turn.originals);
-        self.confirm_reports(&kept);
-        self.answer(&kept, &parts, &files);
-        exposed.retain(|o| {
-            self.original(o)
-                .is_ok_and(|o| matches!(o.phase, Phase::Submitting | Phase::Accepted))
-        });
     }
 
     fn has_open(&self, turn: &TurnId) -> bool {

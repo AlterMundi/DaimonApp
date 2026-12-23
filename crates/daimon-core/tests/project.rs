@@ -10,7 +10,7 @@ use daimon_core::contract::{
     AdapterEvent, ControllerOp, ControllerReply, ProjectContext, RecoveredTurn, Request, SteerAck,
     TurnInput,
 };
-use daimon_core::engine::{LOOK_MAX_MS, REASSESS_MAX};
+use daimon_core::engine::LOOK_MAX_MS;
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{
     ConsultScope, DeliveryKind, ReportState, ResultPart, Surface, TurnResult, Visibility,
@@ -272,10 +272,27 @@ fn an_arbiters_answer_with_no_project_says_that_none_was_named() {
     }
 }
 
-/// The guide changed while the work ran: the result goes back once for each
-/// change, and only what comes after that is delivered.
+/// So does one that has a project of its own: it judged by that one's guide,
+/// which nobody named.
 #[test]
-fn a_result_of_an_old_guide_goes_back_before_it_is_delivered() {
+fn an_arbiter_with_its_own_project_says_that_none_was_named() {
+    for (named, says) in [(None, true), (Some("alpha"), false)] {
+        let (mut s, _) = sim();
+        let (one, two) = two(&mut s);
+        works_for(&mut s, &two, "alpha");
+        ask(&mut s, &one, ConsultScope::Arbiter, named);
+        s.serve(&two, "it goes");
+        let (_, inputs, _) = start(&mut s, &one);
+        let text = &inputs[0].text;
+        assert!(text.contains("[Project alpha, guide at"), "{text}");
+        assert_eq!(text.contains("No project was named"), says, "{text}");
+    }
+}
+
+/// The guide changed while the work ran: the result is delivered once, as it
+/// is, and says so with the files. Who asked decides whether to ask again.
+#[test]
+fn a_result_of_an_old_guide_is_delivered_once_and_says_so() {
     let (mut s, source) = sim();
     let (one, two) = two(&mut s);
     ask(&mut s, &one, ConsultScope::Arbiter, Some("alpha"));
@@ -288,85 +305,228 @@ fn a_result_of_an_old_guide_goes_back_before_it_is_delivered() {
     };
     call(&mut s, &two, Some(&turn), done);
     s.complete(&two, &turn, "it goes, by the old guide");
-    assert!(s.take_prepare(&one).is_none(), "delivered");
-    let (turn, inputs, project) = start(&mut s, &two);
-    assert_eq!(
-        told(project).guide.as_deref(),
-        Some("guide of alpha number 1")
-    );
-    for said in ["held, not delivered", "docs/criteria/one.md", "judge it"] {
-        assert!(inputs[0].text.contains(said), "{said}: {}", inputs[0].text);
-    }
-    s.complete(&two, &turn, "it does not go, by the new one");
+    assert!(s.take_prepare(&two).is_none(), "nothing is worked on again");
     let (_, inputs, _) = start(&mut s, &one);
     let text = &inputs[0].text;
-    assert!(text.contains("by the new one"), "{text}");
-    assert!(!text.contains("by the old guide"), "{text}");
-    assert!(text.contains("alpha-1: current at its return"), "{text}");
-    // The report of the first round went with the result it belongs to.
+    for said in [
+        "by the old guide",
+        "guide at revision alpha-0: NOT CURRENT",
+        "alpha-1 (docs/criteria/one.md)",
+    ] {
+        assert!(text.contains(said), "{said}: {text}");
+    }
     let c = &s.obs().consultations[0];
     assert_eq!(c.commission.as_ref().unwrap().reports.len(), 1, "{c:?}");
     assert!(!format!("{:?}", c.state).contains("Open"), "{c:?}");
 }
 
-/// A guide that changes at each round does not hold a result for ever: it is
-/// delivered, marked not current.
+/// A person gets the answer once too, and one notice that it is not current.
 #[test]
-fn a_guide_that_never_rests_ends_in_a_marked_result() {
-    let (mut s, source) = sim();
-    let sid = s.conversation("c1", "x");
-    works_for(&mut s, &sid, "alpha");
-    s.say("c1", "work");
-    for round in 0..=REASSESS_MAX {
-        assert!(posts(&s, DeliveryKind::Answer).is_empty(), "round {round}");
-        let (turn, _, _) = start(&mut s, &sid);
-        source.change("alpha", &["NORTE.md"]);
-        s.complete(&sid, &turn, &format!("round {round}"));
-    }
-    assert!(s.take_prepare(&sid).is_none());
-    assert_eq!(posts(&s, DeliveryKind::Answer), ["round 2"]);
-    let notices = posts(&s, DeliveryKind::Notice).join("\n");
-    assert!(notices.contains("NOT CURRENT"), "{notices}");
-}
-
-/// A turn that reassesses and is cut loses nothing: the held result is
-/// delivered as it stood.
-#[test]
-fn a_held_result_survives_the_turn_that_reassesses_it() {
+fn a_person_is_told_that_an_answer_is_not_current() {
     let (mut s, source) = sim();
     let sid = s.conversation("c1", "x");
     works_for(&mut s, &sid, "alpha");
     s.say("c1", "work");
     let (turn, _, _) = start(&mut s, &sid);
     source.change("alpha", &["NORTE.md"]);
-    s.complete(&sid, &turn, "the first");
-    let (turn, _, _) = start(&mut s, &sid);
-    s.outcome(&sid, &turn, TurnResult::Uncertain);
-    assert_eq!(posts(&s, DeliveryKind::Answer), ["the first"]);
-    let notices = posts(&s, DeliveryKind::Notice).join("\n");
-    assert!(notices.contains("NOT CURRENT"), "{notices}");
+    s.complete(&sid, &turn, "done");
+    assert!(s.take_prepare(&sid).is_none());
+    assert_eq!(posts(&s, DeliveryKind::Answer), ["done"]);
+    let notices = posts(&s, DeliveryKind::Notice);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("NOT CURRENT"), "{notices:?}");
 }
 
-/// A compaction while a request was judged: the guide is given whole again
-/// before its result leaves, once.
+/// A turn over a compaction says it, and the next one has the guide again.
 #[test]
-fn a_ruling_made_over_a_compaction_is_checked_against_the_whole_guide() {
+fn a_ruling_made_over_a_compaction_says_so() {
     let (mut s, _) = sim();
     let (one, two) = two(&mut s);
     ask(&mut s, &one, ConsultScope::Arbiter, Some("alpha"));
-    let compact = |s: &mut Sim, turn: &TurnId| {
-        let turn = Some(turn.clone());
-        s.event(&two, AdapterEvent::Compacted { turn });
-    };
     let (turn, _, _) = start(&mut s, &two);
-    compact(&mut s, &turn);
+    let of = Some(turn.clone());
+    s.event(&two, AdapterEvent::Compacted { turn: of });
     s.complete(&two, &turn, "from a summary");
-    let (turn, inputs, project) = start(&mut s, &two);
+    let (turn, inputs, _) = start(&mut s, &one);
+    let text = &inputs[0].text;
+    assert!(text.contains("from a summary"), "{text}");
+    assert!(
+        text.contains("context was compacted while it worked"),
+        "{text}"
+    );
+    s.complete(&one, &turn, "thanks");
+    ask(&mut s, &one, ConsultScope::Arbiter, Some("alpha"));
+    let (_, _, project) = start(&mut s, &two);
     assert!(told(project).guide.is_some());
-    assert!(inputs[0].text.contains("compacted"), "{}", inputs[0].text);
-    s.complete(&two, &turn, "from the guide");
-    let (_, inputs, _) = start(&mut s, &one);
-    assert!(inputs[0].text.contains("from the guide"));
+}
+
+/// Every way an event that waits for a look is let go: the look, its time
+/// limit, a stop, the end of the worker. The result goes out with each, and
+/// what the worker said after it is not lost.
+#[test]
+fn whatever_waits_for_a_look_is_let_go() {
+    type Way = (&'static str, fn(&mut Sim, &SessionId), &'static str);
+    let ways: [Way; 4] = [
+        ("look", |s, _| s.look(), ""),
+        ("time", |s, _| s.advance(LOOK_MAX_MS + 1), "UNVERIFIED"),
+        (
+            "stop",
+            |s, _| {
+                let t = s.t();
+                s.core.stop(t, &c("c1"), &human()).unwrap();
+                s.drain();
+            },
+            "UNVERIFIED",
+        ),
+        ("exit", |s, sid| s.exit(sid), "UNVERIFIED"),
+    ];
+    for (way, let_go, says) in ways {
+        let (mut s, _) = sim();
+        let sid = s.conversation("c1", "x");
+        works_for(&mut s, &sid, "alpha");
+        s.say("c1", "work");
+        let (turn, _, _) = start(&mut s, &sid);
+        s.hold_looks = true;
+        s.complete(&sid, &turn, "done");
+        let path = "/kept/transcript".to_string();
+        s.event(&sid, AdapterEvent::Transcript { path });
+        assert!(posts(&s, DeliveryKind::Answer).is_empty(), "{way}");
+        let_go(&mut s, &sid);
+        assert_eq!(posts(&s, DeliveryKind::Answer), ["done"], "{way}");
+        let notices = posts(&s, DeliveryKind::Notice).join("\n");
+        assert!(notices.contains(says), "{way}: {notices}");
+        assert_eq!(notices.contains("UNVERIFIED"), !says.is_empty(), "{way}");
+        // Whatever was asked meanwhile, nothing comes twice.
+        s.hold_looks = false;
+        s.look();
+        s.advance(LOOK_MAX_MS + 1);
+        assert_eq!(posts(&s, DeliveryKind::Answer), ["done"], "{way}");
+    }
+}
+
+/// The worker ends while its request to continue waits for a look: that ends
+/// the wait, and the goal goes on in the next worker. The same request with
+/// a source that never answers is granted at the time limit.
+#[test]
+fn a_continuation_that_waits_for_a_look_ends_with_its_worker_or_its_time() {
+    for exits in [true, false] {
+        let (mut s, _) = sim();
+        let sid = s.conversation("c1", "x");
+        works_for(&mut s, &sid, "alpha");
+        s.say("c1", "work");
+        let (turn, _, _) = start(&mut s, &sid);
+        let objective = "finish".into();
+        call(
+            &mut s,
+            &sid,
+            Some(&turn),
+            ControllerOp::GoalSet { objective },
+        );
+        s.complete(&sid, &turn, "begun");
+        s.hold_looks = true;
+        let goal_revision = s.obs().goals[0].revision;
+        s.event(
+            &sid,
+            AdapterEvent::ContinuationRequest {
+                request: RequestId::new("r"),
+                goal_revision,
+            },
+        );
+        let answered = |s: &mut Sim| {
+            s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+                .is_some()
+        };
+        assert!(!answered(&mut s));
+        if exits {
+            s.exit(&sid);
+            assert!(!answered(&mut s), "nobody is left to answer");
+            s.hold_looks = false;
+            s.boot(&sid);
+            s.look();
+            s.advance(LOOK_MAX_MS + 1);
+            assert!(s.take_core_continuation(&sid).is_some());
+        } else {
+            s.advance(LOOK_MAX_MS + 1);
+            assert!(answered(&mut s));
+        }
+    }
+}
+
+/// A guide counts as given only when the session got it: work that came back
+/// about a project names its revision and gives nothing, and a turn that was
+/// lost before the harness took it gave nothing either.
+#[test]
+fn a_guide_is_given_only_when_the_session_got_it() {
+    let (mut s, source) = sim();
+    let (one, two) = two(&mut s);
+    works_for(&mut s, &one, "alpha");
+    s.say("c1", "work");
+    let (turn, _, project) = start(&mut s, &one);
+    assert!(told(project).guide.is_some());
+    s.complete(&one, &turn, "done");
+    works_for(&mut s, &one, "beta");
+    source.change("alpha", &["NORTE.md"]);
+    ask(&mut s, &one, ConsultScope::Arbiter, Some("alpha"));
+    s.serve(&two, "it goes");
+    let (turn, _, project) = start(&mut s, &one);
+    let project = told(project);
+    assert_eq!((project.id.as_str(), project.guide), ("alpha", None));
+    s.complete(&one, &turn, "thanks");
+    works_for(&mut s, &one, "alpha");
+    let again = |s: &mut Sim| {
+        s.say("c1", "work again");
+        let sent = s.sent.iter().find_map(|(of, r)| match r {
+            Request::Prepare { project, .. } if of == &one => project.clone(),
+            _ => None,
+        });
+        told(sent.map(|p| *p)).guide
+    };
+    let whole = Some("guide of alpha number 1".to_string());
+    assert_eq!(again(&mut s), whole);
+    // That turn is lost before the harness took anything of it.
+    let (turn, _) = s.take_prepare(&one).unwrap();
+    let of = turn.clone();
+    s.event(&one, AdapterEvent::Prepared { turn: of });
+    s.outcome(&one, &turn, TurnResult::Uncertain);
+    s.exit(&one);
+    s.boot(&one);
+    assert_eq!(again(&mut s), whole);
+}
+
+/// A message enters a running turn only for the same project: neither after
+/// the conversation's changed nor into a turn that has none.
+#[test]
+fn a_steer_never_crosses_projects() {
+    for (before, after, joins) in [
+        (Some("alpha"), Some("beta"), false),
+        (Some("alpha"), None, false),
+        (None, Some("alpha"), false),
+        (Some("alpha"), Some("alpha"), true),
+        (None, None, true),
+    ] {
+        let (mut s, _) = sim();
+        let sid = s.conversation("c1", "x");
+        let set = |s: &mut Sim, project: Option<&str>| {
+            let op = ControllerOp::Project {
+                set: project.map(Into::into),
+                clear: project.is_none(),
+            };
+            call(s, &sid, None, op);
+        };
+        set(&mut s, before);
+        s.say("c1", "work");
+        let (turn, _, _) = start(&mut s, &sid);
+        set(&mut s, after);
+        s.say("c1", "and this");
+        let steered = s.take_request(&sid, |r| matches!(r, Request::Steer { .. }));
+        assert_eq!(steered.is_some(), joins, "{before:?} to {after:?}");
+        if !joins {
+            s.complete(&sid, &turn, "done");
+            let (_, inputs, project) = start(&mut s, &sid);
+            assert!(inputs[0].text.contains("and this"));
+            assert_eq!(project.map(|p| p.id).as_deref(), after);
+        }
+    }
 }
 
 /// A guide nobody can check never reads as aligned, and holds nothing.
@@ -419,7 +579,7 @@ fn a_stop_does_not_lose_a_result_that_waits_for_a_look() {
 }
 
 /// The process ends while a turn works and the guide changes meanwhile: what
-/// the turn finished is compared when it is recovered, and goes back once.
+/// the turn finished is compared when it is recovered, and delivered so.
 #[test]
 fn a_guide_that_changed_over_a_restart_is_seen_at_the_recovery() {
     let dir = std::env::temp_dir().join(format!("core-project-{}", std::process::id()));
@@ -453,15 +613,16 @@ fn a_guide_that_changed_over_a_restart_is_seen_at_the_recovery() {
             given: None,
         }],
     );
-    assert!(posts(&s, DeliveryKind::Answer).is_empty());
-    let (turn, inputs, project) = start(&mut s, &sid);
+    assert_eq!(posts(&s, DeliveryKind::Answer), ["before the restart"]);
+    let notices = posts(&s, DeliveryKind::Notice).join("\n");
+    assert!(notices.contains("NOT CURRENT"), "{notices}");
+    assert!(s.take_prepare(&sid).is_none());
+    s.say("c1", "go on");
+    let (_, _, project) = start(&mut s, &sid);
     assert_eq!(
         told(project).guide.as_deref(),
         Some("guide of alpha number 1")
     );
-    assert!(inputs[0].text.contains("NORTE.md"), "{}", inputs[0].text);
-    s.complete(&sid, &turn, "after it");
-    assert_eq!(posts(&s, DeliveryKind::Answer), ["after it"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

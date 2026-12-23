@@ -9,15 +9,16 @@ P1. a request about a project reaches Claude with the guide the project
     revision and that it is current.
 P2. the same, asked of Codex.
 P3. the guide changes while a turn runs, and again while the process is down
-    in the middle of one: each time the result goes back once with the new
-    guide and only the reassessed answer is delivered. Claude and Codex.
+    in the middle of one: each answer is delivered once and told as not
+    current, and the next turn has the new guide. Claude and Codex.
 P4. a commit that touches nothing of the guide, a file nobody links, a
-    hostile settings file and a symbolic link: the result is not given back,
-    and nothing of them is run or read.
+    hostile settings file and a symbolic link: the result is current, and
+    nothing of them is run or read.
 P5. a request that names a project nobody lists is answered at once with the
     known ones.
-P6. a compaction in the middle of a request: the whole guide is given again
-    before the answer leaves.
+P6. a compaction in the middle of a request: the answer says so, and the next
+    request has the whole guide again.
+P7. with no list of projects, a request that begins `[project: X]` is text.
 
 usage: project_checks.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and the adapters are taken from beside them)
@@ -81,22 +82,22 @@ class Project:
         return self.git('rev-parse', 'HEAD')
 
 
-def served_by(route, project):
+def served_by(route, project, listed=True):
     """A production entry with a route's real adapter over its fixture."""
     return type('Served', (Node,), {
         'harness': route, 'adapter': routes.entry_adapter(BIN.resolve(), route),
-        'more': {'projects_registry': str(project.list)}})
+        'more': {'projects_registry': str(project.list)} if listed else {}})
 
 
 @contextlib.contextmanager
-def entries(*served):
+def entries(*served, listed=True):
     """The project, and an entry per (name, route)."""
     tmp = tempfile.TemporaryDirectory(prefix='core-project-')
     root, bot, nodes = pathlib.Path(tmp.name), FakeBot(), []
     try:
         project = Project(root / 'project')
         for n, (name, route) in enumerate(served):
-            nodes.append(served_by(route, project)(root / name.lower(), bot, root / 'flag.sqlite', 8 + n, name))
+            nodes.append(served_by(route, project, listed)(root / name.lower(), bot, root / 'flag.sqlite', 8 + n, name))
         yield project, *nodes
     finally:
         for n in nodes:
@@ -153,8 +154,10 @@ def asks(route, asker):
 
 
 def works_for(node):
+    before = len(given(node))
     node.say('Work on it [fixture:works_for=The Net,reply=set]')
-    wait('the project set', lambda: any(t.startswith('set') for t in given(node)))
+    wait('the project set', lambda: len(given(node)) > before and not running(node))
+    assert given(node)[-1].startswith('set'), given(node)
 
 
 def changes(route):
@@ -163,23 +166,30 @@ def changes(route):
         node.say('Judge [fixture:slow=2500,reply=judged]')
         wait('the turn', lambda: running(node) and any(CRITERION in p for p in prompts(node)))
         project.write({'docs/criteria/one.md': 'Judge the second way.\n'})
-        wait('the reassessed answer', lambda: 'judged' in given(node), 40)
-        with_second = [p for p in prompts(node) if 'Judge the second way.' in p]
-        assert len(with_second) == 1 and 'held, not delivered' in with_second[0], with_second
-        assert 'docs/criteria/one.md' in with_second[0], with_second
-        assert given(node).count('judged') == 1 and not given(node, 'notice'), node.observe()['deliveries']
+        wait('the answer', lambda: 'judged' in given(node), 40)
+        [told] = wait('the notice', lambda: given(node, 'notice'))
+        assert 'NOT CURRENT' in told and 'docs/criteria/one.md' in told, told
+        assert not any('Judge the second way.' in p for p in prompts(node)), prompts(node)
         # The process ends in the middle of a turn, and the guide moves.
         node.say('Again [fixture:slow=2500,reply=again]')
         wait('the second turn', lambda: running(node) and any('Again' in p for p in prompts(node)))
+        [second] = [p for p in prompts(node) if 'Judge the second way.' in p]
+        assert 'docs/criteria/one.md' in second, second
         time.sleep(0.5)
         node.entry.kill()
         node.entry.wait(10)
         head = project.write({'docs/criteria/one.md': 'Judge the third way.\n'})
         node.start()
         wait('the answer after the restart', lambda: 'again' in given(node), 60)
-        third = [p for p in prompts(node) if 'Judge the third way.' in p]
-        assert third and head in third[0], prompts(node)
-        assert given(node).count('again') == 1, given(node)
+        wait('its notice', lambda: len(given(node, 'notice')) == 2)
+        node.say('Once more [fixture:reply=third]')
+        wait('the third answer', lambda: 'third' in given(node), 40)
+        [third] = [p for p in prompts(node) if 'Judge the third way.' in p]
+        assert head in third and 'Once more' in third, third
+        for once in ('judged', 'again', 'third'):
+            assert given(node).count(once) == 1, given(node)
+        for asked_once in ('Judge [fixture', 'Again [fixture'):
+            assert sum(asked_once in p for p in prompts(node)) == 1, prompts(node)
         last = [t for t in node.observe()['turns'] if t.get('project')][-1]
         assert last['project']['revision'] == head and last['project']['at_return']['state'] == 'current', last
 
@@ -199,38 +209,54 @@ def unrelated():
                        '.claude/settings.json': '{}'})
         wait('the answer', lambda: 'judged' in given(node), 40)
         seen = '\n'.join(prompts(node))
-        assert seen.count('Judge [fixture') == 1 and 'held, not delivered' not in seen, seen
+        assert seen.count('Judge [fixture') == 1, seen
         assert 'docs/criteria/two.md, which is a symbolic link' in seen, seen
         for text in ('Nobody links this.', 'SessionStart', 'SystemExit'):
             assert text not in seen, (text, seen)
         assert not ran.exists() and not given(node, 'notice')
 
 
+def request(node, text):
+    """A session request, as the old engine writes one before it hands it over."""
+    flag, asker = node.flag_path, f'{CHAT}:7'
+    flag_cli(flag, 'assign', asker, 'new')
+    body = {'text': text, 'parent': None, 'report_to_topic': False}
+    author = {'kind': 'session_request', 'from': asker, 'direct': True, 'consultation': 'x1'}
+    with contextlib.closing(sqlite3.connect(flag, timeout=10)) as db, db:
+        db.execute('INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, epoch, content)'
+                   " VALUES('q1', ?, ?, 'i1', ?, 'open', 1, '', ?)",
+                   (asker, node.key, json.dumps(author), json.dumps(body)))
+    [(event, answer)] = wait('the answer', lambda: rows(
+        flag, "SELECT event_id, body FROM obligation_events WHERE obligation = 'q1' AND kind IN ('completed', 'final_unconfirmed')"), 40)
+    return json.loads(answer)['text']
+
+
 def unknown():
     with entries(('Alpha', 'codex')) as (_, node):
-        # As the old engine writes a request before it hands it over.
-        flag, asker = node.flag_path, f'{CHAT}:7'
-        flag_cli(flag, 'assign', asker, 'new')
-        body = {'text': '[project: beta-net]\nJudge it.', 'parent': None, 'report_to_topic': False}
-        author = {'kind': 'session_request', 'from': asker, 'direct': True, 'consultation': 'x1'}
-        with contextlib.closing(sqlite3.connect(flag, timeout=10)) as db, db:
-            db.execute('INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, epoch, content)'
-                       " VALUES('q1', ?, ?, 'i1', ?, 'open', 1, '', ?)",
-                       (asker, node.key, json.dumps(author), json.dumps(body)))
-        [(event, answer)] = wait('the answer', lambda: rows(
-            flag, "SELECT event_id, body FROM obligation_events WHERE obligation = 'q1'"))
-        text = json.loads(answer)['text']
-        assert 'alpha-net' in text and 'Not worked on' in text, (event, text)
+        text = request(node, '[project: beta-net]\nJudge it.')
+        assert 'alpha-net' in text and 'Not worked on' in text, text
         assert not asked(node) and not prompts(node)
+
+
+def no_list():
+    with entries(('Alpha', 'codex'), listed=False) as (_, node):
+        text = request(node, '[project: beta-net]\nJudge it. [fixture:reply=judged]')
+        assert 'judged' in text and '[Project' not in text and 'No project' not in text, text
+        [prompt] = prompts(node)
+        assert '[project: beta-net]' in prompt and 'current context]' not in prompt, prompt
 
 
 def compacted():
     with entries(('Alpha', 'codex'), ('Beta', 'claude-agent-sdk')) as (project, alpha, beta):
-        alpha.say('Ask [fixture:consult=Beta,about=alpha-net,consulted_do=compact+reply=It goes]')
+        ask = 'Ask [fixture:consult=Beta,about=alpha-net,consulted_do=%sreply=%s]'
+        alpha.say(ask % ('compact+', 'It goes'))
         [back] = wait('the answer at Alpha', lambda: answers(alpha, 'Beta') or answers(alpha, beta.key), 40)
-        assert 'It goes' in back['text'], back
-        whole = [p for p in prompts(beta) if CRITERION in p]
-        assert len(whole) == 2 and 'compacted your context' in whole[1], whole
+        assert 'It goes' in back['text'] and 'compacted while it worked' in back['text'], back
+        assert len([p for p in prompts(beta) if CRITERION in p]) == 1
+        alpha.say(ask % ('', 'Still'))
+        wait('the second answer', lambda: any(
+            'Still' in a['text'] for a in answers(alpha, 'Beta') or answers(alpha, beta.key)), 40)
+        assert len([p for p in prompts(beta) if CRITERION in p]) == 2, prompts(beta)
 
 
 if __name__ == '__main__':
@@ -240,4 +266,5 @@ if __name__ == '__main__':
           lambda: [changes(r) for r in ('claude-agent-sdk', 'codex')]),
          ('P4 what is not the guide changes nothing', unrelated),
          ('P5 a request about a project nobody lists is answered with the known ones', unknown),
-         ('P6 a compaction in the middle of a request gives the whole guide again', compacted)])
+         ('P6 a compaction in the middle of a request is told and the guide given again', compacted),
+         ('P7 without a list of projects the first line is text', no_list)])

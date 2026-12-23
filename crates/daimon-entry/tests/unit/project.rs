@@ -181,6 +181,54 @@ fn a_compared_path_is_compared_and_not_given() {
     assert!(!guide(&look).text.contains("fn main"));
 }
 
+/// What is not read whole is never told as unchanged: a directory beyond its
+/// bound is compared by its own tree, and links beyond theirs leave the
+/// comparison open.
+#[test]
+fn an_incomplete_comparison_never_says_unchanged() {
+    let host = Host::new("partial");
+    for n in 0..=DIRECTORY_FILES {
+        host.write(&format!("docs/many/{n:04}.md"), "one\n");
+    }
+    host.write(
+        "NORTE.md",
+        &format!("{MAP_TEXT}\nAnd [many](docs/many/).\n"),
+    );
+    let first = host.commit();
+    let since = [first.clone()];
+    let source = host.source();
+    let look = source.look("alpha", &since);
+    assert!(
+        guide(&look)
+            .gaps
+            .iter()
+            .any(|g| g.contains("docs/many/ has 1 files beyond")),
+        "{look:?}"
+    );
+    host.write(&format!("docs/many/{DIRECTORY_FILES:04}.md"), "two\n");
+    host.commit();
+    let look = source.look("alpha", &since);
+    assert_eq!(guide(&look).changed[&first], ["docs/many/"]);
+
+    let mut map = MAP_TEXT.to_string();
+    for n in 0..=LINKS {
+        host.write(&format!("docs/linked/{n}.md"), "one\n");
+        let _ = writeln!(map, "[{n}](docs/linked/{n}.md)");
+    }
+    host.write("NORTE.md", &map);
+    let second = host.commit();
+    host.write(&format!("docs/linked/{LINKS}.md"), "two\n");
+    host.commit();
+    let look = source.look("alpha", std::slice::from_ref(&second));
+    assert!(!guide(&look).changed.contains_key(&second), "{look:?}");
+    assert!(guide(&look).gaps.iter().any(|g| g.contains("links")));
+    // What did change among those that are read is still told.
+    host.write("docs/criteria/one.md", "Judge by that.\n");
+    host.commit();
+    let look = source.look("alpha", std::slice::from_ref(&second));
+    assert_eq!(guide(&look).changed[&second], ["docs/criteria/one.md"]);
+}
+
 /// A repository cannot make the reader load, run or follow anything.
 #[test]
 fn nothing_of_the_project_is_run_loaded_or_followed() {

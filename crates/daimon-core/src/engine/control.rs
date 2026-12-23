@@ -2248,7 +2248,6 @@ impl Core {
             envelope: None,
             commission: None,
             project: project.clone(),
-            reassess: None,
         };
         if inside {
             self.put_original(queued);
@@ -2885,7 +2884,6 @@ impl Core {
             envelope: None,
             commission: None,
             project: None,
-            reassess: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: id,

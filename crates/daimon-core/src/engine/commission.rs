@@ -479,7 +479,6 @@ impl Core {
         o.dedup = Some(format!("{REMINDER}{id}:{n}"));
         o.envelope = None;
         o.commission = None;
-        o.reassess = None;
         self.emit(EventKind::OriginalReceived {
             original: o.id.clone(),
             conversation: o.conversation.clone(),
@@ -663,7 +662,6 @@ impl Core {
             envelope: None,
             commission: None,
             project: c.project.clone(),
-            reassess: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: rid.clone(),
@@ -1169,11 +1167,6 @@ impl Core {
         said(reports, &turn.id, &texts, &[&request.0, &cid.0], &cid.0)
     }
 
-    /// Whether an original is a request another conversation here made.
-    pub(crate) fn is_asked(&self, o: &Original) -> bool {
-        self.requested(o).is_some()
-    }
-
     /// The revision a consultation's result was worked at.
     pub(crate) fn worked_at(&mut self, cid: &ConsultationId, turn: &Turn) {
         let Some(p) = &turn.project else { return };
@@ -1183,68 +1176,6 @@ impl Core {
         {
             m.revision.clone_from(&p.revision);
             self.put_consultation(c);
-        }
-    }
-
-    /// The reports a turn made on the commission of an original, taken off
-    /// it while its result is held (#1914): they go with the result.
-    pub(crate) fn take_reports(&mut self, o: &mut Original, turn: &TurnId) -> Vec<Report> {
-        let taken = |m: &mut Commission| {
-            let (of, rest) = std::mem::take(&mut m.reports)
-                .into_iter()
-                .partition(|r: &Report| r.turn.as_ref() == Some(turn));
-            m.reports = rest;
-            of
-        };
-        let mut out: Vec<Report> = o.commission.as_mut().map(taken).unwrap_or_default();
-        if let Some(mut c) = self
-            .requested(o)
-            .and_then(|c| self.state.consultations.get(&c).cloned())
-            && let Some(m) = c.commission.as_mut()
-        {
-            out.extend(taken(m));
-            self.put_consultation(c);
-        }
-        out
-    }
-
-    /// A turn that confirmed a held result and reported nothing itself
-    /// reports what the first one did.
-    pub(crate) fn confirm_reports(&mut self, turn: &Turn) {
-        for oid in &turn.originals {
-            let Some(mut o) = self.state.originals.get(oid).cloned() else {
-                continue;
-            };
-            let kept = o.reassess.as_mut().map(|r| std::mem::take(&mut r.reports));
-            let Some(kept) = kept.filter(|r| !r.is_empty()) else {
-                continue;
-            };
-            let again: Vec<Report> = kept
-                .into_iter()
-                .map(|r| Report {
-                    turn: Some(turn.id.clone()),
-                    ..r
-                })
-                .collect();
-            let said = |m: &Commission| m.reports.iter().any(|r| r.turn.as_ref() == Some(&turn.id));
-            if let Some(mut c) = self
-                .requested(&o)
-                .and_then(|c| self.state.consultations.get(&c).cloned())
-            {
-                let mut m = c.commission.take().unwrap_or_default();
-                if !said(&m) {
-                    m.reports.extend(again);
-                }
-                c.commission = Some(m);
-                self.put_consultation(c);
-            } else if outside_request(&o).is_some() {
-                let mut m = o.commission.take().unwrap_or_default();
-                if !said(&m) {
-                    m.reports.extend(again);
-                }
-                o.commission = Some(m);
-            }
-            self.put_original(o);
         }
     }
 
