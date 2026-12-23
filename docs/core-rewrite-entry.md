@@ -667,6 +667,9 @@ episodes are:
   work) of the current session within an hour of the newest, itself no
   older than an hour, with no completed turn after them. Stops and holds
   are neutral. Only a turn that completes after the newest failure ends it.
+- `session_start`: the session did not open three times in a row. Its turns
+  never begin, so no failed turn tells it. Only a worker that opens the
+  session ends it, also across restarts of the entry.
 - `identity`: the session fenced as `IdentityRefused`, a standing identity
   file that is not valid (the last valid revision is served), or no valid
   revision at all. In the last case the entry still refuses to start; the

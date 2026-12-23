@@ -35,17 +35,22 @@ A9. (#1848 r3) an incident keeps its general: opened and told to one, the
     entry restarts with another general configured; the resolution goes to
     the first one, the new general gets nothing of it, and the next incident
     goes to the new general.
+A10. a session that does not open (its adapter does not start), with
+    messages waiting: one incident and the general told once, also across a
+    restart of the entry while it lasts; the first worker that opens it
+    resolves both, and the messages are answered.
 
 usage: j_entry_alerts.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
 """
 import json
+import pathlib
 import subprocess
 import sys
 import time
 
 from harness import run
-from j_files import BIN, CHAT, KEY, Rig, wait
+from j_files import ADAPTER, BIN, CHAT, KEY, Rig, breakable, wait
 
 GENERAL = f'{CHAT}:7'
 
@@ -316,6 +321,32 @@ def destination_kept():
         assert len(journal(x, GENERAL)) == 2, journal(x, GENERAL)
 
 
+def session_does_not_open():
+    with Rig(alerts=alerts_config(), adapter=breakable, core={'retry_backoff_ms': 400}) as x:
+        x.flag('assign', GENERAL, 'old')
+        x.say('Hello')
+        wait('the answer', lambda: x.texts('said "Hello"'))
+        (x.root / 'broken').touch()
+        subprocess.run(['pkill', '-f', f'{pathlib.Path(ADAPTER).name} .*{x.root}'], check=True)
+        x.say('Anybody?')
+        [opened] = wait('the incident', lambda: published(x), 30)
+        assert (opened['phase'], opened['processing_state'], opened['problem_code']) == (
+            'session_start', 'open', 'dispatch_unresolved'), opened
+        [told] = wait('the general is told', lambda: journal(x, GENERAL), 30)
+        assert 'does not open' in told['payload']['text'] and '· open]' in told['payload']['text'], told
+        x.restart()
+        time.sleep(12)
+        assert len(published(x)) == 1 and len(journal(x, GENERAL)) == 1, published(x)
+        (x.root / 'broken').unlink()
+        wait('the message that waited is answered', lambda: x.texts('Anybody?'), 30)
+        wait('resolved', lambda: len(published(x)) == 2, 30)
+        resolved = published(x)[1]
+        assert (resolved['incident_id'], resolved['revision'], resolved['processing_state']) == (
+            opened['incident_id'], 2, 'resolved'), resolved
+        ended = wait('the general hears it ended', lambda: journal(x, GENERAL)[1:], 30)
+        assert '· resolved]' in ended[0]['payload']['text'] and len(ended) == 1, ended
+
+
 if __name__ == '__main__':
     run([('A1 a failure streak opens and resolves one incident; the general is told each stage', streak),
          ('A2 a refused open is offered again unchanged; no resolution before it; restarts open nothing', refused_then_accepted),
@@ -325,4 +356,5 @@ if __name__ == '__main__':
          ('A6 a crash after an acceptance replays the same content, one incident', crash_after_acceptance),
          ('A7 a start refused for the identity opens its incident first, and tells the general', identity_refusal),
          ('A8 a duplicate blocked by the writer lock leaves the producer alone', blocked_duplicate),
-         ('A9 an incident keeps its general across a configuration change', destination_kept)])
+         ('A9 an incident keeps its general across a configuration change', destination_kept),
+         ('A10 a session that does not open is one incident, told to the general, until one opens', session_does_not_open)])

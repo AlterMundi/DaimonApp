@@ -32,7 +32,7 @@ import time
 
 from harness import WAIT_SCALE, run
 from j_direct import pair
-from j_files import ADAPTER, Rig, wait
+from j_files import ADAPTER, Rig, breakable, wait
 from j_files_in import In, kept_bytes
 
 # How long a topic may stay unserved once its entry is gone: the next one
@@ -193,14 +193,6 @@ def recorded():
         assert (renewed['by'], renewed['reason']) == ({'kind': 'human', 'id': '100'}, 'a clean start'), renewed
         [goal] = x.observe()['goals']
         assert goal['updated_by'] is not None, goal
-
-
-def breakable(root):
-    """The adapter, which does not start while `broken` exists."""
-    path = root / 'adapter.sh'
-    path.write_text(f'#!/bin/sh\n[ -e {root}/broken ] && exit 1\nexec {pathlib.Path(ADAPTER).resolve()} "$@"\n')
-    path.chmod(0o700)
-    return {'program': str(path), 'profile': 'journey', 'args': []}
 
 
 def told_once():
