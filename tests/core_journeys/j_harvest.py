@@ -10,140 +10,58 @@ silence.
 H1. a person's exchanges with the conversation, then silence: the sleep asks
     that conversation once, in the session that had them; its answer is
     written in the daimon's memory, attributed to its body, and recalled from
-    there. The person is shown none of it.
-H2. the same sleep again, and the next one with nothing new, asks nothing and
-    writes nothing twice; what is said later is asked about in its turn.
+    there. The person is shown none of it. Another being's conversation, which
+    had exchanges too, is neither asked nor written.
+H2. the same silence starts no other sleep, and writing the answer again writes
+    nothing twice; what is said later is asked about in its turn.
+H3. the memory is locked while the answer is written: DMK says that it stays
+    pending, nothing is written by halves, and the next time writes it once.
+A conversation that moved with its history is in j_harvest_move.py.
 
 usage: j_harvest.py <daimon-test-entry> <daimon-reference-adapter> <daimon-memory-kit checkout>
 (daimon-entry and daimon-engine-flag are taken from beside the first)
 """
-import datetime as dt
 import json
-import os
 import pathlib
 import sqlite3
-import subprocess
 import sys
 
+from dmk_sleep import BEING, QUESTION, DmkSleep
 from harness import run
 from j_files import BIN, KEY, Rig, wait
 
 DMK = pathlib.Path(sys.argv[3] if len(sys.argv) > 3 else 'daimon-memory-kit').resolve() / 'scripts'
-BEING, BEING_REF = 'test-being', 'dm:being:v1:' + 'A' * 43
-QUESTION = 'sleep harvest, low priority'
 
 
-class Sleep(Rig):
+class Sleep(DmkSleep, Rig):
     """The production entry, and beside it the daimon's memory and its sleep."""
+
+    def __init__(self, others=()):
+        super().__init__()
+        self.others = [(o.root / 'entry.json', o.key) for o in others]
 
     def __enter__(self):
         super().__enter__()
-        self.at = dt.datetime.now(dt.timezone.utc)
-        self.pool = self.root / 'memory' / 'pool.sqlite'
-        self.pool.parent.mkdir()
-        self.outbox = self.root / 'outbox'
-        env = {k: v for k, v in os.environ.items() if not k.startswith(('HMK_', 'HERMES_', 'AGENT_MEMORY'))}
-        self.env = {**env, 'PATH': f'{self.root}/bin:{env["PATH"]}'}
-        self.dmk('memoryctl.py', 'init', HMK_DB_PATH=str(self.pool), HMK_AGENT_MEMORY_BASE=str(self.pool.parent))
-        (self.root / 'bin').mkdir(exist_ok=True)
-        # The watcher starts the sleep with the service manager: the journey runs it itself.
-        manager = self.root / 'bin' / 'systemctl'
-        manager.write_text(f'#!/bin/sh\necho "$@" >> {self.root}/started\n')
-        manager.chmod(0o755)
         gateway = self.root / 'gateway.sqlite'
         with sqlite3.connect(gateway) as db:  # the old engine's store: no message there
             db.executescript('CREATE TABLE incoming_updates(update_id INTEGER, updated_at TEXT, status TEXT, payload_json TEXT);'
                              'CREATE TABLE original_ingress_order(channel TEXT, event_id TEXT, captured_at TEXT);'
                              'CREATE TABLE turns(status TEXT, from_user_id INTEGER);')
-        self.write('binding.json', {
-            'schema': 'hmk.deep-recall.binding/v1', 'being_ref': BEING_REF, 'body_ref': 'body:testhost:reader',
-            'pools': [{'name': 'main', 'database': str(self.pool)}]})
-        self.write('labels.json', {'schema': 'dm.labels.registry/v1', 'beings': {BEING_REF: BEING}, 'overrides': {}})
-        self.profile = self.write('profile.json', {
-            'schema': 'dmk.session-harvest-profile/v1', 'being': BEING, 'mode': 'live',
-            'state_dir': str(self.root / 'harvest'),
-            'inventory': [{'kind': 'core-entries', 'owner': BEING, 'entries': [
-                {'entry': str(self.root / 'entry.json'), 'name': 'topic', 'conversation': KEY}]}],
-            'budget': {'max_sessions_per_night': 1, 'min_completed_turns': 2, 'initial_lookback_days': 2},
-            'routing': {'dmk': {'memoryctl': str(DMK / 'memoryctl.py'), 'binding': str(self.root / 'binding.json'),
-                                'labels': str(self.root / 'labels.json'), 'pool': 'main'}}})
-        self.sueno = self.write('sueno.json', {
-            'runtime': str(DMK), 'profile': str(self.profile), 'gateway_db': str(gateway),
-            'flag_store': str(self.root / 'flag.sqlite'), 'flag_cli': str(BIN / 'daimon-engine-flag'),
-            'outbox': str(self.outbox),
-            'watch': {'human_id': 100, 'silence_hours': 2.5, 'state_dir': str(self.root / 'watch'),
-                      'entries': [str(self.root / 'entry.json')]}})
+        self.prepare(DMK, BIN / 'daimon-engine-flag', KEY, gateway, wait, self.others)
         return self
-
-    def write(self, name, value):
-        path = self.root / name
-        path.write_text(json.dumps(value))
-        path.chmod(0o600)
-        return path
-
-    def dmk(self, script, *args, ok=(0,), **env):
-        """One of DMK's own commands, at this sleep's hour: its last line."""
-        done = subprocess.run([sys.executable, '-B', str(DMK / script), *map(str, args)], capture_output=True, text=True,
-                              timeout=60, env={**self.env, 'SUENO_NOW': self.at.isoformat(), **env})
-        assert done.returncode in ok, f'{script} {args}: {done.returncode} {done.stdout[-600:]} {done.stderr[-600:]}'
-        lines = done.stdout.splitlines()
-        return json.loads(lines[-1]) if lines and lines[-1].startswith('{') else {}
-
-    def later(self, hours):
-        self.at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours)
-
-    def native(self):
-        """What the harness itself received, in the session that had it."""
-        [record] = self.root.glob('entry/**/native-*.json')
-        return record, json.loads(record.read_text())
-
-    def remembers(self, *items):
-        """What the model answers when it is asked."""
-        record, _ = self.native()
-        answer = {'items': [{'kind': 'lesson', 'destination': 'dmk', 'text': text, 'title': title,
-                             'why_durable': 'it holds in any project'} for title, text in items],
-                  'project_updates': 'nothing to update'}
-        (record.parent / 'answers.json').write_text(json.dumps(
-            {QUESTION: f'This is what stays. <harvest>{json.dumps(answer)}</harvest>'}))
 
     def exchange(self, *texts):
         for text in texts:
             self.say(text)
             wait(f'the answer to {text!r}', lambda text=text: self.texts(text))
 
-    def asked(self):
-        """The questions the harness was given."""
-        return [r for r in self.native()[1]['history'] if QUESTION in r['text']]
-
-    def sleep(self):
-        """The silence is seen, and the sleep it starts does its part."""
-        return self.dmk('sueno_watch.py', 'check', '--config', self.sueno), \
-            self.dmk('harvest_sueno.py', 'night', '--config', self.sueno)
-
-    def keep(self, request):
-        """What the owner runs in the morning: the answer is read, then written."""
-        got = wait('the answer', lambda: (lambda r: r if r['state'] != 'pending' else None)(
-            self.dmk('session_harvest.py', 'collect', '--profile', self.profile, '--request-id', request, ok=(0, 4))))
-        written = self.dmk('session_harvest.py', 'consolidate', '--profile', self.profile, '--apply',
-                           '--sueno-config', self.sueno)
-        return got, written
-
-    def recalled(self, query):
-        """What the daimon's own recall finds."""
-        code = ('import json, sys; sys.path.insert(0, sys.argv[1]); import hmk_mcp; '
-                'print(json.dumps(hmk_mcp.recall(hmk_mcp.load_binding(sys.argv[2]), action="search", query=sys.argv[3])))')
-        done = subprocess.run([sys.executable, '-B', '-c', code, str(DMK), str(self.root / 'binding.json'), query],
-                              capture_output=True, text=True, timeout=60, env=self.env)
-        assert done.returncode == 0, done.stderr[-800:]
-        return done.stdout
-
-    def records(self):
-        with sqlite3.connect(f'{self.pool.as_uri()}?mode=ro', uri=True) as db:
-            return db.execute('SELECT count(*) FROM chapters').fetchone()[0]
-
 
 def reaches_memory():
-    with Sleep() as x:
+    # Listed by mistake, another being's; with more to tell, it would be asked first.
+    with Rig(thread=9, being='other-being') as other, Sleep([other]) as x:
+        for text in ('The other one crossed by boat', 'And came back by night', 'Then the river rose'):
+            other.say(text)
+            wait(f'the answer to {text!r}', lambda text=text: other.texts(text))
         x.exchange('The bridge held because two people checked each knot', 'Then we crossed with the children')
         x.remembers(('Two people for each knot', 'A rope bridge is trusted when two people have checked each knot.'))
         x.later(3)
@@ -158,9 +76,12 @@ def reaches_memory():
         got, written = x.keep(request)
         assert (got['state'], got['items'], got['source_instance']) == ('answered', 1, f'{BEING}.reference@testhost'), got
         assert written.get('performed') is True and written['destination'] == 'dmk', written
-        assert x.records() == 1
+        [(text, body)] = x.records()
+        assert 'two people have checked each knot' in text and body == f'{BEING}.reference@testhost', (text, body)
         found = x.recalled('rope bridge knot')
         assert 'Two people for each knot' in found, found[:800]
+        history = [r['text'] for p in other.root.glob('entry/**/native-*.json') for r in json.loads(p.read_text())['history']]
+        assert len(history) == 3 and not any(QUESTION in t for t in history), history
         assert not x.texts('harvest') and not x.texts('This is what stays'), 'the person was shown the harvest'
 
 
@@ -175,7 +96,7 @@ def once():
         # The wake is over: the same silence starts no other.
         assert x.sleep()[1]['state'] == 'no-wake'
         again = x.dmk('session_harvest.py', 'consolidate', '--profile', x.profile, '--apply', '--sueno-config', x.sueno)
-        assert again == {} and x.records() == 1 and len(x.asked()) == 1
+        assert again == {} and len(x.records()) == 1 and len(x.asked()) == 1
         # Life goes on, and only what is new is asked about.
         x.exchange('Today the tree has its first leaves', 'And the children named it')
         x.remembers(('The tree has a name', 'The children gave the tree a name when it had its first leaves.'))
@@ -184,10 +105,29 @@ def once():
         _, night = x.sleep()
         assert night['state'] == 'done' and len(night['requests']) == 1 and night['requests'] != [request], night
         x.keep(night['requests'][0])
-        assert x.records() == 2 and len(x.asked()) == 2
+        assert len(x.records()) == 2 and len(x.asked()) == 2
         assert 'The tree has a name' in x.recalled('children tree name leaves')
+
+
+def locked():
+    with Sleep() as x:
+        x.exchange('The well ran dry in August', 'We dug two metres more')
+        x.remembers(('The well in August', 'The well runs dry in August unless it is two metres deeper.'))
+        x.later(3)
+        [request] = x.sleep()[1]['requests']
+        other = sqlite3.connect(x.pool, isolation_level=None)
+        other.execute('BEGIN IMMEDIATE')
+        try:
+            x.keep(request)
+            [note] = [line for line in x.said.splitlines() if 'stays pending' in line]
+            assert 'locked' in note and x.records() == [], (note, x.records())
+        finally:
+            other.close()
+        x.dmk('session_harvest.py', 'consolidate', '--profile', x.profile, '--apply', '--sueno-config', x.sueno)
+        assert len(x.records()) == 1 and len(x.asked()) == 1, x.records()
 
 
 if __name__ == '__main__':
     run([('H1 what was lived in a conversation of the new core is recalled from the daimon\'s memory', reaches_memory),
-         ('H2 a sleep asks once, and later only about what is new', once)])
+         ('H2 a sleep asks once, and later only about what is new', once),
+         ('H3 a memory that is locked while the answer is written loses nothing and says so', locked)])
