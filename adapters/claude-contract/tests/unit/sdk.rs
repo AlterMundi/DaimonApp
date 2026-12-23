@@ -1,8 +1,8 @@
 use serde_json::json;
 
 use super::{
-    Sdk, Task, background_tasks, echoes, keep_cut, notification, settle_frame, settle_kept,
-    woken_by,
+    LABEL, Sdk, Task, background_tasks, echoes, entry, keep_cut, label, notification, settle_frame,
+    settle_kept, woken_by,
 };
 use crate::pool::Cut;
 use daimon_adapter_kit::Native;
@@ -41,6 +41,7 @@ fn what_a_move_cut_is_kept_and_told_by_its_own_ids() {
     assert_eq!(
         tasks[0],
         Task {
+            owner: None,
             command: false,
             id: "t1".into(),
             tool: Some("toolu_1".into()),
@@ -112,7 +113,7 @@ fn background_tasks_are_reported_and_a_notification_ends_its_task() {
         "type": "system", "subtype": "task_notification", "task_id": "t2", "status": "failed",
         "summary": "Background command \"x\" failed with exit code 3", "output_file": "/tmp/t2.output",
     }));
-    let Some(Native::TaskEnded { ended, tasks }) = ended.last() else {
+    let Some(Native::TaskEnded { ended, tasks, .. }) = ended.last() else {
         panic!("{ended:?}");
     };
     assert!(tasks.is_empty());
@@ -391,6 +392,7 @@ fn a_tool_id_first_given_by_the_notification_is_kept() {
 fn settling_one(id: &str, tool: Option<&str>) -> Vec<(Task, Option<serde_json::Value>)> {
     settling(vec![Task {
         command: true,
+        owner: None,
         id: id.into(),
         tool: tool.map(String::from),
         described: "work".into(),
@@ -437,9 +439,114 @@ fn tasks_described_alike_keep_their_ids() {
     let ended = sdk.background_frame(&json!({
         "subtype": "task_notification", "task_id": "t2", "status": "completed",
     }));
-    let Some(Native::TaskEnded { ended, tasks }) = ended.last() else {
+    let Some(Native::TaskEnded { ended, tasks, .. }) = ended.last() else {
         panic!("{ended:?}");
     };
     assert_eq!(ended.id.as_deref(), Some("t2"));
     assert_eq!(tasks[0].id, "t1");
+}
+
+fn list(tasks: &[&str], waiting: &[&str]) -> serde_json::Value {
+    let tasks: Vec<_> = tasks
+        .iter()
+        .map(|t| match *t {
+            "agent" => {
+                json!({ "task_id": "agent", "task_type": "local_agent", "description": "Review" })
+            }
+            "own" => json!({ "task_id": "own", "task_type": "local_bash", "description": "mine" }),
+            _ => json!({ "task_id": "cmd", "task_type": "local_bash", "parent_task_id": "agent",
+                         "description": "set -e\nmake all" }),
+        })
+        .collect();
+    let mut v = json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": tasks });
+    if !waiting.is_empty() {
+        v["waiting_task_ids"] = json!(waiting);
+    }
+    v
+}
+
+fn over(id: &str) -> serde_json::Value {
+    let mut v = json!({ "type": "system", "subtype": "task_notification", "task_id": id,
+                        "tool_use_id": format!("toolu_{id}"), "status": "completed" });
+    if id == "cmd" {
+        v["owned_by_subagent"] = json!(true);
+    }
+    v
+}
+
+/// Whether the session was woken, and whether a subagent heard of the end.
+fn end_of(sdk: &mut Sdk, id: &str) -> (bool, bool) {
+    let out = sdk.frame(&over(id));
+    let heard = out
+        .iter()
+        .find_map(|n| match n {
+            Native::TaskEnded { heard, .. } => Some(*heard),
+            _ => None,
+        })
+        .expect("its end is told");
+    (out.iter().any(|n| matches!(n, Native::Woken(_))), heard)
+}
+
+/// A subagent hears of the end of its command while it works, inside a tool
+/// call too, and while it waits for it; then the session does not wake. One
+/// that failed or was stopped does not, and nobody else did (#1951).
+#[test]
+fn the_end_of_a_subagents_command_is_told_to_it_while_it_can_hear() {
+    let mut works = Sdk::default();
+    works.frame(&list(&["agent", "cmd", "own"], &[]));
+    assert_eq!(end_of(&mut works, "cmd"), (false, true));
+    assert_eq!(end_of(&mut works, "own"), (true, false));
+    assert_eq!(end_of(&mut works, "agent"), (true, false));
+
+    let mut inside = Sdk::default();
+    inside.frame(
+        &json!({ "type": "system", "subtype": "task_started", "task_id": "agent",
+                          "task_type": "local_agent", "is_backgrounded": false }),
+    );
+    inside.frame(&list(&["cmd"], &[]));
+    assert_eq!(end_of(&mut inside, "cmd"), (false, true));
+
+    let mut failed = Sdk::default();
+    failed.frame(&list(&["agent", "cmd"], &[]));
+    end_of(&mut failed, "agent");
+    failed.frame(&list(&["cmd"], &[]));
+    assert_eq!(end_of(&mut failed, "cmd"), (false, false));
+}
+
+/// A subagent that waits for its command is work left until it ends for good:
+/// also in the list between the two, which names no task.
+#[test]
+fn a_subagent_that_waits_for_its_command_is_never_rest() {
+    let mut sdk = Sdk::default();
+    sdk.frame(&list(&["agent", "cmd"], &[]));
+    end_of(&mut sdk, "agent");
+    let names = |n: &[Native]| background(n).pop().unwrap();
+    let left = sdk.frame(&list(&["cmd"], &["agent"]));
+    assert_eq!(
+        names(&left),
+        ["set -e… (local_bash)", "Review (local_agent)"]
+    );
+    assert_eq!(end_of(&mut sdk, "cmd"), (false, true));
+    let between = sdk.frame(&list(&[], &["agent"]));
+    assert_eq!(names(&between), ["Review (local_agent)"]);
+    sdk.frame(&list(&["agent"], &[]));
+    assert_eq!(end_of(&mut sdk, "agent"), (true, false));
+    assert!(names(&sdk.frame(&list(&[], &[]))).is_empty());
+}
+
+/// A task is called by one short line, also in what a move tells of it.
+#[test]
+fn a_task_is_never_called_by_a_whole_script() {
+    assert_eq!(label(" Run the tests \n"), "Run the tests");
+    assert_eq!(label("set -e\nmake all"), "set -e…");
+    assert_eq!(label(&"ñ".repeat(300)).chars().count(), LABEL + 1);
+    let [t] = &background_tasks(&list(&["cmd"], &[])["tasks"])[..] else {
+        panic!()
+    };
+    let said = |s: &str| entry(t, "c", &json!({ "summary": s }), "ended")["summary"].clone();
+    assert_eq!(
+        said("Background command \"set -e\nmake all\" completed (exit code 0)"),
+        "completed (exit code 0)"
+    );
+    assert_eq!(said("set -e\nmake all"), "set -e…");
 }
