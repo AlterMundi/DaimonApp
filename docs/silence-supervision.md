@@ -73,9 +73,12 @@ between two looks and was followed by failures ends nothing. One short all-clear
 follows, only if the notice was sent; that the latest finished turn completed is
 checked again in the transaction that sends it. A turn that a person stopped
 (`/interrupt`, `/stop`, a typed stop order, the owner's `topics interrupt-turn`
-or a coordinated Stop) neither opens, ends nor lengthens an episode: the order
-is recorded when it is given (`person_stopped_turn`, `stopped_turn`), whatever
-the harness then reports. Neither starts, retries or
+or a coordinated Stop) neither opens, ends nor lengthens an episode, whether the
+harness then reports it failed or completed. The order is recorded when it is
+given (`person_stopped_turn`, `stopped_turn`), on the turn it was given for: a
+voice Stop belongs to the turn that ran when the clip arrived, not to the one
+that runs when it is transcribed, and a turn that had already ended keeps its
+own result. Neither starts, retries or
 replays anything.
 
 | Reasons | Cause in the notice |

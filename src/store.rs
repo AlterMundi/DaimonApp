@@ -125,6 +125,17 @@ pub(crate) use workflows::{
     rejection as workflow_rejection,
 };
 pub use workflows::{WorkflowPlan, WorkflowStep};
+
+/// [`Store::mark_person_stopped`] under a store lock already held.
+pub(crate) fn mark_person_stopped_on(conn: &Connection, turn: i64) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO bot_state(key,value)
+         SELECT 'person_stopped_turn:'||id,'true' FROM turns WHERE id=?1 AND status='running'",
+        [turn],
+    )?;
+    Ok(())
+}
+
 fn record_turn_started_on(
     conn: &Connection,
     session: i64,
@@ -1828,24 +1839,11 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// The running local turn of a topic, read before a typed stop order.
-    pub fn stop_order_running_turn(&self, key: SessionKey) -> Result<Option<i64>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.query_row(
-            "SELECT t.id FROM turns t JOIN sessions s ON s.id=t.session_id
-             WHERE s.chat_id=?1 AND s.thread_id=?2 AND t.status='running'
-             ORDER BY t.id DESC LIMIT 1",
-            params![key.chat_id, key.thread_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(Into::into)
-    }
-
     /// A person ordered this running turn to stop, whatever its harness then
     /// reports. A coordinated Stop leaves its own `stopped_turn` receipt.
+    /// A turn that already ended keeps its own result.
     pub(crate) fn mark_person_stopped(&self, turn: i64) -> Result<()> {
-        self.save_bot_state(&format!("person_stopped_turn:{turn}"), "true")
+        mark_person_stopped_on(&self.conn.lock().expect("store mutex poisoned"), turn)
     }
 
     /// Whether the harness confirmed a native interruption of a local turn:

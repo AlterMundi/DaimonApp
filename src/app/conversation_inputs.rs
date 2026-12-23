@@ -1834,39 +1834,37 @@ async fn apply_route(
             )?;
             let _confirm = flag.confirm_on_drop(route);
             let journaled = route == crate::engine_flag::Route::Journaled;
-            app.shared
-                .store
-                .conversation_interruption_apply(input.human, &input.id, |target| {
-                    (target == expected).then_some(journaled)
-                })?;
+            app.shared.store.conversation_interruption_apply(
+                input.human,
+                &input.id,
+                |_, target| (target == expected).then_some(journaled),
+            )?;
             return Ok(());
         }
         Some(crate::store::ConversationRouteAction::Interrupt(expected)) => {
             let started = std::time::Instant::now();
-            let turn = app
-                .shared
-                .store
-                .stop_order_running_turn(expected)
-                .ok()
-                .flatten();
-            let requested = app.shared.store.conversation_interruption_apply(
+            let mut stopped = None;
+            app.shared.store.conversation_interruption_apply(
                 input.human,
                 &input.id,
-                |target| {
-                    if target == expected {
-                        super::voice::interrupt_snapshot(target)
-                    } else {
-                        None
+                |conn, target| {
+                    if target != expected {
+                        return None;
                     }
+                    let captured = super::voice::captured_stop(target)?;
+                    if let Some(stop) = &captured {
+                        stop.order(|turn| crate::store::mark_person_stopped_on(conn, turn));
+                    }
+                    stopped = captured;
+                    Some(stopped.is_some())
                 },
             )?;
-            if requested == Some(true) {
-                super::stop_orders::mark(&app.shared, turn);
-            }
             let body = crate::interaction::explicit_selector(&input.text)
                 .map_or(input.text.as_str(), |(_, body)| body);
-            if requested == Some(true) && crate::stop_phrase::is_stop_order(body) {
-                app.confirm_stop_order(expected, turn, started, None);
+            if let Some(stop) = stopped
+                && crate::stop_phrase::is_stop_order(body)
+            {
+                app.confirm_stop_order(expected, stop, started, None);
             }
             return Ok(());
         }

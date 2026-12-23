@@ -139,13 +139,14 @@ impl Store {
                    first_turn INTEGER NOT NULL,last_turn INTEGER NOT NULL,reason TEXT NOT NULL,
                    opened_at INTEGER NOT NULL,resolved_at INTEGER);
                  -- The finished turns that say how a session does: a turn that
-                 -- a person stopped neither failed nor answered.
+                 -- a person stopped neither failed nor answered, whichever way
+                 -- it ended.
                  DROP VIEW IF EXISTS guarded_turns;
                  CREATE VIEW guarded_turns AS
                    SELECT id,session_id,from_user_id,status,completed_at FROM turns t
-                   WHERE status='completed' OR (status='failed' AND NOT EXISTS(
+                   WHERE status IN ('completed','failed') AND NOT EXISTS(
                      SELECT 1 FROM bot_state b
-                     WHERE b.key IN ('person_stopped_turn:'||t.id,'stopped_turn:'||t.id)));
+                     WHERE b.key IN ('person_stopped_turn:'||t.id,'stopped_turn:'||t.id));
                  CREATE INDEX IF NOT EXISTS turn_failure_incidents_open
                    ON turn_failure_incidents(session_id) WHERE resolved_at IS NULL;",
             )?;
@@ -409,7 +410,7 @@ mod tests {
         (file, store, session.id)
     }
 
-    fn turn(store: &Store, session: i64, status: &str, reason: Option<&str>) -> i64 {
+    fn start(store: &Store, session: i64) -> i64 {
         let request = TurnRequest {
             session_key: SessionKey::new(100, Some(7)),
             from_user_id: 100,
@@ -419,14 +420,22 @@ mod tests {
             review_mode: None,
             override_search_mode: None,
         };
-        let id = store.record_turn_started(session, &request).unwrap();
+        store.record_turn_started(session, &request).unwrap()
+    }
+
+    fn turn(store: &Store, session: i64, status: &str, reason: Option<&str>) -> i64 {
+        let id = start(store, session);
+        finish(store, id, status, reason);
+        id
+    }
+
+    fn finish(store: &Store, id: i64, status: &str, reason: Option<&str>) {
         store.record_turn_finished(id, status, None).unwrap();
         if let Some(reason) = reason {
             let conn = store.conn.lock().unwrap();
             retain_failure_reason_on(&conn, id, &json!({"phase":"not_submitted","reason":reason}))
                 .unwrap();
         }
-        id
     }
 
     fn count(store: &Store, sql: &str) -> i64 {
@@ -917,7 +926,13 @@ mod tests {
     fn a_turn_the_person_stopped_neither_opens_ends_nor_lengthens_an_episode() {
         let key = SessionKey::new(100, Some(7));
         let now = Utc::now().timestamp();
-        for coordinated in [false, true] {
+        // However the harness reports the end of the stopped turn.
+        for (coordinated, ended) in [
+            (false, "failed"),
+            (true, "failed"),
+            (false, "completed"),
+            (true, "completed"),
+        ] {
             let (_file, store, session) = fixture();
             let observe = || {
                 store
@@ -925,7 +940,7 @@ mod tests {
                     .unwrap()
             };
             let stop = || {
-                let turn = turn(&store, session, "failed", Some("interrupted"));
+                let turn = start(&store, session);
                 if coordinated {
                     store
                         .save_bot_state(&format!("stopped_turn:{turn}"), "operation")
@@ -933,6 +948,8 @@ mod tests {
                 } else {
                     store.mark_person_stopped(turn).unwrap();
                 }
+                let reason = (ended == "failed").then_some("interrupted");
+                finish(&store, turn, ended, reason);
             };
             let fail = || turn(&store, session, "failed", Some("console_exited"));
             let episodes = |filter: &str| {
@@ -973,7 +990,37 @@ mod tests {
             assert_eq!(observe(), vec![key]);
             stop();
             assert_eq!(publish(&store, key).unwrap(), resolved_text(true));
+
+            // An all-clear overtaken by a failure stays unsent, though a
+            // stopped turn is the last to finish.
+            for _ in 0..3 {
+                fail();
+            }
+            assert_eq!(observe(), vec![key]);
+            publish(&store, key).unwrap();
+            turn(&store, session, "completed", None);
+            assert_eq!(observe(), vec![key]);
+            fail();
+            stop();
+            assert_eq!(publish(&store, key), None);
         }
+    }
+
+    #[test]
+    fn a_stop_ordered_after_a_turn_ended_does_not_hide_its_result() {
+        let now = Utc::now().timestamp();
+        let (_file, store, session) = fixture();
+        for _ in 0..3 {
+            let ended = turn(&store, session, "failed", Some("console_exited"));
+            store.mark_person_stopped(ended).unwrap();
+        }
+        let key = SessionKey::new(100, Some(7));
+        assert_eq!(
+            store
+                .turn_failure_guard_prepare(100, None, now, &voice())
+                .unwrap(),
+            vec![key]
+        );
     }
 
     /// Every failure class a worker or the Gateway can report, with the words
