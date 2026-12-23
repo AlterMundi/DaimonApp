@@ -670,7 +670,13 @@ impl Store {
     }
 
     /// Reception, incorporation and publication receipts of one original.
-    pub(crate) fn original_delivery_status(&self, id: &str, human: i64) -> Result<Value> {
+    /// `next_action` is what Gateway will do; the notice is written from it.
+    pub(crate) fn original_delivery_status(
+        &self,
+        id: &str,
+        human: i64,
+        cfg: Option<&crate::interaction::InteractionConfig>,
+    ) -> Result<Value> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let (doc, phase, captured, channel): (String, String, String, String) = conn
             .query_row(
@@ -706,24 +712,70 @@ impl Store {
             late,
             publication,
         );
-        // The delivery loop redelivers only paired Telegram and web originals.
-        let next = if next == "gateway_redelivers_automatically"
-            && !(channel.starts_with("telegram:") || channel == "conversation")
-        {
-            "retained_without_automatic_delivery"
-        } else if next == "gateway_redelivers_automatically" && delivery_stopped_on(&conn, id)? {
-            "waits_until_the_session_takes_another_message"
-        } else if next == "held_until_provider_capacity"
-            && instruction["subscription_limit"].is_null()
-        {
-            // Not a quota refusal: the action its notice names.
-            match instruction["gateway_failure"]["certainty"].as_str() {
-                Some("refused_before_work") => "human_sends_it_again",
-                Some("possibly_submitted") => "kept_uncertain_never_replayed",
-                _ => next,
+        let paired = conn
+            .query_row(
+                &format!(
+                    "SELECT CASE WHEN {} THEN 1 ELSE 0 END FROM interaction_instructions i {}
+                     WHERE i.id=?1",
+                    super::routing::PAIRED_ORIGINAL,
+                    super::routing::PAIRED_ORIGINAL_SOURCES,
+                ),
+                params![id, human],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        let next = match next {
+            // The loops redeliver paired Telegram and web originals and the
+            // late packets, never an input its session already received.
+            "gateway_redelivers_automatically" => {
+                let received: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM interaction_instructions i
+                     JOIN interaction_sources s ON s.id=i.input_id
+                     JOIN native_input_receipts r ON r.update_id=s.update_id WHERE i.id=?1)",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                if received {
+                    "kept_uncertain_never_replayed"
+                } else if !(paired || channel == super::late_originals::LATE_CHANNEL) {
+                    "retained_without_automatic_delivery"
+                } else if cfg.is_some_and(|cfg| !cfg.original_delivery.enabled) {
+                    "automatic_delivery_disabled"
+                } else if delivery_stopped_on(&conn, id)? {
+                    "waits_until_the_session_takes_another_message"
+                } else {
+                    next
+                }
             }
-        } else {
-            next
+            "held_until_provider_capacity"
+            | "kept_uncertain_never_replayed"
+            | "recover_native_reply_without_replay" => {
+                use super::routed_portable::{QuotaContinuation, quota_continuation_on};
+                let continuation = match cfg {
+                    Some(cfg) => quota_continuation_on(&conn, cfg, id, human, &self.instance_id)?,
+                    None => QuotaContinuation::None,
+                };
+                let certainty = instruction["gateway_failure"]["certainty"].as_str();
+                match continuation {
+                    QuotaContinuation::Armed | QuotaContinuation::Running => {
+                        "continues_after_quota_reset"
+                    }
+                    QuotaContinuation::Done => "continued_after_quota_reset",
+                    _ if next != "held_until_provider_capacity" => next,
+                    // The action the notice of a rejected input names.
+                    _ => match certainty {
+                        Some("refused_before_work") => "human_sends_it_again",
+                        Some("possibly_submitted") => "kept_uncertain_never_replayed",
+                        // Told by its quota notice: nothing continues it.
+                        _ if paired && !instruction["subscription_limit"].is_null() => {
+                            "human_writes_again_after_quota_reset"
+                        }
+                        _ => next,
+                    },
+                }
+            }
+            next => next,
         };
         let mut status = json!({
             "instruction": id,
@@ -929,12 +981,16 @@ mod tests {
         );
 
         // Three stages remain separately visible.
-        let status = store.original_delivery_status(&first.id, 100)?;
+        let status = store.original_delivery_status(&first.id, 100, None)?;
         assert_eq!(status["reception"]["retained"], true);
         assert_eq!(status["incorporation"]["state"], "pending");
         assert_eq!(status["publication"]["state"], "not_started");
         assert_eq!(status["gateway_recovery"]["attempts"], 2);
-        assert!(store.original_delivery_status(&first.id, 101).is_err());
+        assert!(
+            store
+                .original_delivery_status(&first.id, 101, None)
+                .is_err()
+        );
 
         // A conversation requeue never selects a Telegram original.
         assert!(!store.original_delivery_requeue_conversation(&first.id, 100)?);
@@ -1058,7 +1114,7 @@ mod tests {
         // Before the native write: known unsent, redelivered automatically.
         let (before, local) = routed_original(&store, key, session, 51)?;
         failed(&before, local)?;
-        let status = store.original_delivery_status(&before.id, 100)?;
+        let status = store.original_delivery_status(&before.id, 100, None)?;
         assert_eq!(status["incorporation"]["phase"], "retained_unsent");
         assert_eq!(status["failure"]["stage"], "preparation");
         assert_eq!(status["failure"]["certainty"], "not_submitted");
@@ -1078,7 +1134,7 @@ mod tests {
         expose(&lost.id, false)?;
         let lost = store.interaction_instruction(&lost.id, 100)?.unwrap();
         failed(&lost, local)?;
-        let status = store.original_delivery_status(&lost.id, 100)?;
+        let status = store.original_delivery_status(&lost.id, 100, None)?;
         assert_eq!(status["incorporation"]["phase"], "uncertain");
         assert_eq!(status["failure"]["stage"], "native_submission");
         assert_eq!(status["failure"]["certainty"], "possibly_submitted");
@@ -1091,7 +1147,7 @@ mod tests {
         expose(&taken.id, true)?;
         let taken = store.interaction_instruction(&taken.id, 100)?.unwrap();
         failed(&taken, local)?;
-        let status = store.original_delivery_status(&taken.id, 100)?;
+        let status = store.original_delivery_status(&taken.id, 100, None)?;
         assert_eq!(status["failure"]["stage"], "native_turn");
         assert_eq!(status["failure"]["certainty"], "accepted");
         assert_eq!(status["next_action"], "recover_native_reply_without_replay");
@@ -1115,7 +1171,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            store.original_delivery_status(&taken.id, 100)?["collector_recovery"]["outcome"],
+            store.original_delivery_status(&taken.id, 100, None)?["collector_recovery"]["outcome"],
             "no_terminal_receipt"
         );
 
@@ -1139,7 +1195,7 @@ mod tests {
             [&before.id],
         )?;
         assert_eq!(
-            store.original_delivery_status(&before.id, 100)?["next_action"],
+            store.original_delivery_status(&before.id, 100, None)?["next_action"],
             "retained_without_automatic_delivery"
         );
         Ok(())
@@ -1297,7 +1353,7 @@ mod tests {
                             "disk I/O error",
                         )
                     });
-                    let status = store.original_delivery_status(&input.id, 100)?;
+                    let status = store.original_delivery_status(&input.id, 100, None)?;
                     if let Some(returned) = returned {
                         assert_eq!(returned?.unwrap(), status["failure"], "{case}");
                         assert_eq!(status["failure"]["stage"], "dispatch", "{case}");
@@ -1312,9 +1368,11 @@ mod tests {
                         crate::interaction::delivery_failure::human_text(
                             spanish,
                             "Design",
-                            status["failure"]["certainty"].as_str().unwrap(),
+                            crate::interaction::delivery_failure::notice_kind(
+                                status["next_action"].as_str().unwrap(),
+                                status["failure"]["certainty"].as_str().unwrap(),
+                            ),
                             status["failure"]["cause"].as_str(),
-                            true,
                         )
                     };
                     let (es, en) = (told(true), told(false));
@@ -1445,7 +1503,7 @@ mod tests {
                 local = store.begin_routed_portable(&again, &request)?.unwrap().0;
             }
         }
-        let status = store.original_delivery_status(&first.id, 100)?;
+        let status = store.original_delivery_status(&first.id, 100, None)?;
         assert_eq!(
             status["next_action"],
             "waits_until_the_session_takes_another_message"
@@ -1493,7 +1551,7 @@ mod tests {
         )?;
         let state = || -> Result<String> {
             Ok(
-                store.original_delivery_status(&first.id, 100)?["publication"]["state"]
+                store.original_delivery_status(&first.id, 100, None)?["publication"]["state"]
                     .as_str()
                     .unwrap()
                     .to_owned(),
@@ -1550,7 +1608,7 @@ mod tests {
             "UPDATE topic_publications SET phase='uncertain' WHERE id=?1",
             [answer],
         )?;
-        let status = store.original_delivery_status(&first.id, 100)?;
+        let status = store.original_delivery_status(&first.id, 100, None)?;
         assert_eq!(status["publication"]["state"], "uncertain");
         assert_eq!(status["next_action"], "publication_uncertain_not_repeated");
         // A complete answer of another native turn proves nothing here.
@@ -1582,7 +1640,7 @@ mod tests {
             "UPDATE interaction_deliveries SET phase='delivered',message_id=802 WHERE id='delivery-first'",
             [],
         )?;
-        let status = store.original_delivery_status(&first.id, 100)?;
+        let status = store.original_delivery_status(&first.id, 100, None)?;
         assert_eq!(status["publication"]["state"], "published", "{status}");
         assert_eq!(status["next_action"], "none");
         let reply = status["publication"]["receipts"]
@@ -1602,7 +1660,7 @@ mod tests {
         );
         // The other original is not proven by the first one's reply either.
         assert_ne!(
-            store.original_delivery_status(&other.id, 100)?["publication"]["state"],
+            store.original_delivery_status(&other.id, 100, None)?["publication"]["state"],
             "published"
         );
         Ok(())
@@ -1689,7 +1747,7 @@ mod tests {
             kept.owner_retirement.as_ref().unwrap()["reason"],
             OWNER_RETIRED_UNSENT
         );
-        let status = store.original_delivery_status(&held.id, 100)?;
+        let status = store.original_delivery_status(&held.id, 100, None)?;
         assert_eq!(status["reception"]["retained"], true);
         assert_eq!(status["incorporation"]["state"], "cancelled");
         assert_eq!(status["next_action"], "none");
@@ -1870,7 +1928,7 @@ mod tests {
             assert!(!store.interaction_recover(&held.id, 100, None)?);
             assert!(!store.interaction_recover_telegram_owner(&held.id, 100)?);
             assert!(!store.interaction_cancel_unsent(&held.id, 100)?);
-            let status = store.original_delivery_status(&held.id, 100)?;
+            let status = store.original_delivery_status(&held.id, 100, None)?;
             assert_eq!(status["incorporation"]["state"], "cancelled");
             assert_eq!(status["next_action"], "none");
             // The owner's own retirement does not take it over.

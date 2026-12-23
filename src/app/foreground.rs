@@ -5291,19 +5291,16 @@ fn notice_routed_outcome(
                 // Muse and agy continue by themselves only after a bound
                 // refusal before work in a topic the owner selected.
                 Some(harness) => {
-                    let engine = match harness {
-                        Harness::Muse => Some(ForegroundEngine::Muse),
-                        Harness::Antigravity => Some(ForegroundEngine::Antigravity),
-                        _ => None,
-                    };
-                    let resumes = match engine {
-                        Some(engine) => {
-                            instruction.phase == crate::interaction::TransportPhase::Rejected
-                                && store.quota_continuation_bound(&instruction.id)?
-                                && app.shared.config.interaction.as_ref().is_some_and(|cfg| {
-                                    cfg.provider_quota_resume(engine, input.target.thread_id)
-                                })
-                        }
+                    let resumes = match app.shared.config.interaction.as_ref() {
+                        Some(base) => matches!(
+                            store.quota_continuation(
+                                &store.interaction_profile(base)?,
+                                &instruction.id,
+                                input.human_id,
+                            )?,
+                            crate::store::QuotaContinuation::Armed
+                                | crate::store::QuotaContinuation::Running
+                        ),
                         None => false,
                     };
                     super::routing::notice_provider_quota(
@@ -5346,6 +5343,160 @@ fn notice_routed_outcome(
             // The packet that carried the human's late messages is held too.
             super::routing::notice_delivery_failure(app.shared.clone(), &instruction, &record);
         }
+    }
+    Ok(())
+}
+
+/// A quota refusal armed for its continuation, then a dispatch error: the human
+/// is told that the task goes on by itself. When the continuation is withdrawn
+/// they are told that too, once, and nothing after a later message of theirs.
+#[cfg(test)]
+#[tokio::test]
+async fn a_withdrawn_quota_continuation_is_told_to_whom_it_was_promised() -> Result<()> {
+    use crate::models::{SessionKey, TurnRequest};
+    use crate::store::QuotaContinuation;
+    use rusqlite::params;
+    for superseded in [false, true] {
+        let (mut app, db) = super::tests::sample_app();
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: crate::interaction::InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,"claude_quota_resume_topics":[7],
+            "targets":[{"topic_id":7,"name":"Design","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))?;
+        Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(cfg.clone());
+        let store = &app.shared.store;
+        let key = SessionKey::new(100, Some(7));
+        let session = store
+            .ensure_session(key, 100, &app.shared.session_defaults)?
+            .id;
+        let sql = rusqlite::Connection::open(db.path())?;
+        sql.busy_timeout(std::time::Duration::from_secs(5))?;
+        sql.execute(
+            "INSERT OR REPLACE INTO bot_state(key,value)
+             VALUES('telegram_identity',?1),('stop_input_epoch:41','initial')",
+            [json!({"id":123}).to_string()],
+        )?;
+        let update = |id: i64| -> Result<()> {
+            let raw = json!({"update_id":id,"direct_human_text":true,"message":{
+                "date":0,"message_id":id,"message_thread_id":7,
+                "from":{"id":100,"is_bot":false,"first_name":"Human"},
+                "chat":{"id":100,"type":"supergroup"},"text":"Synthetic"}});
+            sql.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                 SELECT ?1,?2,'processing',instance_id,?3 FROM app_instance_lock WHERE key='main'",
+                params![id, raw.to_string(), chrono::Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        };
+        update(41)?;
+        let source = crate::interaction::SourceInput {
+            channel: "telegram:123".into(),
+            event_id: "41".into(),
+            update_id: Some(41),
+            human_id: 100,
+            target_sessions: vec![session],
+            origin: crate::interaction::ReturnRoute {
+                chat_id: 100,
+                thread_id: 7,
+                message_id: Some(41),
+            },
+            text: "Synthetic".into(),
+            telegram_files: vec![],
+            telegram_album_members: vec![],
+            tribu_source: None,
+            transcription: None,
+        };
+        let (_, worker) = cfg.portable_route(key).unwrap();
+        let (input, _) = store.interaction_admit_portable_topic(
+            &source,
+            key,
+            (ForegroundEngine::Claude, &worker.transport.source, false),
+            None,
+        )?;
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: "Synthetic".into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let (local, _) = store.begin_routed_portable(&input, &request)?.unwrap();
+        let native = "2490f942-7224-4221-8985-1219a0ae42f8";
+        assert!(store.expose_routed_portable(
+            &input,
+            local,
+            &json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"}),
+            &json!({"native_session_id":native,"native_session_scope":"a".repeat(64)}),
+            false,
+            Default::default(),
+        )?);
+        sql.execute(
+            "UPDATE turns SET resident_attempt='attempt-1' WHERE id=?1",
+            [local],
+        )?;
+        let reset = chrono::Utc::now().timestamp() + 600;
+        store.finish_routed_portable(
+            &input,
+            local,
+            &json!({"phase":"subscription_limited","limit":{"window":"seven_day","resets_at":reset},
+                "terminalObserved":true,"workObserved":false,"quotaResumeBound":true,
+                "steerSubmitted":[],"gatewayQuotaRecoveryProfile":"selected-profile","sessionId":native}),
+            None,
+            None,
+        )?;
+        // Without a Telegram message to answer, so that nothing leaves the test.
+        sql.execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.origin.message_id',NULL) WHERE id=?1",
+            [&input.id],
+        )?;
+        let told = || -> Result<Vec<String>> {
+            let mut rows = sql.prepare(
+                "SELECT json_extract(details_json,'$.text') FROM audit_log
+                 WHERE action='canonical_routing_notice' AND json_extract(details_json,'$.visible')=1
+                 ORDER BY id",
+            )?;
+            Ok(rows
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let text = |kind: &str| {
+            let spanish = super::routing::human_spanish(&app.shared);
+            crate::interaction::delivery_failure::human_text(spanish, "Design", kind, None)
+        };
+        super::routing::failure(app.shared.clone(), &input.id, 100, "disk I/O error");
+        super::routing::notice_ended_quota_continuations(&app.shared, 100)?;
+        assert_eq!(told()?, [text("quota_continues")]);
+        if superseded {
+            update(44)?;
+        } else {
+            // Four probes after the reset found no capacity.
+            sql.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,
+                   '$.subscription_limit.resets_at',?2,'$.quota_recovery.probes',4) WHERE id=?1",
+                params![input.id, reset - 700],
+            )?;
+        }
+        assert_eq!(
+            store.quota_continuation(&cfg, &input.id, 100)?,
+            if superseded {
+                QuotaContinuation::Superseded
+            } else {
+                QuotaContinuation::Ended
+            }
+        );
+        super::routing::notice_ended_quota_continuations(&app.shared, 100)?;
+        super::routing::notice_ended_quota_continuations(&app.shared, 100)?;
+        let mut expected = vec![text("quota_continues")];
+        if !superseded {
+            expected.push(text("quota_continuation_ended"));
+        }
+        assert_eq!(told()?, expected);
+        assert!(store.quota_continuations_told()?.is_empty());
     }
     Ok(())
 }
@@ -5469,7 +5620,6 @@ async fn a_stopped_web_only_packet_is_told_once_where_it_was_written() -> Result
         "Design",
         "delivery_stopped",
         None,
-        true,
     );
     assert_eq!(told()?, [expected]);
 

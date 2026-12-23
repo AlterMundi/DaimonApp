@@ -718,7 +718,7 @@ mod tests {
             let late = store.late_context_status(id)?.unwrap();
             assert_eq!(late["instruction"], json!(packet.id));
             assert_eq!(late["state"], "delivered_as_late_context");
-            let status = store.original_delivery_status(id, 100)?;
+            let status = store.original_delivery_status(id, 100, None)?;
             assert_eq!(status["late_context"]["packet_incorporated"], false);
             let conn = store.conn.lock().unwrap();
             assert!(!super::super::interaction::recover_on(

@@ -771,7 +771,12 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("input delivery ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        return app.shared.store.original_delivery_status(&id, human);
+        let store = &app.shared.store;
+        let cfg = match &app.shared.config.interaction {
+            Some(base) => Some(store.interaction_profile(base)?),
+            None => None,
+        };
+        return store.original_delivery_status(&id, human, cfg.as_ref());
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-console-goal ") {

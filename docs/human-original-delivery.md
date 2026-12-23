@@ -147,14 +147,20 @@ the same transaction (`not_submitted`, `possibly_submitted`, `accepted`, and
 `refused_before_work` or `cancelled` when it ended without exposure). One
 decision serves every writer of that record, and a later failure of the same
 turn never lowers what it already says.
-The human gets one plain notice per original and certainty that says what
-happened and what Gateway does next; the raw error stays local.
+The human gets one plain notice per original and kind that says what
+happened and what Gateway does next; the raw error stays local. The kind comes
+from the `next_action` of `input delivery`, so the notice promises only what
+will happen. A quota refusal whose continuation is armed says that the task
+goes on by itself, from the same fact the claim reads. When that continuation is
+withdrawn, or ends without being accepted, the human is told once in the same
+place, unless a later message of theirs took its place.
 
 | Last reliable evidence | Automatic action |
 |---|---|
 | Known unsent (`not_submitted`) | The delivery loop redelivers the same original. |
 | Accepted, turn lost | The loop reattaches the Claude collector: it reads the exact native terminal receipt and publishes the reply, on its own 15 s to 10 min schedule (`collector_recovery`). It never resubmits. |
 | Possibly submitted | Kept uncertain and visible; never replayed. |
+| Quota refusal, continuation armed (`continues_after_quota_reset`) | One attributed turn continues the task once there is quota again. |
 | Reply part with a lost acknowledgement | Kept uncertain; never repeated. |
 
 **Console replies outside a Gateway turn.** The console forwarder advances

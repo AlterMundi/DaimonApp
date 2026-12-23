@@ -141,15 +141,24 @@ pub(crate) fn next_action(
     }
 }
 
+/// Which notice an original gets: what Gateway will really do with it decides,
+/// and how sure it is about the exposure only says the rest.
+pub(crate) fn notice_kind<'a>(next_action: &str, certainty: &'a str) -> &'a str {
+    match next_action {
+        "gateway_redelivers_automatically" | "delivered_as_late_context" => "not_submitted",
+        "automatic_delivery_disabled" => "delivery_disabled",
+        "waits_until_the_session_takes_another_message" => "delivery_stopped",
+        "continues_after_quota_reset" | "continued_after_quota_reset" => "quota_continues",
+        "human_sends_it_again" | "retained_without_automatic_delivery" => "refused_before_work",
+        "human_selects_new_session" => "session_missing",
+        "kept_uncertain_never_replayed" => "possibly_submitted",
+        _ => certainty,
+    }
+}
+
 /// The plain notice for a human original whose turn failed. One sentence on
 /// what happened, one on what Gateway does; never internal detail.
-pub(crate) fn human_text(
-    spanish: bool,
-    topic: &str,
-    certainty: &str,
-    cause: Option<&str>,
-    redelivers: bool,
-) -> String {
+pub(crate) fn human_text(spanish: bool, topic: &str, kind: &str, cause: Option<&str>) -> String {
     let because = |es: bool| -> &'static str {
         match (cause, es) {
             (Some("gateway_restart"), true) => " (Gateway se reinició)",
@@ -168,17 +177,17 @@ pub(crate) fn human_text(
         }
     };
     let cause = because(spanish);
-    match (certainty, spanish) {
-        ("not_submitted", true) if redelivers => format!(
+    match (kind, spanish) {
+        ("not_submitted", true) => format!(
             "#{topic}: tu mensaje quedó guardado y todavía no llegó a la sesión{cause}. Gateway lo entrega solo apenas la sesión pueda recibirlo. No hace falta que lo reenvíes."
         ),
-        ("not_submitted", false) if redelivers => format!(
+        ("not_submitted", false) => format!(
             "#{topic}: your message is saved and has not reached the session yet{cause}. Gateway delivers it by itself as soon as the session can take it. There is no need to resend it."
         ),
-        ("not_submitted", true) => format!(
+        ("delivery_disabled", true) => format!(
             "#{topic}: tu mensaje quedó guardado y no llegó a la sesión{cause}. La entrega automática está desactivada; hace falta reintentarlo desde el control del dueño."
         ),
-        ("not_submitted", false) => format!(
+        ("delivery_disabled", false) => format!(
             "#{topic}: your message is saved and did not reach the session{cause}. Automatic delivery is disabled; the owner control can retry it."
         ),
         ("delivery_stopped", true) => format!(
@@ -186,6 +195,25 @@ pub(crate) fn human_text(
         ),
         ("delivery_stopped", false) => format!(
             "#{topic}: your message is saved, but after several attempts in a row the session could not take it, and Gateway stopped trying. Once the session takes a message again, Gateway delivers this one too, with the time you wrote it."
+        ),
+        // Armed by the quota refusal itself: the same fact its claim reads.
+        ("quota_continues", true) => format!(
+            "#{topic}: se terminó el cupo antes de que la sesión trabajara en tu mensaje. No hace falta que lo envíes de nuevo: cuando haya cupo, Gateway sigue con la tarea por su cuenta. Si no puede, te aviso acá."
+        ),
+        ("quota_continues", false) => format!(
+            "#{topic}: the quota ran out before the session worked on your message. There is no need to send it again: once there is quota, Gateway continues the task by itself. If it cannot, it tells you here."
+        ),
+        ("quota_continuation_ended", true) => format!(
+            "#{topic}: Gateway ya no va a seguir por su cuenta con la tarea que esperaba cupo. Tu mensaje quedó guardado; si falta la respuesta, escribí acá de nuevo."
+        ),
+        ("quota_continuation_ended", false) => format!(
+            "#{topic}: Gateway will no longer continue by itself the task that waited for quota. Your message is saved; if the answer is missing, write here again."
+        ),
+        ("session_missing", true) => format!(
+            "#{topic}: tu mensaje quedó guardado y no llegó a la sesión, que ya no está disponible. No se envía solo a una sesión nueva: si querés seguir en una, usá /new en ese topic y contale qué querés retomar."
+        ),
+        ("session_missing", false) => format!(
+            "#{topic}: your message is saved and did not reach the session, which is no longer available. It is not sent to a new session by itself: to go on in one, use /new in that topic and say what to resume."
         ),
         // Proven unsent, but no path delivers it again: only the person can.
         ("refused_before_work", true) => format!(
@@ -311,12 +339,12 @@ mod tests {
 
     #[test]
     fn human_text_names_what_happens_next_without_internal_detail() {
-        let text = human_text(true, "Diseño", "accepted", Some("worker_process"), true);
+        let text = human_text(true, "Diseño", "accepted", Some("worker_process"));
         assert!(text.contains("No lo reenvío"), "{text}");
         assert!(!text.contains("/interaction"));
-        let text = human_text(false, "Design", "not_submitted", None, true);
+        let text = human_text(false, "Design", "not_submitted", None);
         assert!(text.contains("delivers it by itself"), "{text}");
-        let text = human_text(true, "Diseño", "possibly_submitted", Some("timeout"), true);
+        let text = human_text(true, "Diseño", "possibly_submitted", Some("timeout"));
         assert!(
             text.contains("no puedo confirmar") && text.contains("a tiempo"),
             "{text}"
