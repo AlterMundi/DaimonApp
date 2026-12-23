@@ -249,9 +249,11 @@ impl Switch {
     /// What `/v1/health` says of it.
     pub(crate) fn health(&self) -> Value {
         let now = self.standing();
-        match &now.why {
-            Some(why) => json!({ "ok": false, "writes_nothing": why }),
-            None => json!({ "ok": true, "first": now.point.as_ref().map(|p| p.first) }),
+        let unasked = "the app has not been asked yet";
+        match (&now.why, &now.point) {
+            (Some(why), _) => json!({ "ok": false, "writes_nothing": why }),
+            (None, Some(point)) if point.confirmed => json!({ "ok": true, "first": point.first }),
+            (None, _) => json!({ "ok": false, "writes_nothing": unasked }),
         }
     }
 
