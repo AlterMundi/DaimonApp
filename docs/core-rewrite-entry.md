@@ -1515,6 +1515,36 @@ refused. The journal's `delivery` event keeps who and why.
 A transient core failure leaves the item reserved; the conversation's later
 items wait (order kept).
 
+### One progress message per turn (#1931)
+
+What a turn says while it runs stands in one silent message: each text it
+completes is added to it by an edit, and nothing is taken away, save an answer
+that was there already. Past 4,096 characters the next text begins a new one.
+The answer is a message of its own, which notifies, and so is what answers a
+message sent during the turn. A turn with one text has no progress message.
+
+A text waits 2 s before it goes in, for it may be the answer, and those that
+come meanwhile go in the same write. An answer that was already in is sent and
+confirmed first and only then taken out (`editMessageText`, or `deleteMessage`
+when nothing else is there). Each text is a delivery with its own receipt, and
+the progress message is those with its message id (`progress.rs` of the core):
+
+| What happens | What follows |
+|---|---|
+| Restart, or no answer that tells, during an edit | the edit is made again, later each time (1 s to 30 s), and holds no other message; if the text proves to be the answer meanwhile, it is taken out as one that was in |
+| Restart, or no answer, while the first text creates the message | that text may be there and is never sent again; the Bot API cannot tell its id, so what follows begins another message |
+| Restart, or no answer, while the answer is sent | the answer is uncertain, as any other; the progress message keeps it |
+| Restart between the answer and its removal | it is taken out then |
+| 429 | nothing is written until its `retry_after`; then the same edit |
+| "message is not modified" | done |
+| "message to edit not found" | one new message with all that one held, and the new text |
+| Any other refusal | the message stays; what follows begins a new one, silent too |
+
+The relay lets an edit or a deletion reach only a message that it sent to this
+conversation itself; it knows them from its log after a restart. With a relay of
+before this, each text is a silent message of its own. Journey:
+`tests/core_journeys/j_progress.py`.
+
 ## Requests across engines (`src/ledger.rs`)
 
 - **Old asks new** (the Integradora asks #Rewrite): the old engine registers
