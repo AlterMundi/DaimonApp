@@ -76,12 +76,18 @@ fn schedule_on(conn: &Connection, key: &str, outcome: &str) -> Result<Value> {
 /// with no completed turn of its session since. The automatic delivery stops,
 /// and the human is told; a turn that completes shows that the session takes
 /// messages again, and starts the count anew.
-pub(super) const DELIVERY_STOPPED: &str = "(SELECT count(*) FROM turns refused
-    JOIN turn_failure_reasons why ON why.turn_id=refused.id
-      AND why.reason IN ('gateway_submission_not_recorded','console_draft_not_submitted')
-    JOIN bot_state root ON root.key='execution_root:'||refused.id AND root.value=json_quote(i.id)
-    WHERE refused.session_id=i.session_id AND refused.id>coalesce((SELECT max(done.id) FROM turns done
-      WHERE done.session_id=i.session_id AND done.status='completed'),0))>=6";
+///
+/// It is asked over every retained original while the store is locked, so it
+/// reads the few such refusals once, not the turns of the session for each
+/// original. `CROSS JOIN` keeps SQLite in that order.
+pub(super) const DELIVERY_STOPPED: &str = "((json_quote(i.id),i.session_id) IN (
+    SELECT root.value,refused.session_id FROM turn_failure_reasons why
+    CROSS JOIN turns refused ON refused.id=why.turn_id
+    CROSS JOIN bot_state root ON root.key='execution_root:'||refused.id
+    WHERE why.reason IN ('gateway_submission_not_recorded','console_draft_not_submitted')
+      AND NOT EXISTS(SELECT 1 FROM turns done WHERE done.id>=refused.id
+        AND +done.session_id=refused.session_id AND done.status='completed')
+    GROUP BY root.value,refused.session_id HAVING count(*)>=6))";
 
 pub(crate) fn retry_delay(attempts: i64) -> i64 {
     let exponent = attempts.saturating_sub(1).clamp(0, 16) as u32;
@@ -800,6 +806,10 @@ impl Store {
 }
 
 #[cfg(test)]
+#[path = "original_delivery_stopped_tests.rs"]
+mod stopped_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::interaction::{
@@ -995,7 +1005,7 @@ mod tests {
         Ok(())
     }
 
-    fn fixture_store() -> Result<(tempfile::NamedTempFile, Store, SessionKey, i64)> {
+    pub(super) fn fixture_store() -> Result<(tempfile::NamedTempFile, Store, SessionKey, i64)> {
         let file = tempfile::NamedTempFile::new()?;
         let defaults = super::super::tests::defaults();
         let store = Store::open(file.path(), &[100, 101], &defaults)?;
@@ -1008,8 +1018,42 @@ mod tests {
         Ok((file, store, key, session))
     }
 
+    /// `count` copies of the row `o` that `from` selects, with every column the
+    /// schema has today; `set` gives a column its SQL, over `o` and `k` (1..).
+    pub(super) fn copies(
+        conn: &Connection,
+        table: &str,
+        from: &str,
+        count: i64,
+        set: &[(&str, &str)],
+    ) -> Result<()> {
+        let columns = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let values = columns
+            .iter()
+            .map(|name| {
+                set.iter()
+                    .find(|(column, _)| column == name)
+                    .map_or(format!("o.\"{name}\""), |(_, value)| value.to_string())
+            })
+            .collect::<Vec<_>>();
+        let copied = conn.execute(
+            &format!(
+                "WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k+1 FROM n WHERE k<{count})
+                 INSERT INTO {table}(\"{}\") SELECT {} FROM n JOIN {table} o ON {from}",
+                columns.join("\",\""),
+                values.join(",")
+            ),
+            [],
+        )?;
+        anyhow::ensure!(copied as i64 == count, "{table}: {copied}");
+        Ok(())
+    }
+
     /// Admit a paired Telegram original and open its routed attempt.
-    fn routed_original(
+    pub(super) fn routed_original(
         store: &Store,
         key: SessionKey,
         session: i64,
@@ -1530,6 +1574,126 @@ mod tests {
         assert_eq!(store.late_original_sessions(100, window)?.len(), 1);
         assert_eq!(store.original_overtaken(&second.id, 100)?, None);
         assert!(store.interaction_recover_telegram_owner(&first.id, 100)?);
+        Ok(())
+    }
+
+    /// The delivery loop asks for every retained original with the store
+    /// locked, and nothing else of the Gateway runs meanwhile. This store has
+    /// the size of a lived-in one: a session of 8000 turns, 440 retained
+    /// originals and 36000 state rows. A query that reads the turns of the
+    /// session for each original takes minutes here; it is cut and fails.
+    #[test]
+    fn the_delivery_queries_stay_fast_in_a_store_of_real_size() -> Result<()> {
+        const RETAINED: i64 = 440;
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+        let (_file, store, key, session) = fixture_store()?;
+        let cutoff = store.original_delivery_cutoff(None)?;
+        let (seed, local) = routed_original(&store, key, session, 91)?;
+        store.finish_routed_portable(
+            &seed,
+            local,
+            &json!({"phase":"not_submitted","reason":"gateway_submission_not_recorded"}),
+            None,
+            None,
+        )?;
+        let interrupt = {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction()?;
+            copies(
+                &tx,
+                "turns",
+                &format!("o.id={local}"),
+                8000,
+                &[
+                    ("id", "o.id+k"),
+                    ("status", "'completed'"),
+                    ("resident_attempt", "NULL"),
+                ],
+            )?;
+            copies(
+                &tx,
+                "incoming_updates",
+                "o.update_id=91",
+                RETAINED - 1,
+                &[("update_id", "1000+k")],
+            )?;
+            copies(
+                &tx,
+                "interaction_sources",
+                &format!(
+                    "o.id=(SELECT input_id FROM interaction_instructions WHERE id='{}')",
+                    seed.id
+                ),
+                RETAINED - 1,
+                &[
+                    ("id", "'source-'||k"),
+                    ("event_id", "CAST(1000+k AS TEXT)"),
+                    ("update_id", "1000+k"),
+                ],
+            )?;
+            copies(
+                &tx,
+                "interaction_instructions",
+                &format!("o.id='{}'", seed.id),
+                RETAINED - 1,
+                &[
+                    ("id", "'instruction-'||k"),
+                    ("input_id", "'source-'||k"),
+                    ("sequence", "o.sequence+k"),
+                ],
+            )?;
+            // One original was refused six times after the last completed turn,
+            // another one before it; the other failures have other reasons.
+            tx.execute_batch(&format!(
+                "WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k+1 FROM n WHERE k<36000)
+                 INSERT OR IGNORE INTO bot_state(key,value)
+                 SELECT 'execution_root:'||(200000+k),json_quote('other-'||k) FROM n;
+                 INSERT OR REPLACE INTO turn_failure_reasons(turn_id,reason)
+                 SELECT id,'native_failure_receipt_missing' FROM turns WHERE id>{local} AND id<={local}+600;
+                 UPDATE turns SET status='failed' WHERE id>{local}+7994 OR id BETWEEN {local}+1 AND {local}+6;
+                 INSERT OR REPLACE INTO turn_failure_reasons(turn_id,reason)
+                 SELECT id,'gateway_submission_not_recorded' FROM turns WHERE status='failed' AND id>{local};
+                 INSERT OR REPLACE INTO bot_state(key,value)
+                 SELECT 'execution_root:'||id,json_quote(CASE WHEN id>{local}+6 THEN 'instruction-1' ELSE 'instruction-2' END)
+                 FROM turns WHERE status='failed' AND id>{local};"
+            ))?;
+            tx.commit()?;
+            conn.get_interrupt_handle()
+        };
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let watch = std::thread::spawn(move || {
+            // Every query after the limit is cut as well.
+            let mut left = LIMIT;
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(left) {
+                interrupt.interrupt();
+                left = std::time::Duration::from_millis(50);
+            }
+        });
+        let window = super::super::LateWindow {
+            since: None,
+            before: "2100-01-01T00:00:00+00:00",
+        };
+        let asked = (|| -> Result<_> {
+            Ok((
+                store.original_delivery_candidates(100, &cutoff, None, 1000)?,
+                store.late_original_sessions(100, window)?,
+                store.late_originals(100, session, window)?.len(),
+                store.late_packets_unsent(100)?.len(),
+                store.original_delivery_stopped("instruction-1")?,
+                store.original_delivery_stopped("instruction-2")?,
+            ))
+        })();
+        drop(done);
+        watch.join().unwrap();
+        let (due, sessions, late, packets, stopped, freed) =
+            asked.map_err(|error| error.context(format!("not finished in {LIMIT:?}")))?;
+        assert_eq!(due.len() as i64, RETAINED - 1);
+        assert!(due.iter().all(|c| c.id != "instruction-1"));
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].originals, RETAINED - 1);
+        assert_eq!(late as i64, RETAINED - 1);
+        assert_eq!(packets, 0);
+        assert!(stopped && !freed);
         Ok(())
     }
 
