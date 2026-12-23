@@ -68,7 +68,7 @@ changes its class and cites the decision.
 
 **Nothing is lost against the base branch.** The same script compares the
 catalog with the base's (`--base-ref`). Without a decision of a person, new in
-that change and in that row, it refuses: a row that disappears; a class that
+that change and in that row (a message the base cites nowhere), it refuses: a row that disappears; a class that
 goes down; a v1 row that was shown and is missing, or a new one that nothing
 shows; a scenario that goes while its suite still runs it, or with none in its
 place; a production scenario less on its surface, also when another surface
@@ -107,7 +107,8 @@ that row. The refusal lists the rows that do not, and the three ways to clear
 each: a production scenario in a new release, the setting, or the word
 (`--word ROW=MESSAGE_ID`, a message the person wrote, one per row, and none that
 the catalog cites already). With `--replaces KEY`, a fresh topic is held to what
-it uses itself and to what the one it takes over uses. `begin KEY
+it uses itself and to what the one it takes over uses, each with its own harness;
+a harness the report cannot tell counts as any. `begin KEY
 old`, `abort`, `stop` and `recover` never ask for a report.
 
 A conversation the new core creates by itself has nothing to lose and is not
@@ -261,7 +262,7 @@ Counts: keep 185, doubt 60, drop 33, transition 18, next-stage 1, out-of-scope 1
 | h-codex | Given a Codex-served topic, when a turn runs, then codex app-server executes it in the native thread | #Refactor | keep | N | core | `tests/core_routes/journeys.py::J3 codex: of two identical corrections, the one sent too late is submitted once next`<br>`tests/core_routes/kit_checks.py::K6 one of two identical corrections reached Codex: only that one is credited` | — | telegram: `tests/core_routes/kit_checks.py::K66 Codex is shown the pictures of a message`<br>telegram: `tests/core_routes/journeys.py::J2 codex: the production entry goes on after its worker is killed` | shown | harness:codex | — | — |
 | h-codex-goals | Given a Codex topic, when /goal, then the native Codex goal loop runs | #Refactor | keep | N | core | `tests/core_routes/journeys.py::J5 codex: the native goal runner is held by the core`<br>`tests/core_routes/kit_checks.py::K3 an unconfirmed Codex goal pause is not synced and grants nothing` | — | telegram: missing | missing | goal+harness:codex | — | — |
 | h-codex-session-profiles | Given config codex.session_profiles, when a topic starts, then its profile applies | #Refactor | drop | N | core | — | — |
-| h-claude-sdk | Given a Claude topic, when a turn runs, then adapters/claude/gateway-worker.mjs (Agent SDK) runs it as a resident | #Refactor | keep | N | core | `tests/core_routes/claude_checks.py::3 the final answer after an intermediate text, once`<br>`tests/core_routes/claude_checks.py::3 the answer in the result only, once`<br>`tests/core_routes/kit_checks.py::K72 Claude runs the owner's MCP servers and no other` | — | telegram: `tests/core_routes/journeys.py::J2 claude-agent-sdk: the production entry goes on after its worker is killed` | shown | harness:claude | — | — |
+| h-claude-sdk | Given a Claude topic, when a turn runs, then the Claude adapter, over the Agent SDK bridge (`adapters/claude-contract/agent-sdk-bridge.mjs`), runs it in one resident worker for the turns of the session | #Refactor | keep | N | core | `tests/core_routes/claude_checks.py::3 the final answer after an intermediate text, once`<br>`tests/core_routes/claude_checks.py::3 the answer in the result only, once`<br>`tests/core_routes/kit_checks.py::K72 Claude runs the owner's MCP servers and no other` | What the old engine's worker (`adapters/claude/gateway-worker.mjs`) does beyond that: no scenario on the production entry runs it or compares with it. | telegram: `tests/core_routes/journeys.py::J2 claude-agent-sdk: the production entry goes on after its worker is killed` | missing | harness:claude | — | — |
 | h-claude-console | Given a console-mode Claude topic, when a turn runs, then the resident Claude console runs it with hooks and statusline | #Refactor | transition | N | core | — | — |
 | h-claude-code-mode | Given code-mode, when a Claude turn uses tools, then code-mode MCP worker runs them | #Refactor | drop | N | core | — | — |
 | h-claude-seat-proxy | Given a Claude session, when it calls the provider, then the seat proxy enforces the selected slot even with stripped env | #Refactor | keep | P | core | `tests/core_routes/journeys.py::J15`<br>`tests/adapter_conformance/src/cases.rs::stripped_environment_and_version_change`<br>`tests/core_routes/pool_checks.py::no other way to pay reaches Claude` | — | owner: missing | missing | harness:claude | — | — |

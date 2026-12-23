@@ -240,6 +240,20 @@ class Base(unittest.TestCase):
         self.assertTrue(gate.compare(row(TEST, decision=said), row(decision=said)))
         self.assertTrue(gate.compare(row(decision=said), row(cls='drop', decision=said)))
 
+    def test_a_message_the_base_cites_is_no_new_decision(self):
+        # The base keeps `voice` under message 123; only the date changes.
+        old = '2026-12-22 telegram:123 set'
+        base = shown(S1, settings='voice', decision=old)
+        for said in (old, '2026-12-23 telegram:123 set', '2026-12-22 telegram:123 set, move'):
+            self.assertTrue(gate.compare(base, shown(S1, decision=said)), said)
+        self.assertEqual(gate.compare(base, shown(S1, decision='2026-12-22 telegram:124 set')), [])
+        # Nor is one another row cites, nor the other link of a comment.
+        two = row(rid='r2', decision=old) + '\n' + shown(S1, settings='voice')
+        self.assertTrue(gate.compare(two, row(rid='r2') + '\n' + shown(S1, decision='2026-12-23 telegram:123 set')))
+        link = '2026-12-22 https://github.com/a/b/{}/1#issuecomment-2 set'
+        self.assertTrue(gate.compare(shown(S1, settings='voice', decision=link.format('issues')),
+                                     shown(S1, decision=link.format('pull'))))
+
     def test_the_catalog_before_the_gate_freezes_what_was_missing(self):
         old = f'{gate.OLD_HEADER}\n{gate.OLD_RULE}\n| r1 | s | o | keep | N | core | `{TEST}` | — |'
         self.assertEqual(gate.compare(old, row(TEST) + '\n' + row(rid='r2')), [])

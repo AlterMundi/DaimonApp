@@ -1854,7 +1854,7 @@ async fn a_queued_heartbeat_return_is_fenced_before_its_supersession_check() {
         for step in 1..=6 {
             advance(&mut driver, &h.id, step);
         }
-        driver.flip(&h.id, t).unwrap();
+        driver.flip(&h.id, || t).unwrap();
         driver.release(&h.id, t).unwrap();
     }
     let turn = QueuedTurn {

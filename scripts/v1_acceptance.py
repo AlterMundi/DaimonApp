@@ -128,6 +128,11 @@ class Row:
         m = DECISION.fullmatch(self.decision)
         return tuple(m[2].split(', ')) if m else ()
 
+    def cites(self):
+        """The message its decision cites, None when it has none."""
+        m = DECISION.fullmatch(self.decision)
+        return citation(m[1]) if m else None
+
 
 def refs(cell):
     return [(p, c.replace('\\|', '|')) for p, c in REF.findall(cell)]
@@ -365,6 +370,9 @@ def compare(base_text, text):
     old = {r.id: r for r in before}
     # A base from before the gate has no status: today's state is frozen here.
     frozen = any(r.v1 and r.legacy for r in before)
+    # A message the base cites already, in any row and with any date, has
+    # decided what it decided.
+    decided = {r.cites() for r in before} - {None}
 
     def lost(before, after):
         """The scenarios that left a cell, and the one of them that its suite
@@ -374,7 +382,7 @@ def compare(base_text, text):
         return gone, next((c for p, c in gone if written(p, c.strip(), names)), None)
     for rid in sorted(set(old) | set(now)):
         was, new = old.get(rid), now.get(rid)
-        fresh = new is not None and (was is None or new.decision != was.decision)
+        fresh = new is not None and new.cites() not in decided
 
         def loses(kind, what, new=new, fresh=fresh, rid=rid):
             if not (fresh and kind in new.allows()):

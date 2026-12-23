@@ -567,7 +567,7 @@ pub(crate) fn incoming(
                     }
                 }
             }
-            Step::Verified => flag.with(|s| s.flip(&h.id, now()).map(|_| ())),
+            Step::Verified => flag.with(|s| s.flip(&h.id, now).map(|_| ())),
             Step::Flipped => flag.with(|s| s.release(&h.id, now()).map(|_| ())),
         };
         match written {
@@ -1190,7 +1190,7 @@ mod tests {
                         .with(|s| match *step {
                             "imported" => s.imported(&h.id, now()).map(|_| ()),
                             "verified" => s.verified(&h.id, true, now()).map(|_| ()),
-                            "flip" => s.flip(&h.id, now()).map(|_| ()),
+                            "flip" => s.flip(&h.id, now).map(|_| ()),
                             _ => s.release(&h.id, now()).map(|_| ()),
                         })
                         .ok_or("poisoned")));

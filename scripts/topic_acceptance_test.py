@@ -27,7 +27,9 @@ CREATE TABLE gateway_goals(chat_id INTEGER, thread_id INTEGER);
 CREATE TABLE interaction_session_requests(caller_chat INTEGER, caller_topic INTEGER, target_instruction INTEGER);
 CREATE TABLE interaction_instructions(id INTEGER, session_id INTEGER);
 CREATE TABLE arbiter_consultations(caller_chat INTEGER, caller_topic INTEGER);
-CREATE TABLE interaction_creations(entry_chat INTEGER, entry_topic INTEGER);
+CREATE TABLE interaction_creations(entry_chat INTEGER, entry_topic INTEGER, doc TEXT, topic INTEGER);
+CREATE TABLE new_topic_harness(session_id INTEGER, harness TEXT);
+CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, execution_harness TEXT);
 CREATE TABLE interaction_workflows(entry_chat INTEGER, entry_topic INTEGER);
 CREATE TABLE team_tasks(chat_id INTEGER, owner_topic INTEGER, created_by_topic INTEGER);
 INSERT INTO sessions VALUES(1, 100, 8, 100), (2, 100, 9, 100);
@@ -92,7 +94,7 @@ class Report(unittest.TestCase):
         self.assertNotIn('secret', json.dumps(self.make()))
 
     def test_a_fresh_topic_is_measured_by_the_one_it_replaces(self):
-        self.db.execute('INSERT INTO interaction_creations VALUES(100, 9)')
+        self.db.execute('INSERT INTO interaction_creations VALUES(100, 9, "{}", NULL)')
         self.assertEqual(self.make()['evidence']['creation'], 0)
         got = self.make(replaces='100:9')
         self.assertEqual((got['evidence']['creation'], got['measured'], got['conversation']), (1, ['100:8', '100:9'], '100:8'))
@@ -113,6 +115,37 @@ class Report(unittest.TestCase):
         self.assertEqual(self.make()['evidence']['command:effort'], 1)
         with self.assertRaises(ValueError):
             report.aliases('fn other() {}')
+
+    def used(self, **more):
+        return sorted(t.split(':')[1] for t, n in self.make(**more)['evidence'].items() if t.startswith('harness:') and n)
+
+    def test_the_harness_of_both_topics_counts(self):
+        # Codex 100:8 takes over 100:9, which the old engine recorded on Claude.
+        self.db.execute("INSERT INTO new_topic_harness VALUES(2, 'claude')")
+        self.assertEqual(self.used(), ['codex'])
+        self.assertEqual(self.used(replaces='100:9'), ['claude', 'codex'])
+        # What its last turn ran with, and what it was created with, count too.
+        for name in ('codex', 'antigravity'):
+            self.db.execute('INSERT INTO turns(session_id, execution_harness) VALUES(2, ?)', (name,))
+        self.db.execute("DELETE FROM new_topic_harness")
+        self.assertEqual(self.used(replaces='100:9'), ['antigravity', 'codex'])
+        self.db.execute("INSERT INTO new_topic_harness VALUES(2, 'claude')")
+        self.db.execute('INSERT INTO interaction_creations VALUES(100, 1, ?, 9)',
+                        (json.dumps({'context': {'empty_profile': {'harness': 'muse'}}}),))
+        self.assertEqual(self.used(replaces='100:9'), ['antigravity', 'claude', 'codex', 'muse'])
+
+    def test_a_route_is_its_harness_and_an_unknown_one_is_any(self):
+        every = ['antigravity', 'claude', 'codex', 'muse']
+        for name, want in (('claude-agent-sdk', ['claude']), ('claude-sdk', ['claude']), ('codex', ['codex']),
+                           ('acp-antigravity', ['antigravity']), ('agy-sdk', ['antigravity']), ('acp-muse', ['muse']),
+                           ('acp-goose', every), ('something', every), (None, every)):
+            self.entry['conversation']['harness'] = name
+            self.assertEqual(self.used(), want, name)
+        self.entry['conversation']['harness'] = 'codex'
+        self.entry['adapters'] = {'acp-muse': {}}
+        self.assertEqual(self.used(), ['codex', 'muse'])
+        # The old engine says nothing of the topic it takes over.
+        self.assertEqual(self.used(replaces='100:9'), every)
 
     def test_the_settings_are_the_entrys(self):
         off = self.make()['settings']

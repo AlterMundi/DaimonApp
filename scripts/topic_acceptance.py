@@ -71,6 +71,10 @@ MEASURES = {
 COMMANDS = v1_acceptance.ROOT / 'src' / 'commands.rs'
 KINDS = ('kind:media', 'kind:forward', 'kind:voice', 'kind:quote')
 HARNESSES = ('harness:claude', 'harness:codex', 'harness:antigravity', 'harness:muse')
+# The harness of each name an entry or the old engine's store gives one.
+FAMILIES = {'claude': 'claude', 'claude-sdk': 'claude', 'claude-agent-sdk': 'claude', 'codex': 'codex',
+            'antigravity': 'antigravity', 'acp-antigravity': 'antigravity', 'agy-sdk': 'antigravity',
+            'muse': 'muse', 'acp-muse': 'muse'}
 
 
 def measurable(term):
@@ -143,15 +147,35 @@ def seen(db, human, chat, topic):
     return n
 
 
+def harnesses(db, entry, chat, topic):
+    """The `harness:` evidence of one topic: what the old engine recorded for it
+    and ran its last turn with, and for the entry's own (`entry`) what it serves.
+    One this cannot tell, or has no family for, may be any: all count."""
+    at = {'chat': chat, 'topic': topic}
+    names = {h for (h,) in db.execute(f'SELECT harness FROM new_topic_harness WHERE session_id IN {S}'
+                                      f' UNION SELECT execution_harness FROM turns WHERE id = (SELECT max(id) FROM turns WHERE session_id IN {S})', at)}
+    # The harness chosen when the topic was created (`empty_profile`).
+    for (profile,) in db.execute("SELECT json_extract(doc, '$.context.empty_profile') FROM interaction_creations"
+                                 ' WHERE entry_chat = :chat AND topic = :topic', at):
+        if profile:
+            names.add(json.loads(profile).get('harness', 'codex'))
+    if entry:
+        names |= {entry['conversation'].get('harness'), *entry.get('adapters', {})}
+    if not names or names - set(FAMILIES):
+        return set(HARNESSES)
+    return {f'harness:{FAMILIES[n]}' for n in names}
+
+
 def evidence(db, terms, entry, human, chat, topic):
+    """`entry`: the configuration of the topic's entry, None for one replaced."""
     found = seen(db, human, chat, topic)
-    served = {entry['conversation'].get('harness'), *entry.get('adapters', {})}
+    served = harnesses(db, entry, chat, topic)
     out = {}
     for term in sorted(terms):
         if term in MEASURES:
             out[term] = db.execute(MEASURES[term], {'chat': chat, 'topic': topic, 'human': human}).fetchone()[0] + found.get(term, 0)
         elif term.startswith('harness:'):
-            out[term] = int(term.split(':', 1)[1] in served)
+            out[term] = int(term in served)
         elif measurable(term):
             out[term] = found.get(term, 0)
         else:
@@ -209,7 +233,7 @@ def make(key, entry, store, wanted, record, given=(), now=None, replaces=None):
     terms = {part for r in wanted['rows'] for u in r['used'] for part in u.split('+')} - {'always', 'none'}
     terms |= {f'surface:{s}' for r in wanted['rows'] for s in r['surfaces'] if s not in ('telegram', 'daimon', 'owner')}
     with contextlib.closing(open_store(store)) as db:
-        found = [evidence(db, terms, entry, human, *place) for place in measured]
+        found = [evidence(db, terms, entry if place == measured[0] else None, human, *place) for place in measured]
         return {
             'schema': wanted['schema'], 'conversation': key, 'commit': wanted['commit'],
             'catalogue_sha256': wanted['catalogue_sha256'], 'accepted_commit': record['commit'],

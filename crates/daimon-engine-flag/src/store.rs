@@ -546,18 +546,20 @@ impl FlagStore {
         engine: Engine,
         now: u64,
     ) -> Result<Owner, FlagError> {
-        self.assign_with(key, engine, now, None)
+        self.assign_with(key, engine, || now, None)
     }
 
-    /// [`Self::assign`] under an accepted report, which its history keeps.
+    /// [`Self::assign`] under an accepted report, which its history keeps and
+    /// which still has to hold once the store is this writer's (`clock`).
     pub fn assign_with(
         &mut self,
         key: &ConversationKey,
         engine: Engine,
-        now: u64,
+        clock: impl FnOnce() -> u64,
         accepted: Option<&Accepted>,
     ) -> Result<Owner, FlagError> {
         let tx = self.tx()?;
+        let now = clock();
         let existing = owner_in(&tx, key)?;
         let recorded: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM owners WHERE conversation = ?1)
@@ -571,6 +573,9 @@ impl FlagStore {
                 return Ok(existing);
             }
             return Err(FlagError::Conflict(key.clone()));
+        }
+        if let Some(why) = over(&serde_json::to_value(accepted)?, now) {
+            return Err(FlagError::Unaccepted(key.as_str().into(), why));
         }
         tx.execute(
             "INSERT INTO owners(conversation, engine, revision, position, changed_at) VALUES(?1, ?2, 0, 0, ?3)",
@@ -1227,9 +1232,11 @@ impl FlagStore {
     /// engine at the expected revision, the outgoing engine's journal
     /// position is still the recorded one, and the handover is still in
     /// progress (not aborted by a stop, not expired). The incoming engine
-    /// takes items from that position on.
-    pub fn flip(&mut self, id: &str, now: u64) -> Result<Owner, FlagError> {
+    /// takes items from that position on. `clock` is read once the store is
+    /// this writer's: waiting for another one takes time off a report.
+    pub fn flip(&mut self, id: &str, clock: impl FnOnce() -> u64) -> Result<Owner, FlagError> {
         let tx = self.tx()?;
+        let now = clock();
         expire_in(&tx, now)?;
         let mut h = handover_by_id(&tx, id)?.ok_or_else(|| FlagError::NoHandover(id.into()))?;
         if h.step != Step::Verified {

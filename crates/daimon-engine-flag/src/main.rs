@@ -102,7 +102,7 @@ fn flip(store: &mut FlagStore, id: &str, t: u64) -> Result<Value, String> {
         Some(why) => Err(format!(
             "handover {id} does not flip: {why}; abort it and begin again, with a new report of this release"
         )),
-        None => value(store.flip(id, t)),
+        None => value(store.flip(id, now)),
     }
 }
 
@@ -118,7 +118,7 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
         "assign" => {
             let to = Engine::parse(arg(args, 2)?).map_err(|e| e.to_string())?;
             let accepted = gate(&key()?, to, args, 3)?;
-            value(store.assign_with(&key()?, to, t, accepted.as_ref()))
+            value(store.assign_with(&key()?, to, now, accepted.as_ref()))
         }
         "handover" => value(store.handover(&key()?)),
         "journal" => value(store.journal(&key()?)),

@@ -184,13 +184,13 @@ fn a_report_that_ended_meanwhile_does_not_flip_and_never_holds_a_flipped_one() {
     let (a, b, c) = (verified(&late), verified(&good), verified(&cut));
     assert!(s.unaccepted(&a, 100).unwrap().is_none());
     assert!(s.unaccepted(&a, 101).unwrap().unwrap().contains("24 hours"));
-    assert!(matches!(s.flip(&a, 101), Err(FlagError::Unaccepted(..))));
+    assert!(matches!(s.flip(&a, || 101), Err(FlagError::Unaccepted(..))));
     assert_eq!(s.owner(&late).unwrap().engine, Engine::Old);
     s.abort(&a, "over", 102).unwrap();
 
-    s.flip(&b, 100).unwrap();
+    s.flip(&b, || 100).unwrap();
     assert!(s.unaccepted(&b, far).unwrap().is_none());
-    s.flip(&c, 100).unwrap();
+    s.flip(&c, || 100).unwrap();
     s.release(&b, 501).unwrap();
     // A driver that starts again releases what flipped, so nothing is left
     // for a release of its own.
@@ -204,4 +204,60 @@ fn a_report_that_ended_meanwhile_does_not_flip_and_never_holds_a_flipped_one() {
     // And the way back asks for none.
     let back = s.begin(&good, Engine::Old, 600, far).unwrap();
     assert!(s.unaccepted(&back.id, far).unwrap().is_none());
+}
+
+type Way<'a> = &'a mut dyn FnMut(&mut FlagStore) -> Result<daimon_engine_flag::Owner, FlagError>;
+
+/// Two moves whose report ends while another writer holds the store: the time
+/// is the one at which they get it.
+#[test]
+fn the_time_spent_waiting_for_the_store_counts() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    let accepted = Accepted {
+        commit: daimon_engine_flag::acceptance::commit().into(),
+        report_sha256: String::new(),
+        words: std::collections::BTreeMap::new(),
+        until: 100,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let mut s = FlagStore::open(&path).unwrap();
+    let (moved, created) = (ConversationKey::new("1:1"), ConversationKey::new("1:2"));
+    let far = u64::MAX / 4;
+    let h = s
+        .begin_with(&moved, Engine::New, 1, far, Some(&accepted))
+        .unwrap();
+    s.at_rest(&h.id, 2).unwrap();
+    s.writer_yielded(&h.id, Some(WriterEvidence::NotDeclared), 3)
+        .unwrap();
+    s.exported(&h.id, "d", 4).unwrap();
+    s.positioned(&h.id, 5).unwrap();
+    s.imported(&h.id, 6).unwrap();
+    s.verified(&h.id, true, 7).unwrap();
+
+    let time = AtomicU64::new(99);
+    let mut flip = |s: &mut FlagStore| s.flip(&h.id, || time.load(SeqCst));
+    let mut assign = |s: &mut FlagStore| {
+        s.assign_with(&created, Engine::New, || time.load(SeqCst), Some(&accepted))
+    };
+    let ways: [Way<'_>; 2] = [&mut flip, &mut assign];
+    for to_new in ways {
+        time.store(99, SeqCst);
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let time = &time;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                time.store(101, SeqCst);
+                other.execute_batch("COMMIT").unwrap();
+            });
+            let got = to_new(&mut s);
+            assert!(matches!(got, Err(FlagError::Unaccepted(..))), "{got:?}");
+        });
+    }
+    for key in [&moved, &created] {
+        assert_eq!(s.owner(key).unwrap().engine, Engine::Old);
+    }
+    s.abort(&h.id, "over", 102).unwrap();
 }
