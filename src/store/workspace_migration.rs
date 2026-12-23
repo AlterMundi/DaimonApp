@@ -605,7 +605,7 @@ impl Store {
         human: i64,
         session: i64,
         console: Option<&Value>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let row = migration_on(&tx, id)?.context("Unknown migration")?;
@@ -621,7 +621,9 @@ impl Store {
             row.0.target_cwd == std::path::Path::new(&cwd),
             "Topic directory changed after the migration"
         );
-        match console {
+        // Whether this call placed the fence: false when an earlier attempt's
+        // fence was already there (that attempt may have moved history).
+        let placed = match console {
             // Fence abort before any console effect; a settle in progress or a
             // failed one is finished by rerunning it with the same ID.
             None => {
@@ -629,7 +631,7 @@ impl Store {
                 tx.execute(
                     "INSERT INTO bot_state(key,value) VALUES(?1,'settling') ON CONFLICT(key) DO NOTHING",
                     [settled_key(id)],
-                )?;
+                )? == 1
             }
             Some(console) => {
                 tx.execute(
@@ -637,10 +639,11 @@ impl Store {
                      ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     params![settled_key(id), console.to_string()],
                 )?;
+                true
             }
-        }
+        };
         tx.commit()?;
-        Ok(())
+        Ok(placed)
     }
 
     /// Remove a settle fence that no console effect followed.
@@ -817,6 +820,86 @@ mod tests {
                 .claude_workspace_relocation(key, session, std::path::Path::new("/new"))
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    const SETTLE_ID: &str = "018f0c7e-0000-7000-8000-0000000000c2";
+
+    /// A committed Claude migration from /old to /new, ready to settle.
+    fn settle_fixture() -> (tempfile::NamedTempFile, Store, SessionKey, i64) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store
+            .ensure_session(key, 100, &super::super::tests::defaults())
+            .unwrap()
+            .id;
+        store
+            .set_session_cwd(key, std::path::Path::new("/new"))
+            .unwrap();
+        let native = "0b6b3f5e-9a31-4c47-8d2f-2b1a7f0c1e11";
+        turn(&store, session, "failed", Some(native));
+        store
+            .record_workspace_repair(&migration(SETTLE_ID, key, session, native, "/old", "/new"))
+            .unwrap();
+        (file, store, key, session)
+    }
+
+    #[test]
+    fn a_retry_never_withdraws_the_fence_an_earlier_attempt_placed() {
+        let (_file, store, key, session) = settle_fixture();
+        let id = SETTLE_ID;
+        // The first attempt places the fence; its worker dies after moving
+        // the transcript, before the profile: the fence stays.
+        assert!(
+            store
+                .record_workspace_settle(id, key, 100, session, None)
+                .unwrap()
+        );
+        // The retry finds it already there: it did not place it, so a
+        // refusal of the retry does not withdraw it and abort stays refused.
+        assert!(
+            !store
+                .record_workspace_settle(id, key, 100, session, None)
+                .unwrap()
+        );
+        assert!(
+            store
+                .abort_workspace_migration(id, key, 100, session)
+                .is_err()
+        );
+        // With the end proven, the retry finishes the move.
+        store
+            .record_workspace_settle(
+                id,
+                key,
+                100,
+                session,
+                Some(&serde_json::json!({"settled": true})),
+            )
+            .unwrap();
+        let (_, value) = store.workspace_migration(id, key, 100).unwrap().unwrap();
+        assert_eq!(value["console_settle"], "settled");
+    }
+
+    #[test]
+    fn a_first_attempt_refused_withdraws_its_own_fence_and_abort_is_allowed() {
+        let (_file, store, key, session) = settle_fixture();
+        let id = SETTLE_ID;
+        assert!(
+            store
+                .record_workspace_settle(id, key, 100, session, None)
+                .unwrap()
+        );
+        store.withdraw_workspace_settle(id).unwrap();
+        let (_, value) = store.workspace_migration(id, key, 100).unwrap().unwrap();
+        assert_eq!(value["console_settle"], "none");
+        store
+            .abort_workspace_migration(id, key, 100, session)
+            .unwrap();
+        assert_eq!(
+            store.get_session(key).unwrap().unwrap().cwd,
+            PathBuf::from("/old")
         );
     }
 

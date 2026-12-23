@@ -107,7 +107,16 @@ finishes the move while the topic is idle:
   the migration, and the readback upgrades it to `settled`. From the first
   record `abort` is refused: recover forward. A settle that failed, timed out
   or was refused is finished by rerunning it with the same ID, which is
-  idempotent. A person who attaches and types between the idle checks and the
+  idempotent. A refusal before any effect (`effects: false`), or a worker
+  that could not be launched, withdraws the fence only when this attempt
+  placed it: a fence already there when the attempt began belongs to an
+  earlier attempt, which may have moved the transcript before it died, so it
+  stays whatever the refusal says and abort stays refused. The retry finishes
+  the move as soon as the previous console's end is proven. If that end can
+  never be proven (a console that survives every stop), an operator stops the
+  console's systemd unit and ends any process still running Claude on that
+  session, then reruns the settle; until then the topic's held messages name
+  the same exits, and `/new` starts a fresh conversation in the topic. A person who attaches and types between the idle checks and the
   stop can lose that unsent draft; nothing that reached Claude is lost.
 - `topics workspace repair TOPIC SESSION_ID MIGRATION_ID NATIVE_SESSION PREVIOUS_DIRECTORY`
   is for a Claude topic whose Gateway directory already names its own folder

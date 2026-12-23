@@ -5543,6 +5543,14 @@ impl Store {
                     // Held for capacity or a busy console; shown to the human.
                     | "claude_pinned_subscription_scope_unavailable"
                     | "claude_pinned_subscription_unavailable"
+                    // Held until the slot of the login that owns the session has room.
+                    | "claude_owner_subscription_unavailable"
+                    // Held until a move to that owner's slot is allowed.
+                    | "claude_owner_move_unavailable"
+                    // Held: a move found its console's end unconfirmed; nothing moved.
+                    | "console_stop_unconfirmed"
+                    // Held: the session's history is not proven; nothing ran or moved.
+                    | "claude_continuation_history_unverified"
                     // Held for an owner configuration fix; the session is kept.
                     | "claude_resume_scope_unproved"
                     | "claude_subscription_pool_unavailable"
