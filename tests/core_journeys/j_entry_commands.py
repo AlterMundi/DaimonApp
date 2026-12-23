@@ -19,6 +19,7 @@ C6. One rename at a time; one posted without an answer, across a restart, is
     told as uncertain once and never posted again.
 C7. /new opens a new native session at rest (the renewal of /renew), names the
     topic when a name is given, and changes nothing while a turn runs.
+C9. /clear does what /new does.
 C8. A command this entry does not offer is still answered.
 
 usage: j_entry_commands.py <daimon-test-entry> <daimon-reference-adapter>
@@ -161,6 +162,30 @@ def new_session():
         assert native != old, 'the renewed conversation ran in the archived native session'
 
 
+def cleared():
+    with Rig() as x:
+        x.say('Before clear')
+        wait('the answer', lambda: x.texts('Before clear'))
+        first = topic(x)['session']
+        x.say('Long [fixture:hold]')
+        wait('running', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+        asked = command(x, '/clear')
+        [text] = wait('refused', lambda: replies(x, asked))
+        assert text.startswith('Not renewed: ') and text.endswith('Nothing was changed.'), text
+        assert topic(x)['session'] == first
+        command(x, '/stop')
+        wait('stopped', lambda: topic(x)['stop_state'] == 'stopped')
+        command(x, '/resume')
+        wait('resumed', lambda: not topic(x)['stopped'])
+        asked = command(x, '/clear')
+        [text] = wait('told', lambda: replies(x, asked))
+        assert text.startswith('Session renewed') and topic(x)['session'] != first and not x.bot.renames, text
+        x.say('After clear')
+        wait('the answer', lambda: x.texts('After clear'))
+        assert received(x, 'After clear')[0][0] != received(x, 'Before clear')[0][0], 'the archived native session ran'
+        assert not received(x, '/clear'), 'the model read the command'
+
+
 def settings(x):
     return json.loads((x.root / 'entry' / 'settings.json').read_text()) \
         if (x.root / 'entry' / 'settings.json').exists() else {}
@@ -291,4 +316,5 @@ if __name__ == '__main__':
          ('C5 /rename renames the topic once through the relay', rename),
          ('C6 one rename at a time, and an unanswered one is uncertain', renames),
          ('C7 /new opens a new native session at rest only, and names the topic', new_session),
+         ('C9 /clear does what /new does: a new native session, at rest only', cleared),
          ('C8 a command not offered is still answered', unavailable)])

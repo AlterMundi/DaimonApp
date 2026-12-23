@@ -64,7 +64,7 @@ pub(crate) enum Item {
         op: HumanGoal,
         reply: ReturnAddress,
     },
-    /// The paired human's `/new [NAME]`: the renewal of `/renew`, and the
+    /// The paired human's `/new [NAME]` (also `/clear`): the renewal of `/renew`, and the
     /// topic's new name once it is renewed (the author verified at ingress).
     New {
         author: Author,
@@ -869,14 +869,16 @@ fn command(
             },
             Err(refused) => *refused,
         },
-        ("/new", name) => match paired(config, author, &reply, "open a new session here") {
-            Ok(author) => Item::New {
-                author,
-                name: name.to_owned(),
-                reply,
-            },
-            Err(refused) => *refused,
-        },
+        ("/new" | "/clear", name) => {
+            match paired(config, author, &reply, "open a new session here") {
+                Ok(author) => Item::New {
+                    author,
+                    name: name.to_owned(),
+                    reply,
+                },
+                Err(refused) => *refused,
+            }
+        }
         _ => return None,
     })
 }
