@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
     ControllerOp, ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn,
-    Request, SteerAck, TurnInput, WaitCondition,
+    Request, SteerAck, TaskEnded, TurnInput, WaitCondition,
 };
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
@@ -120,6 +120,15 @@ pub enum SteerAnswer {
     Declined,
 }
 
+/// One task the harness runs in the background.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackgroundTask {
+    /// The harness's id of it; empty where it gives none.
+    pub id: String,
+    /// How the harness describes it.
+    pub what: String,
+}
+
 /// Normalized native events.
 #[derive(Debug, Clone)]
 pub enum Native {
@@ -186,10 +195,20 @@ pub enum Native {
     /// Background work woke the native session: the tool that started it,
     /// where the harness names it.
     Woken(Option<String>),
+    /// The harness gave the model the end of this background task to read, by
+    /// its id. The core is told once the native turn that read it completed.
+    Told(String),
     /// The harness's own background work now, as it describes each task;
     /// empty when none is left. The core parks a goal that would continue
     /// while some is pending, and its end wakes the goal.
-    Background(Vec<String>),
+    Background(Vec<BackgroundTask>),
+    /// One of those tasks ended, as the harness said it, and the ones left.
+    TaskEnded {
+        /// How it ended, named as it was described.
+        ended: TaskEnded,
+        /// What is left.
+        tasks: Vec<BackgroundTask>,
+    },
     /// The native turn ended.
     Ended(End),
     /// The turn's prompt is proven refused before any work. Where the session
@@ -820,7 +839,9 @@ pub(crate) struct Driver<B: Backend> {
     /// or its stop hook).
     result_due: bool,
     /// The harness's background work as the core was last told.
-    background: Vec<String>,
+    background: Vec<BackgroundTask>,
+    /// The ended tasks the model read of in the native turn that runs.
+    told: Vec<String>,
 }
 
 /// Runs an adapter (or one of its helpers) with this backend; returns the
@@ -965,42 +986,102 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         woken: Vec::new(),
         result_due: false,
         background: Vec::new(),
+        told: Vec::new(),
     };
     d.run()
 }
 
-/// The `goal_wait` tool's arguments as a controller call: one condition at
-/// most, in seconds as the model gives them.
-fn goal_wait(args: &Value) -> Result<ControllerOp, String> {
+/// A tool's number of seconds, in milliseconds.
+fn millis(args: &Value, key: &str) -> Option<u64> {
+    args[key].as_u64().map(|s| s.saturating_mul(1000))
+}
+
+/// What a tool waits for: `seconds`, `unit` or `units`, `file` or `files`;
+/// any of them, or all with `all`. None given: only a message.
+fn conditions(args: &Value) -> Result<WaitCondition, String> {
     // Not offered (v1): a model-chosen program on the host. Said, not
     // ignored, so the call is not taken as a wait for a message only.
     if !args["command"].is_null() {
-        return Err("command is not a goal_wait condition: wait on seconds, unit or file".into());
+        return Err(
+            "command is not a condition: wait on seconds, unit or file (run the command yourself and have it write a file at its end)"
+                .into(),
+        );
     }
-    let secs = |k: &str| args[k].as_u64().map(|s| s.saturating_mul(1000));
-    let mut on = Vec::new();
-    if let Some(after_ms) = secs("seconds") {
-        on.push(WaitCondition::Time { after_ms });
-    }
-    if let Some(unit) = args["unit"].as_str() {
-        on.push(WaitCondition::Unit {
-            unit: unit.to_string(),
-            user: args["user_unit"].as_bool().unwrap_or(false),
-        });
-    }
-    if let Some(path) = args["file"].as_str() {
-        on.push(WaitCondition::File {
-            path: path.to_string(),
-        });
-    }
-    if on.len() > 1 {
-        return Err("give one condition at most: seconds, unit or file".into());
-    }
+    let names = |one: &str, many: &str| -> Result<Vec<String>, String> {
+        let wrong = || format!("{one} is text and {many} a list of texts");
+        let mut out = Vec::new();
+        for key in [one, many] {
+            match &args[key] {
+                Value::Null => {}
+                Value::String(s) => out.push(s.clone()),
+                Value::Array(all) => {
+                    for s in all {
+                        out.push(s.as_str().ok_or_else(wrong)?.to_string());
+                    }
+                }
+                _ => return Err(wrong()),
+            }
+        }
+        Ok(out)
+    };
+    let user = args["user_unit"].as_bool().unwrap_or(false);
+    let mut of: Vec<WaitCondition> = millis(args, "seconds")
+        .map(|after_ms| WaitCondition::Time { after_ms })
+        .into_iter()
+        .collect();
+    of.extend(
+        names("unit", "units")?
+            .into_iter()
+            .map(|unit| WaitCondition::Unit { unit, user }),
+    );
+    of.extend(
+        names("file", "files")?
+            .into_iter()
+            .map(|path| WaitCondition::File { path }),
+    );
+    Ok(match of.len() {
+        0 => WaitCondition::Message,
+        1 => of.remove(0),
+        _ if args["all"].as_bool().unwrap_or(false) => WaitCondition::All { of },
+        _ => WaitCondition::Any { of },
+    })
+}
+
+/// The `goal_wait` tool's arguments as a controller call.
+fn goal_wait(args: &Value) -> Result<ControllerOp, String> {
     Ok(ControllerOp::GoalWait {
         reason: args["reason"].as_str().unwrap_or_default().to_string(),
-        on: on.pop().unwrap_or_default(),
-        deadline_ms: secs("deadline_seconds"),
-        every_ms: secs("every_seconds"),
+        on: conditions(args)?,
+        deadline_ms: millis(args, "deadline_seconds"),
+        every_ms: millis(args, "every_seconds"),
+    })
+}
+
+/// The `register_worker` tool's arguments as a controller call.
+fn register_worker(args: &Value) -> Result<ControllerOp, String> {
+    let on = conditions(args)?;
+    if on == WaitCondition::Message {
+        return Err(
+            "say what marks its end: file (an absolute path it writes at its end, best with its exit code inside), unit or seconds"
+                .into(),
+        );
+    }
+    Ok(ControllerOp::Worker {
+        label: args["label"].as_str().unwrap_or_default().to_string(),
+        on,
+        check_ms: millis(args, "check_seconds"),
+        every_ms: millis(args, "every_seconds"),
+    })
+}
+
+/// The `report` tool's arguments as a controller call.
+fn report(args: &Value) -> Result<ControllerOp, String> {
+    let state = serde_json::from_value(args["state"].clone())
+        .map_err(|_| "state is progress, done, blocked or declined")?;
+    Ok(ControllerOp::Report {
+        commission: args["commission"].as_str().unwrap_or_default().to_string(),
+        state,
+        text: args["text"].as_str().unwrap_or_default().to_string(),
     })
 }
 
@@ -2037,8 +2118,17 @@ impl<B: Backend> Driver<B> {
             Native::Busy => self.busy = true,
             Native::Background(tasks) => {
                 if tasks != self.background {
-                    self.background.clone_from(&tasks);
-                    Kit::emit(&AdapterEvent::Background { tasks });
+                    self.background = tasks;
+                    self.tell_background(Vec::new(), Vec::new());
+                }
+            }
+            Native::TaskEnded { ended, tasks } => {
+                self.background = tasks;
+                self.tell_background(vec![ended], Vec::new());
+            }
+            Native::Told(id) => {
+                if !self.told.contains(&id) {
+                    self.told.push(id);
                 }
             }
             Native::Woken(tool) => {
@@ -2118,6 +2208,12 @@ impl<B: Backend> Driver<B> {
                 }
             }
             Native::Ended(end) => {
+                // A turn that was cut may not have taken what it read: the
+                // core tells it then.
+                let told = std::mem::take(&mut self.told);
+                if matches!(end, End::Completed) && !told.is_empty() {
+                    self.tell_background(Vec::new(), told);
+                }
                 let of_a_turn = self.in_turn() || self.result_due;
                 self.ended(&end);
                 self.result_due = false;
@@ -2136,6 +2232,7 @@ impl<B: Backend> Driver<B> {
                 self.tools.clear();
                 self.outside_over();
                 self.woken.clear();
+                self.told.clear();
                 self.result_due = false;
             }
             // An answer for another revision than the current goal's says
@@ -2161,6 +2258,17 @@ impl<B: Backend> Driver<B> {
                 Kit::emit(&AdapterEvent::ControllerCall { call, turn, op });
             }
         }
+    }
+
+    /// The background work as it is now, and what changed of it.
+    fn tell_background(&self, ended: Vec<TaskEnded>, told: Vec<String>) {
+        let ids: Vec<String> = self.background.iter().map(|t| t.id.clone()).collect();
+        Kit::emit(&AdapterEvent::Background {
+            tasks: self.background.iter().map(|t| t.what.clone()).collect(),
+            ids,
+            ended,
+            told,
+        });
     }
 
     /// The turn's account refused its prompt before any work.
@@ -2627,7 +2735,11 @@ impl<B: Backend> Driver<B> {
             "goal_clear" => ControllerOp::GoalClear,
             "goal_pause" => ControllerOp::GoalPause,
             "goal_resume" => ControllerOp::GoalResume,
-            "goal_wait" => match goal_wait(args) {
+            name @ ("goal_wait" | "register_worker" | "report") => match match name {
+                "goal_wait" => goal_wait(args),
+                "register_worker" => register_worker(args),
+                _ => report(args),
+            } {
                 Ok(op) => op,
                 Err(why) => {
                     let _ = reply.send(json!({ "ok": false, "text": why }));
@@ -2700,7 +2812,10 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
         R::ConsultationChainTooLong => "Answer this question yourself, without forwarding it.",
         R::InvalidArguments => "Fix the arguments and call again.",
         R::NoGoal => {
-            "There is no active goal: goal_set sets one (goal_resume resumes a paused one)."
+            "There is no active goal: goal_set sets one (goal_resume resumes a paused one). Without a goal, goal_wait needs a condition or deadline_seconds."
+        }
+        R::NoCommission => {
+            "No commission of this conversation has that id: name the one the message or the register_worker answer gave (without an id, only the one request this turn serves is meant). A plain answer in this turn still reaches whoever asked."
         }
         R::GoalChanged => {
             "The goal changed while this turn ran: goal_get reads the current goal; goal_resume adopts it for this turn, then the other goal tools act on it."
@@ -2713,10 +2828,10 @@ mod tests {
     use daimon_core::contract::{ControllerOp, WaitCondition};
     use serde_json::json;
 
-    use super::goal_wait;
+    use super::{goal_wait, register_worker, report};
 
     #[test]
-    fn goal_wait_takes_one_condition_and_no_command() {
+    fn goal_wait_takes_conditions_and_no_command() {
         let op =
             goal_wait(&json!({ "reason": "CI", "unit": "ci.service", "deadline_seconds": 60 }));
         assert_eq!(
@@ -2732,6 +2847,49 @@ mod tests {
             })
         );
         assert!(goal_wait(&json!({ "reason": "x", "command": ["gh", "pr", "checks"] })).is_err());
-        assert!(goal_wait(&json!({ "reason": "x", "seconds": 5, "file": "/a" })).is_err());
+        let on = |args: serde_json::Value| match goal_wait(&args) {
+            Ok(ControllerOp::GoalWait { on, .. }) => on,
+            other => panic!("{other:?}"),
+        };
+        let (time, a, b) = (
+            WaitCondition::Time { after_ms: 5_000 },
+            WaitCondition::File { path: "/a".into() },
+            WaitCondition::File { path: "/b".into() },
+        );
+        assert_eq!(
+            on(json!({ "reason": "x", "seconds": 5, "file": "/a" })),
+            WaitCondition::Any {
+                of: vec![time, a.clone()]
+            }
+        );
+        assert_eq!(
+            on(json!({ "reason": "x", "files": ["/a", "/b"], "all": true })),
+            WaitCondition::All { of: vec![a, b] }
+        );
+        assert_eq!(on(json!({ "reason": "x" })), WaitCondition::Message);
+        assert!(goal_wait(&json!({ "reason": "x", "files": [1] })).is_err());
+    }
+
+    #[test]
+    fn a_worker_needs_a_mark_of_its_end_and_a_report_a_known_state() {
+        let op =
+            register_worker(&json!({ "label": "tests", "file": "/x/done", "check_seconds": 600 }));
+        assert_eq!(
+            op,
+            Ok(ControllerOp::Worker {
+                label: "tests".into(),
+                on: WaitCondition::File {
+                    path: "/x/done".into()
+                },
+                check_ms: Some(600_000),
+                every_ms: None,
+            })
+        );
+        assert!(register_worker(&json!({ "label": "tests" })).is_err());
+        assert!(report(&json!({ "state": "accepted" })).is_err());
+        assert!(matches!(
+            report(&json!({ "state": "done", "text": "all pass" })),
+            Ok(ControllerOp::Report { commission, .. }) if commission.is_empty()
+        ));
     }
 }

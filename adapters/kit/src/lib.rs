@@ -33,7 +33,9 @@ mod words;
 
 pub use args::{Args, Mode};
 pub use child::Proc;
-pub use driver::{Backend, End, Kit, Msg, Native, OpenReq, SteerAnswer, Waited, main_with};
+pub use driver::{
+    Backend, BackgroundTask, End, Kit, Msg, Native, OpenReq, SteerAnswer, Waited, main_with,
+};
 pub use files::Picture;
 pub use journal::{JTurn, Journal};
 pub use servers::{CONTROLLER, Offer, Server, Transport};

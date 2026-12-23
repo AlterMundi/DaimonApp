@@ -1797,7 +1797,12 @@ impl Core {
             if ended {
                 return refused(ControllerRefusal::StaleCapability);
             }
-            if arbiter_turn {
+            // What it was asked is its own to report, and its work to wait for.
+            let own = matches!(
+                op,
+                ControllerOp::Worker { .. } | ControllerOp::Report { .. }
+            );
+            if arbiter_turn && !own {
                 return refused(ControllerRefusal::OutOfScope);
             }
             // Stopped, or stopping: only the human's controls act.
@@ -1842,6 +1847,7 @@ impl Core {
                 goal,
                 consultation,
                 topic: None,
+                note: None,
             };
         match op {
             ControllerOp::GoalGet => ok(Some(goal_view(self.state.goals.get(&conv.id))), None),
@@ -1923,7 +1929,8 @@ impl Core {
                     self.sync_goal(&session);
                     self.continuation_follows(live.as_ref(), &conv.id);
                 }
-                let reply = self.goal_wait(&conv.id, &reason, on, deadline_ms, every_ms);
+                let reply =
+                    self.goal_wait(&conv.id, live.as_ref(), &reason, on, deadline_ms, every_ms);
                 if paused && matches!(reply, ControllerReply::Ok { .. }) {
                     self.show_goal_change(&conv.id, "resumed, to wait,");
                 }
@@ -1993,6 +2000,26 @@ impl Core {
                 );
                 ok(None, Some(cid))
             }
+            ControllerOp::Worker {
+                label,
+                on,
+                check_ms,
+                every_ms,
+            } => {
+                // Registering work is never refused for lack of authority:
+                // its end carries the one this turn has, or none.
+                let link = match named.map(|t| self.chain_authority(&conv, t)) {
+                    Some(Authority::Human(o)) => (Some(o), None),
+                    Some(Authority::Goal(revision, author)) => (None, Some((revision, author))),
+                    Some(Authority::Revoked | Authority::None) | None => (None, None),
+                };
+                self.register_worker(&conv, live.as_ref(), link, &label, on, check_ms, every_ms)
+            }
+            ControllerOp::Report {
+                commission,
+                state,
+                text,
+            } => self.report(&conv, live.as_ref(), &commission, state, &text),
             // No human original is needed (Nicolás, 2026-12-19, #1778).
             ControllerOp::CreateTopic { name } => {
                 self.request_topic(&conv, named.map(|t| &t.id), call, name)
@@ -2060,9 +2087,7 @@ impl Core {
                 .as_ref()
                 .and_then(|c| self.state.consultations.get(c))
                 .filter(|c| {
-                    c.from == conv.id
-                        && c.return_to == conv.id
-                        && return_of(&c.state) == Some(&o.id)
+                    c.from == conv.id && c.return_to == conv.id && super::brake::is_return(o)
                 })
             else {
                 continue;
@@ -2093,6 +2118,9 @@ impl Core {
                     |a| matches!(a, Authority::Goal(_, author) if *author == c.effective_author),
                 ) {
                     Some(a) => return a,
+                    // The end of its own work is no hop of a chain: with the
+                    // goal changed, the session goes on as itself.
+                    None if c.wait().is_some() => {}
                     None => revoked = true,
                 }
             }
@@ -2164,6 +2192,7 @@ impl Core {
             wake: crate::model::WakeClass::Evidence,
             dedup: None,
             envelope: None,
+            commission: None,
         };
         if inside {
             self.put_original(queued);
@@ -2192,6 +2221,7 @@ impl Core {
             chain_revoked: false,
             depth: self.consult_depth(live),
             stopped_early: None,
+            commission: None,
         });
         if let Some(h) = original {
             if let Some(mut o) = self.state.originals.get(&h).cloned() {
@@ -2747,6 +2777,7 @@ impl Core {
             wake: crate::model::WakeClass::Evidence,
             dedup,
             envelope: None,
+            commission: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: id,
@@ -2799,16 +2830,6 @@ enum Authority {
     Revoked,
     /// No human authority.
     None,
-}
-
-/// The return original of a closed consultation.
-fn return_of(state: &ConsultationState) -> Option<&OriginalId> {
-    match state {
-        ConsultationState::Open => None,
-        ConsultationState::Returned { original } | ConsultationState::Expired { original } => {
-            Some(original)
-        }
-    }
 }
 
 /// A person's goal command ([`Core::human_goal`]).

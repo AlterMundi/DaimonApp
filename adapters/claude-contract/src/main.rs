@@ -30,7 +30,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use daimon_adapter_kit::{Args, Backend, Kit, Offer, OpenReq, Picture, Server, Transport};
-use daimon_core::contract::{Capabilities, InterruptSupport, NativeGoal};
+use daimon_core::contract::{BackgroundSupport, Capabilities, InterruptSupport, NativeGoal};
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::RefusalReason;
 use serde_json::json;
@@ -50,6 +50,9 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         work_receipt: true,
         controller_tools: true,
         attachments: vec!["image/*".into(), "audio/*".into()],
+        // Claude lists its tasks, says how each ended and reopens its own
+        // session then.
+        background: Some(BackgroundSupport { wakes: true }),
         ..Capabilities::default()
     })
 }

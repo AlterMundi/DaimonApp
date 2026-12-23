@@ -197,12 +197,17 @@ fn outside_the_deadline_tells_whether_it_is_still_asked() {
         }
         s.advance(config().consultation_deadline_ms + 1);
         let obs = s.obs();
-        assert!(matches!(
-            obs.consultations[0].state,
-            ConsultationState::Expired { .. }
-        ));
-        let told = "No answer yet. Unless a Stop withdrew it, it is still asked; a later answer comes as a session result.";
-        assert!(obs.originals.iter().any(|o| o.text == told), "{stopped}");
+        // A Stop ended the chain; otherwise it is checked and stays open.
+        let state = &obs.consultations[0].state;
+        let expired = matches!(state, ConsultationState::Expired { .. });
+        assert_eq!(expired, stopped, "{state:?}");
+        let told = if stopped {
+            "No answer yet. Unless a Stop withdrew it, it is still asked; a later answer comes as a session result."
+        } else {
+            "[core] Check 1 of 4 of commission"
+        };
+        let told = obs.originals.iter().any(|o| o.text.starts_with(told));
+        assert!(told, "{stopped}");
     }
 }
 

@@ -17,6 +17,10 @@ use crate::Config;
 /// The packaged duties of the general role.
 pub(crate) const GENERAL: &str = include_str!("../../../adapters/roles/general.md");
 
+/// What every conversation does with the work it hands over and owes, given
+/// after the standing identity whatever its role.
+pub(crate) const COMMON: &str = include_str!("../../../adapters/roles/topic.md");
+
 /// The roles an entry can serve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,8 +66,9 @@ impl Role {
 }
 
 /// The text a session is given: the standing identity, the body's
-/// orientation (body.rs), then the role's duties. None when there is none of
-/// them. A duties file that turned invalid after the start is replaced by the
+/// orientation (body.rs), what every conversation does with its commissions,
+/// then the role's duties. None when there is no identity and no role: the
+/// common text never stands in for an identity. A duties file that turned invalid after the start is replaced by the
 /// packaged duties of its role, and said.
 pub(crate) fn compose(config: &Config, identity: Option<String>) -> Option<String> {
     let identity = crate::body::oriented(config, identity);
@@ -75,10 +80,15 @@ pub(crate) fn compose(config: &Config, identity: Option<String>) -> Option<Strin
             }
         })
     });
-    match (identity, duties) {
-        (Some(identity), Some(duties)) => Some(format!("{identity}\n\n{duties}")),
-        (identity, duties) => identity.or(duties),
+    join(identity, duties)
+}
+
+fn join(identity: Option<String>, duties: Option<String>) -> Option<String> {
+    if identity.is_none() && duties.is_none() {
+        return None;
     }
+    let all = [identity, Some(COMMON.trim_end().to_owned()), duties];
+    Some(all.into_iter().flatten().collect::<Vec<_>>().join("\n\n"))
 }
 
 #[cfg(test)]

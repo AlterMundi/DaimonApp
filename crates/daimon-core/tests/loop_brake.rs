@@ -12,8 +12,8 @@ use daimon_core::contract::{
 };
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    Author, ConsultScope, ConsultationState, DeliveryKind, GoalStatus, Phase, ResultPart, Spend,
-    Surface, TurnResult, Visibility,
+    Author, ConsultScope, DeliveryKind, GoalStatus, Phase, ResultPart, Spend, Surface, TurnResult,
+    Visibility,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -587,8 +587,7 @@ fn nobody_paused(s: &Sim) -> bool {
 
 fn all_answered(s: &Sim) -> bool {
     let all = s.obs().consultations;
-    all.iter()
-        .all(|x| matches!(x.state, ConsultationState::Returned { .. }))
+    all.iter().all(|x| x.last_return().is_some())
 }
 
 /// Conversations that forward every question while they serve it, two of
