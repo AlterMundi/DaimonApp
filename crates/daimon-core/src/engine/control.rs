@@ -1331,6 +1331,7 @@ impl Core {
                     read: Vec::new(),
                     heard: Vec::new(),
                     messages: 0,
+                    status_line: None,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -1679,6 +1680,7 @@ impl Core {
             read: Vec::new(),
             heard: Vec::new(),
             messages: 0,
+            status_line: None,
         });
         if self.wake_binds(conversation) {
             self.wake_carried(conversation, &turn);

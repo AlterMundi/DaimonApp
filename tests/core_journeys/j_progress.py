@@ -20,6 +20,9 @@ P10. the entry is killed once Telegram has the new progress message and before
      its id is kept: no text twice, none missing.
 P11. killed once Telegram has the answer, before that is kept; and between the
      answer and its removal from the progress message, before and after it.
+P13. quiet for 10 s, the message ends with a line of state, time and tools;
+     it changes at most every 30 s, gives way to the next text and goes with
+     the turn, also when the entry is killed while it stands.
 P12. the relay lets edits and deletions reach only messages it sent here.
 
 usage: j_progress.py <daimon-test-entry> <daimon-reference-adapter>
@@ -130,6 +133,28 @@ def one_text():
         got = [(w['x_method'], w.get('text')) for w in writes(x)][4:]
         assert got[-2:] == [('sendMessage', 'Last.'), ('editMessageText', 'First.')], got
         assert got[-3][1] == 'First.\n\nLast.', got
+
+
+def status_line():
+    with Rig() as x:
+        x.say('Go [fixture:texts=One.+Two.+Built.,every=46000,linger=300,tools=2]')
+        told(x, 'One.')
+        at = time.monotonic()
+        line = lambda: [t.split('\n\n')[1:] for t in shown(x)]
+        wait('the status line', lambda: line() and line()[0], 25)
+        assert time.monotonic() - at > 8, 'before the turn was quiet'
+        first = line()[0][0]
+        assert first.startswith('Working · ') and first.endswith(' · 2 tools running'), first
+        wait('its renewal', lambda: line()[0] and line()[0][0] != first, 45)
+        assert time.monotonic() - at > 35, 'sooner than 30 s after the first'
+        wait('the text in its place', lambda: line()[0] == ['Two.'], 25)
+        wait('the line below it', lambda: line()[0][1:], 45)
+        x.entry.kill()
+        died(x)
+        wait('no line after the restart', lambda: shown(x)[0] == 'One.\n\nTwo.', 60)
+        time.sleep(1)
+        assert not any('Working' in t for t in shown(x)), shown(x)
+        assert not any('Working' in t for t in loud(x)), loud(x)
 
 
 def past_the_limit():
@@ -308,4 +333,5 @@ if __name__ == '__main__':
          ('P9 a message that takes no edit is followed by a new silent one', refused),
          ('P10 killed before the id of the message is kept, no text is lost or twice', killed_at_the_first_message),
          ('P11 killed around the answer, it is there once', killed_around_the_answer),
+         ('P13 a quiet turn has a last line of state, time and tools, and it goes', status_line),
          ('P12 the relay edits and deletes only what it sent here', relay_filter)])

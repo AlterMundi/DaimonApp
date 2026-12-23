@@ -42,7 +42,7 @@
 //! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
 //! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
-//! | `texts=A+B` | complete each of these messages while it runs, `every` MS (100) apart, and end `linger` MS (40) after the last, which is the answer; `A~900` is A and filling up to 900 characters |
+//! | `texts=A+B` | complete each of these messages while it runs, `every` MS (100) apart, and end `linger` MS (40) after the last, which is the answer, saying that `tools` run; `A~900` is A and filling up to 900 characters |
 //! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`session_request <id> from ...`); `uncovered` completes it without covering it |
 //!
 //! Every native session has a record (`native-<id>.json`) of what the harness
@@ -114,6 +114,7 @@ struct Directives {
     texts: Vec<String>,
     every_ms: Option<u64>,
     linger_ms: Option<u64>,
+    tools: Option<u32>,
     file: Option<String>,
 }
 
@@ -168,6 +169,7 @@ fn parse(text: &str) -> Directives {
                 "draft" => d.draft = Some(value),
                 "texts" => d.texts = value.split('+').map(filled).collect(),
                 "every" => d.every_ms = value.parse().ok(),
+                "tools" => d.tools = value.parse().ok(),
                 "linger" => d.linger_ms = value.parse().ok(),
                 "file" => d.file = Some(value),
                 _ => {}
@@ -858,6 +860,7 @@ impl Fixture {
             Self::emit(&AdapterEvent::Work {
                 turn: turn.clone(),
                 spend,
+                tools: None,
             });
             let result = TurnResult::interrupted(InterruptCause::QuotaAfterWork {
                 observed_spend: spend.tokens,
@@ -983,6 +986,13 @@ impl Fixture {
             number,
             text: text.clone(),
         });
+        if c.directives.tools.is_some() {
+            Self::emit(&AdapterEvent::Work {
+                turn: turn.clone(),
+                spend: Spend::default(),
+                tools: c.directives.tools,
+            });
+        }
         let (after, next) = if number as usize + 1 < texts.len() {
             let every = c.directives.every_ms.unwrap_or(100);
             (every, Timer::Text(turn.clone(), number + 1))

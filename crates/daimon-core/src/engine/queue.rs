@@ -689,6 +689,7 @@ impl Core {
             read: Vec::new(),
             heard: Vec::new(),
             messages: 0,
+            status_line: None,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),

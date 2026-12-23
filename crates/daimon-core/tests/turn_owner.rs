@@ -236,6 +236,7 @@ fn the_deadline_of_a_turn_kept_over_a_restart_counts_its_silence_anew() {
     let work = AdapterEvent::Work {
         turn,
         spend: Spend::default(),
+        tools: None,
     };
     s.event(&sid, work);
     s.advance(9_000);

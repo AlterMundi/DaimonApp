@@ -721,6 +721,22 @@ pub struct Turn {
     /// How many messages the turn completed while it ran (`message`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub messages: u32,
+    /// The status line of its progress message (#1931).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_line: Option<StatusLine>,
+}
+
+/// The last line of a turn's progress message: state, time and tools (#1931).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StatusLine {
+    /// When it was last written.
+    pub at: Timestamp,
+    /// The message that may hold it now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// A message that is gone, or takes no edit: it gets none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub never: Option<String>,
 }
 
 /// The moments a turn's time is measured from, on the listened clock.

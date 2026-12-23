@@ -47,6 +47,7 @@ use std::io::Write as _;
 use std::time::{Duration, Instant};
 
 use daimon_core::engine::progress::ProgressRemoval;
+use daimon_core::engine::status_line::{StatusEnd, StatusWrite};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{DeliveryId, OriginalId, Timestamp, TopicCreationId};
 use daimon_core::model::{
@@ -238,6 +239,8 @@ pub(crate) enum Known {
     ProgressGone(Vec<DeliveryId>, String),
     /// Their message takes no edit: owed in a new one.
     ProgressRefused(Vec<DeliveryId>),
+    /// The status line of a progress message is as asked, or can never be.
+    Line(StatusWrite, StatusEnd),
     /// Taken out of the progress message.
     ProgressRemoved(Vec<DeliveryId>),
     /// The topic exists, with this thread.
@@ -267,6 +270,7 @@ impl Report for Known {
             Self::ProgressUnacknowledged(ids) => format!("progress unacknowledged {}", names(ids)),
             Self::ProgressGone(ids, _) => format!("progress gone {}", names(ids)),
             Self::ProgressRefused(ids) => format!("progress refused {}", names(ids)),
+            Self::Line(w, _) => format!("status line of message {}", w.message),
             Self::ProgressRemoved(ids) => format!("progress removed {}", names(ids)),
             Self::TopicPosted(id, _) => format!("topic posted {}", id.0),
             Self::TopicUnsent(id) => format!("topic unsent {}", id.0),
@@ -288,6 +292,7 @@ impl Report for Known {
             Self::ProgressUnacknowledged(ids) => core.progress_unacknowledged(now, &ids),
             Self::ProgressGone(ids, message) => core.progress_gone(now, &ids, &message),
             Self::ProgressRefused(ids) => core.progress_refused(now, &ids),
+            Self::Line(w, end) => core.status_written(now, &w, end),
             Self::ProgressRemoved(ids) => core.progress_removed(now, &ids),
             Self::TopicPosted(id, thread) => core.topic_posted(now, &id, thread),
             Self::TopicUnsent(id) => core.topic_unsent(now, &id),
@@ -495,6 +500,27 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 }
                 reports.hold(Known::ProgressRemoved(r.deliveries));
                 match record(handle, &mut reports) {
+                    Some(true) => {}
+                    Some(false) => {
+                        held = true;
+                        break;
+                    }
+                    None => return,
+                }
+            }
+        }
+        // The last line of a progress message: state, time and tools.
+        if !replies_owed && !held && !edits.wait() {
+            let lines = call(handle, |core, now| {
+                core.status_writes(Surface::Telegram, now)
+            })
+            .unwrap_or_default();
+            for w in lines {
+                if account.held().is_some() || !may_project(&mut pace, &mut account) {
+                    held = true;
+                    break;
+                }
+                match line(handle, config, w, &mut edits, &mut account, &mut reports) {
                     Some(true) => {}
                     Some(false) => {
                         held = true;
@@ -729,6 +755,53 @@ fn take_out(
             true
         }
     }
+}
+
+/// Shows, renews or takes out the status line of a progress message. False
+/// when the caller must wait, `None` when the core is gone.
+fn line(
+    handle: &HostHandle,
+    config: &Config,
+    w: StatusWrite,
+    edits: &mut Edits,
+    account: &mut Account,
+    reports: &mut PendingReports<Known>,
+) -> Option<bool> {
+    if w.shows {
+        let shown = w.clone();
+        if let Err(e) = call(handle, move |core, now| core.status_writing(now, &shown))? {
+            eprintln!("daimon-entry: a status line not marked: {e}");
+            return Some(false);
+        }
+    }
+    let mut body = standing(&w.to, &w.message);
+    body["text"] = json!(w.text);
+    let bytes = body.to_string();
+    let sent = post(
+        config,
+        "editMessageText",
+        "application/json",
+        bytes.as_bytes(),
+        PROJECTION_WAIT,
+    );
+    limit(account, &sent);
+    let answer = edited(&sent);
+    edits.answered(&answer);
+    let end = match answer {
+        Edited::Done => StatusEnd::Done,
+        Edited::Gone => StatusEnd::Never,
+        Edited::Refused(status) => {
+            eprintln!(
+                "daimon-entry: status line of message {} not written ({status})",
+                w.message
+            );
+            StatusEnd::Never
+        }
+        // One to take out is owed still; one to show comes with the next.
+        Edited::Later | Edited::Unknown => return Some(false),
+    };
+    reports.hold(Known::Line(w, end));
+    record(handle, reports)
 }
 
 /// Creates one topic this conversation asked for. True when it waits for
