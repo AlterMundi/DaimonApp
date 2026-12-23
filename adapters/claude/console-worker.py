@@ -3690,41 +3690,18 @@ def history_moved(profile, native, source, workspace):
     """Whether some of NATIVE's history already left SOURCE for WORKSPACE, so
     the old directory can no longer serve it alone. This is what a settle's
     `effects` reports on a refusal: Gateway keeps abort fenced while it is
-    true. For each configuration directory that can hold the session:
-    - the transcript is in WORKSPACE and gone from SOURCE (moved), or both
-      names are the same file or hold identical bytes (a crash between the
-      link and the unlink): moved;
-    - the session directory (subagents) is in WORKSPACE and gone from SOURCE:
-      moved (it is renamed whole);
-    - anything unreadable: unsure, so moved.
-    A copy in WORKSPACE that differs from the one SOURCE still holds was not
-    moved by anyone here (an old unrelated copy): it does not count."""
+    true, so it is true only where a retry of the move can finish it
+    (`relocation_started`, per configuration directory that can hold the
+    session). Only the same file (device and inode) under both names proves
+    a cut between link and unlink; two files with identical bytes are an
+    unrelated copy, which the move refuses and abort can leave behind.
+    Anything unreadable or unexpected: unsure, so moved; its exit is access
+    restored (or the entry repaired), after which a retry or an abort runs."""
     try:
         configs = transcript_configs(profile, native)
-    except Exception:  # noqa: BLE001 - unreadable pool: unsure
+        return any(cmw.relocation_started(config, source, workspace, native) for config in configs)
+    except Exception:  # noqa: BLE001 - unreadable pool or entry: unsure
         return True
-
-    def present(path):
-        try:
-            return os.lstat(path)
-        except FileNotFoundError:
-            return None
-    try:
-        for config in configs:
-            new_file = cmw.workspace_transcript(config, workspace, native)
-            old_file = cmw.workspace_transcript(config, source, native)
-            new, old = present(new_file), present(old_file)
-            if new is not None:
-                if old is None or (new.st_dev, new.st_ino) == (old.st_dev, old.st_ino):
-                    return True
-                if (new.st_size == old.st_size
-                        and Path(new_file).read_bytes() == Path(old_file).read_bytes()):
-                    return True
-            if present(new_file.with_suffix("")) is not None and present(old_file.with_suffix("")) is None:
-                return True
-    except OSError:
-        return True
-    return False
 
 
 def settle_effects(path, request):
@@ -3818,6 +3795,10 @@ def _settle_workspace(path, request):
                 cmw.check_relocation(configs[0], source, workspace, native)
         except cmw.RelocationConflict:
             return refused("claude_workspace_relocation_conflict")
+        except OSError:
+            # Unreadable: unsure, so `effects` stays true and abort fenced
+            # until access is restored; then a retry or an abort runs.
+            return refused("claude_workspace_history_unreadable")
         stopped = False
         if stale:
             stopped = True

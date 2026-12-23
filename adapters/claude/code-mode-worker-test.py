@@ -5117,16 +5117,80 @@ class ConsoleWorkspaceSettle(unittest.TestCase):
         # A crash between link and unlink: the same file under both names.
         os.link(self.transcript(self.served, self.old), stray)
         self.assertTrue(self.settle()["effects"])
-        # Identical bytes under two files count as moved too.
+        # Identical bytes in another file are not a move: the retry refuses
+        # that copy for good, so abort must stay open.
         stray.unlink()
         stray.write_bytes(self.transcript(self.served, self.old).read_bytes())
-        self.assertTrue(self.settle()["effects"])
+        self.assertFalse(self.settle()["effects"])
         # The session directory gone from /old and present in /new: moved.
         stray.unlink()
         (stray.with_suffix("") / "subagents").rmdir()
         stray.with_suffix("").rmdir()
         self.transcript(self.served, self.old).with_suffix("").rename(stray.with_suffix(""))
         self.assertTrue(self.settle()["effects"])
+
+    def test_no_state_both_refuses_the_move_for_good_and_fences_the_abort(self):
+        # SabioAstra on c58c70ed: every combination of the served copy's
+        # transcript (source present/absent x destination absent, same inode,
+        # identical bytes in another file, divergent, unreadable bytes) and
+        # session directory (in source, in destination, in both, in neither).
+        # With the writer gone the settle is the retry: it either finishes,
+        # or refuses with effects false so Gateway may abort.
+        rows = []
+        for source in ("present", "absent"):
+            for target in ("absent", "same", "identical", "divergent", "unreadable"):
+                if source == "absent" and target == "same":
+                    continue
+                for tree in ("source", "target", "both", "none"):
+                    rows.append((source, target, tree))
+        for source, target, tree in rows:
+            with self.subTest(source=source, target=target, tree=tree):
+                self.setUp()
+                self.fake = self.make_console(alive=False)
+                old, new = self.transcript(self.served, self.old), self.transcript(self.served, self.new)
+                new.parent.mkdir(parents=True)
+                if target == "same":
+                    os.link(old, new)
+                elif target == "identical":
+                    new.write_text(self.history)
+                elif target in ("divergent", "unreadable"):
+                    new.write_text("an unrelated history\n")
+                if target == "unreadable":
+                    new.chmod(0)
+                if source == "absent":
+                    old.unlink()
+                old_tree, new_tree = old.with_suffix(""), new.with_suffix("")
+                if tree in ("target", "both"):
+                    (new_tree / "subagents").mkdir(parents=True)
+                if tree in ("target", "none"):
+                    (old_tree / "subagents").rmdir()
+                    old_tree.rmdir()
+                result = self.settle()
+                self.assertTrue(result["settled"] or result["effects"] is False, result)
+                # Two files with identical bytes are not a cut: refused, abortable.
+                if source == "present" and target == "identical":
+                    self.assertEqual((result["settled"], result["effects"]), (False, False), result)
+                # The same file under both names is a cut: the retry finishes it.
+                if target == "same":
+                    self.assertTrue(result["settled"], result)
+                    self.assertFalse(old.exists())
+                    self.assertEqual(new.read_text(), self.history)
+
+    @unittest.skipIf(os.getuid() == 0, "root reads any directory")
+    def test_an_unreadable_history_directory_is_unsure_until_access_returns(self):
+        # Neither move nor abort can know what an unsearchable directory
+        # holds: refused with effects true (abort stays fenced). The exit is
+        # access restored; then the retry finishes.
+        self.fake = self.make_console(alive=False)
+        projects = self.transcript(self.served, self.new).parent.parent
+        projects.chmod(0)
+        try:
+            refused = self.settle()
+            self.assertEqual((refused["settled"], refused["reason"], refused["effects"]),
+                             (False, "claude_workspace_history_unreadable", True))
+        finally:
+            projects.chmod(0o700)
+        self.assertTrue(self.settle()["settled"])
 
     def test_a_conflicting_earlier_slot_copy_is_kept_and_reported(self):
         self.transcript(self.earlier, self.new).parent.mkdir(parents=True)

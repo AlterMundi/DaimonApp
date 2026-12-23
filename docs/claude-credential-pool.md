@@ -389,13 +389,18 @@ not hold later turns. A crash between copies is finished by the retry.
 
 A settle that does not complete reports `effects` from the files, not from
 its own attempt, by the question abort depends on: can the old directory
-still serve the session? It is true when, in any configuration directory,
-the new directory has the transcript and the old one no longer does, both
-names are the same file or hold identical bytes (a crash between link and
-unlink), the session directory left the old one for the new one, or
-something is unreadable. A copy in the new directory that differs from the
-one the old directory still holds was not moved: an old unrelated copy does
-not count. Gateway withdraws its fence, leaving abort available, only for
+still serve the session? It is true only where a retry can finish the move:
+when, in any configuration directory, the new directory has the transcript
+and the old one no longer does, both names are the same file (device and
+inode: a crash between link and unlink), or the session directory left the
+old one for the new one while the transcript is not in conflict. Two files
+with identical bytes are two files: the move refuses that copy for good, so
+like any copy in the new directory other than the one the old directory
+still holds, it does not count and abort stays open. A session directory
+left in the old directory beside a transcript already cut is a leftover the
+retry leaves in place. Something unreadable is unsure, so true: the settle
+refuses with `claude_workspace_history_unreadable` and the exit is access
+restored, after which the retry or the abort runs. Gateway withdraws its fence, leaving abort available, only for
 `effects: false`; otherwise abort is refused and rerunning the settle with
 the same ID completes the move once the writer is gone. The guard is a required
 argument of `relocate_everywhere` and `relocate_transcript`; the code-mode

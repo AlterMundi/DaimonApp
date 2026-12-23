@@ -134,11 +134,56 @@ def _relocation_entries(config, source, workspace, native):
         raise RelocationConflict("Unexpected native transcript entry")
     if any(found and not stat.S_ISDIR(found.st_mode) for found in (old_tree, new_tree)):
         raise RelocationConflict("Unexpected native session entry")
-    if old_tree and new_tree:
-        raise RelocationConflict("Native session directory exists in both workspaces")
-    if old and new and (old.st_dev, old.st_ino) != (new.st_dev, new.st_ino):
+    if old and new and not same_file(old, new):
         raise RelocationConflict("Native transcript exists in both workspaces")
-    return old_file, new_file, old_dir, new_dir, old, new, old_tree
+    if old_tree and new_tree and not transcript_cut(old, new):
+        raise RelocationConflict("Native session directory exists in both workspaces")
+    return old_file, new_file, old_dir, new_dir, old, new, old_tree, new_tree
+
+
+def same_file(a, b):
+    """Two names of one file (device and inode). Identical bytes in two files
+    are two files: only the same file proves a cut between link and unlink."""
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def transcript_cut(old, new):
+    """Whether the transcript's move started: it is in the new workspace and
+    the previous name is gone or names the same file (a crash between the
+    link and the unlink). A retry finishes it."""
+    return new is not None and (old is None or same_file(old, new))
+
+
+def relocation_started(config, source, workspace, native):
+    """Whether this copy's move started, so the previous directory can no
+    longer serve it alone; a retry of `relocate_transcript` finishes it:
+    - the transcript was cut (`transcript_cut`);
+    - or the session directory (subagents) left SOURCE for WORKSPACE (it is
+      renamed whole, before the transcript) and the transcript is not in
+      conflict. With the transcript in conflict (two different files) the
+      retry refuses for good, and the previous directory still holds the
+      transcript: not started, so the move can be abandoned.
+    An unreadable or unexpected entry raises (OSError, RelocationConflict):
+    the caller cannot know, and says so."""
+    if workspace_transcript(config, source, native) == workspace_transcript(config, workspace, native):
+        return False
+    old_file = workspace_transcript(config, source, native)
+    new_file = workspace_transcript(config, workspace, native)
+
+    def entry(path):
+        try:
+            return os.lstat(path)
+        except FileNotFoundError:
+            return None
+    old, new, old_tree, new_tree = map(entry, (old_file, new_file, old_file.with_suffix(""),
+                                               new_file.with_suffix("")))
+    if any(found and not stat.S_ISREG(found.st_mode) for found in (old, new)) or any(
+            found and not stat.S_ISDIR(found.st_mode) for found in (old_tree, new_tree)):
+        raise RelocationConflict("Unexpected native session entry")
+    if transcript_cut(old, new):
+        return True
+    in_conflict = old is not None and new is not None
+    return new_tree is not None and old_tree is None and not in_conflict
 
 
 def check_relocation(config, source, workspace, native):
@@ -168,7 +213,7 @@ def relocate_transcript(config, source, workspace, native, *, guard):
     """
     if workspace_transcript(config, source, native) == workspace_transcript(config, workspace, native):
         return "unchanged"
-    old_file, new_file, old_dir, new_dir, old, new, old_tree = _relocation_entries(
+    old_file, new_file, old_dir, new_dir, old, new, old_tree, new_tree = _relocation_entries(
         config, source, workspace, native)
     if not old and not new:
         return "missing"
@@ -176,8 +221,10 @@ def relocate_transcript(config, source, workspace, native, *, guard):
         return "already"
     guard()
     new_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if old_tree:
+    if old_tree and not new_tree:
         os.rename(old_dir, new_dir)
+    # With the transcript already cut, a session directory left in SOURCE
+    # beside the moved one is a leftover: it stays where it is.
     if not old:
         return "already"
     if not new:
