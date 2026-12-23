@@ -41,6 +41,10 @@ pub enum CoreError {
     /// Only an uncertain original (or delivery) can be resolved.
     #[error("{0} is not uncertain")]
     NotUncertain(String),
+    /// The resolution names another attempt of this uncertain delivery: it
+    /// was settled and became uncertain again since someone looked.
+    #[error("{0}: uncertain again since that revision was read; look again, nothing changed")]
+    AnotherAttempt(DeliveryId),
     /// An operation an entry point asked for that the core does not know or
     /// refuses (an unknown control).
     #[error("refused: {0}")]

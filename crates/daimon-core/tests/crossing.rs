@@ -145,8 +145,13 @@ fn only_a_delivery_on_its_way_keeps_it() {
     assert!(s.core.crossed());
     // Nor one that a person resolved, sent again or dismissed.
     for action in [ResolveAction::SendAgain, ResolveAction::Dismissed] {
-        let t = s.t();
-        s.core.resolve_delivery(t, &delivery, action).unwrap();
+        let mut all = s.obs().deliveries.into_iter();
+        let seen = all.find(|d| d.id == delivery).unwrap();
+        let attempt = seen.state.attempt().unwrap();
+        let (t, by) = (s.t(), human());
+        s.core
+            .resolve_delivery(t, (&delivery, &attempt), action, by, "looked".into())
+            .unwrap();
         assert!(s.core.crossed());
         if action == ResolveAction::SendAgain {
             let t = s.t();

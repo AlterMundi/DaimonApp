@@ -2827,7 +2827,7 @@ pub(super) async fn run_portable_turn(
     app: &super::App,
     request: &crate::models::TurnRequest,
     input: &crate::store::ConversationInput,
-    slot: std::sync::Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
+    slot: super::stop_orders::CancelSlot,
 ) -> Result<()> {
     use crate::{execution::Harness, interaction::MatrixDestination, store::MatrixAuthor};
     let target = input
@@ -2859,7 +2859,8 @@ pub(super) async fn run_portable_turn(
     };
     let store = &app.shared.store;
     let cancel = app.shared.shutdown.child_token();
-    *slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+    let stop = super::stop_orders::TurnStop::new(cancel.clone());
+    *slot.lock().expect("cancel mutex poisoned") = Some(stop.clone());
     // A Claude-served general's running turn takes the paired human's later
     // originals and attributed returns when its worker offers steering.
     let general_session = match cfg.general_claude(request.session_key) {
@@ -2867,6 +2868,7 @@ pub(super) async fn run_portable_turn(
         None => None,
     };
     let local = store.begin_portable_turn(input, request)?;
+    stop.bind(store, local);
     let mut steering = general_session.as_ref().map(|session| {
         WorkerSteering::general(
             app,
@@ -3603,7 +3605,7 @@ pub(super) async fn recover_claude_console(
 pub(super) async fn recover_resident_turn(
     app: &super::App,
     selected: crate::store::ResidentRecovery,
-    cancel_slot: &std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
+    cancel_slot: &super::stop_orders::CancelSlot,
 ) -> Result<()> {
     use crate::{interaction::MatrixDestination, store::MatrixAuthor};
     let input = &selected.instruction;
@@ -3677,7 +3679,9 @@ pub(super) async fn recover_resident_turn(
     );
     let cancel = tokio_util::sync::CancellationToken::new();
     if targeted_interrupt && !interrupt_sent {
-        *cancel_slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+        let stop = super::stop_orders::TurnStop::new(cancel.clone());
+        stop.bind(store, local);
+        *cancel_slot.lock().expect("cancel mutex poisoned") = Some(stop);
     }
     let author = store.interaction_author(&input.id, input.human_id)?;
     let human_authored = author.is_none();
@@ -4237,7 +4241,7 @@ pub(super) async fn run_routed_portable(
     app: &super::App,
     request: &crate::models::TurnRequest,
     input: &crate::interaction::Instruction,
-    slot: std::sync::Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
+    slot: super::stop_orders::CancelSlot,
 ) -> Result<()> {
     use crate::{interaction::MatrixDestination, store::MatrixAuthor};
     let cfg = super::routing::profile(&app.shared)?;
@@ -4268,7 +4272,8 @@ pub(super) async fn run_routed_portable(
     };
     let store = &app.shared.store;
     let cancel = app.shared.shutdown.child_token();
-    *slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+    let stop = super::stop_orders::TurnStop::new(cancel.clone());
+    *slot.lock().expect("cancel mutex poisoned") = Some(stop.clone());
     let session = store
         .get_session(request.session_key)?
         .filter(|session| session.id == input.target_session)
@@ -4312,6 +4317,7 @@ pub(super) async fn run_routed_portable(
     let Some((local, routed_host_access)) = store.begin_routed_portable(input, request)? else {
         return Ok(());
     };
+    stop.bind(store, local);
     // Antigravity cannot take a message into its running turn: the human's
     // messages that queued behind it are proposed for this turn's prompt, each
     // with its own surface line, as Codex and Claude take them at a turn's

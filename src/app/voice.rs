@@ -2,26 +2,25 @@
 use super::*;
 
 tokio::task_local! {
-    // Tokens identify exact owned executions. Never look up a newer current turn
+    // Each stop identifies one exact owned execution, its turn included. Never look up a newer current turn
     // when a delayed transcript finally identifies its destination.
-    pub(super) static INTERRUPT_TARGETS: HashMap<SessionKey, CancellationToken>;
+    pub(super) static INTERRUPT_TARGETS: HashMap<SessionKey, stop_orders::TurnStop>;
 }
 
-pub(super) fn interrupt_snapshot(target: SessionKey) -> Option<bool> {
+/// What `target` ran when the input entered, unless it already ended. The
+/// outer `None`: this input captured no executions.
+pub(super) fn captured_stop(target: SessionKey) -> Option<Option<stop_orders::TurnStop>> {
     INTERRUPT_TARGETS
         .try_with(|targets| {
-            targets.get(&target).is_some_and(|token| {
-                if token.is_cancelled() {
-                    return false;
-                }
-                token.cancel();
-                true
-            })
+            targets
+                .get(&target)
+                .filter(|stop| !stop.is_cancelled())
+                .cloned()
         })
         .ok()
 }
 
-pub(super) async fn snapshot(app: &App) -> HashMap<SessionKey, CancellationToken> {
+pub(super) async fn snapshot(app: &App) -> HashMap<SessionKey, stop_orders::TurnStop> {
     app.workers
         .lock()
         .await
@@ -32,7 +31,7 @@ pub(super) async fn snapshot(app: &App) -> HashMap<SessionKey, CancellationToken
                 .lock()
                 .expect("cancel mutex poisoned")
                 .clone()
-                .map(|token| (*key, token))
+                .map(|stop| (*key, stop))
         })
         .collect()
 }

@@ -259,10 +259,15 @@ fn snapshot<R>(
 }
 
 /// A copy of a store as it is now, for a start that must not touch it: none
-/// where there is none yet.
+/// where there is none yet. A link names the file it leads to, as for the
+/// start.
 pub(crate) fn copy(live: &Path, to: &Path) -> Result<(), String> {
-    if there(live)? {
-        copied(live, to, false)?;
+    let live = match std::fs::canonicalize(live) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        named => named.map_err(|e| format!("{}: {e}", live.display()))?,
+    };
+    if there(&live)? {
+        copied(&live, to, false)?;
     }
     Ok(())
 }

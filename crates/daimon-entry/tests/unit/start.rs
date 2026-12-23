@@ -62,6 +62,15 @@ fn a_missing_seed_is_a_problem_only_before_the_first_session() {
     assert_eq!(topic.check(), Vec::<String>::new());
 }
 
+/// The start opens its stores through a link: so does the check.
+#[test]
+fn a_store_named_by_a_link_is_no_problem() {
+    let topic = Topic::new(false);
+    std::fs::rename(topic.at("flag"), topic.at("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(topic.at("elsewhere"), topic.at("flag")).unwrap();
+    assert_eq!(topic.check(), Vec::<String>::new());
+}
+
 /// The files a start writes are looked at as it writes them.
 #[test]
 fn a_file_that_the_start_cannot_write_is_a_problem() {

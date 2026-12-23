@@ -17,9 +17,11 @@ import ctypes
 import email
 import email.policy
 import glob
+import html
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -56,6 +58,18 @@ TOKEN = 'TEST'
 # characters); a longer one is refused with a bare 400.
 MAX_BOUNDARY = 70
 
+# The longest message text the Bot API takes, in UTF-16 units after the
+# entities are parsed: a longer one is refused with a 400.
+MAX_TEXT = 4096
+
+
+def text_units(body):
+    """UTF-16 units of a message's text as Telegram counts it."""
+    text = body.get('text') or ''
+    if (body.get('parse_mode') or '').upper() == 'HTML':
+        text = html.unescape(re.sub(r'<[^>]*>', '', text))
+    return len(text.encode('utf-16-le')) // 2
+
 
 def boundary(content_type):
     message = email.message_from_bytes(f'Content-Type: {content_type}\r\n\r\n'.encode(), policy=email.policy.HTTP)
@@ -78,7 +92,8 @@ def upload(content_type, body):
 
 class FakeBot:
     """A fake Telegram Bot API: getUpdates, sendMessage, sendPhoto,
-    sendDocument, setMessageReaction, sendChatAction, createForumTopic."""
+    sendDocument, setMessageReaction, sendChatAction, createForumTopic. It
+    refuses a text over MAX_TEXT, as Telegram does."""
 
     def __init__(self):
         self.lock = threading.Condition()
@@ -136,10 +151,15 @@ class FakeBot:
                         if limited:
                             bot.limit_when = None
                         refused = bot.refuse_when(method, body) if bot.refuse_when else None
+                        long = (method in ('sendMessage', 'sendMessageDraft')
+                                and text_units(body) > MAX_TEXT)
+                        if long:
+                            refused = 400
                         bot.writes.append(dict(body, x_method=method, t=time.monotonic(), x_limited=limited,
                                                x_refused=refused))
                     if refused:
-                        return self.reply({'ok': False, 'error_code': refused, 'description': 'Bad Request'}, refused)
+                        return self.reply({'ok': False, 'error_code': refused,
+                                           'description': 'Bad Request' + ': message is too long' * long}, refused)
                     if limited:
                         return self.reply({'ok': False, 'error_code': 429, 'description': 'Too Many Requests',
                                            'parameters': {'retry_after': bot.retry_after}}, 429)

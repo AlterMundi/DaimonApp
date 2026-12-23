@@ -2705,6 +2705,78 @@ async fn claude_general_is_told_once_when_a_topic_console_cannot_start() {
     }
 }
 
+/// The person is told in the failing conversation's own thread, in the
+/// configured language: a topic offers `/new`, the general another topic.
+#[tokio::test]
+async fn a_failing_topic_and_the_general_are_told_in_the_configured_language() {
+    use crate::config::HumanRequestLanguage::{En, Es};
+    for (language, cause, new, other, back) in [
+        (
+            Es,
+            "la consola de Claude no pudo arrancar",
+            "/new abre una sesión nueva",
+            "seguir en otro topic",
+            "Esta sesión ya volvió a responder.",
+        ),
+        (
+            En,
+            "the Claude console could not start",
+            "/new opens a fresh session",
+            "go on in another topic",
+            "This session is answering again.",
+        ),
+    ] {
+        let mut fixture = Fixture::new(false, false);
+        fixture.config.telegram.human_request_language = language;
+        let entry = fixture.entry;
+        let topic = SessionKey::new(entry.chat_id, Some(5));
+        let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+        let store = &app.shared.store;
+        let told = |key: SessionKey| -> Vec<String> {
+            let inventory = store.topic_publication_inventory(HUMAN).unwrap();
+            let items = inventory["items"].as_array().unwrap().iter();
+            items
+                .filter(|item| item["kind"] == "turn_failure_notice")
+                .filter(|item| item["topic"] == key.thread_id)
+                .map(|item| item["preview"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        for key in [topic, entry] {
+            app.ensure_session(key, HUMAN).unwrap();
+            for _ in 0..3 {
+                store
+                    .settled_turn_for_test(key, HUMAN, "failed", Some("console_unit_start_failed"))
+                    .unwrap();
+            }
+        }
+        goal_recovery::tell_failing_topics(&app, HUMAN, None);
+        for (key, offered, absent) in [(topic, new, other), (entry, other, new)] {
+            let notices = told(key);
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(notices[0].contains(cause), "{notices:?}");
+            assert!(notices[0].contains(offered), "{notices:?}");
+            assert!(!notices[0].contains(absent), "{notices:?}");
+        }
+        // Sent, as far as the journal goes: this fixture has no Telegram.
+        for key in [topic, entry] {
+            wait_for("the notice", || {
+                let sent = store.topic_publication_claim(key, HUMAN).unwrap()?;
+                store.topic_publication_finish(sent.id).unwrap();
+                Some(())
+            })
+            .await;
+            store
+                .settled_turn_for_test(key, HUMAN, "completed", None)
+                .unwrap();
+        }
+        goal_recovery::tell_failing_topics(&app, HUMAN, None);
+        for key in [topic, entry] {
+            assert_eq!(told(key)[0], back);
+        }
+        assert!(fixture.starts().is_empty(), "Nothing is started");
+    }
+}
+
 #[tokio::test]
 async fn claude_general_header_names_the_serving_harness_not_codex_fallback_fields() {
     let fixture = Fixture::new(false, false);

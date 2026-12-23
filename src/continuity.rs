@@ -511,6 +511,7 @@ const BOT_STATE: &[(&str, Writer)] = &[
     ("foreground_context_local", Writer::Turn),
     ("heartbeat_execution", Writer::Turn),
     ("stopped_turn", Writer::Turn),
+    ("person_stopped_turn", Writer::Turn),
     ("interaction_presentation_gap", Writer::Turn),
     ("claude_console_unreleased", Writer::Turn),
     ("workflow_return_local", Writer::Turn),

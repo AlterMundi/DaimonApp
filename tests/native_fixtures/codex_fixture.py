@@ -482,6 +482,9 @@ class AppServer:
 
         def start(tools, step):
             tools = [f'{t}-{uuid.uuid4()}' for t in tools]
+            # The hook has its own way to the adapter. A real model thinks for
+            # longer than what Codex said before the call takes to get there.
+            time.sleep(0.2)
             ran = [t for t in tools if allowed(t)]
             for t in ran:
                 self.note('item/started', {'turnId': turn['id'], 'item': {'type': 'commandExecution', 'id': t}})
