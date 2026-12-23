@@ -3116,6 +3116,18 @@ fn telegram_source_on(
 }
 
 impl Store {
+    /// The inert session of a topic born on the new engine, bound to `human`
+    /// (see [`new_engine_anchor_on`]).
+    pub(crate) fn new_engine_anchor(
+        &self,
+        key: SessionKey,
+        human: i64,
+        defaults: &SessionDefaults,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        new_engine_anchor_on(&conn, key, human, defaults)
+    }
+
     /// What a request of a conversation the new engine owns stands on here
     /// (#1728), retained as its accepted parent: the paired human's own
     /// Telegram message in that topic when the asking turn serves one
@@ -3346,10 +3358,11 @@ pub(crate) enum NewEngineState {
 }
 
 /// The inert session a conversation born on the new engine stands on here
-/// (see [`Store::new_engine_parent`]): created once, only when the topic has
-/// no session at all, for its paired human; no native thread, a fresh start
-/// forced, no title. Nothing when one exists (of any owner: the parent's own
-/// checks then decide).
+/// (see [`Store::new_engine_parent`]), made by its first request or its
+/// human's first message (#1917), whichever comes first: created once, only
+/// when the topic has no session at all, for its human; no native thread, a
+/// fresh start forced, no title. Nothing when one exists (of any owner: the
+/// parent's own checks then decide).
 fn new_engine_anchor_on(
     tx: &Connection,
     key: SessionKey,

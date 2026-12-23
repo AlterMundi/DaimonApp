@@ -1589,9 +1589,12 @@ items wait (order kept).
   admission epoch), or on the human's message. A requester born on the new
   engine (a topic the new core created) has no session in the old store:
   that parent is retained against an inert
-  anchor session made for it then (no native thread, a fresh start forced,
-  no title), only while the flag says the new engine owns it; no worker of
-  the old engine runs it. The limit of local dependencies of one original
+  anchor session (no native thread, a fresh start forced, no title), only
+  while the flag says the new engine owns it; no worker of the old engine
+  runs it. The Gateway makes it at that topic's first request or, since
+  #1917, when it journals the first Telegram message of an allowed human
+  there, bound to the sender: `app_stream` writes under it, so the topic
+  shows in DaimonApp and the Mini App. The limit of local dependencies of one original
   counts, for a requester of the new engine, only the requests the ledger
   still waits on (one answered, also without confirmation, or withdrawn frees its place): the core
   bounds its own chains (depth, loop brake, budget), and one human message

@@ -635,11 +635,40 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
     flag.admit(key, EntryPoint::Telegram, kind, &dedup, payload)
 }
 
-async fn run_journaled_update(app: &App, update: Update) {
+/// A topic born on the new engine has no session here, and DaimonApp and the
+/// Mini App show a conversation under its human's session (#1917). The first
+/// message of an allowed human makes the same inert anchor a request of that
+/// topic would (`new_engine_anchor`), bound to the sender: no turn, no
+/// message, no other state.
+fn anchor_handed_over(app: &App, update: &Update) -> anyhow::Result<()> {
+    let Some(message) = &update.message else {
+        return Ok(());
+    };
+    let Some(from) = message.from.as_ref().filter(|from| !from.is_bot) else {
+        return Ok(());
+    };
+    let key = SessionKey::new(message.chat.id, message.message_thread_id);
+    let shared = &app.shared;
+    if shared.store.get_session(key)?.is_some()
+        || !shared.store.get_user(from.id)?.is_some_and(|u| u.allowed)
+        || !shared.engine_flag.foreign(key)?
+    {
+        return Ok(());
+    }
+    shared
+        .store
+        .new_engine_anchor(key, from.id, &shared.session_defaults)
+}
+
+pub(super) async fn run_journaled_update(app: &App, update: Update) {
     let route = match engine_flag_route(app, &update) {
         Ok(route @ Route::Here(_)) => route,
         // In the ingress journal for the owning engine: not accepted here.
         Ok(Route::Journaled) => {
+            // Never holds the hand-over: the next message tries again.
+            if let Err(error) = anchor_handed_over(app, &update) {
+                tracing::error!("Could not create a handed-over topic's session: {error:#}");
+            }
             if let Err(error) = app.shared.store.mark_update_journaled(update.update_id) {
                 tracing::error!("Could not record a journaled Telegram update: {error:#}");
             }
