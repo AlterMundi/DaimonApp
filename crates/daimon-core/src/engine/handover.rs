@@ -222,6 +222,7 @@ fn merge(here: &Consultation, theirs: Consultation) -> (Consultation, Vec<Origin
     } else {
         (theirs, here.clone())
     };
+    c.withdrawn |= other.withdrawn;
     if let Some(m) = c.commission.as_mut() {
         m.returns = returns;
         if let Some(other) = other.commission {
@@ -881,6 +882,7 @@ impl Core {
             && theirs.state != ConsultationState::Open
         {
             c.state = theirs.state.clone();
+            c.withdrawn |= theirs.withdrawn;
             let mut m = c.commission.take().unwrap_or_default();
             m.state = theirs.stand();
             c.commission = Some(m);
@@ -1138,6 +1140,7 @@ impl Core {
             && here.zip(theirs).is_some_and(|(here, theirs)| {
                 let closed = here.state != ConsultationState::Open;
                 (here.chain_revoked || !theirs.chain_revoked)
+                    && (here.withdrawn || !theirs.withdrawn)
                     && (closed || theirs.state == ConsultationState::Open)
                     && ((closed && here.chain_revoked) || unmatched(&theirs, here).is_empty())
                     && self.agree(here, &theirs, docs).is_ok()

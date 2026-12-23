@@ -134,6 +134,25 @@ fn content_in(conn: &rusqlite::Connection, obligation: &str) -> Result<Option<Va
 
 type Undelivered = Result<(String, String, String, bool), String>;
 
+#[cfg(test)]
+#[path = "../tests/unit/obligation.rs"]
+mod tests;
+
+const REQUESTS: &str = "SELECT json_object('requester', requester, 'consultation', consultation,
+        'body', json(body), 'reason', reason) FROM requests";
+// What the receiver reads for each event: each by its key, so that an event
+// costs the same however long the history is.
+const ONE_REQUEST: &str =
+    "WHERE (?1 IS NULL OR state = ?1) AND requester = ?2 AND consultation = ?3";
+const UNDELIVERED: &str = "SELECT e.obligation, e.receipt, e.kind, o.requester, o.state,
+        EXISTS(SELECT 1 FROM obligation_log l WHERE l.event_id = e.event_id AND l.step = 'admitted')
+     FROM obligation_events e JOIN obligations o ON o.id = e.obligation WHERE e.event_id = ?1";
+const REVOKED: &str = "SELECT CASE WHEN r.state IN ('refused', 'closed') THEN 'request refused'
+        WHEN 'withdrawn' IN (o.state, r.state) THEN 'request withdrawn' END
+     FROM obligations o LEFT JOIN requests r ON r.requester = o.requester
+        AND r.consultation = json_extract(o.author, '$.consultation')
+     WHERE o.id = ?1";
+
 /// An event not yet delivered, `(obligation, kind, state, admitted)`, read for the
 /// engine that owns its requester with no handover in progress; or its
 /// first receipt (`Err`) once delivered, whoever asks.
@@ -143,13 +162,16 @@ fn undelivered(
     by: Engine,
 ) -> Result<Undelivered, FlagError> {
     let row: Option<(String, Option<String>, String, String, String, bool)> = tx
-        .query_row(
-            "SELECT e.obligation, e.receipt, e.kind, o.requester, o.state, EXISTS(SELECT 1 FROM obligation_log l
-                WHERE l.event_id = e.event_id AND l.step = 'admitted')
-             FROM obligation_events e JOIN obligations o ON o.id = e.obligation WHERE e.event_id = ?1",
-            params![event_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-        )
+        .query_row(UNDELIVERED, params![event_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
         .optional()?;
     let (obligation, receipt, kind, requester, state, admitted) =
         row.ok_or_else(|| FlagError::ObligationConflict(event_id.into()))?;
@@ -700,15 +722,9 @@ impl FlagStore {
     /// and an event of it is only evidence. A refusal is named also once it
     /// is read (`closed`) and when it withdrew the obligation.
     pub fn revoked(&self, obligation: &str) -> Result<Option<String>, FlagError> {
-        let why = self.conn.query_row(
-            "SELECT CASE WHEN r.state IN ('refused', 'closed') THEN 'request refused'
-                WHEN 'withdrawn' IN (o.state, r.state) THEN 'request withdrawn' END
-             FROM obligations o LEFT JOIN requests r ON r.requester = o.requester
-                AND r.consultation = json_extract(o.author, '$.consultation')
-             WHERE o.id = ?1",
-            params![obligation],
-            |r| r.get(0),
-        );
+        let why = self
+            .conn
+            .query_row(REVOKED, params![obligation], |r| r.get(0));
         Ok(why.optional()?.flatten())
     }
 
@@ -782,15 +798,19 @@ impl FlagStore {
         state: Option<&str>,
         key: Option<(&ConversationKey, &str)>,
     ) -> Result<Vec<Request>, FlagError> {
-        let mut q = self.conn.prepare(
-            "SELECT json_object('requester', requester, 'consultation', consultation,
-                'body', json(body), 'reason', reason)
-             FROM requests WHERE (?1 IS NULL OR state = ?1) AND (?2 IS NULL OR requester = ?2)
-                AND (?3 IS NULL OR consultation = ?3) ORDER BY at, rowid",
-        )?;
-        let (who, consultation) = key.map(|(k, c)| (k.as_str(), c)).unzip();
-        let rows = q.query_map(params![state, who, consultation], |r| r.get::<_, String>(0))?;
-        rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
+        let read = |of: &str, args: &[&dyn rusqlite::ToSql]| {
+            let mut q = self.conn.prepare(&format!("{REQUESTS} {of}"))?;
+            let rows = q.query_map(args, |r| r.get::<_, String>(0))?;
+            rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
+        };
+        match key {
+            // By the primary key: read for each event and each consultation.
+            Some((who, consultation)) => read(ONE_REQUEST, &[&state, &who.as_str(), &consultation]),
+            None => read(
+                "WHERE ?1 IS NULL OR state = ?1 ORDER BY at, rowid",
+                &[&state],
+            ),
+        }
     }
 
     /// The old engine refuses a pending request (`refused`, with why); its

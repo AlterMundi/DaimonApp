@@ -2281,6 +2281,7 @@ impl Core {
             depth: self.consult_depth(live),
             stopped_early: None,
             commission: None,
+            withdrawn: false,
         });
         if let Some(h) = original {
             if let Some(mut o) = self.state.originals.get(&h).cloned() {
