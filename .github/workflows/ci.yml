@@ -1075,6 +1075,17 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked -p daimon-entry -p daimon-publication -p daimon-test-entry -p daimon-adapter-reference -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-attention 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" cargo
+      # Before the long checks, which build nothing: a run they end early leaves
+      # its build to the next one.
+      - name: Save core Rust build cache
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
       - name: The shared skills MCP server for harnesses without plugins
         run: python3 -B tests/shared_skills_mcp_io.py
       - name: DMK of a new-core topic reads as the body of its own harness
@@ -1101,23 +1112,6 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/claude_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" claude_checks
-      - name: A Stop reaches the turns that nobody gave, on the routes that serve topics
-        run: python3 -B tests/core_routes/stop_own_turn.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
-      - name: The end of a subagent's command goes to that subagent (#1951)
-        run: python3 -B tests/core_routes/subagent_command.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
-      - name: The Claude account pool, the old engine's own broker under both engines (#1628)
-        run: |
-          set -o pipefail
-          python3 -B tests/core_routes/pool_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" pool_checks
-      - name: The same, the conformance suite and the bridge tests on the pinned official Agent SDK (no model, the Claude fixture)
-        run: |
-          set -o pipefail
-          npm ci --prefix tests/native_fixtures/agent-sdk --ignore-scripts --omit=optional --omit=peer --no-audit --no-fund
-          export CLAUDE_AGENT_SDK_MODULE="$PWD/tests/native_fixtures/agent-sdk/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs"
-          node --test adapters/claude-contract/*.test.mjs
-          python3 -B tests/core_routes/claude_checks.py target/debug claude-agent-sdk 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" claude_checks
-          python3 -B tests/core_routes/conformance.py target/debug claude-agent-sdk 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" conformance
-          python3 -B tests/core_routes/journeys.py target/debug claude-agent-sdk codex 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" journeys
       - name: Keep the cases that passed, for the v1 acceptance check (#1638)
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
@@ -1128,15 +1122,6 @@ jobs:
         run: |
           python3 -B scripts/test_size_budget.py
           python3 -B scripts/size_budget.py | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Save core Rust build cache
-        if: steps.rust-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
   # The long checks of the production adapter routes, side by side: in one job
   # they outgrew its time limit. They build from the cache that `core` saves.
@@ -1146,7 +1131,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [journeys-old, journeys-new, kit, soak]
+        part: [journeys-old, journeys-new, kit, stop-pool, agent-sdk, soak]
     env:
       CARGO_INCREMENTAL: "0"
       # Journeys share a four-CPU runner; waits return as soon as their
@@ -1187,6 +1172,27 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/kit_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" kit_checks
+      - name: A Stop reaches the turns that nobody gave, on the routes that serve topics
+        if: matrix.part == 'stop-pool'
+        run: python3 -B tests/core_routes/stop_own_turn.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
+      - name: The end of a subagent's command goes to that subagent (#1951)
+        if: matrix.part == 'stop-pool'
+        run: python3 -B tests/core_routes/subagent_command.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
+      - name: The Claude account pool, the old engine's own broker under both engines (#1628)
+        if: matrix.part == 'stop-pool'
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/pool_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" pool_checks
+      - name: Claude's checks, the conformance suite and the bridge tests on the pinned official Agent SDK (no model, the Claude fixture)
+        if: matrix.part == 'agent-sdk'
+        run: |
+          set -o pipefail
+          npm ci --prefix tests/native_fixtures/agent-sdk --ignore-scripts --omit=optional --omit=peer --no-audit --no-fund
+          export CLAUDE_AGENT_SDK_MODULE="$PWD/tests/native_fixtures/agent-sdk/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs"
+          node --test adapters/claude-contract/*.test.mjs
+          python3 -B tests/core_routes/claude_checks.py target/debug claude-agent-sdk 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" claude_checks
+          python3 -B tests/core_routes/conformance.py target/debug claude-agent-sdk 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" conformance
+          python3 -B tests/core_routes/journeys.py target/debug claude-agent-sdk codex 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" journeys
       - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
         if: matrix.part == 'soak'
         run: cd tests/core_routes && python3 -B soak_evaluator_test.py

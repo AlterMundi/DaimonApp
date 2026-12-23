@@ -117,7 +117,10 @@ moves as history (interrupted) and never runs.
 What the import maps, and what proves it (SabioAstra on #1883). An original
 is answered only with a proof of its answer in the export; without the proof
 it is uncertain (visible, never replayed) or still open, never silently
-closed. An unknown state stops the move. An instruction accepted in the old
+closed. An original the old engine packed into a late packet stays kept
+unsent there for good: it has the outcome of its packet, by the recorded link
+between both (answered with the packet's answer; uncertain, refused or cut as
+the packet was), and is pending only while the packet is. An unknown state stops the move. An instruction accepted in the old
 store with no proof of its answer, which the new core then never offered or
 answered, goes back (R3) as it was: its row is left unchanged. The rows marked
 pending below make the held start refuse (above); the translation itself
@@ -1801,11 +1804,24 @@ somebody closes it.
 | `answered` | answered without a report | the executor's `report` (it is reminded at the check date) or `<daimon-result>`; the owner's `report` |
 | `progress` | something still runs | the same; a worker registered for it wakes the executor at its end, and puts the check off meanwhile |
 | `blocked` | needs somebody, or its checks ran out; shown to the human | any later answer, report or end of the work reopens it; the owner's `report` closes it |
-| `done`, `declined` | closed | a new consultation that names it (a `follow` that reopens the same one is a later change) |
+| `done`, `declined` | closed | a new consultation that names it (a `follow` that reopens the same one is a later change); the owner's `report` with `declined`, while its executor is not done |
 
 - **Who may say it.** Whoever serves it (`report`, `<daimon-result>`), and
   whoever asked: `report` with `done` or `declined` settles one's own
   commission without waiting for anybody.
+- **Withdrawing.** `declined` from whoever asked withdraws the request; it
+  needs nobody else, and no Stop. A request not given to its harness yet never
+  runs. One already admitted goes on: its effects are not undone, and its
+  answer is suppressed (kept in the ledger as evidence, never read). `done`
+  only closes it: an answer that still comes is read as context. It works also
+  on a request that the owner, its deadline, or a release where any answer
+  closed the consultation had closed before, while the ledger still holds it.
+  Between entries the consultation is withdrawn first, in the core's own
+  record, and the ledger pass writes it in the obligation and the request; an
+  answer that comes in between is suppressed too. The old engine reads the
+  withdrawal in its next pass and withdraws its own request, so the row holds
+  back no move of the topic that was asked. A conversation of the old engine
+  that asks still withdraws only by a Stop.
 - **Checks.** The first after `consultation_deadline_ms` (2 h in Ratios), then
   each twice as late, at most 24 h apart. After `commission_checks` (4) over
   the commission's whole life it is `blocked`, shown once, and not checked

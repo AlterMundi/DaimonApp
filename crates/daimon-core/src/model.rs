@@ -1303,6 +1303,14 @@ impl Consultation {
         }
     }
 
+    /// Whether whoever asked withdrew it, for one asked outside this core: a
+    /// `declined` of whoever serves it comes as a return, never as a report.
+    pub fn withdrawn(&self) -> bool {
+        let last = self.commission.as_ref().and_then(|m| m.reports.last());
+        self.state != ConsultationState::Open
+            && last.is_some_and(|r| r.state == ReportState::Declined)
+    }
+
     /// The external work or the condition it waits for, when nobody was
     /// asked: a commission of the conversation to a worker of its own.
     pub fn wait(&self) -> Option<&Wait> {
