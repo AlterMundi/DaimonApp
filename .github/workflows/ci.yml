@@ -13,7 +13,10 @@ jobs:
   scope:
     runs-on: ubuntu-latest
     outputs:
-      text: ${{ steps.scope.outputs.text }}
+      # A release is built from a commit of master: there every production
+      # scenario of the capability catalog runs, whatever the change touched
+      # (docs/ecosystem-capability-catalog.md, "Release gate").
+      text: ${{ github.event_name == 'push' && 'true' || steps.scope.outputs.text }}
       audio: ${{ steps.scope.outputs.audio }}
       activity: ${{ steps.scope.outputs.activity }}
       matrix_host: ${{ steps.scope.outputs.matrix_host }}
@@ -25,7 +28,6 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.sha }}
-          EVENT: ${{ github.event_name }}
         run: |
           python3 - <<'PY'
           import os, subprocess, re
@@ -61,10 +63,6 @@ jobs:
               return any(p in owned for p in paths) and all(
                   p in owned or p.startswith('docs/') or p in {'README.md', 'AGENTS.md'}
                   for p in paths)
-          # A release is built from a commit of master: there every production
-          # scenario of the capability catalog runs, whatever the change touched
-          # (docs/ecosystem-capability-catalog.md, "Release gate").
-          text = text or os.environ['EVENT'] == 'push'
           matrix_only = matrix_host_only(files) and not text_ci_changed
           matrix_host = matrix_only or workflow_job(current,'matrix-host') != workflow_job(previous,'matrix-host')
           # Rule 6 of the core plan's parity gate (docs/core-spec.md §2.1): the
