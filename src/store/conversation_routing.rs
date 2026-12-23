@@ -1038,7 +1038,7 @@ impl Store {
         &self,
         human: i64,
         id: &str,
-        apply: impl FnOnce(SessionKey) -> Option<bool>,
+        apply: impl FnOnce(&Connection, SessionKey) -> Option<bool>,
     ) -> Result<Option<bool>> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -1060,7 +1060,7 @@ impl Store {
         }
         // No await or native lookup is allowed between authority and token use.
         // A failed commit leaves the retained outcome unconfirmed, never replayable.
-        let requested = apply(route.target);
+        let requested = apply(&tx, route.target);
         route.phase = match requested {
             Some(true) => "requested",
             Some(false) => "no_active_turn",
@@ -1890,7 +1890,7 @@ mod tests {
         ));
         assert_eq!(
             store
-                .conversation_interruption_apply(100, &id, |_| None)
+                .conversation_interruption_apply(100, &id, |_, _| None)
                 .unwrap(),
             None
         );
@@ -1905,7 +1905,7 @@ mod tests {
         );
         assert!(
             store
-                .conversation_interruption_apply(100, &id, |_| panic!(
+                .conversation_interruption_apply(100, &id, |_, _| panic!(
                     "Must never select a newer execution"
                 ))
                 .is_err()
@@ -1925,7 +1925,7 @@ mod tests {
             );
             assert_eq!(
                 store
-                    .conversation_interruption_apply(100, &id, |_| Some(true))
+                    .conversation_interruption_apply(100, &id, |_, _| Some(true))
                     .unwrap(),
                 Some(true)
             );
@@ -1955,7 +1955,7 @@ mod tests {
         let mut calls = 0;
         assert!(
             store
-                .conversation_interruption_apply(100, &id, |key| {
+                .conversation_interruption_apply(100, &id, |_, key| {
                     assert_eq!(key.thread_id, 7);
                     calls += 1;
                     Some(true)
@@ -1966,7 +1966,7 @@ mod tests {
         assert_eq!(calls, 1);
         assert!(
             store
-                .conversation_interruption_apply(100, &id, |_| {
+                .conversation_interruption_apply(100, &id, |_, _| {
                     calls += 1;
                     Some(true)
                 })
@@ -1984,7 +1984,7 @@ mod tests {
         store.conn.lock().unwrap().execute_batch("UPDATE users SET allowed=0 WHERE tg_user_id=100;UPDATE users SET allowed=1 WHERE tg_user_id=100;").unwrap();
         assert!(
             store
-                .conversation_interruption_apply(100, &retired, |_| {
+                .conversation_interruption_apply(100, &retired, |_, _| {
                     calls += 1;
                     Some(true)
                 })

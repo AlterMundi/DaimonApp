@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 pub(super) async fn process_turn(
     app: App,
-    cancel_slot: Arc<StdMutex<Option<CancellationToken>>>,
+    cancel_slot: stop_orders::CancelSlot,
     steer_slot: Arc<StdMutex<Option<ActiveTurnSteerHandle>>>,
     mut queued: QueuedTurn,
     registration: Option<String>,
@@ -295,7 +295,8 @@ pub(super) async fn process_turn(
     // Waiting work has a cancellation control but no native steer channel yet.
     // Additional routed inputs stay queued until the worker is actually admitted.
     let cancel = CancellationToken::new();
-    *cancel_slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
+    let stop = stop_orders::TurnStop::new(cancel.clone());
+    *cancel_slot.lock().expect("cancel mutex poisoned") = Some(stop.clone());
     let attaching = queued
         .goal
         .as_ref()
@@ -504,6 +505,7 @@ pub(super) async fn process_turn(
             queued.flag_return.as_deref(),
         )?,
     };
+    stop.bind(&shared.store, turn_id);
     drop(flag_direct);
     if let Some(id) = queued.workflow_return.as_deref() {
         shared.store.workflow_native_link_fresh(id, turn_id)?;
@@ -1964,7 +1966,7 @@ fn retain_presentation_gap(shared: &AppShared, local: i64, gap: bool) -> Result<
 #[allow(clippy::too_many_arguments)]
 async fn create_preview_sink_or_fail(
     shared: Arc<AppShared>,
-    cancel_slot: Arc<StdMutex<Option<CancellationToken>>>,
+    cancel_slot: stop_orders::CancelSlot,
     cancel: CancellationToken,
     chat_action_task: &mut Option<tokio::task::JoinHandle<()>>,
     queued: &QueuedTurn,
