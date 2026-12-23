@@ -179,28 +179,42 @@ pub(super) fn staged_files(
     visual: Option<&crate::visual::VisualSelection>,
 ) -> Result<Vec<Value>> {
     let db = &app.shared.config.db_path;
-    let mut staged = Vec::new();
     let images = visual.map_or(&[][..], crate::visual::VisualSelection::images);
-    let mut marked = images.iter().map(|image| {
-        let point = image.point.as_ref()?;
-        Some(json!({"x": point.x, "y": point.y, "width": image.width, "height": image.height}))
+    let pictures = images.iter().enumerate().map(|(n, image)| {
+        let name = if images.len() > 1 {
+            format!("selected-view-{}.png", n + 1)
+        } else {
+            "selected-view.png".to_owned()
+        };
+        let point = image
+            .point
+            .as_ref()
+            .map(|p| json!({"x": p.x, "y": p.y, "width": image.width, "height": image.height}));
+        let local = crate::visual::retained_attachment(db, image).map(|found| found.path);
+        (name, "image/png", point, local)
     });
-    for local in crate::visual::attachments(db, visual)?
-        .into_iter()
-        .chain(crate::files::attachments(db, files)?)
-    {
-        let bytes = std::fs::read(&local.path)
-            .with_context(|| format!("The file {} cannot be read", local.file_name))?;
-        let sha256 = app.shared.engine_flag.stage_file(&bytes)?;
-        let mut file = json!({
-            "name": local.file_name,
-            "media_type": local.mime_type.unwrap_or_else(|| "application/octet-stream".into()),
-            "sha256": sha256,
-            "bytes": bytes.len(),
-        });
-        // The pictures come first, one for each selected image.
-        if let Some(point) = marked.next().flatten() {
+    let documents = files.iter().map(|file| {
+        let found = crate::files::attachments(db, std::slice::from_ref(file));
+        let local = found.and_then(|mut found| Ok(found.pop().context("no such file")?.path));
+        (file.name.clone(), file.mime.as_str(), None, local)
+    });
+    let mut staged = Vec::new();
+    for (name, media_type, point, local) in pictures.chain(documents) {
+        let mut file = json!({"name": name, "media_type": media_type});
+        if let Some(point) = point {
             file["point"] = point;
+        }
+        match local.and_then(|path| Ok(std::fs::read(path)?)) {
+            Ok(bytes) => {
+                file["sha256"] = json!(app.shared.engine_flag.stage_file(&bytes)?);
+                file["bytes"] = json!(bytes.len());
+            }
+            // Another try would not find it either: the message goes, and
+            // says which of its files did not.
+            Err(error) => {
+                tracing::warn!(%error, "A file of an app message is not in this store any more");
+                file["unread"] = json!("the Gateway no longer has it as it was sent");
+            }
         }
         staged.push(file);
     }

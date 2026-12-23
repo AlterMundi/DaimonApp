@@ -276,6 +276,9 @@ def told_of_failures():
         x.say('Work 3 [fixture:quota_after_work]')
         [told] = wait('the person is told', lambda: x.texts('several times in a row'), 30)
         assert 'usage limit' in told and 'Your messages are kept' in told and 'once the limit resets' in told, told
+        # The notice of the message itself rules on sending it again.
+        assert 'send it again' not in told and 'the notice of each' in told, told
+        assert x.texts('nothing is sent again automatically'), 'no notice of the message'
         x.restart()
         x.say('Work 4 [fixture:quota_after_work]')
         time.sleep(8)

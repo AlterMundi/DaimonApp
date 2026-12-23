@@ -1071,7 +1071,12 @@ fn web_files(config: &Config, p: &Value) -> (Vec<daimon_core::model::Attachment>
         }
         let taken = f["sha256"]
             .as_str()
-            .ok_or_else(|| "it has no digest".to_owned())
+            .ok_or_else(|| {
+                f["unread"]
+                    .as_str()
+                    .unwrap_or("it has no digest")
+                    .to_owned()
+            })
             .and_then(|sha| {
                 let body =
                     daimon_engine_flag::read_gateway_file(&config.flag_store, sha, MAX_WEB_FILE)

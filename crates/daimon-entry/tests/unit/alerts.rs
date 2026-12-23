@@ -240,7 +240,7 @@ fn the_person_is_told_once_of_failed_turns_with_the_way_out_and_once_of_their_en
     let (again, text) = person(&s, Some(&clear)).unwrap_or_else(|| panic!("not told again"));
     assert_ne!(again, told);
     assert!(
-        text.contains("usage limit") && !text.contains("/renew"),
+        text.contains("usage limit") && !text.contains("/renew") && !text.contains("send it again"),
         "{text}"
     );
     // An episode opened by a release before this one names no cause.

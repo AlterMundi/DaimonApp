@@ -2537,14 +2537,11 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
             let entry = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
             let dedup = format!("instruction:{}", i.id);
             // Its files go with it, as with a message to the general.
-            let files = super::new_core::staged_files(
-                app,
-                &app.shared.store.interaction_files(&i.id, i.human_id)?,
-                app.shared
-                    .store
-                    .interaction_visual(&i.id, i.human_id)?
-                    .as_ref(),
-            )?;
+            let (files, visual) = app
+                .shared
+                .store
+                .interaction_captured_media(&i.id, i.human_id)?;
+            let files = super::new_core::staged_files(app, &files, visual.as_ref())?;
             let route = app.shared.engine_flag.admit(
                 i.target,
                 crate::engine_flag::EntryPoint::SessionRequest,

@@ -1456,6 +1456,63 @@ def app_files(x):
                       'read_by_the_general': 0, 'from_a_stranger': 0}, counts
     report('W DaimonApp with pictures, their points and a file to a topic, from the person alone', counts)
 
+    # A file or a picture the Gateway's store lost: the app says which one to
+    # attach again, and nothing is sent.
+    lost, view = b'a file that is gone', picture(61, 30, 9)
+    gone = {**ref, 'file_id': str(uuid.uuid4()), 'sha256': hashlib.sha256(lost).hexdigest(), 'name': 'gone.txt', 'size': len(lost)}
+    sha = hashlib.sha256(view).hexdigest()
+    marked = {**visual[0], 'source_id': str(uuid.uuid4()), 'image_sha256': sha, 'selected_revision': sha, 'width': 61}
+
+    def upload():
+        assert post('/api/interaction/files', lost, {'x-file-reference': quote(json.dumps(gone))}).status_code == 200
+        assert post('/api/interaction/visual', view, {'content-type': 'image/png', 'x-image-sha256': sha}).status_code == 200
+
+    def lose():
+        (x.j.root / 'state.sqlite.files' / gone['sha256']).unlink()
+        (x.j.root / 'state.sqlite.visual' / sha).unlink()
+    upload()
+    lose()
+    body = {'binding': app.binding, 'text': 'Without two [fixture:reply=I miss two]', 'reply': app.topic(x.rewrite)}
+    for only, code, says in (({'files': [gone]}, 409, 'The file gone.txt is no longer kept. Attach it again.'),
+                             ({'visual': [marked]}, 400, 'Select the captured image again.')):
+        r = app.client.post('/api/interaction/inputs', json={'id': str(uuid.uuid4()), **body, **only}, headers=app.headers)
+        assert r.status_code == code and says in r.json()['detail'] and r.json()['submission_attempted'] is False, r.text
+
+    # Handed over to nobody (here the staging directory refuses), the message
+    # reads "saved; not sent" in the app, and nothing tries it again.
+    upload()
+    staging = pathlib.Path(f'{x.store}.files')
+    staging.chmod(0o755)
+    ident = str(uuid.uuid4())
+    app.client.post('/api/interaction/inputs', headers=app.headers, json={
+        'id': ident, **body, 'visual': [marked, visual[1]], 'files': [{**ref, 'file_id': str(uuid.uuid4())}, gone]})
+
+    def phase(change=()):
+        with contextlib.closing(sqlite3.connect(x.j.root / 'state.sqlite', timeout=20)) as db, db:
+            for sql in change:
+                db.execute(sql, (ident,))
+            return [p for (p,) in db.execute(
+                'SELECT i.phase FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE s.event_id=?', (ident,))]
+    wait('it is not sent', lambda: phase() == ['retained_unsent'])
+    # A Gateway that stopped between taking a message and handing it over
+    # leaves it in its queue. With its files lost there, the next look sends
+    # it with the rest: it says what is missing and leaves the queue.
+    lose()
+    staging.chmod(0o700)
+    phase(["UPDATE interaction_sources SET created_at=datetime('now', '-10 minutes') WHERE event_id=?",
+           "UPDATE interaction_instructions SET phase='queued' WHERE input_id=(SELECT id FROM interaction_sources WHERE event_id=?)"])
+    [o] = wait('the message without its lost files', lambda: [o for o in x.kept() if 'Without two' in o['text']], 90)
+    for name in ('selected-view-1.png', 'gone.txt'):
+        assert f'was not read: {name}: the Gateway no longer has it as it was sent.' in o['text'], o['text']
+    assert [a['name'] for a in o['attachments']] == ['selected-view-2.png', 'informe ñ.txt'], o['attachments']
+    wait('its answer in the app', lambda: app.conversation('I miss two'), 60)
+    assert phase() != ['queued']
+    counts = {'refused_in_the_app': 2, 'given_to_the_topic': len(x.originals(lambda o: 'Without two' in o['text'])),
+              'answers_in_the_app': len(app.conversation('I miss two'))}
+    assert counts == {'refused_in_the_app': 2, 'given_to_the_topic': 1, 'answers_in_the_app': 1}, counts
+    upload()  # the old engine's own export, at the end, wants every file
+    report('W a file the Gateway lost is told to the person, or named in the message', counts)
+
 
 def main():
     if len(sys.argv) > 5:  # one part alone

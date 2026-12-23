@@ -737,7 +737,8 @@ as an attention return. Nothing is started, retried or replayed. Journey:
 The person is told of a `topic_turns` episode too, once, in the conversation
 itself: the cause in plain words, that the messages are kept, and the way out
 (`/renew`, or for an account at its usage limit, that it answers again once
-the limit resets). One line follows when it answers again. The core keeps
+the limit resets). After a refusal or a quota cut it leaves whether a message is
+sent again to that message's own notice. One line follows when it answers again. The core keeps
 which incident was told (`told:topic_turns`), so a restart repeats nothing;
 an episode that ends before it was told is not told. The other episodes are
 not sent to the human by this client. Journey: case F of

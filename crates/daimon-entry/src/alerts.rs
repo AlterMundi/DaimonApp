@@ -718,6 +718,13 @@ pub(crate) fn person(state: &State, told: Option<&str>) -> Option<(String, Strin
         "uncertain" => " (its work was cut before it ended)",
         _ => "",
     };
+    // The core has said of each message it refused or cut for the quota
+    // whether it is sent again: this notice does not say another thing.
+    let messages = if quota || reason.starts_with("refused_") {
+        "Your messages are kept; the notice of each says whether it is sent again."
+    } else {
+        "Your messages are kept; if you see no answer to the last one when it is back, send it again."
+    };
     // A new session on the same account has the same limit.
     let way_out = if quota {
         "It answers again once the limit resets."
@@ -726,9 +733,7 @@ pub(crate) fn person(state: &State, told: Option<&str>) -> Option<(String, Strin
     };
     Some((
         open.incident.clone(),
-        format!(
-            "This conversation failed several times in a row{why}. Your messages are kept; if you see no answer to the last one when it is back, send it again. {way_out}"
-        ),
+        format!("This conversation failed several times in a row{why}. {messages} {way_out}"),
     ))
 }
 
