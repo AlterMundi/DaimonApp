@@ -6,6 +6,7 @@
 //! the request that started the work, once, and starts nothing; where that
 //! request is not certain it is kept, unpublished.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -70,13 +71,21 @@ impl Core {
     /// row proves it; it only names the cause. That release waited until the
     /// earlier of its last work plus the silence and its start plus the limit,
     /// and kept that date from then on, unless it lost the worker or was
-    /// opened again: then the turn is recovering and the date is a new one.
+    /// opened again: then the turn is recovering, and the date is a new one
+    /// that proves nothing (the clock may have been set back meanwhile).
     fn dated_over(&self, t: &Turn, at: Timestamp) -> Option<TimeOver> {
         let limit = t.started_at.plus(self.turn_max());
-        if at < limit || t.deadline < limit {
+        if at < limit {
             return Some(TimeOver::Silence);
         }
-        (t.deadline == limit && t.state == TurnState::Running).then_some(TimeOver::Limit)
+        if t.state != TurnState::Running {
+            return None;
+        }
+        match t.deadline.cmp(&limit) {
+            Ordering::Less => Some(TimeOver::Silence),
+            Ordering::Equal => Some(TimeOver::Limit),
+            Ordering::Greater => None,
+        }
     }
 
     /// Which time of a turn is over now: its silence, or else its limit.

@@ -1312,7 +1312,8 @@ pub(crate) mod writer_tests {
         let grants = super::tests::granted_to(name);
         let at = |m| posts.iter().position(|p| p == m);
         let document = at("sendDocument").unwrap_or_else(|| panic!("{posts:?}"));
-        assert!(at("sendPhoto") < Some(document), "{posts:?}");
+        let photo = at("sendPhoto").unwrap_or_else(|| panic!("{posts:?}"));
+        assert!(photo < document, "{posts:?}");
         assert!(grants.len() > document, "written with no grant: {posts:?}");
         for pair in grants.windows(2) {
             let gap = pair[1] - pair[0];

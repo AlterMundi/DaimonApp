@@ -1156,7 +1156,8 @@ fn a_version_change_never_cuts_a_turn() {
 /// Fourth review of #1896: the earlier release asked the turn to stop and the
 /// version changed before its worker confirmed. The notice names the cause its
 /// row proves; opened again by that release, a row no longer says that it was
-/// the limit.
+/// the limit, nor that it was not, where the clock was set back meanwhile and
+/// the new date falls before it.
 #[test]
 fn a_stop_of_an_earlier_release_tells_its_true_cause() {
     let limited = || CoreConfig {
@@ -1168,11 +1169,13 @@ fn a_stop_of_an_earlier_release_tells_its_true_cause() {
         "the turn showed no sign of work for 10 seconds",
         "the turn reached a time limit",
     );
+    // When that release opened the store again, if it did, after the stop.
     for (works, reopened, said) in [
-        (true, false, limit),
-        (true, true, either),
-        (false, false, silence),
-        (false, true, silence),
+        (true, None, limit),
+        (true, Some(1_000), either),
+        (true, Some(-11_000), either),
+        (false, None, silence),
+        (false, Some(1_000), silence),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("core.sqlite");
@@ -1192,8 +1195,13 @@ fn a_stop_of_an_earlier_release_tells_its_true_cause() {
         let now = s.now;
         drop(s);
         earlier_release_asked(&path, (worked + 10_000).min(started + 30_000));
-        if reopened {
-            earlier_release_opened(&path, &limited(), now + 1_000, true);
+        if let Some(after) = reopened {
+            earlier_release_opened(
+                &path,
+                &limited(),
+                now.checked_add_signed(after).unwrap(),
+                true,
+            );
         }
         let mut s = Sim::reopen(&path, limited(), caps(), now + 2_000);
         s.event(
@@ -1229,7 +1237,7 @@ fn a_stop_of_an_earlier_release_tells_its_true_cause() {
         let why = format!(
             "[This answer is incomplete: {said}, so it was stopped. Ask the same conversation to continue.]"
         );
-        assert_eq!(told, ["half of it", &why], "{works}, {reopened}");
+        assert_eq!(told, ["half of it", &why], "{works}, {reopened:?}");
     }
 }
 
