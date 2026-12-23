@@ -7,7 +7,9 @@ command line or in the core's configuration) and forwards only the writes the
 entry makes (messages, drafts and "typing"), only to the one test
 conversation, and the creation of a topic in its chat (#1778). A reaction (#1776) goes only on a message of --human in this
 conversation that the engine flag's journal holds for the new engine, and only
-with one of the stage emojis (or none, to take it away). A file goes as multipart/form-data, with the same filter.
+with one of the stage emojis (or none, to take it away). A text is edited, or
+deleted, only in a message this relay sent to this conversation (#1931): it
+knows them from the answers of Telegram, and after a restart from --log. A file goes as multipart/form-data, with the same filter.
 `downloadFile` gives the bytes of a file, by its file id (getFile and the
 download in one; only the bytes come back), only to who sends the secret of
 --secret-file (a file of 0600 that the entry reads too), and only of one that a
@@ -55,6 +57,10 @@ STAGE_EMOJIS = {'👀', '✍', '👌', '😱', '😴'}
 # A new topic in this chat (#1778): a topic has no thread yet, so it is let
 # through on the chat alone, with only these fields.
 CREATE_TOPIC = 'createForumTopic'
+# The texts of a turn are added to one message by edits (#1931). They name no
+# topic either, and a bot that is an administrator may delete anyone's message:
+# only a message this relay sent here, with only these fields.
+CHANGES = {'editMessageText': {'chat_id', 'message_id', 'text'}, 'deleteMessage': {'chat_id', 'message_id'}}
 CREATE_TOPIC_FIELDS = {'chat_id', 'name', 'icon_color', 'icon_custom_emoji_id'}
 # The methods that upload a file, and the field that carries it.
 UPLOADS = {'sendPhoto': 'photo', 'sendDocument': 'document'}
@@ -138,6 +144,23 @@ def reacts(journal, conversation, chat, thread, human, payload):
     return False
 
 
+def sent_before(log, conversation):
+    """The messages an earlier run of this relay sent to this conversation."""
+    found = set()
+    if log and os.path.exists(log):
+        with open(log, errors='replace') as lines:
+            for line in lines:
+                if '"message_id"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if entry.get('conversation') == conversation and isinstance(entry.get('message_id'), int):
+                    found.add(entry['message_id'])
+    return found
+
+
 def shared(path):
     """The secret of a file that only its user can read."""
     if os.stat(path).st_mode & 0o077:
@@ -171,6 +194,8 @@ def main():
     token = open(a.token_file).read().strip()
     secret = shared(a.secret_file) if a.secret_file else None
     host, port = a.listen.rsplit(':', 1)
+    conversation = f'{a.chat}:{a.thread}'
+    mine = sent_before(a.log, conversation)
     out = open(a.log, 'a', buffering=1) if a.log else sys.stderr
 
     def note(entry):
@@ -318,6 +343,12 @@ def main():
                                                                 a.thread, a.human, payload):
                     note({'refused': method, 'reason': 'not a message of this conversation'})
                     return self.reply(403, {'ok': False, 'description': 'relay: not a message of this conversation'})
+            elif method in CHANGES and self.path == '/bot/' + method:
+                if (not isinstance(payload, dict) or set(payload) != CHANGES[method]
+                        or payload['chat_id'] != a.chat or payload['message_id'] not in mine
+                        or isinstance(payload['message_id'], bool)):
+                    note({'refused': method, 'reason': 'not a message sent here'})
+                    return self.reply(403, {'ok': False, 'description': 'relay: not a message sent here'})
             elif method not in ALLOWED | set(UPLOADS) or not self.path.startswith('/bot/'):
                 note({'refused': method})
                 return self.reply(403, {'ok': False, 'description': f'relay: {method} not allowed'})
@@ -333,7 +364,14 @@ def main():
                 code, out = e.code, e.read()
             except OSError as e:
                 return self.reply(502, {'ok': False, 'description': f'relay: {type(e).__name__}'})
-            note({'method': method, 'status': code})
+            entry = {'method': method, 'status': code}
+            if method == 'sendMessage' and code == 200:
+                try:
+                    entry.update(message_id=json.loads(out)['result']['message_id'], conversation=conversation)
+                    mine.add(entry['message_id'])
+                except (KeyError, TypeError, ValueError):
+                    pass
+            note(entry)
             self.send(code, 'application/json', out)
 
     server = ThreadingHTTPServer((host, int(port)), Handler)

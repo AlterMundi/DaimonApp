@@ -19,6 +19,7 @@ mod deadline;
 mod files;
 mod handover;
 mod module;
+pub mod progress;
 mod queue;
 mod topics;
 mod turns;
@@ -40,7 +41,7 @@ use crate::ids::{
 };
 use crate::model::{
     Attempt, BindingState, Consultation, ConsultationState, Conversation, Delivery, DeliveryState,
-    Goal, Hold, ModuleRecord, Original, Phase, Session, TopicCreation, Turn,
+    Goal, Hold, ModuleRecord, Original, Phase, ProgressText, Session, TopicCreation, Turn,
 };
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
@@ -288,6 +289,8 @@ pub(crate) struct Indexes {
     pub covering: HashMap<OriginalId, BTreeSet<DeliveryId>>,
     /// Deliveries still pending.
     pub pending: BTreeSet<DeliveryId>,
+    /// Answers still to be taken out of a progress message (#1931).
+    pub moved: BTreeSet<DeliveryId>,
     /// Consultations still open: what the clock checks.
     pub asked: BTreeSet<ConsultationId>,
     /// Requests of other entries whose commission has a check date here.
@@ -360,6 +363,11 @@ impl Indexes {
             self.pending.insert(d.id.clone());
         } else if !add {
             self.pending.remove(&d.id);
+        }
+        if add && matches!(d.progress, Some(ProgressText::Moved { .. })) {
+            self.moved.insert(d.id.clone());
+        } else if !add {
+            self.moved.remove(&d.id);
         }
     }
 }

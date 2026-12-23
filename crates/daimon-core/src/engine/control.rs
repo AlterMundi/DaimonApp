@@ -19,9 +19,9 @@ use crate::ids::{
 use crate::model::{
     Author, BindingState, ConsultScope, Consultation, ConsultationState, Conversation, Delivery,
     DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold, HoldScope, InputKind,
-    InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, Receipts,
-    RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface,
-    Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
+    InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, ProgressText,
+    Receipts, RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend,
+    StopRecord, Surface, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -2675,7 +2675,10 @@ impl Core {
             return Err(CoreError::DeliveryTransition(id.clone()));
         }
         self.delivery_transition(now, id, |d, now| match d.state {
-            DeliveryState::Pending => Some(DeliveryState::Sending { since: now }),
+            DeliveryState::Pending => Some(DeliveryState::Sending {
+                since: now,
+                edits: false,
+            }),
             _ => None,
         })
     }
@@ -2744,7 +2747,7 @@ impl Core {
         }
     }
 
-    fn delivery_transition(
+    pub(crate) fn delivery_transition(
         &mut self,
         now: Timestamp,
         id: &DeliveryId,
@@ -2754,13 +2757,8 @@ impl Core {
             let mut d = delivery(core, id)?;
             let next = f(&d, core.now).ok_or_else(|| CoreError::DeliveryTransition(id.clone()))?;
             d.state = next;
-            let name = match &d.state {
-                DeliveryState::Pending => "pending",
-                DeliveryState::Sending { .. } => "sending",
-                DeliveryState::Published { .. } => "published",
-                DeliveryState::Uncertain { .. } => "uncertain",
-                DeliveryState::Resolved { .. } => "resolved",
-            };
+            settle_moved(&mut d);
+            let name = delivery_state(&d.state);
             core.put_delivery(d);
             core.emit(EventKind::Delivery {
                 delivery: id.clone(),
@@ -2936,4 +2934,31 @@ pub struct GoalReport {
     /// The core will continue the goal (now, after the running turn, or
     /// after the conversation's Resume).
     pub goes_on: bool,
+}
+
+/// The name of a delivery's state in its events.
+pub(crate) const fn delivery_state(state: &DeliveryState) -> &'static str {
+    match state {
+        DeliveryState::Pending => "pending",
+        DeliveryState::Sending { .. } => "sending",
+        DeliveryState::Published { .. } => "published",
+        DeliveryState::Uncertain { .. } => "uncertain",
+        DeliveryState::Resolved { .. } => "resolved",
+    }
+}
+
+/// A progress text whose answer has its own message (#1931) and that did not
+/// arrive, or may not have, is owed to nobody.
+pub(crate) fn settle_moved(d: &mut Delivery) {
+    if matches!(d.progress, Some(ProgressText::Moved { .. }))
+        && matches!(
+            d.state,
+            DeliveryState::Pending | DeliveryState::Uncertain { .. }
+        )
+    {
+        d.state = DeliveryState::Resolved {
+            action: ResolveAction::Dismissed,
+        };
+        d.progress = Some(ProgressText::Gone);
+    }
 }

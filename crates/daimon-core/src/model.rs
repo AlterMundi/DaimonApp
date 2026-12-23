@@ -972,6 +972,9 @@ pub enum DeliveryState {
     Sending {
         /// Since when.
         since: Timestamp,
+        /// It is added to a message by an edit, which may be repeated.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        edits: bool,
     },
     /// Acknowledged by the surface.
     Published {
@@ -1057,6 +1060,26 @@ pub struct Delivery {
     /// (#1687).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said: Option<u32>,
+    /// Where it stands in its turn's one progress message (#1931); none is a
+    /// message of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressText>,
+}
+
+/// A text of a turn's progress message (#1931).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "place", rename_all = "snake_case")]
+pub enum ProgressText {
+    /// It is there, or is to be added.
+    Stands,
+    /// It proved to be the answer, which has its own message: it is taken
+    /// out once that one is published.
+    Moved {
+        /// The delivery that carries the answer.
+        to: DeliveryId,
+    },
+    /// Taken out.
+    Gone,
 }
 
 /// Where a topic creation stands (#1778). It follows a delivery's rule: it
