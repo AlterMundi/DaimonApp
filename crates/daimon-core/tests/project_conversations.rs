@@ -54,7 +54,7 @@ struct Shelf;
 
 impl Dossiers for Shelf {
     fn others(&self, project: &str) -> Result<Vec<(String, String)>, String> {
-        Ok(vec![("Astra".into(), format!("Astra on {project}"))])
+        Ok(vec![("Other".into(), format!("Other on {project}"))])
     }
 }
 
@@ -69,7 +69,7 @@ fn with(parallel: usize) -> CoreConfig {
 }
 
 /// The asked conversation `s`, up and open.
-fn sabio(parallel: usize) -> (Sim, SessionId) {
+fn arbiter(parallel: usize) -> (Sim, SessionId) {
     let mut s = Sim::with(with(parallel), Store::memory().unwrap(), caps());
     let sid = s.conversation("s", "x");
     (s, sid)
@@ -199,7 +199,7 @@ fn posts(s: &Sim, kind: DeliveryKind) -> Vec<String> {
 /// was; the asked conversation goes on meanwhile and knows it all by index.
 #[test]
 fn two_projects_at_once_never_mix_and_a_second_round_finds_the_first() {
-    let (mut s, main) = sabio(3);
+    let (mut s, main) = arbiter(3);
     let first = ask(&mut s, 1, Some("alpha"), "judge the red tree");
     ask(&mut s, 2, Some("beta"), "judge the blue tree");
     let (alpha, beta) = (up(&mut s, "alpha"), up(&mut s, "beta"));
@@ -236,7 +236,7 @@ fn two_projects_at_once_never_mix_and_a_second_round_finds_the_first() {
     let (turn, _, _) = begin(&mut s, &alpha);
     let own = words(call(&mut s, &alpha, Some(&turn), dossier(None))).unwrap();
     assert!(own.contains("ALIGNED") && !own.contains("blue"), "{own}");
-    assert!(own.contains("Also kept by: Astra"), "{own}");
+    assert!(own.contains("Also kept by: Other"), "{own}");
     s.complete(&alpha, &turn, "still ALIGNED");
     let seen = index(&mut s, &main, Some("alpha"));
     for said in [
@@ -287,7 +287,7 @@ fn without_the_setting_the_asked_conversation_works_them_all() {
 /// kept waiting itself, and the oldest request goes first.
 #[test]
 fn the_projects_share_one_bound_and_the_oldest_goes_first() {
-    let (mut s, main) = sabio(2);
+    let (mut s, main) = arbiter(2);
     s.say("s", "work");
     let (turn, _, _) = begin(&mut s, &main);
     ask(&mut s, 1, Some("gamma"), "one");
@@ -384,7 +384,7 @@ fn the_projects_spend_one_allowance_of_the_loop_brake() {
 /// Once any of them is served again, they go on.
 #[test]
 fn an_account_that_is_out_for_one_is_out_for_all() {
-    let (mut s, main) = sabio(3);
+    let (mut s, main) = arbiter(3);
     ask(&mut s, 1, Some("alpha"), "one");
     let alpha = up(&mut s, "alpha");
     let (turn, _) = s.take_prepare(&alpha).unwrap();
@@ -414,7 +414,7 @@ fn an_account_that_is_out_for_one_is_out_for_all() {
 /// to them; the dossier keeps the words as written.
 #[test]
 fn a_persons_words_reach_the_project_as_theirs() {
-    let (mut s, main) = sabio(3);
+    let (mut s, main) = arbiter(3);
     let asked = s.say("s", "alpha stays small, no plugins");
     let (turn, _, _) = begin(&mut s, &main);
     let op = ControllerOp::ProjectTell {
@@ -455,7 +455,7 @@ fn a_persons_words_reach_the_project_as_theirs() {
 /// the asked conversation answers it, there, with the project's guide.
 #[test]
 fn a_private_message_is_answered_in_the_main_conversation_with_the_guide() {
-    let (mut s, main) = sabio(3);
+    let (mut s, main) = arbiter(3);
     let id = HumanId::new("100");
     let asked = s.say_as(
         "s",
@@ -505,7 +505,7 @@ fn a_private_message_is_answered_in_the_main_conversation_with_the_guide() {
 /// and what is still owed; and later it has its own again, with its history.
 #[test]
 fn a_project_is_given_back_and_has_its_own_again() {
-    let (mut s, main) = sabio(3);
+    let (mut s, main) = arbiter(3);
     ask(&mut s, 1, Some("alpha"), "one");
     let alpha = up(&mut s, "alpha");
     let (turn, _, _) = begin(&mut s, &alpha);
@@ -562,7 +562,7 @@ fn a_project_is_given_back_and_has_its_own_again() {
 /// A person's words that wait there come back to be answered here.
 #[test]
 fn a_persons_words_come_back_when_the_project_does() {
-    let (mut s, main) = sabio(1);
+    let (mut s, main) = arbiter(1);
     let asked = s.say("s", "tell alpha");
     let (turn, _, _) = begin(&mut s, &main);
     call(&mut s, &main, Some(&turn), tell("alpha"));
@@ -584,7 +584,7 @@ fn a_persons_words_come_back_when_the_project_does() {
 /// A Stop is of all of them, said once, when nothing of any runs; Resume too.
 #[test]
 fn a_stop_stops_the_projects_with_it() {
-    let (mut s, main) = sabio(3);
+    let (mut s, main) = arbiter(3);
     s.say("s", "hello");
     s.serve(&main, "hi");
     ask(&mut s, 1, Some("alpha"), "one");
@@ -810,7 +810,7 @@ fn a_compaction_gives_the_guide_and_the_dossier_back_whole() {
 /// were read at, bounded, and told where they were changed elsewhere.
 #[test]
 fn the_notes_are_written_over_what_was_read() {
-    let (mut s, main) = sabio(3);
+    let (mut s, main) = arbiter(3);
     let write = |notes: &str, revision| ControllerOp::Dossier {
         project: Some("alpha".into()),
         of: None,
@@ -850,19 +850,19 @@ fn the_notes_are_written_over_what_was_read() {
     }
     let other = ControllerOp::Dossier {
         project: None,
-        of: Some("astra".into()),
+        of: Some("other".into()),
         notes: None,
         revision: None,
     };
     let other = words(call(&mut s, &alpha, None, other)).unwrap();
-    assert!(other.contains("Astra on alpha"), "{other}");
+    assert!(other.contains("Other on alpha"), "{other}");
 }
 
 /// The files of a dossier hold all of it, or it says so: a failed write loses
 /// nothing, is told once and is tried again.
 #[test]
 fn a_failed_write_of_the_files_is_told_once_and_tried_again() {
-    let (mut s, main) = sabio(3);
+    let (mut s, main) = arbiter(3);
     s.say("s", "hello");
     s.serve(&main, "hi");
     ask(&mut s, 1, Some("alpha"), "one");
@@ -901,7 +901,7 @@ fn a_failed_write_of_the_files_is_told_once_and_tried_again() {
 /// Each new one begins with the dossier.
 #[test]
 fn a_projects_session_changes_when_it_is_at_rest() {
-    let (mut s, main) = sabio(3);
+    let (mut s, main) = arbiter(3);
     ask(&mut s, 1, Some("alpha"), "one");
     let alpha = up(&mut s, "alpha");
     let (turn, _, _) = begin(&mut s, &alpha);

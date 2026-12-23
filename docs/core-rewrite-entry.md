@@ -649,7 +649,8 @@ project is added, renamed or removed with no restart.
   "id": "my-project", "aliases": ["My Project"],
   "repository": "https://github.com/ORG/my-project.git", "ref": "main",
   "source": "/path/to/a/local/clone",
-  "compare": ["scripts/check_direction.py"]}]}
+  "compare": ["scripts/check_direction.py"],
+  "dossier": "/path/to/dossiers/my-project"}]}
 ```
 
 `source` is any local clone, and is only read. What it lacks is fetched into a
@@ -698,6 +699,43 @@ request, `[project: ID]`.
 | A fetch is cut or too large | As an origin that does not answer; nothing of it stays |
 | More links or files than are read | A gap; what is not read is compared by its directory, or the result is `UNVERIFIED` |
 
+### A conversation per project (#1784, `src/dossier.rs`)
+
+```json
+"project_conversations": {"parallel": 3}
+```
+
+A request about a listed project is worked in a conversation of that project
+alone, with its own native session, history and dossier
+([core-spec](core-spec.md), *A conversation per project*). It is for a
+conversation that is asked about many projects. Off unless set; it needs
+`projects_registry`. `parallel` (1 to 8, 3 by default) is the most turns at once
+of the conversation and all its projects together. Outside nothing changes:
+requests go to the conversation's name and answers come in its name.
+
+The dossier's files are written by the entry after each ruling, in the
+project's `dossier` directory of the list (absolute, never inside its
+`source`), else in `dossiers/ID` of the entry's own directory. `NAME.md` is the
+short form and `NAME.2026-12.md` the whole record of a month, owner-only and
+renamed into place. Their first line says which conversation they are of: a
+file that is not this one's is never written over. Conversations whose list
+gives the same directory read each other's short form (`dossier` with `of`).
+
+`GET /v1/health` has every project's conversation under `projects`: its
+sessions, what waits and for what, what is open and how its files stand.
+`daimon-entry projects <config.json> here|own|renew [PROJECT]` does what the
+`project_place` tool does, with `control_secret`.
+
+| State | Way out |
+|---|---|
+| The files cannot be written | The person is told once, `/v1/health` says why, and it is tried again, at most hourly |
+| Another file has that name | Rename the conversation or move the file; the dossier waits in the core |
+| Open work there before a rollback | `rollback-check` names each project and what is open: let it finish, `/stop`, or hand it over (`here`) |
+
+An earlier entry does not read these conversations. It serves the main one,
+which works every project; the histories and the dossiers are there when this
+release returns.
+
 ### The files that direct a conversation (`direction`)
 
 ```json
@@ -715,8 +753,8 @@ session's system text, which a compaction does not touch. `GET /v1/health` has
 the latest receipt and what is pending under `compactions`
 ([core-spec](core-spec.md), *Continuity after compaction*).
 
-`projects_registry` and `direction` are refused by an earlier entry:
-`rollback-check` names them.
+`projects_registry`, `project_conversations` and `direction` are refused by an
+earlier entry: `rollback-check` names them.
 The project of what is under way is lost there, not the work
 (`tests/core_routes/project_rollback.py` takes a conversation there and back).
 

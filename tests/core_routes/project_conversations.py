@@ -63,7 +63,7 @@ class Projects:
 def entries(*served, parallel=3):
     """The projects, and an entry per (name, route); one whose name ends in
     `*` keeps a conversation per project."""
-    tmp = tempfile.TemporaryDirectory(prefix='core-sabios-')
+    tmp = tempfile.TemporaryDirectory(prefix='core-projects-')
     root, bot, nodes = pathlib.Path(tmp.name), FakeBot(), []
     try:
         projects = Projects(root / 'projects')
