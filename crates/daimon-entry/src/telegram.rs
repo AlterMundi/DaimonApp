@@ -283,7 +283,7 @@ impl Report for Known {
             Self::Published(id, message) => core.delivery_published(now, &id, message),
             Self::Unsent(id) => core.delivery_unsent(now, &id),
             Self::Unacknowledged(id) => core.delivery_unacknowledged(now, &id),
-            Self::Progress(ids, message) => core.progress_published(now, &ids, message),
+            Self::Progress(ids, message) => core.progress_published(now, &ids, message.as_deref()),
             Self::ProgressUnsent(ids) => core.progress_unsent(now, &ids),
             Self::ProgressUnacknowledged(ids) => core.progress_unacknowledged(now, &ids),
             Self::ProgressGone(ids, message) => core.progress_gone(now, &ids, &message),

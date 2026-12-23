@@ -71,12 +71,18 @@ impl Core {
 
     /// What this turn already told these originals, in words or by a notice
     /// (`words`: in words only).
-    fn told(&self, turn: &TurnId, original: &OriginalId, words: bool) -> bool {
+    pub(crate) fn told(&self, turn: &TurnId, original: &OriginalId, words: bool) -> bool {
         self.state.deliveries.values().any(|d| {
             d.turn.as_ref() == Some(turn)
                 && d.covers.contains(original)
                 && (d.said.is_some() || (!words && d.kind == DeliveryKind::Notice))
         })
+    }
+
+    /// Whether this original was sent while the turn ran.
+    pub(crate) fn steered(&self, turn: &TurnId, original: &OriginalId) -> bool {
+        (self.state.attempts.values())
+            .any(|a| &a.turn == turn && &a.original == original && a.via == AttemptVia::Steer)
     }
 
     /// The running turn of this attempt, in this session.
@@ -264,14 +270,9 @@ impl Core {
             // What answers a message sent during the turn is a message of its
             // own; any other text stands in the turn's progress message
             // (#1931).
-            let steered = |o: &OriginalId| {
-                self.state
-                    .attempts
-                    .values()
-                    .any(|a| &a.turn == tid && &a.original == o && a.via == AttemptVia::Steer)
-            };
-            let progress = (to.surface == Surface::Telegram && !first.is_some_and(steered))
-                .then_some(ProgressText::Stands);
+            let progress = (to.surface == Surface::Telegram
+                && !first.is_some_and(|o| self.steered(tid, o)))
+            .then_some(ProgressText::Stands);
             let texts = surface_texts(to.surface, &text);
             if texts.iter().all(|t| t.trim().is_empty()) {
                 continue;

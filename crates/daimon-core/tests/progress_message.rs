@@ -99,7 +99,7 @@ impl Chat {
                 None => self.post(&w.text),
             };
             s.core
-                .progress_published(now, &w.deliveries, Some(id))
+                .progress_published(now, &w.deliveries, Some(&id))
                 .unwrap();
         }
     }

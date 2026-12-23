@@ -52,6 +52,15 @@ impl Profile {
                 },
                 SteerMode::None,
             ),
+            // The same with a live steer, as Claude.
+            "words" => (
+                Capabilities {
+                    part_audiences: false,
+                    steer: true,
+                    ..minimal
+                },
+                SteerMode::Incorporate,
+            ),
             // As Antigravity over ACP: no steer, but a stop at rest, so the
             // core emulates the steer (contract 1.11).
             "rest" => (

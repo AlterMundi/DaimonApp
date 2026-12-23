@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::control::settle_progress;
 use super::{Core, DeliveryId, Timestamp};
 use crate::error::CoreError;
+use crate::ids::{OriginalId, TurnId};
 use crate::model::{
     Delivery, DeliveryState, ProgressText, ReturnAddress, Surface, TurnResult, TurnState,
 };
@@ -173,10 +174,11 @@ impl Core {
         &mut self,
         now: Timestamp,
         ids: &[DeliveryId],
-        message: Option<String>,
+        message: Option<&str>,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
-            (ids.iter()).try_for_each(|id| core.delivery_published(now, id, message.clone()))
+            (ids.iter())
+                .try_for_each(|id| core.delivery_published(now, id, message.map(str::to_string)))
         })
     }
 
@@ -305,6 +307,30 @@ impl Core {
             return false;
         }
         true
+    }
+
+    /// The number the first text gets that a turn with a progress message
+    /// completed and only its outcome brought: it goes on there. None when a
+    /// message sent meanwhile has no answer yet, which nobody can tell apart
+    /// then: each is a message of its own.
+    pub(crate) fn progress_goes_on(
+        &self,
+        turn: &TurnId,
+        covers: &[OriginalId],
+        said: &[Vec<Delivery>],
+    ) -> Option<u32> {
+        let owed = (covers.iter()).any(|o| self.steered(turn, o) && !self.told(turn, o, true));
+        let last = said.last()?.first()?.said?;
+        (!owed && said.iter().flatten().any(stands)).then(|| last.saturating_add(1))
+    }
+
+    /// This text of an outcome stands in the turn's progress message.
+    pub(crate) fn goes_on(&mut self, id: &DeliveryId, number: u32) {
+        if let Some(mut d) = self.state.deliveries.get(id).cloned() {
+            d.said = Some(number);
+            d.progress = Some(ProgressText::Stands);
+            self.put_delivery(d);
+        }
     }
 
     /// This text is the answer, which `to` carries now.

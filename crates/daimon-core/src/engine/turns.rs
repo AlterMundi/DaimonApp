@@ -1227,7 +1227,8 @@ impl Core {
     ) -> bool {
         let mut said = turn.map_or_else(Vec::new, |t| self.said(t, destination, audience));
         let last = parts.iter().rposition(|p| !p.text.trim().is_empty());
-        let pieces: Vec<(String, Option<Delivery>, bool)> = parts
+        let on = turn.and_then(|t| self.progress_goes_on(t, covers, &said));
+        let pieces: Vec<(String, Option<Delivery>, bool, Option<u32>)> = parts
             .iter()
             .enumerate()
             .flat_map(|(i, p)| {
@@ -1238,15 +1239,19 @@ impl Core {
                     .map_or_else(Vec::new, |i| said.remove(i));
                 let mut sent = sent;
                 let apart = Some(i) == last && self.answer_apart(&mut sent);
+                // One that only the outcome brought (the entry was down).
+                let number = on
+                    .filter(|_| last.is_some_and(|l| i < l))
+                    .and_then(|n| n.checked_add(u32::try_from(i).ok()?));
                 let sent = sent.into_iter().map(Some).chain(std::iter::repeat(None));
                 (texts.into_iter().zip(sent))
-                    .map(|(text, sent)| (text, sent, apart))
+                    .map(|(text, sent)| (text, sent, apart, number))
                     .collect::<Vec<_>>()
             })
             .collect();
         let n = u32::try_from(pieces.len()).unwrap_or(u32::MAX);
         let mut taken = false;
-        for (i, (text, sent, apart)) in (0..n).zip(pieces) {
+        for (i, (text, sent, apart, number)) in (0..n).zip(pieces) {
             let (sent, moved) = if apart { (None, sent) } else { (sent, None) };
             match sent {
                 Some(mut d) if kind == DeliveryKind::Answer => {
@@ -1270,6 +1275,8 @@ impl Core {
                     );
                     if let Some(d) = moved {
                         self.move_out(d, id);
+                    } else if let Some(number) = number {
+                        self.goes_on(&id, number);
                     }
                 }
             }

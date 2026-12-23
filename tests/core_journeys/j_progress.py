@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""One progress message per turn (#1931), through the production entry and its
+relay, with the reference adapter and a fake Bot API. What counts is what the
+chat shows, in its order, and what each message said on the way.
+
+P1.  each text is added to one silent message, and nothing goes from it; the
+     answer is a new message, which notifies.
+P2.  a turn with one text has no progress message; an answer that was shown
+     early is sent first and only then taken out.
+P3.  past the limit of a message the texts go on in a new one.
+P4.  a message sent during the turn is answered in a message of its own, and
+     the progress message goes on where it was.
+P5.  the entry is killed in the middle of the turn: the same message goes on.
+P6.  a rate limit is waited for, and the text is added once.
+P7.  the answer to an edit is lost: it is made again.
+P8.  a person deletes the message: one new message with everything so far.
+P9.  the message takes no edit: a new one, silent too, with what follows.
+P10. the entry is killed once Telegram has the new progress message and before
+     its id is kept: no text twice, none missing.
+P11. killed once Telegram has the answer, before that is kept; and between the
+     answer and its removal from the progress message, before and after it.
+P12. the relay lets edits and deletions reach only messages it sent here.
+
+usage: j_progress.py <daimon-test-entry> <daimon-reference-adapter>
+(daimon-entry and daimon-engine-flag are taken from beside them)
+"""
+import json
+import time
+import urllib.error
+import urllib.request
+
+import j_files
+from harness import run
+from j_files import CHAT, wait
+
+
+class Rig(j_files.Rig):
+    """The entry with a harness whose words are shown as it says them."""
+
+    def __init__(self, **config):
+        adapter = {'program': str(j_files.pathlib.Path(j_files.ADAPTER).resolve()), 'profile': 'words', 'args': []}
+        super().__init__(adapter=adapter, **config)
+
+
+def shown(x):
+    """The chat as a person sees it, without the notices of the system."""
+    with x.bot.lock:
+        return [m['text'] for m in x.bot.sent]
+
+
+def loud(x):
+    with x.bot.lock:
+        return [m['text'] for m in x.bot.sent if not m.get('disable_notification')]
+
+
+def writes(x, *methods):
+    with x.bot.lock:
+        return [w for w in x.bot.writes if w['x_method'] in (methods or ('sendMessage', 'editMessageText', 'deleteMessage'))]
+
+
+def quiet(x, ends=1):
+    """Every turn ended and nothing is owed, nor to be taken out."""
+    def done():
+        o = x.observe()
+        return (len([t for t in o['turns'] if t['state'] == 'finished']) >= ends
+                and all(d['state']['state'] not in ('pending', 'sending') for d in o['deliveries'])
+                and all((d.get('progress') or {}).get('place') != 'moved' or d['state']['state'] == 'resolved' for d in o['deliveries']))
+    wait('the turn and its writes', done, 40)
+    time.sleep(0.5)
+
+
+def told(x, *texts):
+    """Waits for the progress message to hold exactly these."""
+    wait(f'{texts} in the progress message', lambda: '\n\n'.join(texts) in shown(x))
+
+
+def killing(x, method, text):
+    """Kills the entry when Telegram has taken this write, before its answer."""
+    def reached(body):
+        if body.get('x_method', 'sendMessage') != method or text is not None and text not in body.get('text', ''):
+            return False
+        x.entry.kill()
+        return True
+    x.bot.drop_when = reached
+
+
+def died(x):
+    x.entry.wait(20)
+    x.start()
+
+
+def additive():
+    with Rig() as x:
+        x.say('Go [fixture:texts=One.+Two.+Three.+Built.,every=2500,linger=500]')
+        told(x, 'One.')
+        told(x, 'One.', 'Two.')
+        quiet(x)
+        assert shown(x) == ['One.\n\nTwo.\n\nThree.', 'Built.'], shown(x)
+        assert loud(x) == ['Built.'], loud(x)
+        assert [w['x_method'] for w in writes(x)] == ['sendMessage', 'editMessageText', 'editMessageText', 'sendMessage'], writes(x)
+        kept = [w['text'] for w in writes(x)][:3]
+        assert all(b.startswith(a) for a, b in zip(kept, kept[1:])), kept
+        # Texts that come together are one write.
+        x.say('Again [fixture:texts=A.+B.+C.+D.,every=100,linger=100]')
+        quiet(x, 2)
+        assert shown(x)[2:] == ['A.\n\nB.\n\nC.', 'D.'], shown(x)
+        assert len(writes(x)) == 6, writes(x)
+
+
+def one_text():
+    with Rig() as x:
+        x.say('Go [fixture:texts=Hello.,linger=300]')
+        quiet(x)
+        assert (shown(x), len(writes(x)), loud(x)) == (['Hello.'], 1, ['Hello.'])
+        x.say('Slow [fixture:texts=Alone.,linger=3500]')
+        quiet(x, 2)
+        assert shown(x) == loud(x) == ['Hello.', 'Alone.'], shown(x)
+        got = [(w['x_method'], w.get('text')) for w in writes(x)][1:]
+        assert got == [('sendMessage', 'Alone.'), ('sendMessage', 'Alone.'), ('deleteMessage', None)], got
+        x.say('Two [fixture:texts=First.+Last.,every=100,linger=3500]')
+        quiet(x, 3)
+        assert shown(x)[2:] == ['First.', 'Last.'] and loud(x)[2:] == ['Last.'], shown(x)
+        got = [(w['x_method'], w['text']) for w in writes(x)][4:]
+        assert got[-2:] == [('sendMessage', 'Last.'), ('editMessageText', 'First.')], got
+        assert got[-3][1] == 'First.\n\nLast.', got
+
+
+def past_the_limit():
+    with Rig() as x:
+        x.say('Go [fixture:texts=A~3000+B~2000+C.+D~5000+E.,every=100,linger=100]')
+        quiet(x)
+        got = shown(x)
+        assert got[0] == 'A' + 'x' * 2999 and got[1].startswith('B' + 'x' * 1999 + '\n\nC.'), [t[:9] for t in got]
+        assert got[-1] == 'E.' and loud(x) == ['E.'], [t[:9] for t in got]
+        assert ''.join(got).replace('\n', '').count('x') == 2999 + 1999 + 4999, [len(t) for t in got]
+        assert len(got) == 4 and all(len(t) <= 4096 for t in got), [len(t) for t in got]
+
+
+def meanwhile():
+    with Rig() as x:
+        x.say('Go [fixture:texts=One.+In red.+Two.+Built.,every=4000,linger=100]')
+        told(x, 'One.')
+        asked = x.say('In red')
+        wait('its answer', lambda: 'In red.' in shown(x))
+        told(x, 'One.', 'Two.')
+        quiet(x)
+        assert shown(x) == ['One.\n\nTwo.', 'In red.', 'Built.'], shown(x)
+        assert loud(x) == ['In red.', 'Built.'], loud(x)
+        [red] = [m for m in x.bot.sent if m['text'] == 'In red.']
+        assert red['reply_parameters']['message_id'] == asked, red
+
+
+def killed_in_the_middle():
+    with Rig() as x:
+        x.say('Go [fixture:texts=One.+Two.+Three.+Built.,every=3000,linger=100]')
+        told(x, 'One.')
+        x.restart()
+        quiet(x)
+        assert shown(x) == ['One.\n\nTwo.\n\nThree.', 'Built.'], shown(x)
+        assert loud(x) == ['Built.'], loud(x)
+
+
+def limited():
+    with Rig() as x:
+        x.bot.retry_after = 3
+        x.bot.limit_when = lambda method, body: method == 'editMessageText'
+        x.say('Go [fixture:texts=One.+Two.+Built.,every=2500,linger=2500]')
+        quiet(x)
+        assert shown(x) == ['One.\n\nTwo.', 'Built.'], shown(x)
+        i = next(i for i, w in enumerate(writes(x)) if w['x_limited'])
+        held, after = writes(x)[i:i + 2]
+        assert after['t'] - held['t'] >= 3 and after['text'] == held['text'] == 'One.\n\nTwo.', (held, after)
+
+
+def lost_edit():
+    with Rig() as x:
+        x.bot.drop_when = lambda body: body.get('x_method') == 'editMessageText'
+        x.say('Go [fixture:texts=One.+Two.+Built.,every=2500,linger=4500]')
+        told(x, 'One.', 'Two.')
+        wait('the edit again', lambda: len(writes(x, 'editMessageText')) >= 2)
+        quiet(x)
+        assert shown(x) == ['One.\n\nTwo.', 'Built.'] and loud(x) == ['Built.'], shown(x)
+
+
+def lost_edit_of_the_answer():
+    with Rig() as x:
+        x.bot.drop_when = lambda body: body.get('x_method') == 'editMessageText'
+        # Two edits with no answer that tells: the turn ends before the third.
+        x.bot.refuse_when = lambda method, body: 502 if method == 'editMessageText' and x.bot.edits else None
+        x.say('Go [fixture:texts=One.+Built.,every=100,linger=100]')
+        quiet(x)
+        x.say('Go [fixture:texts=Two.+Done.,every=2500,linger=2800]')
+        told(x, 'Two.', 'Done.')
+        wait('the answer, though the edit waits', lambda: 'Done.' in shown(x))
+        x.bot.refuse_when = None
+        quiet(x, 2)
+        assert shown(x) == ['One.', 'Built.', 'Two.', 'Done.'], shown(x)
+
+
+def deleted():
+    with Rig() as x:
+        x.say('Go [fixture:texts=One.+Two.+Three.+Built.,every=3000,linger=100]')
+        told(x, 'One.', 'Two.')
+        x.bot.take_away(x.bot.sent[0]['message_id'])
+        told(x, 'One.', 'Two.', 'Three.')
+        quiet(x)
+        assert shown(x) == ['One.\n\nTwo.\n\nThree.', 'Built.'], shown(x)
+        assert loud(x) == ['Built.'] and len(writes(x, 'sendMessage')) == 3, writes(x)
+
+
+def refused():
+    with Rig() as x:
+        x.bot.refuse_when = lambda method, body: 400 if method == 'editMessageText' and body['text'].startswith('One.') else None
+        x.say('Go [fixture:texts=One.+Two.+Three.+Built.,every=2500,linger=100]')
+        quiet(x)
+        assert shown(x) == ['One.', 'Two.\n\nThree.', 'Built.'], shown(x)
+        assert loud(x) == ['Built.'], loud(x)
+
+
+def killed_at_the_first_message():
+    with Rig() as x:
+        killing(x, 'sendMessage', 'One.')
+        x.say('Go [fixture:texts=One.+Two.+Three.+Built.,every=2500,linger=100]')
+        died(x)
+        quiet(x)
+        got = [t for t in shown(x) if 'One.' in t or 'Two.' in t or 'Three.' in t or 'Built.' in t]
+        assert ''.join(got).count('One.') == 1, shown(x)
+        assert [''.join(got).count(t) for t in ('Two.', 'Three.', 'Built.')] == [1, 1, 1], shown(x)
+        assert 'Built.' in loud(x), loud(x)
+        return shown(x)
+
+
+def killed_around_the_answer():
+    # (the write it dies at, its text, how the chat ends)
+    for method, text in (('sendMessage', 'Built.'), ('editMessageText', 'One.')):
+        with Rig() as x:
+            x.say('Go [fixture:texts=One.+Built.,every=100,linger=3500]')
+            told(x, 'One.', 'Built.')
+            killing(x, method, text)
+            died(x)
+            quiet(x)
+            assert shown(x).count('Built.') == 1, shown(x)
+            if method == 'editMessageText':
+                assert shown(x) == ['One.', 'Built.'], shown(x)
+            else:
+                # Nobody knows that the answer arrived: it is not sent again,
+                # and what the progress message says stays.
+                assert shown(x)[:2] == ['One.\n\nBuilt.', 'Built.'], shown(x)
+    with Rig() as x:
+        # Published, and its removal not made yet.
+        x.bot.refuse_when = lambda method, body: 502 if method == 'editMessageText' and body['text'] == 'One.' else None
+        x.say('Go [fixture:texts=One.+Built.,every=100,linger=3500]')
+        wait('the removal', lambda: any(w['x_refused'] for w in writes(x)))
+        x.entry.kill()
+        x.bot.refuse_when = None
+        died(x)
+        quiet(x)
+        assert shown(x) == ['One.', 'Built.'], shown(x)
+
+
+def relay_filter():
+    with Rig() as x:
+        def post(method, **fields):
+            req = urllib.request.Request(f'{x.relay}/{method}', json.dumps(fields).encode(), {'Content-Type': 'application/json'})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+        x.say('Hello [fixture:reply=Mine.]')
+        wait('the answer', lambda: shown(x) == ['Mine.'])
+        mine = x.bot.sent[0]['message_id']
+        x.bot.sent.append({'message_id': 5, 'chat_id': CHAT, 'text': 'Of another topic'})
+        here = {'chat_id': CHAT, 'message_id': mine}
+        got = {'its own': post('editMessageText', **here, text='Changed.'),
+               'another': post('editMessageText', chat_id=CHAT, message_id=5, text='x'),
+               'another chat': post('editMessageText', chat_id=CHAT - 1, message_id=mine, text='x'),
+               'more fields': post('editMessageText', **here, text='x', reply_markup={}),
+               'deletes another': post('deleteMessage', chat_id=CHAT, message_id=5),
+               'deletes its own': post('deleteMessage', **here)}
+        want = dict.fromkeys(got, 403) | {'its own': 200, 'deletes its own': 200}
+        assert got == want and shown(x) == ['Of another topic'], (got, shown(x))
+
+
+if __name__ == '__main__':
+    run([('P1 the texts of a turn are added to one silent message, and the answer is a new one', additive),
+         ('P2 a turn with one text has no progress message, and an answer shown early is sent before it is taken out', one_text),
+         ('P3 past the limit the texts go on in a new message', past_the_limit),
+         ('P4 a message sent meanwhile is answered in one of its own', meanwhile),
+         ('P5 killed in the middle, the same message goes on', killed_in_the_middle),
+         ('P6 a rate limit is waited for and the text is added once', limited),
+         ('P7 an edit whose answer is lost is made again', lost_edit),
+         ('P7b an answer perhaps added is sent and taken out', lost_edit_of_the_answer),
+         ('P8 a deleted message is followed by one with everything', deleted),
+         ('P9 a message that takes no edit is followed by a new silent one', refused),
+         ('P10 killed before the id of the message is kept, no text is lost or twice', killed_at_the_first_message),
+         ('P11 killed around the answer, it is there once', killed_around_the_answer),
+         ('P12 the relay edits and deletes only what it sent here', relay_filter)])
