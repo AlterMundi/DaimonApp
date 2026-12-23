@@ -705,7 +705,9 @@ def watch(unit, binary, profile, others, minutes, interval=30.0, extra=None):
 
 CANARY_SCHEMA = "daimon-deploy.canary/v1"
 CANARY_CONTROL_ATTEMPTS = 5
-CANARY_CONTROL_BUSY = re.compile(r"Broken pipe|Connection reset|early eof|UnexpectedEof", re.IGNORECASE)
+# A Gateway up to gateway-2026.12.23.2 drops what is over its capacity unread; later ones say "control busy".
+CANARY_CONTROL_BUSY = re.compile(r"Broken pipe|Connection reset|early eof|unexpected ?end of file|UnexpectedEof|control busy",
+                                 re.IGNORECASE)
 CANARY_TARGET_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 NEWEST = str(2**63 - 1)
 
@@ -736,9 +738,9 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
     started = clock()
 
     def control(*args):
-        # The owner socket serves four connections at a time and drops any extra
-        # one unread (the client sees a broken pipe or an early end). That is
-        # capacity, not a verdict: retry briefly. Every call here is a read or the
+        # The owner socket serves four requests at a time; one over its bounds is
+        # told it is busy (earlier releases dropped it unread: a broken pipe or
+        # an early end). That is capacity, not a verdict: retry briefly. Every call here is a read or the
         # submit of one fixed original ID, which the Gateway captures only once.
         for attempt in range(CANARY_CONTROL_ATTEMPTS):
             reply = run([binary, "--control", profile, *args], check=False, timeout=20)
@@ -992,6 +994,23 @@ class Gateway:
     def preflight(self, release):
         run([release / "daimon-gateway", "--preflight", release / "gateway.toml"], timeout=30)
 
+    def rollout(self, binary, profile, *operation, sleep=time.sleep):
+        """One rollout operation, asked again while the control socket is busy.
+
+        Repeating is safe: each names its own fence, and a 'begin' or 'cancel'
+        whose answer was lost is the same operation again."""
+        for attempt in range(CANARY_CONTROL_ATTEMPTS):
+            result = run([binary, "--control", profile, "rollout", *operation], check=False, timeout=12)
+            try:
+                reply = json.loads(result.stdout or "{}")
+            except ValueError:
+                reply = {}
+            reply = reply if isinstance(reply, dict) else {}
+            said = str(reply.get("error") or result.stderr or "")
+            if not result.returncode or attempt + 1 == CANARY_CONTROL_ATTEMPTS or not CANARY_CONTROL_BUSY.search(said):
+                return result, reply
+            sleep(1.0)
+
     # -- admission pause: new turns wait (deferred, never rejected) while the roll drains
     def admission_pause(self, binary, profile, seconds):
         """Arm the Gateway rollout fence for the drain and the selection.
@@ -1002,12 +1021,7 @@ class Gateway:
         without a pause, as before."""
         fence = str(uuid.uuid4())
         seconds = int(max(60, min(PAUSE_MAX_SECONDS, seconds)))
-        result = run([binary, "--control", profile, "rollout", "begin", fence, str(seconds)],
-                     check=False, timeout=12)
-        try:
-            reply = json.loads(result.stdout or "{}")
-        except ValueError:
-            reply = {}
+        result, reply = self.rollout(binary, profile, "begin", fence, str(seconds))
         accepted = reply.get("result") if isinstance(reply, dict) else None
         if result.returncode or reply.get("ok") is not True or not isinstance(accepted, dict) \
                 or accepted.get("armed") is not True or accepted.get("rollout") != fence:
@@ -1018,7 +1032,7 @@ class Gateway:
 
     def admission_resume(self, binary, profile, fence):
         """Cancel our own fence on the same Gateway; deferred work is admitted again."""
-        result = run([binary, "--control", profile, "rollout", "cancel", fence], check=False, timeout=12)
+        result, _ = self.rollout(binary, profile, "cancel", fence)
         log("admission resumed" if result.returncode == 0 else
             "admission pause already ended (restart or expiry); the Gateway admits deferred work itself")
 

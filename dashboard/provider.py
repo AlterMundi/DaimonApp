@@ -151,6 +151,12 @@ def control(path, nonce=None, command=None, *, envelope=None, extra=None):
                 raise ProviderUnavailable('Receiving operation acknowledgement unavailable')
             data.extend(block)
         reply = json.loads(data)
+        if reply.get('busy') is True:
+            # Over the socket's capacity: nothing was done. Callers take it as
+            # the dropped connection it was before.
+            if envelope is not None:
+                raise OwnerControlNotSubmitted('Receiving control busy')
+            raise ConnectionAbortedError('Receiving control busy')
         if reply.get('ok') is not True:
             reason = reply.get('error')
             raise OwnerControlRefused(reason[:400] if isinstance(reason, str) else None)

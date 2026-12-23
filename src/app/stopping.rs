@@ -1494,6 +1494,7 @@ pub(super) async fn start_control_socket(
     app: App,
     inherited_owner: Option<tokio::net::UnixListener>,
 ) -> Result<()> {
+    use super::control_places::{self, Places, TRANSFER};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let Some(config) = app.shared.config.session_control.clone() else {
         return Ok(());
@@ -1503,14 +1504,14 @@ pub(super) async fn start_control_socket(
         None => crate::control_client::bind_owner(&config.socket_path).await?,
     };
     let uid = unsafe { libc::geteuid() };
-    let capacity = Arc::new(tokio::sync::Semaphore::new(4));
+    let places = Places::new();
     let telegram = app.shared.config.telegram.external_polling.then(|| {
         Arc::new(Mutex::new(super::telegram_ingress::TelegramGateway::new(
             app.clone(),
         )))
     });
     tokio::spawn(async move {
-        loop {
+        while let Some(connection) = places.connection().await {
             let (stream, _) = match listener.accept().await {
                 Ok(value) => value,
                 Err(_) => break,
@@ -1518,15 +1519,12 @@ pub(super) async fn start_control_socket(
             if !stream.peer_cred().is_ok_and(|cred| cred.uid() == uid) {
                 continue;
             }
-            let permit = match capacity.clone().try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
+            let places = places.clone();
             let app = app.clone();
             let human = config.human_id;
             let telegram = telegram.clone();
             tokio::spawn(async move {
-                let _permit = permit;
+                let _connection = connection;
                 let (read, mut write) = stream.into_split();
                 let limit = if telegram.is_some() {
                     crate::tele_daimon::INGRESS_FRAME_LIMIT
@@ -1535,14 +1533,20 @@ pub(super) async fn start_control_socket(
                 };
                 let mut reader = BufReader::new(read.take(limit + 1));
                 let mut raw = Vec::new();
-                let reply = match tokio::time::timeout(
-                    Duration::from_secs(5),
-                    reader.read_until(b'\n', &mut raw),
-                )
-                .await
-                {
+                let received =
+                    tokio::time::timeout(TRANSFER, reader.read_until(b'\n', &mut raw)).await;
+                let request = serde_json::from_slice::<Value>(&raw);
+                // Read, and only now a place: a client that sends nothing, or
+                // does not take its answer, keeps none from the others.
+                let place = if request.as_ref().is_ok_and(control_places::of_transport) {
+                    places.transport().await
+                } else {
+                    places.work().await
+                };
+                let reply = match received {
+                    _ if place.is_none() => control_places::busy(),
                     Ok(Ok(n)) if n > 0 && n as u64 <= limit => {
-                        match serde_json::from_slice::<Value>(&raw) {
+                        match request {
                             Ok(v) if v.get("telegram_ingress").is_some() => {
                                 let result = async {
                                     let gateway = telegram
@@ -1659,7 +1663,8 @@ pub(super) async fn start_control_socket(
                         .to_vec();
                 }
                 bytes.push(b'\n');
-                let _ = write.write_all(&bytes).await;
+                drop(place);
+                let _ = tokio::time::timeout(TRANSFER, write.write_all(&bytes)).await;
             });
         }
     });
@@ -1778,5 +1783,66 @@ mod global_stop_guard_tests {
         assert!(text.contains("/stop release 01a253e9-dde6-7042-a62d-a4ce58e4d16c"));
         assert!(text.contains("/stop resume 01a253e9-dde6-7042-a62d-a4ce58e4d16c"));
         assert!(held_notice(None).contains("/stop release"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod control_socket_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    /// #1928: past four connections the socket dropped the rest unread. With
+    /// eight clients that send nothing and eight that never read an answer,
+    /// twenty more at once are all answered, before the silent ones time out.
+    #[tokio::test]
+    async fn more_than_four_clients_at_once_are_all_answered() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.path().join("owner.sock");
+        let (mut app, _db) = super::super::tests::sample_app();
+        Arc::get_mut(&mut app.shared)
+            .unwrap()
+            .config
+            .session_control = Some(crate::config::SessionControlConfig {
+            socket_path: socket.clone(),
+            human_id: 100,
+        });
+        start_control_socket(app, None).await.unwrap();
+        let request = b"{\"command\":\"topics list 1\"}\n";
+        let started = std::time::Instant::now();
+        let mut idle = Vec::new();
+        for n in 0..16 {
+            let mut stream = UnixStream::connect(&socket).await.unwrap();
+            if n % 2 == 1 {
+                stream.write_all(request).await.unwrap();
+            }
+            idle.push(stream);
+        }
+        let clients: Vec<_> = (0..20)
+            .map(|_| {
+                let socket = socket.clone();
+                tokio::spawn(async move {
+                    let mut stream = UnixStream::connect(&socket).await.unwrap();
+                    stream.write_all(request).await.unwrap();
+                    let mut answer = String::new();
+                    BufReader::new(stream).read_line(&mut answer).await.unwrap();
+                    serde_json::from_str::<Value>(&answer).unwrap()
+                })
+            })
+            .collect();
+        for client in clients {
+            let answer = client.await.unwrap();
+            assert_eq!(answer["ok"], true, "{answer}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(4));
+        // One that sends nothing is told so, not reset.
+        let mut answer = String::new();
+        BufReader::new(idle.remove(0))
+            .read_line(&mut answer)
+            .await
+            .unwrap();
+        assert!(answer.contains("Control request unavailable"), "{answer}");
     }
 }
