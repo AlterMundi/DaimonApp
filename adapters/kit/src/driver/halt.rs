@@ -1,4 +1,4 @@
-//! A person's Stop (contract 1.14, `halt`) is a standing order: until the
+//! A person's Stop (contract 1.15, `halt`) is a standing order: until the
 //! person resumes, every turn that the core did not give is told to the core
 //! and asked to stop, whenever it is seen. An answer that nothing works holds
 //! only for the moment it was given.

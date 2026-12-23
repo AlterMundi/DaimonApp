@@ -184,12 +184,14 @@ def wakes_later(route, how, after):
         # The Agent SDK's bridge ends a Claude that does not stop by itself.
         assert ('with its worker' in x.found()[0]) == (how == 'deaf' and route != 'claude-agent-sdk'), x.found()
         time.sleep(3)
-        assert not x.texts(REPORT) and x.own_turns() == ['began'] + ['said'] * (how == 'quick'), x.own_turns()
+        # A quick one may have said its report before the interrupt reached it.
+        spoke = x.own_turns()[1:]
+        assert not x.texts(REPORT) and spoke in ([], ['said'][:how == 'quick']), x.own_turns()
         x.command('resume')
         x.say('And now')
         wait('the next answer', lambda: x.texts('And now'))
         assert len(x.confirmed()) == len(x.found()) == 1, x.told()
-        if how != 'quick':
+        if not spoke:
             assert not x.texts(REPORT)
         elif route == 'codex':  # it does not say whose work it is: kept, and told once
             assert x.texts('was kept and not sent') and REPORT in str(x.observe()['conversations']), 'lost'

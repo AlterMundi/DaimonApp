@@ -15,10 +15,10 @@ use crate::ids::{
     AttemptId, ConsultationId, ConversationId, DeliveryId, OriginalId, SessionId, Timestamp, TurnId,
 };
 use crate::model::{
-    AttemptState, AttemptVia, Audience, Author, ConsultationState, Delivery, DeliveryKind,
-    DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
-    InterruptReason, ObligationState, Original, Phase, Receipts, RefusalReason, ResultPart,
-    ReturnAddress, SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
+    AttemptState, AttemptVia, Audience, CommissionState, ConsultationState, Delivery, DeliveryKind,
+    DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InterruptCause, InterruptReason,
+    ObligationState, Original, Phase, RefusalReason, ResultPart, ReturnAddress, SessionState,
+    Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 
 /// What a return appends to the consulted answer: the human's corrections
@@ -254,8 +254,13 @@ impl Core {
             AdapterEvent::ExternalOriginal { id, label, text } => {
                 self.external_original(sid, id, label, text);
             }
-            AdapterEvent::Background { tasks } => self.on_background(sid, tasks),
             AdapterEvent::Halted { runs, background } => self.on_halted(sid, runs, background),
+            AdapterEvent::Background {
+                tasks,
+                ids,
+                ended,
+                told,
+            } => self.on_background(sid, tasks, &ids, &ended, &told),
             AdapterEvent::Compacted { .. } => self.on_compacted(sid),
         }
     }
@@ -850,6 +855,7 @@ impl Core {
                 }
             }
         }
+        self.commissions_after(&turn, result);
         let link = self.link(&turn.session);
         if !link.opened || link.leaving().is_some() {
             return;
@@ -1055,23 +1061,23 @@ impl Core {
             BTreeMap::new();
         let mut first_message: BTreeMap<(Surface, String, Audience, bool), Option<String>> =
             BTreeMap::new();
+        let mut given: Vec<ConsultationId> = Vec::new();
         for oid in &turn.originals {
             let Ok(o) = self.original(oid) else { continue };
             if !matches!(o.phase, Phase::Submitting | Phase::Accepted) {
                 continue;
             }
-            if let Some(cid) = &o.consultation {
-                let request = self
-                    .state
-                    .consultations
-                    .get(cid)
-                    .is_some_and(|c| &c.request == oid);
-                if request {
+            if let Some(cid) = self.requested(&o) {
+                // The question and a reminder of it have one answer.
+                if !given.contains(&cid) {
                     let parts = self.naming_files(turn, parts, files);
-                    self.consultation_return(cid, &parts, turn.stopped_early.clone());
-                    self.answered(oid, &turn.id);
-                    continue;
+                    let (state, lines) = self.said_of(&cid, &o.id, turn, &parts);
+                    let stopped = turn.stopped_early.clone();
+                    self.consultation_return(&cid, &parts, stopped, state, &lines);
+                    given.push(cid);
                 }
+                self.answered(oid, &turn.id);
+                continue;
             }
             if !self.answers_it(turn, parts, &o) {
                 self.not_read_in_time(&o, &turn.id);
@@ -1113,7 +1119,11 @@ impl Core {
                 .entry(key.clone())
                 .or_insert_with(|| o.return_address.message.clone());
             groups.entry(key).or_default().push(oid.clone());
-            if awaiting {
+            if awaiting && target != *oid {
+                // This return was read and worked on: only the human's own
+                // message still waits, for another one.
+                self.answered(oid, &turn.id);
+            } else if awaiting {
                 self.set_phase(oid, Phase::Accepted);
             } else {
                 self.answered(oid, &turn.id);
@@ -1419,14 +1429,17 @@ impl Core {
         id
     }
 
-    /// The consulted side answered: its result closes the consultation and
-    /// becomes a return original of the owner, referring to the human
-    /// original (never a copy of its obligation). An arbiter answers once.
+    /// The consulted side answered: its result becomes a return original of
+    /// the owner, referring to the human original (never a copy of its
+    /// obligation), and closes the consultation where it says so
+    /// ([`super::commission`]). `lines`: what the turn reported beside it.
     pub(crate) fn consultation_return(
         &mut self,
         cid: &ConsultationId,
         parts: &[ResultPart],
         stopped: Option<EarlyStop>,
+        state: CommissionState,
+        lines: &[String],
     ) {
         let Some(mut c) = self.state.consultations.get(cid).cloned() else {
             return;
@@ -1434,24 +1447,36 @@ impl Core {
         if c.state != ConsultationState::Open {
             return;
         }
-        let text = self.rendered(&c, parts);
-        c.answer = Some(text.clone());
+        c.answer = Some(self.rendered(&c, parts));
+        let returned = self.returned_text(&c, parts, stopped.as_ref(), lines);
+        c.stopped_early = stopped;
+        c.result = parts.to_vec();
+        self.put_consultation(c);
+        self.give_result(cid, returned, state, None);
+    }
+
+    /// What a result says to whoever asked.
+    pub(crate) fn returned_text(
+        &self,
+        c: &crate::model::Consultation,
+        parts: &[ResultPart],
+        stopped: Option<&EarlyStop>,
+        lines: &[String],
+    ) -> String {
+        let text = self.rendered(c, parts);
         // The status goes to the requester beside the authored answer, and
         // with a result it may not see any part of, not at all.
-        let shown = parts.is_empty() || parts.iter().any(|p| self.shown(&c, p));
-        let returned = match stopped.as_ref().filter(|_| shown) {
+        let shown = parts.is_empty() || parts.iter().any(|p| self.shown(c, p));
+        let returned = match stopped.filter(|_| shown) {
             Some(s) if parts.is_empty() => s.notice(false),
             Some(s) => format!("{text}\n\n{}", s.notice(true)),
             None => text,
         };
-        let rid = self.queue_return(&c, returned);
-        c.stopped_early = stopped;
-        c.result = parts.to_vec();
-        c.state = ConsultationState::Returned { original: rid };
-        self.put_consultation(c);
-        self.emit(EventKind::ConsultationClosed {
-            consultation: cid.clone(),
-        });
+        std::iter::once(returned)
+            .chain(lines.iter().cloned())
+            .filter(|t| !t.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     /// Whether a part of a consulted result may go into its return.
@@ -1515,98 +1540,6 @@ impl Core {
                 ),
             );
         }
-    }
-
-    pub(crate) fn queue_return(
-        &mut self,
-        c: &crate::model::Consultation,
-        mut text: String,
-    ) -> OriginalId {
-        // The human may have corrected the question while it was consulted:
-        // the return carries those corrections as context, so the one answer
-        // to the consulted original integrates both (ADR 0007). A correction
-        // is a message of the same author in the same place as the question
-        // whose own audience may see everything the question's answer shows;
-        // a private or unrelated message never enters the return.
-        // Only between originals of the paired human (`human_authority`): a
-        // member of the tribe's question has no corrections, and a mention is
-        // never taken for one, even kept under the same identifier.
-        let question = c
-            .original
-            .as_ref()
-            .and_then(|h| self.original(h).ok())
-            .filter(|q| self.human_authority(q));
-        let since: Vec<String> = question
-            .as_ref()
-            .map(|q| {
-                let mut later: Vec<&Original> = self
-                    .state
-                    .originals
-                    .values()
-                    .filter(|o| {
-                        o.conversation == c.from
-                            && o.id != q.id
-                            && o.author == q.author
-                            && self.human_authority(o)
-                            && o.return_address.surface == q.return_address.surface
-                            && o.return_address.conversation == q.return_address.conversation
-                            && (o.audience == Audience::Everyone || o.audience == q.audience)
-                            && o.receipts.reception >= c.opened_at
-                    })
-                    .collect();
-                later.sort_by(|a, b| super::queue::admission(a).cmp(&super::queue::admission(b)));
-                later.iter().map(|o| format!("«{}»", o.text)).collect()
-            })
-            .unwrap_or_default();
-        if !since.is_empty() {
-            text = format!("{text}{CORRECTIONS}{}", since.join(" "));
-        }
-        let human = c.original.as_ref().and_then(|h| self.original(h).ok());
-        let return_address = human
-            .as_ref()
-            .map(|h| h.return_address.clone())
-            .or_else(|| self.home_address(&c.from))
-            .unwrap_or(ReturnAddress {
-                surface: Surface::Internal,
-                conversation: c.from.0.clone(),
-                message: None,
-            });
-        let audience = human
-            .as_ref()
-            .map_or(Audience::Everyone, |h| h.audience.clone());
-        let rid = OriginalId::new(self.next_id("o"));
-        self.put_original(Original {
-            id: rid.clone(),
-            conversation: c.from.clone(),
-            author: Author::Conversation { id: c.to.clone() },
-            surface: Surface::Internal,
-            kind: InputKind::Text,
-            text,
-            attachments: Vec::new(),
-            return_address,
-            audience,
-            receipts: Receipts {
-                reception: self.now,
-                incorporation: None,
-                publication: None,
-                shown: None,
-            },
-            obligation: None,
-            refers_to: c.original.clone(),
-            consultation: Some(c.id.clone()),
-            phase: Phase::Queued,
-            attempts: Vec::new(),
-            declined_by: Vec::new(),
-            wake: crate::model::WakeClass::Evidence,
-            dedup: None,
-            envelope: None,
-        });
-        self.emit(EventKind::OriginalReceived {
-            original: rid.clone(),
-            conversation: c.from.clone(),
-        });
-        self.returned(&c.from, &rid);
-        rid
     }
 
     pub(crate) fn publication_receipt(&mut self, oid: &OriginalId) {
@@ -1935,28 +1868,7 @@ impl Core {
                 change: "expired".into(),
             });
         }
-        let lapsed: Vec<crate::model::Consultation> = self
-            .state
-            .consultations
-            .values()
-            .filter(|c| c.state == ConsultationState::Open && c.deadline <= now)
-            .cloned()
-            .collect();
-        for mut c in lapsed {
-            // Outside this core (#1728) the other engine still holds the
-            // request: a later answer comes as a session result, unless a
-            // Stop withdrew it.
-            let text = if self.state.conversations.contains_key(&c.to) {
-                "The consultation expired without an answer."
-            } else {
-                "No answer yet. Unless a Stop withdrew it, it is still asked; a later answer comes as a session result."
-            };
-            let rid = self.queue_return(&c, text.into());
-            c.state = ConsultationState::Expired { original: rid };
-            let cid = c.id.clone();
-            self.put_consultation(c);
-            self.emit(EventKind::ConsultationClosed { consultation: cid });
-        }
+        self.check_commissions();
         self.retry_opens();
         let unanswered: Vec<SessionId> = self
             .links

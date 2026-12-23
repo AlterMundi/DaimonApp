@@ -749,7 +749,7 @@ fn interrupt_one(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         "the other conversation's turn was touched: {}",
         t2.state
     );
-    // Once the harness says that nothing else runs either (1.14).
+    // Once the harness says that nothing else runs either (1.15).
     x.wait(
         "human not shown the stop",
         Duration::from_secs(5),

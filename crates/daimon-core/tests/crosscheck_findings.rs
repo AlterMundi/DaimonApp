@@ -275,7 +275,7 @@ fn consult(s: &mut Sim) -> (SessionId, SessionId, OriginalId, ConsultationId) {
             op: ControllerOp::Consult {
                 to: c("c2"),
                 question: "what does beta know?".into(),
-                scope: ConsultScope::Conversation,
+                scope: ConsultScope::Arbiter, // one plain answer closes it
                 visibility: Visibility::Private,
             },
         },
@@ -547,7 +547,7 @@ fn an_imported_requester_stop_survives_when_the_answer_here_is_ahead() {
             op: ControllerOp::Consult {
                 to: c("c3"),
                 question: "next hop".into(),
-                scope: ConsultScope::Conversation,
+                scope: ConsultScope::Arbiter, // one plain answer closes it
                 visibility: Visibility::Private,
             },
         },
@@ -710,7 +710,14 @@ fn answered_across_engines(
     });
     let t = a.t();
     a.core
-        .receive_consultation_return(t, &cid, text, answer, None)
+        .receive_consultation_return(
+            t,
+            &cid,
+            text,
+            answer,
+            None,
+            daimon_core::model::CommissionState::Done,
+        )
         .unwrap()
         .expect("Alpha receives the return");
     a.drain();

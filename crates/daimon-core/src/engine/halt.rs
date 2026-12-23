@@ -1,7 +1,7 @@
 //! A person's Stop reaches every turn, also one that nobody gave: work that a
 //! turn left in the background ends and wakes its harness, or a subagent goes
 //! on. The core knows only the turns it gave, so it asks the adapter (contract
-//! 1.14, `halt`), and "Stopped" waits for its answer that no turn runs, or for
+//! 1.15, `halt`), and "Stopped" waits for its answer that no turn runs, or for
 //! the observed end of the worker. No answer is never taken for one, and an
 //! answer holds only until the next: while the conversation is stopped the
 //! adapter goes on watching, and whatever it sees is ended the same way.
@@ -156,7 +156,7 @@ impl Core {
                 }
             } else {
                 let why = self.waits_for(&id);
-                self.tell_worker_ends(&id, &why, &held);
+                self.tell_worker_ends(&id, &format!("Not stopped yet: {why}"), &held);
             }
             self.end_worker(&sid);
         }
@@ -167,9 +167,9 @@ impl Core {
         let conv = self.state.conversations.get(&t.conversation);
         let link = self.link(&t.session);
         if link.ending.is_none() && conv.is_some_and(|c| c.stop.is_some()) {
-            let why = self.waits_for(&t.conversation);
+            let why = "The current turn goes on though it was asked to stop";
             let held = link.background.unwrap_or_default();
-            self.tell_worker_ends(&t.conversation, &why, &held);
+            self.tell_worker_ends(&t.conversation, why, &held);
         }
     }
 
@@ -183,7 +183,7 @@ impl Core {
                 held.join("; ")
             )
         };
-        let text = format!("Not stopped yet: {why}. I end its worker. {with}");
+        let text = format!("{why}. I end its worker. {with}");
         self.notice_home(id, Vec::new(), text);
     }
 

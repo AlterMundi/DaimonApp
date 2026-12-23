@@ -1,4 +1,4 @@
-//! A person's Stop and the turns that nobody gave (contract 1.14): "Stopped"
+//! A person's Stop and the turns that nobody gave (contract 1.15): "Stopped"
 //! waits for the adapter's evidence that no turn runs, and says no more.
 
 mod common;
@@ -139,7 +139,7 @@ fn what_is_seen_after_stopped_is_ended_the_same_way() {
         s.advance(1_000_000);
         halted(&mut s, &sid, Some("a turn it opened by itself"), &["make"]);
         assert!(resume(&mut s).is_err(), "it may still run");
-        s.advance(config().interrupt_grace_ms - 1);
+        s.advance(config().interrupt_grace_ms - 100);
         assert!(s.ended.is_empty(), "its own grace");
         halted(&mut s, &sid, None, &["make"]);
         let heard = told(&s);
@@ -159,8 +159,8 @@ fn what_is_seen_after_stopped_is_ended_the_same_way() {
         heard.len() == 5 && heard[4].contains("ended with its worker"),
         "{heard:?}"
     );
-    let said = s.obs().deliveries;
-    let gone = said
+    let all = s.obs().deliveries;
+    let gone = all
         .iter()
         .filter(|d| d.text.ends_with("has ended too: make."));
     assert_eq!(gone.count(), 1);

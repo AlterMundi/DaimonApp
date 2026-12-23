@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, Waited, bridge,
+    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, Waited,
+    bridge,
 };
+use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
@@ -18,19 +20,23 @@ use crate::pool::{Cut, Pool, Refusal, Session, Taken};
 use crate::transcript;
 
 /// The background work a prompt of the harness's own reports: one wake for
-/// each `<task-notification>`, by its tool call where it names one.
+/// each `<task-notification>`, by its tool call where it names one, and the
+/// task the model reads there that it ended.
 fn woken_by(prompt: &str) -> impl Iterator<Item = Native> {
     const TAG: &str = "<task-notification>";
+    fn named(one: &str, (open, close): (&str, &str)) -> Option<String> {
+        let (id, _) = one.split_once(open)?.1.split_once(close)?;
+        Some(id.trim().to_string()).filter(|id| !id.is_empty())
+    }
     prompt
         .trim_start()
         .strip_prefix(TAG)
         .into_iter()
         .flat_map(|all| all.split(TAG))
-        .map(|one| {
-            let tool = one
-                .split_once("<tool-use-id>")
-                .and_then(|(_, rest)| rest.split_once("</tool-use-id>"));
-            Native::Woken(tool.map(|(id, _)| id.trim().to_string()))
+        .flat_map(|one| {
+            let tool = named(one, ("<tool-use-id>", "</tool-use-id>"));
+            let task = named(one, ("<task-id>", "</task-id>"));
+            std::iter::once(Native::Woken(tool)).chain(task.map(Native::Told))
         })
 }
 
@@ -77,6 +83,30 @@ fn background_tasks(tasks: &Value) -> Vec<Task> {
             }
         })
         .collect()
+}
+
+/// How many ended tasks wait for Claude's word of how they ended.
+const OVER: usize = 50;
+
+/// How a task ended, by Claude's notification: its status, the exit code its
+/// summary gives ("... completed (exit code 0)") and its output file.
+fn task_ended(task: Task, v: &Value) -> TaskEnded {
+    let given = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+    let exit_code = given("summary").and_then(|s| {
+        let (_, after) = s.rsplit_once("exit code ")?;
+        let n: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        n.parse().ok()
+    });
+    TaskEnded {
+        task: task.described,
+        id: Some(task.id),
+        status: given("status"),
+        exit_code,
+        path: given("output_file"),
+    }
 }
 
 #[derive(Default)]
@@ -129,6 +159,8 @@ pub struct Sdk {
     /// Work Claude keeps in the background, as Claude lists it; it ends
     /// with its process. A move that cuts it keeps this list (#1794).
     background: Vec<Task>,
+    /// The last ones that left that list, until Claude says how they ended.
+    over: Vec<Task>,
     /// The process a move cut: its end tells the core that its background
     /// work is over, unless a newer Claude already listed work of its own.
     cut_generation: Option<u64>,
@@ -194,6 +226,7 @@ impl Sdk {
         self.proc = None; // nothing of the process before it is left
         self.cancels = false;
         self.background.clear();
+        self.over.clear();
         self.working = false;
         (self.idles, self.woken, self.given) = (None, false, false);
         self.held = None;
@@ -510,7 +543,7 @@ impl Sdk {
         self.proc.is_none() || (self.background.is_empty() && !self.working)
     }
 
-    /// What Claude runs, by its own word (contract 1.14): `idle` is never said
+    /// What Claude runs, by its own word (contract 1.15): `idle` is never said
     /// while a turn runs, nor once a task that ended opened one, nor while a
     /// subagent works. A Claude that never said its state is not known to rest,
     /// unless its process was given nothing and did nothing.
@@ -539,26 +572,47 @@ impl Sdk {
     fn background_frame(&mut self, v: &Value) -> Vec<Native> {
         let mut out = Vec::new();
         if v["subtype"] == "background_tasks_changed" {
-            self.background = background_tasks(&v["tasks"]);
+            let now = background_tasks(&v["tasks"]);
+            let left = std::mem::replace(&mut self.background, now);
+            self.over.extend(
+                left.into_iter()
+                    .filter(|t| !self.background.iter().any(|n| n.id == t.id)),
+            );
+            let old = self.over.len().saturating_sub(OVER);
+            self.over.drain(..old);
             out.push(Native::Background(self.tasks()));
             return out;
         }
         self.woken = true;
         out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
+        // It may have left the list just before.
         let id = v["task_id"].as_str().unwrap_or_default();
-        let before = self.background.len();
-        self.background.retain(|task| task.id != id);
-        if self.background.len() != before {
-            out.push(Native::Background(self.tasks()));
+        let at = self.background.iter().position(|task| task.id == id);
+        let task = at.map(|i| self.background.remove(i)).or_else(|| {
+            let i = self.over.iter().position(|task| task.id == id)?;
+            Some(self.over.remove(i))
+        });
+        if let Some(task) = task {
+            out.push(Native::TaskEnded {
+                ended: task_ended(task, v),
+                tasks: self.tasks(),
+            });
         }
         out
     }
 
     /// The background tasks, as the core is told of them.
-    fn tasks(&self) -> Vec<String> {
+    fn tasks(&self) -> Vec<BackgroundTask> {
         self.background
             .iter()
-            .map(|t| t.described.clone())
+            .map(|t| BackgroundTask {
+                // One Claude gave no id is known by its place in one list only.
+                id: Some(&t.id)
+                    .filter(|id| !id.starts_with('#'))
+                    .cloned()
+                    .unwrap_or_default(),
+                what: t.described.clone(),
+            })
             .collect()
     }
 

@@ -932,7 +932,7 @@ or the adapter's configuration, never from the harness's ambient environment
 `late_text(id, turn?, text)` (1.6), `message(turn, number, text)` and
 `silent(turn)` (1.7, optional), `steer_read(attempt)` and the `unread` flag
 of a steer's answer (1.12, optional, *Words before work* above),
-`compacted(turn?)` (1.13, optional), `halted(runs?, background[])` (1.14). A
+`compacted(turn?)` (1.13, optional), `halted(runs?, background[])` (1.15). A
 completed `outcome` may carry `files` (1.9, *Files* above). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another
@@ -952,7 +952,7 @@ any other gets the whole text. A file is removed only while more than
 (24 hours, twice the longest turn) and named neither by the running turn nor
 by the prompt being made; a reused file is made young again. A person's
 message always goes whole.
-### Stop, and the turns nobody gave (contract 1.14)
+### Stop, and the turns nobody gave (contract 1.15)
 
 A harness runs turns that the core did not give: work that a turn left in the
 background ends and wakes it, a subagent goes on. A person's Stop reaches them

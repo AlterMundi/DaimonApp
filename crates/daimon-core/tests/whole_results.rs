@@ -58,7 +58,7 @@ fn a_long_consulted_answer_is_whole_at_every_hop() {
             op: ControllerOp::Consult {
                 to: c("c2"),
                 question: "what does beta know?".into(),
-                scope: ConsultScope::Conversation,
+                scope: ConsultScope::Arbiter, // one plain answer closes it
                 visibility: Visibility::Private,
             },
         },
@@ -137,7 +137,7 @@ fn consulted_for(s: &mut Sim, ask: impl FnOnce(&mut Sim) -> OriginalId) -> (Sess
             op: ControllerOp::Consult {
                 to: c("c2"),
                 question: "what does beta know?".into(),
-                scope: ConsultScope::Conversation,
+                scope: ConsultScope::Arbiter, // one plain answer closes it
                 visibility: Visibility::Private,
             },
         },

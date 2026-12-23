@@ -706,6 +706,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             wake: daimon_core::model::WakeClass::Evidence,
             dedup: Some(format!("tg:{update}")),
             envelope: Some(SurfaceEnvelope::telegram(&payload)),
+            commission: None,
         };
         put(&mut docs, "original", &id.0, &o)?;
     }
@@ -1448,6 +1449,7 @@ fn original(
         wake: daimon_core::model::WakeClass::Evidence,
         dedup: Some(dedup),
         envelope: None,
+        commission: None,
     })
 }
 
@@ -1639,6 +1641,7 @@ fn carry_more(
             chain_revoked: false,
             depth: 0,
             stopped_early: None,
+            commission: None,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),
