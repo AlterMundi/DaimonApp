@@ -11,6 +11,13 @@ D3. a Stop in Alpha withdraws the request; Beta's later answer is
     suppressed.
 D4. a conversation the old engine owns is still asked through the old
     engine: the request stays pending in the ledger for it.
+D5. Alpha and Beta ask each other at the same time: each gets the other's
+    answer, once.
+D6. a person orders A, then B, then C with one message: Alpha asks Beta and,
+    when Beta's answer comes, asks Gamma, under the same person's order and
+    with no new message. A Stop between the two hops ends the chain.
+D7. a consultation with arbiter scope: the asked one answers once, and its
+    own consultation of a third one is refused.
 
 usage: j_direct.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -24,6 +31,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 from acceptance import gated
@@ -114,7 +122,8 @@ def flag_cli(flag, *args):
 
 
 @contextlib.contextmanager
-def pair():
+def pair(*more):
+    """Alpha, Beta and those named besides, and their flag store."""
     tmp = tempfile.TemporaryDirectory(prefix='core-direct-')
     root, bot = pathlib.Path(tmp.name), FakeBot()
     flag = root / 'flag.sqlite'
@@ -122,7 +131,8 @@ def pair():
     try:
         nodes.append(Node(root / 'alpha', bot, flag, 8, 'Alpha'))
         nodes.append(Node(root / 'beta', bot, flag, 9, 'Beta'))
-        yield nodes[0], nodes[1], flag
+        nodes += [Node(root / name.lower(), bot, flag, 10 + i, name) for i, name in enumerate(more)]
+        yield *nodes, flag
     finally:
         for n in nodes:
             n.close()
@@ -217,8 +227,71 @@ def old_owner():
         assert not asked(beta)
 
 
+def both_ways():
+    with pair() as (alpha, beta, flag):
+        alpha.say('Ask [fixture:consult=Beta,consulted_slow=1500]')
+        beta.say('Ask too [fixture:consult=Alpha,consulted_slow=1500]')
+        for node, other in ((alpha, beta), (beta, alpha)):
+            wait(f'the return at {node.name}', lambda n=node: returned(n), 40)
+            [request] = asked(node)
+            assert request['author']['id'] == other.key, request
+        wait('both receipts', lambda: len([f for f in finals(flag) if f[1]]) == 2)
+        time.sleep(2)
+        got = [[o['author']['kind'] for o in n.observe()['originals']] for n in (alpha, beta)]
+        assert [sorted(g) for g in got] == [['conversation', 'human', 'session']] * 2, got
+
+
+def script(node, name, text):
+    path = node.root.parent / name
+    path.write_text(text)
+    return path
+
+
+def chain():
+    for stopped in (False, True):
+        with pair('Gamma') as (alpha, beta, gamma, _):
+            last_hop = script(alpha, 'c', '[fixture:reply=Gamma did it]')
+            hop = script(alpha, 'b', f'[fixture:consult=Gamma,consulted_script={last_hop}]')
+            first = script(alpha, 'a', f'[fixture:slow={2500 if stopped else 200},reply=Beta did it {{{hop}}}]')
+            alpha.say(f'Have it done by Beta and then by Gamma [fixture:consult=Beta,consulted_script={first}]')
+            wait('the request at Beta', lambda: asked(beta))
+            if stopped:
+                alpha.say('/stop', control={'command': '/stop', 'args': ''})
+                wait('the stop', lambda: alpha.observe()['conversations'][0]['stopped'])
+                time.sleep(5)
+                assert not asked(gamma), 'the chain went on after the Stop'
+                continue
+            wait("Gamma's answer at Alpha", lambda: [o for o in alpha.observe()['originals'] if 'Gamma did it' in o['text']], 40)
+            hops = {c['to']: c for c in alpha.observe()['consultations']}
+            assert set(hops) == {'Beta', 'Gamma'}, hops
+            assert {json.dumps(c['effective_author'], sort_keys=True) for c in hops.values()} == {'{"id": "100", "kind": "human"}'}, hops
+            [order] = [o for o in alpha.observe()['originals'] if o['author']['kind'] == 'human']
+            [request] = asked(gamma)
+            assert request['author']['id'] == alpha.key and hops['Beta']['original'] == order['id'], (request, hops)
+
+
+def arbiter():
+    """The same question with each scope: only the arbiter's goes no further."""
+    for scope in ('arbiter', 'consult'):
+        with pair('Gamma') as (alpha, beta, gamma, flag):
+            forwards = script(alpha, 'f', '[fixture:consult=Gamma]')
+            alpha.say(f'Who is right? [fixture:{scope}=Beta,consulted_script={forwards}]')
+            if scope == 'consult':
+                wait('the request at Gamma', lambda: asked(gamma), 40)
+                continue
+            c = wait('the return at Alpha', lambda: returned(alpha), 40)
+            assert c['scope'] == 'arbiter', c
+            wait('the receipt', lambda: [f for f in finals(flag) if f[1]])
+            time.sleep(2)
+            assert len(asked(beta)) == 1 and len(answers(alpha, 'Beta')) == 1, answers(alpha, 'Beta')
+            assert not asked(gamma) and not beta.observe()['consultations'], 'the arbiter forwarded it'
+
+
 if __name__ == '__main__':
     run([('D1 a goal turn consults another conversation of the engine directly', goal_asks),
          ('D2 a restart of the asked entry loses and repeats nothing', restart_holds),
          ('D3 a Stop withdraws the request; the late answer is suppressed', stop_withdraws),
-         ('D4 a conversation of the old engine is still asked through it', old_owner)])
+         ('D4 a conversation of the old engine is still asked through it', old_owner),
+         ('D5 two conversations ask each other at once, one return each', both_ways),
+         ('D6 one order goes from Alpha to Beta to Gamma; a Stop ends it', chain),
+         ('D7 an arbiter answers once and forwards nothing', arbiter)])
