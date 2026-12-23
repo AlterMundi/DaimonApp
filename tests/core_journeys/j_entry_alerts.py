@@ -94,6 +94,12 @@ def published(x):
     return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
+def recorded(x):
+    """The entry keeps the receipts of what it offered: killed before that,
+    it offers the same again (A6)."""
+    wait('the receipts', lambda: not json.loads((x.root / 'entry' / 'alerts.json').read_text()).get('outbox'), 30)
+
+
 def journal(x, key):
     return x.flag('journal', key)
 
@@ -309,6 +315,7 @@ def identity_kept():
             return [o['revision'] for o in published(x) if o['phase'] == 'identity']
         wait('the incident', stages, 60)
         for n in range(2):
+            recorded(x)
             x.restart()
             x.say(f'Still {n}')
             wait('the answer', lambda n=n: x.texts(f'Still {n}'))
@@ -352,6 +359,7 @@ def destination_kept():
         config = json.loads((x.root / 'entry.json').read_text())
         config['alerts']['general'] = other
         (x.root / 'entry.json').write_text(json.dumps(config))
+        recorded(x)
         x.restart()
         x.say('All good now')
         wait('the answer', lambda: x.texts('All good now'))
@@ -383,6 +391,7 @@ def session_does_not_open():
             'session_start', 'open', 'dispatch_unresolved'), opened
         [told] = wait('the general is told', lambda: journal(x, GENERAL), 30)
         assert 'does not open' in told['payload']['text'] and '· open]' in told['payload']['text'], told
+        recorded(x)
         x.restart()
         time.sleep(12)
         assert len(published(x)) == 1 and len(journal(x, GENERAL)) == 1, published(x)
@@ -419,6 +428,8 @@ def failure_circuit():
             round_(n, f'Round {n}')
         time.sleep(3)
         assert turns() == 4, 'an automatic round ran while held'
+        wait('the incident', lambda: published(x), 30)
+        recorded(x)
         x.restart()
         wait('the rounds are kept', lambda: len([o for o in x.observe()['originals'] if o['text'] in ('Round 4', 'Round 5')]) == 2, 30)
         time.sleep(2)

@@ -1723,7 +1723,7 @@ fn silent_turns_count_and_a_person_begins_anew() {
     assert!(failing(&s).is_some());
     let t = s.t();
     s.core.stop(t, &c("c1"), &human()).unwrap();
-    s.core.resume(t, &c("c1"), human()).unwrap();
+    s.core.resume(t, &c("c1")).unwrap();
     s.drain();
     assert_eq!(failing(&s), None);
     rounds_fail(&mut s, &sid, 2);
