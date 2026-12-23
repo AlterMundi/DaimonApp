@@ -16,8 +16,9 @@ E5. the entry dies: the next one serves at once, and what was written in
 E6. two topics side by side, each with its own conversation, name, native
     session and folder, also after a restart.
 E7. a Stop, a Resume, a goal and a renewal each leave a dated record.
-E8. a session that does not start: the person is told once why, and that what
-    they write waits, however many messages they send; once it starts, each
+E8. a session that does not start: the person is told once why, that what
+    they write waits, and `/renew`, however many messages they send and although
+    the entry restarts; once it starts, they are told so once, and each message
     is answered once.
 
 usage: j_everyday.py <daimon-test-entry> <daimon-reference-adapter>
@@ -209,12 +210,19 @@ def told_once():
             time.sleep(1)
         [told] = wait('the notice', lambda: x.texts('The session of this conversation does not open'))
         assert 'its worker ended before it opened' in told and 'what you write waits' in told, told
+        assert '/renew opens a new session' in told, told
         assert not any(x.texts(text) for text in said), 'answered without a session'
+        x.restart()
+        time.sleep(4)
+        assert x.texts('does not open') == [told] and not x.texts('is open again'), x.texts('does not open')
         (x.root / 'broken').unlink()
         x.say('Are you back?')
         wait('every message answered', lambda: settled(x, 7), 40)
         wait('and shown', lambda: all(x.texts(text) for text in (*said, 'Are you back?')))
-        assert x.texts('does not open') == [told], x.texts('does not open')
+        x.restart()
+        x.say('Still there?')
+        wait('the next answer', lambda: settled(x, 8) and x.texts('Still there?'))
+        assert x.texts('does not open') == [told] and len(x.texts('is open again')) == 1, (x.texts('does not open'), x.texts('is open again'))
         assert all(received(x, o['id']) == 1 and o['answers'] == 1 for o in humans(x)), humans(x)
 
 

@@ -1925,6 +1925,11 @@ pub struct Conversation {
     /// has written yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_surface: Option<Surface>,
+    /// Its human was told that its session does not open, and not yet that one
+    /// opened (#1900). Of the conversation, not of one session or one run of
+    /// the entry: a renewed session, or the next start, may be what ends it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told_closed: bool,
 }
 
 /// A text a native session wrote outside any turn, kept until the request

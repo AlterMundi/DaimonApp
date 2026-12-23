@@ -141,6 +141,7 @@ impl Core {
                 untold_pause: None,
                 kept_texts: Vec::new(),
                 home_surface: None,
+                told_closed: false,
             });
             Ok(())
         })

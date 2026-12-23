@@ -131,6 +131,7 @@ impl Core {
                     state: "open".into(),
                 });
                 self.failures.remove(sid);
+                self.open_again(sid);
                 // Before the session serves: what this worker reports as lost
                 // ran in an earlier one, and ends nothing here.
                 self.apply_recovered(sid, recovered);
@@ -1651,7 +1652,7 @@ impl Core {
 
     /// The session did not open, once more. It is tried again with a new
     /// worker, later each time, and its human is told once, from the second
-    /// time on (#1665).
+    /// time on (#1665), until one opens ([`Self::open_again`]).
     fn did_not_open(&mut self, sid: &SessionId, reason: &str) {
         self.did_not_open_told(sid, reason, 2);
     }
@@ -1665,16 +1666,40 @@ impl Core {
         f.retry_at = Some(self.now.plus(wait));
         let reason: String = reason.chars().take(200).collect();
         if f.count >= tell_from
-            && !f.told
-            && let Some(s) = self.state.sessions.get(sid).cloned()
-        {
-            f.told = self.notice_home(
-                &s.conversation,
+            && let Some(s) = self.state.sessions.get(sid)
+            && let Some(mut c) = self.state.conversations.get(&s.conversation).cloned()
+            && !c.told_closed
+            && self.notice_home(
+                &c.id,
                 Vec::new(),
-                format!("The session of this conversation does not open: {reason}. Nothing is lost: what you write waits, and I keep trying, at once when you write."),
-            );
+                format!("The session of this conversation does not open: {reason}. Nothing is lost: what you write waits, and I keep trying, at once when you write. If this goes on, /renew opens a new session."),
+            )
+        {
+            c.told_closed = true;
+            self.put_conversation(c);
         }
         self.failures.insert(sid.clone(), f);
+    }
+
+    /// A session opened: whoever was told that it does not is told so, once.
+    fn open_again(&mut self, sid: &SessionId) {
+        let Some(s) = self.state.sessions.get(sid) else {
+            return;
+        };
+        let Some(mut c) = (self.state.conversations.get(&s.conversation))
+            .filter(|c| c.told_closed)
+            .cloned()
+        else {
+            return;
+        };
+        c.told_closed = false;
+        let id = c.id.clone();
+        self.put_conversation(c);
+        self.notice_home(
+            &id,
+            Vec::new(),
+            "The session of this conversation is open again: what waited goes on now.".into(),
+        );
     }
 
     /// Tries again the sessions that did not open and are due.
