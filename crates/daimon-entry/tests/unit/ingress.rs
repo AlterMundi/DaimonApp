@@ -352,6 +352,31 @@ fn a_web_submission_brings_its_files() {
         "{}",
         o.text
     );
+    // A message routed to this topic brings them the same way, with or
+    // without text, each with the point the person marked on it.
+    let marked = json!({"name": "selected-view-2.png", "media_type": "image/png", "sha256": sha, "bytes": 11,
+                        "point": {"x": 20, "y": 10, "width": 200, "height": 100}});
+    for text in ["/status", ""] {
+        let p = json!({"instruction": "i1", "text": text, "author": 100, "files": [file, marked],
+                       "return": {"surface": "web", "conversation": "100:1", "message": "in-8"}});
+        let got = item(
+            &config,
+            &entry(EntryPoint::SessionRequest, IngressKind::Return, p),
+        );
+        let Item::Original(o) = got else {
+            panic!("not an original: {got:?}")
+        };
+        let names: Vec<_> = o.attachments.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["r.pdf", "selected-view-2.png"]);
+        assert!(
+            o.text
+                .contains("selected-view-2.png: x=20, y=10 of its 200 by 100 pixels")
+                && o.text
+                    .ends_with(if text.is_empty() { "picture.]" } else { text }),
+            "{}",
+            o.text
+        );
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

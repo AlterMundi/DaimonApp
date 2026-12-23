@@ -828,6 +828,7 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
     let d = CoreConfig::default();
     let t = &config.core;
     CoreConfig {
+        progress_message: true,
         turn_deadline_ms: t.turn_deadline_ms.unwrap_or(d.turn_deadline_ms),
         turn_max_ms: t.turn_max_ms.unwrap_or(d.turn_max_ms),
         interrupt_grace_ms: t.interrupt_grace_ms.unwrap_or(d.interrupt_grace_ms),

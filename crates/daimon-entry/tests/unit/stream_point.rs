@@ -70,6 +70,7 @@ fn part(n: u64, turn: u64, original: u64, state: DeliveryState) -> Delivery {
         created_at: Timestamp(10),
         late: None,
         said: None,
+        progress: None,
     }
 }
 

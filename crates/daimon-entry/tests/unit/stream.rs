@@ -318,6 +318,7 @@ fn answer(
         created_at: Timestamp(10),
         late: None,
         said: None,
+        progress: None,
     }
 }
 
@@ -389,7 +390,8 @@ fn only_an_acknowledged_reply_is_written() {
     assert_eq!(shown(DeliveryState::Pending), 0, "pending");
     assert_eq!(
         shown(DeliveryState::Sending {
-            since: Timestamp(11)
+            since: Timestamp(11),
+            edits: None
         }),
         0,
         "sending"

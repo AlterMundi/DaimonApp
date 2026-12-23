@@ -1,15 +1,16 @@
 //! What `/status` tells a person of the conversation: the same text on
 //! Telegram and in the app (the ingress' one command path).
 //!
-//! What the harness runs with (its model, its effort, its seat of a pool) is
-//! what the adapter reported since it was last started; before its first
-//! turn, the configured model and effort. Its usage or quota is not told: this
-//! entry does not have it.
+//! What the harness runs with (its model, its effort, its seat of a pool, how
+//! much of its account's limits is left) is what the adapter reported since it
+//! was last started; before its first turn, the configured model and effort.
 
 use daimon_core::Core;
+use daimon_core::engine::people_time;
 use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_core::model::{Goal, GoalStatus};
 use daimon_core::segment::shortened;
+use serde_json::Value;
 
 use crate::settings::Chosen;
 use crate::{Config, Reports};
@@ -21,6 +22,10 @@ const SHOWN: usize = 800;
 const MODEL: &str = "model.json";
 /// The seat of its account pool the harness runs on, by its slot alone.
 const SEAT: &str = "seat.json";
+/// The usage windows of the account it runs on, as its provider told them.
+const USAGE: &str = "usage.json";
+/// A reading older than this, in seconds, is shown with its age.
+const FRESH: u64 = 300;
 
 /// The conversation's state, for a person.
 pub(crate) fn text(
@@ -48,6 +53,7 @@ pub(crate) fn text(
     if let Some(r) = &chosen.rename {
         lines.push(format!("Rename to \"{}\": not settled yet", r.name));
     }
+    lines.extend(usage(reports.of(harness, USAGE).as_ref(), now));
 
     let turn = seen.turns.iter().find(|t| {
         t.conversation == id && matches!(t.state.as_str(), "preparing" | "running" | "recovering")
@@ -126,6 +132,42 @@ fn runs_with(config: &Config, reports: &Reports, harness: &str, chosen: &Chosen)
             lines.push("Seat: none taken since its worker started".into());
         }
         None => {}
+    }
+    lines
+}
+
+/// How much is left of each limit of the account, and until when. A window
+/// that started again since it was told of says nothing of now.
+fn usage(reported: Option<&Value>, now: Timestamp) -> Vec<String> {
+    let seconds = now.0 / 1000;
+    let windows = reported.and_then(|r| r["windows"].as_array());
+    let lines: Vec<String> = windows
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            let resets = w["resets_at"].as_u64().filter(|at| *at > seconds)?;
+            let left = (100.0 - w["used_percent"].as_f64()?).clamp(0.0, 100.0);
+            let window = match w["minutes"].as_u64()? {
+                10_080 => "weekly".into(),
+                m if m % 1_440 == 0 => format!("{}-day", m / 1_440),
+                m if m % 60 == 0 => format!("{}-hour", m / 60),
+                m => format!("{m}-minute"),
+            };
+            let age = match seconds.saturating_sub(w["seen_at"].as_u64()?) {
+                s if s <= FRESH => String::new(),
+                s if s < 7_200 => format!(" (seen {} min ago)", s / 60),
+                s => format!(" (seen {} h ago)", s / 3_600),
+            };
+            // Rounded down: what is left is never told as more than it is.
+            let left = left.floor();
+            let at = people_time(Timestamp(resets.saturating_mul(1000)));
+            Some(format!(
+                "Usage, {window} limit: {left}% left, resets at {at}{age}"
+            ))
+        })
+        .collect();
+    if lines.is_empty() {
+        return vec!["Usage: the harness has told none".into()];
     }
     lines
 }

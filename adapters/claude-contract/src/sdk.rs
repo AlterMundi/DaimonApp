@@ -8,21 +8,25 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, Waited,
-    bridge,
+    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, UsageWindow,
+    Waited, bridge,
 };
 use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
-use crate::pool::{Cut, Pool, Refusal, Session, Taken};
+use crate::pool::{self, Cut, Pool, Refusal, Session, Taken};
 use crate::transcript;
 
 /// The background work a prompt of the harness's own reports: one wake for
 /// each `<task-notification>`, by its tool call where it names one, and the
-/// task the model reads there that it ended.
-fn woken_by(prompt: &str) -> impl Iterator<Item = Native> {
+/// task the model reads there that it ended. `call` gives the tool call from
+/// the one the notice names, if any, and its task.
+fn woken_by(
+    prompt: &str,
+    mut call: impl FnMut(Option<String>, &str) -> Option<String>,
+) -> impl Iterator<Item = Native> {
     const TAG: &str = "<task-notification>";
     fn named(one: &str, (open, close): (&str, &str)) -> Option<String> {
         let (id, _) = one.split_once(open)?.1.split_once(close)?;
@@ -33,9 +37,10 @@ fn woken_by(prompt: &str) -> impl Iterator<Item = Native> {
         .strip_prefix(TAG)
         .into_iter()
         .flat_map(|all| all.split(TAG))
-        .flat_map(|one| {
-            let tool = named(one, ("<tool-use-id>", "</tool-use-id>"));
+        .flat_map(move |one| {
             let task = named(one, ("<task-id>", "</task-id>"));
+            let tool = named(one, ("<tool-use-id>", "</tool-use-id>"));
+            let tool = call(tool, task.as_deref().unwrap_or_default());
             std::iter::once(Native::Woken(tool)).chain(task.map(Native::Told))
         })
 }
@@ -107,8 +112,12 @@ fn waiting(list: &Value) -> impl Iterator<Item = &str> {
     ids.filter_map(Value::as_str)
 }
 
-/// How many ended tasks wait for Claude's word of how they ended.
+/// How many of each kind of thing Claude said of its tasks are remembered.
 const OVER: usize = 50;
+
+fn bound<T>(kept: &mut Vec<T>) {
+    kept.drain(..kept.len().saturating_sub(OVER));
+}
 
 /// How a task ended, by Claude's notification: its status, the exit code its
 /// summary gives ("... completed (exit code 0)") and its output file.
@@ -128,6 +137,7 @@ fn task_ended(task: Task, v: &Value) -> TaskEnded {
         status: given("status"),
         exit_code,
         path: given("output_file"),
+        untold: false,
     }
 }
 
@@ -185,6 +195,9 @@ pub struct Sdk {
     /// ones it runs inside a tool call, which it never lists.
     agents: Vec<Task>,
     inside: Vec<String>,
+    /// The tool call each end was told by, task and call, oldest first. The
+    /// prompt that tells the model of it does not always name the call.
+    ends: Vec<(String, String)>,
     /// The last ones that left that list, until Claude says how they ended.
     over: Vec<Task>,
     /// The process a move cut: its end tells the core that its background
@@ -255,6 +268,7 @@ impl Sdk {
         self.over.clear();
         self.agents.clear();
         self.inside.clear();
+        self.ends.clear();
         self.working = false;
         (self.idles, self.woken, self.given) = (None, false, false);
         self.held = None;
@@ -565,13 +579,18 @@ impl Sdk {
             settle_cut(kit, file, generation, &id, tasks);
         }
         match taken {
-            Ok(Taken { moved, transcript }) => {
+            Ok(Taken {
+                moved,
+                transcript,
+                usage,
+            }) => {
                 if moved {
                     self.proc = None;
                 }
                 self.transcript = transcript;
                 // The slot alone: the account stays with the pool.
                 kit.report("seat.json", &json!({ "slot": pool.slot() }));
+                kit.usage_of_account(usage);
                 Ok(moved)
             }
             Err(refusal) => {
@@ -619,16 +638,48 @@ impl Sdk {
             self.agents.retain(|a| a.id != t.id);
             self.agents.push(t.clone());
         }
-        let old = self.agents.len().saturating_sub(OVER);
-        self.agents.drain(..old);
+        bound(&mut self.agents);
         for id in waiting(v) {
-            if !now.iter().any(|t| t.id == id)
-                && let Some(a) = self.agents.iter().find(|a| a.id == id)
-            {
-                now.push(a.clone());
+            if !now.iter().any(|t| t.id == id) {
+                // One never listed is work all the same: Claude says so.
+                let known = self.agents.iter().find(|a| a.id == id);
+                now.push(known.cloned().unwrap_or_else(|| Task {
+                    id: id.into(),
+                    tool: None,
+                    described: format!("local_agent {id}"),
+                    command: false,
+                    owner: None,
+                }));
             }
         }
         now
+    }
+
+    /// What the model reads of the ends of tasks, each with the tool call it
+    /// is of. A subagent that Claude itself resumed ends again in a prompt
+    /// that names only the subagent (seen with 2.1.354, #1961): the frame of
+    /// that end named the call. Where two calls of one subagent could be
+    /// meant, none is: a report never goes to another request.
+    fn read(&mut self, prompt: &str) -> Vec<Native> {
+        let ends = &mut self.ends;
+        woken_by(prompt, |named, task| {
+            let mine = || ends.iter().filter(|(t, _)| t == task);
+            if let Some(call) = named {
+                // Prompts come in order: what came before it was read.
+                let before = mine().take_while(|(_, c)| *c != call).count();
+                if before < mine().count() {
+                    let mut n = 0;
+                    ends.retain(|(t, _)| {
+                        n += usize::from(t == task);
+                        t != task || n > before
+                    });
+                }
+                return Some(call);
+            }
+            let (_, call) = mine().next()?;
+            mine().all(|(_, c)| c == call).then(|| call.clone())
+        })
+        .collect()
     }
 
     /// Whether the subagent that started this task hears of its end (seen
@@ -652,8 +703,7 @@ impl Sdk {
                 left.into_iter()
                     .filter(|t| !self.background.iter().any(|n| n.id == t.id)),
             );
-            let old = self.over.len().saturating_sub(OVER);
-            self.over.drain(..old);
+            bound(&mut self.over);
             out.push(Native::Background(self.tasks()));
             return out;
         }
@@ -668,11 +718,20 @@ impl Sdk {
         let heard = task.as_ref().is_some_and(|t| self.heard(t));
         if !heard && v["owned_by_subagent"] != true {
             self.woken = true;
-            out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
+            let call = v["tool_use_id"].as_str().map(String::from);
+            if let Some(call) = &call {
+                self.ends.push((id.into(), call.clone()));
+                bound(&mut self.ends);
+            }
+            out.push(Native::Woken(call));
         }
         if let Some(task) = task {
+            let untold = !heard && v["owned_by_subagent"] == true;
             out.push(Native::TaskEnded {
-                ended: task_ended(task, v),
+                ended: TaskEnded {
+                    untold,
+                    ..task_ended(task, v)
+                },
                 heard,
                 tasks: self.tasks(),
             });
@@ -908,7 +967,7 @@ impl Sdk {
                     // evidence, and follows before any answer. It only tells
                     // whose background work woke the session.
                     (Some("hook_callback"), Some("prompt")) => {
-                        out.extend(woken_by(r["input"]["prompt"].as_str().unwrap_or_default()));
+                        out.extend(self.read(r["input"]["prompt"].as_str().unwrap_or_default()));
                         self.respond(&v["request_id"], &json!({}));
                     }
                     // A subagent speaks to nobody: its tools are not held.
@@ -931,7 +990,7 @@ impl Sdk {
             }
             "control_response" => out.extend(self.stopped(&v["response"])),
             "user" if v["isReplay"] == true && v["parent_tool_use_id"].is_null() => {
-                out.extend(woken_by(&transcript::text(&v["message"]["content"])));
+                out.extend(self.read(&transcript::text(&v["message"]["content"])));
                 // What Claude did before it read the prompt served something
                 // else, for example work its last process left (#1921).
                 if v["uuid"] == self.prompt.as_str()
@@ -973,6 +1032,7 @@ impl Sdk {
                     && let Some(id) = v["task_id"].as_str()
                 {
                     self.inside.push(id.into());
+                    bound(&mut self.inside);
                 }
             }
             // A subagent works: its frames say nothing else about this
@@ -1044,6 +1104,10 @@ impl Sdk {
                 let i = &v["rate_limit_info"];
                 self.limited = i["status"] == "rejected";
                 self.limit_reset = i["resetsAt"].as_u64().map(|s| s * 1000);
+                let window = i["rateLimitType"].as_str().and_then(pool::minutes);
+                let used = i["utilization"].as_f64().map(|u| u * 100.0);
+                let told = UsageWindow::now(window, used, i["resetsAt"].as_u64());
+                out.extend(told.map(|w| Native::Usage(vec![w])));
                 if let Some(pool) = self.pool.as_mut()
                     && pool.read(i)
                 {
