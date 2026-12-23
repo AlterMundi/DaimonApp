@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attachment, ConsultScope, EarlyStop, GoalStatus, InputKind, ReportState, Spend, TurnResult,
-    Visibility,
+    Attachment, ConsultScope, EarlyStop, GoalStatus, InputKind, PoolHold, ReportState, Spend,
+    TurnResult, Visibility,
 };
 
 /// A semantic version of the contract.
@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 14,
+    minor: 15,
 };
 
 impl ContractVersion {
@@ -888,6 +888,10 @@ pub enum AdapterEvent {
         /// (1.5, #1637). Absent: nothing to report.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stopped_early: Option<EarlyStop>,
+        /// A `refused_before_work` held by the account pool's brake, not by
+        /// the account's own quota (1.15, #1911). Absent: not the brake.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pool_hold: Option<PoolHold>,
     },
     /// Text the native session wrote outside any turn: after an interrupt,
     /// or woken by its own background work (1.6, #1680). Sent again with the

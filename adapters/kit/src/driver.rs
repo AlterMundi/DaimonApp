@@ -1104,6 +1104,7 @@ fn refuse(turn: TurnId, reason: RefusalReason, reset: Option<u64>) {
         },
         ran_tool: None,
         stopped_early: None,
+        pool_hold: None,
     });
 }
 
@@ -2584,6 +2585,7 @@ impl<B: Backend> Driver<B> {
                 result,
                 ran_tool: Some(a.worked),
                 stopped_early,
+                pool_hold: None,
             });
         }
         told.iter().for_each(emit_late);
@@ -2660,6 +2662,7 @@ impl<B: Backend> Driver<B> {
                     },
                     ran_tool: None,
                     stopped_early: None,
+                    pool_hold: None,
                 });
             }
             ContinuationDecision::Continue { turn, continuity } => {
@@ -2702,6 +2705,7 @@ impl<B: Backend> Driver<B> {
                         },
                         ran_tool: None,
                         stopped_early: None,
+                        pool_hold: None,
                     });
                     return;
                 }

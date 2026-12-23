@@ -1213,6 +1213,7 @@ pub(crate) mod writer_tests {
                 },
                 ran_tool: None,
                 stopped_early: None,
+                pool_hold: None,
             },
         );
         let _ = core.take_effects();

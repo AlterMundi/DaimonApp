@@ -415,6 +415,7 @@ impl Sim {
                     can_continue: stop.1,
                     ..EarlyStop::default()
                 }),
+                pool_hold: None,
             },
         );
     }
@@ -518,6 +519,7 @@ impl Sim {
                 result,
                 ran_tool: None,
                 stopped_early: None,
+                pool_hold: None,
             },
         );
     }

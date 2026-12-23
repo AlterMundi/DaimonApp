@@ -194,6 +194,7 @@ impl Core {
                 result,
                 ran_tool,
                 stopped_early,
+                pool_hold: _,
             } => {
                 if self
                     .state

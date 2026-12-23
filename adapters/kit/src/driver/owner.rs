@@ -323,6 +323,7 @@ impl<B: Backend> Driver<B> {
             result: known.unwrap_or_else(|| TurnResult::interrupted(InterruptCause::WorkerEnded)),
             ran_tool: None,
             stopped_early: None,
+            pool_hold: None,
         });
     }
 }

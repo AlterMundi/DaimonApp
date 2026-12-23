@@ -365,6 +365,7 @@ fn a_refused_resume_is_tried_again_unless_the_harness_continued() {
             },
             ran_tool: Some(true),
             stopped_early: None,
+            pool_hold: None,
         },
     );
     s.advance(5_000);
