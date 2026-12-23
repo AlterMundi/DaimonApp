@@ -661,132 +661,125 @@ test('Claude goal iterations publish their last root reply as checkpoints', asyn
 });
 
 // The frames Claude Code sends when a native goal is not met, as recorded on
-// 2.1.325 to 2.1.354. Each model request opens with a status frame stamped with
-// the original; a refused end is a synthetic user message; no `active_goal`
-// comes. After nine refusals without a tool call a keyed notification and an
-// empty success close the turn.
+// 2.1.325 to 2.1.354. Requests are stamped with the originals they answer, a
+// refused end is a synthetic user message, and after nine refusals without a
+// tool call a keyed notification and an empty success close the turn.
 const CAP = { type: 'system', subtype: 'notification', key: 'stop-hook-block-cap' };
-const declared = id => `<daimon-result>{"requests":["${id}"],"covered":[]}</daimon-result>`;
-const goalStream = (steps, end = {}) => ({ prompt }) => ({
-  async initializationResult() { return { claude_code_version: 'fixture-version', capabilities: [] }; },
+const OTHER = '66df791f-a4aa-4c7c-82c7-6878f545beb8';
+const stamped = (text, ...ids) => ({ type: 'assistant', user_message_uuids: ids,
+  message: { id: 'msg_' + text, content: [{ type: 'text', text }] } });
+const goalStream = (steps, end) => ({ prompt }) => ({
+  async initializationResult() { return { claude_code_version: 'fixture-version' }; },
   async mcpServerStatus() { return connected; },
-  async supportedCommands() { return [{ name: 'goal' }]; },
   async interrupt() { return { still_queued: [], cancelled: [] }; },
   async *[Symbol.asyncIterator]() {
     const { uuid } = (await prompt.next()).value;
     const base = { session_id: input.sessionId, parent_tool_use_id: null };
-    const status = { ...base, type: 'system', subtype: 'status', user_message_uuids: [uuid] };
     yield { ...base, type: 'system', subtype: 'init',
       capabilities: ['interrupt_receipt_v1', 'interrupt_cancel_queued_v1'] };
-    yield status;
     let id = 0;
     for (const step of steps) {
       if (step === 'lost') return;
-      if (typeof step === 'function') { await step(); continue; }
-      if (step === 'not met') {
+      if (step === 'steer') await prompt.next();
+      else if (typeof step === 'function') await step();
+      else if (step === 'not met') {
         yield { ...base, type: 'user', isSynthetic: true, message: { role: 'user',
           content: [{ type: 'text', text: 'Stop hook feedback:\n[a person has answered]: Nobody has answered yet.' }] } };
-        yield status;
       } else if (typeof step === 'string' || Array.isArray(step)) {
-        const message = 'msg_' + id++;
+        id++;
         for (const text of [step].flat()) {
-          yield { ...base, type: 'assistant', message: { id: message, content: [step === 'tool'
+          yield { ...base, type: 'assistant', message: { id: 'msg_' + id, content: [step === 'tool'
             ? { type: 'tool_use', id: 'toolu_' + id, name: 'Bash', input: {} } : { type: 'text', text }] } };
         }
       } else yield { ...base, ...step };
     }
     yield { ...base, type: 'result', subtype: 'success', is_error: false, terminal_reason: 'completed',
-      stop_reason: 'end_turn', result: '', user_message_uuid: uuid, user_message_uuids: [uuid], ...end };
+      stop_reason: 'end_turn', result: '', user_message_uuids: [uuid], ...end };
   },
   close() {},
 });
-const waits = count => Array.from({ length: count }, () => ['Waiting.', 'not met']).flat();
-const goalTurn = async (steps, end, extra = {}) => {
-  const checkpoints = [];
+const goalTurn = async (steps, end = {}, extra = {}) => {
+  const progress = [];
   const outcome = await runClaudeTurn(options({ beforeSubmit: () => true, query: goalStream(steps, end),
-    onProgress: async item => { if (item.kind === 'checkpoint') checkpoints.push(item.text); }, ...extra }));
-  return { outcome, checkpoints };
+    onProgress: async item => { if (item.kind === 'checkpoint') progress.push(item.text); }, ...extra }));
+  assert.deepEqual(progress, []);
+  return outcome;
 };
-const completed = async (steps, text, end, extra) => {
-  const { outcome, checkpoints } = await goalTurn(steps, end, extra);
-  assert.deepEqual([outcome.phase, outcome.text, checkpoints], ['completed', text, []], JSON.stringify(outcome));
-};
+const ours = text => stamped(text, input.id);
+const waits = Array(8).fill(['Waiting.', 'not met']).flat();
 
-test('a goal that blocks the end nine times never costs the person the answer', () =>
-  completed(['The real answer.', 'not met', ...waits(8), CAP], 'The real answer.\n\nWaiting.'));
-
-test('corrections and answers after tool work are all delivered, in order', async () => {
-  await completed(['It is 12', 'not met', 'Correction: it is 13', 'not met', ...waits(7), CAP],
-    'It is 12\n\nCorrection: it is 13\n\nWaiting.');
-  await completed(['First answer.', 'not met', 'tool', 'Second answer.', 'not met', 'Finished.'],
-    'First answer.\n\nSecond answer.\n\nFinished.', { result: 'Finished.' });
-  await completed(['Done.', 'not met', 'Done.'], 'Done.', { result: 'Done.' });
-});
-
-test('all the blocks of an answer are kept and its declaration stays internal', async () => {
-  await completed([['Details: 13.', ' Thank you.'], 'not met', ...waits(8), CAP], 'Details: 13. Thank you.\n\nWaiting.');
-  await completed([['Answer.', declared('a')], 'not met', ...waits(8), CAP], `Answer.\n\nWaiting.\n${declared('a')}`);
-  await completed([`One.\n${declared('a')}`, 'not met', ['Two.', declared('b')]], `One.\n\nTwo.\n${declared('b')}`,
-    { result: `Two.${declared('b')}` });
-  const failed = { subtype: 'error_during_execution', is_error: true, result: undefined };
-  for (const tag of [declared('a'), '<daimon-result>…</daimon-result>']) {
-    assert.deepEqual((await goalTurn([['Answer.', tag], 'not met'], failed)).checkpoints, ['Answer.']);
-    // A declaration alone is no answer.
-    const { outcome, checkpoints } = await goalTurn([tag, 'not met', CAP]);
-    assert.equal(outcome.reason, 'claude_result_unqualified');
-    assert.deepEqual(checkpoints, []);
+test('a goal that waits delivers what the turn had said when it first tried to end', async () => {
+  const declaration = '<daimon-result>{"requests":["a"],"covered":["b"]}</daimon-result>';
+  for (const [steps, text] of [
+    [[ours('The answer.'), 'not met', ...waits], 'The answer.'],
+    // It talks, works and then answers: the answer is the last of the three.
+    [[ours('Let me look.'), 'tool', 'The answer.', 'not met', ...waits], 'The answer.'],
+    // Nothing said after the first refusal is delivered.
+    [[ours('It is 12'), 'not met', 'Correction: it is 13', 'not met', ...waits], 'It is 12'],
+    [[ours('First.'), 'not met', 'tool', 'Second.', 'not met', ...waits], 'First.'],
+    // Every block, exactly as Claude would have joined them in its result.
+    [[ours(''), ['Details: 13.', ' Thank you.\n', declaration], 'not met', ...waits], `Details: 13. Thank you.\n${declaration}`],
+  ]) {
+    for (const extra of [{}, { onProgress: undefined }]) {
+      const outcome = await goalTurn([...steps, CAP], {}, extra);
+      assert.deepEqual([outcome.phase, outcome.text], ['completed', text]);
+    }
   }
+  // A goal met later, and a turn without one, report Claude's own result.
+  assert.equal((await goalTurn([ours('The answer.'), 'not met', 'Met.'], { result: 'Met.' })).text, 'Met.');
 });
 
-test('an answer to another input is never delivered', async () => {
-  const other = { type: 'assistant', user_message_uuid: 'different-original',
-    message: { id: 'other', content: [{ type: 'text', text: 'Not yours.' }] } };
-  for (const end of [{}, { subtype: 'error_during_execution', is_error: true }]) {
-    const { outcome, checkpoints } = await goalTurn([other, ...Array(9).fill('not met'), CAP], end);
-    assert.equal(outcome.reason, 'claude_result_unqualified');
-    assert.deepEqual(checkpoints, []);
+test('only the inputs the first end answered can receive its text', async () => {
+  for (const steps of [
+    [stamped('Not yours.', OTHER), 'not met'],
+    [stamped('Not yours.', OTHER), ours('Yours.'), 'not met'],
+    ['Without a stamp.', 'not met'],
+    // The first attempt to end said nothing: later words do not replace it.
+    [ours('Let me look.'), 'tool', 'not met', 'Waiting.', 'not met'],
+  ]) assert.equal((await goalTurn([...steps, CAP])).reason, 'claude_result_unqualified');
+  assert.equal((await goalTurn([ours('The answer.'), 'not met', CAP], { user_message_uuids: [OTHER] })).reason,
+    'claude_result_unqualified');
+});
+
+test('a message sent during the goal is answered by its own first end', async () => {
+  const steer = { id: '3f0c1f0a-52c1-4a7e-9a6e-0d5f3f0f9b11', text: 'And the other question?' };
+  const run = async (steps, end) => {
+    const results = [];
+    const outcome = await goalTurn(steps, end, { steering: { ready: async () => {}, admit: async () => true,
+      accepted: async () => {}, close() {}, messages: (async function* () { yield steer; })(),
+      result: async (ids, text) => { results.push([ids, text]); } } });
+    return { outcome, results };
+  };
+  const both = { user_message_uuids: [input.id, steer.id] };
+  const root = { type: 'result', subtype: 'success', is_error: false, terminal_reason: 'completed', result: '',
+    user_message_uuids: [input.id] };
+  const separate = await run([ours('For the first.'), 'steer', 'not met', 'Waiting.', 'not met', CAP, root,
+    stamped('For the second.', steer.id), 'not met', 'Waiting.', 'not met', CAP], { user_message_uuids: [steer.id] });
+  assert.equal(separate.outcome.text, 'For the first.');
+  assert.deepEqual(separate.results, [[[steer.id], 'For the second.']]);
+  // Taken in before the first end, that end answers both.
+  const merged = await run([ours('Let me look.'), 'steer', 'tool', stamped('For both.', input.id, steer.id), 'not met', CAP], both);
+  assert.equal(merged.outcome.text, 'For both.');
+  // Taken in after it, the first end cannot answer the second message.
+  const late = await run([ours('For the first.'), 'steer', 'not met', stamped('For the second.', input.id, steer.id), 'not met', CAP], both);
+  assert.equal(late.outcome.reason, 'claude_result_unqualified');
+});
+
+test('an interrupted, limited, failed or lost turn never becomes completed', async () => {
+  const answer = [ours('The answer.'), 'not met'];
+  for (const last of [[], [CAP]]) {
+    const stop = new AbortController();
+    assert.equal((await goalTurn([...answer, ...last, () => stop.abort()], {}, { interruptSignal: stop.signal })).phase, 'interrupted');
+    const limit = [{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour',
+      resetsAt: Math.floor(Date.now() / 1000) + 3600 } }, { type: 'assistant', error: 'rate_limit', message: { content: [] } }];
+    assert.equal((await goalTurn([...answer, ...limit, ...last])).phase, 'subscription_limited');
+    assert.equal((await goalTurn([...answer, ...last], { subtype: 'error_during_execution', is_error: true, result: undefined })).reason,
+      'claude_result_unqualified');
+    assert.equal((await goalTurn([...answer, ...last, 'lost'])).reason, 'claude_result_unobserved');
   }
-  // A stamp of another input also voids the words before it that had not ended.
-  await completed(['Yours.', 'not met', 'Half', other, 'not met', CAP], 'Yours.');
-});
-
-test('held answers never change how an interrupted, limited or failed turn ends', async () => {
-  const answer = ['The real answer.', 'not met'];
-  const stop = new AbortController();
-  const stopped = await goalTurn([...answer, () => stop.abort()], {}, { interruptSignal: stop.signal });
-  assert.equal(stopped.outcome.phase, 'interrupted');
-  const limit = { type: 'assistant', error: 'rate_limit', message: { content: [] } };
-  const event = { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour',
-    resetsAt: Math.floor(Date.now() / 1000) + 3600 } };
-  const limited = await goalTurn([...answer, event, limit, CAP]);
-  assert.equal(limited.outcome.phase, 'subscription_limited', JSON.stringify(limited.outcome));
-  const failed = await goalTurn([...answer, 'tool'], { subtype: 'error_during_execution', is_error: true, result: undefined });
-  assert.equal(failed.outcome.reason, 'claude_result_unqualified');
-  const lost = await goalTurn([...answer, 'lost']);
-  assert.equal(lost.outcome.reason, 'claude_result_unobserved');
   // One refusal and an empty success is not a goal that used up its refusals.
-  const vetoed = await goalTurn(answer);
-  assert.equal(vetoed.outcome.reason, 'claude_result_unqualified');
-  for (const turn of [stopped, limited, failed, lost, vetoed]) assert.deepEqual(turn.checkpoints, ['The real answer.']);
-  const long = 'Á'.repeat(4000);
-  const pieces = (await goalTurn([long, 'not met', 'lost'])).checkpoints;
-  assert.equal(pieces.length, 3);
-  assert.equal(pieces.join(''), long);
-});
-
-test('an iteration is a checkpoint or part of the reply, never both', async () => {
-  const goal = iterations => ({ type: 'active_goal', value: { iterations } });
-  for (const steps of [['The answer.', goal(1), 'not met'], ['The answer.', 'not met', goal(1)]]) {
-    await completed([goal(0), ...steps, 'Finished.'], 'The answer.\n\nFinished.', { result: 'Finished.' });
-  }
-});
-
-test('the reply of a long goal keeps its first and last texts and says what it left out', async () => {
-  const steps = Array.from({ length: 40 }, (_, i) => [`${i} ` + 'x'.repeat(8000), 'not met']).flat();
-  const { outcome } = await goalTurn([...steps, 'Finished.'], { result: 'Finished.' });
-  assert.equal(outcome.phase, 'completed');
-  assert(outcome.completeText.startsWith('0 x') && outcome.completeText.endsWith('\n\nFinished.'));
-  assert.match(outcome.completeText, /Se omitieron 2\d respuestas intermedias/);
+  assert.equal((await goalTurn(answer)).reason, 'claude_result_unqualified');
+  assert.equal((await goalTurn(answer, { terminal_reason: 'stop_hook_prevented' })).reason, 'claude_result_unqualified');
 });
 
 test('pinned Agent SDK observes the effective MCP catalog without releasing a prompt',

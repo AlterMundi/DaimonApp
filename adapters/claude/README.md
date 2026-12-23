@@ -287,21 +287,13 @@ it in the Telegram topic as an ordinary message labeled with the iteration,
 at most 64 per turn and 3000 characters each. Checkpoints are progress only:
 the canonical final reply is unchanged, and a resident turn recovered after a
 Gateway replacement does not repost checkpoints it already emitted.
-Claude Code 2.1.325 to 2.1.354 sends no `active_goal` event through the Agent
-SDK, only its `Stop hook feedback` message after each unmet check. After nine
-unmet checks without a tool call it closes the turn as a success with an empty
-result. Two parts of the adapter handle this:
-
-- A Stop hook (`goal-yield.mjs`) ends the turn after two replies in a row
-  without a tool call. The goal stays set and goes on with the next message. A
-  goal that calls tools between replies is never cut. If the hook fails,
-  Claude's own limit applies.
-- The adapter keeps every text that ended with an unmet check, when Claude's
-  stamps attribute it to this turn's original. The reply is those texts in
-  order and the last one, without exact duplicates. An empty success completes
-  the turn only when the yield or Claude's own limit caused it. An interrupted,
-  limited or failed turn keeps its outcome, and the kept texts go to the topic
-  as checkpoints, without a delivery receipt.
+A goal that waits for a person refuses the end of the turn. A Stop hook
+(`goal-yield.mjs`) then ends it after two replies in a row without a tool call,
+and the goal stays set for the next message. Claude reports an empty result, so
+the reply is what the turn had said when it first tried to end, taken only when
+Claude's stamps attribute it to the inputs that the result names. Nothing said
+after that first refusal is delivered. The same holds when Claude's own limit of
+nine refusals ends the turn. Every other ending is unchanged.
 Deploy and roll back the Gateway binary
 and Claude adapter together, since older workers reject the added start field.
 

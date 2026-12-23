@@ -44,7 +44,7 @@ test('an end that nothing refused is never touched', async () => {
 const sdkPath = process.env.CLAUDE_TEST_SDK_PATH;
 const claudePath = process.env.CLAUDE_TEST_BINARY;
 const cliVersion = process.env.CLAUDE_TEST_CLI_VERSION;
-test('the installed Claude yields a waiting goal and never cuts a working one',
+test('the installed Claude yields a waiting goal, delivers its first end and never cuts a working goal',
   { skip: !sdkPath || !claudePath, timeout: 110_000 }, async () => {
     const { query: native, tool, createSdkMcpServer } = await import(pathToFileURL(sdkPath));
     const root = await mkdtemp(join(tmpdir(), 'gateway-claude-goal-'));
@@ -85,13 +85,13 @@ test('the installed Claude yields a waiting goal and never cuts a working one',
       await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
       const broker = { readStatus: async () => status, server: createSdkMcpServer({ name: 'fixture', tools: [
         tool('daimon_status', 'Synthetic status', {}, () => ({ content: [] }))] }) };
-      const turn = async (sessionId, resume, text, turnScript = {}, query = native, steering) => {
+      const turn = async (sessionId, resume, text, turnScript = {}, query = native, steering, onProgress) => {
         script = turnScript;
         replies = checks = calls = 0;
         const checkpoints = [];
         const outcome = await runClaudeTurn({ query, broker, steering, expectedBody: body, toolNames: ['daimon_status'],
           beforeSubmit: () => true, signal: AbortSignal.timeout(40_000),
-          onProgress: async item => { if (item.kind === 'checkpoint') checkpoints.push(item); },
+          onProgress: onProgress === null ? undefined : async item => { if (item.kind === 'checkpoint') checkpoints.push(item); },
           input: { id: randomUUID(), sessionId, text, resume, nativeGoalCommand: text.startsWith('/goal') },
           profile: { binary: claudePath, cwd: root, cliVersion, model: 'claude-sonnet-4-5', fullAccess: true,
             nativeCatalog: true, persistSession: true, env: { PATH: '/usr/bin:/bin', HOME: root, CLAUDE_CONFIG_DIR: root,
@@ -103,15 +103,14 @@ test('the installed Claude yields a waiting goal and never cuts a working one',
         return outcome.text;
       };
       const session = randomUUID();
-      assert.equal(await turn(session, false, '/goal a person has answered'), 'Reply 1\n\nReply 2');
+      assert.equal(await turn(session, false, '/goal a person has answered'), 'Reply 1');
       assert.equal(replies, 2);
       assert.match(await turn(session, true, '/goal'), /Goal active/);
 
       // The next message goes on with the goal: real work for longer than
       // Claude's own nine refusals, met at the end.
       const working = { work: next => next % 2 ? { command: 'true' } : undefined, met: done => done >= 24 };
-      assert.equal(await turn(session, true, 'Go on.', working),
-        Array.from({ length: 24 }, (_, i) => `Reply ${i + 1}`).join('\n\n'));
+      assert.equal(await turn(session, true, 'Go on.', working), 'Reply 24');
       assert.deepEqual([replies, calls, checks], [24, 12, 24]);
       assert.match(await turn(session, true, '/goal'), /No goal set/);
 
@@ -119,12 +118,18 @@ test('the installed Claude yields a waiting goal and never cuts a working one',
       assert.equal(await turn(session, true, 'Hello.'), 'Reply 1');
       assert.equal(replies, 1);
 
+      // The first end comes after work, in a turn without a progress channel,
+      // as when another conversation opened it.
+      const later = randomUUID();
+      const works = { work: next => next === 1 ? { command: 'true' } : undefined };
+      assert.equal(await turn(later, false, '/goal a person has answered', works, native, undefined, null), 'Reply 1');
+      assert.equal(await turn(later, true, 'What is the state?', {}, native, undefined, null), 'Reply 1');
+
       // A failing hook leaves Claude's own limit in charge.
       const broken = ({ prompt, options }) => native({ prompt, options: { ...options,
         hooks: { ...options.hooks, Stop: [{ hooks: [async () => { throw new Error('fixture'); }] }] } } });
       const other = randomUUID();
-      assert.equal(await turn(other, false, '/goal a person has answered', {}, broken),
-        Array.from({ length: 9 }, (_, i) => `Reply ${i + 1}`).join('\n\n'));
+      assert.equal(await turn(other, false, '/goal a person has answered', {}, broken), 'Reply 1');
       assert.equal(replies, 9);
 
       // A message that arrives while the turn yields gets its own answer.
@@ -137,8 +142,8 @@ test('the installed Claude yields a waiting goal and never cuts a working one',
         messages: (async function* () { await arrived; yield { id, text: 'And this?' }; })() };
       const late = { async met() { if (checks === 2) { arrive(); await new Promise(done => setTimeout(done, 500)); } } };
       const first = await turn(other, true, 'What is the state?', late, native, steering);
-      assert.equal(first, 'Reply 1\n\nReply 2');
-      assert.deepEqual(results, [[[id], 'Reply 3\n\nReply 4']]);
+      assert.equal(first, 'Reply 1');
+      assert.deepEqual(results, [[[id], 'Reply 3']]);
     } finally {
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));
