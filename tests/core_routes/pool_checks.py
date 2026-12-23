@@ -182,6 +182,29 @@ def moves(p):
     assert '@private.example' not in json.dumps(w.seen), w.seen
 
 
+def after_left_work(p):
+    """A new worker's Claude first ends a native turn of its own, about a
+    command the one before left, with a result that names no message (#1921).
+    The person's prompt given meanwhile is not over by it: it is answered, and
+    refused for quota it runs on another seat like any other."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    origin = p.pin(native)
+    for tid, out in (('t2', False), ('t3', True)):
+        w.close()
+        (p.seat(origin) / 'leftover').touch()
+        if out:
+            p.limit(origin, 600)
+        w = p.worker(native)
+        w.opened()
+        said = w.run(tid, f'Turn {tid} [fixture:reply=Served]')
+        assert not (p.seat(origin) / 'leftover').exists(), 'nothing was left over'
+        assert texts(said) == ['Served'], said
+        assert (p.pin(native) != origin) == out, p.pin(native)
+        assert times(w, f'Turn {tid}') == 1 + out, w.history()
+
+
 def runs(pid):
     """Ended and not reaped yet is not running."""
     try:
@@ -1267,6 +1290,7 @@ def through_the_core(p):
 
 CHECKS = [
     ('a turn refused before work runs once on another seat', moves),
+    ('a prompt behind work left by the last worker is served, and moves (#1921)', after_left_work),
     ('the Claude of a moved turn does not outlive its worker', worker_dies),
     ('every seat is tried before the turn is refused', every_seat),
     ('after work nothing runs again', after_work),
