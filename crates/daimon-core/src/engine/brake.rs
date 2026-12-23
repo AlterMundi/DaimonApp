@@ -101,7 +101,6 @@ impl Core {
     /// begins the streak anew: they see how it ends, and may try again.
     pub(crate) fn count_failure(&mut self, turn: &Turn, result: &TurnResult) {
         match failed(result) {
-            None => {}
             Some(false) => {
                 if self.failing(&turn.conversation)
                     && let Some(c) = self.state.conversations.get(&turn.conversation)
@@ -117,7 +116,7 @@ impl Core {
                 let reason = format!("{FAILED_LIMIT} automatic turns in a row failed");
                 self.pause_loop(&turn.conversation, &reason, Cause::Failing);
             }
-            Some(true) => {}
+            None | Some(true) => {}
         }
     }
 
