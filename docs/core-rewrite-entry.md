@@ -184,7 +184,10 @@ human gets one message, in Spanish, generated from the same inventory
 (`daimon_continuity_bridge::closing_message`), imported with the
 conversation as a notice and published by this core in the conversation's
 Telegram thread; its published receipt (`/v1/observe`, delivery
-`d-move-closing-ID`) closes the move. A person's Telegram message the
+`d-move-closing-ID`) closes the move. Over 4,096 characters it goes in parts,
+in order, the next ones under `d-move-closing-ID-p02` and on: each has its own
+receipt, a restart sends only the missing ones, and the move is closed when
+every one of its `parts` is published, not before. A person's Telegram message the
 closing act closed goes first, with its words, as old and not run; then each
 request of a person (or of an unknown author) that did not end with an
 answer: its date in Córdoba time, who by its label, one line of what it was,

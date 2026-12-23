@@ -240,7 +240,9 @@ pub(crate) fn no_pending(m1: &serde_json::Value) -> Result<(), String> {
 
 /// The bundle with the closing notice: one notice on Telegram in the
 /// conversation's thread, pending until this core publishes it, under an id
-/// of the handover (imported once, verified with the rest).
+/// of the handover (imported once, verified with the rest). A text over the
+/// surface's limit is in ordered parts, as any answer is: the first under
+/// that id, the next ones under it with `-p02`, `-p03`...
 pub(crate) fn with_closing_notice(
     bundle: ConversationBundle,
     conversation: &str,
@@ -252,31 +254,42 @@ pub(crate) fn with_closing_notice(
         mut docs,
         ..
     } = bundle;
-    let notice = Delivery {
-        id: DeliveryId::new(format!("d-move-closing-{handover}")),
-        conversation: Some(id.clone()),
-        turn: None,
-        covers: Vec::new(),
-        destination: ReturnAddress {
-            surface: Surface::Telegram,
-            conversation: conversation.to_string(),
-            message: None,
-        },
-        audience: Audience::Everyone,
-        part: 0,
-        parts: 1,
-        kind: DeliveryKind::Notice,
-        text,
-        file: None,
-        state: DeliveryState::Pending,
-        created_at: Timestamp::now(),
-        late: None,
-        said: None,
-    };
-    if let Ok(v) = serde_json::to_value(&notice) {
-        docs.entry("delivery".into())
-            .or_default()
-            .insert(notice.id.0.clone(), v);
+    let limit = Surface::Telegram.text_limit().unwrap_or(usize::MAX);
+    let texts = daimon_core::segment::segments(&text, limit);
+    let parts = u32::try_from(texts.len()).unwrap_or(u32::MAX);
+    let created_at = Timestamp::now();
+    for (part, text) in (0u32..).zip(texts) {
+        let first = format!("d-move-closing-{handover}");
+        let notice = Delivery {
+            id: DeliveryId::new(if part == 0 {
+                first
+            } else {
+                format!("{first}-p{:02}", part + 1)
+            }),
+            conversation: Some(id.clone()),
+            turn: None,
+            covers: Vec::new(),
+            destination: ReturnAddress {
+                surface: Surface::Telegram,
+                conversation: conversation.to_string(),
+                message: None,
+            },
+            audience: Audience::Everyone,
+            part,
+            parts,
+            kind: DeliveryKind::Notice,
+            text,
+            file: None,
+            state: DeliveryState::Pending,
+            created_at,
+            late: None,
+            said: None,
+        };
+        if let Ok(v) = serde_json::to_value(&notice) {
+            docs.entry("delivery".into())
+                .or_default()
+                .insert(notice.id.0.clone(), v);
+        }
     }
     ConversationBundle::new(id, docs)
 }
@@ -803,6 +816,54 @@ mod tests {
         assert_eq!(notices[0].text, "cerrados");
         assert_eq!(notices[0].destination.conversation, KEY);
         assert_eq!(notices[0].kind, DeliveryKind::Notice);
+    }
+
+    /// Telegram refuses a message over 4,096 characters, and the notice
+    /// closes the move: a long one goes in parts, in order, nothing lost
+    /// (#Sensorial's was 5,924 characters, 2026-12-23). Each part has its
+    /// own receipt, and a restart between two leaves only the missing ones.
+    #[test]
+    fn a_long_closing_notice_is_published_in_parts() {
+        let r = rig("closing-long");
+        let line = "- 03/11/2026, vos: un pedido viejo \u{1f4f7} — no sé si se hizo.\n";
+        let text = line.repeat(200);
+        let bundle = with_closing_notice(r.bundle.clone(), KEY, "h1", text.clone());
+        assert!(bundle.intact());
+        let owed = |core: &Core| -> Vec<Delivery> {
+            core.pending_deliveries(Surface::Telegram)
+                .into_iter()
+                .filter(|d| d.id.0.starts_with("d-move-closing-h1"))
+                .collect()
+        };
+        let mut core = r.core();
+        ok(core.import_conversation(Timestamp::now(), &bundle));
+        assert!(ok(core.verify_conversation(&bundle)).is_empty());
+        ok(core.activate_conversation(Timestamp::now(), &ConversationId::new(KEY), LOCAL));
+        let parts = owed(&core);
+        assert!(parts.len() > 2, "{}", parts.len());
+        assert_eq!(parts[0].id.0, "d-move-closing-h1");
+        assert_eq!(parts[1].id.0, "d-move-closing-h1-p02");
+        for (i, d) in (0u32..).zip(&parts) {
+            assert_eq!((d.part, d.parts as usize), (i, parts.len()));
+            assert!(d.text.encode_utf16().count() <= 4_096);
+        }
+        assert_eq!(
+            parts.iter().map(|d| d.text.as_str()).collect::<String>(),
+            text
+        );
+
+        // One part at a time, with a restart after each: what is owed is
+        // always the rest, in order, and no part comes back.
+        for (n, part) in parts.iter().enumerate() {
+            let left: Vec<_> = owed(&core).into_iter().map(|d| d.id).collect();
+            let rest: Vec<_> = parts[n..].iter().map(|d| d.id.clone()).collect();
+            assert_eq!(left, rest);
+            ok(core.delivery_sending(Timestamp::now(), &part.id));
+            ok(core.delivery_published(Timestamp::now(), &part.id, Some(format!("{n}"))));
+            drop(core);
+            core = r.core();
+        }
+        assert!(owed(&core).is_empty());
     }
 
     /// The operator's prepared seed goes first in the one seeded session,
