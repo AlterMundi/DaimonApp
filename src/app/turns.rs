@@ -1196,7 +1196,9 @@ pub(super) async fn process_turn(
                     let result_root=result_root.clone();
                     let routing_app=routing_app.clone();
                     let presentation_tx=presentation_tx.clone();
-                    async move {
+                    // On the heap: `run` keeps room for this future at every event it
+                    // reports, and each of those in its own poll frame.
+                    boxed(|| async move {
                         match event {
                             CodexEvent::NativeModelConfigured {thread_id,model,provider,effort} => {
                                 shared.store.record_native_model(session_key,requester_user_id,&thread_id,&model,effort.as_deref())?;
@@ -1639,7 +1641,7 @@ pub(super) async fn process_turn(
                                 Ok(CodexEventOutcome::None)
                             }
                         }
-                    }
+                    })
                 }
             });
     let run_result = if let Some(deadline) = finish_deadline {

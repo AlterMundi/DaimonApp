@@ -646,7 +646,7 @@ def j16(route):
         if background:
             assert shown(e, TOPIC, 'Background report'), 'the late text is lost'
             e.restart()
-            e.bot.send(*TOPIC, 'Stop me [fixture:hold,background=1500]')
+            e.bot.send(*TOPIC, 'Stop me [fixture:hold,background=1500,wake=deaf]')
             e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']), timeout=20)
             time.sleep(0.5)
             e.bot.send(*TOPIC, '/stop')

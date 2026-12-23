@@ -135,6 +135,11 @@ fn ask(broker: &str, file: &str, request: &Value) -> Option<String> {
 }
 
 impl Pool {
+    /// The slot of the seat it runs on, as the pool names it.
+    pub fn slot(&self) -> Option<&str> {
+        self.seat.as_ref().map(|s| s.slot.as_str())
+    }
+
     /// The pool the owner selected, if any. The harness's environment then
     /// keeps only the seat's own way to pay.
     pub fn configured(args: &mut Args, native: &str) -> Result<Option<Self>, String> {

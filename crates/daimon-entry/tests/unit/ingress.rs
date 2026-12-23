@@ -158,7 +158,7 @@ fn the_old_engines_recognition_is_applied_as_it_is() {
             json!({"command": "/stop", "args": "release"}),
             None,
         ),
-        (" /status", json!({"command": "/status", "args": ""}), None),
+        (" /fork", json!({"command": "/fork", "args": ""}), None),
         (
             "/resume",
             json!({"command": "/resume", "args": ""}),
@@ -215,7 +215,7 @@ fn the_old_engines_recognition_is_applied_as_it_is() {
 #[test]
 fn unknown_commands_are_answered_and_never_stop() {
     let c = config();
-    for text in ["/status", "/pause@bot", "/fork"] {
+    for text in ["/status all", "/pause@bot", "/fork"] {
         for kind in [IngressKind::Human, IngressKind::Control] {
             let got = item(&c, &entry(EntryPoint::Telegram, kind, update(text)));
             assert!(
@@ -1118,8 +1118,8 @@ fn goal_commands_are_answered_once_with_what_they_did() {
             Item::Goal { author, op, reply } => core.apply_once(now, key, |core, now| {
                 apply_goal(core, now, &c, &conv, op, author, reply)
             }),
-            Item::Control(op) if op == "resume" => core.apply_once(now, key, |core, now| {
-                resume_and_tell_goal(core, now, &conv, &crate::human(&c), home(&c, Some(41)))
+            Item::Resume { author, reply } => core.apply_once(now, key, |core, now| {
+                resume_and_tell_goal(core, now, &conv, &author, reply)
             }),
             Item::Control(op) => core.apply_once(now, key, |core, now| {
                 control(core, now, &conv, &op, &crate::human(&c))
@@ -1145,6 +1145,91 @@ fn goal_commands_are_answered_once_with_what_they_did() {
     // The same journal item again (a crash after it was applied): nothing more.
     let told = run(&mut core, "j3", telegram_goal("ship it", Some(100)));
     assert!(told.is_empty(), "{told:?}");
+    // A Resume is answered too with no goal, stopped or not (review of
+    // 0f794d9b, 1), and once.
+    let resume = |id: &str| {
+        let p = json!({"text": "/RESUME", "client_id": id, "author": 100});
+        item(&c, &entry(EntryPoint::Web, IngressKind::Human, p))
+    };
+    run(&mut core, "j3b", telegram_goal("clear", Some(100)));
+    let told = run(&mut core, "j4", resume("r1"));
+    assert!(
+        told.len() == 1 && told[0].starts_with("Nothing to resume"),
+        "{told:?}"
+    );
+    run(&mut core, "j5", Item::Control("stop".into()));
+    assert_eq!(run(&mut core, "j6", resume("r2")), ["Resumed."]);
+    assert!(run(&mut core, "j6", resume("r2")).is_empty());
+}
+
+/// A Stop is told once to whoever asked it, wherever the conversation's own
+/// notices go (review of 3c7895f4, 1).
+#[test]
+fn a_stop_is_told_once_where_it_was_asked() {
+    use daimon_core::ids::Timestamp;
+    use daimon_core::model::Surface;
+    let c = config();
+    let conv = ConversationId::new(&c.conversation.id);
+    let app = ReturnAddress {
+        surface: Surface::Web,
+        conversation: "100:1".into(),
+        message: Some("a1".into()),
+    };
+    let telegram = home(&c, Some(41));
+    for last_message in [None, Some(app.clone()), Some(telegram.clone())] {
+        for asked in [&app, &telegram] {
+            let store = daimon_core::store::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+            let mut core = daimon_core::Core::open(store, crate::core_config(&c), Timestamp(1))
+                .unwrap_or_else(|e| panic!("{e}"));
+            crate::prepare(&mut core, &c, None).unwrap_or_else(|e| panic!("{e}"));
+            if let Some(to) = last_message.clone() {
+                let message = incoming(&c, crate::human(&c), to.surface, "hi", to, "m1".into());
+                core.receive(Timestamp(2), message)
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
+            for (now, start) in [(3, "Stopped. "), (4, "Already stopped. ")] {
+                let before = core.observe().deliveries.len();
+                let already = core.stop_confirmed(&conv);
+                control(&mut core, Timestamp(now), &conv, "stop", &crate::human(&c))
+                    .unwrap_or_else(|e| panic!("{e}"));
+                match stop_answer(&core, &conv, already, asked) {
+                    Ok(Some(text)) => {
+                        let told = core.notify(Timestamp(now), asked.clone(), text);
+                        assert!(told.is_ok(), "{told:?}");
+                    }
+                    Ok(None) => {}
+                    Err(text) => panic!("nothing runs here: {text}"),
+                }
+                let seen = core.observe().deliveries;
+                let told: Vec<_> = seen[before..]
+                    .iter()
+                    .filter(|d| d.destination.surface == asked.surface)
+                    .collect();
+                assert!(
+                    told.len() == 1 && told[0].text.starts_with(start),
+                    "{last_message:?} {asked:?}: {seen:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Every spelling of a command is the same command (the Gateway's
+/// `normalize_command`), and a Stop is never one the entry does not know.
+#[test]
+fn a_typed_command_is_read_in_any_spelling() {
+    let ask = |text: &str| {
+        let p = json!({"text": text, "client_id": "c", "author": 100});
+        item(&config(), &entry(EntryPoint::Web, IngressKind::Human, p))
+    };
+    for text in ["/resume", " /RESUME ", "/Resume@some_bot", "//resume"] {
+        assert!(matches!(ask(text), Item::Resume { .. }), "{text}");
+    }
+    for text in ["/stop", "/STOP", "/Interrupt", "/stop@some_bot"] {
+        assert_eq!(ask(text), Item::Control("stop".into()), "{text}");
+    }
+    assert!(matches!(ask("/STATUS"), Item::Status { .. }));
+    assert!(matches!(ask("resume"), Item::Original(_)));
 }
 
 /// The answer names the revision, who paused it, and what holds the goal.
@@ -1298,4 +1383,103 @@ fn only_the_paired_human_resumes() {
         control(EntryPoint::Mailbox, json!(100)),
         Item::Refused(_)
     ));
+}
+
+/// One path per command, on every surface: asked on Telegram, typed in the
+/// app with no Topic selected, typed with this Topic selected (the Gateway
+/// routes it as an instruction) or as the app's control, `/status` and
+/// `/goal` are the same command, answered where they were asked.
+#[test]
+fn a_command_is_the_same_on_telegram_and_in_the_app() {
+    use daimon_core::model::Surface;
+    let c = config();
+    let web = |message: Option<&str>| ReturnAddress {
+        surface: Surface::Web,
+        conversation: "100:1".into(),
+        message: message.map(String::from),
+    };
+    let back = |id: &str| json!({"surface": "web", "conversation": "100:1", "message": id});
+    let typed =
+        |text: &str| json!({"text": text, "client_id": "a1", "author": 100, "return": back("a1")});
+    let selected = |text: &str| {
+        json!({"text": text, "instruction": "i9", "dedup": "instruction:i9", "author": 100,
+               "return": back("a2")})
+    };
+    let app = |kind, payload| item(&c, &entry(EntryPoint::Web, kind, payload));
+    let routed = |text: &str| {
+        let e = entry(
+            EntryPoint::SessionRequest,
+            IngressKind::Return,
+            selected(text),
+        );
+        item(&c, &e)
+    };
+    let at = |reply| Item::Status { reply };
+    // As the Gateway journals one typed with this Topic selected.
+    let recognized = |name: &str, args: &str| {
+        let p = json!({"op": "command", "command": name, "args": args, "author": 100,
+                       "client_id": "a4", "return": back("a4")});
+        app(IngressKind::Control, p)
+    };
+    assert_eq!(recognized("/status", ""), at(web(Some("a4"))));
+    assert!(matches!(
+        recognized("/goal", "pause"),
+        Item::Goal {
+            op: HumanGoal::Pause,
+            ..
+        }
+    ));
+    assert!(matches!(recognized("/fork", "x"), Item::Tell(reply, text)
+        if reply == web(Some("a4")) && text.starts_with("The command /fork x is not available")));
+    let control = json!({"command": "/status", "args": ""});
+    assert_eq!(
+        item(
+            &c,
+            &entry(
+                EntryPoint::Telegram,
+                IngressKind::Control,
+                recognized_update("/status", control)
+            )
+        ),
+        at(home(&c, Some(41)))
+    );
+    for text in ["/status", " /Status "] {
+        assert_eq!(app(IngressKind::Human, typed(text)), at(web(Some("a1"))));
+        assert_eq!(routed(text), at(web(Some("a2"))), "{text}");
+    }
+    let paired = Some(crate::human(&c));
+    assert_eq!(
+        routed("/goal pause"),
+        Item::Goal {
+            author: paired,
+            op: HumanGoal::Pause,
+            reply: web(Some("a2")),
+        }
+    );
+    assert!(matches!(routed("/renew stuck"), Item::Renew { reason, .. } if reason == "stuck"));
+    // Words about a command are words.
+    for text in ["what does /status say?", "/status of the build?", "status"] {
+        assert!(matches!(routed(text), Item::Original(_)), "{text}");
+        assert!(
+            matches!(app(IngressKind::Human, typed(text)), Item::Original(_)),
+            "{text}"
+        );
+    }
+    // No other entry point speaks for the human.
+    let e = entry(
+        EntryPoint::Mailbox,
+        IngressKind::Control,
+        json!({"op": "goal", "args": "clear"}),
+    );
+    assert!(matches!(item(&c, &e), Item::Refused(_)));
+}
+
+/// #1922 review, 4: what a person typed is echoed shortened, and a request's
+/// post counts Telegram's units, so either fits one message.
+#[test]
+fn an_echoed_text_fits_a_message() {
+    let units = |text: &str| text.encode_utf16().count();
+    assert_eq!(asked("/fork", ""), "The command /fork");
+    let long = unavailable_text(&asked("/fork", &"🐆 ñ ".repeat(8_000)));
+    assert!(units(&long) < 500 && long.contains('…'), "{long}");
 }

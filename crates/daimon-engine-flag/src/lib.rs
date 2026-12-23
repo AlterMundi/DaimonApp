@@ -29,6 +29,7 @@
 
 pub mod acceptance;
 mod bot;
+mod commands;
 mod gateway;
 mod handover;
 mod intent;
@@ -45,6 +46,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use bot::BotBudget;
+pub use commands::{COMMAND_WAIT_MS, ClosedCommand, CommandAdmission};
 pub use gateway::{
     GatewayDelivery, GatewayFile, JournalOutcome, gateway_files, read_gateway_file,
     stage_gateway_file,

@@ -1460,13 +1460,13 @@ async fn a_web_stop_is_a_control_and_a_selection_is_not_the_entry_turn() {
     let (app, _db, _dir, driver) = general_on(Engine::New);
     let submit = |text: &str, reply: Value| {
         let id = uuid::Uuid::now_v7().to_string();
-        let mut request = json!({"binding": "b", "id": id, "text": text});
+        let mut request = json!({"binding": page_binding(&app), "id": id, "text": text});
         if !reply.is_null() {
             request["reply"] = reply;
         }
         format!("submit {request}")
     };
-    for stop in ["/interrupt", "/stop"] {
+    for stop in ["/interrupt", "/STOP"] {
         let answer = conversation_inputs::command_input(&app, 100, &submit(stop, Value::Null))
             .await
             .unwrap();
@@ -1519,9 +1519,17 @@ fn general_with_bee(b: Engine) -> (App, NamedTempFile, TempDir, FlagStore) {
     (app, db, dir, driver)
 }
 
-fn web_submit(text: &str, reply: Value) -> String {
+fn page_binding(app: &App) -> Value {
+    app.shared
+        .store
+        .conversation_request_binding(100, A)
+        .unwrap()["binding"]
+        .clone()
+}
+
+fn web_submit(app: &App, text: &str, reply: Value) -> String {
     let id = uuid::Uuid::now_v7().to_string();
-    let mut request = json!({"binding": "b", "id": id, "text": text});
+    let mut request = json!({"binding": page_binding(app), "id": id, "text": text});
     if !reply.is_null() {
         request["reply"] = reply;
     }
@@ -1546,13 +1554,14 @@ async fn a_web_stop_with_a_new_core_session_selected_is_that_sessions_stop() {
         .find(|v| v["audio_key"] == "100:8")
         .unwrap_or_else(|| panic!("{destinations}"))["destination"]
         .clone();
-    let answer = conversation_inputs::command_input(&app, 100, &web_submit("/interrupt", selected))
-        .await
-        .unwrap();
+    let answer =
+        conversation_inputs::command_input(&app, 100, &web_submit(&app, "/interrupt", selected))
+            .await
+            .unwrap();
     assert_eq!(answer["phase"], "journaled", "{answer}");
     // An explicit selector is a selection too.
     let answer =
-        conversation_inputs::command_input(&app, 100, &web_submit("#Bee /stop", Value::Null))
+        conversation_inputs::command_input(&app, 100, &web_submit(&app, "#Bee /Stop", Value::Null))
             .await
             .unwrap();
     assert_eq!(answer["phase"], "journaled", "{answer}");
@@ -1578,9 +1587,10 @@ async fn a_web_stop_with_a_new_core_session_selected_is_that_sessions_stop() {
 async fn the_app_resumes_a_new_core_general_it_stopped() {
     let (app, _db, _dir, driver) = general_with_bee(Engine::Old);
     for text in ["/stop", "/resume", "siguiente"] {
-        let answer = conversation_inputs::command_input(&app, 100, &web_submit(text, Value::Null))
-            .await
-            .unwrap();
+        let answer =
+            conversation_inputs::command_input(&app, 100, &web_submit(&app, text, Value::Null))
+                .await
+                .unwrap();
         assert_eq!(answer["phase"], "journaled", "{text}: {answer}");
     }
     let journal = driver.journal(&key(A)).unwrap();
@@ -1605,6 +1615,39 @@ async fn the_app_resumes_a_new_core_general_it_stopped() {
             (IngressKind::Human, "siguiente".to_owned()),
         ]
     );
+}
+
+/// Review of 0f794d9b, 1: a control is the same control in any spelling, for
+/// the general and for the Topic it selects, and never another command.
+#[tokio::test]
+async fn a_control_is_a_control_in_any_spelling() {
+    let (app, _db, _dir, mut driver) = general_with_bee(Engine::New);
+    entry_starts(&mut driver, A);
+    entry_starts(&mut driver, B);
+    let spellings = [
+        ("/RESUME", "resume"),
+        (" /Resume@some_bot ", "resume"),
+        ("/STOP", "stop"),
+        ("/Interrupt", "stop"),
+    ];
+    for (text, _) in spellings {
+        for text in [text.to_owned(), format!("#Bee {text}")] {
+            let answer = conversation_inputs::command_input(
+                &app,
+                100,
+                &web_submit(&app, &text, Value::Null),
+            )
+            .await
+            .unwrap();
+            assert_eq!(answer["phase"], "journaled", "{text}: {answer}");
+        }
+    }
+    for k in [A, B] {
+        assert!(driver.commands(&key(k)).unwrap().is_empty());
+        let journal = driver.journal(&key(k)).unwrap();
+        let ops: Vec<_> = journal.iter().map(|i| i.payload["op"].as_str()).collect();
+        assert_eq!(ops, spellings.map(|(_, op)| Some(op)));
+    }
 }
 
 /// SabioAstra r4 #1797-6: a fresh topic the new core owns from creation never
@@ -1657,7 +1700,8 @@ async fn an_app_file_reaches_a_new_core_general_as_its_bytes() {
     .remove(0);
     for text in ["Leé esto", ""] {
         let id = uuid::Uuid::now_v7().to_string();
-        let request = json!({"binding": "b", "id": id, "text": text, "files": [file]});
+        let request =
+            json!({"binding": page_binding(&app), "id": id, "text": text, "files": [file]});
         let answer = conversation_inputs::command_input(&app, 100, &format!("submit {request}"))
             .await
             .unwrap();
@@ -1686,15 +1730,17 @@ async fn an_app_file_reaches_a_new_core_general_as_its_bytes() {
 #[tokio::test]
 async fn a_control_with_a_selection_that_names_nothing_changes_nothing() {
     let (app, _db, _dir, driver) = general_with_bee(Engine::New);
-    let answer = conversation_inputs::command_input(&app, 100, &web_submit("/stop", Value::Null))
-        .await
-        .unwrap();
+    let answer =
+        conversation_inputs::command_input(&app, 100, &web_submit(&app, "/stop", Value::Null))
+            .await
+            .unwrap();
     assert_eq!(answer["phase"], "journaled");
     for text in ["#BeeTypo /resume", "#BeeTypo /stop"] {
-        let refused = conversation_inputs::command_input(&app, 100, &web_submit(text, Value::Null))
-            .await
-            .unwrap_err()
-            .to_string();
+        let refused =
+            conversation_inputs::command_input(&app, 100, &web_submit(&app, text, Value::Null))
+                .await
+                .unwrap_err()
+                .to_string();
         assert!(
             refused.contains("#BeeTypo") && refused.contains("nothing was stopped or resumed"),
             "{refused}"
@@ -1726,12 +1772,12 @@ async fn a_typo_selector_with_a_kept_selection_changes_nothing() {
         .unwrap_or_else(|| panic!("{destinations}"))["destination"]
         .clone();
     let answer =
-        conversation_inputs::command_input(&app, 100, &web_submit("#Bee /stop", bee.clone()))
+        conversation_inputs::command_input(&app, 100, &web_submit(&app, "#Bee /stop", bee.clone()))
             .await
             .unwrap();
     assert_eq!(answer["phase"], "journaled", "{answer}");
     let refused =
-        conversation_inputs::command_input(&app, 100, &web_submit("#BeeTypo /resume", bee))
+        conversation_inputs::command_input(&app, 100, &web_submit(&app, "#BeeTypo /resume", bee))
             .await
             .unwrap_err()
             .to_string();
@@ -1805,7 +1851,8 @@ async fn every_target_indication_of_a_control_is_valid_and_agrees() {
             };
             let text = format!("{typed}{op}");
             let answer =
-                conversation_inputs::command_input(&app, 100, &web_submit(&text, reply)).await;
+                conversation_inputs::command_input(&app, 100, &web_submit(&app, &text, reply))
+                    .await;
             let journals: Vec<_> = [A, B, C]
                 .iter()
                 .map(|k| (*k, driver.journal(&key(*k)).unwrap().len()))
@@ -1966,6 +2013,306 @@ const C: SessionKey = SessionKey {
     chat_id: 100,
     thread_id: 9,
 };
+
+/// Everything of the app that waits, or waited, for the conversation's entry.
+fn given(driver: &FlagStore, k: SessionKey) -> Vec<daimon_engine_flag::JournalEntry> {
+    let mut given = driver.journal(&key(k)).unwrap();
+    given.extend(driver.commands(&key(k)).unwrap());
+    given
+}
+
+/// The conversation moved to `to`: a whole handover, released.
+fn handed(driver: &mut FlagStore, k: SessionKey, to: Engine) {
+    let h = driver.begin(&key(k), to, now(), 60_000).unwrap();
+    for step in 1..=6 {
+        advance(driver, &h.id, step);
+    }
+    driver.flip(&h.id, now).unwrap();
+    driver.release(&h.id, now()).unwrap();
+}
+
+/// An entry of this release starts serving the conversation.
+fn entry_starts(driver: &mut FlagStore, k: SessionKey) {
+    driver.register_entry(&key(k), "Bee", now()).unwrap();
+}
+
+async fn submitted(app: &App, id: &str, binding: &Value, text: &str) -> Result<Value> {
+    let request = json!({"binding": binding, "id": id, "text": text});
+    conversation_inputs::command_input(app, 100, &format!("submit {request}")).await
+}
+
+/// What the app's general conversation shows, newest last.
+fn shown(app: &App) -> Vec<String> {
+    app.shared
+        .store
+        .interaction_presentation_page_publications(100, A, 0, 0, None, None, None, None, false)
+        .unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "integrator_answer")
+        .map(|i| i["preview"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// #1922 review, 1: a renamed topic is selected by its name of now. Its
+/// former name, a name nobody has and one two topics have select nothing: the
+/// person is told, no conversation changes and no model reads the command.
+#[tokio::test]
+async fn a_command_goes_to_the_name_the_topic_has_now_or_nowhere() {
+    let (mut app, _db, _dir, mut driver) = general_with_bee(Engine::New);
+    entry_starts(&mut driver, A);
+    entry_starts(&mut driver, B);
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": A.thread_id,
+            "targets": [{"name": "Bee", "topic_id": B.thread_id}, {"name": "Cee", "topic_id": C.thread_id}]}))
+        .unwrap(),
+    );
+    let store = &app.shared.store;
+    store
+        .ensure_session(C, 100, &app.shared.session_defaults)
+        .unwrap();
+    store.set_explicit_session_title(B, "Refactor").unwrap();
+    let ask = |text: &'static str| {
+        let app = &app;
+        async move {
+            let id = uuid::Uuid::now_v7().to_string();
+            submitted(app, &id, &page_binding(app), text).await
+        }
+    };
+    let status = ask("#Refactor /status").await.unwrap();
+    assert_eq!(status["phase"], "journaled", "{status}");
+    let of_bee = given(&driver, B);
+    assert_eq!(of_bee.len(), 1, "{of_bee:?}");
+    assert_eq!(of_bee[0].payload["command"], "/status");
+    assert!(given(&driver, A).is_empty(), "the general's model reads it");
+    for text in [
+        "#Bee /goal clear",
+        "#Bee /status",
+        "#Bee /stop",
+        "#Bee /resume",
+        "#Nobody /status",
+        "#Nobody /goal clear",
+    ] {
+        let name = text.split(' ').next().unwrap();
+        let refused = ask(text).await.expect_err(text).to_string();
+        assert!(
+            refused.contains(name) && refused.contains("nothing was"),
+            "{text}: {refused}"
+        );
+    }
+    // Two topics with the same name of now.
+    store.set_explicit_session_title(C, "Refactor").unwrap();
+    for text in ["#Refactor /goal clear", "#Refactor /stop"] {
+        let refused = ask(text).await.expect_err(text).to_string();
+        assert!(refused.contains("nothing was"), "{text}: {refused}");
+    }
+    assert_eq!(given(&driver, B).len(), 1);
+    assert!(given(&driver, A).is_empty() && given(&driver, C).is_empty());
+}
+
+/// #1922 review, 1: a topic that belongs to someone else is not selected.
+#[tokio::test]
+async fn a_command_never_reaches_another_persons_topic() {
+    let (app, db, _dir, mut driver) = general_with_bee(Engine::New);
+    entry_starts(&mut driver, B);
+    let other = rusqlite::Connection::open(db.path()).unwrap();
+    other
+        .execute_batch(
+            "INSERT INTO users(tg_user_id, role, allowed, created_at, updated_at) VALUES(101, 'user', 1, '', '');
+             UPDATE sessions SET creator_user_id = 101 WHERE chat_id = 100 AND thread_id = 8;",
+        )
+        .unwrap();
+    for text in ["#Bee /goal clear", "#Bee /stop"] {
+        let id = uuid::Uuid::now_v7().to_string();
+        let refused = submitted(&app, &id, &page_binding(&app), text).await;
+        assert!(refused.is_err(), "{text}: {refused:?}");
+    }
+    assert!(given(&driver, B).is_empty() && given(&driver, A).is_empty());
+}
+
+/// #1922 review, 2: nothing the app sends from a page that shows another
+/// entry generation is journaled, so nothing takes effect before the page
+/// refuses its receipt.
+#[tokio::test]
+async fn a_page_of_another_generation_changes_nothing() {
+    let (app, _db, _dir, mut driver) = general_with_bee(Engine::New);
+    entry_starts(&mut driver, A);
+    entry_starts(&mut driver, B);
+    let stale = page_binding(&app);
+    app.shared
+        .store
+        .set_session_codex_thread(A, "native-entry-2")
+        .unwrap();
+    assert_ne!(stale, page_binding(&app));
+    for text in [
+        "#Bee /goal clear",
+        "#Bee /status",
+        "#Bee /stop",
+        "#Bee /resume",
+        "/stop",
+        "/resume",
+        "/status",
+        "/goal clear",
+        "hello",
+    ] {
+        let id = uuid::Uuid::now_v7().to_string();
+        let refused = submitted(&app, &id, &stale, text).await;
+        let refused = refused.expect_err(text).to_string();
+        assert!(refused.contains("nothing was changed"), "{text}: {refused}");
+    }
+    assert!(given(&driver, A).is_empty(), "{:?}", given(&driver, A));
+    assert!(given(&driver, B).is_empty(), "{:?}", given(&driver, B));
+}
+
+/// #1922 review, 2: a submission sent again under its id stays where it went
+/// first, once, whatever its name selects by then and whatever the page's
+/// generation is; its receipt is the page's that sent it. The same id with
+/// another text is refused.
+#[tokio::test]
+async fn a_submission_sent_again_keeps_its_first_conversation() {
+    for text in ["#Bee /goal clear", "#Bee /stop", "#Bee /resume"] {
+        let (mut app, _db, dir, mut driver) = general_with_bee(Engine::New);
+        entry_starts(&mut driver, B);
+        driver.assign(&key(C), Engine::New, now()).unwrap();
+        entry_starts(&mut driver, C);
+        Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+            serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": A.thread_id,
+                "targets": [{"name": "Bee", "topic_id": B.thread_id}, {"name": "Cee", "topic_id": C.thread_id}]}))
+            .unwrap(),
+        );
+        let store = &app.shared.store;
+        store
+            .ensure_session(C, 100, &app.shared.session_defaults)
+            .unwrap();
+        let (id, page) = (uuid::Uuid::now_v7().to_string(), page_binding(&app));
+        let first = submitted(&app, &id, &page, text).await.unwrap();
+        assert_eq!(first["phase"], "journaled", "{text}: {first}");
+        // The topics swap names, the page's generation passes and the
+        // Gateway starts again.
+        store.set_explicit_session_title(B, "Old").unwrap();
+        store.set_explicit_session_title(C, "Bee").unwrap();
+        store.set_session_codex_thread(A, "native-entry-2").unwrap();
+        Arc::get_mut(&mut app.shared).unwrap().engine_flag =
+            EngineFlag::open(Some(&EngineFlagConfig {
+                store: dir.path().join("flag.sqlite"),
+                topics: vec!["*".into()],
+                cross_engine: false,
+                doors: Default::default(),
+            }))
+            .unwrap();
+        let again = submitted(&app, &id, &page, text).await.unwrap();
+        assert_eq!(again["phase"], "journaled", "{text}: {again}");
+        assert_eq!(again["binding"], page, "{text}: {again}");
+        assert_eq!(given(&driver, B).len(), 1, "{text}");
+        assert!(given(&driver, C).is_empty(), "{text} went elsewhere");
+        let other = submitted(&app, &id, &page, "#Bee /goal pause").await;
+        assert!(other.is_err(), "{text}: {other:?}");
+        assert_eq!(given(&driver, B).len(), 1, "{text}");
+        assert!(given(&driver, C).is_empty(), "{text}");
+    }
+}
+
+/// #1922 review, 3: a command for an entry that did not say it takes them is
+/// answered in the app, and nothing waits for that entry.
+#[tokio::test]
+async fn a_command_never_waits_for_an_entry_that_does_not_take_it() {
+    let (app, _db, _dir, mut driver) = general_with_bee(Engine::New);
+    for k in [A, B] {
+        driver.register_conversation(&key(k), "Bee", now()).unwrap();
+    }
+    for text in ["#Bee /status", "#Bee /goal clear", "/status"] {
+        let id = uuid::Uuid::now_v7().to_string();
+        let refused = submitted(&app, &id, &page_binding(&app), text).await;
+        let refused = refused.expect_err(text).to_string();
+        assert!(refused.contains("not available"), "{text}: {refused}");
+    }
+    assert!(given(&driver, A).is_empty() && given(&driver, B).is_empty());
+    // The general's /goal goes on as its text, which every entry reads.
+    let id = uuid::Uuid::now_v7().to_string();
+    let goal = submitted(&app, &id, &page_binding(&app), "/goal clear").await;
+    assert_eq!(goal.unwrap()["phase"], "journaled");
+    assert_eq!(driver.journal(&key(A)).unwrap().len(), 1);
+}
+
+/// #1922 review, 3: a command already waiting when an earlier entry takes the
+/// conversation over, or when it goes back to the old engine, is answered in
+/// the app, once; no engine applies it, then or later.
+#[tokio::test]
+async fn a_waiting_command_nobody_takes_is_answered_in_the_app() {
+    // "returned": the Gateway looks only after the conversation went to the
+    // old engine and came back.
+    for back in ["entry", "engine", "returned"] {
+        let (app, _db, _dir, mut driver) = general_with_bee(Engine::New);
+        entry_starts(&mut driver, B);
+        let id = uuid::Uuid::now_v7().to_string();
+        let page = page_binding(&app);
+        let sent = submitted(&app, &id, &page, "#Bee /goal clear").await;
+        assert_eq!(sent.unwrap()["phase"], "journaled");
+        // Its entry is only slow: it still waits for it.
+        Box::pin(super::telegram_ingress::engine_flag_pass(&app)).await;
+        assert!(shown(&app).is_empty(), "{back}: {:?}", shown(&app));
+        if back == "entry" {
+            let at = now() + 1;
+            driver.register_conversation(&key(B), "Bee", at).unwrap();
+            // The earlier entry reads its journal: nothing of it is there.
+            assert!(driver.journal(&key(B)).unwrap().is_empty());
+        } else {
+            handed(&mut driver, B, Engine::Old);
+        }
+        if back == "returned" {
+            handed(&mut driver, B, Engine::New);
+            entry_starts(&mut driver, B);
+        }
+        for _ in 0..2 {
+            Box::pin(super::telegram_ingress::engine_flag_pass(&app)).await;
+        }
+        let told = shown(&app);
+        assert_eq!(told.len(), 1, "{back}: {told:?}");
+        assert!(
+            told[0].contains("/goal was not applied") && told[0].contains("Nothing was changed"),
+            "{back}: {told:?}"
+        );
+        // This release's entry comes back: it does not find it.
+        if back == "engine" {
+            handed(&mut driver, B, Engine::New);
+        }
+        entry_starts(&mut driver, B);
+        let late = driver
+            .claim_conversation(Engine::New, &key(B), now(), 50)
+            .unwrap();
+        assert!(late.is_empty(), "{back}: {late:?}");
+        // Compacted, and the same id sent again from the page of now: it is
+        // that command, already answered, and never clears a later goal
+        // (review of 3c7895f4, 2).
+        assert_eq!(driver.compact(now() + 10_000, 1).unwrap(), 1, "{back}");
+        let again = submitted(&app, &id, &page_binding(&app), "#Bee /goal clear").await;
+        assert_eq!(again.unwrap()["phase"], "journaled", "{back}");
+        Box::pin(super::telegram_ingress::engine_flag_pass(&app)).await;
+        let late = driver
+            .claim_conversation(Engine::New, &key(B), now(), 50)
+            .unwrap();
+        assert!(late.is_empty(), "{back}: {late:?}");
+        assert_eq!(given(&driver, B).len(), 1, "{back}");
+        assert_eq!(shown(&app).len(), 1, "{back}");
+    }
+}
+
+/// #1922 review, 3, the same cause in the controls that travel in the
+/// journal: a Resume of the app the old engine takes back is not confirmed in
+/// silence.
+#[tokio::test]
+async fn an_app_resume_the_old_engine_takes_back_is_answered() {
+    let (app, _db, _dir, mut driver) = general_with_bee(Engine::New);
+    let id = uuid::Uuid::now_v7().to_string();
+    let sent = submitted(&app, &id, &page_binding(&app), "#Bee /resume").await;
+    assert_eq!(sent.unwrap()["phase"], "journaled");
+    handed(&mut driver, B, Engine::Old);
+    Box::pin(super::telegram_ingress::engine_flag_pass(&app)).await;
+    let told = shown(&app);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("resume was not applied"), "{told:?}");
+}
 
 fn from_sender(k: SessionKey, update: i64, sender: i64, bot: bool) -> crate::telegram::Update {
     let mut value = tg_update(k, update, "hello");
