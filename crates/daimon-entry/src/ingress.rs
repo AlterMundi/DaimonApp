@@ -391,13 +391,19 @@ fn apply(
                 }
                 _ => asked_in_app(config, e),
             };
-            call(handle, move |core, now| {
-                core.apply_once(now, &key, |core, now| match op.as_str() {
-                    "stop" => stop_and_tell(core, now, &conv, &author, asked),
-                    op => control(core, now, &conv, op, &author),
+            let (stop, told, to) = (op == "stop", format!("{key}:told"), conv.clone());
+            let done = call(handle, move |core, now| {
+                let already = core.stop_confirmed(&conv);
+                core.apply_once(now, &key, |core, now| {
+                    control(core, now, &conv, &op, &author).map(|()| already)
                 })
-                .map(|_| ())
-            })
+            });
+            match (done, asked) {
+                (Some(Ok(already)), Some(reply)) if stop => {
+                    tell_stop(handle, &told, &to, already == Some(true), &reply)
+                }
+                (done, _) => done.map(|done| done.map(|_| ())),
+            }
         }
         Item::Interrupt(at) => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| {
@@ -433,40 +439,64 @@ fn apply(
     settled(e.seq, result)
 }
 
-/// The conversation's Stop, answered to whoever asked it (`asked`). The core
-/// tells it at the conversation's home, the surface of its latest message;
-/// one asked elsewhere, before any message, or again once confirmed, which
-/// the core does not tell, is answered here in the same words.
-pub(crate) fn stop_and_tell(
-    core: &mut daimon_core::Core,
-    now: daimon_core::ids::Timestamp,
-    conv: &ConversationId,
-    author: &Author,
-    asked: Option<ReturnAddress>,
-) -> Result<(), CoreError> {
-    let already = core.stopped(conv)
-        && core
-            .observe()
-            .conversations
-            .iter()
-            .any(|c| c.id == *conv && c.stop_state.as_deref() == Some("stopped"));
-    control(core, now, conv, "stop", author)?;
-    let Some(reply) = asked else {
-        return Ok(());
-    };
-    let text = if already {
-        "Already stopped. Nothing runs in this conversation until you resume it."
-    } else if core
-        .home_address(conv)
+/// Whether the conversation's own notices, which the core sends to the
+/// surface of its latest message, reach this address.
+fn told_at_home(core: &daimon_core::Core, conv: &ConversationId, reply: &ReturnAddress) -> bool {
+    core.home_address(conv)
         .is_some_and(|h| (h.surface, &h.conversation) == (reply.surface, &reply.conversation))
-    {
-        return Ok(());
-    } else if core.stopping(conv) {
-        "Stopping: the current turn has been asked to stop."
+}
+
+/// What whoever asked a Stop is told at `reply`, beside what the core tells at
+/// the conversation's home. `Ok(None)`: nothing, the core tells it there.
+/// `Err`: it is not confirmed; what to say if it is not soon.
+pub(crate) fn stop_answer(
+    core: &daimon_core::Core,
+    conv: &ConversationId,
+    already: bool,
+    reply: &ReturnAddress,
+) -> Result<Option<String>, &'static str> {
+    if already {
+        // "Stopped. …" as "Already stopped. …".
+        let words = core.stopped_words(conv);
+        let rest = words.strip_prefix('S').unwrap_or(&words);
+        Ok(Some(format!("Already s{rest}")))
+    } else if told_at_home(core, conv, reply) {
+        Ok(None)
+    } else if core.stop_confirmed(conv) {
+        Ok(Some(core.stopped_words(conv)))
     } else {
-        "Stopped. Nothing more runs in this conversation until you resume it."
-    };
-    core.notify(now, reply, text.into()).map(|_id| ())
+        Err("Stopping: what runs here has been asked to stop. /status says when it has.")
+    }
+}
+
+/// Answers a Stop just applied, once (`key`): a harness at rest confirms it
+/// at once, so it is waited for up to a second before "Stopping" is said.
+fn tell_stop(
+    handle: &HostHandle,
+    key: &str,
+    conv: &ConversationId,
+    already: bool,
+    reply: &ReturnAddress,
+) -> Option<Result<(), CoreError>> {
+    let mut tries = 10;
+    loop {
+        tries -= 1;
+        let (key, conv, reply) = (key.to_owned(), conv.clone(), reply.clone());
+        let told = call(handle, move |core, now| {
+            let text = match stop_answer(core, &conv, already, &reply) {
+                Err(_) if tries > 0 => return Ok(false),
+                Err(stopping) => Some(stopping.to_owned()),
+                Ok(text) => text,
+            };
+            let Some(text) = text else { return Ok(true) };
+            core.apply_once(now, &key, |core, now| core.notify(now, reply, text))
+                .map(|_| true)
+        })?;
+        match told {
+            Ok(false) => std::thread::sleep(Duration::from_millis(100)),
+            told => return Some(told.map(|_| ())),
+        }
+    }
 }
 
 /// Where the app asked for this item, when it is one of the app's.
@@ -835,8 +865,9 @@ pub(crate) fn apply_goal(
     core.notify(now, reply, text).map(|_id| ())
 }
 
-/// The conversation's Resume, always answered once, at `reply`: resumed, not
-/// stopped at all, or still stopping. Of its goal it says that the one the
+/// The conversation's Resume ([`daimon_core::Core::resume_or_tell`]), always
+/// answered once where it was asked (`reply`): resumed, not stopped at all,
+/// kept until what was stopped has ended, or refused until then. Of its goal it says that the one the
 /// Stop paused goes on with it (the core), or that one paused apart from the
 /// Stop stays paused, naming `/goal resume`.
 pub(crate) fn resume_and_tell_goal(
@@ -851,14 +882,28 @@ pub(crate) fn resume_and_tell_goal(
         .goal(conv)
         .is_some_and(|g| g.status == GoalStatus::Paused);
     let was_stopped = core.stopped(conv);
-    match core.resume_as(now, conv, author.clone()) {
-        Ok(()) => {}
-        Err(CoreError::StillStopping(_, why)) => {
-            let text =
-                format!("Not resumed: {why}. I tell you when it has stopped; resume it then.");
-            return core.notify(now, reply, text).map(|_id| ());
-        }
+    let asked_before = core.resume_kept(conv);
+    match core.resume_or_tell(now, conv, author.clone()) {
+        // Without a home the core could not tell it: told below.
+        Ok(()) | Err(CoreError::StillStopping(..)) => {}
         Err(err) => return Err(err),
+    }
+    if core.stopped(conv) {
+        // It waits for what was stopped, kept by the core or refused. The
+        // core tells it at the conversation's home, but for one it now keeps.
+        let kept = core.resume_kept(conv);
+        if (asked_before || !kept) && told_at_home(core, conv, &reply) {
+            return Ok(());
+        }
+        let why = core.waits_for(conv);
+        let text = if kept {
+            format!("Not resumed yet: {why}. I resume it once it has stopped.")
+        } else {
+            format!(
+                "Not resumed: {why}. Send /resume again once it has stopped: /status says when."
+            )
+        };
+        return core.notify(now, reply, text).map(|_id| ());
     }
     let goal = core.goal(conv).map(|g| (g.status, g.revision));
     let text = match goal {

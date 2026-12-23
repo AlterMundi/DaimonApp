@@ -77,11 +77,13 @@ impl Core {
         found.is_some_and(|c| c.stop.is_some())
     }
 
-    /// Whether a stopped conversation may still run something: until it may
-    /// not, a person is told "Stopping", never "Stopped".
+    /// Whether its Stop is confirmed: until then a person is told
+    /// "Stopping", never "Stopped".
     #[must_use]
-    pub fn stopping(&self, conversation: &ConversationId) -> bool {
-        self.stopped(conversation) && self.may_run(conversation)
+    pub fn stop_confirmed(&self, conversation: &ConversationId) -> bool {
+        let stop = self.state.conversations.get(conversation);
+        let stop = stop.and_then(|c| c.stop.as_ref());
+        stop.is_some_and(|s| s.confirmed_at.is_some())
     }
 
     /// The digests of the files that originals not settled yet still carry,

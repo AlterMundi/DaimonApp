@@ -1105,6 +1105,33 @@ def app_status(x):
                       'cleared': 1, 'notices': 1}, counts
     report('A3 a result not confirmed in time is told as such, and follows', counts)
 
+    # A4. A Stop that takes long to confirm, and a /resume meanwhile, from the
+    # app and from Telegram: each reads what really happens where it asked.
+    x.kill()
+    x.config['core']['interrupt_grace_ms'] = 15000
+    (x.root / 'entry.json').write_text(json.dumps(x.config))
+    x.start()
+    app.send('/resume', app.topic(x.rewrite))
+    wait('it is resumed', lambda: told('Resumed.'), 60)
+    x.say('[fixture:slow=30000,slow_interrupt=6000] work')
+    wait('it works', lambda: any(t['state'] == 'running' for t in x.observe()['turns']), 60)
+    before = {t: len(x.posts(t)) for t in ('Stopped. Nothing', 'Not resumed: the current turn')}
+    app.send('/STOP', app.topic(x.rewrite))
+    wait('the app reads that it is stopping', lambda: told('Stopping: what runs here'), 60)
+    early = len(told('Stopped. Nothing'))
+    app.send('/RESUME', app.topic(x.rewrite))
+    wait('the app reads that it is not resumed', lambda: told('Not resumed: the current turn'), 60)
+    x.say('/resume')
+    wait('and so does Telegram', lambda: len(x.posts('Not resumed: the current turn')) == before['Not resumed: the current turn'] + 2, 60)
+    held = any(c['stop_state'] == 'stopping' for c in x.observe()['conversations'] if c['id'] == x.rewrite)
+    wait('"Stopped" follows on Telegram', lambda: len(x.posts('Stopped. Nothing')) == before['Stopped. Nothing'] + 1, 60)
+    app.send('/resume', app.topic(x.rewrite))
+    wait('then it is resumed', lambda: len(told('Resumed.')) == 2, 60)
+    counts = {'stopped_too_early': early, 'still_stopping_meanwhile': held, 'stopping': len(told('Stopping: ')),
+              'not_resumed': len(told('Not resumed'))}
+    assert counts == {'stopped_too_early': 0, 'still_stopping_meanwhile': True, 'stopping': 1, 'not_resumed': 1}, counts
+    report('A4 a /resume while a Stop is being confirmed is told where it was asked', counts)
+
 
 def app_commands_hold(x):
     """B. The cases of the review of #1922, on what the person sees."""
@@ -1196,7 +1223,7 @@ def app_commands_hold(x):
     x.bot.files['b5'] = b'sound'
     x.j.admit('', topic=8, message_fields={'voice': {'file_id': 'b5', 'file_size': 5, 'duration': 1}})
     waiting = "SELECT 1 FROM journal WHERE conversation = ? AND applied = 0"
-    wait('the audio is reserved', lambda: queue(waiting + " AND taken_by = 'new'", x.rewrite))
+    wait('the audio is reserved', lambda: queue(waiting + " AND taken_by = 'new' AND kind = 'human'", x.rewrite))
     app.send('#Renamed /goal clear')
     app.send('#Renamed /status')
     wait('both are reserved', lambda: len(queue("SELECT 1 FROM commands WHERE taken_by = 'new' AND applied = 0")) == 2)
@@ -1269,7 +1296,7 @@ def every_command_answers(x):
     asked += [('goal waiting', '/GOAL RESUME', 'Goal resumed')]
     asked += [('goal working', t, a) for t, a in [
         ('/goal edit [fixture:slow=15000] keep that', 'Goal set'), ('/GOAL RESUME', 'Nothing was paused'),
-        ('/status', 'State: working on its goal'), ('/renew', 'Not renewed: a turn is running'), ('/resume', nothing), ('/STOP', 'Stopping: the current turn')]]
+        ('/status', 'State: working on its goal'), ('/renew', 'Not renewed: a turn is running'), ('/resume', nothing), ('/STOP', 'Stopp')]]
     asked += [('goal paused by the Stop', t, a) for t, a in [('/goal', 'Goal: paused'), ('/status', 'Status of')]]
 
     def answers(ident):
