@@ -63,6 +63,12 @@ class Report(unittest.TestCase):
         self.db.commit()
         return report.make('100:8', self.entry, self.store, self.wanted, self.record, words, now=5, **more)
 
+    def test_a_topic_has_one_spelling(self):
+        for key in ('+100:8', '0100:8', '100:08', ' 100:8', '#100:8'):
+            self.entry['conversation']['id'] = key
+            with self.assertRaisesRegex(ValueError, 'not how a topic is written'):
+                report.make(key, self.entry, self.store, self.wanted, self.record, (), now=5)
+
     def test_every_use_the_catalog_names_is_measured(self):
         terms = {p for r in self.wanted['rows'] for u in r['used'] for p in u.split('+')}
         self.assertEqual([t for t in terms if not report.measurable(t)], [])

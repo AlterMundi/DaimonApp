@@ -222,6 +222,8 @@ def words(given, db, human, chat):
 def make(key, entry, store, wanted, record, given=(), now=None, replaces=None):
     if entry['conversation']['id'] != key:
         raise ValueError(f'the entry configuration serves {entry["conversation"]["id"]}, not {key}')
+    if not re.fullmatch(r'-?[1-9][0-9]*:(0|[1-9][0-9]*)', key):
+        raise ValueError(f'{key} is not how a topic is written: CHAT:THREAD, no sign but a minus, no leading zero')
     if not re.fullmatch(r'[0-9a-f]{40}', wanted['commit']):
         raise ValueError(f'this binary is of {wanted["commit"]}, no commit: build the release from a clean checkout')
     if record['commit'] != wanted['commit'] or record['catalogue_sha256'] != wanted['catalogue_sha256']:

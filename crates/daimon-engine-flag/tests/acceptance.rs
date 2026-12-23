@@ -383,3 +383,70 @@ fn a_word_serves_the_same_move_again_and_no_attempt_uses_it() {
         Some(&second),
     ));
 }
+
+/// Another spelling of a topic's key is no other topic: none of the three
+/// commands moves one, with a word or without, and its way back stays open.
+#[test]
+fn a_topic_moves_under_one_spelling_of_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = FlagStore::open(&dir.path().join("flag.sqlite")).unwrap();
+    let first = letting_go(&[("tg-poll-ingress", "telegram:1")]);
+    let fresh = letting_go(&[("tg-poll-ingress", "telegram:2")]);
+    // Kept by an older release, which let it begin: it does not flip.
+    let old = ready(&mut s, "100:20", Engine::New, Some(&fresh));
+    let db = rusqlite::Connection::open(dir.path().join("flag.sqlite")).unwrap();
+    for table in ["handovers", "history"] {
+        db.execute_batch(&format!("UPDATE {table} SET conversation = '+100:20'"))
+            .unwrap();
+    }
+    assert!(s.unaccepted(&old, 8).unwrap().is_some());
+    assert!(matches!(s.flip(&old, || 8), Err(FlagError::Unaccepted(..))));
+    s.abort(&old, "no", 8).unwrap();
+
+    s.assign_with(&ConversationKey::new(KEY), Engine::New, || 8, Some(&first))
+        .unwrap();
+    for key in [
+        "+100:9", "0100:9", "100:09", "#100:9", " 100:9", "100 :9", "x:9", "100",
+    ] {
+        let key = ConversationKey::new(key);
+        for accepted in [&first, &fresh] {
+            assert!(
+                matches!(
+                    s.assign_with(&key, Engine::New, || 9, Some(accepted)),
+                    Err(FlagError::Unaccepted(..))
+                ),
+                "{key}"
+            );
+            assert!(
+                matches!(
+                    s.begin_with(&key, Engine::New, 9, 9, Some(accepted)),
+                    Err(FlagError::Unaccepted(..))
+                ),
+                "{key}"
+            );
+        }
+    }
+    // What a history under another spelling used is used.
+    db.execute_batch("UPDATE history SET conversation = '+100:8' WHERE conversation = '100:8'")
+        .unwrap();
+    used_up(s.begin_with(
+        &ConversationKey::new("100:9"),
+        Engine::New,
+        9,
+        9,
+        Some(&first),
+    ));
+    // A conversation that is no topic, created by the new core, and one that
+    // goes back: neither is asked.
+    for (key, to) in [("beta", Engine::New), ("+100:30", Engine::Old)] {
+        s.assign(&ConversationKey::new(key), to, 9).unwrap();
+    }
+    // A supergroup's.
+    s.assign_with(
+        &ConversationKey::new("-1001:0"),
+        Engine::New,
+        || 9,
+        Some(&fresh),
+    )
+    .unwrap();
+}
