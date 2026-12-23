@@ -617,64 +617,15 @@ pub(super) async fn settle(app: &App, human: i64, args: &str) -> Result<Value> {
         );
     }
     let console: Value = serde_json::from_slice(&output.stdout)?;
-    match settle_readback(&console) {
-        SettleReadback::Record => {
-            store.record_workspace_settle(&id, key, human, session, Some(&console))?
-        }
-        SettleReadback::Withdraw => store.withdraw_workspace_settle(&id)?,
-        SettleReadback::Keep => {}
+    if console["settled"] == true && console["transcriptInWorkspace"] != false {
+        store.record_workspace_settle(&id, key, human, session, Some(&console))?;
+    } else if console["settled"] == false && console["effects"] == false {
+        // A refusal before any effect leaves abort available.
+        store.withdraw_workspace_settle(&id)?;
     }
     let (_, mut value) = store
         .workspace_migration(&id, key, human)?
         .context("Migration record unavailable")?;
     value["console"] = console;
     Ok(value)
-}
-
-#[derive(Debug, PartialEq)]
-enum SettleReadback {
-    /// Settled in the new directory: recorded.
-    Record,
-    /// Refused with no history of the session in the new directory (the
-    /// worker reads the files, not its own attempt): abort stays available.
-    Withdraw,
-    /// Anything else, including a refusal while some history is already in
-    /// the new directory (`effects` true or absent): the fence stays, abort
-    /// is refused, and rerunning the settle with the same ID completes it.
-    Keep,
-}
-
-fn settle_readback(console: &Value) -> SettleReadback {
-    if console["settled"] == true && console["transcriptInWorkspace"] != false {
-        SettleReadback::Record
-    } else if console["settled"] == false && console["effects"] == false {
-        SettleReadback::Withdraw
-    } else {
-        SettleReadback::Keep
-    }
-}
-
-#[cfg(test)]
-mod settle_readback_tests {
-    use super::*;
-
-    #[test]
-    fn only_a_refusal_with_nothing_in_the_new_directory_withdraws_the_fence() {
-        let refused = |effects: Value| {
-            settle_readback(
-                &json!({"settled": false, "reason": "console_stop_unconfirmed", "effects": effects}),
-            )
-        };
-        assert_eq!(refused(json!(false)), SettleReadback::Withdraw);
-        assert_eq!(refused(json!(true)), SettleReadback::Keep);
-        assert_eq!(refused(Value::Null), SettleReadback::Keep);
-        assert_eq!(
-            settle_readback(&json!({"settled": true, "effects": true})),
-            SettleReadback::Record
-        );
-        assert_eq!(
-            settle_readback(&json!({"settled": true, "transcriptInWorkspace": false})),
-            SettleReadback::Keep
-        );
-    }
 }

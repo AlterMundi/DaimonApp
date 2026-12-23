@@ -134,56 +134,11 @@ def _relocation_entries(config, source, workspace, native):
         raise RelocationConflict("Unexpected native transcript entry")
     if any(found and not stat.S_ISDIR(found.st_mode) for found in (old_tree, new_tree)):
         raise RelocationConflict("Unexpected native session entry")
-    if old and new and not same_file(old, new):
-        raise RelocationConflict("Native transcript exists in both workspaces")
-    if old_tree and new_tree and not transcript_cut(old, new):
+    if old_tree and new_tree:
         raise RelocationConflict("Native session directory exists in both workspaces")
-    return old_file, new_file, old_dir, new_dir, old, new, old_tree, new_tree
-
-
-def same_file(a, b):
-    """Two names of one file (device and inode). Identical bytes in two files
-    are two files: only the same file proves a cut between link and unlink."""
-    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
-
-
-def transcript_cut(old, new):
-    """Whether the transcript's move started: it is in the new workspace and
-    the previous name is gone or names the same file (a crash between the
-    link and the unlink). A retry finishes it."""
-    return new is not None and (old is None or same_file(old, new))
-
-
-def relocation_started(config, source, workspace, native):
-    """Whether this copy's move started, so the previous directory can no
-    longer serve it alone; a retry of `relocate_transcript` finishes it:
-    - the transcript was cut (`transcript_cut`);
-    - or the session directory (subagents) left SOURCE for WORKSPACE (it is
-      renamed whole, before the transcript) and the transcript is not in
-      conflict. With the transcript in conflict (two different files) the
-      retry refuses for good, and the previous directory still holds the
-      transcript: not started, so the move can be abandoned.
-    An unreadable or unexpected entry raises (OSError, RelocationConflict):
-    the caller cannot know, and says so."""
-    if workspace_transcript(config, source, native) == workspace_transcript(config, workspace, native):
-        return False
-    old_file = workspace_transcript(config, source, native)
-    new_file = workspace_transcript(config, workspace, native)
-
-    def entry(path):
-        try:
-            return os.lstat(path)
-        except FileNotFoundError:
-            return None
-    old, new, old_tree, new_tree = map(entry, (old_file, new_file, old_file.with_suffix(""),
-                                               new_file.with_suffix("")))
-    if any(found and not stat.S_ISREG(found.st_mode) for found in (old, new)) or any(
-            found and not stat.S_ISDIR(found.st_mode) for found in (old_tree, new_tree)):
-        raise RelocationConflict("Unexpected native session entry")
-    if transcript_cut(old, new):
-        return True
-    in_conflict = old is not None and new is not None
-    return new_tree is not None and old_tree is None and not in_conflict
+    if old and new and (old.st_dev, old.st_ino) != (new.st_dev, new.st_ino):
+        raise RelocationConflict("Native transcript exists in both workspaces")
+    return old_file, new_file, old_dir, new_dir, old, new, old_tree
 
 
 def check_relocation(config, source, workspace, native):
@@ -192,12 +147,7 @@ def check_relocation(config, source, workspace, native):
         _relocation_entries(config, source, workspace, native)
 
 
-def no_resident_writer():
-    """The guard of a worker with no resident writer (one Claude process per
-    turn, started after the move): nothing to wait for."""
-
-
-def relocate_transcript(config, source, workspace, native, *, guard):
+def relocate_transcript(config, source, workspace, native):
     """Move one native transcript to the new workspace's project directory.
 
     The transcript keeps its inode: it is hard-linked into the new project and
@@ -205,26 +155,16 @@ def relocate_transcript(config, source, workspace, native, *, guard):
     the move. The previous path stops naming the transcript, closing it to
     writes from the earlier directory. Returns unchanged, relocated, already or
     missing.
-
-    GUARD (required) is called once, after this copy is known to move (no
-    conflict, something left to rename) and immediately before its first
-    rename; it raises to refuse, and then nothing of this copy moved. A copy
-    with nothing to move never calls it.
     """
     if workspace_transcript(config, source, native) == workspace_transcript(config, workspace, native):
         return "unchanged"
-    old_file, new_file, old_dir, new_dir, old, new, old_tree, new_tree = _relocation_entries(
+    old_file, new_file, old_dir, new_dir, old, new, old_tree = _relocation_entries(
         config, source, workspace, native)
     if not old and not new:
         return "missing"
-    if not old and not old_tree:
-        return "already"
-    guard()
     new_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if old_tree and not new_tree:
+    if old_tree:
         os.rename(old_dir, new_dir)
-    # With the transcript already cut, a session directory left in SOURCE
-    # beside the moved one is a leftover: it stays where it is.
     if not old:
         return "already"
     if not new:
@@ -236,7 +176,7 @@ def relocate_transcript(config, source, workspace, native, *, guard):
     return "relocated"
 
 
-def relocate_everywhere(configs, source, workspace, native, *, guard):
+def relocate_everywhere(configs, source, workspace, native):
     """Relocate one native session in every Claude configuration directory.
 
     The first directory serves the session: a conflict there refuses before
@@ -244,44 +184,18 @@ def relocate_everywhere(configs, source, workspace, native, *, guard):
     copy in each slot it used; those copies follow when the move is clear and
     a conflicting one is reported and kept as it is, since a later slot move
     only accepts a target copy that is a prefix of the served transcript.
-
-    Every copy is decided first (conflict, nothing to move, or move). GUARD
-    decides once per batch: it is called immediately before the first
-    effective rename, before anything moved, so a refusal moves none. Once it
-    passed, the whole batch completes under that proof (the caller holds the
-    topic's writer lease and the renames take milliseconds), including a
-    copy that appears after the decision. Only a crash can leave a batch
-    partly moved; each copy is still whole (moved or not) and a retry
-    finishes them: a copy already moved reports `already` and asks nothing.
     Returns [(config, result)].
     """
     if not configs:
         return []
     check_relocation(configs[0], source, workspace, native)
-    decided = [configs[0]]
+    moved = [(configs[0], relocate_transcript(configs[0], source, workspace, native))]
     for config in configs[1:]:
         try:
             check_relocation(config, source, workspace, native)
-            decided.append(config)
+            moved.append((config, relocate_transcript(config, source, workspace, native)))
         except RelocationConflict:
-            decided.append((config, "conflict"))
-    proven = []
-
-    def once():
-        if not proven:
-            guard()
-            proven.append(True)
-    moved = []
-    for index, item in enumerate(decided):
-        if isinstance(item, tuple):
-            moved.append(item)
-            continue
-        try:
-            moved.append((item, relocate_transcript(item, source, workspace, native, guard=once)))
-        except RelocationConflict:
-            if index == 0:
-                raise
-            moved.append((item, "conflict"))
+            moved.append((config, "conflict"))
     return moved
 
 
@@ -756,11 +670,7 @@ def main(path, check_only=False):
         prior = next((item for item in selected if item and item.get("sessionId") == relocation["sessionId"]), None)
         if prior:
             try:
-                # One process per turn: the previous turn's Claude exited
-                # before this worker took the topic's writer lease, and this
-                # turn starts Claude only after the move.
-                relocate_transcript(config, relocation["from"], workspace, prior["sessionId"],
-                                    guard=no_resident_writer)
+                relocate_transcript(config, relocation["from"], workspace, prior["sessionId"])
             except RelocationConflict:
                 send(coordinates, "outcome", outcome={"phase": "not_submitted",
                                                       "reason": "claude_workspace_relocation_conflict"})

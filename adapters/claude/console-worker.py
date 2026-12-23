@@ -505,17 +505,17 @@ def relocate_history(console, configs, source, workspace, native):
     """The one way a console worker moves a session's history to another
     directory (a settled workspace move, or a turn that carries one).
 
-    Its guard runs inside cmw.relocate_everywhere, immediately before each
-    effective rename: the console's writer must be observed gone
-    (`writer_ended`), whether or not tmux answers; callers that proved the
-    console idle stop it first (`observed_stop`). Otherwise WriterNotObserved
-    is raised before that copy moves, so the move is refused with
-    `console_stop_unconfirmed` and tried again at the next delivery. A copy
-    already moved, missing or kept for a conflict needs no proof."""
-    def guard():
-        if not writer_ended(console, native):
-            raise WriterNotObserved()
-    return cmw.relocate_everywhere(configs, source, workspace, native, guard=guard)
+    One check, before the first file of the batch is touched, whenever there
+    is a previous console (one not recorded as started in WORKSPACE): its end
+    must be observed (`writer_ended`: positive evidence that the process is
+    gone; tmux not answering is not proof). Not proven: WriterNotObserved,
+    with nothing touched; the move is refused with `console_stop_unconfirmed`
+    and tried again at the next delivery. Then cmw.relocate_everywhere runs
+    unchanged to its end. A console already started in WORKSPACE is no
+    previous one, so a copy kept from an earlier finished move holds no turn."""
+    if console_workspace(console) != workspace and not writer_ended(console, native):
+        raise WriterNotObserved()
+    return cmw.relocate_everywhere(configs, source, workspace, native)
 
 
 def observed_stop(console, native=None):
@@ -3686,49 +3686,12 @@ class SettleInvalid(ValueError):
     """The settle request or selection is invalid; nothing was changed."""
 
 
-def history_moved(profile, native, source, workspace):
-    """Whether some of NATIVE's history already left SOURCE for WORKSPACE, so
-    the old directory can no longer serve it alone. This is what a settle's
-    `effects` reports on a refusal: Gateway keeps abort fenced while it is
-    true, so it is true only where a retry of the move can finish it
-    (`relocation_started`, per configuration directory that can hold the
-    session). Only the same file (device and inode) under both names proves
-    a cut between link and unlink; two files with identical bytes are an
-    unrelated copy, which the move refuses and abort can leave behind.
-    Anything unreadable or unexpected: unsure, so moved; its exit is access
-    restored (or the entry repaired), after which a retry or an abort runs."""
-    try:
-        configs = transcript_configs(profile, native)
-        return any(cmw.relocation_started(config, source, workspace, native) for config in configs)
-    except Exception:  # noqa: BLE001 - unreadable pool or entry: unsure
-        return True
-
-
-def settle_effects(path, request):
-    """`effects` of a settle that did not complete, from the files rather
-    than from this attempt (an earlier attempt may have crashed mid-move)."""
-    try:
-        profile, _ = load_profile(path)
-        workspace, native = request["workspace"], request.get("sessionId")
-        source = request.get("from") or profile["workspace"]
-    except Exception:  # noqa: BLE001 - nothing readable to look at: unsure
-        return True
-    if native is None:
-        # No native session: no history of one can be anywhere.
-        return False
-    if not (isinstance(native, str) and cmw.canonical_uuid(native) and isinstance(workspace, str)
-            and os.path.isabs(workspace) and isinstance(source, str) and os.path.isabs(source)
-            and source != workspace):
-        return True
-    return history_moved(profile, native, source, workspace)
-
-
 def settle_workspace(path, request):
     try:
         return _settle_workspace(path, request)
     except SettleInvalid as error:
         return {"schema": SETTLE_SCHEMA, "settled": False, "reason": "settle_selection_invalid",
-                "detail": str(error), "effects": settle_effects(path, request)}
+                "detail": str(error), "effects": False}
 
 
 def _settle_workspace(path, request):
@@ -3755,10 +3718,8 @@ def _settle_workspace(path, request):
     native = request.get("sessionId")
 
     def refused(reason, **detail):
-        # This attempt changed nothing, but an earlier one may have crashed
-        # after moving a copy: `effects` says what the files show.
-        return {"schema": SETTLE_SCHEMA, "settled": False, "reason": reason,
-                "effects": settle_effects(path, request), **detail}
+        # Every refusal happens before a transcript or the profile changed.
+        return {"schema": SETTLE_SCHEMA, "settled": False, "reason": reason, "effects": False, **detail}
 
     console = Console(topic)
     fd = os.open(console.state / "writer.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -3795,14 +3756,11 @@ def _settle_workspace(path, request):
                 cmw.check_relocation(configs[0], source, workspace, native)
         except cmw.RelocationConflict:
             return refused("claude_workspace_relocation_conflict")
-        except OSError:
-            # Unreadable: unsure, so `effects` stays true and abort fenced
-            # until access is restored; then a retry or an abort runs.
-            return refused("claude_workspace_history_unreadable")
         stopped = False
         if stale:
+            console.stop()
             stopped = True
-            if not observed_stop(console, native):
+            if console.server_alive() or console.server_pid() is not None:
                 # A surviving writer would keep appending to the moved file.
                 return refused("console_stop_unconfirmed")
         # The transcript moves before the profile names the new workspace: a

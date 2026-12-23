@@ -1441,33 +1441,28 @@ worker.main(sys.argv[3])
         spec.loader.exec_module(cmw)
         with TemporaryDirectory(prefix="claude-relocation-") as config:
             native = str(uuid4())
-            guarded = []
-            guard = lambda: guarded.append(1)
             old = cmw.workspace_transcript(config, "/topics/shared", native)
             new = cmw.workspace_transcript(config, "/topics/Design--1-2/project", native)
-            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native, guard=guard),
+            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native),
                              "missing")
             (old.parent / native / "subagents").mkdir(parents=True)
             old.write_text("prior\n")
             inode = old.stat().st_ino
-            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native, guard=guard),
+            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native),
                              "relocated")
             self.assertEqual((new.stat().st_ino, new.read_text()), (inode, "prior\n"))
             self.assertTrue((new.parent / native / "subagents").is_dir())
             self.assertFalse(old.exists() or (old.parent / native).exists())
-            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native, guard=guard),
+            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native),
                              "already")
             os.link(new, old)
-            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native, guard=guard),
+            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native),
                              "relocated")
             self.assertFalse(old.exists())
             old.write_text("different\n")
             with self.assertRaises(cmw.RelocationConflict):
-                cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native, guard=guard)
+                cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native)
             self.assertEqual((old.read_text(), new.read_text()), ("different\n", "prior\n"))
-            # Only the two effective moves asked the guard; missing, already
-            # and a conflict never do.
-            self.assertEqual(len(guarded), 2)
             start = {"workspace": "/topics/new", "relocation": {"sessionId": native, "from": "/topics/old"}}
             self.assertEqual(cmw.selected_relocation(start, "/topics/new"), start["relocation"])
             self.assertIsNone(cmw.selected_relocation({"workspace": "/topics/new"}, "/topics/new"))
@@ -1802,57 +1797,8 @@ worker.run_turn({"workspace": str(new)}, "fixture-scope", str(config), {}, start
                             child.kill()
                 self.assertEqual(json.loads((state / "events.json").read_text()), expected_events)
                 self.assertTrue((project / (native + ".jsonl")).exists(), "the history did not move")
-
-    def test_relocate_everywhere_guards_each_effective_move_and_refuses_all_or_none(self):
-        spec = importlib.util.spec_from_file_location("cmw_guard", CONSOLE.with_name("code-mode-worker.py"))
-        cmw = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cmw)
-        src, dst = "/topics/shared", "/topics/Design--1-2/project"
-
-        class Refused(Exception):
-            pass
-
-        def refuse():
-            raise Refused()
-        with TemporaryDirectory(prefix="claude-relocation-guard-") as root:
-            native = str(uuid4())
-            configs = [str(Path(root) / name) for name in ("served", "earlier", "other")]
-            for config in configs[:2]:
-                path = cmw.workspace_transcript(config, src, native)
-                path.parent.mkdir(parents=True)
-                path.write_text("history\n")
-            # A refusal with two movable copies moves none.
-            with self.assertRaises(Refused):
-                cmw.relocate_everywhere(configs, src, dst, native, guard=refuse)
-            for config in configs[:2]:
-                self.assertTrue(cmw.workspace_transcript(config, src, native).is_file())
-                self.assertFalse(cmw.workspace_transcript(config, dst, native).exists())
-            # The guard decides once per batch: the writer reappearing after
-            # it passed (a second call would refuse) and a copy appearing
-            # late are both covered by that one proof; nothing is half moved.
-            calls = []
-            def once_then_refuse():
-                calls.append(1)
-                if len(calls) > 1:
-                    raise Refused()
-                late = cmw.workspace_transcript(configs[2], src, native)
-                late.parent.mkdir(parents=True)
-                late.write_text("history\n")
-            moved = cmw.relocate_everywhere(configs, src, dst, native, guard=once_then_refuse)
-            self.assertEqual([result for _, result in moved], ["relocated", "relocated", "relocated"])
-            self.assertEqual(len(calls), 1)
-            # A retry after everything moved calls no guard (nothing effective).
-            self.assertEqual([r for _, r in cmw.relocate_everywhere(configs, src, dst, native, guard=refuse)],
-                             ["already", "already", "already"])
-            # A crash between two copies: the retry finishes the unmoved one.
-            os.link(cmw.workspace_transcript(configs[1], dst, native), cmw.workspace_transcript(configs[1], src, native))
-            calls.clear()
-            self.assertEqual([r for _, r in cmw.relocate_everywhere(configs, src, dst, native, guard=lambda: calls.append(1))],
-                             ["already", "relocated", "already"])
-            self.assertEqual(len(calls), 1)
-            # The guard is required: no caller moves without one.
-            with self.assertRaises(TypeError):
-                cmw.relocate_everywhere(configs, src, dst, native)
+                # No file touched: not even the new project directory exists.
+                self.assertFalse((config / "projects" / re.sub(r"[^A-Za-z0-9-]", "-", str(new))).exists())
 
     def test_console_start_fault_settles_only_this_topic_as_not_submitted(self):
         # 2026-12-05: an adapter fault while (re)starting a console made every
@@ -5068,129 +5014,39 @@ class ConsoleWorkspaceSettle(unittest.TestCase):
         self.assertTrue(self.settle()["settled"])
         self.assertTrue(self.transcript(self.served, self.new).is_file())
 
-    def test_effects_on_a_refusal_say_what_the_files_show(self):
-        # A clean refusal: nothing of the session in the new directory, so
-        # Gateway may withdraw its fence and abort stays available.
+    def test_the_writer_check_refuses_before_any_file_is_touched(self):
+        # The one check: the writer not observed gone and something to move.
+        # Refused with nothing touched, so effects false by construction.
         self.fake = self.make_console(alive=False)
         self.worker.unit_ended = lambda name: False
         self.worker.native_processes = lambda native: True
-        clean = self.settle()
-        self.assertEqual((clean["reason"], clean["effects"]), ("console_stop_unconfirmed", False))
-        # A crash after the first copy moved (the served one is in /new, the
-        # earlier slot's copy still in /old), then a refusal: effects true, on
-        # this attempt and on every retry, so abort stays fenced.
-        self.transcript(self.served, self.new).parent.mkdir(parents=True, exist_ok=True)
-        os.link(self.transcript(self.served, self.old), self.transcript(self.served, self.new))
-        self.transcript(self.served, self.old).unlink()
-        self.assertTrue(self.transcript(self.earlier, self.old).is_file())
-        for _ in range(2):
-            refused = self.settle()
-            self.assertEqual((refused["settled"], refused["reason"], refused["effects"]),
-                             (False, "console_stop_unconfirmed", True))
-        # Unsure (an unreadable pool) is true too.
-        with patch.object(self.worker, "transcript_configs", side_effect=OSError("unreadable")):
-            self.assertTrue(self.worker.history_moved({}, self.native, str(self.old), str(self.new)))
-        # The writer gone: the same settle completes the move.
-        self.worker.unit_ended = lambda name: True
-        self.worker.native_processes = lambda native: False
-        done = self.settle()
-        self.assertTrue(done["settled"], done)
-        self.assertTrue(self.transcript(self.earlier, self.new).is_file())
-        self.assertFalse(self.transcript(self.earlier, self.old).exists())
-
-    def test_a_stray_copy_in_the_new_directory_is_not_a_move_but_a_half_done_link_is(self):
-        self.fake = self.make_console(alive=False)
-        self.worker.unit_ended = lambda name: False
-        self.worker.native_processes = lambda native: True
-        stray = self.transcript(self.served, self.new)
-        stray.parent.mkdir(parents=True)
-        # An old unrelated copy of the session, divergent from the one /old
-        # still holds: nothing was moved, so a clean refusal leaves abort open.
-        stray.write_text("old unrelated copy\n")
+        def tree():
+            return sorted(str(p.relative_to(self.base)) for p in self.base.rglob("*")
+                          if "state" not in p.parts and p.name != "pool-state")
+        before = tree()
         refused = self.settle()
-        self.assertEqual((refused["settled"], refused["effects"]), (False, False), refused)
-        # The same with a stray subagents directory while /old keeps its own.
-        (self.transcript(self.served, self.old).with_suffix("") / "subagents").mkdir(parents=True, exist_ok=True)
-        (stray.with_suffix("") / "subagents").mkdir(parents=True)
-        self.assertFalse(self.settle()["effects"])
-        stray.unlink()
-        # A crash between link and unlink: the same file under both names.
-        os.link(self.transcript(self.served, self.old), stray)
-        self.assertTrue(self.settle()["effects"])
-        # Identical bytes in another file are not a move: the retry refuses
-        # that copy for good, so abort must stay open.
-        stray.unlink()
-        stray.write_bytes(self.transcript(self.served, self.old).read_bytes())
-        self.assertFalse(self.settle()["effects"])
-        # The session directory gone from /old and present in /new: moved.
-        stray.unlink()
-        (stray.with_suffix("") / "subagents").rmdir()
-        stray.with_suffix("").rmdir()
-        self.transcript(self.served, self.old).with_suffix("").rename(stray.with_suffix(""))
-        self.assertTrue(self.settle()["effects"])
+        self.assertEqual((refused["settled"], refused["reason"], refused["effects"]),
+                         (False, "console_stop_unconfirmed", False))
+        self.assertEqual(tree(), before)
 
-    def test_no_state_both_refuses_the_move_for_good_and_fences_the_abort(self):
-        # SabioAstra on c58c70ed: every combination of the served copy's
-        # transcript (source present/absent x destination absent, same inode,
-        # identical bytes in another file, divergent, unreadable bytes) and
-        # session directory (in source, in destination, in both, in neither).
-        # With the writer gone the settle is the retry: it either finishes,
-        # or refuses with effects false so Gateway may abort.
-        rows = []
-        for source in ("present", "absent"):
-            for target in ("absent", "same", "identical", "divergent", "unreadable"):
-                if source == "absent" and target == "same":
-                    continue
-                for tree in ("source", "target", "both", "none"):
-                    rows.append((source, target, tree))
-        for source, target, tree in rows:
-            with self.subTest(source=source, target=target, tree=tree):
-                self.setUp()
-                self.fake = self.make_console(alive=False)
-                old, new = self.transcript(self.served, self.old), self.transcript(self.served, self.new)
-                new.parent.mkdir(parents=True)
-                if target == "same":
-                    os.link(old, new)
-                elif target == "identical":
-                    new.write_text(self.history)
-                elif target in ("divergent", "unreadable"):
-                    new.write_text("an unrelated history\n")
-                if target == "unreadable":
-                    new.chmod(0)
-                if source == "absent":
-                    old.unlink()
-                old_tree, new_tree = old.with_suffix(""), new.with_suffix("")
-                if tree in ("target", "both"):
-                    (new_tree / "subagents").mkdir(parents=True)
-                if tree in ("target", "none"):
-                    (old_tree / "subagents").rmdir()
-                    old_tree.rmdir()
-                result = self.settle()
-                self.assertTrue(result["settled"] or result["effects"] is False, result)
-                # Two files with identical bytes are not a cut: refused, abortable.
-                if source == "present" and target == "identical":
-                    self.assertEqual((result["settled"], result["effects"]), (False, False), result)
-                # The same file under both names is a cut: the retry finishes it.
-                if target == "same":
-                    self.assertTrue(result["settled"], result)
-                    self.assertFalse(old.exists())
-                    self.assertEqual(new.read_text(), self.history)
-
-    @unittest.skipIf(os.getuid() == 0, "root reads any directory")
-    def test_an_unreadable_history_directory_is_unsure_until_access_returns(self):
-        # Neither move nor abort can know what an unsearchable directory
-        # holds: refused with effects true (abort stays fenced). The exit is
-        # access restored; then the retry finishes.
-        self.fake = self.make_console(alive=False)
-        projects = self.transcript(self.served, self.new).parent.parent
-        projects.chmod(0)
-        try:
-            refused = self.settle()
-            self.assertEqual((refused["settled"], refused["reason"], refused["effects"]),
-                             (False, "claude_workspace_history_unreadable", True))
-        finally:
-            projects.chmod(0o700)
-        self.assertTrue(self.settle()["settled"])
+    def test_past_the_check_the_move_is_the_base_relocation(self):
+        # With the writer gone, relocate_history leaves the same files and
+        # returns the same results as cmw.relocate_everywhere on a twin fixture.
+        def run(relocate):
+            self.setUp()
+            self.fake = self.make_console(alive=False)
+            configs = self.worker.transcript_configs(json.loads(self.profile.read_text()), self.native)
+            results = [r for _, r in relocate(configs)]
+            key = re.sub(r"[^A-Za-z0-9-]", "-", str(self.base))
+            files = sorted(str(p.relative_to(self.base)).replace(key, "BASE").replace(self.native, "NATIVE") for p in self.base.rglob("*")
+                           if p.is_relative_to(self.served) or p.is_relative_to(self.earlier))
+            return results, files
+        guarded = run(lambda configs: self.worker.relocate_history(
+            self.fake, configs, str(self.old), str(self.new), self.native))
+        base = run(lambda configs: self.worker.cmw.relocate_everywhere(
+            configs, str(self.old), str(self.new), self.native))
+        self.assertEqual(guarded, base)
+        self.assertEqual(guarded[0][:2], ["relocated", "relocated"])
 
     def test_a_conflicting_earlier_slot_copy_is_kept_and_reported(self):
         self.transcript(self.earlier, self.new).parent.mkdir(parents=True)

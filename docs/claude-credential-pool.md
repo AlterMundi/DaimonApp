@@ -352,7 +352,7 @@ Every move commits only through `move_gate`, in `hand_off`. It checks all of:
   uses (`console_account_owner_dialog`);
 - **writer gone** (console sessions): the worker observed the console's
   process end before anything is exported (`observed_stop`, shared by slot
-  moves and seat proxy adoption; workspace moves pass the same evidence in
+  moves and seat proxy adoption; workspace moves ask the same evidence in
   `relocate_history`, below). Only positive evidence
   counts: tmux does not answer, systemd answers that the unit is inactive,
   failed or not loaded and its cgroup holds no process (`unit_ended`), and
@@ -373,42 +373,30 @@ Owner continuations (`continuations` in the pool file) are retired: nothing
 chooses by them. An entry still in a pool file does not invalidate it; it is
 ignored and journaled once as `pool_configuration_leftover`. Remove it.
 
-### One guard for every directory move
+### One guard before moving history
 
 A console worker moves a session's history to another directory only through
 `relocate_history`: a settled workspace move and a turn that carries one both
-go through it. Its guard runs inside `relocate_everywhere`, once per batch,
-immediately before the first effective rename (a copy known to move: no
-conflict, something left to rename); once it passed, the whole batch
-completes under that proof, including a copy that appears late, so a
-refusal never leaves a partial move and only a crash can. The guard: it needs `writer_ended`, the same
-positive evidence as above, whether or not tmux answers; a caller that proved
-the console idle stops it first. A copy already moved, missing, or kept for a
-conflict never asks it, so a divergent copy left in the old directory does
-not hold later turns. A crash between copies is finished by the retry.
+go through it. It adds one check to the directory move and changes nothing
+else in it: before the first file of the batch is touched, whenever there is
+a previous console (one not recorded as started in the new directory), that
+console's end must be observed with `writer_ended`, the same positive
+evidence as above. tmux not answering is not proof. Not proven: nothing is
+touched, the settle refuses (`effects: false` by construction) and a turn is
+held, both with `console_stop_unconfirmed`. The message stays held and
+visible with its reason, and every automatic redelivery checks again. If the
+previous console never ends, the notice says so and names the human exits:
+an operator stops it, or /new starts a fresh conversation. After the check,
+`relocate_everywhere` runs unchanged to its end. A console already started
+in the new directory is no previous console, so a copy kept from an earlier
+finished move holds no turn.
 
-A settle that does not complete reports `effects` from the files, not from
-its own attempt, by the question abort depends on: can the old directory
-still serve the session? It is true only where a retry can finish the move:
-when, in any configuration directory, the new directory has the transcript
-and the old one no longer does, both names are the same file (device and
-inode: a crash between link and unlink), or the session directory left the
-old one for the new one while the transcript is not in conflict. Two files
-with identical bytes are two files: the move refuses that copy for good, so
-like any copy in the new directory other than the one the old directory
-still holds, it does not count and abort stays open. A session directory
-left in the old directory beside a transcript already cut is a leftover the
-retry leaves in place. Something unreadable is unsure, so true: the settle
-refuses with `claude_workspace_history_unreadable` and the exit is access
-restored, after which the retry or the abort runs. Gateway withdraws its fence, leaving abort available, only for
-`effects: false`; otherwise abort is refused and rerunning the settle with
-the same ID completes the move once the writer is gone. The guard is a required
-argument of `relocate_everywhere` and `relocate_transcript`; the code-mode
-worker (one Claude process per turn, started after the move) passes
-`no_resident_writer`. Otherwise nothing moves: the settle refuses
-and a turn is held, both with `console_stop_unconfirmed`, and the next
-delivery checks again. A console that survives its stop, or a silent tmux
-with a live unit or process, is never taken for gone.
+The directory move itself (`relocate_transcript`, `relocate_everywhere`,
+their conflict rules and the settle's `effects`) is the one the installed
+Gateway runs. Its remaining windows (a writer appearing between two files of
+one batch, two session directories with different subagent histories, a
+partial move, an abort that hides a subagent directory only the new
+directory holds) are tracked in #1909.
 
 The console worker recognises the dialog only by its literal text, as the
 last thing on screen in two consecutive captures with no live prompt below
