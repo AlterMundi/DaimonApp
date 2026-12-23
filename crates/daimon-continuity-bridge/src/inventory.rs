@@ -26,6 +26,7 @@ use daimon_core::ids::{ConversationId, HumanId};
 use daimon_core::model::{Author, ReturnAddress, Surface};
 use serde_json::{Map, Value, json};
 
+use super::closing::late_links;
 use super::{
     Proofs, UNKNOWN_AUTHOR, general_outcome, input_outcome, instruction_outcome, millis, parsed,
     return_outcome, table_rows, text, update_outcome,
@@ -262,6 +263,23 @@ fn imported_update(u: &Map<String, Value>) -> bool {
         || body.starts_with('/'))
 }
 
+/// The outcome of an instruction, given that of the late packet that carried
+/// it, by the recorded link ([`late_links`]). The old engine leaves an
+/// original it packed `retained_unsent` for good and never offers it again:
+/// what became of it is what became of its packet. Answered with the packet's
+/// answer; uncertain, refused or cut as the packet was; still pending while
+/// the packet is, and when nothing links it to one that ended.
+fn carried_outcome(own: &'static str, packet: Option<&'static str>) -> &'static str {
+    match packet {
+        Some(p @ ("settled" | "uncertain" | "refused" | "interrupted"))
+            if own == "retained_unsent" =>
+        {
+            p
+        }
+        _ => own,
+    }
+}
+
 /// The one classification of a bundle.
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -375,12 +393,21 @@ pub fn inventory(m1: &Value) -> Inventory {
     let sources = table_rows(m1, "interaction_sources");
     let requests = table_rows(m1, "interaction_session_requests");
     let authors = table_rows(m1, "interaction_session_authors");
-    for i in table_rows(m1, "interaction_instructions") {
-        let state = instruction_outcome(&i, &proofs);
-        if state == "journaled" {
+    let instructions = table_rows(m1, "interaction_instructions");
+    let outcomes: BTreeMap<String, &'static str> = instructions
+        .iter()
+        .map(|i| (text(i.get("id")), instruction_outcome(i, &proofs)))
+        .collect();
+    let carrier: BTreeMap<String, String> =
+        late_links(m1).into_iter().map(|(c, o)| (o, c)).collect();
+    for i in instructions {
+        let key = text(i.get("id"));
+        let own = outcomes[&key];
+        if own == "journaled" {
             continue;
         }
-        let key = text(i.get("id"));
+        let packet = carrier.get(&key).and_then(|c| outcomes.get(c)).copied();
+        let state = carried_outcome(own, packet);
         let id = format!("o-instr-{key}");
         if let Some(s) = sources
             .iter()

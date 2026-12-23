@@ -124,17 +124,31 @@ fn release_closed(handle: &HostHandle, config: &Config, flag: &Flag) {
 }
 
 /// Requester: what this conversation closed by its own word is closed in the
-/// ledger too, so nobody is reminded of it. False when it could not be read
-/// or written.
+/// ledger too, so nobody is reminded of it; what it withdrew is withdrawn
+/// there, also when it was closed before. False when it could not be read or
+/// written.
 fn close_asked(view: &Observation, home: &str, flag: &Flag) -> bool {
     let key = ConversationKey::new(home);
-    let (Some(Ok(open)), Some(Ok(pending)), Some(Ok(held))) = (
+    let (Some(Ok(open)), Some(Ok(pending)), Some(Ok(held)), Some(Ok(over)), Some(Ok(unread))) = (
         flag.with(|s| s.obligations_in("open")),
         flag.with(|s| s.requests(Some("pending"), None)),
         flag.with(|s| s.requests(None, None)),
+        flag.with(|s| s.obligations_in("returned")),
+        flag.with(|s| s.requests(Some("refused"), None)),
     ) else {
         return false;
     };
+    let closed_before: BTreeSet<&str> = over
+        .iter()
+        .filter(|o| o.requester == key)
+        .filter_map(|o| o.author["consultation"].as_str())
+        .chain(
+            unread
+                .iter()
+                .filter(|r| r.requester == key)
+                .map(|r| r.consultation.as_str()),
+        )
+        .collect();
     let live: BTreeSet<&str> = open
         .iter()
         .filter(|o| o.requester == key)
@@ -154,14 +168,32 @@ fn close_asked(view: &Observation, home: &str, flag: &Flag) -> bool {
                 && matches!(c.state, ConsultationState::Returned { .. })
         })
     };
-    held.iter()
-        .filter(|r| r.requester == key && live.contains(r.consultation.as_str()))
+    let mut all = true;
+    for r in held.iter().filter(|r| r.requester == key) {
+        let (asked, id) = (r.consultation.as_str(), asked_as(&r.consultation).0);
+        let (live, before) = (live.contains(asked), closed_before.contains(asked));
+        let gone = (live || before) && withdrawn(view, home, id);
         // A key that holds another request is that one's: it stays.
-        .filter(|r| closed(asked_as(&r.consultation).0) && ours(r, view))
-        .all(|r| {
-            let done = flag.with(|s| s.close_asked(&key, &r.consultation, now()));
-            matches!(done, Some(Ok(_)))
-        })
+        if !(gone || live && closed(id)) || !ours(r, view) {
+            continue;
+        }
+        let done = flag.with(|s| {
+            if gone {
+                s.withdraw_asked(&key, asked, now())
+            } else {
+                s.close_asked(&key, asked, now())
+            }
+        });
+        all &= matches!(done, Some(Ok(_)));
+    }
+    all
+}
+
+/// Whether this conversation withdrew the consultation it asked.
+fn withdrawn(view: &Observation, home: &str, id: &str) -> bool {
+    view.consultations
+        .iter()
+        .any(|c| c.id.as_str() == id && c.from.as_str() == home && c.withdrawn())
 }
 
 /// The consultation a key of the ledger is, and which reminder of it (0: the
@@ -883,7 +915,16 @@ fn receive_event(
 ) -> Result<String, CoreError> {
     // An answer to a consultation reaches only the request it was made for.
     let foreign = held.is_some_and(|h| !h.first().is_some_and(|h| ours(h, &core.observe())));
-    let why = revoked.or(foreign.then_some("another request"));
+    // Withdrawn here, and the ledger not told yet.
+    let gone = e.obligation.author["consultation"]
+        .as_str()
+        .is_some_and(|key| {
+            let requester = e.obligation.requester.as_str();
+            withdrawn(&core.observe(), requester, asked_as(key).0)
+        });
+    let why = revoked
+        .or(foreign.then_some("another request"))
+        .or(gone.then_some("request withdrawn"));
     let text = e.body["text"].as_str().unwrap_or_default().to_string();
     // The one meaning of what its executor said, in either engine's words.
     let state = said(e);
@@ -2161,6 +2202,79 @@ mod tests {
         );
         assert!(close_asked(&s.obs(), "100:8", &ledger));
         assert_eq!(states(), [0, 1]);
+    }
+
+    /// What its asker withdraws is withdrawn in the ledger, whatever it was
+    /// there: not taken yet, open, answered without a confirmation (also by a
+    /// release where any answer closed the consultation), or closed before by
+    /// the asker's own word. An answer that comes later is suppressed, also
+    /// before the ledger was told. Other requests stay as they were.
+    #[test]
+    fn a_consultation_its_asker_withdraws_is_withdrawn_in_the_ledger() {
+        for shape in ["pending", "open", "answered", "closed"] {
+            let ledger = flag();
+            ledger.with(|s| s.assign(&ConversationKey::new("100:8"), Engine::New, 1));
+            let memory = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+            let (mut s, cid) = asking(memory);
+            let (t, view) = (s.t(), s.obs());
+            assert!(publish(&mut s.core, t, &view, "100:8", &ledger));
+            taken_as(&ledger, "c-other", "o2", "100:7");
+            if shape != "pending" {
+                taken_by(&ledger, &cid, "100:7");
+            }
+            if shape == "answered" {
+                let e = answer(&cid, 1, EventKind::FinalUnconfirmed, "maybe");
+                let t = s.t();
+                let given = receive_event(&mut s.core, t, &e, None, None);
+                let receipt = given.unwrap_or_else(|e| panic!("{e}"));
+                recorded(&ledger, "o1", &e, &receipt);
+            }
+            let sid = s.obs().conversations[0].session.clone();
+            let sid = sid.unwrap_or_else(|| panic!("no session"));
+            let report = |s: &mut sim::Sim, state, key: &str| {
+                let op = daimon_core::contract::ControllerOp::Report {
+                    commission: cid.0.clone(),
+                    state,
+                    text: String::new(),
+                };
+                let call = daimon_core::ids::RequestId::new(key);
+                let turn = None;
+                s.event(
+                    &sid,
+                    daimon_core::contract::AdapterEvent::ControllerCall { call, turn, op },
+                );
+            };
+            if shape == "closed" {
+                report(&mut s, ReportState::Done, "k2");
+                assert!(close_asked(&s.obs(), "100:8", &ledger));
+            }
+            report(&mut s, ReportState::Declined, "k3");
+            // It comes before the ledger was told.
+            let late = answer(&cid, 9, EventKind::Completed, "too late");
+            let t = s.t();
+            let receipt = receive_event(&mut s.core, t, &late, None, None);
+            assert_eq!(
+                receipt.unwrap_or_default(),
+                "suppressed:request withdrawn",
+                "{shape}"
+            );
+            for _ in 0..2 {
+                assert!(close_asked(&s.obs(), "100:8", &ledger));
+            }
+            let requests = |state| {
+                ledger
+                    .with(|s| s.requests(Some(state), None))
+                    .and_then(Result::ok)
+                    .map_or(0, |r| r.len())
+            };
+            assert_eq!(requests("withdrawn"), 1, "{shape}");
+            if shape != "pending" {
+                let why = ledger.with(|s| s.revoked("o1")).and_then(Result::ok);
+                assert_eq!(why.flatten().as_deref(), Some("request withdrawn"));
+            }
+            let other = ledger.with(|s| s.revoked("o2")).and_then(Result::ok);
+            assert_eq!(other.flatten(), None, "another request stays");
+        }
     }
 
     /// A committed consultation is published once, as one request; another

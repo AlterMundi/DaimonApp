@@ -229,7 +229,7 @@ def never():
         for cid in (stuck, other):
             alpha.say(f'Leave commission {cid}, which is still open [fixture:report=declined:not needed]')
             wait('it closed by its owner', lambda: stands(commissions(alpha)[cid]) == ('declined', False), 40)
-        wait('closed at the ledger', lambda: rows(flag, "SELECT 1 FROM obligations WHERE state = 'returned'"))
+        wait('withdrawn at the ledger', lambda: rows(flag, "SELECT 1 FROM obligations WHERE state = 'withdrawn'"))
 
 
 if __name__ == '__main__':
