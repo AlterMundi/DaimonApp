@@ -353,6 +353,10 @@ pub struct TurnInput {
     /// ([`BaseContext::human`]). Absent: not described, or no person wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<Box<Speaker>>,
+    /// Who wrote what that person only forwarded, and when (1.15): quoted
+    /// text and files, not theirs. Absent: they wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded: Option<String>,
     /// Input kind.
     pub kind: InputKind,
     /// Text.
