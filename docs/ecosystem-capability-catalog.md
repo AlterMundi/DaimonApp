@@ -109,7 +109,11 @@ surfaces it is used from and has its settings on, or the person
 lets go of that row for this conversation. The refusal lists the rows that do not, and the three ways to clear
 each: a production scenario in a new release, the setting, or the word
 (`--word ROW=MESSAGE_ID`, a message the person wrote, one per row, and none that
-the catalog cites, in that row or any other). There is no other way to move
+the catalog cites, in that row or any other). A move that changed the owner has
+used its words: the flag store's history refuses them, under the lock that
+changes the owner, for another row or another conversation of that chat. The same
+conversation may move again with its own; a refused or aborted move uses none,
+and `acceptance`, which reads no store, cannot tell. There is no other way to move
 without a row. With `--replaces KEY`, a fresh topic is held to what
 it uses itself and to what the one it takes over uses, each with its own harness;
 a harness the report cannot tell counts as any. `begin KEY
