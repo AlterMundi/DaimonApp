@@ -143,7 +143,7 @@ left to answer.) A worker that was told to leave, is still there after 60 s and 
 
 A Topic that has work in the background at every moment never crosses, whatever starts it, a goal included.
 `status` says so with the name of the work and since when. There is no deadline and no way to force it: to
-cross, end that work.
+cross, end that work ([ways out](#ways-out)).
 
 ## `status`
 
@@ -161,9 +161,27 @@ Exit status 0 when every Topic runs `current` and its entry says so itself, 3 ot
 | It says | What to do |
 | --- | --- |
 | a turn runs; in the background: ... | nothing, or end that work |
+| its adapter cannot say whether it is at rest | [ways out](#ways-out), last row |
 | REL cannot start here: ...; REL did not start: ... | correct what it names and `update` to it again, or to another |
 | its unit names a release, not `current` | the first crossing, below |
 | not running: failed; ... did not start | correct it; `update` or `rollback`: both start it again. More in `journalctl --user -u daimon-N` |
+
+## Ways out
+
+An update never waits for a Topic to move the others, so for a time some run one release and some the other. Each
+keeps its own store; the ones that they share must be readable by both releases meanwhile, which nothing here checks. No
+way out below cuts a turn by itself, except a `/stop` that a person gives, and all of them are ours to take:
+
+| What keeps them apart | All on the release before | All on the new one |
+| --- | --- | --- |
+| A Topic is busy for long | `rollback`: the others come back, each at rest; the busy one is there already and is not touched | end what `status` names: `/stop` in that Topic for a turn; for work in its background, which a Stop does not end, ask the Topic to end it or end that process. It crosses by itself then; `/resume` after a Stop |
+| The new release does not start for a Topic, which went back by itself and serves | `rollback`: the same | correct what `status` names, and `update` to the same release again, or to a corrected one |
+| Neither release starts for it: its unit is `failed` and the person was told | correct what `status` names, then `rollback`: it starts it again | the same, then `update` |
+| Its adapter cannot say whether it is at rest | `rollback`: the same | once `status` no longer says that a turn runs, a person looks that nothing runs in its background and restarts its unit, which starts `current` |
+
+After more than one update, `rollback REL` with the release that `status` shows for the Topic that is behind.
+
+`rollback` needs nothing of the release that it leaves, nor an answer of the entries that run.
 
 ## The first crossing
 
@@ -184,5 +202,6 @@ this mechanism is refused (`cannot check it`); that way back is by hand, as the 
 - `tests/core_routes/topics_follow.py`: the production entry with the reference, Claude and Codex adapters, from two
   releases through `current`; U6 and U10-U13 are a release that cannot start, does not start, neither starts, a turn that
   wakes during the crossing, and a process left by the release before;
-- `tests/core_routes/topics_update.py`: the command and two such Topics on a private systemd user manager;
+- `tests/core_routes/topics_update.py`: the command and two such Topics on a private systemd user manager; T6 and
+  T7 are the ways out;
 - `claude_checks.py` 9 and `kit_checks.py` K100: what each adapter calls rest.

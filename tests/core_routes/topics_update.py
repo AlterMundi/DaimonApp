@@ -18,6 +18,9 @@ T6. a topic where the release does not start is started again by its unit on
     the one before, and `status` says why; the others cross. `update` with the
     same release has it try again. Where neither starts, its unit is `failed`,
     `status` says that, and one `update` or `rollback` starts it again.
+T7. one topic stays busy while the other crossed: `rollback` puts all on one
+    release again without touching it, its turn still the same; or a person
+    stops that turn and it crosses by itself, stopped until `/resume`.
 T5. an installation with releases of its own, or out of use, is not part of it;
     going back, none of another root is, and one of this root that would not
     start again still refuses it.
@@ -335,6 +338,35 @@ serve "$@"
         assert h.topics('status') == 'current: worse\n  alpha: worse (reference)\n  beta-two: worse (codex)\n'
 
 
+def one_stays_busy():
+    with host() as (h, a, b):
+        before = a.main_pid()
+        a.say('Endless [fixture:slow=600000]')
+        turn = wait('the turn', lambda: [t for t in a.observe()['turns'] if not t['result']])[0]['id']
+        busy = lambda: [t['id'] for t in a.observe()['turns'] if not t['result']] == [turn] and a.main_pid() == before  # noqa: E731
+        h.topics('update', 'two')
+        b.crossed('two')
+        a.held('turn')
+        said = h.topics('status', code=3)
+        assert 'alpha: one (reference)  a turn runs, since ' in said and 'beta-two: two (codex)\n' in said, said
+        # The way back: all on one release again, and the busy one not touched.
+        h.topics('rollback')
+        b.crossed('one')
+        assert h.topics('status') == 'current: one\n  alpha: one (reference)\n  beta-two: one (codex)\n' and busy()
+        # The way on: a person ends that work, and it crosses as any other.
+        h.topics('update', 'two')
+        b.crossed('two')
+        assert busy()
+        a.say('/stop', control={'command': '/stop', 'args': ''})
+        a.crossed('two')
+        assert h.topics('status') == 'current: two\n  alpha: two (reference)\n  beta-two: two (codex)\n'
+        a.say('Go on')
+        time.sleep(2)
+        assert not a.texts('Reply: Go on') and a.texts('Stopped.'), 'the Stop did not go with it'
+        a.say('/resume', control={'command': '/resume', 'args': ''})
+        wait('the answer', lambda: a.texts('Go on'))
+
+
 def of_others():
     with host() as (h, a, b):
         units, other = h.manager.home / '.config/systemd/user', h.root / 'other'
@@ -393,5 +425,6 @@ if __name__ == '__main__':
          ('T2 nothing changes when one topic could not follow', nothing_changes),
          ('T3 a release that does not run is left with one rollback', comes_back),
          ('T6 a topic where it does not start goes back by itself, or says that nothing starts', goes_back),
+         ('T7 one that stays busy: all come back without it, or its work is ended and it crosses', one_stays_busy),
          ('T4 a topic is there only when its entry says so', there),
          ('T5 an installation of another root is not part of it', of_others)] if c[0].startswith(ONLY)])
