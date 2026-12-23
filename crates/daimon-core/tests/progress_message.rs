@@ -6,16 +6,23 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::{Sim, caps, config};
-use daimon_core::Store;
+use common::{Sim, caps};
 use daimon_core::contract::{AdapterEvent, Capabilities, Request, SteerAck};
 use daimon_core::ids::{SessionId, Timestamp, TurnId};
 use daimon_core::model::{DeliveryState, ResultPart, Surface, TurnResult};
+use daimon_core::{CoreConfig, Store};
 
 fn plain() -> Capabilities {
     Capabilities {
         part_audiences: false,
         ..caps()
+    }
+}
+
+fn config() -> CoreConfig {
+    CoreConfig {
+        progress_message: true,
+        ..common::config()
     }
 }
 

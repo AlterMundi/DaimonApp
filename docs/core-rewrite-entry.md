@@ -1540,6 +1540,9 @@ the progress message is those with its message id (`progress.rs` of the core):
 | "message to edit not found" | one new message with all that one held, and the new text |
 | Any other refusal | the message stays; what follows begins a new one, silent too |
 
+The core does this only for an entry whose writer can keep such a message
+(`progress_message` of its configuration, on in `daimon-entry`).
+
 The relay lets an edit or a deletion reach only a message that it sent to this
 conversation itself; it knows them from its log after a restart. With a relay of
 before this, each text is a silent message of its own. Journey:

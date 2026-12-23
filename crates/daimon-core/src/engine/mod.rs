@@ -64,6 +64,10 @@ pub use wait::{Watch, look};
 /// Tunables of the core. Every bound of F12 is here.
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
+    /// Whether this entry's Telegram writer keeps one progress message per
+    /// turn (#1931): it can edit a message, and take the answer out of it.
+    /// Without, each text of a running turn is a message of its own.
+    pub progress_message: bool,
     /// How long a turn may stay silent (no text, tool, acknowledgement or
     /// call from its adapter) before the core asks it to stop and, without
     /// an outcome, records it uncertain. Evidence of work starts it again.
@@ -169,6 +173,7 @@ impl Default for CoreConfig {
             outside_consult: false,
             require_binding: false,
             require_conformance: false,
+            progress_message: false,
             automatic_limit: 50,
             consult_chain_limit: 5,
             human_goal_limit: 500,

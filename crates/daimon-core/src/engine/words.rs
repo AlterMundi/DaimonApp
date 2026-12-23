@@ -270,7 +270,8 @@ impl Core {
             // What answers a message sent during the turn is a message of its
             // own; any other text stands in the turn's progress message
             // (#1931).
-            let progress = (to.surface == Surface::Telegram
+            let progress = (self.config.progress_message
+                && to.surface == Surface::Telegram
                 && !first.is_some_and(|o| self.steered(tid, o)))
             .then_some(ProgressText::Stands);
             let texts = surface_texts(to.surface, &text);
