@@ -19,6 +19,7 @@ mod limits;
 mod model_registry;
 mod models;
 mod nexus;
+mod pool_call;
 mod render;
 mod repetition;
 mod stop_phrase;

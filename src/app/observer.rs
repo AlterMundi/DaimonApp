@@ -208,6 +208,7 @@ pub(super) fn handle(app: &App, human: i64, origin: ReturnRoute, args: &[&str]) 
             Ok(Refresh::Unchanged(card)) => format!("Source unchanged; no synthesis call.\n\n{}",render_checked(&shared,key,human,&name,&card)),
             Ok(Refresh::Updated(card)) => render_checked(&shared,key,human,&name,&card),
             Ok(Refresh::Retained(phase)) => format!("Observer attempt is {phase}; no model call was repeated. Inspect the retained /interaction summary #{name}. An uncertain attempt requires /interaction observe #{name} --retry."),
+            Err(error) if crate::pool_call::rejected(&error).is_some() => format!("Observer synthesis for #{name} was rejected before provider work ({}). Nothing is retried automatically; /interaction observe #{name} prepares a new attempt without --retry.", crate::pool_call::rejected(&error).map_or("pool_rejected", |r| r.label())),
             Err(_) => "Observer refresh could not be confirmed. Retained cards/originals remain available; no worker was resumed and no synthesis is retried automatically.".into(),
         });
     });
@@ -223,6 +224,9 @@ enum Refresh {
 // Only emit fixed diagnostic labels. Native errors may contain private source
 // text or provider details, so never interpolate their display chain into logs.
 fn failure_code(error: &anyhow::Error) -> &'static str {
+    if let Some(rejection) = crate::pool_call::rejected(error) {
+        return rejection.label();
+    }
     for cause in error.chain() {
         match cause.to_string().as_str() {
             "handoff selection outside source" => return "support_outside_source",
@@ -240,6 +244,9 @@ fn failure_code(error: &anyhow::Error) -> &'static str {
                 return "card_revision_changed";
             }
             "handoff summarizer attempted non-summary activity" => return "non_summary_activity",
+            crate::pool_call::TIMED_OUT => return "pool_timeout",
+            crate::pool_call::FAILED => return "pool_failed",
+            crate::pool_call::MALFORMED => return "pool_malformed",
             "handoff summary did not complete" => return "native_turn_incomplete",
             "handoff summarizer requested interaction; no topic created" => {
                 return "interaction_requested";
@@ -333,27 +340,49 @@ async fn refresh(
                     permit = shared.observer_preparations.acquire() => permit?,
                 };
                 shared.store.validate_owned_binding(key, human, native)?;
-                let mut synthesis = session.clone();
-                if let Some(model) = &cfg.observer_model {
-                    synthesis.model = Some(model.clone());
-                }
-                let (summary, supports) = shared
-                    .codex
-                    .summarize_context_with_effort(
-                        &synthesis,
-                        &format!("Observer #{name}"),
-                        &context,
-                        POLICY,
-                        cfg.observer_reasoning_effort.as_deref(),
-                    )
-                    .await?;
+                // The owner-selected pool summarizer has no native fallback.
+                let (summary, supports) = match crate::interaction::pool_summarizer(
+                    Some(&cfg),
+                    crate::interaction::SummaryUse::Observer,
+                ) {
+                    Some(pool) => {
+                        crate::pool_call::summarize(
+                            &pool.socket,
+                            &pool.model,
+                            POLICY,
+                            &format!("Observer #{name}"),
+                            &context,
+                        )
+                        .await?
+                    }
+                    None => {
+                        let mut synthesis = session.clone();
+                        if let Some(model) = &cfg.observer_model {
+                            synthesis.model = Some(model.clone());
+                        }
+                        shared
+                            .codex
+                            .summarize_context_with_effort(
+                                &synthesis,
+                                &format!("Observer #{name}"),
+                                &context,
+                                POLICY,
+                                cfg.observer_reasoning_effort.as_deref(),
+                            )
+                            .await?
+                    }
+                };
                 shared
                     .store
                     .observer_commit(key, human, &attempt, &summary, &supports)
             }
             .await;
             if let Err(error) = &result {
-                shared.store.observer_uncertain(&attempt.id)?;
+                if crate::pool_call::rejected(error).is_some() {
+                    shared.store.observer_rejected(&attempt.id)?;
+                } else {
+                    shared.store.observer_uncertain(&attempt.id)?;
+                }
                 tracing::warn!(attempt = %attempt.id, failure_code = failure_code(error), "Observer synthesis unconfirmed; retained without automatic retry");
             }
             result.map(Refresh::Updated)
@@ -410,6 +439,24 @@ mod diagnostic_tests {
     use super::failure_code;
 
     #[test]
+    fn pool_failures_have_fixed_labels() {
+        assert_eq!(
+            failure_code(&anyhow::anyhow!(crate::pool_call::TIMED_OUT)),
+            "pool_timeout"
+        );
+        assert_eq!(
+            failure_code(&anyhow::anyhow!(crate::pool_call::FAILED)),
+            "pool_failed"
+        );
+        assert_eq!(
+            failure_code(&anyhow::anyhow!(crate::pool_call::MALFORMED)),
+            "pool_malformed"
+        );
+        let busy: anyhow::Error = crate::pool_call::Rejected { code: "busy" }.into();
+        assert_eq!(failure_code(&busy.context("outer")), "pool_busy");
+    }
+
+    #[test]
     fn portfolio_budget_reports_omitted_unicode_evidence_without_partial_records() {
         let first = serde_json::json!({"selector":"t7","evidence":"🦉".repeat(15_000)});
         let second = serde_json::json!({"selector":"t8","evidence":"🦉".repeat(15_000)});
@@ -455,6 +502,7 @@ async fn candidate(shared: Arc<AppShared>, key: SessionKey, human: i64, name: St
                 Ok(Refresh::Updated(_)) => "source reconciled; summary updated".to_owned(),
                 Ok(Refresh::Unchanged(_)) => "source reconciled; unchanged summary reused".to_owned(),
                 Ok(Refresh::Retained(phase)) => format!("refresh retained as {phase}; no synthesis repeated"),
+                Err(error) if crate::pool_call::rejected(&error).is_some() => "refresh rejected before provider work; a later refresh may try again".to_owned(),
                 Err(_) => "refresh unconfirmed; retained evidence only".to_owned(),
             }
         } else { "recent locally reconciled card reused; no native/model call".to_owned() };

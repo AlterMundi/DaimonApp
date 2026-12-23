@@ -177,7 +177,9 @@ impl Store {
         }
         let prior:Option<String>=tx.query_row("SELECT phase FROM interaction_observer_attempts WHERE session_id=?1 AND native_thread=?2 AND source_revision=?3 AND policy=?4 ORDER BY rowid DESC LIMIT 1",
             params![session,native,revision,OBSERVER_POLICY],|r|r.get(0)).optional()?;
+        // A definite pool rejection reached no provider and releases its source.
         if let Some(phase) = prior
+            && phase != "rejected"
             && !(phase == "uncertain" && retry)
         {
             return Ok(ObserverPreparation::Retained(phase));
@@ -223,6 +225,13 @@ impl Store {
             source: retained,
             expected_revision: expected,
         }))
+    }
+
+    /// Nothing reached a provider (pool-call rejected the request or it was never
+    /// sent): a later explicit refresh may prepare a new attempt without --retry.
+    pub fn observer_rejected(&self, id: &str) -> Result<()> {
+        self.conn.lock().expect("store mutex poisoned").execute("UPDATE interaction_observer_attempts SET phase='rejected' WHERE id=?1 AND phase='summarizing' AND instance_id=?2",params![id,self.instance_id])?;
+        Ok(())
     }
 
     pub fn observer_uncertain(&self, id: &str) -> Result<()> {
@@ -486,6 +495,31 @@ mod tests {
                 .is_none()
         );
     }
+    #[test]
+    fn pool_rejection_releases_the_attempt_without_retry_and_uncertainty_still_holds() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let key = SessionKey::new(100, Some(7));
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        store.ensure_session(key, 100, &defaults).unwrap();
+        store
+            .set_session_codex_thread(key, "native-source")
+            .unwrap();
+        let first = ready(&store, key, &source("one", &["turn-a"]), 0, false);
+        store.observer_rejected(&first.id).unwrap();
+        let second = ready(&store, key, &source("one", &["turn-a"]), 0, false);
+        assert_ne!(first.id, second.id);
+        assert!(
+            store
+                .observer_commit(key, 100, &first, "Never sent", &[0])
+                .is_err()
+        );
+        store.observer_uncertain(&second.id).unwrap();
+        assert!(
+            matches!(store.observer_prepare(key,100,&source("one",&["turn-a"]),0,false).unwrap(),ObserverPreparation::Retained(ref phase) if phase=="uncertain")
+        );
+    }
+
     #[test]
     fn restart_retains_uncertain_synthesis_without_replay_and_explicit_retry_preserves_history() {
         let file = tempfile::NamedTempFile::new().unwrap();
