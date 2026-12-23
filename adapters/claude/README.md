@@ -287,6 +287,16 @@ it in the Telegram topic as an ordinary message labeled with the iteration,
 at most 64 per turn and 3000 characters each. Checkpoints are progress only:
 the canonical final reply is unchanged, and a resident turn recovered after a
 Gateway replacement does not repost checkpoints it already emitted.
+Claude Code 2.1.325 to 2.1.354 sends no `active_goal` event through the Agent
+SDK, only its `Stop hook feedback` message after each unmet check, and after
+nine unmet checks without tool work it closes the turn as a success with an
+empty result. The adapter keeps each complete answer that a check held back:
+the first one, and those that followed tool work or a new message from the
+person. The remaining replies are repetitions. When the nine checks close the
+turn, the kept answers are its reply. When the goal is met later, the answers
+to the person precede the last words. When the turn ends in an error, a limit
+or a Stop, its outcome is unchanged and the kept answers go to the topic as
+checkpoints.
 Deploy and roll back the Gateway binary
 and Claude adapter together, since older workers reject the added start field.
 

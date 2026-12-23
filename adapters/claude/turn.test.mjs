@@ -660,6 +660,104 @@ test('Claude goal iterations publish their last root reply as checkpoints', asyn
   ]);
 });
 
+// The frames Claude Code sends when a native goal is not met (recorded on
+// 2.1.325 to 2.1.354): each check's refusal is a synthetic user message, no
+// `active_goal` event comes, and after nine refusals without tool work the
+// turn ends as an empty success.
+const goalStream = (steps, end = {}) => ({ prompt }) => ({
+  async initializationResult() { return { claude_code_version: 'fixture-version' }; },
+  async mcpServerStatus() { return connected; },
+  async supportedCommands() { return [{ name: 'goal' }]; },
+  async *[Symbol.asyncIterator]() {
+    const { uuid } = (await prompt.next()).value;
+    const base = { session_id: input.sessionId, parent_tool_use_id: null };
+    let id = 0;
+    for (const step of steps) {
+      if (step === 'lost') return;
+      if (step.steer) {
+        const { uuid: steered } = (await prompt.next()).value;
+        yield { ...base, type: 'system', subtype: 'status', user_message_uuids: [uuid, steered] };
+        continue;
+      }
+      yield step === 'not met'
+        ? { ...base, type: 'user', isSynthetic: true, message: { role: 'user',
+          content: [{ type: 'text', text: 'Stop hook feedback:\n[a person has answered]: Nobody has answered yet.' }] } }
+        : { ...base, type: 'assistant', message: { id: 'msg_' + id++, content: [step === 'tool'
+          ? { type: 'tool_use', id: 'toolu_' + id, name: 'Bash', input: {} } : { type: 'text', text: step }] } };
+    }
+    yield { ...base, type: 'result', subtype: 'success', is_error: false, terminal_reason: 'completed',
+      stop_reason: 'end_turn', result: '', user_message_uuid: uuid, user_message_uuids: [uuid], ...end };
+  },
+  close() {},
+});
+const waits = count => Array.from({ length: count }, (_, i) => [`Still waiting ${i}.`, 'not met']).flat();
+const goalTurn = async (steps, end, extra = {}) => {
+  const checkpoints = [];
+  const outcome = await runClaudeTurn(options({ beforeSubmit: () => true, query: goalStream(steps, end),
+    onProgress: async item => { if (item.kind === 'checkpoint') checkpoints.push(item.text); }, ...extra }));
+  return { outcome, checkpoints };
+};
+
+test('a goal that blocks the end nine times never costs the person the answer', async () => {
+  const { outcome, checkpoints } = await goalTurn(['The real answer.', 'not met', ...waits(8)]);
+  assert.equal(outcome.phase, 'completed', JSON.stringify(outcome));
+  assert.equal(outcome.text, 'The real answer.');
+  assert.deepEqual(checkpoints, []);
+});
+
+test('answers that followed work are kept and only the bare repetitions are dropped', async () => {
+  const { outcome } = await goalTurn(['Let me look.', 'tool', 'First answer.', 'not met', ...waits(2),
+    'tool', 'Found it.', 'not met', ...waits(8)]);
+  assert.equal(outcome.text, 'First answer.\n\nFound it.');
+});
+
+test('a goal met later keeps the answer already given to the person', async () => {
+  const steps = ['The real answer.', 'not met', 'Still waiting.', 'not met', 'The goal is met.'];
+  const { outcome } = await goalTurn(steps, { result: 'The goal is met.' });
+  assert.equal(outcome.text, 'The real answer.\n\nThe goal is met.');
+  // The turn that sets the goal has no answer before its end.
+  const set = await goalTurn(steps, { result: 'The goal is met.' },
+    { input: { ...input, text: '/goal a person has answered', nativeGoalCommand: true } });
+  assert.equal(set.outcome.text, 'The goal is met.');
+});
+
+test('the answer to a message sent during the goal is not taken for a repetition', async () => {
+  const steer = { id: '3f0c1f0a-52c1-4a7e-9a6e-0d5f3f0f9b11', text: 'And the other question?' };
+  const { outcome } = await goalTurn(['The real answer.', 'not met', 'Still waiting.', 'not met', { steer: true },
+    'The other answer.', 'not met', ...waits(8)], {}, { steering: {
+    ready: async () => {}, admit: async () => true, close() {}, result: async () => {},
+    accepted: async () => {}, messages: (async function* () { yield steer; })(),
+  } });
+  assert.equal(outcome.text, 'The real answer.\n\nThe other answer.', JSON.stringify(outcome));
+});
+
+test('joined answers carry one worker declaration, at their end', async () => {
+  const declared = id => `<daimon-result>{"requests":["${id}"],"covered":[]}</daimon-result>`;
+  const { outcome } = await goalTurn([`One.\n${declared('a')}`, 'not met', 'tool', `Two.\n${declared('b')}`,
+    'not met', ...waits(8)]);
+  assert.equal(outcome.text, `One.\n\nTwo.\n${declared('b')}`);
+});
+
+test('an answer given before the goal went wrong still reaches the topic', async () => {
+  const long = 'Á'.repeat(4000);
+  const failed = await goalTurn([long, 'not met', 'tool'],
+    { subtype: 'error_during_execution', is_error: true, result: undefined });
+  assert.equal(failed.outcome.phase, 'uncertain');
+  assert.equal(failed.checkpoints.length, 3);
+  assert.equal(failed.checkpoints.join(''), long);
+  const lost = await goalTurn(['The real answer.', 'not met', 'lost']);
+  assert.equal(lost.outcome.reason, 'claude_result_unobserved');
+  assert.deepEqual(lost.checkpoints, ['The real answer.']);
+});
+
+test('an empty success without any completed answer stays unqualified', async () => {
+  for (const steps of [[], ['Let me look.', 'tool'], ['Let me look.', 'tool', 'not met']]) {
+    const { outcome, checkpoints } = await goalTurn(steps);
+    assert.equal(outcome.reason, 'claude_result_unqualified');
+    assert.deepEqual(checkpoints, []);
+  }
+});
+
 test('pinned Agent SDK observes the effective MCP catalog without releasing a prompt',
   { skip: !sdkPath || !claudePath, timeout: 25_000 }, async () => {
     const { query, tool, createSdkMcpServer } = await import(pathToFileURL(sdkPath));

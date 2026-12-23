@@ -52,6 +52,25 @@ async function boundedRootReply(text, outputDirectory) {
   return reply;
 }
 
+// Claude's own frame for a refused end of turn (a native goal not met yet, or
+// another Stop hook): what the turn had just said was a complete answer.
+function endRefused(event) {
+  const content = event.message?.content;
+  const text = typeof content === 'string' ? content : content?.[0]?.text;
+  return event.type === 'user' && event.isSynthetic === true && event.parent_tool_use_id == null
+    && typeof text === 'string' && text.startsWith('Stop hook feedback:');
+}
+
+// One reply out of several complete ones. The worker's declaration is read
+// only at the end of the text, so the latest one closes it.
+const DECLARATION = /\n<daimon-result>[^\n]*<\/daimon-result>$/;
+const visibleAnswer = text => text.trim().replace(DECLARATION, '').trimEnd();
+function joinedAnswers(texts) {
+  const declaration = texts.map(text => text.trim().match(DECLARATION)?.[0]).findLast(Boolean) ?? '';
+  const bodies = texts.map(visibleAnswer);
+  return [...new Set(bodies)].join('\n\n') + declaration;
+}
+
 const MAX_ACKNOWLEDGEMENT_BYTES = 4000;
 const MAX_ACKNOWLEDGEMENT_QUESTION_BYTES = 1000;
 const ACKNOWLEDGEMENT_SCHEMA = {
@@ -475,6 +494,49 @@ export async function runClaudeTurn({
   let goalReply;
   let goalIteration = 0;
   let remainingCheckpoints = 64;
+  // Complete answers after which a goal kept the turn open. A continuation
+  // that only repeats (no tool work, no new words from the person) is no answer.
+  const MAX_KEPT_ANSWERS = 64;
+  let answers = [];
+  let said;
+  let freshAnswer = true;
+  let forPerson = !input.nativeGoalCommand;
+  const heard = new Set();
+  function followAnswer(event) {
+    if (event.type === 'assistant' && event.parent_tool_use_id == null && !event.error && !event.aborted
+        && !event.ambient && Array.isArray(event.message?.content)) {
+      for (const block of event.message.content) {
+        if (block?.type === 'tool_use') {
+          said = undefined; // Words before a tool call are not the turn's end.
+          freshAnswer = true;
+        } else if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) said = block.text;
+      }
+    }
+    if (!endRefused(event)) return;
+    if (said && freshAnswer) {
+      // Keep the first and the newest when a long goal passes the bound.
+      if (answers.length === MAX_KEPT_ANSWERS) answers.splice(1, 1);
+      answers.push({ text: said, forPerson });
+      freshAnswer = forPerson = false;
+    }
+    said = undefined;
+  }
+  function nextAnswers() {
+    answers = [];
+    said = undefined;
+    freshAnswer = forPerson = true;
+  }
+  // The turn ended some other way (error, limit, Stop, lost stream). Its
+  // outcome stays what it is, and the answers already complete go to the topic.
+  async function postKeptAnswers() {
+    if (!onProgress || rootOutcome || !answers.length) return;
+    let rest = visibleAnswer(joinedAnswers(answers.map(answer => answer.text)));
+    for (let iteration = 1; rest && iteration <= MAX_KEPT_ANSWERS; iteration++) {
+      const text = utf8Prefix(Buffer.from(rest), MAX_CHECKPOINT_BYTES);
+      await onProgress({ kind: 'checkpoint', iteration, text });
+      rest = rest.slice(text.length);
+    }
+  }
   let steeringReady = false;
   let steerDeadline;
   let interruptSupported = false;
@@ -729,6 +791,7 @@ export async function runClaudeTurn({
           && event.capabilities.includes('interrupt_cancel_queued_v1');
       }
       if (!dispatched || event.session_id !== input.sessionId) continue;
+      followAnswer(event);
       if (onProgress && !rootOutcome) {
         if (event.type === 'assistant' && event.parent_tool_use_id == null && !event.error
             && !event.ambient && Array.isArray(event.message?.content)) {
@@ -783,6 +846,13 @@ export async function runClaudeTurn({
       }
       const answered = event.user_message_uuids
         ?? (event.user_message_uuid ? [event.user_message_uuid] : []);
+      for (const id of answered) {
+        // The person spoke during the goal: the next words answer them.
+        if (submitted.has(id) && !heard.has(id)) {
+          heard.add(id);
+          freshAnswer = forPerson = true;
+        }
+      }
       const rootReply = !rootOutcome && answered.includes(input.id) && event.parent_tool_use_id == null
         && ((event.type === 'assistant' && !event.error && !event.aborted)
           || (event.type === 'stream_event' && event.event?.type !== 'ping'));
@@ -836,11 +906,18 @@ export async function runClaudeTurn({
           ? { phase: 'completed', sessionId: input.sessionId, ...accepted }
           : { phase: 'uncertain', sessionId: input.sessionId, reason: 'claude_acknowledgement_unqualified' });
       }
-      const successful = event.subtype === 'success' && event.is_error === false
-        && typeof event.result === 'string' && event.result.trim()
-        && (!rootOutcome || Buffer.byteLength(event.result) <= MAX_RESULT_BYTES);
-      const emptySuccess = event.subtype === 'success' && event.is_error === false
-        && typeof event.result === 'string' && !event.result.trim();
+      const ended = event.subtype === 'success' && event.is_error === false && typeof event.result === 'string';
+      // A goal that blocks the end nine times makes Claude close the turn as an
+      // empty success; one met later reports only its last words. Neither may
+      // cost the person an answer the turn had completed (#1936).
+      let reply = ended ? event.result : '';
+      if (ended && answers.length) {
+        reply = reply.trim()
+          ? joinedAnswers([...answers.filter(answer => answer.forPerson).map(answer => answer.text), reply])
+          : joinedAnswers(answers.map(answer => answer.text));
+      }
+      const successful = ended && reply.trim() && (!rootOutcome || Buffer.byteLength(reply) <= MAX_RESULT_BYTES);
+      const emptySuccess = ended && !reply.trim();
       if (!rootOutcome && interruptPending && answered.length === 1 && answered[0] === input.id) {
         let receipt = interruptReceipt;
         const receiptWaitMs = Math.min(750, 2750 - (performance.now() - interruptStartedAt));
@@ -861,8 +938,9 @@ export async function runClaudeTurn({
             && new Set(receipt.cancelled).size === submitted.size
             && receipt.cancelled.every(id => submitted.has(id))) {
           if (successful) {
+            answers = [];
             return withTurnEvidence({ phase: 'completed', sessionId: input.sessionId,
-              ...await boundedRootReply(event.result, profile.outputDirectory), cancelled: receipt.cancelled });
+              ...await boundedRootReply(reply, profile.outputDirectory), cancelled: receipt.cancelled });
           }
           if (emptySuccess || (event.is_error === true && event.subtype === 'error_during_execution')) {
             return withTurnEvidence({ phase: 'interrupted', sessionId: input.sessionId, cancelled: receipt.cancelled });
@@ -883,7 +961,8 @@ export async function runClaudeTurn({
           return withTurnEvidence({ phase: 'uncertain', reason, sessionId: input.sessionId });
         }
         rootOutcome = { phase: 'completed', sessionId: input.sessionId,
-          ...await boundedRootReply(event.result, profile.outputDirectory) };
+          ...await boundedRootReply(reply, profile.outputDirectory) };
+        nextAnswers();
         steering?.close();
         if (consumed.length) await steering.result(consumed, null);
         if (interruptSignal?.aborted) return withTurnEvidence(rootOutcome);
@@ -893,7 +972,8 @@ export async function runClaudeTurn({
           steerDeadline = setTimeout(() => abortController.abort(), 120_000);
         }
       } else if (successful && consumed.length) {
-        await steering.result(consumed, event.result);
+        await steering.result(consumed, reply);
+        nextAnswers();
       }
       if (successful) for (const id of consumed) outstanding.delete(id);
       if (!outstanding.size) return withTurnEvidence(rootOutcome);
@@ -906,6 +986,7 @@ export async function runClaudeTurn({
     if (dispatched && throttle && !rootOutcome) return withTurnEvidence(throttled(false));
     // Provider errors can include secrets and private input. Outcome only.
   } finally {
+    await postKeptAnswers().catch(() => {});
     clearTimeout(timer);
     clearTimeout(steerDeadline);
     steering?.close();
