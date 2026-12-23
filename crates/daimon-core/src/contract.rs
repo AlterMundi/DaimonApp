@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 15,
+    minor: 16,
 };
 
 impl ContractVersion {
@@ -138,6 +138,10 @@ pub struct TaskEnded {
     /// Its exit code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// The harness told nobody and will not (1.16): the subagent that started
+    /// it was gone. The core does not wait for the harness to tell it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untold: bool,
     /// Where its output is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,

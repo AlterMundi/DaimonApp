@@ -815,6 +815,34 @@ fn a_task_of_the_harness_comes_back_as_a_worker_does() {
     }
 }
 
+/// The harness says that it told nobody of an end: the core tells it at once,
+/// also where the task had left the list before.
+#[test]
+fn an_end_the_harness_told_nobody_does_not_wait() {
+    for left_before in [false, true] {
+        let mut s = with(listing(true));
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "review it");
+        let (turn, _) = s.start(&sid);
+        tasks(&mut s, &sid, &["build"], &[]);
+        s.complete(&sid, &turn, "a subagent builds it");
+        if left_before {
+            tasks(&mut s, &sid, &[], &[]);
+        }
+        let end = TaskEnded {
+            untold: true,
+            ..failed("build")
+        };
+        tasks(&mut s, &sid, &[], &[end]);
+        s.advance(0);
+        let (turn, input) = next(&mut s, &sid).expect("told at once");
+        assert!(input.text.contains("exit code 3"), "{}", input.text);
+        s.complete(&sid, &turn, "seen");
+        s.advance(config().wait_background_grace_ms + 1);
+        assert!(next(&mut s, &sid).is_none(), "told once");
+    }
+}
+
 /// The harness told the model of the end itself, by the task's id: the core
 /// does not say it again. A text or a turn that says nothing of it is no
 /// evidence that the model knows.
