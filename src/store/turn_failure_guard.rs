@@ -1,8 +1,10 @@
 //! A topic whose turns keep failing must not fail silently. Consecutive failed
 //! turns open one durable Alerts incident per episode (through the existing
 //! goal-recovery outbox and adapter) and one visible notice for the paired
-//! human in that topic. A later completed turn resolves the incident. The
-//! guard only observes settled turns: it starts, retries or replays no work.
+//! human in that topic, the general conversation included. A later completed
+//! turn resolves the incident, with one short all-clear in the topic when the
+//! notice was sent. The guard only observes settled turns: it starts, retries
+//! or replays no work.
 use super::*;
 use crate::config::GoalRecoveryAlerts;
 use serde_json::{Value, json};
@@ -72,14 +74,56 @@ fn problem_code(reason: &str) -> &'static str {
     }
 }
 
-/// One short line per failure episode. The cause is named only when it is
-/// known, in plain words; the internal reason code stays in the incident.
-pub(crate) fn notice_text(reason: &str, _incident: bool) -> String {
-    match super::silence::cause_words(reason, true) {
-        Some(why) => format!(
-            "Esta sesión falló varias veces seguidas ({why}). Tus mensajes quedan guardados; los entrego cuando vuelva a responder."
-        ),
-        None => "Esta sesión falló varias veces seguidas. Tus mensajes quedan guardados; los entrego cuando vuelva a responder.".to_owned(),
+/// How the paired human is addressed in these notices.
+pub(crate) struct NoticeVoice {
+    pub(crate) spanish: bool,
+    /// The general conversation: its notice does not suggest a fresh session,
+    /// which would drop the daimon's main thread of work.
+    pub(crate) general: Option<SessionKey>,
+}
+
+/// The one notice of a failure episode: what happened, that the messages are
+/// kept, and what the human can do. The cause is named only when it is known,
+/// in plain words; the internal reason code stays in the incident.
+pub(crate) fn notice_text(reason: &str, voice: &NoticeVoice, general: bool) -> String {
+    let es = voice.spanish;
+    let why = super::silence::cause_words(reason, es)
+        .map(|why| format!(" ({why})"))
+        .unwrap_or_default();
+    // An original whose native session is gone is never redelivered by itself.
+    let kept = match (reason.contains("session_missing"), es) {
+        (true, true) => "Tus mensajes quedan guardados.",
+        (true, false) => "Your messages are kept.",
+        (false, true) => {
+            "Tus mensajes quedan guardados: los entrego cuando vuelva a responder, no hace falta reenviarlos."
+        }
+        (false, false) => {
+            "Your messages are kept: I will deliver them when it answers again, no need to resend them."
+        }
+    };
+    let way_out = match (general, es) {
+        (true, true) => "Mientras tanto podés seguir en otro topic.",
+        (true, false) => "Meanwhile you can go on in another topic.",
+        (false, true) => {
+            "Si no querés esperar, /new abre una sesión nueva en este topic; empieza sin lo hablado hasta ahora."
+        }
+        (false, false) => {
+            "If you would rather not wait, /new opens a fresh session in this topic; it starts without what was said so far."
+        }
+    };
+    if es {
+        format!("Esta sesión falló varias veces seguidas{why}. {kept} {way_out}")
+    } else {
+        format!("This session failed several times in a row{why}. {kept} {way_out}")
+    }
+}
+
+/// The all-clear of an episode whose notice was sent.
+fn resolved_text(spanish: bool) -> &'static str {
+    if spanish {
+        "Esta sesión ya volvió a responder."
+    } else {
+        "This session is answering again."
     }
 }
 
@@ -108,12 +152,13 @@ impl Store {
     }
 
     /// Open, refresh or resolve failure episodes for the human's topics.
-    /// Returns the topics that received a new visible notice.
+    /// Returns the topics that received a new visible notice or all-clear.
     pub(crate) fn turn_failure_guard_prepare(
         &self,
         human: i64,
         alerts: Option<&GoalRecoveryAlerts>,
         now: i64,
+        voice: &NoticeVoice,
     ) -> Result<Vec<SessionKey>> {
         let alerts = alerts.filter(|a| a.human_id == human);
         let mut conn = self.conn.lock().expect("store mutex poisoned");
@@ -160,6 +205,30 @@ impl Store {
                         payload["action"] =
                             json!("No action is needed. This notice started no work.");
                         insert_outbox(&tx, settings, &incident, &payload)?;
+                    }
+                    // The all-clear answers a notice the human saw: it is
+                    // written only after one, on the turn that completed, and
+                    // the publication scope checks again that it was sent.
+                    let cleared = tx.execute(
+                        "INSERT OR IGNORE INTO topic_publications
+                           (local_turn,session_id,human_id,kind,source,body,phase,instance_id)
+                         SELECT MIN(t.id),t.session_id,?3,'turn_failure_notice',?4||':resolved',?5,'ready',''
+                         FROM turns t WHERE t.session_id=?1 AND t.id>=?2 AND t.status='completed'
+                           AND t.from_user_id=?3
+                           AND EXISTS(SELECT 1 FROM topic_publications p
+                             WHERE p.kind='turn_failure_notice' AND p.source=?4 AND p.session_id=?1
+                               AND p.phase IN ('publishing','sent'))
+                         HAVING MIN(t.id) IS NOT NULL",
+                        params![
+                            session,
+                            first,
+                            human,
+                            incident,
+                            resolved_text(voice.spanish)
+                        ],
+                    )?;
+                    if cleared > 0 {
+                        noticed.push(session_key(&tx, session)?);
                     }
                 } else {
                     // Refresh the retained episode locally; Alerts keeps one open revision.
@@ -218,6 +287,7 @@ impl Store {
                 insert_outbox(&tx, settings, &incident, &payload)?;
             }
             // One notice per episode, anchored to the newest failed turn.
+            let key = session_key(&tx, session)?;
             let notice = tx.execute(
                 "INSERT OR IGNORE INTO topic_publications
                    (local_turn,session_id,human_id,kind,source,body,phase,instance_id)
@@ -230,7 +300,7 @@ impl Store {
                     session,
                     human,
                     incident,
-                    notice_text(&reason, alerts.is_some())
+                    notice_text(&reason, voice, voice.general == Some(key))
                 ],
             )?;
             if notice > 0 {
@@ -243,12 +313,7 @@ impl Store {
                        AND json_extract(i.doc,'$.local_turn') BETWEEN ?4 AND ?5",
                     params![session, human, now, first, last],
                 )?;
-                let key: (i64, i64) = tx.query_row(
-                    "SELECT chat_id,thread_id FROM sessions WHERE id=?1",
-                    [session],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                noticed.push(SessionKey::new(key.0, Some(key.1)));
+                noticed.push(key);
             }
         }
         // Reasons only matter for recent turns.
@@ -259,6 +324,15 @@ impl Store {
         tx.commit()?;
         Ok(noticed)
     }
+}
+
+fn session_key(conn: &Connection, session: i64) -> Result<SessionKey> {
+    let (chat, thread): (i64, i64) = conn.query_row(
+        "SELECT chat_id,thread_id FROM sessions WHERE id=?1",
+        [session],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(SessionKey::new(chat, Some(thread)))
 }
 
 fn open_payload(
@@ -307,6 +381,13 @@ mod tests {
             receiving_scope: "fictional-human".into(),
             resource_ref: "fictional-topics".into(),
             after_seconds: 600,
+        }
+    }
+
+    fn voice() -> NoticeVoice {
+        NoticeVoice {
+            spanish: true,
+            general: None,
         }
     }
 
@@ -421,21 +502,21 @@ mod tests {
         turn(&store, session, "failed", Some(reason));
         assert!(
             store
-                .turn_failure_guard_prepare(100, Some(&alerts), now)
+                .turn_failure_guard_prepare(100, Some(&alerts), now, &voice())
                 .unwrap()
                 .is_empty(),
             "Two failures do not open an episode"
         );
         turn(&store, session, "failed", Some(reason));
         let noticed = store
-            .turn_failure_guard_prepare(100, Some(&alerts), now)
+            .turn_failure_guard_prepare(100, Some(&alerts), now, &voice())
             .unwrap();
         assert_eq!(noticed, vec![SessionKey::new(100, Some(7))]);
         for _ in 0..3 {
             turn(&store, session, "failed", Some(reason));
             assert!(
                 store
-                    .turn_failure_guard_prepare(100, Some(&alerts), now)
+                    .turn_failure_guard_prepare(100, Some(&alerts), now, &voice())
                     .unwrap()
                     .is_empty(),
                 "Retries must not repeat the notice"
@@ -460,7 +541,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(body, notice_text(reason, true));
+        assert_eq!(body, notice_text(reason, &voice(), false));
         assert!(!body.contains(reason), "No internal reason code: {body}");
         assert!(!body.contains("incidente"), "No internal jargon: {body}");
         let receipt = json!({"schema":"daimon-alerts/v1","producer_id":alerts.producer_id,
@@ -469,7 +550,7 @@ mod tests {
 
         turn(&store, session, "completed", None);
         store
-            .turn_failure_guard_prepare(100, Some(&alerts), now)
+            .turn_failure_guard_prepare(100, Some(&alerts), now, &voice())
             .unwrap();
         let resolved = store.goal_recovery_alerts_due(&alerts).unwrap().remove(0);
         assert_eq!(resolved["revision"], 2);
@@ -500,7 +581,7 @@ mod tests {
         }
         assert_eq!(
             store
-                .turn_failure_guard_prepare(100, Some(&alerts), now)
+                .turn_failure_guard_prepare(100, Some(&alerts), now, &voice())
                 .unwrap()
                 .len(),
             1
@@ -534,7 +615,7 @@ mod tests {
         }
         assert!(
             store
-                .turn_failure_guard_prepare(100, None, now + FAILURE_WINDOW_SECONDS + 60)
+                .turn_failure_guard_prepare(100, None, now + FAILURE_WINDOW_SECONDS + 60, &voice())
                 .unwrap()
                 .is_empty(),
             "An old streak is not announced as current"
@@ -554,7 +635,7 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .turn_failure_guard_prepare(100, None, now)
+                .turn_failure_guard_prepare(100, None, now, &voice())
                 .unwrap()
                 .is_empty(),
             "Failures spread beyond the window are not one streak"
@@ -562,7 +643,7 @@ mod tests {
         turn(&store, session, "failed", Some("console_writer_busy"));
         assert_eq!(
             store
-                .turn_failure_guard_prepare(100, None, now)
+                .turn_failure_guard_prepare(100, None, now, &voice())
                 .unwrap()
                 .len(),
             1
@@ -578,7 +659,7 @@ mod tests {
             .unwrap()
             .query_row("SELECT body FROM topic_publications", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(body, notice_text("console_writer_busy", false));
+        assert_eq!(body, notice_text("console_writer_busy", &voice(), false));
         assert_eq!(
             count(&store, "SELECT COUNT(*) FROM incoming_updates"),
             0,
@@ -587,7 +668,7 @@ mod tests {
         // Another human's topics are not observed.
         assert!(
             store
-                .turn_failure_guard_prepare(200, None, now)
+                .turn_failure_guard_prepare(200, None, now, &voice())
                 .unwrap()
                 .is_empty()
         );
@@ -601,7 +682,9 @@ mod tests {
         for _ in 0..3 {
             turn(&store, session, "failed", Some("console_writer_busy"));
         }
-        store.turn_failure_guard_prepare(100, None, now).unwrap();
+        store
+            .turn_failure_guard_prepare(100, None, now, &voice())
+            .unwrap();
         let claimed = store.topic_publication_claim(key, 100).unwrap().unwrap();
         assert_eq!(claimed.kind, "turn_failure_notice");
         assert!(
@@ -614,20 +697,167 @@ mod tests {
             turn(&store, session, "failed", None);
         }
         // Still the same open episode: no second notice.
-        store.turn_failure_guard_prepare(100, None, now).unwrap();
+        store
+            .turn_failure_guard_prepare(100, None, now, &voice())
+            .unwrap();
         assert!(store.topic_publication_claim(key, 100).unwrap().is_none());
 
         turn(&store, session, "completed", None);
-        store.turn_failure_guard_prepare(100, None, now).unwrap();
+        store
+            .turn_failure_guard_prepare(100, None, now, &voice())
+            .unwrap();
+        assert_eq!(publish(&store, key).unwrap(), resolved_text(true));
         for _ in 0..3 {
             turn(&store, session, "failed", None);
         }
-        store.turn_failure_guard_prepare(100, None, now).unwrap();
+        store
+            .turn_failure_guard_prepare(100, None, now, &voice())
+            .unwrap();
         turn(&store, session, "completed", None);
-        store.turn_failure_guard_prepare(100, None, now).unwrap();
+        store
+            .turn_failure_guard_prepare(100, None, now, &voice())
+            .unwrap();
         assert!(
             store.topic_publication_claim(key, 100).unwrap().is_none(),
             "An unsent notice of a resolved episode is retired"
         );
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM topic_publications WHERE source LIKE '%:resolved'"
+            ),
+            1,
+            "Only the episode whose notice was sent has an all-clear"
+        );
+    }
+
+    /// Claims, sends and finishes the next publication as the journal does.
+    fn publish(store: &Store, key: SessionKey) -> Option<String> {
+        let claimed = store.topic_publication_claim(key, 100).unwrap()?;
+        assert_eq!(claimed.kind, "turn_failure_notice");
+        assert!(claimed.direct);
+        let parts = store
+            .topic_publication_parts(claimed.id, std::slice::from_ref(&claimed.body))
+            .unwrap();
+        assert_eq!(parts.len(), 1);
+        assert!(store.topic_publication_reserve(claimed.id, 0).unwrap());
+        store
+            .topic_publication_receipt(claimed.id, 0, Some(claimed.id), false)
+            .unwrap();
+        store.topic_publication_finish(claimed.id).unwrap();
+        Some(claimed.body)
+    }
+
+    #[test]
+    fn a_console_that_cannot_start_is_told_once_in_its_thread_and_cleared_once() {
+        for spanish in [true, false] {
+            for general in [false, true] {
+                let (_file, store, session) = fixture();
+                let key = SessionKey::new(100, Some(7));
+                let voice = NoticeVoice {
+                    spanish,
+                    general: general.then_some(key),
+                };
+                let now = Utc::now().timestamp();
+                let observe = || {
+                    store
+                        .turn_failure_guard_prepare(100, None, now, &voice)
+                        .unwrap()
+                };
+                for _ in 0..3 {
+                    turn(&store, session, "failed", Some("console_unit_start_failed"));
+                }
+                assert_eq!(observe(), vec![key]);
+                let body = publish(&store, key).unwrap();
+                let (cause, kept) = if spanish {
+                    ("la consola de Claude no pudo arrancar", "guardados")
+                } else {
+                    ("the Claude console could not start", "are kept")
+                };
+                assert!(body.contains(cause) && body.contains(kept), "{body}");
+                assert_eq!(body.contains("/new"), !general, "{body}");
+                assert!(!body.contains("console_unit") && !body.contains("synthetic"));
+                for _ in 0..138 {
+                    turn(&store, session, "failed", Some("console_unit_start_failed"));
+                }
+                assert!(observe().is_empty());
+                assert_eq!(publish(&store, key), None, "One notice while it fails");
+
+                turn(&store, session, "completed", None);
+                assert_eq!(observe(), vec![key]);
+                assert_eq!(publish(&store, key).unwrap(), resolved_text(spanish));
+                turn(&store, session, "completed", None);
+                assert!(observe().is_empty());
+                assert_eq!(publish(&store, key), None, "One all-clear");
+                assert_eq!(count(&store, "SELECT COUNT(*) FROM incoming_updates"), 0);
+                assert_eq!(
+                    count(&store, "SELECT COUNT(*) FROM interaction_instructions"),
+                    0,
+                    "Nothing is started or retried"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_all_clear_needs_a_sent_notice_and_a_session_that_still_answers() {
+        let key = SessionKey::new(100, Some(7));
+        let now = Utc::now().timestamp();
+        // The notice's delivery is uncertain when the episode ends, or the
+        // session fails again before its all-clear leaves.
+        for fails_again in [false, true] {
+            let (_file, store, session) = fixture();
+            let observe = || {
+                store
+                    .turn_failure_guard_prepare(100, None, now, &voice())
+                    .unwrap()
+            };
+            for _ in 0..3 {
+                turn(&store, session, "failed", None);
+            }
+            observe();
+            if fails_again {
+                publish(&store, key).unwrap();
+            } else {
+                store.topic_publication_claim(key, 100).unwrap().unwrap();
+            }
+            turn(&store, session, "completed", None);
+            assert_eq!(observe(), vec![key]);
+            if fails_again {
+                for _ in 0..3 {
+                    turn(&store, session, "failed", None);
+                }
+                assert_eq!(observe(), vec![key]);
+                assert_eq!(
+                    publish(&store, key).unwrap(),
+                    notice_text("", &voice(), false)
+                );
+            } else {
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE topic_publications SET phase='uncertain' WHERE phase='publishing'",
+                        [],
+                    )
+                    .unwrap();
+            }
+            assert_eq!(publish(&store, key), None);
+            assert_eq!(
+                count(
+                    &store,
+                    "SELECT COUNT(*) FROM topic_publications WHERE source LIKE '%:resolved' AND phase='retired'"
+                ),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_session_is_not_promised_a_redelivery() {
+        let text = notice_text("claude_resume_session_missing", &voice(), false);
+        assert!(text.contains("quedan guardados.") && text.contains("/new"));
+        assert!(!text.contains("los entrego"), "{text}");
     }
 }

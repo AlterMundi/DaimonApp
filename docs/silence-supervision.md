@@ -36,7 +36,8 @@ Only when the line can no longer be edited is a new one sent.
 The wording is short and plain Spanish (or English for an English profile).
 A cause is named only when it is known (`cause_words`: a console waiting on
 a confirmation dialog, the account's usage limit, a busy console, an
-unavailable session, a failed sign-in); an unknown cause is not guessed and an
+unavailable session, a failed sign-in, a console that could not start); an
+unknown cause is not guessed and an
 internal code is never shown. A turn that fails shows "No pude terminar este
 turno…" with such a cause, never the raw error chain, which stays in the log. Originals captured before the supervisor
 first started are history and get no late status. The per-route ten-second
@@ -58,6 +59,18 @@ whose turns failed in the episode; they get no second line. A later original
 says "los últimos intentos en esta sesión fallaron" only while the circuit's
 last failure is under ten minutes old; an isolated or older failure is never
 announced as a run of failures.
+
+The notice is the Gateway's own, sent through the topic publication journal in
+the failing conversation's own thread, the general conversation included, with
+no model and no turn. In the human's language it says what happened (with the
+cause when known), that the messages are kept, and what the person can do:
+wait, or `/new` for a fresh session in that topic, which starts without the
+earlier conversation. In the general it suggests another topic instead of
+`/new`. A message whose native session is gone is kept but not promised a
+delivery. There is one notice per episode, however long it lasts, and one
+short all-clear when a turn completes, only if the notice was sent and the
+session is not failing again. Neither starts, retries or replays anything.
+
 
 While a circuit is open:
 

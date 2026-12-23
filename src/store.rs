@@ -317,6 +317,7 @@ pub(crate) use topic_failure_alerts::{
     TopicAlertStage, TopicFailureAlert, console_blocked as topic_console_blocked,
 };
 pub use tribu::TribuAdmission;
+pub(crate) use turn_failure_guard::NoticeVoice;
 
 use crate::{
     config::{CodexConfig, SearchMode},

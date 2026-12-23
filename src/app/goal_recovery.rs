@@ -119,11 +119,19 @@ pub(super) async fn run(app: App) {
             }
             // Repeatedly failing topics raise one incident and tell the human once.
             let alerts = settings.alerts.as_ref();
-            match app
-                .shared
-                .store
-                .turn_failure_guard_prepare(human, alerts, Utc::now().timestamp())
-            {
+            let voice = crate::store::NoticeVoice {
+                spanish: matches!(
+                    app.shared.config.telegram.human_request_language,
+                    crate::config::HumanRequestLanguage::Es
+                ),
+                general: app.shared.config.interaction.as_ref().map(|c| c.entry()),
+            };
+            match app.shared.store.turn_failure_guard_prepare(
+                human,
+                alerts,
+                Utc::now().timestamp(),
+                &voice,
+            ) {
                 Ok(noticed) => {
                     for key in noticed {
                         super::topic_publications::wake(app.shared.clone(), key);
