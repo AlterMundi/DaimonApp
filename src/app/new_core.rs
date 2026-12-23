@@ -265,6 +265,25 @@ pub(super) fn journal_control(
     Ok(route)
 }
 
+/// Journals a command typed in the app for the conversation of the new core
+/// it selects, as recognized here (Telegram's `x_control`): that core answers
+/// it at `reply`, also one it does not offer.
+pub(super) fn journal_command(
+    app: &App,
+    k: SessionKey,
+    (name, args): (&str, &str),
+    dedup: &str,
+    human: i64,
+    reply: serde_json::Value,
+) -> Result<Route> {
+    app.shared
+        .engine_flag
+        .admit(k, EntryPoint::Web, IngressKind::Control, dedup, || {
+            json!({"op": "command", "command": name, "args": args, "author": human,
+                   "client_id": dedup.trim_start_matches("web:"), "return": reply})
+        })
+}
+
 /// The app conversation a new-core answer is promised to (`CHAT:THREAD`).
 fn destination(d: &daimon_engine_flag::GatewayDelivery) -> Option<SessionKey> {
     let (chat, thread) = d.destination.split_once(':')?;

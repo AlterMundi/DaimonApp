@@ -18,7 +18,15 @@ I1-I2. the Integradora's session request to #Rewrite is refused by the old
 I3. #Rewrite's consultation of the Integradora is refused before it opens
    (without `gateway` the entry asks no other conversation), with coordination off and on,
    in a new store and in one an earlier entry let ask.
-2. /status is answered as unavailable and never stops #Rewrite.
+2. /status on Telegram is answered in the Topic, as a reply to it, with the
+   conversation's state; a command this entry does not offer (/fork, /stop
+   with a subcommand) is answered as unavailable; none stops #Rewrite.
+A. /status in DaimonApp (the real dashboard over the real Gateway), typed
+   with the Topic selected and as `#Beta /status`: each is answered in the
+   app's conversation and in the Topic's own view, once, with the same text
+   as on Telegram; it is not posted on Telegram and never reaches the model.
+   A stopped conversation says so, and it is still stopped. A command the
+   entry does not offer (/fork) is answered as unavailable in the app.
 3. a second entry for the same key refuses to start; another topic owned by
    the new engine keeps its items untaken.
 4. a send whose answer is lost after Telegram took it: one message at the
@@ -83,6 +91,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -141,7 +150,7 @@ def old_fixture():
 
 
 class Rig:
-    def __init__(self, cross_engine, door=False):
+    def __init__(self, cross_engine, door=False, app=False):
         self.tmp = tempfile.TemporaryDirectory(prefix='core-rewrite-entry-')
         self.root = pathlib.Path(self.tmp.name)
         self.store = self.root / 'flag.sqlite'
@@ -154,7 +163,8 @@ class Rig:
                 fh.write(f'doors = {{ "100:8" = "{self.door}" }}\n')
         self.proc = None
         j = self.j
-        j.prepare()
+        # The app's conversation has a native thread, as a served general has.
+        j.prepare(**({'seed_entry': True} if app else {}))
         j.admit('/self#Alpha Work on the selected task and consult Beta if useful.', topic=1)
         j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
         self.chat = j.row('SELECT chat_id FROM sessions WHERE thread_id=7')[0][0]
@@ -179,6 +189,8 @@ class Rig:
         }
         if door:
             self.config['door'] = str(self.door)
+        if app:
+            self.config['app_stream'] = {'store': str(j.root / 'state.sqlite')}
         (self.root / 'entry.json').write_text(json.dumps(self.config))
         self.log = open(self.root / 'entry.log', 'ab')
         self.start()
@@ -502,7 +514,11 @@ def isolated_start(x):
 
     # 2. /status and other commands, including /stop with a subcommand and a
     # leading space, are answered as unavailable; never a stop. /STOP stops.
-    for command, notice in [('/status', '/status is not available'), (' /status', '/status is not available'),
+    asked = 'Status of Rewrite (new engine)'
+    for n, command in enumerate(['/status', ' /status'], 1):
+        x.say(command)
+        wait(f'{command!r} is answered', lambda: len(x.posts(asked)) == n)
+    for command, notice in [('/fork', '/fork is not available'),
                             ('/stop status', '/stop status is not available'),
                             ('/stop release', '/stop release is not available')]:
         before = len(x.posts(notice))
@@ -526,11 +542,18 @@ def isolated_start(x):
     after = f'after status {time.time_ns()}'
     x.say(after)
     wait('#Rewrite still serves', lambda: x.posts(after))
-    counts_s = {'caption_left_it_stopped': True, 'stopped': False, 'status_notices': len(x.posts('/status is not available')),
+    shown = x.posts(asked)
+    counts_s = {'caption_left_it_stopped': True, 'stopped': False, 'status_answers': len(shown),
+                'replies': len({m['reply_parameters']['message_id'] for m in shown}),
+                'says_harness_and_state': all('Harness: reference' in m['text'] and 'State: at rest' in m['text'] for m in shown),
+                'read_by_the_model': x.harness_read('/status'),
+                'fork_notices': len(x.posts('/fork is not available')),
                 'stop_subcommand_notices': len(x.posts('/stop status is not available')) + len(x.posts('/stop release is not available')),
                 'served_after': len(x.posts(after))}
-    assert counts_s == {'caption_left_it_stopped': True, 'stopped': False, 'status_notices': 2, 'stop_subcommand_notices': 2, 'served_after': 1}, counts_s
-    report('2 /status leaves #Rewrite serving', counts_s)
+    assert counts_s == {'caption_left_it_stopped': True, 'stopped': False, 'status_answers': 2, 'replies': 2,
+                        'says_harness_and_state': True, 'read_by_the_model': 0, 'fork_notices': 1,
+                        'stop_subcommand_notices': 2, 'served_after': 1}, (counts_s, shown)
+    report('2 /status is answered in the Topic on Telegram', counts_s)
 
     # 3a. A second entry for the same key refuses to start (one writer):
     # another work dir, and the same store by its path and by a symlink.
@@ -853,10 +876,100 @@ def through_the_door(x):
     report('D6 a Stop in the journal goes before the request', counts)
 
 
+class App:
+    """DaimonApp for the paired human: the real dashboard over this Gateway,
+    what the person sends and what each of its views then shows."""
+
+    def __init__(self, x):
+        sys.path.insert(0, str(HERE.parents[1]))
+        from fastapi.testclient import TestClient
+
+        from dashboard.app import create_app
+        from dashboard.provider import Provider
+        config = {'receiver_config': str(x.j.config), 'state_dir': str(x.root / 'dashboard'),
+                  'origin': 'https://example.test', 'bot_id': 123}
+        self.provider = Provider(config)
+        self.client = TestClient(create_app(config, self.provider, lambda raw, bot: int(raw)), base_url=config['origin'])
+        self.headers = {'origin': config['origin']}
+        self.headers['authorization'] = 'Bearer ' + self.call('/api/session', {'init_data': '100'})['session_token']
+        page = self.call('/api/interaction/inputs')
+        self.binding, self.headers['x-dashboard-csrf'] = page['binding'], page['csrf']
+
+    def call(self, path, body=None):
+        r = (self.client.get(path, headers=self.headers) if body is None
+             else self.client.post(path, json=body, headers=self.headers))
+        assert r.status_code == 200, (path, r.status_code, r.text)
+        return r.json()
+
+    def topic(self, key):
+        """The destination the app sends with a Topic selected."""
+        return next(s['destination'] for s in self.call('/api/interaction/sessions')['sessions'] if s['audio_key'] == key)
+
+    def send(self, text, reply=None):
+        body = {'id': str(uuid.uuid4()), 'binding': self.binding, 'text': text}
+        return self.call('/api/interaction/inputs', {**body, 'reply': reply} if reply else body)
+
+    def conversation(self, needle):
+        """The answers with the text in the app's conversation."""
+        items = self.call('/api/interaction')['items']
+        return [i['preview'] for i in items if i['kind'] == 'integrator_answer' and needle in i.get('preview', '')]
+
+    def topic_view(self, thread, needle):
+        """The messages of the daimon with the text in the Topic's own view,
+        as the app's stream reader makes them."""
+        topics = {row['thread_id']: self.provider.identity(row) for row in self.provider.bindings()}
+        events, before = [], 0
+        while True:
+            page = self.call(f'/api/gateway/v1/stream?before={before}')
+            events, before = page['items'] + events, page['before']
+            if not page['earlier']:
+                break
+        mine = [e for e in events if e['topic'] == topics[thread]]
+        script = ("const {thread}=require('./dashboard/web/integrator-stream.js');let i='';"
+                  "process.stdin.on('data',c=>i+=c).on('end',()=>console.log(JSON.stringify(thread(JSON.parse(i)))))")
+        done = subprocess.run(['node', '-e', script], input=json.dumps(mine), capture_output=True, text=True,
+                              cwd=HERE.parents[1], timeout=60, check=True)
+        return [i['text'] for i in json.loads(done.stdout) if i['role'] == 'assistant' and needle in (i.get('text') or '')]
+
+
+def app_status(x):
+    """A. /status in DaimonApp for a Topic of the new core."""
+    app, asked = App(x), 'Status of Rewrite (new engine)'
+    ways = [('selected', '/status', app.topic(x.rewrite)), ('named', '#Beta /status', None)]
+    for n, (way, text, reply) in enumerate(ways, 1):
+        assert app.send(text, reply)['phase'] == 'journaled', way
+        wait(f'{way}: the answer in the app', lambda: len(app.conversation(asked)) == n, 60)
+        wait(f"{way}: the answer in the Topic's view", lambda: len(app.topic_view(8, asked)) == n, 60)
+    app.send('/fork x', app.topic(x.rewrite))
+    wait('the unavailable command in the app', lambda: app.conversation('/fork x is not available'), 60)
+    x.say('/stop')
+    wait('/stop stops', lambda: any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
+    app.send('/status', app.topic(x.rewrite))
+    stopped = wait('the stopped state in the app', lambda: [t for t in app.conversation(asked) if 'State: stop' in t], 60)
+    time.sleep(2)
+    told = app.conversation(asked)
+    counts = {'in_the_app': len(told), 'in_the_topic_view': len(app.topic_view(8, asked)),
+              'says_harness_and_state': sum('Harness: reference' in t and 'State: at rest' in t for t in told),
+              'says_stopped': len(stopped), 'telegram_posts': len(x.posts(asked)),
+              'read_by_the_model': x.harness_read('/status'),
+              'still_stopped': any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite)}
+    assert counts == {'in_the_app': 3, 'in_the_topic_view': 3, 'says_harness_and_state': 2, 'says_stopped': 1,
+                      'telegram_posts': 0, 'read_by_the_model': 0, 'still_stopped': True}, (counts, told)
+    report('A /status is answered in DaimonApp and in its view of the Topic', counts)
+
+
 def main():
     x = Rig(cross_engine=False, door=True)
     try:
         through_the_door(x)
+    except BaseException:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
+    x = Rig(cross_engine=False, app=True)
+    try:
+        app_status(x)
     except BaseException:
         print(x.tail())
         raise

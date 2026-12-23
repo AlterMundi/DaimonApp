@@ -170,6 +170,9 @@ def moves(p):
     assert answer == ['Served'], answer
     target = p.pin(native)
     assert target != origin, f'it stayed on {origin}'
+    # The seat an entry's /status tells: the slot, never the account.
+    reported = json.loads((w.state / 'seat.json').read_text())
+    assert reported == {'slot': target}, reported
     assert len(seen(w, 'outcome')) == 2 and len(seen(w, 'prepared')) == 2, w.seen
     assert times(w, 'Second') == 2, w.history()  # the refused one, and the one that ran
     said = p.prompts(target, native)

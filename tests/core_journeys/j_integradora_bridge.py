@@ -18,6 +18,9 @@ W. DaimonApp submission -> answer delivered back: a web submission to the
    answer is handed back through the flag store and shown once in the app
    conversation (an `integrator_answer`, which the audio client speaks), with
    the Gateway's receipt; it is not posted on Telegram.
+C. a command typed in DaimonApp to the general: `/status` is answered in the
+   app conversation with the general's state, once, not posted on Telegram
+   and never given to the model.
 G. the general's Gateway duties: the Gateway's `--new-core-mcp` server (what
    the kit's `gateway_controller` custody starts for the conversation) serves
    the catalog and the heartbeat's control to the new-core general through the
@@ -354,6 +357,26 @@ def app_submission(x):
     report('W DaimonApp submission answered in the app through the Gateway', counts)
 
 
+def app_command(x):
+    j, asked = x.j, 'Status of Integradora (new engine)'
+    binding = j.read('presentation', 'list', '0', '0')['result']['binding']
+    body = {'id': str(uuid.uuid4()), 'binding': binding, 'text': '/status'}
+    submitted = j.read('input', 'submit', json.dumps(body))['result']
+    assert submitted['phase'] == 'journaled', submitted
+
+    def shown():
+        page = j.read('presentation', 'list', '0', '0')['result']
+        return [i['preview'] for i in page['items'] if i['kind'] == 'integrator_answer' and asked in i.get('preview', '')]
+    wait('the status is shown in the app', shown, 60)
+    time.sleep(2)
+    counts = {'shown_in_app': len(shown()), 'says_harness_and_state': 'Harness: reference' in shown()[0] and 'State: ' in shown()[0],
+              'telegram_posts': len(x.posts(asked)), 'harness_read': x.harness_read('/status'),
+              'old_native_turns': x.native_starts() - x.old_starts}
+    assert counts == {'shown_in_app': 1, 'says_harness_and_state': True, 'telegram_posts': 0, 'harness_read': 0,
+                      'old_native_turns': 0}, (counts, shown())
+    report("C /status typed in DaimonApp to the new core's general is answered there", counts)
+
+
 def mcp(x, conversation, calls):
     """The Gateway's `--new-core-mcp` server for `conversation`: its answers to
     initialize, tools/list and each tools/call of `calls`."""
@@ -518,6 +541,7 @@ def main():
     try:
         heartbeat(x)
         app_submission(x)
+        app_command(x)
         controller(x)
         tribe(x)
         voice(x)

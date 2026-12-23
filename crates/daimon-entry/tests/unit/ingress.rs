@@ -158,7 +158,7 @@ fn the_old_engines_recognition_is_applied_as_it_is() {
             json!({"command": "/stop", "args": "release"}),
             None,
         ),
-        (" /status", json!({"command": "/status", "args": ""}), None),
+        (" /fork", json!({"command": "/fork", "args": ""}), None),
         (
             "/resume",
             json!({"command": "/resume", "args": ""}),
@@ -215,7 +215,7 @@ fn the_old_engines_recognition_is_applied_as_it_is() {
 #[test]
 fn unknown_commands_are_answered_and_never_stop() {
     let c = config();
-    for text in ["/status", "/pause@bot", "/fork"] {
+    for text in ["/status all", "/pause@bot", "/fork"] {
         for kind in [IngressKind::Human, IngressKind::Control] {
             let got = item(&c, &entry(EntryPoint::Telegram, kind, update(text)));
             assert!(
@@ -1298,4 +1298,100 @@ fn only_the_paired_human_resumes() {
         control(EntryPoint::Mailbox, json!(100)),
         Item::Refused(_)
     ));
+}
+
+/// One path per command, on every surface: asked on Telegram, typed in the
+/// app with no Topic selected, typed with this Topic selected (the Gateway
+/// routes it as an instruction) or as the app's control, `/status` and
+/// `/goal` are the same command, answered where they were asked.
+#[test]
+fn a_command_is_the_same_on_telegram_and_in_the_app() {
+    use daimon_core::model::Surface;
+    let c = config();
+    let web = |message: Option<&str>| ReturnAddress {
+        surface: Surface::Web,
+        conversation: "100:1".into(),
+        message: message.map(String::from),
+    };
+    let back = |id: &str| json!({"surface": "web", "conversation": "100:1", "message": id});
+    let typed =
+        |text: &str| json!({"text": text, "client_id": "a1", "author": 100, "return": back("a1")});
+    let selected = |text: &str| {
+        json!({"text": text, "instruction": "i9", "dedup": "instruction:i9", "author": 100,
+               "return": back("a2")})
+    };
+    let app = |kind, payload| item(&c, &entry(EntryPoint::Web, kind, payload));
+    let routed = |text: &str| {
+        let e = entry(
+            EntryPoint::SessionRequest,
+            IngressKind::Return,
+            selected(text),
+        );
+        item(&c, &e)
+    };
+    let at = |reply| Item::Status { reply };
+    // As the Gateway journals one typed with this Topic selected.
+    let recognized = |name: &str, args: &str| {
+        let p = json!({"op": "command", "command": name, "args": args, "author": 100,
+                       "client_id": "a4", "return": back("a4")});
+        app(IngressKind::Control, p)
+    };
+    assert_eq!(recognized("/status", ""), at(web(Some("a4"))));
+    assert!(matches!(
+        recognized("/goal", "pause"),
+        Item::Goal {
+            op: HumanGoal::Pause,
+            ..
+        }
+    ));
+    assert!(matches!(recognized("/fork", "x"), Item::Tell(reply, text)
+        if reply == web(Some("a4")) && text.starts_with("The command /fork x is not available")));
+    let control = json!({"command": "/status", "args": ""});
+    assert_eq!(
+        item(
+            &c,
+            &entry(
+                EntryPoint::Telegram,
+                IngressKind::Control,
+                recognized_update("/status", control)
+            )
+        ),
+        at(home(&c, Some(41)))
+    );
+    for text in ["/status", " /Status "] {
+        assert_eq!(app(IngressKind::Human, typed(text)), at(web(Some("a1"))));
+        assert_eq!(routed(text), at(web(Some("a2"))), "{text}");
+    }
+    assert_eq!(
+        app(
+            IngressKind::Control,
+            json!({"op": "status", "client_id": "a3", "return": back("a3")})
+        ),
+        at(web(Some("a3")))
+    );
+    let paired = Some(crate::human(&c));
+    assert_eq!(
+        routed("/goal pause"),
+        Item::Goal {
+            author: paired,
+            op: HumanGoal::Pause,
+            reply: web(Some("a2")),
+        }
+    );
+    assert!(matches!(routed("/renew stuck"), Item::Renew { reason, .. } if reason == "stuck"));
+    // Words about a command are words.
+    for text in ["what does /status say?", "/status of the build?", "status"] {
+        assert!(matches!(routed(text), Item::Original(_)), "{text}");
+        assert!(
+            matches!(app(IngressKind::Human, typed(text)), Item::Original(_)),
+            "{text}"
+        );
+    }
+    // No other entry point speaks for the human.
+    let e = entry(
+        EntryPoint::Mailbox,
+        IngressKind::Control,
+        json!({"op": "status"}),
+    );
+    assert!(matches!(item(&c, &e), Item::Refused(_)));
 }

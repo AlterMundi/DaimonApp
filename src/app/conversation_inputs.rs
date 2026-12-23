@@ -1125,7 +1125,33 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         (t, r) => t.or(r),
     };
     let target = selected.unwrap_or(cfg.entry());
-    let route = if control == Some("resume") {
+    // Any other command with a conversation selected is that conversation's:
+    // the new core's own answers it, as it answers Telegram's.
+    let command = crate::telegram::normalize_command(
+        selector.map_or(request.text.as_str(), |(_, body)| body),
+        None,
+    )
+    .filter(|_| plain && control.is_none());
+    let commanded = match &command {
+        Some(_) => command_target(
+            app,
+            human,
+            cfg,
+            selector.map(|(name, _)| name),
+            request.reply.as_ref().filter(|_| selects),
+        )?,
+        None => None,
+    };
+    let route = if let (Some((name, args)), Some(target)) = (&command, commanded) {
+        super::new_core::journal_command(
+            app,
+            target,
+            (name, args),
+            &dedup,
+            human,
+            super::new_core::web_return(cfg.entry(), &request.id),
+        )?
+    } else if control == Some("resume") {
         super::new_core::journal_control(app, target, "resume", &dedup, human)?
     } else if control == Some("stop")
         && selected.is_some_and(|t| t != cfg.entry())
@@ -1175,7 +1201,15 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         )?
     };
     if route == crate::engine_flag::Route::Journaled {
-        return Ok(serde_json::json!({ "id": request.id, "phase": "journaled" }));
+        // The dashboard takes no receipt without the entry it is for: the
+        // person would read a journaled message as unconfirmed.
+        let mut receipt = serde_json::json!({ "id": request.id, "phase": "journaled" });
+        let store = &app.shared.store;
+        if let Ok(entry) = store.conversation_request_binding(human, cfg.entry()) {
+            receipt["binding"] = entry["binding"].clone();
+            receipt["entry_binding"] = entry["entry_binding"].clone();
+        }
+        return Ok(receipt);
     }
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     // A Claude-served general takes every original through its Claude route,
@@ -1403,6 +1437,43 @@ async fn stop_general(app: &App, input: &ConversationInput) -> Result<bool> {
 /// whichever it is (SabioAstra r3 #1797-2).
 /// The conversation control a typed app message is, if any: `stop` (as
 /// [`web_stop`]) or `resume`.
+/// The conversation of the new core a typed command selects, by `#Name`, by
+/// the app's selection, or by both when they agree. `None`: nothing is
+/// selected, it is not one conversation, or this engine serves it; the
+/// ordinary route then answers for it.
+fn command_target(
+    app: &App,
+    human: i64,
+    cfg: &crate::interaction::InteractionConfig,
+    named: Option<&str>,
+    reply: Option<&crate::store::ConversationReply>,
+) -> Result<Option<SessionKey>> {
+    let named = match named {
+        Some(name) => match cfg.resolve(name).as_slice() {
+            [one] => Some(*one),
+            _ => return Ok(None),
+        },
+        None => None,
+    };
+    let replied = match reply {
+        Some(reply) => {
+            let store = &app.shared.store;
+            match store.conversation_reply_target(human, cfg.entry(), reply)? {
+                Some(target) => Some(target),
+                None => return Ok(None),
+            }
+        }
+        None => None,
+    };
+    if named.is_some() && replied.is_some() && named != replied {
+        return Ok(None);
+    }
+    match named.or(replied) {
+        Some(target) if app.shared.engine_flag.foreign(target)? => Ok(Some(target)),
+        _ => Ok(None),
+    }
+}
+
 pub(super) fn web_control(body: &str, plain: bool) -> Option<&'static str> {
     if web_stop(body, plain) {
         Some("stop")

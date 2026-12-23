@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use crate::door::SessionRequest;
 use crate::media::{self, Brought, Media};
-use crate::{Config, Flag, StartGate, call, human, ledger, now};
+use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, status};
 
 /// What one journal item asks of the core.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,6 +62,9 @@ pub(crate) enum Item {
         op: HumanGoal,
         reply: ReturnAddress,
     },
+    /// `/status`: the conversation's state, answered once at `reply`, where it
+    /// was asked. It changes nothing, so it needs no sender.
+    Status { reply: ReturnAddress },
     /// A notice to this address, once; nothing else changes.
     Tell(ReturnAddress, String),
     /// The person's interruption of the turn that ran when they asked (at
@@ -88,7 +91,13 @@ fn unavailable_text(command: &str) -> String {
 
 /// The loop: unapplied items first (a crash after the reservation), then
 /// new ones; the ledger's work after each pass.
-pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Arc<Flag>, gate: &StartGate) {
+pub(crate) fn run(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Arc<Flag>,
+    gate: &StartGate,
+    reports: &Arc<Reports>,
+) {
     let mut media = Media::new(handle, config);
     let mut read = None;
     loop {
@@ -147,7 +156,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Arc<Flag>, gate: 
                     Some(Ok((_, true))) => {
                         // A Resume after it does not wait for it either.
                         if let Some((e, resume)) = later("resume") {
-                            apply(handle, config, e, resume.clone());
+                            apply(handle, config, reports, e, resume.clone());
                         }
                         None
                     }
@@ -162,7 +171,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Arc<Flag>, gate: 
                 what = Item::Read(Box::new(message), told);
             }
             // The items after one that waits do too.
-            if !apply(handle, config, e, what) {
+            if !apply(handle, config, reports, e, what) {
                 whole = false;
                 break;
             }
@@ -270,7 +279,13 @@ pub(crate) fn settled(seq: u64, result: Option<Result<(), CoreError>>) -> bool {
 }
 
 /// Applies one item; true when it is settled (done, or refused for good).
-fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, what: Item) -> bool {
+fn apply(
+    handle: &HostHandle,
+    config: &Config,
+    reports: &Arc<Reports>,
+    e: &JournalEntry,
+    what: Item,
+) -> bool {
     let key = item_key(e);
     let conv = ConversationId::new(&config.conversation.id);
     let result = match what {
@@ -318,6 +333,16 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, what: Item) -> 
                 .map(|_| ())
             })
         }
+        Item::Status { reply } => {
+            let (config, reports) = (config.clone(), reports.clone());
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |core, now| {
+                    let text = status::text(core, now, &config, &reports);
+                    core.notify(now, reply, text)
+                })
+                .map(|_| ())
+            })
+        }
         Item::Resume { author, reply } => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| {
                 resume_and_tell_goal(core, now, &conv, &author, reply)
@@ -346,19 +371,6 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, what: Item) -> 
         }
     };
     settled(e.seq, result)
-}
-
-/// Where a control item is answered: in the app for the app's, in the
-/// Telegram topic (replying to its message) otherwise.
-fn reply_of(config: &Config, e: &JournalEntry) -> ReturnAddress {
-    let p = &e.payload;
-    if e.entry == EntryPoint::Web {
-        let id = p["client_id"].as_str().filter(|id| !id.is_empty());
-        if let Some(reply) = web_return(config, p, id) {
-            return reply;
-        }
-    }
-    home(config, message_of(p)["message_id"].as_i64())
 }
 
 /// A request of an old-engine conversation, from the door or the journal:
@@ -548,6 +560,59 @@ fn resume_command(config: &Config, author: Option<Author>, reply: ReturnAddress)
     }
 }
 
+/// The commands this entry answers with their own work (a Stop is a control,
+/// apart), from `author` (`None`: no sender the door carried), answered at
+/// `reply`, where they were asked. The one path of each command: Telegram,
+/// the app's typed text and controls, and a Topic selected in the app come
+/// here. `None`: not one of them.
+fn command(
+    config: &Config,
+    name: &str,
+    args: &str,
+    author: Option<Author>,
+    reply: ReturnAddress,
+) -> Option<Item> {
+    Some(match (name, args.trim()) {
+        ("/resume", "") => resume_command(config, author, reply),
+        ("/renew", args) => renew(config, args, author, reply),
+        ("/goal", args) => goal_command(config, args, author, reply),
+        ("/status", "") => Item::Status { reply },
+        _ => return None,
+    })
+}
+
+/// A text typed in the app read as the old engine reads a Telegram command
+/// (`normalize_command`): its name in any case, its arguments trimmed.
+fn typed_command(text: &str) -> Option<(String, &str)> {
+    let text = text.trim();
+    let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    name.starts_with('/')
+        .then(|| (name.to_lowercase(), args.trim()))
+}
+
+/// A command the paired human's app asks: answered in the app, where it was
+/// asked (`input`: the app's id of what was typed).
+fn app_command(
+    config: &Config,
+    p: &Value,
+    name: &str,
+    args: &str,
+    input: Option<&str>,
+) -> Option<Item> {
+    let reachable = web_return(config, p, input);
+    // A Resume is never lost for its answer's address.
+    let unreachable = reachable.is_none() && name != "/resume";
+    let reply = reachable.unwrap_or_else(|| home(config, None));
+    let item = command(config, name, args, named_author(p), reply)?;
+    Some(if unreachable {
+        Item::Refused(format!(
+            "{name} from the app with a return this entry cannot reach"
+        ))
+    } else {
+        item
+    })
+}
+
 /// Who changed the goal, for the person reading the answer.
 fn who(config: &Config, by: &Author) -> String {
     match by {
@@ -706,53 +771,37 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
         (EntryPoint::Telegram, kind) => telegram(config, p, kind == IngressKind::Control),
         (_, IngressKind::Control) => match p["op"].as_str() {
             Some("stop") => Item::Control("stop".into()),
-            // The human's Resume from the app, from the sender it names; no
-            // other entry point speaks for the human (Telegram's comes as a
-            // command, above).
-            Some("resume") if e.entry == EntryPoint::Web => {
-                resume_command(config, named_author(p), reply_of(config, e))
-            }
-            Some("resume") => {
-                Item::Refused("a resume from an entry point that names no paired human".into())
-            }
-            // The human's renewal from the app, as Telegram's /renew: answered
-            // where it was asked, from the sender it names. Only the app's own
-            // entry point asks it (no other one speaks for the human).
-            Some("renew") if e.entry == EntryPoint::Web => {
+            // A command typed in the app with this conversation selected, as
+            // the Gateway recognized it (Telegram's `x_control`).
+            Some("command") if e.entry == EntryPoint::Web => {
+                let name = p["command"].as_str().unwrap_or_default().to_lowercase();
+                let args = p["args"].as_str().unwrap_or_default().trim();
                 let id = p["client_id"].as_str().filter(|id| !id.is_empty());
-                match web_return(config, p, id) {
-                    Some(reply) => renew(
-                        config,
-                        p["reason"].as_str().or(p["args"].as_str()).unwrap_or(""),
-                        named_author(p),
-                        reply,
-                    ),
-                    None => Item::Refused("a renewal with a return this entry cannot reach".into()),
-                }
-            }
-            Some("renew") => Item::Refused(format!(
-                "a renewal from {:?}: only the human's app or Telegram asks it",
-                e.entry
-            )),
-            // The human's /goal from the app's control path, as Telegram's.
-            Some("goal") if e.entry == EntryPoint::Web => {
-                let id = p["client_id"].as_str().filter(|id| !id.is_empty());
-                match web_return(config, p, id) {
-                    Some(reply) => goal_command(
-                        config,
-                        p["args"].as_str().unwrap_or(""),
-                        named_author(p),
-                        reply,
-                    ),
-                    None => {
-                        Item::Refused("a goal command with a return this entry cannot reach".into())
+                app_command(config, p, &name, args, id).unwrap_or_else(|| {
+                    let what = format!("The command {name} {args}");
+                    match web_return(config, p, id) {
+                        Some(reply) => Item::Tell(reply, unavailable_text(what.trim_end())),
+                        None => Item::Refused(format!("{what}: no reachable return")),
                     }
-                }
+                })
             }
-            Some("goal") => Item::Refused(format!(
-                "a goal command from {:?}: only the human's app or Telegram asks it",
-                e.entry
-            )),
+            // The human's commands from the app's control path, as Telegram's:
+            // from the sender it names, answered where they were asked. No
+            // other entry point speaks for the human.
+            Some(op @ ("resume" | "renew" | "goal" | "status")) => {
+                if e.entry != EntryPoint::Web {
+                    return Item::Refused(format!(
+                        "{op} from {:?}: only the human's app or Telegram asks it",
+                        e.entry
+                    ));
+                }
+                let args = p["reason"].as_str().filter(|_| op == "renew");
+                let args = args.or(p["args"].as_str()).filter(|_| op != "resume");
+                let (name, id) = (format!("/{op}"), p["client_id"].as_str());
+                let id = id.filter(|id| !id.is_empty());
+                app_command(config, p, &name, args.unwrap_or(""), id)
+                    .unwrap_or_else(|| unavailable(&format!("The control {op}")))
+            }
             Some("interrupt") => match p["asked_at"].as_u64() {
                 Some(at) => Item::Interrupt(at),
                 None => Item::Refused("an interruption without its instant".into()),
@@ -862,13 +911,6 @@ fn web_files(config: &Config, p: &Value) -> (Vec<daimon_core::model::Attachment>
     (kept, lost)
 }
 
-/// The arguments of a `/goal` typed in the app, read as Telegram's command
-/// is (`normalize_command`: the name in any case, the arguments trimmed).
-fn typed_goal(text: &str) -> Option<&str> {
-    let (name, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-    name.eq_ignore_ascii_case("/goal").then(|| args.trim())
-}
-
 /// A DaimonApp submission, text or voice transcript, with its files,
 /// answered in the app.
 fn web(config: &Config, p: &Value) -> Item {
@@ -877,32 +919,14 @@ fn web(config: &Config, p: &Value) -> Item {
     // A typed control journaled as a message by an older Gateway is still
     // the conversation's control (SabioAstra r4 #1797-1).
     if no_files && p["voice"] != true {
-        match text.trim() {
-            "/stop" | "/interrupt" => return Item::Control("stop".into()),
-            "/resume" => {
-                let id = p["client_id"].as_str().filter(|id| !id.is_empty());
-                let reply = web_return(config, p, id).unwrap_or_else(|| home(config, None));
-                return resume_command(config, named_author(p), reply);
-            }
-            t if t == "/renew" || t.starts_with("/renew ") => {
-                let id = p["client_id"].as_str().filter(|id| !id.is_empty());
-                return match web_return(config, p, id) {
-                    Some(reply) => renew(config, &t["/renew".len()..], named_author(p), reply),
-                    None => Item::Refused("a renewal with a return this entry cannot reach".into()),
-                };
-            }
-            t if typed_goal(t).is_some() => {
-                let id = p["client_id"].as_str().filter(|id| !id.is_empty());
-                return match web_return(config, p, id) {
-                    Some(reply) => {
-                        goal_command(config, typed_goal(t).unwrap_or(""), named_author(p), reply)
-                    }
-                    None => {
-                        Item::Refused("a goal command with a return this entry cannot reach".into())
-                    }
-                };
-            }
-            _ => {}
+        if matches!(text.trim(), "/stop" | "/interrupt") {
+            return Item::Control("stop".into());
+        }
+        let id = p["client_id"].as_str().filter(|id| !id.is_empty());
+        if let Some(item) =
+            typed_command(text).and_then(|(name, args)| app_command(config, p, &name, args, id))
+        {
+            return item;
         }
     }
     let (files, lost) = web_files(config, p);
@@ -1060,6 +1084,13 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
         // answered in the app, through the Gateway, at the origin it names.
         _ if p["return"]["surface"] == "web" => match web_return(config, p, None) {
             Some(address) => {
+                // A command typed with this Topic selected is the command,
+                // as with none selected, never words for the model.
+                if let Some(item) = typed_command(text)
+                    .and_then(|(name, args)| app_command(config, p, &name, args, None))
+                {
+                    return item;
+                }
                 let (author, evidence) = app_author(config, p);
                 Item::Original(Box::new(evidenced(
                     incoming(config, author, Surface::Web, text, address, dedup),
@@ -1108,39 +1139,15 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     if let Some(name) = c["command"].as_str() {
         let name = name.to_lowercase();
         let args = c["args"].as_str().unwrap_or_default().trim();
-        return match (name.as_str(), args) {
-            ("/stop" | "/interrupt", "") => Item::Control("stop".into()),
-            ("/resume", "") => {
-                let sender = m["from"]["id"].as_i64().map(|id| Author::Human {
-                    id: HumanId::new(id.to_string()),
-                });
-                resume_command(config, sender, self::home(config, m["message_id"].as_i64()))
-            }
-            ("/renew", args) => {
-                let sender = m["from"]["id"].as_i64().map(|id| Author::Human {
-                    id: HumanId::new(id.to_string()),
-                });
-                renew(
-                    config,
-                    args,
-                    sender,
-                    self::home(config, m["message_id"].as_i64()),
-                )
-            }
-            ("/goal", args) => {
-                let sender = m["from"]["id"].as_i64().map(|id| Author::Human {
-                    id: HumanId::new(id.to_string()),
-                });
-                goal_command(
-                    config,
-                    args,
-                    sender,
-                    self::home(config, m["message_id"].as_i64()),
-                )
-            }
-            (name, "") => unavailable(&format!("The command {name}")),
-            (name, args) => unavailable(&format!("The command {name} {args}")),
-        };
+        if matches!(name.as_str(), "/stop" | "/interrupt") && args.is_empty() {
+            return Item::Control("stop".into());
+        }
+        let sender = m["from"]["id"].as_i64().map(|id| Author::Human {
+            id: HumanId::new(id.to_string()),
+        });
+        let reply = self::home(config, m["message_id"].as_i64());
+        return command(config, &name, args, sender, reply)
+            .unwrap_or_else(|| unavailable(format!("The command {name} {args}").trim_end()));
     }
     if c["stop_phrase"] == true {
         return Item::Control("stop".into());
