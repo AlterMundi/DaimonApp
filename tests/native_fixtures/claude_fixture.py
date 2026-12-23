@@ -889,7 +889,9 @@ class Sdk(Harness):
                                 self.hooks[cb] = event
                     if self.seat and (slow := pathlib.Path(self.seat) / 'slow-start').exists():
                         time.sleep(float(slow.read_text()))
-                    self.respond(ev['request_id'], {'commands': []})
+                    self.respond(ev['request_id'], {'commands': [], 'models': [
+                        {'value': 'default', 'resolvedModel': 'fixture-one'}, {'value': 'one', 'resolvedModel': 'fixture-one'},
+                        {'value': 'two'}]})
                 elif req.get('subtype') == 'interrupt':
                     self.end_agents()
                     self.receipt(ev)

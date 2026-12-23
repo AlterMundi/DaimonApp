@@ -491,18 +491,19 @@ impl EntryLauncher {
     /// Whether the adapter takes the model and the effort of `chosen` together
     /// with the configured options (#1846): it checks them with
     /// `--check-config`, as its next worker would get them, before the entry
-    /// keeps them. An adapter that does not answer in time refuses them.
+    /// keeps them. An adapter that does not answer in time refuses them. The
+    /// model it would run is returned: what a family of the registry is now.
     pub(crate) fn check_choice(
         &self,
         harness: &str,
         chosen: &settings::Choice,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let mut child = self
             .adapter_command(&HarnessName::new(harness), chosen)
             .ok_or_else(|| format!("there is no adapter for {harness}"))?
             .arg("--check-config")
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("the adapter could not check it: {e}"))?;
@@ -521,7 +522,13 @@ impl EntryLauncher {
             }
         };
         if status.success() {
-            return Ok(());
+            let mut told = String::new();
+            if let Some(mut out) = child.stdout.take() {
+                use std::io::Read as _;
+                let _ = out.by_ref().take(4096).read_to_string(&mut told);
+            }
+            let told: Option<serde_json::Value> = serde_json::from_str(&told).ok();
+            return Ok(told.and_then(|t| t["model"].as_str().map(str::to_string)));
         }
         let mut why = String::new();
         if let Some(mut err) = child.stderr.take() {
@@ -534,6 +541,11 @@ impl EntryLauncher {
         } else {
             format!("the adapter refuses it: {why}")
         })
+    }
+
+    /// What the entry's configuration gives this harness's adapter.
+    pub(crate) fn configured(&self, harness: &str, option: &str) -> Option<&str> {
+        self.adapters.get(harness)?.option(option)
     }
 
     /// The harnesses a worker can start for.
@@ -597,7 +609,9 @@ impl Reports {
     /// A report the adapter of `harness` wrote after it was started: an
     /// earlier one, also of the same harness, is not of what runs now.
     fn read(path: &Path, harness: &str, since: SystemTime) -> Option<serde_json::Value> {
-        let written = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+        // A file's time comes from a clock some milliseconds behind.
+        let written =
+            std::fs::metadata(path).and_then(|m| m.modified()).ok()? + Duration::from_millis(20);
         let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
         (written >= since && report["harness"] == harness).then_some(report)
     }
@@ -1404,6 +1418,7 @@ mod tests {
         write(&shared, "skills.json", skills, SystemTime::now());
         let plugins = json!({"harness": "other", "plugins": []});
         write(&shared, "plugins.json", plugins, SystemTime::now());
+        std::thread::sleep(Duration::from_millis(50));
         launcher.started(&HarnessName::new("h"));
         assert_eq!(
             health(),
@@ -1412,6 +1427,7 @@ mod tests {
         write(&shared, "mcp-servers.json", mine.clone(), SystemTime::now());
         assert_eq!(health(), json!({"mcp_servers": mine, "plugins": unknown}));
         // The same harness started again, and wrote nothing yet.
+        std::thread::sleep(Duration::from_millis(50));
         launcher.started(&HarnessName::new("h"));
         assert_eq!(
             health(),

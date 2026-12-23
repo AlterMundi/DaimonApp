@@ -55,6 +55,11 @@ fn main() {
         std::process::exit(2);
     };
     if check {
+        // A test's slow adapter, in milliseconds.
+        if let Ok(slow) = std::fs::read_to_string(state_dir.join("slow-check")) {
+            let ms = slow.trim().parse().unwrap_or(0);
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
         // As a production adapter checks a person's choice before the entry
         // keeps it (#1846): the fixture takes the efforts up to `xhigh`.
         let effort = options.iter().rev().find_map(|o| o.strip_prefix("effort="));
@@ -77,6 +82,7 @@ fn main() {
             );
             std::process::exit(2);
         }
+        println!("{}", serde_json::json!({ "model": model }));
         return;
     }
     let version = version

@@ -42,6 +42,8 @@ D. /model, /effort (/think), /rename and /new in DaimonApp: the next turn runs
    not take is refused with its reason; the Topic's new name is in Telegram and
    in the app, which selects it by that name; /new opens another native session
    and keeps the choices. The same four typed in Telegram are answered there.
+   A model the harness does not list is refused, and a check that takes long
+   holds no Stop; what is chosen on a harness is not given to another.
 E. /status, /model, /effort (/think), /rename and /new in DaimonApp for a Topic
    of the old engine: done as in Telegram, and answered in the app only, once.
 3. a second entry for the same key refuses to start; another topic owned by
@@ -1408,6 +1410,68 @@ def app_settings(x):
     report('D3 the same commands typed in Telegram', counts)
 
 
+def app_choices(x):
+    """D5, D6. What the harness lists, and the harness a choice is for."""
+    app, state = App(x), x.root / 'entry' / 'adapter'
+
+    def told(text, start):
+        assert app.send(text, app.topic(x.rewrite))['phase'] == 'journaled', text
+        return wait(f'{text} is answered in the app', lambda: [t for t in app.answers() if start in t], 60)[-1]
+
+    def options(text, directory=state):
+        x.say(text)
+        def got():
+            records = [json.loads(p.read_text()) for p in directory.glob('native-*.json')]
+            return [h.get('options', []) for r in records for h in r['history'] if text in h['text']]
+        return wait(f'{text} was read', got, 60)[0]
+
+    def switched(harness):
+        wait('at rest', lambda: all(t['state'] == 'finished' for t in x.observe()['turns']), 60)
+        p = subprocess.run([ENTRY, 'switch-harness', str(x.root / 'entry.json'), '--harness', harness, '--reason', 'the test'],
+                           capture_output=True, text=True, timeout=60)
+        assert p.returncode == 0, p.stderr
+        wait(f'on {harness}', lambda: x.observe()['conversations'][0]['harness'] == harness, 60)
+    # The harness lists its models as it starts; a second harness is served.
+    x.kill()
+    (state / 'harness-models').write_text('m-large\nm-small\n')
+    x.config['adapters'] = {'other': {**x.config['adapter'], 'args': ['--state-dir', str(x.root / 'other')]}}
+    (x.root / 'entry.json').write_text(json.dumps(x.config))
+    x.start()
+    told('/model reset all', 'The model and the effort are the configured ones again')
+    assert options('D plain') == []
+    told('/model m-small', 'The model is now m-small, from the next turn on.')
+    assert options('D small') == ['model=m-small']
+    wrong = told('/model m-smal', 'm-smal is not in the list')
+    x.say('/model m-smal')
+    wait('refused in Telegram', lambda: x.posts('m-smal is not in the list'), 60)
+    # A check that takes long holds nothing: the Stop behind it goes first.
+    (state / 'slow-check').write_text('8000')
+    begun = time.monotonic()
+    x.say('/model m-large')
+    x.say('/stop')
+    wait('stopped', lambda: x.observe()['conversations'][0]['stopped'], 60)
+    took = time.monotonic() - begun
+    wait('the choice is not made', lambda: x.posts('a Stop came before it was checked'), 60)
+    (state / 'slow-check').unlink()
+    x.say('/resume')
+    wait('resumed', lambda: not x.observe()['conversations'][0]['stopped'], 60)
+    after = options('D after the refusals')
+    counts = {'refused': 'Nothing was changed: refused: m-smal is not in the list of models of this harness (m-large, m-small)' in wrong,
+              'options': after, 'uncertain': [o['id'] for o in x.observe()['originals'] if o['outcome'] == 'uncertain'],
+              'stop_waited': took > 6}
+    assert counts == {'refused': True, 'options': ['model=m-small'], 'uncertain': [], 'stop_waited': False}, (counts, took)
+    report('D5 a model the harness does not list is refused in the app and in Telegram', counts)
+
+    switched('other')
+    there = options('D on the other', x.root / 'other')
+    told('/model m-else', 'nobody checked that name')
+    chosen = options('D chosen there', x.root / 'other')
+    switched('reference')
+    counts = {'other_before': there, 'other_chosen': chosen, 'back': options('D back')}
+    assert counts == {'other_before': [], 'other_chosen': ['model=m-else'], 'back': ['model=m-small']}, counts
+    report('D6 a choice is for the harness it was made on', counts)
+
+
 def old_topic_commands(x):
     """E. The commands of a Topic of the old engine selected in DaimonApp."""
     app = App(x)
@@ -1480,6 +1544,7 @@ def main():
     x = Rig(cross_engine=False, app=True)
     try:
         app_settings(x)
+        app_choices(x)
         old_topic_commands(x)
     except BaseException:
         print(x.tail())

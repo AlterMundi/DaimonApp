@@ -68,7 +68,8 @@ def model_and_effort():
         wait('running', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
         asked = command(x, '/model m-large')
         [text] = wait('told', lambda: replies(x, asked))
-        assert text == 'The model is now m-large, once this ends: the turn that runs now. Until then turns run as before.', text
+        assert text == ('The model is now m-large, once this ends: the turn that runs now. Until then turns run as before. '
+                        'This harness has given no list of its models: nobody checked that name.'), text
         asked = command(x, '/effort HIGH')
         [text] = wait('told', lambda: replies(x, asked))
         assert text.startswith('The effort is now high, once this ends: '), text
@@ -256,18 +257,22 @@ def renames():
         assert text.startswith('Status of Plan B (new engine)'), text
         # Posted, never answered, and the entry restarts: uncertain, once.
         x.bot.release.clear()
-        x.bot.hold_when = lambda body: body.get('name') == 'Plan B'
-        third = command(x, '/rename Plan B')
+        x.bot.hold_when = lambda body: body.get('name') == 'Plan D'
+        third = command(x, '/rename Plan D')
         wait('posted', lambda: len(x.bot.renames) == 2)
         x.restart()
         x.bot.release.set()
         [text] = wait('told', lambda: replies(x, third), timeout=30)
-        assert text.startswith('The rename to "Plan B" may or may not have reached Telegram'), text
+        assert text.startswith('The rename to "Plan D" may or may not have reached Telegram'), text
         x.say('After the restart')
         wait('the answer', lambda: x.texts('After the restart'))
         assert len(x.bot.renames) == 2, 'posted again'
         assert len(replies(x, third)) == 1
         assert 'rename' not in settings(x), settings(x)
+        # It had reached Telegram: asked again, it has that name.
+        fourth = command(x, '/rename Plan D')
+        assert wait('told', lambda: replies(x, fourth)) == ['Topic renamed to "Plan D".']
+        assert settings(x)['name'] == 'Plan D', settings(x)
 
 
 def unavailable():

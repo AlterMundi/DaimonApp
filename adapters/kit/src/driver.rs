@@ -477,6 +477,12 @@ impl Kit {
         self.report("model.json", &json!({ "model": model, "effort": effort }));
     }
 
+    /// Reports the names of the models the harness itself lists, for the entry
+    /// to check a person's choice; none when it gave no list.
+    pub fn report_models(&self, names: &[String]) {
+        self.report("models.json", &json!({ "models": names }));
+    }
+
     /// The configuration as the harness gets it.
     pub fn native_args(&self) -> Args {
         match &self.native_home {
@@ -910,7 +916,11 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             2
         }
         Ok(Mode::Adapter(args)) if args.check => match check_options(&backend, &args) {
-            Ok(()) => 0,
+            // The model a worker would open with, for the entry.
+            Ok(model) => {
+                println!("{}", json!({ "model": model }));
+                0
+            }
             Err(e) => {
                 eprintln!("{e}");
                 2
@@ -925,15 +935,16 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
 }
 
 /// The backend's own check of the options, with the concrete model that a
-/// worker would open with (`Kit::choose_model`), not its family.
-fn check_options<B: Backend>(b: &B, args: &Args) -> Result<(), String> {
+/// worker would open with (`Kit::choose_model`), not its family: that model.
+fn check_options<B: Backend>(b: &B, args: &Args) -> Result<Option<String>, String> {
     let mut resolved = args.clone();
     if let Some(model) = args.option("model") {
         let model = crate::models::resolve(args.option("model-registry"), model)?;
         resolved.options.retain(|(k, _)| k != "model");
         resolved.options.push(("model".into(), model));
     }
-    b.check_options(&resolved)
+    b.check_options(&resolved)?;
+    Ok(resolved.option("model").map(String::from))
 }
 
 fn run<B: Backend>(b: B, args: Args) -> i32 {
