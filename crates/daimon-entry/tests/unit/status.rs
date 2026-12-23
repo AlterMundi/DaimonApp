@@ -95,3 +95,53 @@ fn the_status_says_what_runs_and_what_waits() {
         "{told}"
     );
 }
+
+/// #1922 review, 4: with the longest goal and a long wait the answer still
+/// fits one Telegram message, in Telegram's units, and says what was cut.
+#[test]
+fn the_status_of_the_longest_goal_fits_a_message() {
+    let root = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let c = config(root.path());
+    let conv = ConversationId::new("100:1");
+    // One UTF-16 unit, one byte; two units, four bytes; one unit, two bytes.
+    for letter in ["a", "🐆", "ñ"] {
+        let store = daimon_core::store::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+        let mut core = daimon_core::Core::open(store, crate::core_config(&c), Timestamp(1_000))
+            .unwrap_or_else(|e| panic!("{e}"));
+        crate::prepare(&mut core, &c, None).unwrap_or_else(|e| panic!("{e}"));
+        let objective = letter.repeat(4_000);
+        core.human_goal(
+            Timestamp(3_000),
+            &conv,
+            daimon_core::engine::HumanGoal::Set(objective.clone()),
+            crate::human(&c),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let reports = started(&c, "h");
+        let told = text(&core, Timestamp(3_000), &c, &reports);
+        assert!(told.encode_utf16().count() <= 4_096, "{letter}");
+        assert!(told.contains("… [cut: /goal shows it whole]"), "{told}");
+        assert!(told.contains(&letter.repeat(400)) && !told.contains(&objective));
+        assert!(told.contains("Session: "), "what follows the goal: {told}");
+        // `/goal` itself shows it whole, in messages that fit.
+        let reply = crate::ingress::home(&c, Some(9));
+        crate::ingress::apply_goal(
+            &mut core,
+            Timestamp(4_000),
+            &c,
+            &conv,
+            daimon_core::engine::HumanGoal::Show,
+            None,
+            reply,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let parts: Vec<String> = core
+            .observe()
+            .deliveries
+            .iter()
+            .map(|d| d.text.clone())
+            .collect();
+        assert!(parts.iter().all(|t| t.encode_utf16().count() <= 4_096));
+        assert!(parts.concat().contains(&objective), "{letter}");
+    }
+}

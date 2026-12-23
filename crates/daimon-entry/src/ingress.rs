@@ -83,6 +83,13 @@ fn unavailable(command: &str) -> Item {
     Item::Unavailable(unavailable_text(command))
 }
 
+/// A command as it was typed, for its answer: a long one shortened.
+fn asked(name: &str, args: &str) -> String {
+    let typed = format!("{name} {args}");
+    let typed = daimon_core::segment::shortened(typed.trim_end(), 200, "…");
+    format!("The command {typed}")
+}
+
 fn unavailable_text(command: &str) -> String {
     format!(
         "{command} is not available in this conversation yet (it runs on the new engine). Nothing was changed; the conversation keeps serving."
@@ -426,10 +433,7 @@ fn author(request: &SessionRequest) -> Author {
 fn visible(request: &SessionRequest) -> String {
     const SHOWN: usize = 3_000;
     let from = request.from_name.as_deref().unwrap_or(&request.from);
-    let mut text: String = request.text.chars().take(SHOWN).collect();
-    if text.len() < request.text.len() {
-        text.push_str(" [...]");
-    }
+    let text = daimon_core::segment::shortened(&request.text, SHOWN, " [...]");
     format!("← Request from #{from}\n\n{text}")
 }
 
@@ -778,9 +782,9 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
                 let args = p["args"].as_str().unwrap_or_default().trim();
                 let id = p["client_id"].as_str().filter(|id| !id.is_empty());
                 app_command(config, p, &name, args, id).unwrap_or_else(|| {
-                    let what = format!("The command {name} {args}");
+                    let what = asked(&name, args);
                     match web_return(config, p, id) {
-                        Some(reply) => Item::Tell(reply, unavailable_text(what.trim_end())),
+                        Some(reply) => Item::Tell(reply, unavailable_text(&what)),
                         None => Item::Refused(format!("{what}: no reachable return")),
                     }
                 })
@@ -788,7 +792,7 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
             // The human's commands from the app's control path, as Telegram's:
             // from the sender it names, answered where they were asked. No
             // other entry point speaks for the human.
-            Some(op @ ("resume" | "renew" | "goal" | "status")) => {
+            Some(op @ ("resume" | "renew" | "goal")) => {
                 if e.entry != EntryPoint::Web {
                     return Item::Refused(format!(
                         "{op} from {:?}: only the human's app or Telegram asks it",
@@ -1147,7 +1151,7 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         });
         let reply = self::home(config, m["message_id"].as_i64());
         return command(config, &name, args, sender, reply)
-            .unwrap_or_else(|| unavailable(format!("The command {name} {args}").trim_end()));
+            .unwrap_or_else(|| unavailable(&asked(&name, args)));
     }
     if c["stop_phrase"] == true {
         return Item::Control("stop".into());

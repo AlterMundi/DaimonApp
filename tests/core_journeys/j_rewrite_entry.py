@@ -27,6 +27,14 @@ A. /status in DaimonApp (the real dashboard over the real Gateway), typed
    as on Telegram; it is not posted on Telegram and never reaches the model.
    A stopped conversation says so, and it is still stopped. A command the
    entry does not offer (/fork) is answered as unavailable in the app.
+B. (review of #1922) A long goal: /status fits one Telegram message and says
+   what it cut, /goal shows it whole in messages that fit. A renamed Topic is
+   selected by its name of now; its former name and an unknown one are refused
+   in the app with the reason, change nothing and reach no model. A page that
+   shows another entry generation changes nothing. The same command id sent
+   again after the entry and the Gateway start again is applied and answered
+   once. A command that waits when an earlier entry takes over, or when the
+   Topic goes back to the old engine, is answered in the app and never applied.
 3. a second entry for the same key refuses to start; another topic owned by
    the new engine keeps its items untaken.
 4. a send whose answer is lost after Telegram took it: one message at the
@@ -87,6 +95,7 @@ D6. a Stop that waits in the journal goes before a request that comes while
 
 usage: j_rewrite_entry.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
+import contextlib
 import json
 import pathlib
 import sqlite3
@@ -961,9 +970,16 @@ class App:
         """The destination the app sends with a Topic selected."""
         return next(s['destination'] for s in self.call('/api/interaction/sessions')['sessions'] if s['audio_key'] == key)
 
-    def send(self, text, reply=None):
-        body = {'id': str(uuid.uuid4()), 'binding': self.binding, 'text': text}
+    def send(self, text, reply=None, ident=None):
+        body = {'id': ident or str(uuid.uuid4()), 'binding': self.binding, 'text': text}
         return self.call('/api/interaction/inputs', {**body, 'reply': reply} if reply else body)
+
+    def refused(self, text):
+        """What the person reads when it is not sent (nothing was submitted)."""
+        r = self.client.post('/api/interaction/inputs', headers=self.headers,
+                             json={'id': str(uuid.uuid4()), 'binding': self.binding, 'text': text})
+        assert r.status_code == 409 and r.json()['submission_attempted'] is False, (text, r.status_code, r.text)
+        return r.json()['reason']
 
     def conversation(self, needle):
         """The answers with the text in the app's conversation."""
@@ -1014,6 +1030,106 @@ def app_status(x):
     report('A /status is answered in DaimonApp and in its view of the Topic', counts)
 
 
+def app_commands_hold(x):
+    """B. The cases of the review of #1922, on what the person sees."""
+    app = App(x)
+
+    def goal():
+        return next((g for g in x.observe()['goals'] if g['conversation'] == x.rewrite), None)
+
+    def told(needle):
+        return app.conversation(needle)
+
+    def old_db(sql, *args):
+        with contextlib.closing(sqlite3.connect(x.j.root / 'state.sqlite', timeout=20)) as db, db:
+            db.execute(sql, args)
+
+    # B1. A goal of 4,000 characters that take two units each.
+    long = 'B1 ' + '🐆' * 3_997
+    app.send(f'#Beta /goal {long}')
+    wait('the goal is set', lambda: goal() and goal()['objective'] == long)
+    x.say('/status')
+    status = wait('/status on Telegram', lambda: x.posts('Status of Rewrite (new engine)'))
+    before = len(x.posts(''))
+    x.say('/goal')
+    wait('/goal on Telegram', lambda: '🐆' * 3_997 in ''.join(m['text'] for m in x.posts('')[before:]))
+    x.say('/goal pause')
+    wait('the goal is paused', lambda: goal()['status'] == 'paused')
+    uncertain = [d for d in x.observe()['deliveries'] if 'uncertain' in json.dumps(d['state'])]
+    counts = {'status_messages': len(status), 'units': units(status[0]['text']) <= 4096,
+              'says_it_was_cut': '… [cut: /goal shows it whole]' in status[0]['text'], 'uncertain': len(uncertain)}
+    assert counts == {'status_messages': 1, 'units': True, 'says_it_was_cut': True, 'uncertain': 0}, (counts, status)
+    report('B1 /status and /goal of the longest goal reach Telegram', counts)
+
+    # B2. Names. The owner renames the Topic.
+    revision = goal()['revision']
+    old_db("INSERT OR REPLACE INTO bot_state(key, value) VALUES('session_title_owner:'||?||':8', 'Refactor')", x.chat)
+    app.send('#Refactor /status')
+    wait('the name of now', lambda: len(told('Status of Rewrite')) == 1, 60)
+    reasons = [app.refused(t) for t in ('#Beta /goal clear', '#Beta /status', '#Nobody /status', '#Beta /stop')]
+    time.sleep(2)
+    counts = {'reasons_name_it': sum(r.startswith(('#Beta', '#Nobody')) for r in reasons), 'answers': len(told('Status of Rewrite')),
+              'goal_untouched': goal()['revision'] == revision, 'model_read': x.old_read('/status', 'entry-native') + x.harness_read('/status')}
+    assert counts == {'reasons_name_it': 4, 'answers': 1, 'goal_untouched': True, 'model_read': 0}, (counts, reasons)
+    report('B2 a command goes to the name the Topic has now or nowhere', counts)
+
+    # B3. A page that shows another generation of the entry.
+    page = app.binding
+    app.binding = 'f' * 64
+    reasons = [app.refused(t) for t in ('#Refactor /goal clear', '#Refactor /stop')]
+    app.binding = page
+    time.sleep(1)
+    stopped = any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite)
+    counts = {'told': sum('nothing was changed' in r for r in reasons), 'goal_untouched': goal()['revision'] == revision, 'stopped': stopped}
+    assert counts == {'told': 2, 'goal_untouched': True, 'stopped': False}, (counts, reasons)
+    report('B3 a stale page changes nothing', counts)
+
+    # B4. The same id again: with the entry down, after it starts, and after
+    # the Topic was renamed.
+    x.kill()
+    ident = str(uuid.uuid4())
+    app.send('#Refactor /goal B4 once', ident=ident)
+    app.send('#Refactor /goal B4 once', ident=ident)
+    x.start()
+    wait('the command that waited is applied', lambda: goal()['objective'] == 'B4 once')
+    wait('and answered', lambda: told('B4 once'), 60)
+    after = goal()['revision']
+    old_db("UPDATE bot_state SET value='Renamed' WHERE key='session_title_owner:'||?||':8'", x.chat)
+    x.kill()
+    app.send('#Refactor /goal B4 once', ident=ident)
+    x.start()
+    app.send('#Refactor /goal B4 once', ident=ident)
+    time.sleep(3)
+    counts = {'answers': len(told('B4 once')), 'applied_again': goal()['revision'] != after}
+    assert counts == {'answers': 1, 'applied_again': False}, (counts, goal())
+    report('B4 the same command id across restarts is applied once', counts)
+
+    # B5. A command that waits when an earlier entry takes over: that entry
+    # names the conversation when it starts, and says nothing of commands.
+    x.kill()
+    app.send('#Renamed /goal clear')
+    with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
+        db.execute('UPDATE conversations SET at = at + 1 WHERE id = ?', (x.rewrite,))
+        journaled = db.execute("SELECT count(*) FROM journal WHERE conversation = ? AND applied = 0", (x.rewrite,)).fetchone()[0]
+    wait('the person is told in the app', lambda: told('/goal was not applied'), 60)
+    reason = app.refused('#Renamed /status')
+    # Back to this release, and later to the old engine with one waiting.
+    x.start()
+    time.sleep(2)
+    kept = goal()['objective'] == 'B4 once'
+    x.kill()
+    app.send('#Renamed /goal pause')
+    # As a released handover leaves it.
+    with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
+        db.execute("UPDATE owners SET engine = 'old', revision = revision + 1 WHERE conversation = ?", (x.rewrite,))
+    wait('and when it goes back to the old engine', lambda: len(told('/goal was not applied')) == 2, 60)
+    time.sleep(2)
+    counts = {'told': len(told('/goal was not applied')), 'goal_kept': kept, 'for_the_earlier_entry': journaled,
+              'refused_meanwhile': 'not available' in reason, 'on_telegram': len(x.posts('was not applied')) + len(x.posts('control command'))}
+    assert counts == {'told': 2, 'goal_kept': True, 'for_the_earlier_entry': 0, 'refused_meanwhile': True, 'on_telegram': 0}, (counts, reason)
+    report('B5 a command nobody takes is answered in the app and never applied', counts)
+
+
 def main():
     x = Rig(cross_engine=False, door=True)
     try:
@@ -1026,6 +1142,14 @@ def main():
     x = Rig(cross_engine=False, app=True)
     try:
         app_status(x)
+    except BaseException:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
+    x = Rig(cross_engine=False, app=True)
+    try:
+        app_commands_hold(x)
     except BaseException:
         print(x.tail())
         raise

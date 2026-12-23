@@ -8,10 +8,14 @@
 
 use daimon_core::Core;
 use daimon_core::ids::{ConversationId, Timestamp};
-use daimon_core::model::GoalStatus;
+use daimon_core::model::{Goal, GoalStatus};
+use daimon_core::segment::shortened;
 
 use crate::{Config, Reports};
 
+/// How much of a goal's objective, or of what it waits for, `/status` shows,
+/// in Telegram's units: the whole answer fits one message.
+const SHOWN: usize = 800;
 /// What the kit reports of the harness at each turn's start.
 const MODEL: &str = "model.json";
 /// The seat of its account pool the harness runs on, by its slot alone.
@@ -65,13 +69,15 @@ pub(crate) fn text(core: &Core, now: Timestamp, config: &Config, reports: &Repor
         lines.push(format!("Messages waiting: {waiting}"));
     }
 
+    let objective = |g: &Goal| shortened(&g.objective, SHOWN, "… [cut: /goal shows it whole]");
     lines.push(match core.goal(&id) {
-        Some(g) if g.status == GoalStatus::Paused => format!("Goal (paused): {}", g.objective),
-        Some(g) if g.status == GoalStatus::Active => format!("Goal (active): {}", g.objective),
+        Some(g) if g.status == GoalStatus::Paused => format!("Goal (paused): {}", objective(g)),
+        Some(g) if g.status == GoalStatus::Active => format!("Goal (active): {}", objective(g)),
         _ => "Goal: none".into(),
     });
     if let Some(c) = view {
-        lines.extend(c.goal_waiting.clone());
+        let waiting = c.goal_waiting.as_deref();
+        lines.extend(waiting.map(|w| shortened(w, SHOWN, "… [cut]")));
         let session = c.session.as_ref().map_or("none", |s| s.0.as_str());
         lines.push(format!("Session: {session} (revision {})", c.revision));
     }

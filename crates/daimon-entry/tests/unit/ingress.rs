@@ -1362,13 +1362,6 @@ fn a_command_is_the_same_on_telegram_and_in_the_app() {
         assert_eq!(app(IngressKind::Human, typed(text)), at(web(Some("a1"))));
         assert_eq!(routed(text), at(web(Some("a2"))), "{text}");
     }
-    assert_eq!(
-        app(
-            IngressKind::Control,
-            json!({"op": "status", "client_id": "a3", "return": back("a3")})
-        ),
-        at(web(Some("a3")))
-    );
     let paired = Some(crate::human(&c));
     assert_eq!(
         routed("/goal pause"),
@@ -1391,7 +1384,17 @@ fn a_command_is_the_same_on_telegram_and_in_the_app() {
     let e = entry(
         EntryPoint::Mailbox,
         IngressKind::Control,
-        json!({"op": "status"}),
+        json!({"op": "goal", "args": "clear"}),
     );
     assert!(matches!(item(&c, &e), Item::Refused(_)));
+}
+
+/// #1922 review, 4: what a person typed is echoed shortened, and a request's
+/// post counts Telegram's units, so either fits one message.
+#[test]
+fn an_echoed_text_fits_a_message() {
+    let units = |text: &str| text.encode_utf16().count();
+    assert_eq!(asked("/fork", ""), "The command /fork");
+    let long = unavailable_text(&asked("/fork", &"🐆 ñ ".repeat(8_000)));
+    assert!(units(&long) < 500 && long.contains('…'), "{long}");
 }

@@ -29,6 +29,12 @@ impl ConversationReply {
         !self.context_only
     }
 
+    /// Whether it carries the answer to a live question or to a handoff.
+    pub fn answers_question(&self) -> bool {
+        self.routes_by_gateway()
+            && (self.source.starts_with("request:") || self.source.starts_with("handoff-ack:"))
+    }
+
     pub(super) fn handoff_question(&self) -> Option<i64> {
         let id = self.source.strip_prefix("handoff-ack:")?;
         let publication = id.parse::<i64>().ok()?;

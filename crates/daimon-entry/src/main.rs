@@ -964,7 +964,7 @@ fn run(config: Config) -> Result<(), String> {
     // after a restart between the release and this point).
     handover::activate(&mut core, &ConversationId::new(&config.conversation.id))?;
     // The other entries of this engine find it by its name (#1778).
-    flag.with(|s| s.register_conversation(&key, &config.conversation.name, now()))
+    flag.with(|s| s.register_entry(&key, &config.conversation.name, now()))
         .ok_or("engine flag store poisoned")?
         .map_err(|e| e.to_string())?;
     if let Some(text) = text {

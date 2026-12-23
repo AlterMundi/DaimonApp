@@ -245,43 +245,106 @@ pub(super) fn journal_interruption(
     journal_input(app, input)
 }
 
-/// Journals a conversation control (`resume`) of the app for its owner.
-/// `Here`: this engine owns it and handles it itself.
-pub(super) fn journal_control(
-    app: &App,
-    k: SessionKey,
-    op: &str,
-    dedup: &str,
-    human: i64,
-) -> Result<Route> {
-    let flag = &app.shared.engine_flag;
-    let route = flag.admit(
-        k,
-        EntryPoint::Web,
-        IngressKind::Control,
-        dedup,
-        || json!({"op": op, "author": human}),
-    )?;
-    Ok(route)
+/// Queues a command typed in the app for the conversation of the new core it
+/// selects, as recognized here (Telegram's `x_control`): that core answers it
+/// at the payload's `return`, also one it does not offer. When it cannot be
+/// queued nothing is kept and the person is told where they typed it.
+pub(super) fn queue_command(app: &App, k: SessionKey, dedup: &str, item: &Value) -> Result<()> {
+    use daimon_engine_flag::CommandAdmission as A;
+    let name = item["command"].as_str().unwrap_or_default();
+    match app.shared.engine_flag.admit_command(k, dedup, item)? {
+        Some(A::Queued { .. }) => Ok(()),
+        Some(A::NotTaken) => anyhow::bail!(
+            "{name} is not available from the app in this conversation yet: the release that serves it does not take it. Nothing was changed"
+        ),
+        Some(A::Moving) => anyhow::bail!(
+            "The conversation is moving between engines now: {name} was not taken and nothing was changed. Send it again in a moment"
+        ),
+        Some(A::OldEngine) | None => anyhow::bail!(
+            "The conversation has just changed engine: {name} was not taken and nothing was changed. Send it again"
+        ),
+    }
 }
 
-/// Journals a command typed in the app for the conversation of the new core
-/// it selects, as recognized here (Telegram's `x_control`): that core answers
-/// it at `reply`, also one it does not offer.
-pub(super) fn journal_command(
+/// Answers in the app the commands no entry takes any more (an earlier
+/// release serves the conversation, the old engine has it back, or nobody
+/// took it in time), each once.
+pub(super) fn answer_closed_commands(app: &App) {
+    let closed = match app.shared.engine_flag.closed_commands() {
+        Ok(closed) => closed,
+        Err(error) => {
+            tracing::warn!("Commands of the app unreadable: {error:#}");
+            return;
+        }
+    };
+    for closed in closed {
+        let name = closed.command.payload["command"]
+            .as_str()
+            .unwrap_or_default();
+        let text = if closed.uncertain {
+            format!(
+                "{name} may not have been applied: the conversation changed release or engine while it was being taken. Check it before sending it again."
+            )
+        } else {
+            format!(
+                "{name} was not applied: nothing that serves this conversation took it. Nothing was changed; send it again if you still want it."
+            )
+        };
+        match answer_in_app(app, &closed.command, text) {
+            Ok(()) => {
+                if let Err(error) = app.shared.engine_flag.command_answered(closed.command.seq) {
+                    tracing::warn!(
+                        seq = closed.command.seq,
+                        "Command answered, not recorded yet: {error:#}"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    seq = closed.command.seq,
+                    "Command not answered yet: {error:#}"
+                );
+            }
+        }
+    }
+}
+
+/// Shows in the app, where it was asked, this Gateway's own answer to what
+/// the app journaled; once per item.
+pub(super) fn answer_in_app(
     app: &App,
-    k: SessionKey,
-    (name, args): (&str, &str),
-    dedup: &str,
-    human: i64,
-    reply: serde_json::Value,
-) -> Result<Route> {
-    app.shared
-        .engine_flag
-        .admit(k, EntryPoint::Web, IngressKind::Control, dedup, || {
-            json!({"op": "command", "command": name, "args": args, "author": human,
-                   "client_id": dedup.trim_start_matches("web:"), "return": reply})
-        })
+    item: &daimon_engine_flag::JournalEntry,
+    text: String,
+) -> Result<()> {
+    let cfg = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .context("Missing integrating entry")?;
+    let entry = cfg.entry();
+    let destination = item.payload["return"]["conversation"].as_str().map_or_else(
+        || format!("{}:{}", entry.chat_id, entry.thread_id),
+        str::to_owned,
+    );
+    let answer = daimon_engine_flag::GatewayDelivery {
+        id: format!("item-{}", item.seq),
+        conversation: item.conversation.clone(),
+        surface: "web".into(),
+        destination,
+        message: item.payload["client_id"].as_str().map(str::to_owned),
+        text,
+        part: 0,
+        parts: 1,
+        receipt: None,
+        file: None,
+    };
+    let to = destination_of(&answer)?;
+    show_answer(app, cfg, to, &answer).map(drop)
+}
+
+fn destination_of(d: &daimon_engine_flag::GatewayDelivery) -> Result<SessionKey> {
+    destination(d).context("The answer names no app conversation")
 }
 
 /// The app conversation a new-core answer is promised to (`CHAT:THREAD`).
@@ -308,9 +371,7 @@ pub(super) fn show_answers(app: &App) {
         }
     };
     for d in pending {
-        let shown = destination(&d)
-            .context("The answer names no app conversation")
-            .and_then(|to| show_answer(app, cfg, to, &d));
+        let shown = destination_of(&d).and_then(|to| show_answer(app, cfg, to, &d));
         match shown {
             Ok(receipt) => {
                 if let Err(error) =
