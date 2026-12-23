@@ -151,6 +151,14 @@ class Rig:
         return found[0]['state']['state']
 
 
+def breakable(root):
+    """The adapter, which does not start while `broken` exists."""
+    path = root / 'adapter.sh'
+    path.write_text(f'#!/bin/sh\n[ -e {root}/broken ] && exit 1\nexec {pathlib.Path(ADAPTER).resolve()} "$@"\n')
+    path.chmod(0o700)
+    return {'program': str(path), 'profile': 'journey', 'args': []}
+
+
 def arrive():
     with Rig() as x:
         # The answer is held at the Bot API until the workspace has changed.
