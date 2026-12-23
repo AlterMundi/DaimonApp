@@ -10,14 +10,20 @@ H2. A command left in the background goes on and "Stopped" names it; its end
 H3. A subagent that goes on after its turn is stopped too.
 H4. After such a Stop, the resume gives the goal back once.
 H5. A harness that does not say what it runs is not "Stopped" before its
-    worker ended.
+    worker ended, and a command that ends with it is named before that.
+H6. A subagent that no interrupt reaches is ended with its worker.
+H7. A turn that begins while Codex is asked what it runs is not missed.
+H8. Work that wakes the harness at any moment of the minute after "Stopped" is
+    found and ended: at once over, at work, or deaf to the interrupt.
 
 usage: stop_own_turn.py <daimon-test-entry> <daimon-reference-adapter>
 (the other binaries are taken from beside them)
 """
 import pathlib
+import random
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
 from harness import WAIT_SCALE, run
@@ -30,7 +36,7 @@ REPORT = 'The build passed'
 
 
 class Topic(Rig):
-    def __init__(self, route, name='ws', **more):
+    def __init__(self, route, **more):
         super().__init__(
             adapter={'program': str(BIN / ROUTES[route][0]), 'profile': ROUTES[route][1], 'args': adapter_args(route)},
             conversation={'id': f'{CHAT}:{THREAD}', 'name': 'Files', 'harness': route.split('-')[0]}, **more)
@@ -42,11 +48,21 @@ class Topic(Rig):
         with self.bot.lock:
             return [m.get('text', '') for m in self.bot.sent if 'topp' in m.get('text', '')]
 
+    def confirmed(self):
+        return [t for t in self.told() if t.startswith('Stopped')]
+
+    def found(self):
+        return [t for t in self.told() if t.startswith('After "Stopped"')]
+
     def stopped(self, timeout=15):
         """Said, once, and after nothing else runs."""
         self.command('stop')
-        wait('the Stop confirmed', lambda: self.texts('Stopped'), timeout)
-        return self.texts('Stopped')[0]
+        wait('the Stop confirmed', self.confirmed, timeout)
+        return self.confirmed()[0]
+
+    def own_turns(self):
+        """What the turns that nobody gave did, as the fixture marks it."""
+        return ' '.join(p.read_text() for p in (self.root / 'entry').rglob('own-turns')).split()
 
     def reported(self):
         return [d for d in self.observe()['deliveries'] if d.get('late') and REPORT in str(d)]
@@ -56,7 +72,7 @@ class Topic(Rig):
         self.command('resume')
         self.say('And now')
         wait('the next answer', lambda: self.texts('And now'))
-        assert len(self.texts('Stopped')) == 1, self.told()
+        assert len(self.confirmed()) == 1, self.told()
 
 
 def own_turn(route, late):
@@ -110,7 +126,7 @@ def with_a_goal(route):
         x.command('resume')
         wait('the goal goes on', lambda: len(continuations(x)) > before + 1)
         x.command('stop')
-        wait('the second Stop', lambda: len(x.texts('Stopped')) == 2)
+        wait('the second Stop', lambda: len(x.confirmed()) == 2)
         steps = [t for t in x.observe()['turns'] if t.get('result')]
         ends = sorted((t['started_at'], t['finished_at']) for t in steps)
         assert all(a[1] <= b[0] for a, b in zip(ends, ends[1:])), f'two turns at once: {ends}'
@@ -128,6 +144,68 @@ def says_nothing(route):
         x.goes_on()
 
 
+def ends_with_its_worker(route, mute, how, told):
+    with Topic(route) as x:
+        if mute:
+            (x.root / 'entry' / 'adapter' / 'mute').touch()
+        x.say(f'Go [fixture:background=60000,{how},wake_text={REPORT}]')
+        wait('the answer', lambda: x.texts('Go'))
+        said = x.stopped(30)
+        assert said.startswith('Stopped. Nothing more runs'), said
+        ending = [t for t in x.told() if t.startswith('Not stopped yet')]
+        assert len(ending) == 1 and told in ending[0] and x.told().index(ending[0]) < x.told().index(said), x.told()
+        time.sleep(7)
+        assert len(x.told()) == len({*x.told()}) and len(x.confirmed()) == 1, 'it goes on by itself'
+        x.goes_on()
+
+
+def begins_between(route):
+    with Topic(route) as x:
+        x.say('Go')
+        wait('the answer', lambda: x.texts('Go'))
+        [state] = {p.parent for p in (x.root / 'entry').rglob('native-*.json')}
+        (state / 'starts-between').touch()
+        x.stopped()
+        assert not (state / 'starts-between').exists() and (state / 'agent-interrupted').exists(), 'confirmed with a subagent at work'
+        assert any(t.startswith('Stopping: ') for t in x.told()) and not x.found(), x.told()
+        x.goes_on()
+
+
+def wakes_later(route, how, after):
+    kind = {'quick': '', 'at work': ',wake_slow=20000', 'deaf': ',wake_slow=20000,deaf=1'}[how]
+    with Topic(route) as x:
+        x.say(f'Go [fixture:background={int(after * 1000)},wake=turn,wake_text={REPORT}{kind}]')
+        wait('the answer', lambda: x.texts('Go'))
+        said = x.stopped()
+        assert not x.own_turns() and 'still running in the background' in said, said
+        wait('the wake', x.own_turns, after + 10)
+        wait('what was found', x.found, 12)
+        assert not x.texts(REPORT), 'an answer under a Stop'
+        # The Agent SDK's bridge ends a Claude that does not stop by itself.
+        assert ('with its worker' in x.found()[0]) == (how == 'deaf' and route != 'claude-agent-sdk'), x.found()
+        time.sleep(3)
+        assert not x.texts(REPORT) and x.own_turns() == ['began'] + ['said'] * (how == 'quick'), x.own_turns()
+        x.command('resume')
+        x.say('And now')
+        wait('the next answer', lambda: x.texts('And now'))
+        assert len(x.confirmed()) == len(x.found()) == 1, x.told()
+        if how != 'quick':
+            assert not x.texts(REPORT)
+        elif route == 'codex':  # it does not say whose work it is: kept, and told once
+            assert x.texts('was kept and not sent') and REPORT in str(x.observe()['conversations']), 'lost'
+        else:
+            assert len(x.texts(REPORT)) == 1, 'kept until the resume, and given once'
+
+
+def at_any_moment():
+    """Side by side: each waits for its own moment."""
+    ones = [(r, how, round(random.uniform(4, 60), 2)) for r in (*CLAUDE, 'codex') for how in ('quick', 'at work', 'deaf')]
+    with ThreadPoolExecutor(len(ones)) as pool:
+        ran = [(one, pool.submit(wakes_later, *one)) for one in ones]
+    failed = [f'{one}: {f.exception()}' for one, f in ran if f.exception()]
+    assert not failed, '; '.join(failed)
+
+
 if __name__ == '__main__':
     run([
         *((f'H1 {r}: a turn that ended work opened, {"silent" if s else "at work"}', lambda r=r, s=s: own_turn(r, s))
@@ -136,4 +214,11 @@ if __name__ == '__main__':
         *((f'H3 {r}: a subagent', lambda r=r: subagent(r)) for r in (*CLAUDE, 'codex')),
         *((f'H4 {r}: the goal comes back once', lambda r=r: with_a_goal(r)) for r in (*CLAUDE, 'codex')),
         ('H5 codex: no word is not stopped', lambda: says_nothing('codex')),
+        *((f'H5 {r}: a state it does not say, {k}', lambda r=r, k=k, t=t: ends_with_its_worker(r, True, f'task_type={k}', t))
+          for r in CLAUDE for k, t in (('local_agent', 'Not stopped yet: Claude is at work by itself'),
+                                       ('local_bash', 'This runs in its background and ends too: work (local_bash)'))),
+        *((f'H6 {r}: a deaf subagent', lambda r=r: ends_with_its_worker(r, False, 'task_type=local_agent,deaf=1', 'subagent'))
+          for r in (*CLAUDE, 'codex')),
+        ('H7 codex: a turn begins meanwhile', lambda: begins_between('codex')),
+        ('H8 a wake at any moment after the Stop, on each route', at_any_moment),
     ])

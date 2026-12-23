@@ -1780,7 +1780,7 @@ impl Core {
         }
         // Its stop hook went with it.
         self.hook_window.remove(&session.conversation);
-        if !restart || session.state == SessionState::Archived {
+        if !restart || session.state == SessionState::Archived || self.stays_ended(sid, &link) {
             return;
         }
         // A worker that served and went away on its own took its stop hook
@@ -1983,6 +1983,7 @@ impl Core {
                     if t.state != TurnState::Recovering
                         && at.plus(self.config.interrupt_grace_ms) <= now =>
                 {
+                    self.tell_given_ends(&t);
                     self.end_worker(&t.session);
                 }
                 _ => {}

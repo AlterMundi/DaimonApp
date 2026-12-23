@@ -859,16 +859,19 @@ pub enum AdapterEvent {
         /// Attempt.
         attempt: AttemptId,
     },
-    /// Answer to [`Request::Halt`] (1.14): with `runs`, a turn that the core
-    /// did not give was asked to stop and still runs, and another answer
-    /// follows. Without it, no turn runs: evidence of the harness now, never
-    /// an assumption. An adapter that cannot tell says so in `runs`.
+    /// Answer to [`Request::Halt`] (1.14), again each time it changes until
+    /// the halt is over: with `runs`, a turn that the core did not give, or a
+    /// subagent, is at work and was asked to stop. Without it, every kind of
+    /// work is known to be over: evidence of the harness now, never an
+    /// assumption, and only for now. An adapter that cannot tell says so in
+    /// `runs`.
     Halted {
         /// What still runs, in words for a person.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runs: Option<String>,
         /// Work without a model that goes on in the background (a command):
-        /// a Stop does not end it, and its end opens no turn.
+        /// a Stop does not end it, and a turn that its end opens is told
+        /// (`runs`) and stopped. It ends with the worker.
         #[serde(default)]
         background: Vec<String>,
     },

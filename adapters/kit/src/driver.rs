@@ -28,6 +28,7 @@ use crate::words::{Asked, Words};
 use crate::{bridge, launch, mcp, render};
 
 mod halt;
+pub use halt::Runs;
 mod owner;
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
@@ -184,6 +185,8 @@ pub enum Native {
     ToolEnd(String),
     /// The model or a tool is at work, with nothing to show for it yet.
     Busy,
+    /// The harness began a turn by itself, or a subagent did.
+    Own,
     /// Background work woke the native session: the tool that started it,
     /// where the harness names it.
     Woken(Option<String>),
@@ -331,10 +334,12 @@ pub trait Backend {
         true
     }
     /// Everything the harness runs now, whoever started it (contract 1.14,
-    /// `halt`): with no turn, what goes on in the background; else, in words
-    /// for a person, the turn that runs or that it cannot tell.
-    fn runs(&mut self, _kit: &mut Kit) -> Result<Vec<String>, String> {
-        Err("the harness does not say what it runs".into())
+    /// `halt`). What it does not know to be over is at work.
+    fn runs(&mut self, _kit: &mut Kit) -> Runs {
+        Runs {
+            works: Some("the harness does not say what it runs".into()),
+            ..Runs::default()
+        }
     }
     /// Stops whatever turn the harness runs by itself.
     fn halt(&mut self, kit: &mut Kit) {
@@ -1906,6 +1911,11 @@ impl<B: Backend> Driver<B> {
         }
         for e in events {
             self.native(e);
+            if self.outside
+                && let Some(h) = self.halt.as_mut()
+            {
+                h.worked = true;
+            }
         }
         if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
             let turn = a.id.clone();
@@ -2054,6 +2064,12 @@ impl<B: Backend> Driver<B> {
                 self.busy = true;
             }
             Native::Busy => self.busy = true,
+            Native::Own => {
+                self.busy = true;
+                if let Some(h) = self.halt.as_mut().filter(|_| self.turn.is_none()) {
+                    h.worked = true;
+                }
+            }
             Native::Background(tasks) => {
                 if tasks != self.background {
                     self.background.clone_from(&tasks);

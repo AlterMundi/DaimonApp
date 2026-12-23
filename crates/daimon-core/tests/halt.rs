@@ -102,7 +102,7 @@ fn no_answer_is_not_stopped() {
         let (mut s, sid) = idle(halts());
         stop(&mut s);
         if says {
-            halted(&mut s, &sid, Some("a subagent is at work"), &[]);
+            halted(&mut s, &sid, Some("a subagent is at work"), &["make"]);
         }
         s.advance(config().interrupt_grace_ms + 1);
         assert_eq!(s.ended, std::slice::from_ref(&sid));
@@ -110,17 +110,61 @@ fn no_answer_is_not_stopped() {
         assert!(heard.iter().all(|t| !t.starts_with("Stopped")), "{heard:?}");
         assert!(heard.last().unwrap().starts_with("Not stopped yet"));
         assert!(resume(&mut s).is_err());
+        assert_eq!(heard.last().unwrap().contains("ends too: make"), says);
+        s.started.clear();
         s.exit(&sid);
-        s.boot(&sid);
-        s.advance(1);
-        // The new worker is asked too: it says so itself.
-        if asked(&mut s, &sid, true) {
-            halted(&mut s, &sid, None, &[]);
-        }
+        s.advance(60_000);
+        assert!(
+            s.started.is_empty(),
+            "nothing runs, nor starts, until the resume"
+        );
         let stopped = told(&s).iter().filter(|t| t.starts_with("Stopped")).count();
         assert_eq!(stopped, 1);
         resume(&mut s).unwrap();
+        assert!(s.started.iter().any(|(id, _)| *id == sid), "it starts");
+        s.boot(&sid);
+        s.say("c1", "Again");
+        s.serve(&sid, "again");
     }
+}
+
+/// "Stopped" holds until something is seen, however often and however late.
+#[test]
+fn what_is_seen_after_stopped_is_ended_the_same_way() {
+    let (mut s, sid) = idle(halts());
+    stop(&mut s);
+    halted(&mut s, &sid, None, &["make"]);
+    assert_eq!(told(&s).len(), 1);
+    for n in 0..3 {
+        s.advance(1_000_000);
+        halted(&mut s, &sid, Some("a turn it opened by itself"), &["make"]);
+        assert!(resume(&mut s).is_err(), "it may still run");
+        s.advance(config().interrupt_grace_ms - 1);
+        assert!(s.ended.is_empty(), "its own grace");
+        halted(&mut s, &sid, None, &["make"]);
+        let heard = told(&s);
+        assert_eq!(heard.len(), n + 2, "one line each: {heard:?}");
+        assert!(
+            heard[n + 1].starts_with("After \"Stopped\", work was found here: a turn it opened")
+        );
+    }
+    // One that does not end takes its worker with it.
+    halted(&mut s, &sid, Some("a subagent is at work"), &["make"]);
+    s.advance(config().interrupt_grace_ms + 1);
+    assert_eq!(s.ended, std::slice::from_ref(&sid));
+    assert_eq!(told(&s).len(), 4);
+    s.exit(&sid);
+    let heard = told(&s);
+    assert!(
+        heard.len() == 5 && heard[4].contains("ended with its worker"),
+        "{heard:?}"
+    );
+    let said = s.obs().deliveries;
+    let gone = said
+        .iter()
+        .filter(|d| d.text.ends_with("has ended too: make."));
+    assert_eq!(gone.count(), 1);
+    resume(&mut s).unwrap();
 }
 
 #[test]

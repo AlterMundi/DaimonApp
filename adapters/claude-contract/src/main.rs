@@ -29,7 +29,7 @@ mod transcript;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use daimon_adapter_kit::{Args, Backend, Kit, Offer, OpenReq, Picture, Server, Transport};
+use daimon_adapter_kit::{Args, Backend, Kit, Offer, OpenReq, Picture, Runs, Server, Transport};
 use daimon_core::contract::{Capabilities, InterruptSupport, NativeGoal};
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::RefusalReason;
@@ -299,7 +299,7 @@ impl Backend for Claude {
     fn transcript(&self, _kit: &Kit) -> Option<String> {
         self.0.transcript()
     }
-    fn runs(&mut self, _kit: &mut Kit) -> Result<Vec<String>, String> {
+    fn runs(&mut self, _kit: &mut Kit) -> Runs {
         self.0.runs()
     }
     fn shutdown(&mut self, _kit: &mut Kit) {

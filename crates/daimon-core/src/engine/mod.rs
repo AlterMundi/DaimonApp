@@ -371,6 +371,8 @@ pub(crate) struct Link {
     pub background: Option<Vec<String>>,
     /// A Stop asked its harness to end every turn (1.14).
     pub halt: Option<Halt>,
+    /// It is ended by a Stop, for what it ran by itself.
+    pub stays_ended: bool,
     /// The prepared turn that carries a continuity block, and the compaction
     /// it repairs (1.13): given once that turn is committed.
     pub reseed: Option<(TurnId, Timestamp)>,
@@ -380,10 +382,30 @@ pub(crate) struct Link {
 #[derive(Debug, Clone)]
 pub(crate) struct Halt {
     pub asked: Timestamp,
-    /// The turn of its own that still runs, as the adapter names it.
+    /// The work of its own that still runs, as the adapter names it.
     pub runs: Option<String>,
-    /// No turn runs; this goes on in the background.
-    pub over: Option<Vec<String>>,
+    /// The last answer is that no turn runs. The next may be another.
+    pub over: bool,
+    /// The commands in the background, as last told.
+    pub background: Vec<String>,
+    /// All that was told to run in the background since it was asked.
+    pub held: Vec<String>,
+}
+
+impl Halt {
+    pub(crate) fn hold(&mut self, tasks: &[String]) {
+        let new = tasks.iter().filter(|t| !self.held.contains(t)).cloned();
+        self.held.extend(new.collect::<Vec<_>>());
+    }
+}
+
+/// Work that was found after its conversation was told that it stopped.
+#[derive(Debug, Clone)]
+pub(crate) struct Found {
+    /// As the adapter named it.
+    pub what: String,
+    /// The worker was ended for it.
+    pub ended: bool,
 }
 
 impl Link {
@@ -437,6 +459,12 @@ pub struct Core {
     /// Sessions whose last turn was lost: it may go on in its harness until
     /// a new worker opened (not stored: see `recover`).
     pub(crate) left: BTreeSet<SessionId>,
+    /// What was found at work after its conversation was told that it stopped,
+    /// until its person is told (not stored).
+    pub(crate) found: BTreeMap<ConversationId, Found>,
+    /// Sessions whose worker a Stop ended: the resume starts another (not
+    /// stored: a core that opens starts them all).
+    pub(crate) ended_by_stop: BTreeSet<SessionId>,
     /// Writer evidence taken by [`Core::end_writer`] for a handover in
     /// progress (not stored: a restart takes it again).
     pub(crate) handover_evidence: BTreeMap<ConversationId, handover::WriterYield>,
@@ -621,6 +649,8 @@ impl Core {
             links: BTreeMap::new(),
             failures: BTreeMap::new(),
             left: BTreeSet::new(),
+            found: BTreeMap::new(),
+            ended_by_stop: BTreeSet::new(),
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
             hook_window: BTreeMap::new(),

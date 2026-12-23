@@ -956,24 +956,35 @@ message always goes whole.
 
 A harness runs turns that the core did not give: work that a turn left in the
 background ends and wakes it, a subagent goes on. A person's Stop reaches them
-too. Where `halt` is declared, the core asks `halt {on: true}` as the
-conversation is stopped. The adapter stops whatever turn runs and answers
-`halted {runs}` while one still does, and `halted {background}` once the harness
-shows that none does. Until then the person is told that it is stopping and what
-still runs, `resume` is refused, and past the interrupt's grace, or with no
-answer, the worker is ended: its observed end is then the evidence. "Stopped" is
-said only after that evidence.
+too, and is a standing order until the resume. Where `halt` is declared, the
+core asks `halt {on: true}` as the conversation is stopped, and `halt {on:
+false}` as it is resumed. In between the adapter watches its harness and answers
+each time the answer changes: `halted {runs}` for any work it sees (a turn, a
+subagent, a wake, also one that began and was over between two looks), which it
+asks to stop again and again, and `halted {background}` once every kind of work
+is known to be over. What the harness does not say counts as work, and rest is
+never inferred from its silence.
 
-A command left in the background is not a turn. A Stop does not end it, and
-"Stopped" names it. Until `halt {on: false}` (the resume), a turn that the harness
-opens by itself, as when that command ends, is stopped as it begins and is
-refused its tools. An adapter without `halt` answers only for the turns it was
-given, and "Stopped" says that.
+The core treats every answer the same, whenever it comes. Work has the
+interrupt's grace; past it, or with no answer, the worker is ended, and its
+observed end is the evidence. No other worker starts before the resume, which
+continues the same native session. Until the work is over the person is told that
+it is stopping and what still runs, and `resume` is refused. Work found after
+"Stopped" was said makes the Stop unconfirmed again, and once it is over the
+person gets one line that says what was found and that it ended.
 
-| Route | Evidence that no turn runs | How such a turn is stopped |
+A command left in the background is not a turn. A Stop does not end it by
+itself, and "Stopped" names it. It ends with the worker when that has to be
+ended: the person is told so before "Stopped". Any kind of background work
+that is not known to be a command is work. A turn that the harness opens by
+itself is refused its tools, and what it writes waits for the resume as any late
+text does. An adapter without `halt` answers only for the turns it was given, and
+"Stopped" says that.
+
+| Route | Evidence that no work runs | How such a turn is stopped |
 | --- | --- | --- |
-| Claude (`sdk`, `agent-sdk`) | its own `session_state_changed: idle`, never said while a turn or a subagent runs (one that does not say it: no turn seen, no task that just ended) | `interrupt`, which ends its subagents too and leaves its commands |
-| Codex | asked at that moment: the status of every loaded thread, and their background terminals | `turn/interrupt` of each thread's turn |
+| Claude (`sdk`, `agent-sdk`) | its own `session_state_changed: idle`, never said while a turn or a subagent runs, and a list of background tasks with commands only. A Claude that does not say its state is not known to rest once it was given a message | `interrupt`, which ends its subagents too and leaves its commands. The Agent SDK's bridge ends a Claude that does not stop in 3 s, with its commands |
+| Codex | asked at that moment: the status of every loaded thread, and their background terminals; no turn that `turn/started` told is open. It counts only if Codex said nothing else while it was asked | `turn/interrupt` of each thread's turn |
 | Reference | it runs only the turns it is given | |
 | Antigravity (SDK, ACP), Muse, Goose | none yet: `halt` is not declared | |
 

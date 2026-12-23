@@ -24,7 +24,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
-    Args, Backend, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc, Server,
+    Args, Backend, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc, Runs, Server,
     SteerAnswer, Transport, bridge,
 };
 use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
@@ -394,56 +394,67 @@ impl Codex {
     }
 
     /// What Codex says it runs now, over every thread it has loaded (its
-    /// subagents too): a turn, or else the commands that turns left in
-    /// background terminals, which do not show in a thread's status. Asked at
-    /// this moment, never remembered; what it does not answer is not known.
-    fn at_work(&mut self, kit: &mut Kit) -> Result<Vec<String>, String> {
-        let mut p = self.proc.take().ok_or("app-server not running")?;
+    /// subagents too): a turn, and the commands that turns left in background
+    /// terminals, which do not show in a thread's status. Asked at this
+    /// moment, never remembered; what it does not answer counts as work. The
+    /// caller reads what Codex said meanwhile before it believes it.
+    fn at_work(&mut self, kit: &mut Kit) -> Runs {
+        let mut runs = Runs::default();
+        let Some(mut p) = self.proc.take() else {
+            return runs;
+        };
+        if let Err(unknown) = self.look(kit, &mut p, &mut runs) {
+            runs.works = Some(unknown);
+        }
+        self.proc = Some(p);
+        if runs.works.is_none() && !self.others.is_empty() {
+            runs.works = Some("Codex is in a turn that nobody here gave it".into());
+        }
+        runs
+    }
+
+    fn look(&self, kit: &mut Kit, p: &mut Proc, runs: &mut Runs) -> Result<(), String> {
         let mut ask = |method: &str, params: Value| {
-            kit.rpc(&mut p, method, &params, LOOK)
+            kit.rpc(p, method, &params, LOOK)
                 .map_err(|e| format!("Codex does not say what it runs ({method}: {e})"))
         };
-        let looked = (|| {
-            let mut threads = vec![json!(self.thread)];
-            let mut cursor = Value::Null;
-            loop {
-                let page = ask("thread/loaded/list", json!({ "cursor": cursor }))?;
-                let more = page["data"]
-                    .as_array()
-                    .ok_or("Codex does not list its threads")?;
-                threads.extend(more.iter().filter(|t| **t != self.thread).cloned());
-                cursor = page["nextCursor"].clone();
-                if cursor.is_null() {
-                    break;
-                }
+        let mut threads = vec![json!(self.thread)];
+        let mut cursor = Value::Null;
+        loop {
+            let page = ask("thread/loaded/list", json!({ "cursor": cursor }))?;
+            let more = page["data"]
+                .as_array()
+                .ok_or("Codex does not list its threads")?;
+            threads.extend(more.iter().filter(|t| **t != self.thread).cloned());
+            cursor = page["nextCursor"].clone();
+            if cursor.is_null() {
+                break;
             }
-            let mut left = Vec::new();
-            for thread in threads {
-                let read = ask("thread/read", json!({ "threadId": thread }))?;
-                if !matches!(
-                    read["thread"]["status"]["type"].as_str(),
-                    Some("idle" | "notLoaded" | "systemError")
-                ) {
-                    return Err(if thread == self.thread {
-                        "Codex is in a turn it opened by itself".to_string()
-                    } else {
-                        "a subagent of Codex is at work".to_string()
-                    });
-                }
-                let terminals = ask(
-                    "thread/backgroundTerminals/list",
-                    json!({ "threadId": thread }),
-                )?;
-                let terminals = terminals["data"]
-                    .as_array()
-                    .ok_or("Codex does not list its background terminals")?;
-                let commands = terminals.iter().map(|t| t["command"].as_str());
-                left.extend(commands.map(|c| c.unwrap_or("a command").chars().take(80).collect()));
+        }
+        for thread in threads {
+            let terminals = ask(
+                "thread/backgroundTerminals/list",
+                json!({ "threadId": thread }),
+            )?;
+            let terminals = terminals["data"]
+                .as_array()
+                .ok_or("Codex does not list its background terminals")?;
+            let commands = terminals.iter().map(|t| t["command"].as_str());
+            runs.background
+                .extend(commands.map(|c| c.unwrap_or("a command").chars().take(80).collect()));
+            let read = ask("thread/read", json!({ "threadId": thread }))?;
+            if !matches!(
+                read["thread"]["status"]["type"].as_str(),
+                Some("idle" | "notLoaded" | "systemError")
+            ) {
+                runs.works = Some(if thread == self.thread {
+                    "Codex is in a turn it opened by itself".to_string()
+                } else {
+                    "a subagent of Codex is at work".to_string()
+                });
             }
-            Ok(left)
-        })();
-        self.proc = Some(p);
-        looked
+        }
+        Ok(())
     }
 
     /// Whether a notification is of a thread other than the session's: the
@@ -537,6 +548,7 @@ impl Codex {
             let given = self.starting || self.turn.as_deref() == Some(id);
             if method == "turn/started" && (self.another_thread(p) || !given) {
                 self.others.insert(t.into(), id.into());
+                out.push(Native::Own);
             } else if method == "turn/completed" {
                 self.others.remove(t);
             }
@@ -548,7 +560,8 @@ impl Codex {
             // turn. Only that the session is at work, as Claude's subagent
             // frames (the parent's own `collabAgentToolCall` and
             // `subAgentActivity` items are its tools).
-            return vec![Native::Busy];
+            out.push(Native::Busy);
+            return out;
         }
         match method {
             "turn/started" => {
@@ -1082,14 +1095,12 @@ impl Backend for Codex {
         }
     }
 
-    fn runs(&mut self, kit: &mut Kit) -> Result<Vec<String>, String> {
-        if self.proc.is_none() {
-            return Ok(Vec::new());
+    fn runs(&mut self, kit: &mut Kit) -> Runs {
+        let mut runs = self.at_work(kit);
+        if self.proc.is_some() && (self.turn.is_some() || self.starting) {
+            runs.works = Some("Codex is in a turn".into());
         }
-        if self.turn.is_some() || self.starting {
-            return Err("Codex is in a turn".into());
-        }
-        self.at_work(kit)
+        runs
     }
 
     fn halt(&mut self, kit: &mut Kit) {

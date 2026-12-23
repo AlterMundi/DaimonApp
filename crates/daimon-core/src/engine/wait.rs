@@ -401,6 +401,9 @@ impl Core {
     pub(crate) fn on_background(&mut self, sid: &SessionId, tasks: Vec<String>) {
         if let Some(link) = self.links.get_mut(sid) {
             link.background = Some(tasks.clone());
+            if let Some(halt) = link.halt.as_mut() {
+                halt.hold(&tasks);
+            }
         }
         let Some(conversation) = self.state.sessions.get(sid).map(|s| s.conversation.clone())
         else {

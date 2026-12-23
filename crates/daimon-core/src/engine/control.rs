@@ -783,6 +783,11 @@ impl Core {
             let mut conv = core.conversation(conversation)?;
             core.still_stopping(&conv)?;
             if let Some(stop) = conv.stop.take() {
+                core.found.remove(conversation);
+                let ended = conv.session.as_ref();
+                if ended.is_some_and(|sid| core.ended_by_stop.remove(sid)) {
+                    core.restart_worker(conversation);
+                }
                 conv.automatic = crate::model::Automatic::default();
                 core.put_conversation(conv);
                 core.emit(EventKind::StopChanged {

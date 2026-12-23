@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, aside, compose, controller, first_work, parse, soak_mark, strip, working
+from directives import Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, working
 
 
 HOOK_KEY, HOOK_HASH = '/<session-flags>/config.toml:pre_tool_use:0:0', 'sha256:fixture'
@@ -72,7 +72,8 @@ class AppServer:
                 self.hook = json.loads(a.split('command=', 1)[1].rsplit(',timeout', 1)[0])
         self.trusted = False
         self.steps = 0
-        self.left = []  # what turns left running: until when, and whether a subagent
+        self.left = []  # what turns left running: until when, whether a subagent, how
+        self.own = None  # the turn that one of those opened: until when, itself, how
         # Its home also holds an API key, billed per use: only the ChatGPT
         # login and the built-in provider keep a thread off it (#1633).
         self.chatgpt_only = 'forced_login_method="chatgpt"' in argv
@@ -192,7 +193,8 @@ class AppServer:
     # ---- the session --------------------------------------------------
     def run(self):
         while True:
-            msg = self.get(1.0)
+            msg = self.get(0.05 if (self.left or self.own) and not self.deferred else 1.0)
+            self.own_turn()
             if msg is None:
                 continue
             if msg == 'EOF':
@@ -287,7 +289,10 @@ class AppServer:
                 # or a subagent's, by its own thread and turn.
                 self.ok(msg, {})
                 agent = p.get('threadId')
-                if p.get('turnId') == f'turn-of-{agent}' and any(w[1] == agent for w in self.left):
+                if self.own and p.get('turnId') == self.own[1]['id'] and not self.own[2].get('deaf'):
+                    turn, self.own = self.own[1], None
+                    self.finish(turn, 'interrupted')
+                if p.get('turnId') == f'turn-of-{agent}' and any(w[1] == agent and not w[2].get('deaf') for w in self.left):
                     self.left = [w for w in self.left if w[1] != agent]
                     (self.state / 'agent-interrupted').write_text(agent)
                     self.emit({'method': 'turn/completed', 'params': {
@@ -304,19 +309,50 @@ class AppServer:
         the file `no-lists` in the state directory."""
         if (self.state / 'no-lists').exists():
             return False
-        self.left = [w for w in self.left if w[0] > time.monotonic()]
         agents = [w[1] for w in self.left if w[1]]
         if method == 'thread/loaded/list':
             self.ok(msg, {'data': [self.thread['id'], *agents], 'nextCursor': None})
         elif method == 'thread/read':
-            kind = {'type': 'active', 'activeFlags': []} if p['threadId'] in agents else {'type': 'idle'}
+            works = p['threadId'] in agents or self.own and p['threadId'] == self.thread['id']
+            kind = {'type': 'active', 'activeFlags': []} if works else {'type': 'idle'}
             self.ok(msg, {'thread': {'id': p['threadId'], 'status': kind}})
         elif method == 'thread/backgroundTerminals/list':
+            between = self.state / 'starts-between'  # a subagent's turn, after its thread was read
+            if between.exists():
+                between.unlink()
+                self.agent({}, 60)
             mine = [w for w in self.left if not w[1] and p['threadId'] == self.thread['id']]
             self.ok(msg, {'data': [{'itemId': 'i', 'processId': '1', 'command': 'sleep 600'} for _ in mine], 'nextCursor': None})
         else:
             return False
         return True
+
+    def agent(self, d, seconds):
+        """A subagent begins to work, on a thread of its own."""
+        agent = f'agent-{uuid.uuid4()}'
+        self.left.append((time.monotonic() + seconds, agent, d))
+        self.emit({'method': 'turn/started', 'params': {
+            'threadId': agent, 'turn': {'id': f'turn-of-{agent}', 'status': 'inProgress', 'items': []}}})
+
+    def own_turn(self):
+        """What was left running ends; with `wake=turn` it opens a turn that
+        nobody submitted, which says its report after `wake_slow`."""
+        now = time.monotonic()
+        over = [w for w in self.left if w[0] <= now]
+        self.left = [w for w in self.left if w[0] > now]
+        for _, agent, d in over:
+            if d.get('wake') == 'turn' and not self.own:
+                turn = {'id': str(uuid.uuid4()), 'status': 'inProgress', 'items': []}
+                self.thread['turns'].append(turn)
+                self.own = (now + float(d.get('wake_slow') or 0) / 1000.0, turn, d)
+                mark(self.state, 'began')
+                self.note('thread/status/changed', {'status': {'type': 'active', 'activeFlags': []}})
+                self.note('turn/started', {'turn': {'id': turn['id'], 'status': 'inProgress', 'items': []}})
+        if self.own and self.own[0] <= now:
+            (_, turn, d), self.own = self.own, None
+            mark(self.state, 'said')
+            self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': d.get('wake_text') or 'Background report', 'phase': 'final_answer'})
+            self.finish(turn, 'completed')
 
     def goal_control(self, msg):
         """thread/goal/set and thread/goal/clear, answered at once (also
@@ -563,11 +599,11 @@ class AppServer:
             self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': aside(d), 'phase': 'commentary'})
         self.first_work(turn, d, text)
         if d.get('background'):
-            agent = f'agent-{uuid.uuid4()}' if d.get('task_type') == 'local_agent' else None
-            self.left.append((time.monotonic() + float(d['background']) / 1000.0, agent))
-            if agent:
-                self.emit({'method': 'turn/started', 'params': {
-                    'threadId': agent, 'turn': {'id': f'turn-of-{agent}', 'status': 'inProgress', 'items': []}}})
+            seconds = float(d['background']) / 1000.0
+            if d.get('task_type') == 'local_agent':
+                self.agent(d, seconds)
+            else:
+                self.left.append((time.monotonic() + seconds, None, d))
         if d.get('subagent'):
             self.subagent(turn)
         command = {'type': 'commandExecution', 'id': 'long', 'command': 'sleep', 'status': 'inProgress'}

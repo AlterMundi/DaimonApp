@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    End, Kit, Msg, Native, OpenReq, Picture, Proc, SteerAnswer, Waited, bridge,
+    End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, Waited, bridge,
 };
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::Spend;
@@ -43,6 +43,9 @@ struct Task {
     tool: Option<String>,
     /// How it is described (its description and kind): what the core is told.
     described: String,
+    /// A command, which works for nobody. Any other kind, a subagent first of
+    /// all, is work as a turn is; so is one that Claude does not name.
+    command: bool,
 }
 
 /// Claude Code's list of background tasks: each one's ids, and how it is
@@ -70,6 +73,7 @@ fn background_tasks(tasks: &Value) -> Vec<Task> {
                 id,
                 tool,
                 described,
+                command: t["task_type"] == "local_bash",
             }
         })
         .collect()
@@ -145,6 +149,9 @@ pub struct Sdk {
     /// A task of its ended, and it has not ended a turn or said that it is
     /// idle since: a Claude that says no state may be about to open one.
     woken: bool,
+    /// This process was given a message: from then on only its own word says
+    /// that it is idle.
+    given: bool,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Value>>,
 }
@@ -188,7 +195,7 @@ impl Sdk {
         self.cancels = false;
         self.background.clear();
         self.working = false;
-        (self.idles, self.woken) = (None, false);
+        (self.idles, self.woken, self.given) = (None, false, false);
         self.held = None;
         let mut extra = vec![
             "-p".into(),
@@ -504,17 +511,26 @@ impl Sdk {
     }
 
     /// What Claude runs, by its own word (contract 1.14): `idle` is never said
-    /// while a turn runs, nor once a task that ended opened one.
-    pub fn runs(&self) -> Result<Vec<String>, String> {
-        let turn = match self.idles {
-            Some(idle) => !idle,
-            None => self.working || self.woken,
-        };
-        if turn && self.proc.is_some() {
-            // It is not idle either while a subagent works in the background.
-            return Err("Claude is at work by itself".into());
+    /// while a turn runs, nor once a task that ended opened one, nor while a
+    /// subagent works. A Claude that never said its state is not known to rest,
+    /// unless its process was given nothing and did nothing.
+    pub fn runs(&self) -> Runs {
+        if self.proc.is_none() {
+            return Runs::default();
         }
-        Ok(self.tasks())
+        let (commands, agents): (Vec<_>, Vec<_>) = self.background.iter().partition(|t| t.command);
+        let quiet = !self.given && !self.working && !self.woken && self.background.is_empty();
+        let works = match self.idles {
+            _ if !agents.is_empty() => Some("Claude has a subagent at work"),
+            Some(false) => Some("Claude is at work by itself"),
+            None if self.working || self.woken => Some("Claude is at work by itself"),
+            None if !quiet => Some("Claude does not say whether it is at work"),
+            _ => None,
+        };
+        Runs {
+            works: works.map(Into::into),
+            background: commands.iter().map(|t| t.described.clone()).collect(),
+        }
     }
 
     /// A frame about Claude's background tasks: a new list of them, or one
@@ -676,6 +692,7 @@ impl Sdk {
         let id = crate::new_id();
         // It is about to run: what it said of its session before is over.
         self.idles = self.idles.map(|_| false);
+        self.given = true;
         let mut content = vec![json!({ "type": "text", "text": text })];
         content.extend(self.pictures.get(text).into_iter().flatten().cloned());
         let m = json!({ "type": "user", "uuid": id, "message": { "role": "user", "content": content },
@@ -979,6 +996,7 @@ impl Sdk {
             // Nothing more goes to this process: the next turn starts another.
             self.proc = None;
             out.push(Native::Ended(End::Interrupted));
+            out.extend(self.process_ended());
         }
         out
     }

@@ -434,11 +434,11 @@
           "type": "object"
         },
         {
-          "description": "Answer to [`Request::Halt`] (1.14): with `runs`, a turn that the core\ndid not give was asked to stop and still runs, and another answer\nfollows. Without it, no turn runs: evidence of the harness now, never\nan assumption. An adapter that cannot tell says so in `runs`.",
+          "description": "Answer to [`Request::Halt`] (1.14), again each time it changes until\nthe halt is over: with `runs`, a turn that the core did not give, or a\nsubagent, is at work and was asked to stop. Without it, every kind of\nwork is known to be over: evidence of the harness now, never an\nassumption, and only for now. An adapter that cannot tell says so in\n`runs`.",
           "properties": {
             "background": {
               "default": [],
-              "description": "Work without a model that goes on in the background (a command):\na Stop does not end it, and its end opens no turn.",
+              "description": "Work without a model that goes on in the background (a command):\na Stop does not end it, and a turn that its end opens is told\n(`runs`) and stopped. It ends with the worker.",
               "items": {
                 "type": "string"
               },
