@@ -416,6 +416,43 @@ def lost_ack(x):
     report('3 lost journal ack, restart', counts)
 
 
+def refused_poll(x):
+    """The old engine still polls. While its store takes no update, the cursor
+    stays before the message. Once it does and the old engine starts again,
+    Telegram hands the message again and the production entry answers it once.
+    (Without that start the poller in this process does not ask again: it was
+    watched for four minutes. TeleDaimon, the poller of its own, is not here.)"""
+    j = x.j
+    state = j.root / 'state.sqlite'
+
+    def cursor():
+        with sqlite3.connect(state) as db:
+            return int(db.execute("SELECT value FROM bot_state WHERE key='last_update_id'").fetchone()[0])
+    before, j.acknowledged_updates, j.poll_offsets = cursor(), True, []
+    with sqlite3.connect(state) as db:
+        db.execute("CREATE TRIGGER refuse_input BEFORE INSERT ON incoming_updates BEGIN SELECT RAISE(ABORT, 'refused'); END")
+    text = f'said while nothing can be kept {time.time_ns()}'
+    x.say(text)
+    update = j.sequence
+    wait('the update handed to the poller', lambda: update in j.delivered_updates)
+    time.sleep(2)
+    kept = [p for (p,) in sqlite3.connect(x.store).execute('SELECT payload FROM journal') if text in p]
+    refused = {'cursor_moved': cursor() != before, 'asked_past_it': any(o > update for o in j.poll_offsets),
+               'journaled': len(kept), 'originals': len(x.originals(lambda o: o['text'] == text))}
+    assert refused == {'cursor_moved': False, 'asked_past_it': False, 'journaled': 0, 'originals': 0}, refused
+    with sqlite3.connect(state) as db:
+        db.execute('DROP TRIGGER refuse_input')
+    j.stop()
+    j.start()
+    wait('#Rewrite answered it', lambda: x.posts(text), 60)
+    wait('asked past it', lambda: any(o == update + 1 for o in list(j.poll_offsets)))
+    time.sleep(2)
+    counts = {'cursor': cursor() - update, 'originals': len(x.originals(lambda o: o['text'] == text)),
+              'harness_read': x.harness_read(text), 'telegram_answers': len(x.posts(text))}
+    assert counts == {'cursor': 0, 'originals': 1, 'harness_read': 1, 'telegram_answers': 1}, counts
+    report('3 the poll cursor waits for the update to be kept', {**refused, **counts})
+
+
 def stop_with_return_pending(x):
     j = x.j
     q = f'question-{time.time_ns()}'
@@ -936,6 +973,7 @@ def main():
         lost_receipt(x)
         quoted_obligation(x)
         lost_ack(x)
+        refused_poll(x)
         stop_with_return_pending(x)
         owners = cli(x.store, 'owners')
         assert [k for k, _ in owners] == [x.rewrite], owners
