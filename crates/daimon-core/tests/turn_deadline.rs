@@ -1056,54 +1056,99 @@ fn a_pause_does_not_count_for_the_limit_of_a_turn() {
     }
 }
 
-/// A store of an earlier release has dates only. The live turn it left keeps
-/// the time it had, once, also when that release ran again on a store that
-/// had the clock already.
+/// What the core before the listened clock (c8f3b24e) leaves of a live turn
+/// by only opening the store at `now`, compared with that core itself: it is
+/// recovering, with a new date to wait until, and what that core does not
+/// know is gone. `knew`: this version had opened the store before.
+fn earlier_release_opened(path: &std::path::Path, config: &CoreConfig, now: u64, knew: bool) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let turns = "UPDATE docs SET body = json_set(json_remove(body, '$.clock'), \
+         '$.state', json('{\"state\":\"recovering\"}'), \
+         '$.deadline', min(?1, body ->> '$.started_at' + ?2)) WHERE kind = 'turn'";
+    let ms = |n: u64| i64::try_from(n).unwrap();
+    let until = ms(now + config.turn_deadline_ms);
+    assert_eq!(db.execute(turns, [until, ms(config.turn_max_ms)]), Ok(1));
+    if !knew {
+        let clock = "DELETE FROM meta WHERE key = 'listened_ms'";
+        assert_eq!(db.execute(clock, []), Ok(1));
+    }
+}
+
+/// Third review of #1896: an earlier release that opens the store drops what
+/// a turn's time is measured from, and its dates count every pause. So the
+/// time begins whole at the next open of this version, and only that once.
 #[test]
-fn a_turn_of_an_earlier_release_keeps_its_time() {
+fn a_version_change_never_cuts_a_turn() {
     let limited = || CoreConfig {
         turn_max_ms: 30_000,
         ..config()
     };
-    for went_back in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("core.sqlite");
-        let mut s = Sim::with(limited(), Store::open(&path).unwrap(), caps());
-        let sid = s.conversation("c1", "alpha");
-        // The clock is behind the dates by this.
-        held(&mut s, 100_000);
-        s.say("c1", "loop");
-        let (turn, _) = s.start(&sid);
-        let started = s.obs().turns[0].started_at.0;
-        for _ in 0..5 {
-            s.advance(5_000);
-            work(&mut s, &sid, &turn);
-        }
-        s.conversation("c2", "alpha");
-        let now = s.now;
-        drop(s);
-        let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute(
-            "UPDATE docs SET body = json_remove(body, '$.clock') WHERE kind = 'turn'",
-            [],
-        )
-        .unwrap();
-        if !went_back {
-            let key = "DELETE FROM meta WHERE key = 'listened_ms'";
-            assert_eq!(db.execute(key, []).unwrap(), 1);
-        }
-        drop(db);
-        // Opened twice: what the first open made of it stands.
-        drop(Sim::reopen(&path, limited(), caps(), now));
-        let left = started + 30_000 - now;
-        for (more, over) in [(left - 1_000, false), (left, true)] {
-            let copy = dir.path().join(format!("{more}.sqlite"));
-            std::fs::copy(&path, &copy).unwrap();
-            let mut s = Sim::reopen(&copy, limited(), caps(), now + 50_000);
-            s.advance(more);
-            s.boot(&sid);
-            let asked = asked_to_stop(&mut s, &sid);
-            assert_eq!(asked, over, "went back: {went_back}, {more} ms later");
+    // What the turn does after the change, and when it is told to stop.
+    for (case, told_after) in [("works", 30_000), ("silent", 10_000), ("stopped", 0)] {
+        for knew in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("core.sqlite");
+            let mut s = Sim::with(limited(), Store::open(&path).unwrap(), caps());
+            let sid = s.conversation("c1", "alpha");
+            s.say("c1", "loop");
+            let (turn, _) = s.start(&sid);
+            for _ in 0..2 {
+                s.advance(5_000);
+                work(&mut s, &sid, &turn);
+            }
+            if case == "stopped" {
+                let t = s.t();
+                s.core.stop(t, &c("c1"), &human()).unwrap();
+            }
+            held(&mut s, 40_000);
+            let now = s.now;
+            drop(s);
+            earlier_release_opened(&path, &limited(), now, knew);
+            // Opened twice: only the first open begins its time.
+            drop(Sim::reopen(&path, limited(), caps(), now));
+            let mut s = Sim::reopen(&path, limited(), caps(), now + 50_000);
+            let from = s.now;
+            s.event(
+                &sid,
+                AdapterEvent::Descriptor {
+                    descriptor: daimon_core::contract::Descriptor {
+                        contract: daimon_core::contract::CONTRACT_VERSION,
+                        harness: "alpha".into(),
+                        version: "v1".into(),
+                        profile: "sim".into(),
+                        capabilities: caps(),
+                    },
+                },
+            );
+            // It waits for the worker that has the turn, so it does not say
+            // it opened.
+            assert!(s.take_open(&sid));
+            let told = loop {
+                if asked_to_stop(&mut s, &sid) {
+                    break s.now - from;
+                }
+                assert!(s.now - from < 60_000, "{case}, {knew}: never");
+                s.advance(100);
+                if case == "works" {
+                    work(&mut s, &sid, &turn);
+                }
+            };
+            let late = told.checked_sub(told_after);
+            assert!(late.is_some_and(|l| l < 200), "{case}, {knew}: {told} ms");
+            if case == "stopped" {
+                // The worker that has the turn is gone: the stop is done.
+                s.event(
+                    &sid,
+                    AdapterEvent::Opened {
+                        native_session: format!("native-{sid}"),
+                        identity: daimon_core::contract::IdentityCheck::Attestation {
+                            identity: "b@e".into(),
+                        },
+                        recovered: Vec::new(),
+                    },
+                );
+                assert!(s.obs().turns[0].result.is_some(), "{knew}: goes on");
+            }
         }
     }
 }

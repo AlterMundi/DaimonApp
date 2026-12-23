@@ -631,11 +631,9 @@ impl Core {
     /// turns wait for their adapter's recovered evidence.
     pub fn open(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
         let state = State::load(&store)?;
-        // A store without the clock begins it at the date, in milliseconds:
-        // the dates of an earlier release are values of it already
-        // ([`Core::adopt_clock`]).
+        // From 1: the clock of a turn that has none reads as 0.
         let listened = store.meta(LISTENED)?.and_then(|v| v.parse().ok());
-        let listened = Listened(listened.unwrap_or(now.0));
+        let listened = Listened(listened.unwrap_or(1));
         let outputs = config.adapter.outputs.as_ref();
         let output_root = outputs.and_then(|dir| Root::made(dir.as_ref()).ok());
         let mut core = Self {
@@ -667,7 +665,7 @@ impl Core {
             wake: std::sync::Arc::default(),
         };
         core.run(now, |core| {
-            core.adopt_clock();
+            core.adopt_turns();
             core.recover();
             Ok(())
         })?;

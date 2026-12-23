@@ -788,10 +788,13 @@ to its workers. While the host itself is held (its disk stalled, the machine
 slept: more than a second in which it did not come back to wait for them) or is
 not running, it stands still, and it never goes back. Each turn keeps its value
 from when it started, last showed work and was asked to stop (`clock`), and what
-went by is the difference. The counter is stored in every commit, with them. A
-store of an earlier release has only dates: the counter begins at the date of
-the first open, in milliseconds, and the live turns are put on it then, each
-moment as long ago as its date was. A turn stopped at its deadline delivers
+went by is the difference. The counter is stored in every commit, with them. An
+earlier release does not know `clock` and drops it from the live turns when it
+opens a store; its dates cannot say what was listened, so they are not used. A
+live turn found without it begins its time whole when this version opens the
+store: a version change never cuts a turn, and one alive across it may last up
+to once more `turn_max_ms`, each time. A stop already asked for is not put off:
+the next worker is told it as it opens. A turn stopped at its deadline delivers
 what it had written (`interrupted {parts}`), once per destination and audience,
 and one notice per original, at its own full address (its message included) and
 for its audience, that says why and that it can be continued; a

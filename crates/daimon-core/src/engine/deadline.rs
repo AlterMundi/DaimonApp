@@ -45,33 +45,20 @@ impl Core {
         self.listened.0.saturating_sub(at.0)
     }
 
-    /// Puts the live turns an earlier release wrote, which have dates only,
-    /// on the listened clock: each moment as long ago on it as its date is.
-    /// Once: they are stored so with the commit of the open.
-    pub(crate) fn adopt_clock(&mut self) {
+    /// A live turn with no moments on the listened clock was last written by
+    /// an earlier release, whose dates do not say what was listened: its time
+    /// begins whole now. So a version change never cuts a turn, which may
+    /// last up to once more its limit for it. Stored with the commit of the
+    /// open.
+    pub(crate) fn adopt_turns(&mut self) {
         let turns = self.state.turns.values();
-        let dated: Vec<Turn> = turns
+        let unknown: Vec<Turn> = turns
             .filter(|t| t.is_live() && t.clock == TurnClock::default())
             .cloned()
             .collect();
-        let on_clock = |at: Timestamp| {
-            let ago = self.now.0.saturating_sub(at.0);
-            Listened(self.listened.0.saturating_sub(ago))
-        };
-        let silence = self.config.turn_deadline_ms;
-        let turns: Vec<Turn> = dated
-            .into_iter()
-            .map(|mut t| {
-                let worked = Timestamp(t.deadline.0.saturating_sub(silence));
-                t.clock = TurnClock {
-                    started: on_clock(t.started_at),
-                    worked: on_clock(worked.max(t.started_at)),
-                    stopped: t.interrupt_requested.map(|(at, _)| on_clock(at)),
-                };
-                t
-            })
-            .collect();
-        for t in turns {
+        for mut t in unknown {
+            t.clock = TurnClock::at(self.listened);
+            t.clock.stopped = t.interrupt_requested.map(|_| self.listened);
             self.put_turn(t);
         }
     }
