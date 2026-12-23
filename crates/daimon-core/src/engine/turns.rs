@@ -1419,6 +1419,8 @@ impl Core {
         self.emit(EventKind::Delivery {
             delivery: id.clone(),
             state: if internal { "published" } else { "pending" }.into(),
+            by: None,
+            reason: None,
         });
         if internal && kind == DeliveryKind::Answer {
             for oid in covers {
@@ -1793,6 +1795,8 @@ impl Core {
             self.emit(EventKind::Delivery {
                 delivery: id,
                 state: "uncertain".into(),
+                by: None,
+                reason: None,
             });
             self.file_unconfirmed(&d);
         }

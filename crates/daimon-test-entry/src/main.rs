@@ -1125,7 +1125,10 @@ pub(crate) fn telegram_command_core(
                 _ => ResolveAction::Settled,
             };
             if target.starts_with("d-") {
-                core.resolve_delivery(now, &DeliveryId::new(target), action)
+                let by = Author::Module {
+                    name: "test-entry".into(),
+                };
+                core.resolve_delivery(now, &DeliveryId::new(target), action, by, arg.clone())
             } else {
                 core.resolve(now, &OriginalId::new(target), action)
             }

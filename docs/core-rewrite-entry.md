@@ -185,9 +185,10 @@ human gets one message, in Spanish, generated from the same inventory
 conversation as a notice and published by this core in the conversation's
 Telegram thread; its published receipt (`/v1/observe`, delivery
 `d-move-closing-ID`) closes the move. Over 4,096 characters it goes in parts,
-in order, the next ones under `d-move-closing-ID-p02` and on: each has its own
-receipt, a restart sends only the missing ones, and the move is closed when
-every one of its `parts` is published, not before. A person's Telegram message the
+in order, the next ones under `d-move-closing-ID-p000002` and on. Each starts
+with its number ("2/3") and has its own receipt; a restart sends only the
+missing ones. The move is closed when every one of its `parts` is published,
+or settled as arrived by the operator ("Telegram writes"), not before. A person's Telegram message the
 closing act closed goes first, with its words, as old and not run; then each
 request of a person (or of an unknown author) that did not end with an
 answer: its date in Córdoba time, who by its label, one line of what it was,
@@ -1495,7 +1496,17 @@ What a turn starts on purpose to outlive it is for `scripts/process_lease.py`
 The POST is made only after `sending` is durable (`Some(Ok(()))`). Only a
 known-unsent write is owed again (no connection, or a 429); anything else (a
 relay 502 after Telegram accepted, a lost answer, another refusal) leaves the
-delivery uncertain, never re-posted by itself.
+delivery uncertain, never re-posted by itself. So does a cut after `sending`
+is stored and before the POST: nothing tells the two apart, and later
+deliveries go on.
+
+The way out is the operator's (`src/deliveries.rs`, with the
+`control_secret`): `daimon-entry deliveries CONFIG` lists the uncertain ones
+of the conversation (id, part, kind, since, first words); after looking at
+the surface, `--resolve ID --as arrived|send-again --reason TEXT` settles
+one. Sent again, it takes the ordinary path, so it arrives after what
+followed it, and gets a receipt of its own. Anything not uncertain is
+refused. The journal's `delivery` event keeps who and why.
 
 A transient core failure leaves the item reserved; the conversation's later
 items wait (order kept).

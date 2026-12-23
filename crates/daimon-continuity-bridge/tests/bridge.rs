@@ -558,7 +558,11 @@ fn an_observed_native_goal_is_reconciled_or_stops_the_translation() {
     b["contract"] = json!({"goals": [native("cleared", "Keep the report current")]});
     stamp(&mut b);
     let core = old_to_core(&b, &target()).unwrap();
-    assert!(core.docs.get("goal").is_none_or(|goals| goals.is_empty()));
+    assert!(
+        core.docs
+            .get("goal")
+            .is_none_or(std::collections::BTreeMap::is_empty)
+    );
     // Another objective, or a goal nobody read: stops.
     let mut b = m1();
     b["contract"] = json!({"goals": [native("active", "Something else")]});

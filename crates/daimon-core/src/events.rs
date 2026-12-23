@@ -54,6 +54,13 @@ pub enum EventKind {
         delivery: DeliveryId,
         /// State name.
         state: String,
+        /// Who settled an uncertain one. Both optional, so an earlier
+        /// release reads the event as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<crate::model::Author>,
+        /// Why.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// A goal changed.
     GoalChanged {

@@ -212,7 +212,12 @@ fn an_unconfirmed_file_is_told_once_kept_and_never_sent_again_by_itself() {
             (ResolveAction::Dismissed, false),
         ] {
             let t = p.s.t();
-            p.s.core.resolve_delivery(t, &d.id, action).unwrap();
+            let by = daimon_core::model::Author::Module {
+                name: "test".into(),
+            };
+            p.s.core
+                .resolve_delivery(t, &d.id, action, by, "looked at Telegram".into())
+                .unwrap();
             assert_eq!(p.kept(&f).is_some(), kept);
             if kept {
                 p.sending(&d);
