@@ -44,6 +44,10 @@
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
 //! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`session_request <id> from ...`); `uncovered` completes it without covering it |
 //!
+//! A question whose words a test does not choose (another program's) carries no
+//! directive: `answers.json` in the state directory, `{"WORDS": "ANSWER"}`,
+//! answers whatever input contains WORDS.
+//!
 //! Every native session has a record (`native-<id>.json`) of what the harness
 //! received and how each turn ended; it survives the worker and is the
 //! evidence reported when the core reopens the session.
@@ -1101,6 +1105,14 @@ impl Fixture {
         }]
     }
 
+    /// What `answers.json` says to one of this turn's inputs.
+    fn given_answer(&self, c: &Current) -> Option<String> {
+        let file = std::fs::read_to_string(self.state_dir.join("answers.json")).ok()?;
+        let answers: HashMap<String, String> = serde_json::from_str(&file).ok()?;
+        let asked = |words: &str| c.inputs.iter().any(|i| i.text.contains(words));
+        answers.into_iter().find(|(w, _)| asked(w)).map(|(_, a)| a)
+    }
+
     fn compose(&self, c: &Current) -> Vec<ResultPart> {
         if c.continuation && parse(&self.goal.objective).reply_empty {
             return Vec::new();
@@ -1121,6 +1133,8 @@ impl Fixture {
             )
         } else if let Some(reply) = &c.directives.reply {
             reply.clone()
+        } else if let Some(answer) = self.given_answer(c) {
+            answer
         } else if let Some(consulted) = &c.consulted {
             format!("Consulting ({consulted}); I will answer when it returns.")
         } else {

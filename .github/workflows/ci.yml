@@ -1187,6 +1187,18 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/kit_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" kit_checks
+      # DMK's own sleep, never a copy of it: a release of theirs (v3.21.0), moved here by hand.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: matrix.part == 'kit'
+        with:
+          repository: AlterMundi/daimon-memory-kit
+          ref: a7b40d54200557eaaf742187581c0ef05c744cc8
+          path: daimon-memory-kit
+      - name: What a conversation of the new core lived reaches the daimon's memory (#1828)
+        if: matrix.part == 'kit'
+        run: |
+          set -o pipefail
+          python3 -B tests/core_journeys/j_harvest.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter daimon-memory-kit 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" j_harvest
       - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
         if: matrix.part == 'soak'
         run: cd tests/core_routes && python3 -B soak_evaluator_test.py
