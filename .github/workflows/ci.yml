@@ -1215,7 +1215,7 @@ jobs:
           python3 -B tests/core_routes/claude_checks.py target/debug claude-agent-sdk 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" claude_checks
           python3 -B tests/core_routes/conformance.py target/debug claude-agent-sdk 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" conformance
           python3 -B tests/core_routes/journeys.py target/debug claude-agent-sdk codex 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" journeys
-     - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
+      - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
         if: matrix.part == 'soak'
         run: cd tests/core_routes && python3 -B soak_evaluator_test.py
       - name: M3 soak evaluator negative control (disarmed faults must not count as contained)
