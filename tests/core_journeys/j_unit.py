@@ -6,7 +6,10 @@ own, and is gone at the end. With no user manager the case fails.
 
 U1. the worker runs inside the unit of its conversation, one for the turns of
     the session and none started per turn. The entry dies in a turn: systemd
-    starts it again, in the same unit, and the message is answered once.
+    starts it again, in the same unit, and the message is answered once. That
+    answer comes from recovery: the turn cut is the one that ends, with what
+    the harness kept of it, and the message is not given to the harness again.
+    (What a worker left behind does is j_leases.py's.)
 
 usage: j_unit.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -80,7 +83,7 @@ def resident():
         main = x.main()
         (x.root / 'ready.json').unlink()
         x.say('Cut [fixture:slow=2000]')
-        wait('at work', lambda: any(t['state'] != 'finished' for t in x.observe()['turns']))
+        cut = wait('at work', lambda: [t for t in x.observe()['turns'] if t['state'] == 'running'])
         os.kill(main, signal.SIGKILL)
         again = x.serving(main)
         assert int(systemctl('show', x.unit, '-p', 'NRestarts', '--value').stdout) == 1
@@ -91,6 +94,15 @@ def resident():
         assert again in inside and x.worker() in inside, inside
         answers = [t for t in x.texts('Cut') if t.startswith('Reply')]
         assert len(answers) == 1 and not x.texts('cannot confirm'), x.bot.sent
+        # Which path answered: another delivery would be another turn, and a
+        # second input in the harness's own record.
+        view = x.observe()
+        [original] = [o for o in view['originals'] if (o['text'] or '').startswith('Cut')]
+        turns = [(t['id'], t['state']) for t in view['turns'] if original['id'] in t['originals']]
+        read = sum('Cut' in (h.get('text') or '') for p in (x.root / 'entry' / 'adapter').glob('native-*.json')
+                   for h in json.loads(p.read_text())['history'])
+        assert turns == [(cut[0]['id'], 'finished')] and read == 1, (cut, turns, read)
+        print('  the cut message was answered by recovery of its own turn, not by a second delivery', flush=True)
 
 
 if __name__ == '__main__':
