@@ -92,6 +92,8 @@ pub struct Host {
     /// Checks that ended and whose end the core has not recorded yet
     /// ([`crate::report`]): only the record is retried, never the check.
     watched: PendingReports<Watched>,
+    /// Until when what the host did is accounted for ([`Host::listened`]).
+    accounted: Timestamp,
 }
 
 /// The end of one check of a waiting goal's condition, as the host saw it.
@@ -151,6 +153,9 @@ impl HostHandle {
 }
 
 const TRACE_KEEP: usize = 400;
+/// Past this, what the host does without waiting for its workers is a pause:
+/// its disk stalled, or the machine slept ([`Core::host_listened`]).
+const STALL: Duration = Duration::from_secs(1);
 const RESTART_DELAY_MS: u64 = 100;
 /// How long the processes below a killed worker may take to end.
 const END: Duration = Duration::from_secs(2);
@@ -167,6 +172,7 @@ impl Host {
     /// A host around a core.
     pub fn new(core: Core, launcher: Box<dyn Launcher>, clock: Box<dyn Clock>) -> Self {
         let (tx, rx) = mpsc::channel();
+        let accounted = clock.now();
         let mut host = Self {
             core,
             launcher,
@@ -184,6 +190,7 @@ impl Host {
             switch_end: SWITCH_END,
             watches: HashMap::new(),
             watched: PendingReports::new(),
+            accounted,
         };
         host.apply();
         host
@@ -424,8 +431,8 @@ impl Host {
         } else if ended {
             return true;
         }
-        let (now, process) = (self.now(), w.child.id());
-        self.core.on_adapter_unended(now, session, process);
+        let process = w.child.id();
+        self.core.on_adapter_unended(session, process);
         self.unreaped.push(Killed {
             session: session.clone(),
             worker: w,
@@ -628,8 +635,8 @@ impl Host {
                 return true;
             }
             if Instant::now() >= deadline {
-                let (now, process) = (self.now(), worker.child.id());
-                self.core.on_adapter_unended(now, session, process);
+                let process = worker.child.id();
+                self.core.on_adapter_unended(session, process);
                 self.unreaped.push(Killed {
                     session: session.clone(),
                     worker,
@@ -663,7 +670,9 @@ impl Host {
     /// Processes one inbound message (waiting at most `wait`), the restarts
     /// due, and a tick.
     pub fn step(&mut self, wait: Duration) -> Result<(), CoreError> {
-        match self.rx.recv_timeout(wait) {
+        let received = self.rx.recv_timeout(wait);
+        self.listened(wait);
+        match received {
             Ok(msg) => self.dispatch(msg),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }
@@ -691,11 +700,31 @@ impl Host {
                 self.resync.push(session);
             }
         }
+        // The clock may have moved since the last message.
+        let now = self.listened(Duration::ZERO);
         if let Err(e) = self.core.tick(now) {
             self.note(format!("!! tick: {e}"));
         }
         self.apply();
         Ok(())
+    }
+
+    /// Tells the core how long it listened since the last call, in which the
+    /// host waited for its workers for `wait` at most: all of it, unless it
+    /// went well past that wait ([`STALL`]), and then the wait alone.
+    /// Returns the time now.
+    fn listened(&mut self, wait: Duration) -> Timestamp {
+        let now = self.now();
+        let since = Duration::from_millis(now.0.saturating_sub(self.accounted.0));
+        self.accounted = now;
+        let paused = since.saturating_sub(wait);
+        if paused > STALL {
+            self.note(format!("!! not listening for {} ms", paused.as_millis()));
+            self.core.host_listened(wait);
+        } else {
+            self.core.host_listened(since);
+        }
+        now
     }
 
     /// A core operation on behalf of a worker failed and was rolled back:
@@ -707,7 +736,7 @@ impl Host {
     }
 
     fn dispatch(&mut self, msg: Inbound) {
-        let now = self.now();
+        let now = self.listened(Duration::ZERO);
         match msg {
             Inbound::Event {
                 session,

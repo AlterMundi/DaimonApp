@@ -104,7 +104,10 @@ impl Pace {
         if self.last.is_some_and(|at| at.elapsed() < idle) {
             return false;
         }
-        self.last = Some(Instant::now());
+        let now = Instant::now();
+        self.last = Some(now);
+        #[cfg(test)]
+        tests::granted(now);
         true
     }
 
@@ -836,6 +839,24 @@ mod tests {
         assert!(pace.reply(), "a reply after the interval");
     }
 
+    /// Every write granted, by the name of the thread that asked: the times
+    /// the interval is kept between. The relay sees arrivals, later than them
+    /// by any time.
+    static GRANTED: std::sync::Mutex<Vec<(String, Instant)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn granted(now: Instant) {
+        if let (Some(name), Ok(mut all)) = (std::thread::current().name(), GRANTED.lock()) {
+            all.push((name.to_string(), now));
+        }
+    }
+
+    /// The writes granted to that thread, in order.
+    pub(super) fn granted_to(name: &str) -> Vec<Instant> {
+        let all = GRANTED.lock().unwrap_or_else(|e| panic!("{e}"));
+        let mine = all.iter().filter(|(n, _)| n == name);
+        mine.map(|(_, at)| *at).collect()
+    }
+
     /// A projection goes only on a chat idle for two intervals, and counts
     /// as a write: the next reply waits one interval after it.
     #[test]
@@ -910,6 +931,17 @@ pub(crate) mod writer_tests {
             setup: impl FnOnce(&mut Core),
             answer: impl Fn(&HostHandle, &str) -> (u16, String) + Send + Sync + 'static,
         ) -> Self {
+            Self::paced(name, 0, setup, answer)
+        }
+
+        /// The same with a pacing, in milliseconds. The writer's thread has
+        /// this name.
+        fn paced(
+            name: &str,
+            pacing: u64,
+            setup: impl FnOnce(&mut Core),
+            answer: impl Fn(&HostHandle, &str) -> (u16, String) + Send + Sync + 'static,
+        ) -> Self {
             let dir = std::env::temp_dir().join(format!("writer-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
@@ -920,7 +952,7 @@ pub(crate) mod writer_tests {
                 "conversation": {"id": "100:8", "name": "Rewrite", "harness": "h"},
                 "flag_store": dir.join("flag.sqlite"),
                 "telegram": format!("http://127.0.0.1:{port}/bot"),
-                "telegram_pacing_ms": 0,
+                "telegram_pacing_ms": pacing,
                 "status": "127.0.0.1:0", "ready_file": dir.join("ready"),
                 "human": "100", "being": "b", "embodiment": "e",
             }))
@@ -958,7 +990,10 @@ pub(crate) mod writer_tests {
             let flag = Flag(Mutex::new(flag));
             {
                 let handle = handle.clone();
-                std::thread::spawn(move || super::run(&handle, &config, &flag));
+                std::thread::Builder::new()
+                    .name(name.into())
+                    .spawn(move || super::run(&handle, &config, &flag))
+                    .unwrap_or_else(|e| panic!("{e}"));
             }
             Self {
                 dir,
@@ -1251,5 +1286,38 @@ pub(crate) mod writer_tests {
         assert!(published, "{states:?}");
         assert_eq!(w.posted("sendPhoto"), 1, "the photo is not posted again");
         assert_eq!(w.posted("sendDocument"), 1);
+    }
+
+    /// Review of #1777, round 2: the document after a refused photo is a
+    /// write like any other. Each write to Telegram has a grant of its own,
+    /// and no two are closer than the interval.
+    #[test]
+    fn a_refused_photo_and_its_document_keep_the_interval() {
+        let name = "photo-paced";
+        let w = Writer::paced(name, 700, answered_with_a_picture, |_, method| {
+            if method == "sendPhoto" {
+                return (400, r#"{"ok":false}"#.into());
+            }
+            (200, r#"{"ok":true,"result":{"message_id":9}}"#.into())
+        });
+        let sent = w.until(Duration::from_secs(20), |core| {
+            let files = core.observe().deliveries;
+            files.iter().any(|d| {
+                d.file.is_some()
+                    && matches!(d.state, daimon_core::model::DeliveryState::Published { .. })
+            })
+        });
+        assert!(sent, "the document never arrived");
+        let posts = w.posts.lock().unwrap_or_else(|e| panic!("{e}")).clone();
+        let grants = super::tests::granted_to(name);
+        let at = |m| posts.iter().position(|p| p == m);
+        let document = at("sendDocument").unwrap_or_else(|| panic!("{posts:?}"));
+        let photo = at("sendPhoto").unwrap_or_else(|| panic!("{posts:?}"));
+        assert!(photo < document, "{posts:?}");
+        assert!(grants.len() > document, "written with no grant: {posts:?}");
+        for pair in grants.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(gap >= Duration::from_millis(700), "{gap:?}: {posts:?}");
+        }
     }
 }
