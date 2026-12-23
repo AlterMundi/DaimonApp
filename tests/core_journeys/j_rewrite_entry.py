@@ -30,7 +30,10 @@ A. /status in DaimonApp (the real dashboard over the real Gateway), typed
 3. a second entry for the same key refuses to start; another topic owned by
    the new engine keeps its items untaken.
 4. a send whose answer is lost after Telegram took it: one message at the
-   receiver, the delivery uncertain, never re-posted.
+   receiver, the delivery uncertain, never re-posted. The operator settles
+   it as arrived: still one message, also after a restart. Another whose
+   POST was refused without a trace is uncertain too: sent again by the
+   operator, it is posted once more and has its receipt.
 5. a long answer (a 4,096-character message echoed back) reaches Telegram
    as ordered parts within its limit; a Bot API that refuses longer texts
    (400) never sees one; its first write is held by the rate limit (429) and
@@ -173,6 +176,9 @@ class Rig:
         assert cli(self.store, 'assign', self.rewrite, 'new')['engine'] == 'new'
         self.bot = FakeBot()
         (self.root / 'seed.md').write_text(SEED)
+        control = self.root / 'control.secret'
+        control.write_text('k' * 48)
+        control.chmod(0o600)
         self.config = {
             'dir': str(self.root / 'entry'),
             'adapter': {'program': ADAPTER, 'profile': 'journey', 'args': []},
@@ -186,6 +192,7 @@ class Rig:
             'human': '100', 'being': 'test-being', 'embodiment': 'test-body',
             'core': {'turn_deadline_ms': 20000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
             'cross_engine': cross_engine,
+            'control_secret': str(control),
         }
         if door:
             self.config['door'] = str(self.door)
@@ -594,8 +601,57 @@ def isolated_start(x):
                 'deliveries_uncertain': [('uncertain' in json.dumps(d['state']).lower()) for d in deliveries]}
     assert counts_l == {'messages_at_receiver': 1, 'deliveries_uncertain': [True]}, (counts_l, [d['state'] for d in deliveries])
     report('4 lost send answer: one message, uncertain', counts_l)
+    settled_by_the_operator(x, lost)
     long_answer(x)
     stop_after_unreadable_recovery(x)
+
+
+def settled_by_the_operator(x, lost):
+    def deliveries(*more):
+        p = subprocess.run([ENTRY, 'deliveries', str(x.root / 'entry.json'), *more], capture_output=True, text=True, timeout=20)
+        return p.returncode, json.loads(p.stdout) if p.returncode == 0 else p.stderr
+
+    def uncertain(needle):
+        code, out = deliveries()
+        assert code == 0, out
+        return next((d for d in out['uncertain'] if needle in d['first_words']), None)
+
+    gone = f'never arrived {time.time_ns()}'
+    x.bot.refuse_when = lambda method, body: 500 if method == 'sendMessage' and gone in body.get('text', '') else None
+    x.say(gone)
+    try:
+        second = wait('the refused reply is uncertain', lambda: uncertain(gone))
+    finally:
+        x.bot.refuse_when = None
+    first = uncertain(lost)
+    reason = ['--reason', 'journey: looked at the receiver']
+    settle = lambda d, how: deliveries('--resolve', d['id'], '--revision', d['revision'], '--as', how, *reason)
+    assert settle(first, 'arrived')[0] == 0
+    before = len(x.posts(gone))
+    # Sent again, Telegram takes it and its answer is lost: another attempt,
+    # so the same request, repeated also after a restart, sends nothing.
+    x.bot.drop_when = lambda body: gone in body.get('text', '')
+    assert settle(second, 'send-again')[0] == 0
+    third = wait('sent again, its answer is lost', lambda: (d := uncertain(gone)) and d['revision'] != second['revision'] and d)
+    stale = [settle(second, how)[0] for how in ('send-again', 'arrived')]
+    x.kill()
+    x.start()
+    stale += [settle(second, how)[0] for how in ('send-again', 'arrived')]
+    time.sleep(2)
+    lost_again = {'stale_refused': stale == [1] * 4, 'posts': len(x.posts(gone)), 'same_attempt': uncertain(gone)['revision'] == third['revision']}
+    assert lost_again == {'stale_refused': True, 'posts': 1, 'same_attempt': True}, lost_again
+    # Who looks again may still have it sent: here the person deleted it.
+    assert settle(third, 'send-again')[0] == 0
+    again = lambda: next(d for d in x.observe()['deliveries'] if d['id'] == second['id'])
+    wait('the one sent again is published', lambda: 'published' in json.dumps(again()['state']))
+    twice, _ = settle(third, 'send-again')
+    x.kill()
+    x.start()
+    time.sleep(2)
+    counts = {'before': before, 'posts_sent_again': len(x.posts(gone)), 'posts_arrived': len(x.posts(lost)),
+              'published_one_refused': twice == 1, 'left': deliveries()[1]['uncertain']}
+    assert counts == {'before': 0, 'posts_sent_again': 2, 'posts_arrived': 1, 'published_one_refused': True, 'left': []}, counts
+    report('4b the operator settles both ways', counts)
 
 
 def units(text):

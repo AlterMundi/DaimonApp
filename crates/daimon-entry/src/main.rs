@@ -36,12 +36,15 @@
 //! `control_secret`, the operator's controls (`POST /v1/renew`, also
 //! `daimon-entry renew <config.json> --reason TEXT`; see [`operator`]; and
 //! `POST /v1/switch-harness`, also `daimon-entry switch-harness <config.json>
-//! --harness NAME --reason TEXT`, to a harness of `adapters`; see [`switch`]).
+//! --harness NAME --reason TEXT`, to a harness of `adapters`; see [`switch`];
+//! and `POST /v1/deliveries`, also `daimon-entry deliveries <config.json>`, the
+//! way out of an uncertain delivery; see [`deliveries`]).
 
 #![forbid(unsafe_code)]
 
 mod alerts;
 mod body;
+mod deliveries;
 mod door;
 mod gateway;
 mod handover;
@@ -704,6 +707,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("switch-harness") {
         std::process::exit(switch::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("deliveries") {
+        std::process::exit(deliveries::cli(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("end-leftover") {
         std::process::exit(leftover::cli(&args[1..]));
     }
@@ -1063,6 +1069,7 @@ fn run(config: Config) -> Result<(), String> {
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
                 operator::serve(&handle, &home, control.as_deref(), req)
+                    .or_else(|| deliveries::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| switch::serve(&handle, &switching, control.as_deref(), req))
                     .unwrap_or_else(|| {
                         status(&handle, &reports, standing.as_deref(), role.as_ref(), req)
