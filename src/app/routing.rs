@@ -1727,10 +1727,13 @@ pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str)
         app.shared
             .store
             .voice_validate(Some(update), cfg.entry(), human)?;
-        let requested = if let Some(requested) = super::voice::interrupt_snapshot(target) {
+        let requested = if let Some(captured) = super::voice::captured_stop(target) {
             // Voice selected the execution present when the clip entered. It must
-            // never withdraw dependencies or cancel work begun during ASR.
-            requested
+            // never withdraw dependencies, nor cancel or mark work begun during ASR.
+            if let Some(stop) = &captured {
+                stop.order(|turn| app.shared.store.mark_person_stopped(turn));
+            }
+            captured.is_some()
         } else {
             app.interrupt_session(target).await
         };

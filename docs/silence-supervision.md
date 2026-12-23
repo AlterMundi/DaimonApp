@@ -36,8 +36,8 @@ Only when the line can no longer be edited is a new one sent.
 The wording is short and plain Spanish (or English for an English profile).
 A cause is named only when it is known (`cause_words`: a console waiting on
 a confirmation dialog, the account's usage limit, a busy console, an
-unavailable session, a failed sign-in); an unknown cause is not guessed and an
-internal code is never shown. A turn that fails shows "No pude terminar este
+unavailable session, a failed sign-in, a console that could not start or that
+closed while working); an unknown cause is not guessed and an internal code is never shown. A turn that fails shows "No pude terminar este
 turno…" with such a cause, never the raw error chain, which stays in the log. Originals captured before the supervisor
 first started are history and get no late status. The per-route ten-second
 waiting notice is replaced while supervision is enabled. The status is also
@@ -58,6 +58,40 @@ whose turns failed in the episode; they get no second line. A later original
 says "los últimos intentos en esta sesión fallaron" only while the circuit's
 last failure is under ten minutes old; an isolated or older failure is never
 announced as a run of failures.
+
+The notice is the Gateway's own, sent through the topic publication journal in
+the failing conversation's own thread, the general conversation included, with
+no model and no turn. In the human's language it says what happened (with the
+cause when known) and what the person can do: send the last message again if
+there is no answer once the session is back, or `/new` for a fresh session in
+that topic, which starts without the earlier conversation. In the general it
+suggests another topic instead of `/new`. It says that messages are kept, never
+whether one will be delivered again: that depends on receipts, schedules and
+routes that the notice does not follow. There is one notice per episode, however long it lasts. An episode ends
+when the latest finished turn of the session completed; a turn that completed
+between two looks and was followed by failures ends nothing. One short all-clear
+follows, only if the notice was sent; that the latest finished turn completed is
+checked again in the transaction that sends it. A turn that a person stopped
+(`/interrupt`, `/stop`, a typed stop order, the owner's `topics interrupt-turn`
+or a coordinated Stop) neither opens, ends nor lengthens an episode, whether the
+harness then reports it failed or completed. The order is recorded when it is
+given (`person_stopped_turn`, `stopped_turn`), on the turn it was given for: a
+voice Stop belongs to the turn that ran when the clip arrived, not to the one
+that runs when it is transcribed, and a turn that had already ended keeps its
+own result. Neither starts, retries or
+replays anything.
+
+| Reasons | Cause in the notice |
+|---|---|
+| `console_unit_start_failed`, `console_start_failed` | the Claude console could not start |
+| `console_exited` | the Claude console closed while it was working |
+| `console_permission_waiting`, `console_dialog_waiting`, `console_quota_menu` | the console was waiting for a confirmation |
+| `console_writer_busy`, `console_workspace_busy` | the console was busy with other work |
+| `topic_native_session_unavailable`, `claude_resume_session_missing` | the session was unavailable |
+| `claude_api_auth_unverified`, `claude_subscription_auth_unverified`, `muse_subscription_credential_required`, `login_missing` | the account could not sign in |
+| `console_native_continued_after_quota`, `console_native_active_after_quota` | the session went on working by itself after the usage limit |
+| `quota_exhausted` and other usage-limit reasons | the account's usage limit was reached |
+| any other | none is named |
 
 While a circuit is open:
 
