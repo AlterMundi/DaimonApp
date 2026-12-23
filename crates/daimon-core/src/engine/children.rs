@@ -154,6 +154,12 @@ impl Core {
                 automatic: crate::model::Automatic::default(),
                 untold_pause: None,
                 kept_texts: Vec::new(),
+                // What the person asked of the Stop is the parent's.
+                stop: conv.stop.clone().map(|s| crate::model::StopRecord {
+                    resume: None,
+                    paused_goal: None,
+                    ..s
+                }),
                 here: Vec::new(),
                 renew: None,
                 ..conv

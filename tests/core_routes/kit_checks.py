@@ -3900,6 +3900,19 @@ def k100(route):
         assert not [e for e in a.seen if e['event'] == 'restored']
         [r] = json.loads(next(a.state.glob('native-*.json')).read_text())['restored']
         assert r['parts'] == [], r
+    # A Stop does not wait for an answer that has not come.
+    for stop in ({'op': 'interrupt', 'turn': 't1'}, {'op': 'halt', 'order': 1, 'on': True}):
+        with Agy((), route) as a:
+            a.open()
+            for m in turn('t1', 'Long work [fixture:compact=ask,slow=300]'):
+                a.w.send(m)
+            assert a.w.wait('restore_request', 10, a.seen), 'the harness did not ask for what it lost'
+            began = time.monotonic()
+            a.w.send(stop)
+            a.outcome('t1')
+            assert time.monotonic() - began < 8, 'the Stop waited for the answer'
+            [r] = json.loads(next(a.state.glob('native-*.json')).read_text())['restored']
+            assert r['parts'] == [], r
 
 
 def k97(route):

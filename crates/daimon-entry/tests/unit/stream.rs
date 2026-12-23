@@ -128,6 +128,8 @@ fn without_a_session_of_the_key_nothing_is_written_until_there_is_one() {
     let mut w = ok(Writer::new(&path, "100", "-1001:8"));
     let rows = vec![row("original", "o-e0000000001", 10)];
     assert_eq!(ok(w.write(&rows)), None);
+    let lacks = w.lacks.clone().unwrap_or_default();
+    assert!(lacks.contains("no session"), "{lacks}");
     let conn = ok(Connection::open(&path));
     ok(conn.execute(
         "INSERT INTO sessions(id,chat_id,thread_id,creator_user_id) VALUES(9,-1001,8,100)",
@@ -230,9 +232,16 @@ fn only_the_paired_humans_allowed_binding_gets_rows() {
     let rows = vec![row("original", "o-e0000000001", 10)];
     let mut w = ok(Writer::new(&path, "100", "-1001:8"));
     assert_eq!(ok(w.write(&rows)), None, "another human's session");
+    // Said, and its owner left as it is (review of #1932).
+    let lacks = w.lacks.clone().unwrap_or_default();
+    assert!(
+        lacks.contains("belongs to 300") && lacks.contains("human here is 100"),
+        "{lacks}"
+    );
     let mut refused = ok(Writer::new(&path, "200", "-1001:7"));
     ok(conn.execute("UPDATE sessions SET creator_user_id=200 WHERE id=3", []));
     assert_eq!(ok(refused.write(&rows)), None, "a human not allowed");
+    assert!(refused.lacks.is_some_and(|l| l.contains("not allow 200")));
     assert!(keys(&path).is_empty());
     ok(conn.execute(
         "INSERT INTO sessions(id,chat_id,thread_id,creator_user_id) VALUES(9,-1001,8,100)",
@@ -409,4 +418,28 @@ fn only_an_acknowledged_reply_is_written() {
         1,
         "settled as seen"
     );
+}
+
+/// What the app has of this conversation: its own ids, once, and no other
+/// topic's, also of one whose key starts the same.
+#[test]
+fn the_ids_the_app_has_are_this_conversations() {
+    let dir = ok(tempfile::tempdir());
+    let path = store(dir.path(), true);
+    let mut w = ok(Writer::new(&path, "100", "-1001:8"));
+    assert_eq!(ok(w.told()).len(), 0);
+    let rows = [
+        row("original", "o-e0000000001", 1),
+        row("status", "o-e0000000001:answered:t-e0000000002", 2),
+    ];
+    assert_eq!(ok(w.write(&rows)).map(|d| d.new), Some(2));
+    ok(ok(Connection::open(&path)).execute(
+        "INSERT INTO integrator_stream(human_id,kind,source,source_key,at)
+         VALUES(100,'original','core_originals','100/-1001:80/o-e0000000009','x'),
+               (100,'original','old','100/-1001:8/o-e0000000008','x')",
+        [],
+    ));
+    assert_eq!(ok(w.told()), ["o-e0000000001".to_string()].into());
+    let gone = dir.path().join("none.sqlite3");
+    assert!(ok(Writer::new(&gone, "100", "-1001:8")).told().is_err());
 }

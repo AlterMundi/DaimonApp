@@ -25,6 +25,8 @@ pub struct Sim {
     pub now: u64,
     pub sent: Vec<(SessionId, Request)>,
     pub ended: Vec<SessionId>,
+    /// The number of the last Stop each worker was asked for.
+    pub halts: BTreeMap<SessionId, u64>,
     pub started: Vec<(SessionId, HarnessName)>,
     /// The seed of every `open` the worker took, in order.
     pub seeds: Vec<(SessionId, Option<String>)>,
@@ -93,6 +95,7 @@ impl Sim {
             now: 1_000,
             sent: Vec::new(),
             ended: Vec::new(),
+            halts: BTreeMap::new(),
             started: Vec::new(),
             seeds: Vec::new(),
             resumed: Vec::new(),
@@ -116,6 +119,7 @@ impl Sim {
             now,
             sent: Vec::new(),
             ended: Vec::new(),
+            halts: BTreeMap::new(),
             started: Vec::new(),
             seeds: Vec::new(),
             resumed: Vec::new(),
@@ -155,7 +159,12 @@ impl Sim {
         for e in self.core.take_effects() {
             match e {
                 Effect::Start { session, harness } => self.started.push((session, harness)),
-                Effect::Send { session, request } => self.sent.push((session, request)),
+                Effect::Send { session, request } => {
+                    if let Request::Halt { order, on: true } = request {
+                        self.halts.insert(session.clone(), order);
+                    }
+                    self.sent.push((session, request));
+                }
                 Effect::End { session, .. } => self.ended.push(session),
                 Effect::Watch {
                     conversation,

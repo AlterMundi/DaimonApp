@@ -27,6 +27,8 @@ use crate::journal::{JAttempt, JLate, JTurn, Journal};
 use crate::words::{Asked, Words};
 use crate::{bridge, launch, mcp, render};
 
+mod halt;
+pub use halt::Runs;
 mod owner;
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
@@ -192,6 +194,8 @@ pub enum Native {
     ToolEnd(String),
     /// The model or a tool is at work, with nothing to show for it yet.
     Busy,
+    /// The harness began a turn by itself, or a subagent did.
+    Own,
     /// Background work woke the native session: the tool that started it,
     /// where the harness names it.
     Woken(Option<String>),
@@ -352,6 +356,18 @@ pub trait Backend {
     fn at_rest(&self) -> bool {
         true
     }
+    /// Everything the harness runs now, whoever started it (contract 1.15,
+    /// `halt`). What it does not know to be over is at work.
+    fn runs(&mut self, _kit: &mut Kit) -> Runs {
+        Runs {
+            works: Some("the harness does not say what it runs".into()),
+            ..Runs::default()
+        }
+    }
+    /// Stops whatever turn the harness runs by itself.
+    fn halt(&mut self, kit: &mut Kit) {
+        self.interrupt(kit);
+    }
     /// Where the harness keeps this native session's transcript, once known.
     /// The kit tells the core after the open and after each turn, when it
     /// changed ([`AdapterEvent::Transcript`]).
@@ -436,7 +452,7 @@ pub struct Kit {
     /// The latest turn answers a person.
     pub from_person: bool,
     /// What the subagents of the turn that runs are given of its project
-    /// (1.15, #1914).
+    /// (1.16, #1914).
     pub project: Option<String>,
     /// The HOME of the harness alone, where it is not the configuration's: an
     /// account's. What else the kit starts stays on that one.
@@ -852,6 +868,8 @@ pub(crate) struct Driver<B: Backend> {
     /// woke it), and what it writes there.
     outside: bool,
     outside_draft: String,
+    /// A person stopped the conversation: no turn runs.
+    halt: Option<halt::Halt>,
     /// The turn behind each wake since the last native result outside a turn
     /// (None: not known).
     woken: Vec<Option<TurnId>>,
@@ -1012,6 +1030,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         started_by: HashMap::new(),
         outside: false,
         outside_draft: String::new(),
+        halt: None,
         woken: Vec::new(),
         result_due: false,
         background: Vec::new(),
@@ -1214,6 +1233,7 @@ impl<B: Backend> Driver<B> {
             self.rest_due();
             self.answer_tools();
             self.words_due();
+            self.halt_due();
             if let Some((_, Some(at))) = self.sync_pending
                 && Instant::now() >= at
             {
@@ -1411,6 +1431,7 @@ impl<B: Backend> Driver<B> {
                     .is_some_and(|a| a.id == turn && a.committed)
                 {
                     self.stop_turn();
+                    self.restore_let_go();
                 } else {
                     self.settle_unopened(turn);
                 }
@@ -1420,6 +1441,12 @@ impl<B: Backend> Driver<B> {
                 if let Some(a) = self.turn.as_mut().filter(|a| a.id == turn && a.committed) {
                     a.rest = true;
                     self.rest_due();
+                }
+            }
+            Request::Halt { order, on } => {
+                self.halt = on.then(|| halt::Halt::new(order));
+                if on {
+                    self.restore_let_go();
                 }
             }
             Request::GoalSync { goal } => {
@@ -1801,6 +1828,14 @@ impl<B: Backend> Driver<B> {
         Kit::emit(&AdapterEvent::Prepared { turn });
     }
 
+    /// Whoever waits after a compaction waits no more: a Stop does not wait
+    /// for what the next prompt carries anyway.
+    fn restore_let_go(&mut self) {
+        if let Some((token, ..)) = self.restoring.take() {
+            self.b.answer_restore(&mut self.kit, &token, None);
+        }
+    }
+
     /// What a compaction lost, given to the harness that waits for it.
     fn restore(
         &mut self,
@@ -2085,8 +2120,16 @@ impl<B: Backend> Driver<B> {
             self.busy = true;
             self.sign_at = Instant::now();
         }
+        if let Some(h) = self.halt.as_mut() {
+            h.heard = true;
+        }
         for e in events {
             self.native(e);
+            if self.outside
+                && let Some(h) = self.halt.as_mut()
+            {
+                h.worked = true;
+            }
         }
         if let Some(a) = self.turn.as_mut().filter(|a| a.echoed) {
             let turn = a.id.clone();
@@ -2235,6 +2278,12 @@ impl<B: Backend> Driver<B> {
                 self.busy = true;
             }
             Native::Busy => self.busy = true,
+            Native::Own => {
+                self.busy = true;
+                if let Some(h) = self.halt.as_mut().filter(|_| self.turn.is_none()) {
+                    h.worked = true;
+                }
+            }
             Native::Background(tasks) => {
                 if tasks != self.background {
                     self.background = tasks;
@@ -2303,6 +2352,10 @@ impl<B: Backend> Driver<B> {
                     self.said(&text);
                 }
             }
+            Native::ToolAsk { token, .. } if self.halt.is_some() && !self.in_turn() => {
+                let why = "A person stopped this conversation: call no tool and end your turn.";
+                self.b.answer_tool(&mut self.kit, &token, Some(why));
+            }
             Native::ToolAsk { token, step } => {
                 self.asked.push(Asked {
                     token,
@@ -2327,11 +2380,9 @@ impl<B: Backend> Driver<B> {
                 }
             }
             Native::Ended(end) => {
-                // A turn that ends (a Stop) leaves its hooks: what comes now
-                // would be read by nobody.
-                if let Some((token, ..)) = self.restoring.take() {
-                    self.b.answer_restore(&mut self.kit, &token, None);
-                }
+                // A turn that ends leaves its hooks: what comes now would be
+                // read by nobody.
+                self.restore_let_go();
                 // A turn that was cut may not have taken what it read: the
                 // core tells it then.
                 let told = std::mem::take(&mut self.told);

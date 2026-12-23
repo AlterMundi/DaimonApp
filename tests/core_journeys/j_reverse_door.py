@@ -28,11 +28,16 @@ R7. Alpha moves to the new core too, with its own entry, and asks #Rewrite:
    human original, and its answer returns to Alpha's consultation once.
 N1. Delta, a conversation born on the new core (it never had a session in
    the old engine), asks Alpha by its whole title, "Alpha Stash": the
-   request waits while the Gateway cannot admit it, the Gateway made no
-   session of Delta's own messages, and once it admits again the request
+   request waits while the Gateway cannot admit it, the store held
+   no session of Delta's, and once it admits again the request
    goes, one, and its answer returns to Delta's consultation once
    (BrainStorm, 2026-12-20: "Interaction target is not an owned bound
    session"; Ratios: 0 topics match "Wiggle Stash").
+N2. Echo, another conversation born on the new core (#1917): a stranger's
+   message makes no session; the paired human's first message makes one, the
+   inert anchor of N1, bound to the human, and Echo's answer is in the
+   app's stream under it; a second message makes no other, and the Gateway
+   runs nothing for it.
 L1. Late: the request is held across the deadline (restarts on both sides
    of the notice); it goes once the Gateway admits again, and the answer is
    the consultation's return: past the check date it stayed open (ADR 0011).
@@ -360,14 +365,14 @@ def portable(x):
     report('R6 #Rewrite asks a portable topic: one request, one answer', counts)
 
 
-def alpha_entry(x, key=None, name='Alpha'):
+def alpha_entry(x, key=None, name='Alpha', **extra):
     """Alpha's own entry, once Alpha moved to the new core (or another
     conversation's of the new core): its process and its observation."""
     import subprocess
     import urllib.request
     low = name.lower()
     config = dict(x.config, dir=str(x.root / f'{low}-entry'), ready_file=str(x.root / f'{low}-ready.json'),
-                  conversation={'id': key or x.alpha, 'name': name, 'harness': 'reference'})
+                  conversation={'id': key or x.alpha, 'name': name, 'harness': 'reference'}, **extra)
     config.pop('door', None)
     (x.root / f'{low}.json').write_text(json.dumps(config))
     ready = pathlib.Path(config['ready_file'])
@@ -438,8 +443,8 @@ def born_new(x):
             with sqlite3.connect(x.store) as db:
                 return [s for (s,) in db.execute('SELECT state FROM requests WHERE consultation = ? AND requester = ?',
                                                  (cid, delta))]
-        # Held: the Gateway cannot write Delta's anchor, so nothing of Delta
-        # is in its sessions but what its own messages made (nothing).
+        # Held: the Gateway cannot write Delta's anchor, neither for its
+        # message (#1917) nor for its request.
         trigger(old_store, 'unanchored', 'BEFORE INSERT ON sessions WHEN NEW.thread_id = 12')
         m = f'reverse-born-{time.time_ns()}'
         x.j.admit(f'{m} [fixture:consult=Alpha Stash]', topic=12)
@@ -462,6 +467,55 @@ def born_new(x):
                           'private_question_posted': 0}, counts
         report('N1 a conversation born on the new core asks an old topic by its title: one request, one answer',
                counts)
+    finally:
+        down(proc)
+
+
+def app_session(x):
+    """N2 (#1917): a conversation born on the new core shows in the app."""
+    echo, old_store = f'{x.chat}:13', x.j.root / 'state.sqlite'
+    assert cli(x.store, 'assign', echo, 'new')['engine'] == 'new'
+
+    def rows(sql, *args):
+        with sqlite3.connect(old_store, timeout=20) as db:
+            return db.execute(sql, args).fetchall()
+
+    def sessions():
+        return rows('SELECT id, creator_user_id, codex_thread_id, force_fresh_thread FROM sessions WHERE thread_id = 13')
+
+    def stream(marker, kind):
+        return rows("SELECT session_id FROM integrator_stream WHERE source LIKE 'core_%' AND kind = ?"
+                    ' AND instr(text, ?) > 0', kind, marker)
+
+    def journaled(marker):
+        return [e for e in cli(x.store, 'journal', echo) if marker in json.dumps(e)]
+    proc, observe = alpha_entry(x, echo, 'Echo', app_stream={'store': str(old_store)})
+    try:
+        stranger, first, second = (f'app-{n}-{time.time_ns()}' for n in ('stranger', 'first', 'second'))
+        x.j.admit(stranger, topic=13, user=999)
+        wait('the stranger\'s message is journaled', lambda: journaled(stranger), 20)
+        # Its turn over: a message that comes while it runs would join it, and
+        # not get an answer of its own.
+        wait('the stranger is answered', lambda: [
+            o for o in observe()['originals'] if stranger in o['text'] and o['phase']['phase'] == 'answered'], 40)
+        of_stranger = sessions()
+        x.j.admit(f'{first} [fixture:reply=Echo answers {first}]', topic=13)
+        wait('the first answer is in the app\'s stream', lambda: stream(f'Echo answers {first}', 'reply'), 60)
+        once = sessions()
+        x.j.admit(f'{second} [fixture:reply=Echo answers {second}]', topic=13)
+        wait('the second answer is in the app\'s stream', lambda: stream(f'Echo answers {second}', 'reply'), 60)
+        time.sleep(2)
+        [(ident, creator, thread, fresh)] = sessions()
+        counts = {'of_stranger': of_stranger, 'same_session': once == sessions(),
+                  'session': (creator, thread, fresh),
+                  'originals': [len(stream(m, 'original')) for m in (first, second)],
+                  'replies': [len(stream(f'Echo answers {m}', 'reply')) for m in (first, second)],
+                  'elsewhere': sum(row != (ident,) for m in (first, second) for kind in ('original', 'reply')
+                                   for row in stream(m, kind)),
+                  'old_turns': rows('SELECT count(*) FROM turns WHERE session_id = ?', ident)[0][0]}
+        assert counts == {'of_stranger': [], 'same_session': True, 'session': (100, None, 1), 'originals': [1, 1],
+                          'replies': [1, 1], 'elsewhere': 0, 'old_turns': 0}, counts
+        report('N2 a conversation born on the new core shows in the app from its human\'s first message', counts)
     finally:
         down(proc)
 
@@ -856,7 +910,7 @@ def plant(x, cid, state, to, text='planted'):
 def main():
     # Alpha moves in R7 and is served by a portable session in R6; the late
     # rows have a short deadline: three rigs.
-    for rows, deadline in (('native,gateway_down,refused,born_new,moved,offline', None), ('portable', None), ('late', 8000),
+    for rows, deadline in (('native,gateway_down,refused,born_new,app_session,moved,offline', None), ('portable', None), ('late', 8000),
                            ('commits', None)):
         x = base.Rig(cross_engine=False, door=True)
         try:

@@ -1241,8 +1241,13 @@ impl Store {
                 },
                 failure["cause"].as_str(),
                 failure["detail"].as_str().unwrap_or_default(),
-                exposure,
-                false,
+                // This settles the input: its one record, from the phase it had.
+                &crate::interaction::delivery_failure::Exposure {
+                    phase: exposure,
+                    accepted: false,
+                    never_exposed: false,
+                    settled: None,
+                },
                 Some(local),
             );
             tx.execute(

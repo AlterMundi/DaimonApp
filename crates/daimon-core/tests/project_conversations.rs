@@ -612,7 +612,7 @@ fn a_stop_stops_the_projects_with_it() {
     };
     s.outcome(&alpha, &turn, cut);
     let notices = posts(&s, DeliveryKind::Notice);
-    let stopped = notices.iter().filter(|n| n.starts_with("Stopped.")).count();
+    let stopped = notices.iter().filter(|n| n.starts_with("Stopped")).count();
     assert_eq!(stopped, 1, "{notices:?}");
     assert!(view(&s, "alpha").stopped && waits(&s, &alpha));
     // Stopped, what waits can still be given back or stay.
@@ -620,6 +620,73 @@ fn a_stop_stops_the_projects_with_it() {
     s.core.resume_as(t, &c("s"), human()).unwrap();
     s.drain();
     s.serve(&alpha, "two");
+}
+
+/// What a project's harness runs by itself holds the Stop as the main
+/// conversation's does: "Stopped" waits for it, names what goes on, and is
+/// taken back when work is found later.
+#[test]
+fn a_stop_waits_for_what_a_projects_harness_runs_by_itself() {
+    let halts = daimon_core::contract::Capabilities {
+        halt: true,
+        ..caps()
+    };
+    let mut s = Sim::with(with(3), Store::memory().unwrap(), halts);
+    let main = s.conversation("s", "x");
+    s.say("s", "hello");
+    s.serve(&main, "hi");
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    s.serve(&alpha, "ruled");
+    let halted = |s: &mut Sim, sid: &SessionId, runs: Option<&str>, background: &[&str]| {
+        let event = AdapterEvent::Halted {
+            order: s.halts.get(sid).copied().expect("it was asked to stop"),
+            runs: runs.map(Into::into),
+            background: background.iter().map(ToString::to_string).collect(),
+        };
+        s.event(sid, event);
+    };
+    let last = |s: &Sim| posts(s, DeliveryKind::Notice).pop().unwrap_or_default();
+    let t = s.t();
+    s.core.stop(t, &c("s"), &human()).unwrap();
+    s.drain();
+    halted(&mut s, &main, None, &[]);
+    halted(&mut s, &alpha, Some("a subagent"), &["make"]);
+    assert!(
+        last(&s).contains("alpha") && last(&s).contains("a subagent"),
+        "{}",
+        last(&s)
+    );
+    let t = s.t();
+    assert!(s.core.resume_as(t, &c("s"), human()).is_err());
+    halted(&mut s, &alpha, None, &["make"]);
+    let told = last(&s);
+    assert!(
+        told.starts_with("Stopped. No turn runs") && told.contains("project alpha: make"),
+        "{told}"
+    );
+    // Work found after that: the Stop is not confirmed any more.
+    halted(&mut s, &alpha, Some("a wake"), &[]);
+    let t = s.t();
+    assert!(s.core.resume_as(t, &c("s"), human()).is_err());
+    halted(&mut s, &alpha, None, &[]);
+    let told = last(&s);
+    assert!(
+        told.contains("After \"Stopped\"") && told.contains("project alpha: a wake"),
+        "{told}"
+    );
+    // One that does not end is ended, and starts again with its next work.
+    halted(&mut s, &alpha, Some("a wake"), &["make"]);
+    s.advance(config().interrupt_grace_ms + 1);
+    assert_eq!(s.ended, std::slice::from_ref(&alpha));
+    s.exit(&alpha);
+    assert!(last(&s).contains("make"), "{}", last(&s));
+    let t = s.t();
+    s.core.resume_as(t, &c("s"), human()).unwrap();
+    s.drain();
+    ask(&mut s, 2, Some("alpha"), "two");
+    assert_eq!(up(&mut s, "alpha"), alpha);
+    s.serve(&alpha, "ruled again");
 }
 
 /// A restart in the middle of a ruling: the turn is the project's still, the

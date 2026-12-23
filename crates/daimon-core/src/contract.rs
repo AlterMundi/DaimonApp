@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 17,
+    minor: 18,
 };
 
 impl ContractVersion {
@@ -103,19 +103,25 @@ pub struct Capabilities {
     /// [`DURING_TURN`].
     #[serde(default)]
     pub interrupt_at_rest: bool,
+    /// The adapter knows everything its harness runs, also a turn that nobody
+    /// gave it (work in the background woke it, a subagent goes on), stops it
+    /// and says when no turn runs (1.15, [`Request::Halt`]). Without it a
+    /// Stop answers only for the turns the core gave, and says so.
+    #[serde(default)]
+    pub halt: bool,
     /// The adapter reports the harness's own background work (tasks,
     /// subagents) and its end ([`AdapterEvent::Background`], 1.14). Absent:
     /// it does not, and the session is told so when it registers a worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<BackgroundSupport>,
     /// The adapter reports the harness's own compactions
-    /// ([`AdapterEvent::Compacted`], 1.16). Absent: it does not, and nothing
+    /// ([`AdapterEvent::Compacted`], 1.17). Absent: it does not, and nothing
     /// is given back after one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionSupport>,
 }
 
-/// What an adapter does about the harness's own compactions (1.16).
+/// What an adapter does about the harness's own compactions (1.17).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CompactionSupport {
     /// The harness waits after one for what the core gives back
@@ -398,7 +404,7 @@ pub fn during_turn(text: &str) -> String {
     format!("{DURING_TURN}\n\n{text}")
 }
 
-/// The project a turn works for (1.15, #1914), as the core read it from the
+/// The project a turn works for (1.16, #1914), as the core read it from the
 /// project's own repository. Context for the work, attributed to its project
 /// and placed under the standing identity: it changes neither the identity,
 /// nor permissions, destination or policy, whatever its text says.
@@ -460,7 +466,7 @@ pub enum ContinuationDecision {
         /// #1802). Absent: nothing to give.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
-        /// The project this work is for (1.15, #1914).
+        /// The project this work is for (1.16, #1914).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<Box<ProjectContext>>,
     },
@@ -515,12 +521,12 @@ pub enum ControllerOp {
         scope: ConsultScope,
         /// Agreed visibility.
         visibility: Visibility,
-        /// The project it is about, by id or alias (1.15, #1914). Never
+        /// The project it is about, by id or alias (1.16, #1914). Never
         /// guessed: absent, none is named.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
     },
-    /// The project this conversation works for (1.15, #1914): read it with
+    /// The project this conversation works for (1.16, #1914): read it with
     /// the projects there are, set it or clear it. It holds from the next
     /// turn on.
     Project {
@@ -545,7 +551,7 @@ pub enum ControllerOp {
         /// How often its mark is checked (milliseconds).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         every_ms: Option<u64>,
-        /// The project it works for, by id or alias (1.15, #1914). Absent:
+        /// The project it works for, by id or alias (1.16, #1914). Absent:
         /// the conversation's own, if it has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
@@ -562,7 +568,7 @@ pub enum ControllerOp {
         #[serde(default)]
         text: String,
     },
-    /// Read what is known of a project (1.17, #1784), or write the notes of
+    /// Read what is known of a project (1.18, #1784), or write the notes of
     /// whoever rules on it.
     Dossier {
         /// The project, by id or alias. Absent: the one worked for.
@@ -578,14 +584,14 @@ pub enum ControllerOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<u64>,
     },
-    /// What was asked and ruled about each project (1.17, #1784), from the
+    /// What was asked and ruled about each project (1.18, #1784), from the
     /// core's own record.
     ProjectIndex {
         /// Only this one, in more detail.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<String>,
     },
-    /// Pass what the turn serves to the project's own conversation (1.17,
+    /// Pass what the turn serves to the project's own conversation (1.18,
     /// #1784): the person's words as they wrote them and as theirs, or,
     /// where no person wrote, this conversation's own.
     ProjectTell {
@@ -595,7 +601,7 @@ pub enum ControllerOp {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         note: String,
     },
-    /// Say where a project is worked (1.17, #1784).
+    /// Say where a project is worked (1.18, #1784).
     ProjectPlace {
         /// The project, by id or alias. Absent: every one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -615,7 +621,7 @@ pub enum ControllerOp {
 /// Every project, where one is named.
 pub(crate) const HERE_ALL: &str = "*";
 
-/// Where a project is worked (1.17, #1784).
+/// Where a project is worked (1.18, #1784).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaceKind {
@@ -687,13 +693,13 @@ pub enum ControllerReply {
         /// Why.
         reason: ControllerRefusal,
     },
-    /// Refused, in words that say what to do instead (1.17). Nothing was
+    /// Refused, in words that say what to do instead (1.18). Nothing was
     /// done.
     NotDone {
         /// Why.
         why: String,
     },
-    /// Refused: the project it names is not one of the owner's list (1.15,
+    /// Refused: the project it names is not one of the owner's list (1.16,
     /// #1914). Nothing was done.
     UnknownProject {
         /// The projects there are.
@@ -852,12 +858,12 @@ pub enum Request {
         /// (1.13, #1802). Absent: nothing to give.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
-        /// The project this turn works for (1.15, #1914). Absent: none was
+        /// The project this turn works for (1.16, #1914). Absent: none was
         /// named.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<Box<ProjectContext>>,
     },
-    /// The answer to [`AdapterEvent::RestoreRequest`] (1.16): what the harness
+    /// The answer to [`AdapterEvent::RestoreRequest`] (1.17): what the harness
     /// lost when it compacted, given now. Neither of the two: nothing is owed.
     Restore {
         /// The request.
@@ -897,6 +903,17 @@ pub enum Request {
     InterruptAtRest {
         /// Turn.
         turn: TurnId,
+    },
+    /// Contract 1.15, where `halt` is declared: a person stopped the
+    /// conversation. Stop whatever turn the harness runs, whoever opened it,
+    /// and let none that it opens by itself go on, until `on` is false.
+    /// Answered by [`AdapterEvent::Halted`].
+    Halt {
+        /// The Stop this is of. Each Stop has another number for as long as
+        /// the worker lives, and the same one lets go of it.
+        order: u64,
+        /// False: the person resumed it.
+        on: bool,
     },
     /// Mirror the core goal.
     GoalSync {
@@ -970,7 +987,7 @@ pub enum AdapterEvent {
         turn: TurnId,
     },
     /// Whether the harness's own subagents get the project this turn was
-    /// given (1.15, #1914). Said once per turn that has one; never said: it
+    /// given (1.16, #1914). Said once per turn that has one; never said: it
     /// is not known that they do.
     ProjectGiven {
         /// Turn.
@@ -1077,6 +1094,25 @@ pub enum AdapterEvent {
         /// Attempt.
         attempt: AttemptId,
     },
+    /// Answer to [`Request::Halt`] (1.15), again each time it changes until
+    /// the halt is over: with `runs`, a turn that the core did not give, or a
+    /// subagent, is at work and was asked to stop. Without it, every kind of
+    /// work is known to be over: evidence of the harness now, never an
+    /// assumption, and only for now. An adapter that cannot tell says so in
+    /// `runs`.
+    Halted {
+        /// The Stop it answers: one of an earlier Stop says nothing of the
+        /// one that holds now.
+        order: u64,
+        /// What still runs, in words for a person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runs: Option<String>,
+        /// Work without a model that goes on in the background (a command):
+        /// a Stop does not end it, and a turn that its end opens is told
+        /// (`runs`) and stopped. It ends with the worker.
+        #[serde(default)]
+        background: Vec<String>,
+    },
     /// The goal was mirrored.
     GoalSynced {
         /// Revision mirrored.
@@ -1154,14 +1190,14 @@ pub enum AdapterEvent {
         turn: Option<TurnId>,
     },
     /// The harness compacted and waits, before its model goes on, for what
-    /// the core gives back (1.16): [`Request::Restore`]. An adapter that got
+    /// the core gives back (1.17): [`Request::Restore`]. An adapter that got
     /// no answer in its own time lets the harness go on, and the next prompt
     /// carries it.
     RestoreRequest {
         /// Names the answer.
         request: RequestId,
     },
-    /// The harness took what that request was answered (1.16).
+    /// The harness took what that request was answered (1.17).
     Restored {
         /// The request.
         request: RequestId,

@@ -39,7 +39,7 @@ pub(crate) struct Looks {
     again: BTreeMap<SessionId, Again>,
 }
 
-/// The look a harness that compacted waits for (1.16).
+/// The look a harness that compacted waits for (1.17).
 #[derive(Debug, Clone)]
 struct Again {
     look: u64,

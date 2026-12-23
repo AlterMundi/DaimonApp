@@ -382,7 +382,7 @@ impl Core {
         Ok(())
     }
 
-    fn restart_worker(&mut self, conversation: &ConversationId) {
+    pub(crate) fn restart_worker(&mut self, conversation: &ConversationId) {
         let session = self
             .state
             .conversations

@@ -20,7 +20,9 @@ impl Shared {
         let all = json!({"schema": "daimon.projects/v1",
             "projects": [of("alpha", json!(dossier)), of("beta", Value::Null)]});
         let file = self.0.join("projects.json");
-        std::fs::write(file, all.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&file, all.to_string()).unwrap_or_else(|e| panic!("{e}"));
+        let owned = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        std::fs::set_permissions(file, owned).unwrap_or_else(|e| panic!("{e}"));
     }
 
     fn files(&self, conversation: &str, name: &str) -> Files {

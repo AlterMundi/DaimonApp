@@ -163,7 +163,8 @@ def stop_confirmed_late():
     """Review M2-2: an adapter slow to confirm the interrupt; the human sees
     "Stopping" at once and "Stopped" only after the confirmation. A resume
     before that is refused, and says so wherever it was asked."""
-    e = Entry(ENTRY, ADAPTER)
+    # The adapter confirms within the grace: its worker is not ended for it.
+    e = Entry(ENTRY, ADAPTER, core={'turn_deadline_ms': 20000, 'interrupt_grace_ms': 8000, 'retry_backoff_ms': 400})
     try:
         u1, _ = e.bot.send(*TOPIC, 'Long work [fixture:hold,slow_interrupt=3000]')
         e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']))
@@ -174,7 +175,7 @@ def stop_confirmed_late():
         e.bot.send(*TOPIC, '/resume')
         e.wait('the refusal visible', lambda o: any(m['text'].startswith('Not resumed: the current turn') for m in e.bot.messages(*TOPIC)))
         obs = e.observe()
-        assert stop_state(obs, 'topic') == 'stopping'
+        assert stop_state(obs, 'topic') == 'stopping', [m['text'] for m in e.bot.messages(*TOPIC)]
         assert not any(m['text'].startswith('Stopped') for m in e.bot.messages(*TOPIC)), 'stopped before confirmation'
         u2, _ = e.bot.send(*OTHER, 'Meanwhile')
         e.wait_outcome(lambda o: e.telegram_original(o, u2), 'settled')

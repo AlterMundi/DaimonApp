@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import daimon_deploy as dd  # noqa: E402
@@ -491,6 +492,59 @@ class AdmissionPause(unittest.TestCase):
             self.assertEqual(args[2:6], ["rollout", "begin", fence, str(dd.PAUSE_MAX_SECONDS)])
             gateway.admission_resume(binary, Path(tmp) / "gateway.toml", fence)
             self.assertIn(f"rollout cancel {fence}", calls.read_text())
+
+    # What each release says of a request over the socket's capacity (#1928).
+    BUSY = ('echo "Error: Broken pipe (os error 32)" >&2; exit 1',
+            'echo "Error: Connection reset by peer (os error 104)" >&2; exit 1',
+            'echo "Error: unexpected end of file" >&2; exit 1',
+            'echo "Error: Gateway control busy: nothing was done, ask again (Connection reset)" >&2; exit 1')
+
+    def busy_then(self, tmp, busy, times, answer):
+        """A Gateway that is busy for the first `times` calls."""
+        calls = Path(tmp) / "calls"
+        calls.unlink(missing_ok=True)
+        gateway, binary = self.gateway(tmp, (
+            f'echo "$4 $5" >> {calls}\nif [ $(wc -l < {calls}) -le {times} ]; then {busy}; fi\n{answer}\n'))
+        return gateway, binary, calls
+
+    ARMED = 'printf \'{"ok":true,"result":{"rollout":"%s","armed":true,"ready":true}}\' "$5"'
+
+    def test_a_busy_control_socket_is_asked_again(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(dd.Gateway.rollout, "__kwdefaults__",
+                                                                     {"sleep": lambda _: None}):
+            for busy in self.BUSY:
+                gateway, binary, calls = self.busy_then(tmp, busy, 2, self.ARMED)
+                fence = gateway.admission_pause(binary, Path(tmp) / "gateway.toml", 600)
+                self.assertEqual(calls.read_text().split("\n")[:-1], [f"begin {fence}"] * 3, busy)
+                # Always busy: it gives up, bounded, and drains without a pause.
+                gateway, binary, calls = self.busy_then(tmp, busy, 99, "exit 1")
+                self.assertIsNone(gateway.admission_pause(binary, Path(tmp) / "gateway.toml", 600))
+                self.assertEqual(len(calls.read_text().splitlines()), dd.CANARY_CONTROL_ATTEMPTS)
+            # A verdict is not asked again.
+            gateway, binary, calls = self.busy_then(tmp, 'echo "Error: Another rollout is draining" >&2; exit 1', 9, "")
+            self.assertIsNone(gateway.admission_pause(binary, Path(tmp) / "gateway.toml", 600))
+            self.assertEqual(len(calls.read_text().splitlines()), 1)
+
+    def test_the_selector_asks_again_too(self):
+        sel, fence, quiet = _load_selector(), "12345678-1234-1234-1234-123456789abc", {"sleep": lambda _: None}
+        with tempfile.TemporaryDirectory() as tmp:
+            for busy in self.BUSY:
+                for verb in ("begin", "status", "cancel"):
+                    _, binary, calls = self.busy_then(tmp, busy, 2, self.ARMED)
+                    self.assertTrue(sel.rollout_control(binary, "p", verb, fence, **quiet)["armed"])
+                    self.assertEqual(calls.read_text().splitlines(), [f"{verb} {fence}"] * 3, busy)
+                _, binary, calls = self.busy_then(tmp, busy, 99, "")
+                with self.assertRaises(RuntimeError):
+                    sel.rollout_control(binary, "p", "status", fence, **quiet)
+                self.assertEqual(len(calls.read_text().splitlines()), sel.CONTROL_ATTEMPTS)
+            # The lost answer of a cancel that was done.
+            gone = 'echo \'{"ok":false,"error":"Rollout fence has changed or expired"}\'; exit 1'
+            _, binary, _ = self.busy_then(tmp, self.BUSY[0], 1, gone)
+            self.assertFalse(sel.rollout_control(binary, "p", "cancel", fence, **quiet)["armed"])
+            _, binary, calls = self.busy_then(tmp, self.BUSY[0], 0, gone)
+            with self.assertRaisesRegex(RuntimeError, "changed or expired"):
+                sel.rollout_control(binary, "p", "cancel", fence, **quiet)
+            self.assertEqual(len(calls.read_text().splitlines()), 1)
 
     def test_a_reply_for_another_operation_is_not_a_pause(self):
         with tempfile.TemporaryDirectory() as tmp:
