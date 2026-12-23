@@ -29,7 +29,8 @@ native histories, and it switched without telling the human clearly.
 
 The notice comes from `dashboard/alert_lexicon.json` (`provider_quota_wait`)
 in `telegram.human_request_language`. It is projected at most once per topic
-and reset.
+and reset. A notice that promises to continue also says from when to write again
+if there is no answer: nothing announces later that it did not happen.
 
 ## Evidence
 

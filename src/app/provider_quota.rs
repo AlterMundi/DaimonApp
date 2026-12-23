@@ -232,7 +232,7 @@ fn quota_wait_text_names_the_reset_in_the_human_language() {
     assert_eq!(
         es,
         format!(
-            "Muse agotó su cuota de suscripción. Vuelve a estar disponible el {} a las {} (hora de Argentina). Tu mensaje quedó guardado y lo retomo automáticamente en ese momento; no hace falta que lo reenvíes.",
+            "Muse agotó su cuota de suscripción. Vuelve a estar disponible el {} a las {} (hora de Argentina). Tu mensaje quedó guardado y lo retomo automáticamente en ese momento. Si una hora después de ese horario no tenés respuesta, escribime de nuevo.",
             when.format("%d/%m"),
             when.format("%H:%M")
         )
@@ -245,6 +245,16 @@ fn quota_wait_text_names_the_reset_in_the_human_language() {
         unknown,
         "Muse has used up its subscription quota and did not say when it resets. Your message is saved; write again once it is available to continue."
     );
+    let en = quota_wait_text(En, Harness::Codex, Some(reset), true);
+    assert!(en.ends_with("continue it automatically then. If you have no answer one hour after that time, write to me again."), "{en}");
+    // A Claude original waits for room, with a reset or without one: the way
+    // out names a moment that exists in both cases.
+    for resets_at in [Some(reset), None] {
+        let es = quota_wait_text_with(Es, Harness::Claude, resets_at, "queued");
+        assert!(es.ends_with("Tu mensaje quedó guardado y le llega a Claude cuando vuelva a tener capacidad. Si una hora después de ese horario no tenés respuesta (o mañana a esta hora, si no figura un horario), escribime de nuevo."), "{es}");
+        let en = quota_wait_text_with(En, Harness::Claude, resets_at, "queued");
+        assert!(en.ends_with("Your message is saved and will reach Claude once it has room again. If you have no answer one hour after that time (or by this time tomorrow, if no time is given), write to me again."), "{en}");
+    }
     // Every language in the lexicon carries the same keys as English.
     let lexicon: serde_json::Value = serde_json::from_str(LEXICON).unwrap();
     let section = lexicon["provider_quota_wait"].as_object().unwrap();

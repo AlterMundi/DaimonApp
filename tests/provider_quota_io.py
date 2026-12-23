@@ -356,6 +356,7 @@ timeout_seconds=5
         journey.admit(alone, topic=1)
         wait(lambda: len(waiting(1, "Codex")) == 1)
         assert "lo retomo automáticamente" in waiting(1, "Codex")[0], waiting(1, "Codex")
+        assert "Si una hora después de ese horario no tenés respuesta, escribime de nuevo." in waiting(1, "Codex")[0]
         assert len(codex(alone)) == 1 and not entries(claude_log, alone)
         wait(lambda: journey.has("Codex reply to: " + alone, 1), seconds=RESET + 60)
         resumed = codex(alone)
