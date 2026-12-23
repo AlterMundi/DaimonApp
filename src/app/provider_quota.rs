@@ -238,7 +238,9 @@ fn quota_wait_text_names_the_reset_in_the_human_language() {
         )
     );
     let en = quota_wait_text(En, Harness::Muse, Some(reset), false);
-    assert!(en.starts_with("Muse has used up its subscription quota. It is expected to be available again on "));
+    assert!(en.starts_with(
+        "Muse has used up its subscription quota. It is expected to be available again on "
+    ));
     assert!(en.ends_with("Your message is saved; write again once it is available to continue."));
     let unknown = quota_wait_text(En, Harness::Muse, None, true);
     assert_eq!(
