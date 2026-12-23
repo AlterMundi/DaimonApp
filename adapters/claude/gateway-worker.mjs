@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import { defaultConsoleSelection, validConsoleDefault } from './console-default.mjs';
-import { bodyMatches, createMatrixStatusBroker } from './matrix-broker.mjs';
+import { bodyMatches, createMatrixStatusBroker, probeFoundation } from './matrix-broker.mjs';
 import { projectSlug, RelocationConflict, relocateTranscript } from './transcript-relocation.mjs';
 import { quotaStoppedAgents, runClaudeTurn, SKILL_NAMESPACE, validContinuitySeed } from './turn.mjs';
 
@@ -381,32 +381,6 @@ async function matrixMessaging(profile, fullAccess) {
     revision: createHash('sha256').update(connectionBytes).update(bindingBytes).update(clientBytes)
       .update(observerBytes).digest('hex'),
   };
-}
-
-async function probeFoundation(server, body, cwd, signal) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
-  const child = spawn(server.command, server.args, { cwd, signal: deadline, stdio: ['pipe', 'pipe', 'ignore'] });
-  const exited = once(child, 'close').catch(() => undefined);
-  const input = frames(child.stdout);
-  const send = request => writeFrame(child.stdin, { jsonrpc: '2.0', ...request }, deadline);
-  child.stdin.on('error', () => child.kill());
-  try {
-    await send({ id: 1, method: 'initialize', params: {
-      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'daimon-gateway', version: '2' },
-    } });
-    const { value: initialized } = await input.next();
-    if (initialized?.id !== 1 || initialized.result?.protocolVersion !== '2025-06-18') return false;
-    await send({ method: 'notifications/initialized' });
-    await send({ id: 2, method: 'tools/call', params: { name: 'daimon_status', arguments: {} } });
-    const { value: observed } = await input.next();
-    const status = observed?.result;
-    return observed?.id === 2 && status?.isError === false && status.structuredContent?.ok === true
-      && bodyMatches(status.structuredContent.result, body);
-  } finally {
-    child.stdin.end();
-    child.kill();
-    await exited;
-  }
 }
 
 function skillFrontmatter(bytes, digest) {
