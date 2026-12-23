@@ -1193,10 +1193,10 @@ fn a_stop_is_told_once_where_it_was_asked() {
                 control(&mut core, Timestamp(now), &conv, "stop", &crate::human(&c))
                     .unwrap_or_else(|e| panic!("{e}"));
                 match stop_answer(&core, &conv, already, asked) {
-                    Ok(Some(text)) => core
-                        .notify(Timestamp(now), asked.clone(), text)
-                        .map(|_| ())
-                        .unwrap_or_else(|e| panic!("{e}")),
+                    Ok(Some(text)) => {
+                        let told = core.notify(Timestamp(now), asked.clone(), text);
+                        assert!(told.is_ok(), "{told:?}");
+                    }
                     Ok(None) => {}
                     Err(text) => panic!("nothing runs here: {text}"),
                 }
