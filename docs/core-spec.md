@@ -946,7 +946,8 @@ or the adapter's configuration, never from the harness's ambient environment
 `late_text(id, turn?, text)` (1.6), `message(turn, number, text)` and
 `silent(turn)` (1.7, optional), `steer_read(attempt)` and the `unread` flag
 of a steer's answer (1.12, optional, *Words before work* above),
-`compacted(turn?)` (1.13, optional). A
+`compacted(turn?)` (1.13, optional), `restore_request(request)` and
+`restored(request, bytes)` (1.16, optional). A
 completed `outcome` may carry `files` (1.9, *Files* above). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another
@@ -985,6 +986,38 @@ lost:
   (an answer to a question we asked them, or a sentence that decides). It is
   bounded (`continuity::MAX_BYTES`, 12 KiB as the old engine's historySeed),
   and the originals of the turn itself are not repeated in it.
+- Before the record the block says what directs the work, read when it is
+  given and never kept from the start (1.16, #1914): the goal at its revision
+  (3,000 characters, `goal_get` has the rest); the requests of other
+  conversations the running turn works on; and the owner's files of the
+  conversation (`CoreConfig.direction`): its role, whose text goes too up to
+  3 KiB, and the files its work resumes from, each as a path with its size and
+  digest. One that cannot be read is a gap, and said.
+- Where the harness can wait (`compaction.at_once`), it is not the next prompt
+  that brings it: the adapter sends `restore_request` before the model goes on,
+  and the core answers `restore` with the block and the project, looked at then:
+  the guide's revision, what changed since the turn began, and its short form.
+  The turn's own provenance does not change by it. The next prompt about the
+  project still gives the whole guide.
+- `restored(request, bytes)` says that the harness took it. Without that (the
+  core did not answer in 90 seconds, the hook is not there, the worker ended)
+  the mark stays and the next prompt carries the block, as before 1.16.
+- Each time leaves a receipt in the session (`Session.restorations`, the latest
+  12): when it compacted and when it was given back, by which way (`at_once`,
+  `next_prompt`), the goal's and the guide's revisions, the files with their
+  digests, the gaps and the bytes. `/v1/health` shows the latest one, and what
+  is still pending, under `compactions`.
+- Claude takes it from its `SessionStart` hook for a compaction, in at most four
+  numbered parts of 9,500 bytes; Codex from the same hook, whole. A subagent
+  that compacts is given its project's short form: by the same hook in Claude,
+  and in Codex, which runs no hook there, as a message its model reads one step
+  later. A harness that does not report its compactions (Goose, Antigravity,
+  Muse) says `reported: false`: nothing is given back after one, and only the
+  project's revision with each turn and the goal's with each continuation go on
+  naming the direction.
+- A new session, a renewal's too, gets the owner's files with its seed, and the
+  project with its first turn. A restart resumes the native session as it was.
+  Neither is a compaction, and neither leaves a receipt.
 - The mark is cleared once the block reached the harness: a continuation at
   its grant, a turn once it is prepared. A turn refused before that gives
   the block to the next one.

@@ -564,6 +564,13 @@ impl Core {
         conv.revision += 1;
         let sid = SessionId::new(format!("{}~{}", conv.id, conv.revision));
         let seed = seed.or_else(|| previous.map(|p| archived_seed(&p)));
+        // A new session never had the owner's files that direct it (#1914).
+        let (files, ..) = self.direction_files(Some(&conv.workspace));
+        let files = (!files.is_empty()).then(|| format!("What directs this work:\n{files}"));
+        let seed = match (seed, files) {
+            (Some(seed), Some(files)) => Some(format!("{seed}\n\n{files}")),
+            (seed, files) => seed.or(files),
+        };
         self.put_session(Session {
             id: sid.clone(),
             conversation: conv.id.clone(),
@@ -579,6 +586,7 @@ impl Core {
             compacted: None,
             transcript: None,
             projects: Vec::new(),
+            restorations: Vec::new(),
         });
         conv.harness = Some(harness.clone());
         conv.session = Some(sid.clone());
@@ -1327,11 +1335,8 @@ impl Core {
                     conversation: session.conversation,
                 });
                 // A grant reaches the harness at once: so does the block.
-                let continuity = self.continuity_due(sid).map(|(at, block)| {
-                    self.links.entry(sid.clone()).or_default().reseed = Some((turn.clone(), at));
-                    self.continuity_given(sid, at);
-                    block
-                });
+                let continuity = self.continuity_with(sid, &turn, project.as_deref(), false);
+                self.continuity_prepared(sid, &turn);
                 ContinuationDecision::Continue {
                     turn,
                     continuity,
@@ -1701,10 +1706,7 @@ impl Core {
         });
         // After a native compaction the resumed turn, too, begins with what
         // the harness lost, as a prepared turn of originals does (1.13, #1802).
-        let continuity = self.continuity_due(sid).map(|(at, block)| {
-            self.links.entry(sid.clone()).or_default().reseed = Some((turn.clone(), at));
-            block
-        });
+        let continuity = self.continuity_with(sid, &turn, project.as_deref(), false);
         self.send(
             sid,
             Request::Prepare {

@@ -12,7 +12,7 @@ fn the_base_context_settings_block_a_downgrade() {
         "body_orientation": "/o", "doctrine": "/d", "dmk_writer": "/w",
         "display_name": "n", "embodiment_label": {"being": "b", "host": "h"},
         "labels_registry": "/l",
-        "human_identity": "/h", "projects_registry": "/p", "adapters": {}
+        "human_identity": "/h", "projects_registry": "/p", "direction": {}, "adapters": {}
     });
     let blockers = refused_settings(&raw);
     for key in [
@@ -26,6 +26,7 @@ fn the_base_context_settings_block_a_downgrade() {
         "labels_registry",
         "human_identity",
         "projects_registry",
+        "direction",
     ] {
         assert!(
             blockers.contains(&format!("remove `{key}` from the configuration")),

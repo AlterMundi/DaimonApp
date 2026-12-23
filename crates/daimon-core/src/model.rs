@@ -1880,6 +1880,56 @@ pub struct Session {
     /// it has it at (#1914); emptied when the harness compacts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<ProjectMark>,
+    /// What this native session was given back after its latest compactions,
+    /// oldest first (1.16, #1914).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restorations: Vec<Restoration>,
+}
+
+/// The receipt of what a session was given back after a compaction: it is
+/// read without asking any model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Restoration {
+    /// When the harness compacted.
+    pub compacted: Timestamp,
+    /// When this was given.
+    pub at: Timestamp,
+    /// By which way.
+    pub route: RestoreRoute,
+    /// The revision of the goal it names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<u64>,
+    /// The project it names, at the revision of its guide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectMark>,
+    /// The owner's files it names, with the digest of each as it was read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<RestoredFile>,
+    /// What could not be read, in words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<String>,
+    /// Its size.
+    pub bytes: u64,
+}
+
+/// How what a compaction lost was given back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreRoute {
+    /// Before the model went on.
+    AtOnce,
+    /// With the next prompt.
+    NextPrompt,
+}
+
+/// A file of the owner's a session was pointed to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RestoredFile {
+    /// Its path.
+    pub path: String,
+    /// The digest of what it held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// A conversation stop requested by the human (C8).

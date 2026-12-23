@@ -45,6 +45,7 @@
 mod alerts;
 mod body;
 mod deliveries;
+mod direction;
 mod door;
 mod gateway;
 mod handover;
@@ -243,6 +244,11 @@ pub(crate) struct Config {
     /// is given a project's guide.
     #[serde(default)]
     pub projects_registry: Option<PathBuf>,
+    /// The files that direct this conversation (#1914, direction.rs): given
+    /// back each time its harness compacts. None: the goal, the project and
+    /// the record alone are.
+    #[serde(default)]
+    pub direction: Option<direction::Files>,
 }
 
 impl Config {
@@ -748,6 +754,10 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             .unwrap_or(d.consultation_deadline_ms),
         outside_consult: config.ask_outside,
         projects: config.projects(),
+        direction: config
+            .direction
+            .clone()
+            .map(|d| Arc::new(d) as Arc<dyn daimon_core::direction::Direction>),
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
             base_context: Some(body::base_context(config)),
@@ -1112,6 +1122,8 @@ fn status(
                 }),
                 None => json!({ "safe": false, "error": "the core did not answer" }),
             };
+            // What each compaction lost and was given back (#1914).
+            h["compactions"] = json!(call(handle, |core, _| core.compactions()));
             (200, h.to_string())
         }
         ("GET", "/v1/observe") => {

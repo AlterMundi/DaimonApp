@@ -12,11 +12,12 @@ use daimon_core::contract::{
     AdapterEvent, ContinuationDecision, ControllerOp, ControllerReply, ProjectContext,
     RecoveredTurn, Request, SteerAck, TurnInput,
 };
+use daimon_core::direction::{Direction, DirectionFile};
 use daimon_core::engine::LOOK_MAX_MS;
-use daimon_core::ids::{RequestId, SessionId, TurnId};
+use daimon_core::ids::{RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
-    Author, ConsultScope, DeliveryKind, InterruptCause, ReportState, ResultPart, Surface,
-    TurnResult, Visibility,
+    Author, ConsultScope, DeliveryKind, InterruptCause, ReportState, Restoration, RestoreRoute,
+    ResultPart, Surface, TurnResult, Visibility,
 };
 use daimon_core::project::{Guide, KnownProject, Look, Projects};
 use daimon_core::{CoreConfig, Store};
@@ -1065,4 +1066,226 @@ fn a_long_word_of_a_blocked_commission_keeps_its_provenance() {
     let shown = posts(&s, DeliveryKind::Notice).join("\n");
     assert!(shown.contains("no way") && shown.len() < 2_000, "{shown}");
     assert!(shown.contains("NOT CURRENT"), "{shown}");
+}
+
+/// The owner's files, as each test leaves them.
+#[derive(Debug, Default)]
+struct Files(Mutex<Vec<DirectionFile>>);
+
+impl Files {
+    fn role(&self, text: &str) {
+        *self.0.lock().unwrap() = vec![
+            DirectionFile {
+                path: "/w/ROLE.md".into(),
+                role: true,
+                bytes: text.len() as u64,
+                sha256: Some(format!("sha256:{text}")),
+                text: Some(text.into()),
+                gap: None,
+            },
+            DirectionFile {
+                path: "/w/PLAN.md".into(),
+                gap: Some("No such file".into()),
+                ..DirectionFile::default()
+            },
+        ];
+    }
+}
+
+impl Direction for Files {
+    fn now(&self, _: &str) -> Vec<DirectionFile> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// `c2` works on a commission about alpha, with a goal and a role.
+fn directed() -> (Sim, Arc<Fake>, Arc<Files>, SessionId, TurnId) {
+    let (source, files) = (Arc::new(Fake::default()), Arc::new(Files::default()));
+    let config = CoreConfig {
+        direction: Some(files.clone()),
+        ..with(&source)
+    };
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+    let (one, two) = two(&mut s);
+    files.role("the role at the start");
+    ask(&mut s, &one, ConsultScope::Conversation, Some("alpha"));
+    let (turn, _, _) = start(&mut s, &two);
+    aims(&mut s, "The old goal");
+    (s, source, files, two, turn)
+}
+
+fn aims(s: &mut Sim, objective: &str) {
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c2"), objective.into(), human())
+        .unwrap();
+    s.drain();
+}
+
+fn compacts(s: &mut Sim, sid: &SessionId, turn: &TurnId, request: &str) {
+    let turn = Some(turn.clone());
+    s.event(sid, AdapterEvent::Compacted { turn });
+    let request = RequestId::new(request);
+    s.event(sid, AdapterEvent::RestoreRequest { request });
+}
+
+/// What the harness that waits is given, if it was answered.
+fn back(s: &mut Sim, sid: &SessionId) -> Option<(String, Option<ProjectContext>)> {
+    match s.take_request(sid, |r| matches!(r, Request::Restore { .. }))? {
+        Request::Restore {
+            continuity,
+            project,
+            ..
+        } => Some((continuity.unwrap_or_default(), project.map(|p| *p))),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn restorations(s: &Sim, conv: &str) -> (Option<Timestamp>, Vec<Restoration>) {
+    let all = s.obs().conversations;
+    let one = all.into_iter().find(|x| x.id == c(conv)).unwrap();
+    (one.compacted, one.restorations)
+}
+
+/// Goal, role and guide changed since the turn began: a compaction gives them
+/// back as they are now, before the model goes on, and every one does.
+#[test]
+fn each_compaction_gives_the_direction_of_now_back_at_once() {
+    let (mut s, source, files, sid, turn) = directed();
+    files.role("the role of now");
+    aims(&mut s, "The new goal");
+    source.change("alpha", &["NORTE.md"]);
+    compacts(&mut s, &sid, &turn, "r1");
+    let (block, project) = back(&mut s, &sid).expect("answered");
+    for says in [
+        "The new goal",
+        "the role of now",
+        "This turn works on commission",
+        "judge it",
+        "/w/PLAN.md could not be read: No such file",
+    ] {
+        assert!(block.contains(says), "{says}: {block}");
+    }
+    assert!(!block.contains("old goal") && !block.contains("at the start"));
+    let project = told(project);
+    assert_eq!(project.revision.as_deref(), Some("alpha-1"));
+    assert_eq!(project.guide, None);
+    assert_eq!(project.brief, "brief of alpha number 1");
+    assert!(project.status.contains("given it at alpha-0"));
+    assert!(project.status.contains("NORTE.md"), "{}", project.status);
+    // Not a receipt until the harness took it.
+    assert!(restorations(&s, "c2").0.is_some());
+    let request = RequestId::new("r1");
+    s.event(&sid, AdapterEvent::Restored { request, bytes: 77 });
+    let (pending, given) = restorations(&s, "c2");
+    assert_eq!((pending, given.len()), (None, 1));
+    assert_eq!((given[0].route, given[0].bytes), (RestoreRoute::AtOnce, 77));
+    assert_eq!(given[0].goal, Some(s.obs().goals[0].revision));
+    let revision = given[0].project.as_ref().and_then(|p| p.revision.clone());
+    assert_eq!(revision.as_deref(), Some("alpha-1"));
+    assert_eq!((given[0].files.len(), given[0].gaps.len()), (2, 1));
+    // The second one in the same turn.
+    files.role("the role of later");
+    compacts(&mut s, &sid, &turn, "r2");
+    let (block, _) = back(&mut s, &sid).expect("answered");
+    assert!(block.contains("the role of later"), "{block}");
+    let request = RequestId::new("r2");
+    s.event(&sid, AdapterEvent::Restored { request, bytes: 5 });
+    assert_eq!(restorations(&s, "c2").1.len(), 2);
+    // The next prompt repeats none of it.
+    s.complete(&sid, &turn, "done");
+    ask_again(&mut s);
+    let next = s.take_request(&sid, |r| matches!(r, Request::Prepare { .. }));
+    let Some(Request::Prepare { continuity, .. }) = next else {
+        panic!("{next:?}")
+    };
+    assert_eq!(continuity, None);
+}
+
+fn ask_again(s: &mut Sim) {
+    s.say("c2", "and now?");
+}
+
+/// Whatever becomes of the wait, it ends: a source that is silent, a harness
+/// that did not take the answer, a worker that ended. What was not taken goes
+/// with the next prompt.
+#[test]
+fn a_compaction_nobody_answered_is_repaired_by_the_next_prompt() {
+    for way in ["silent", "not taken", "ended"] {
+        let (mut s, _, _, sid, turn) = directed();
+        s.hold_looks = way != "not taken";
+        compacts(&mut s, &sid, &turn, "r1");
+        match way {
+            "silent" => {
+                assert!(back(&mut s, &sid).is_none(), "{way}");
+                s.advance(LOOK_MAX_MS + 1);
+                let (block, project) = back(&mut s, &sid).expect(way);
+                assert!(block.contains("The old goal"), "{block}");
+                assert!(told(project).status.contains("UNVERIFIED"));
+            }
+            "not taken" => assert!(back(&mut s, &sid).is_some()),
+            _ => {
+                s.exit(&sid);
+                s.look();
+                assert!(back(&mut s, &sid).is_none(), "{way}");
+            }
+        }
+        s.hold_looks = false;
+        let (pending, given) = restorations(&s, "c2");
+        assert!(pending.is_some() && given.is_empty(), "{way}");
+        if way == "ended" {
+            continue;
+        }
+        s.complete(&sid, &turn, "done");
+        ask_again(&mut s);
+        let (turn, _) = {
+            let next = s.sent.iter().find_map(|(_, r)| match r {
+                Request::Prepare { continuity, .. } => continuity.clone(),
+                _ => None,
+            });
+            assert!(next.is_some_and(|b| b.contains("the role at the start")));
+            s.start(&sid)
+        };
+        s.complete(&sid, &turn, "answered");
+        let (pending, given) = restorations(&s, "c2");
+        assert_eq!((pending, given.len()), (None, 1), "{way}");
+        assert_eq!(given[0].route, RestoreRoute::NextPrompt);
+    }
+}
+
+/// The prompt already carried it when the harness asks (one that compacted as
+/// its last turn ended): it is let go with nothing, and not told twice.
+#[test]
+fn a_prompt_that_carried_it_leaves_nothing_to_give() {
+    let (mut s, _, _, sid, turn) = directed();
+    let of = Some(turn.clone());
+    s.event(&sid, AdapterEvent::Compacted { turn: of });
+    s.complete(&sid, &turn, "done");
+    ask_again(&mut s);
+    s.start(&sid);
+    let request = RequestId::new("r1");
+    s.event(&sid, AdapterEvent::RestoreRequest { request });
+    let (block, project) = back(&mut s, &sid).expect("answered");
+    assert!(block.is_empty() && project.is_none());
+}
+
+/// A renewal is no compaction: the new session gets the files with its seed.
+#[test]
+fn a_renewed_session_gets_the_files_that_direct_it() {
+    let (mut s, _, files, sid, turn) = directed();
+    s.complete(&sid, &turn, "done");
+    files.role("the role of now");
+    s.exit(&sid);
+    let t = s.t();
+    let why = "to begin anew".to_owned();
+    let new = s
+        .core
+        .renew_session(t, &c("c2"), human(), why, None)
+        .unwrap();
+    s.drain();
+    s.boot(&new);
+    let (_, opened_with) = s.seeds.pop().expect("opened");
+    let seed = opened_with.expect("a seed");
+    assert!(seed.contains("Continuity seed") && seed.contains("the role of now"));
+    assert!(restorations(&s, "c2").1.is_empty());
 }

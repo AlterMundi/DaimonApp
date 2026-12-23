@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 15,
+    minor: 16,
 };
 
 impl ContractVersion {
@@ -108,6 +108,20 @@ pub struct Capabilities {
     /// it does not, and the session is told so when it registers a worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<BackgroundSupport>,
+    /// The adapter reports the harness's own compactions
+    /// ([`AdapterEvent::Compacted`], 1.16). Absent: it does not, and nothing
+    /// is given back after one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionSupport>,
+}
+
+/// What an adapter does about the harness's own compactions (1.16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CompactionSupport {
+    /// The harness waits after one for what the core gives back
+    /// ([`AdapterEvent::RestoreRequest`]), before the model goes on.
+    /// Otherwise the next prompt carries it.
+    pub at_once: bool,
 }
 
 /// What an adapter reports of the harness's own background work.
@@ -781,6 +795,19 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<Box<ProjectContext>>,
     },
+    /// The answer to [`AdapterEvent::RestoreRequest`] (1.16): what the harness
+    /// lost when it compacted, given now. Neither of the two: nothing is owed.
+    Restore {
+        /// The request.
+        request: RequestId,
+        /// As in [`Request::Prepare`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuity: Option<String>,
+        /// The project of the work, with its guide's short form and no whole
+        /// guide.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<Box<ProjectContext>>,
+    },
     /// Second phase of submit: exposure is recorded; send to the model.
     Commit {
         /// Turn.
@@ -1063,6 +1090,21 @@ pub enum AdapterEvent {
         /// The turn that ran when it happened, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<TurnId>,
+    },
+    /// The harness compacted and waits, before its model goes on, for what
+    /// the core gives back (1.16): [`Request::Restore`]. An adapter that got
+    /// no answer in its own time lets the harness go on, and the next prompt
+    /// carries it.
+    RestoreRequest {
+        /// Names the answer.
+        request: RequestId,
+    },
+    /// The harness took what that request was answered (1.16).
+    Restored {
+        /// The request.
+        request: RequestId,
+        /// The bytes given, frames included.
+        bytes: u64,
     },
     /// Input someone wrote directly into the native session. With an id it may
     /// be sent again after a reopen, for a core that may have missed it (1.9).

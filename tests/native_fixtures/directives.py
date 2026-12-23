@@ -76,7 +76,10 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # (Codex, Muse), a draft that is given up (Claude), a thought (ACP).
         'sends', 'early', 'quoted', 'message', 'tail', 'aside',
         # #1802: the harness compacts its context during the turn (Claude's
-        # compact_boundary, Codex's contextCompaction item).
+        # compact_boundary, Codex's contextCompaction item). compact=ask also
+        # runs its SessionStart hooks before the model goes on (#1914), all at
+        # once; compact=step one after the other; compact=sub in a subagent.
+        # The record keeps what they gave (`restored`).
         'compact',
         # Codex's face (#BrainStorm, 2026-12-20): the model spawns a subagent,
         # which works and answers in its own thread; it is sent a followup and
@@ -183,6 +186,11 @@ class Native:
         """What the SubagentStart hook gave a subagent that starts."""
         given = (answer.get('hookSpecificOutput') or {}).get('additionalContext')
         self.record.setdefault('subagents', []).append(given)
+        self.save()
+
+    def restored(self, parts):
+        """What the hooks that run after a compaction gave."""
+        self.record.setdefault('restored', []).append({'parts': [p for p in parts if p], 't': time.time()})
         self.save()
 
     def once(self, key, text):

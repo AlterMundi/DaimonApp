@@ -223,6 +223,10 @@ pub enum Native {
     /// The harness compacted its context by itself (1.13, #1802): earlier
     /// messages are now its own summary.
     Compacted,
+    /// It compacted, told by [`Native::Compacted`], and waits before its
+    /// model goes on for what that lost; answer with
+    /// [`Backend::answer_restore`].
+    RestoreAsk(String),
     /// The harness changed its own goal (a model tool): the session's
     /// controller call for it.
     Controller(ControllerOp),
@@ -392,6 +396,11 @@ pub trait Backend {
     /// Answers a tool call the harness holds ([`Native::ToolAsk`]): refused
     /// with this reason, or allowed.
     fn answer_tool(&mut self, _kit: &mut Kit, _token: &str, _refuse: Option<&str>) {}
+    /// Answers a harness that compacted and waits ([`Native::RestoreAsk`]):
+    /// with this text, or with nothing. True when the harness took it.
+    fn answer_restore(&mut self, _kit: &mut Kit, _token: &str, _text: Option<&str>) -> bool {
+        false
+    }
     /// Moves the session to another workspace; `Ok` once it serves there.
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String>;
     /// Ends the native process (orderly).
@@ -817,6 +826,9 @@ pub(crate) struct Driver<B: Backend> {
     pub(crate) asked: Vec<Asked>,
     calls: HashMap<RequestId, Sender<Value>>,
     hook: Option<(String, RequestId, u64)>,
+    /// A harness that waits after a compaction, the core's request for it,
+    /// and when it is let go without an answer.
+    restoring: Option<(String, RequestId, Instant)>,
     /// A stop hook whose question to the core waits (test faults only).
     asking: Option<(String, Instant)>,
     pub(crate) closing: Option<Instant>,
@@ -851,6 +863,13 @@ pub(crate) struct Driver<B: Backend> {
     /// The ended tasks the model read of in the native turn that runs.
     told: Vec<String>,
 }
+
+/// How long a harness that compacted is held for what the core gives back:
+/// more than the core waits for a project, less than the harness's own bound
+/// on a hook ([`RESTORE_HOOK_S`]).
+const RESTORE_WAIT: Duration = Duration::from_secs(90);
+/// The time a harness is told to give that hook, in seconds.
+pub const RESTORE_HOOK_S: u64 = 120;
 
 /// Runs an adapter (or one of its helpers) with this backend; returns the
 /// process exit status.
@@ -973,6 +992,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         },
         goal_told: None,
         compacted: false,
+        restoring: None,
         rev_seen: 0,
         active_seen: false,
         sync_pending: None,
@@ -1204,6 +1224,10 @@ impl<B: Backend> Driver<B> {
                     self.goal_confirmed();
                 }
             }
+            if let Some((token, _, _)) = self.restoring.take_if(|r| Instant::now() >= r.2) {
+                eprintln!("nothing was given back in time: the next prompt carries it");
+                self.b.answer_restore(&mut self.kit, &token, None);
+            }
             self.flush_progress(false);
             self.alive(None);
         }
@@ -1373,6 +1397,11 @@ impl<B: Backend> Driver<B> {
                 continuity,
                 project,
             } => self.prepare(turn, inputs, continuity.as_deref(), project),
+            Request::Restore {
+                request,
+                continuity,
+                project,
+            } => self.restore(request, continuity.as_deref(), project.as_deref()),
             Request::Commit { turn } => self.commit(&turn),
             Request::Steer { turn, input } => self.steer(&turn, input),
             Request::Interrupt { turn } => {
@@ -1769,6 +1798,32 @@ impl<B: Backend> Driver<B> {
             self.say_subagents(&turn);
         }
         Kit::emit(&AdapterEvent::Prepared { turn });
+    }
+
+    /// What a compaction lost, given to the harness that waits for it.
+    fn restore(
+        &mut self,
+        request: RequestId,
+        continuity: Option<&str>,
+        project: Option<&ProjectContext>,
+    ) {
+        let Some((token, ..)) = self.restoring.take_if(|(_, r, _)| *r == request) else {
+            return;
+        };
+        let text = render::restored(continuity, project);
+        let given = (!text.is_empty()).then_some(text.as_str());
+        if let Some(p) = project {
+            self.kit.project = Some(render::project_brief(p));
+        }
+        if self.b.answer_restore(&mut self.kit, &token, given) && given.is_some() {
+            if continuity.is_some() {
+                // The block had the goal.
+                self.goal_told = Some(self.goal.revision);
+                self.compacted = false;
+            }
+            let bytes = text.len() as u64;
+            Kit::emit(&AdapterEvent::Restored { request, bytes });
+        }
     }
 
     fn say_subagents(&self, turn: &TurnId) {
@@ -2271,6 +2326,11 @@ impl<B: Backend> Driver<B> {
                 }
             }
             Native::Ended(end) => {
+                // A turn that ends (a Stop) leaves its hooks: what comes now
+                // would be read by nobody.
+                if let Some((token, ..)) = self.restoring.take() {
+                    self.b.answer_restore(&mut self.kit, &token, None);
+                }
                 // A turn that was cut may not have taken what it read: the
                 // core tells it then.
                 let told = std::mem::take(&mut self.told);
@@ -2297,6 +2357,7 @@ impl<B: Backend> Driver<B> {
                 self.woken.clear();
                 self.told.clear();
                 self.result_due = false;
+                self.restoring = None;
             }
             // An answer for another revision than the current goal's says
             // nothing about it: the current one stays pending.
@@ -2310,6 +2371,17 @@ impl<B: Backend> Driver<B> {
                 self.compacted = true;
                 let turn = self.turn.as_ref().map(|a| a.id.clone());
                 Kit::emit(&AdapterEvent::Compacted { turn });
+            }
+            Native::RestoreAsk(token) => {
+                let request = RequestId::new(self.kit.next_id("restore"));
+                let wait = self.kit.args.option("restore-wait-ms");
+                let wait = wait.and_then(|v| v.parse().ok());
+                let until = Instant::now() + wait.map_or(RESTORE_WAIT, Duration::from_millis);
+                let before = self.restoring.replace((token, request.clone(), until));
+                if let Some((token, _, _)) = before {
+                    self.b.answer_restore(&mut self.kit, &token, None);
+                }
+                Kit::emit(&AdapterEvent::RestoreRequest { request });
             }
             Native::Controller(op) => {
                 let call = RequestId::new(self.kit.next_id("native"));

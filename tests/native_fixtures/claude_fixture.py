@@ -200,7 +200,11 @@ class Harness:
         self.accepted(text)
         if self.started(d):
             return self.interrupted()
-        if d.get('compact'):
+        if d.get('compact') in ('ask', 'step'):
+            self.restore(None, d['compact'] == 'step')
+        elif d.get('compact') == 'sub':
+            self.restore('fixture-subagent')
+        if d.get('compact') and d['compact'] != 'sub':
             self.compacted()
         marks = set()
         self.soak = lambda kind: soak_mark(self.state, d, kind, marks)
@@ -630,6 +634,37 @@ class Sdk(Harness):
         # As Claude Code 2.1 writes it after an automatic compaction.
         self.emit({'type': 'system', 'subtype': 'compact_boundary', 'session_id': self.session,
                    'compact_metadata': {'trigger': 'auto', 'pre_tokens': 368000}})
+
+    def restore(self, agent, step=False):
+        """The SessionStart hooks of a compaction, as Claude Code runs them:
+        it waits for all of them before the model goes on."""
+        ids = [k for k, v in self.hooks.items() if v == 'SessionStart']
+        given = {}
+
+        def ask(k):
+            self.emit({'type': 'control_request', 'request_id': f'restore-{k}-{self.n}', 'request': {
+                'subtype': 'hook_callback', 'callback_id': k, 'input': {
+                    'hook_event_name': 'SessionStart', 'source': 'compact', 'session_id': self.session,
+                    'transcript_path': str(self.transcript), 'cwd': self.cwd, **({'agent_id': agent} if agent else {})}}})
+
+        def answered(wanted):
+            while not wanted <= given.keys():
+                ev = self.events.get()
+                if ev == 'EOF':
+                    sys.exit(0)
+                rid = (ev.get('response') or {}).get('request_id') if ev.get('type') == 'control_response' else None
+                if str(rid).startswith('restore-'):
+                    given[rid.split('-')[1]] = ev['response'].get('response') or {}
+                else:
+                    self.deferred.append(ev)
+
+        self.n += 1
+        for k in ids:
+            ask(k)
+            if step:
+                answered({k})
+        answered(set(ids))
+        self.native.restored([(given[k].get('hookSpecificOutput') or {}).get('additionalContext') for k in ids])
 
     def tasks(self):
         """What runs in the background now, as Claude Code lists it."""

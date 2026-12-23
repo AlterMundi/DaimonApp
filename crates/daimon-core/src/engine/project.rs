@@ -9,16 +9,17 @@
 //! [`LOOK_MAX_MS`] the core goes on with the guide unverified.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use super::{Core, Effect};
 use crate::contract::{AdapterEvent, ControllerReply, ProjectContext};
 use crate::error::CoreError;
-use crate::ids::{ConversationId, SessionId, Timestamp, TurnId};
+use crate::ids::{ConversationId, RequestId, SessionId, Timestamp, TurnId};
 use crate::model::{
     AttemptState, Author, ConsultScope, Conversation, Original, ProjectMark, ProjectState, Turn,
     TurnProject, TurnResult,
 };
-use crate::project::{Look, Unknown, resolve};
+use crate::project::{Guide, Look, Unknown, resolve};
 
 /// The longest the core waits for a look.
 pub const LOOK_MAX_MS: u64 = 60_000;
@@ -35,6 +36,17 @@ pub(crate) struct Looks {
     seq: u64,
     starts: BTreeMap<ConversationId, Start>,
     held: BTreeMap<SessionId, Held>,
+    again: BTreeMap<SessionId, Again>,
+}
+
+/// The look a harness that compacted waits for (1.16).
+#[derive(Debug, Clone)]
+struct Again {
+    look: u64,
+    at: Timestamp,
+    request: RequestId,
+    project: String,
+    had: Option<String>,
 }
 
 /// The look of a conversation's next turn.
@@ -244,21 +256,7 @@ impl Core {
             .and_then(|s| s.projects.iter().find(|p| p.id == project))
             .and_then(|p| p.revision.clone());
         let guide = look.guide;
-        let mut status = Vec::new();
-        match (&guide, &look.unverified) {
-            (Some(g), None) => status.push(format!(
-                "Guide at revision {}, which its origin has now.",
-                g.revision
-            )),
-            (Some(g), Some(why)) => status.push(format!(
-                "UNVERIFIED: guide at revision {}, the last one here; whether it is current is not known: {why}.",
-                g.revision
-            )),
-            (None, why) => status.push(format!(
-                "UNVERIFIED: no guide could be read: {}. Say so in your result; nothing here says that work on it is aligned.",
-                why.as_deref().unwrap_or("its source said nothing")
-            )),
-        }
+        let mut status = vec![stands(guide.as_ref(), look.unverified.as_deref())];
         let (mut whole, mut same) = (false, false);
         if let Some(g) = &guide {
             status.extend(g.gaps.iter().map(|gap| format!("Gap: {gap}.")));
@@ -297,13 +295,7 @@ impl Core {
         }
         let status = status.join("\n");
         let revision = guide.as_ref().map(|g| g.revision.clone());
-        let brief = match &guide {
-            Some(g) => match &look.unverified {
-                None => g.brief.clone(),
-                Some(why) => format!("UNVERIFIED: {why}.\n{}", g.brief),
-            },
-            None => format!("Project {project}. {status}"),
-        };
+        let brief = short(project, guide.as_ref(), look.unverified.as_deref(), &status);
         (
             Some(Box::new(TurnProject {
                 id: project.to_string(),
@@ -339,6 +331,69 @@ impl Core {
         {
             p.compacted = true;
             self.put_turn(t);
+        }
+    }
+
+    /// The harness compacted and waits for what it lost: the project of the
+    /// work is looked at now, and then all of it is given.
+    pub(crate) fn on_restore_request(&mut self, sid: &SessionId, request: RequestId) {
+        let Some(s) = self.state.sessions.get(sid) else {
+            return;
+        };
+        let (conv, owed) = (s.conversation.clone(), s.compacted.is_some());
+        let (project, had) = if let Some(t) = self.live_turn(sid) {
+            t.project.map_or((None, None), |p| (Some(p.id), p.revision))
+        } else {
+            let of = self.state.conversations.get(&conv);
+            (of.and_then(|c| c.project.clone()), None)
+        };
+        let Some(project) = project.filter(|_| owed && self.config.projects.is_some()) else {
+            return self.restore(sid, request, None);
+        };
+        let look = self.ask_look(&conv, &project, had.clone().into_iter().collect());
+        self.looks.again.insert(
+            sid.clone(),
+            Again {
+                look,
+                at: self.now,
+                request,
+                project,
+                had,
+            },
+        );
+    }
+
+    /// The project as a harness that compacted is given it: its revision now,
+    /// what changed since the turn began, and the guide's short form.
+    fn restored_project(a: &Again, look: &Look) -> ProjectContext {
+        let (guide, unverified) = (look.guide.as_ref(), look.unverified.as_deref());
+        let mut status = stands(guide, unverified);
+        if let Some((g, had)) = guide
+            .zip(a.had.as_ref())
+            .filter(|(g, had)| &g.revision != *had)
+        {
+            let what = g.changed.get(had).filter(|f| !f.is_empty()).map_or_else(
+                || "what changed cannot be told".to_string(),
+                |files| named(files),
+            );
+            let _ = write!(
+                status,
+                "\nThis turn was given it at {had}, and it moved since ({what}). What was done before now was done at {had}."
+            );
+        }
+        ProjectContext {
+            id: a.project.clone(),
+            revision: guide.map(|g| g.revision.clone()),
+            brief: short(&a.project, guide, unverified, &status),
+            status,
+            guide: None,
+        }
+    }
+
+    fn restore_looked(&mut self, sid: &SessionId, look: &Look) {
+        if let Some(a) = self.looks.again.remove(sid) {
+            let project = Box::new(Self::restored_project(&a, look));
+            self.restore(sid, a.request, Some(project));
         }
     }
 
@@ -458,6 +513,10 @@ impl Core {
             if let Some(sid) = held.map(|(sid, _)| sid.clone()) {
                 core.take_held(&sid, result);
             }
+            let again = core.looks.again.iter().find(|(_, a)| a.look == look);
+            if let Some(sid) = again.map(|(sid, _)| sid.clone()) {
+                core.restore_looked(&sid, result);
+            }
             Ok(())
         })
     }
@@ -490,6 +549,7 @@ impl Core {
     /// continue has nobody left to answer (the goal is resumed by its own
     /// way), and a look a start waited for is asked again for the next one.
     pub(crate) fn looks_end(&mut self, sid: &SessionId) {
+        self.looks.again.remove(sid);
         if let Some(held) = self.looks.held.get_mut(sid) {
             held.events
                 .retain(|e| !matches!(e, AdapterEvent::ContinuationRequest { .. }));
@@ -540,6 +600,11 @@ impl Core {
                 self.look_lost(&conv);
             }
             self.take_held(&sid, &Look::unverified(NO_ANSWER));
+        }
+        let late = self.looks.again.iter();
+        let late = late.filter(|(_, a)| a.at.plus(LOOK_MAX_MS) <= now);
+        for sid in late.map(|(sid, _)| sid.clone()).collect::<Vec<_>>() {
+            self.restore_looked(&sid, &Look::unverified(NO_ANSWER));
         }
     }
 
@@ -643,6 +708,33 @@ impl From<Unknown> for ControllerReply {
 }
 
 const NO_ANSWER: &str = "its source did not answer in time";
+
+/// How a guide stands, in the words its reader is given.
+fn stands(guide: Option<&Guide>, unverified: Option<&str>) -> String {
+    match (guide, unverified) {
+        (Some(g), None) => format!(
+            "Guide at revision {}, which its origin has now.",
+            g.revision
+        ),
+        (Some(g), Some(why)) => format!(
+            "UNVERIFIED: guide at revision {}, the last one here; whether it is current is not known: {why}.",
+            g.revision
+        ),
+        (None, why) => format!(
+            "UNVERIFIED: no guide could be read: {}. Say so in your result; nothing here says that work on it is aligned.",
+            why.unwrap_or("its source said nothing")
+        ),
+    }
+}
+
+/// The guide's short form, as it stands.
+fn short(project: &str, guide: Option<&Guide>, unverified: Option<&str>, status: &str) -> String {
+    match (guide, unverified) {
+        (Some(g), None) => g.brief.clone(),
+        (Some(g), Some(why)) => format!("UNVERIFIED: {why}.\n{}", g.brief),
+        (None, _) => format!("Project {project}. {status}"),
+    }
+}
 
 fn compared(p: &TurnProject, look: &Look) -> ProjectState {
     let unverified = |reason: &str| ProjectState::Unverified {

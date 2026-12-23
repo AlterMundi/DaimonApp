@@ -294,6 +294,7 @@ async function run(o) {
     Stop: [{ hooks: [hook('stop')] }],
     UserPromptSubmit: [{ hooks: [hook('prompt')] }],
     SubagentStart: [{ hooks: [hook('subagent')] }],
+    SessionStart: [{ matcher: 'compact', timeout: 120, hooks: [0, 1, 2, 3].map((n) => hook(`restore${n}`)) }],
   };
 
   // Streaming input. A message is `queued` here, then handed to the SDK; it

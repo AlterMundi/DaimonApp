@@ -79,6 +79,24 @@ pub struct ConversationView {
     /// The harness compacted its context at this time, and the continuity
     /// block that repairs it has not reached it yet (#1802).
     pub compacted: Option<crate::ids::Timestamp>,
+    /// What it was given back after its latest compactions (#1914).
+    pub restorations: Vec<crate::model::Restoration>,
+}
+
+/// How a conversation stands with the compactions of its harness (#1914).
+#[derive(Debug, Clone, Serialize)]
+pub struct CompactionView {
+    /// Conversation.
+    pub conversation: ConversationId,
+    /// Its harness reports them. `false`: one passes unseen and nothing is
+    /// given back. Absent: its adapter did not say yet.
+    pub reported: Option<bool>,
+    /// What one loses can be given before the model goes on.
+    pub at_once: bool,
+    /// The harness compacted then, and nothing was given back yet.
+    pub pending_since: Option<crate::ids::Timestamp>,
+    /// The latest receipt.
+    pub last: Option<crate::model::Restoration>,
 }
 
 /// One original.
@@ -576,6 +594,30 @@ impl Core {
             .map(|o| o.conversation.clone())
     }
 
+    /// What each conversation loses when its harness compacts, and what it
+    /// was given back: no model is asked.
+    #[must_use]
+    pub fn compactions(&self) -> Vec<CompactionView> {
+        let sessions = self.state.conversations.values().filter_map(|c| {
+            let sid = c.session.as_ref()?;
+            Some((c, sid, self.state.sessions.get(sid)?))
+        });
+        sessions
+            .map(|(c, sid, s)| {
+                let descriptor = self.links.get(sid).and_then(|l| l.descriptor.as_ref());
+                CompactionView {
+                    conversation: c.id.clone(),
+                    reported: descriptor.map(|d| d.capabilities.compaction.is_some()),
+                    at_once: descriptor
+                        .and_then(|d| d.capabilities.compaction)
+                        .is_some_and(|c| c.at_once),
+                    pending_since: s.compacted,
+                    last: s.restorations.last().cloned(),
+                }
+            })
+            .collect()
+    }
+
     /// The observation view of the whole state.
     pub fn observe(&self) -> Observation {
         self.observe_calls.set(self.observe_calls.get() + 1);
@@ -607,6 +649,7 @@ impl Core {
                     workspace: c.workspace.clone(),
                     relocating_to: session.and_then(|s| s.relocating_to.clone()),
                     compacted: session.and_then(|s| s.compacted),
+                    restorations: session.map_or_else(Vec::new, |s| s.restorations.clone()),
                     native_session: session.and_then(|s| s.native_session.clone()),
                     identity: session.and_then(|s| s.identity.clone()),
                     external_writes: session.is_some_and(|s| s.external_writes),

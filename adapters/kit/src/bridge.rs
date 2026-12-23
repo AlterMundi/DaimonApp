@@ -124,8 +124,19 @@ pub fn tool_answer(refuse: Option<&str>) -> Value {
 /// the subagent is given beside its brief, or nothing.
 #[must_use]
 pub fn subagent_answer(context: Option<&str>) -> Value {
+    context_answer("SubagentStart", context)
+}
+
+/// The answer of the `SessionStart` hook that runs after a compaction, the
+/// same for both: what the model reads before it goes on, or nothing.
+#[must_use]
+pub fn restore_answer(context: Option<&str>) -> Value {
+    context_answer("SessionStart", context)
+}
+
+fn context_answer(event: &str, context: Option<&str>) -> Value {
     context.map_or(json!({}), |text| {
-        json!({ "hookSpecificOutput": { "hookEventName": "SubagentStart",
+        json!({ "hookSpecificOutput": { "hookEventName": event,
             "additionalContext": text } })
     })
 }

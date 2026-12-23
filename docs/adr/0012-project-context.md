@@ -41,6 +41,11 @@ changed, and nothing in it said so (#1914, part of #1784).
    fetched goes to a repository of the entry's own.
 9. **The context grants nothing.** It is attributed, comes after the identity
    and the doctrine, and changes no permission, destination or policy.
+10. **Every compaction gives the direction back, before the model goes on**
+    where the harness can wait, and else with the next prompt: the goal, the
+    owner's role and resume files, and the project at its revision of then, as
+    pointers and digests with text only where it is short. Each time leaves a
+    receipt.
 
 ## Rejected
 

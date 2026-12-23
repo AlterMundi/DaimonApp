@@ -157,6 +157,9 @@ pub struct CoreConfig {
     /// Where projects and their guides are read (#1914). None: no project
     /// can be named here.
     pub projects: Option<std::sync::Arc<dyn crate::project::Projects>>,
+    /// The owner's files that direct this conversation, given back after a
+    /// compaction.
+    pub direction: Option<std::sync::Arc<dyn crate::direction::Direction>>,
 }
 
 impl Default for CoreConfig {
@@ -190,6 +193,7 @@ impl Default for CoreConfig {
             wait_background_max_ms: 2 * 60 * 60 * 1000,
             ingress_gate: false,
             projects: None,
+            direction: None,
         }
     }
 }
@@ -412,9 +416,12 @@ pub(crate) struct Link {
     pub background: Option<Vec<String>>,
     /// The harness's id of each of them, where it gives them.
     pub task_ids: Vec<String>,
-    /// The prepared turn that carries a continuity block, and the compaction
-    /// it repairs (1.13): given once that turn is committed.
-    pub reseed: Option<(TurnId, Timestamp)>,
+    /// The prepared turn that carries a continuity block, and its receipt
+    /// (1.13): given once that turn is committed.
+    pub reseed: Option<(TurnId, crate::model::Restoration)>,
+    /// The request whose answer the harness is taking, and its receipt
+    /// (1.16).
+    pub restoring: Option<(crate::ids::RequestId, crate::model::Restoration)>,
 }
 
 impl Link {

@@ -269,6 +269,8 @@ impl Core {
                 told,
             } => self.on_background(sid, tasks, &ids, &ended, &told),
             AdapterEvent::Compacted { .. } => self.on_compacted(sid),
+            AdapterEvent::RestoreRequest { request } => self.on_restore_request(sid, request),
+            AdapterEvent::Restored { request, bytes } => self.on_restored(sid, &request, bytes),
         }
     }
 

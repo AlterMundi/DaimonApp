@@ -8,12 +8,23 @@
 //! the human (their words and the answers delivered to them, verbatim and
 //! trimmed), their requests with no delivered answer, and the decisions they
 //! stated. The old engine's historySeed is the precedent, with its bound.
+//!
+//! Before the record goes what directs the work, read now: the goal, the
+//! owner's role file and the files the work resumes from
+//! ([`crate::direction`]); a file is a path and its digest, and its text only
+//! where it is short. The project goes beside the block, as with any turn.
+//! There are two ways to give it, and each leaves a [`Restoration`]: at once,
+//! where the harness waits for it before its model goes on (1.16), and else
+//! with the next prompt.
 
 use std::fmt::Write as _;
 
-use crate::ids::{ConversationId, DeliveryId, SessionId, Timestamp, TurnId};
+use crate::contract::{ProjectContext, Request};
+use crate::ids::{ConversationId, DeliveryId, RequestId, SessionId, Timestamp, TurnId};
+use crate::margin;
 use crate::model::{
-    Author, DeliveryKind, DeliveryState, ObligationState, Original, Phase, ResolveAction,
+    Author, DeliveryKind, DeliveryState, GoalStatus, ObligationState, Original, Phase, ProjectMark,
+    ResolveAction, Restoration, RestoreRoute, RestoredFile,
 };
 
 use super::Core;
@@ -32,6 +43,12 @@ const OPEN: usize = 6;
 const OPEN_CHARS: usize = 400;
 const DECISIONS: usize = 8;
 const DECISION_CHARS: usize = 300;
+/// Characters kept of the goal; `goal_get` has the rest.
+const GOAL_CHARS: usize = 3_000;
+/// Characters kept of a request the turn works on.
+const REQUEST_CHARS: usize = 600;
+/// Receipts a session keeps, the latest ones.
+const RESTORATIONS: usize = 12;
 
 /// What begins the block: why it is there, and what it is worth.
 pub const HEAD: &str = "Your harness compacted this conversation's context: earlier messages are now its own summary, which can lose what the human said and what you answered. Below is the Gateway's record, verbatim and trimmed. Where the summary and this record differ, the record is right. Do not ask again for what the human already decided, and treat their requests as theirs.";
@@ -78,12 +95,13 @@ struct Exchange<'a> {
 }
 
 impl Core {
-    /// The continuity block for the next prompt of a session whose harness
-    /// compacted, or `None` when the record has nothing of a human here.
-    pub(crate) fn continuity_block(
+    /// The continuity block of a session whose harness compacted: what
+    /// directs it, and the record of its human. `None` when there is neither.
+    fn continuity_block(
         &self,
         conv: &ConversationId,
         compacted: Timestamp,
+        direction: &str,
     ) -> Option<String> {
         let mut humans: Vec<&Original> = self
             .state
@@ -108,7 +126,7 @@ impl Core {
             })
             .collect();
         humans.sort_by(|a, b| (a.receipts.reception, &a.id).cmp(&(b.receipts.reception, &b.id)));
-        if humans.is_empty() {
+        if humans.is_empty() && direction.is_empty() {
             return None;
         }
         let window = &humans[humans.len().saturating_sub(WINDOW)..];
@@ -149,6 +167,7 @@ impl Core {
         loop {
             let text = render(
                 compacted,
+                direction,
                 &exchanges[exchanges.len() - keep..],
                 &open,
                 &decisions,
@@ -283,26 +302,165 @@ impl Core {
         self.projects_compacted(sid);
     }
 
-    /// The continuity block a session's next prompt carries, if it compacted.
-    /// A record with nothing of a human here has nothing to give: the mark is
-    /// cleared.
-    pub(crate) fn continuity_due(&mut self, sid: &SessionId) -> Option<(Timestamp, String)> {
-        let s = self.state.sessions.get(sid)?;
-        let at = s.compacted?;
-        let block = self.continuity_block(&s.conversation, at);
-        if block.is_none() {
-            self.continuity_given(sid, at);
+    /// What directs the work, as it is now, and its receipt. `goal`: the
+    /// prompt does not carry the goal itself. `live`: the turn that goes on,
+    /// whose requests its prompt no longer says.
+    fn direction(
+        &self,
+        conv: &ConversationId,
+        goal: bool,
+        live: Option<&[&Original]>,
+        given: &mut Restoration,
+    ) -> String {
+        let mut out = String::new();
+        let standing = |s: &GoalStatus| matches!(s, GoalStatus::Active | GoalStatus::Paused);
+        if let Some(g) = self.state.goals.get(conv).filter(|g| standing(&g.status)) {
+            given.goal = Some(g.revision);
+            if goal {
+                let paused = if g.status == GoalStatus::Paused {
+                    ", paused"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "- Goal at revision {}{paused} (goal_get reads it whole): {}",
+                    g.revision,
+                    margin::indented(&trim(&g.objective, GOAL_CHARS), "    ")
+                );
+            }
         }
-        Some((at, block?))
+        let requests = live.into_iter().flatten().filter(|o| !o.author.is_human());
+        for o in requests.take(OPEN) {
+            let by = match (&o.author, &o.consultation) {
+                (Author::Session { request, .. }, _) => format!("request {request}"),
+                (_, Some(c)) => format!("commission {c}"),
+                _ => "a message of the Gateway".into(),
+            };
+            let _ = writeln!(
+                out,
+                "- This turn works on {by}: {}",
+                margin::indented(&trim(&o.text, REQUEST_CHARS), "    ")
+            );
+        }
+        let workspace = self.state.conversations.get(conv).map(|c| &c.workspace);
+        let (files, read, gaps) = self.direction_files(workspace.map(String::as_str));
+        (given.files, given.gaps) = (read, gaps);
+        out.push_str(&files);
+        if out.is_empty() {
+            return out;
+        }
+        format!("\nWhat directs this work, read now:\n{out}")
     }
 
-    /// The block reached the harness: the mark is cleared, unless the
-    /// harness compacted again since.
-    pub(crate) fn continuity_given(&mut self, sid: &SessionId, at: Timestamp) {
+    /// The owner's files that direct a conversation in this workspace, in
+    /// words, with what a receipt keeps of them.
+    pub(crate) fn direction_files(
+        &self,
+        workspace: Option<&str>,
+    ) -> (String, Vec<RestoredFile>, Vec<String>) {
+        let (mut out, mut read, mut gaps) = (String::new(), Vec::new(), Vec::new());
+        let files = self.config.direction.as_ref().zip(workspace);
+        for f in files.map_or_else(Vec::new, |(d, w)| d.now(w)) {
+            let path = margin::name(&f.path);
+            let what = if f.role {
+                "Your role here"
+            } else {
+                "Resume from"
+            };
+            if let Some(why) = f.gap {
+                let gap = format!("{path} could not be read: {}", margin::name(&why));
+                let _ = writeln!(out, "- {what}: GAP, {gap}. Say so if you need it.");
+                gaps.push(gap);
+            } else {
+                let digest = f.sha256.as_deref().unwrap_or("not digested");
+                let _ = write!(out, "- {what}: {path} ({} bytes, {digest})", f.bytes);
+                match &f.text {
+                    Some(t) => {
+                        let _ = writeln!(out, ":\n    {}", margin::indented(t.trim(), "    "));
+                    }
+                    None => out.push_str(". Read it before you go on.\n"),
+                }
+            }
+            read.push(RestoredFile {
+                path,
+                sha256: f.sha256,
+            });
+        }
+        (out, read, gaps)
+    }
+
+    /// What a session whose harness compacted is given back, and its receipt.
+    /// `None`: it is owed nothing.
+    fn owed_after_compaction(
+        &self,
+        sid: &SessionId,
+        route: RestoreRoute,
+        project: Option<&ProjectContext>,
+        goal: bool,
+    ) -> Option<(Restoration, Option<String>)> {
+        let s = self.state.sessions.get(sid)?;
+        let compacted = s.compacted?;
+        let mut given = Restoration {
+            compacted,
+            at: self.now,
+            route,
+            goal: None,
+            project: project.map(|p| ProjectMark {
+                id: p.id.clone(),
+                revision: p.revision.clone(),
+            }),
+            files: Vec::new(),
+            gaps: Vec::new(),
+            bytes: 0,
+        };
+        let live = self
+            .live_turn(sid)
+            .filter(|_| route == RestoreRoute::AtOnce);
+        let asks: Option<Vec<&Original>> = live.map(|t| {
+            t.originals
+                .iter()
+                .filter_map(|o| self.state.originals.get(o))
+                .collect()
+        });
+        let direction = self.direction(&s.conversation, goal, asks.as_deref(), &mut given);
+        let block = self.continuity_block(&s.conversation, compacted, &direction);
+        let project = project.map_or(0, |p| {
+            p.status.len() + p.guide.as_ref().map_or(0, String::len)
+        });
+        given.bytes = (block.as_ref().map_or(0, String::len) + project) as u64;
+        Some((given, block))
+    }
+
+    /// The continuity block this turn's prompt carries, if the session's
+    /// harness compacted.
+    pub(crate) fn continuity_with(
+        &mut self,
+        sid: &SessionId,
+        turn: &TurnId,
+        project: Option<&ProjectContext>,
+        goal: bool,
+    ) -> Option<String> {
+        let (given, block) =
+            self.owed_after_compaction(sid, RestoreRoute::NextPrompt, project, goal)?;
+        self.links.entry(sid.clone()).or_default().reseed = Some((turn.clone(), given));
+        if block.is_none() && project.is_none() {
+            // There is nothing to give, whatever becomes of the turn.
+            self.continuity_prepared(sid, turn);
+        }
+        block
+    }
+
+    /// It reached the harness: the mark is cleared, unless the harness
+    /// compacted again since, and the receipt is kept.
+    fn continuity_given(&mut self, sid: &SessionId, given: Restoration) {
         if let Some(mut s) = self.state.sessions.get(sid).cloned()
-            && s.compacted == Some(at)
+            && s.compacted == Some(given.compacted)
         {
             s.compacted = None;
+            s.restorations.push(given);
+            let over = s.restorations.len().saturating_sub(RESTORATIONS);
+            s.restorations.drain(..over);
             self.put_session(s);
         }
     }
@@ -314,8 +472,48 @@ impl Core {
             .get(sid)
             .and_then(|l| l.reseed.clone())
             .filter(|(t, _)| t == turn);
-        if let Some((_, at)) = given {
-            self.continuity_given(sid, at);
+        if let Some((_, given)) = given {
+            self.continuity_given(sid, given);
+        }
+    }
+
+    /// The answer to a harness that compacted and waits: what it lost, with
+    /// the project of its work as it was looked at just now.
+    pub(crate) fn restore(
+        &mut self,
+        sid: &SessionId,
+        request: RequestId,
+        project: Option<Box<ProjectContext>>,
+    ) {
+        let owed = self.owed_after_compaction(sid, RestoreRoute::AtOnce, project.as_deref(), true);
+        // Its prompt carried it already, or nothing is known to be lost.
+        let (continuity, project) = match owed {
+            Some((given, block)) => {
+                self.links.entry(sid.clone()).or_default().restoring =
+                    Some((request.clone(), given));
+                (block, project)
+            }
+            None => (None, None),
+        };
+        self.send(
+            sid,
+            Request::Restore {
+                request,
+                continuity,
+                project,
+            },
+        );
+    }
+
+    /// The harness took that answer.
+    pub(crate) fn on_restored(&mut self, sid: &SessionId, request: &RequestId, bytes: u64) {
+        let taken = self
+            .links
+            .get_mut(sid)
+            .and_then(|l| l.restoring.take_if(|(r, _)| r == request));
+        if let Some((_, given)) = taken {
+            let at = self.now;
+            self.continuity_given(sid, Restoration { at, bytes, ..given });
         }
     }
 
@@ -328,11 +526,13 @@ impl Core {
             .links
             .get_mut(sid)
             .and_then(|l| l.reseed.take_if(|(t, _)| t == turn));
-        if let (Some((_, at)), true) = (carried, refused)
+        if let (Some((_, given)), true) = (carried, refused)
             && let Some(mut s) = self.state.sessions.get(sid).cloned()
-            && s.compacted.is_none()
         {
-            s.compacted = Some(at);
+            s.restorations.retain(|r| r != &given);
+            if s.compacted.is_none() {
+                s.compacted = Some(given.compacted);
+            }
             self.put_session(s);
         }
     }
@@ -340,11 +540,13 @@ impl Core {
 
 fn render(
     compacted: Timestamp,
+    direction: &str,
     exchanges: &[Exchange<'_>],
     open: &[String],
     decisions: &[String],
 ) -> String {
     let mut s = format!("{HEAD}\nCompacted at {}.\n", when(compacted));
+    s.push_str(direction);
     if !exchanges.is_empty() {
         s.push_str("\nLast exchanges with the human, oldest first:\n");
         for x in exchanges {

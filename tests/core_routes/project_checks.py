@@ -88,24 +88,25 @@ class Project:
         return self.git('rev-parse', 'HEAD')
 
 
-def served_by(route, project, listed=True):
+def served_by(route, project, listed=True, direction=None):
     """A production entry with a route's real adapter over its fixture."""
     harness = {} if route == 'reference' else {
         'harness': route, 'adapter': routes.entry_adapter(BIN.resolve(), route)}
     return type('Served', (Node,), {
         **harness,
-        'more': {'projects_registry': str(project.list)} if listed else {}})
+        'more': {**({'projects_registry': str(project.list)} if listed else {}),
+                 **({'direction': direction} if direction else {})}})
 
 
 @contextlib.contextmanager
-def entries(*served, listed=True):
+def entries(*served, listed=True, direction=None):
     """The project, and an entry per (name, route)."""
     tmp = tempfile.TemporaryDirectory(prefix='core-project-')
     root, bot, nodes = pathlib.Path(tmp.name), FakeBot(), []
     try:
         project = Project(root / 'project')
         for n, (name, route) in enumerate(served):
-            nodes.append(served_by(route, project, listed)(root / name.lower(), bot, root / 'flag.sqlite', 8 + n, name))
+            nodes.append(served_by(route, project, listed, direction)(root / name.lower(), bot, root / 'flag.sqlite', 8 + n, name))
         yield project, *nodes
     finally:
         for n in nodes:
@@ -267,6 +268,51 @@ def compacted():
         assert len([p for p in prompts(beta) if CRITERION in p]) == 2, prompts(beta)
 
 
+def restored(node):
+    """What the hooks after a compaction gave its native sessions."""
+    return ['\n'.join(r['parts']) for rec in records(node) for r in rec.get('restored', [])]
+
+
+def back_at_once(route):
+    with tempfile.TemporaryDirectory(prefix='core-direction-') as tmp:
+        role, plan = pathlib.Path(tmp, 'ROLE.md'), pathlib.Path(tmp, 'PLAN.md')
+        role.write_text('Integrate, first version.')
+        files = {'role': str(role), 'resume': [str(plan), str(plan) + '.gone']}
+        with entries(('Alpha', route), ('Beta', route), direction=files) as (project, alpha, beta):
+            works_for(alpha)
+            alpha.say('Set it [fixture:reply=started]')
+            wait('the first answer', lambda: any('started' in t for t in given(alpha)), 40)
+            role.write_text('Integrate, second version.')
+            plan.write_text('Step two')
+            project.write({'NORTE.md': '# Map\n\nAnother way.\n'})
+            wait('its rest', lambda: not running(alpha))
+            alpha.say('Go on [fixture:compact=ask,reply=went on]')
+            wait('the second answer', lambda: any('went on' in t for t in given(alpha)), 40)
+            [text] = restored(alpha)
+            for says in ('Integrate, second version.', str(plan), 'sha256:', '.gone could not be read', 'Set it',
+                         f'Guide at revision {project.head()}', 'current context]'):
+                assert says in text, (says, text)
+            assert 'first version' not in text, text
+            [c] = alpha.observe()['conversations']
+            [receipt] = c['restorations']
+            assert c['compacted'] is None and receipt['route'] == 'at_once', c
+            assert receipt['project'] == {'id': 'alpha-net', 'revision': project.head()}, receipt
+            assert len(receipt['files']) == 3 and len(receipt['gaps']) == 1, receipt
+            print(f'    {route}: {receipt["bytes"]} bytes given back', flush=True)
+            # A subagent of a turn that has a project.
+            wait('its rest', lambda: not running(alpha))
+            alpha.say('Split [fixture:compact=sub,reply=split]')
+            wait('the last answer', lambda: any('split' in t for t in given(alpha)), 40)
+            text = restored(alpha)[-1]
+            assert project.head() in text and 'current context]' in text and 'Gateway record' not in text, text
+            # A programmer: the request it works on and its project.
+            wait('its rest', lambda: not running(alpha))
+            alpha.say('Ask [fixture:consult=Beta,about=alpha-net,consulted_do=compact=ask+reply=built]')
+            wait('the answer at Alpha', lambda: answers(alpha, 'Beta') or answers(alpha, beta.key), 40)
+            [text] = restored(beta)
+            assert 'This turn works on' in text and f'Guide at revision {project.head()}' in text, text
+
+
 def cut():
     with entries(('Alpha', 'codex'), ('Beta', 'reference')) as (project, alpha, beta):
         alpha.say('Ask [fixture:consult=Beta,about=alpha-net,consulted_do=report=done:judged+hold]')
@@ -322,4 +368,6 @@ if __name__ == '__main__':
          ('P6 a compaction in the middle of a request is told and the guide given again', compacted),
          ('P7 without a list of projects the first line is text', no_list),
          ('P8 a report of a turn that was stopped keeps its revision', cut),
-         ('P9 a hostile repository begins no line of ours', hostile)])
+         ('P9 a hostile repository begins no line of ours', hostile),
+         ('P10 a compaction gives the direction of now back before the model goes on',
+          lambda: [back_at_once(r) for r in ('claude-agent-sdk', 'codex')])])

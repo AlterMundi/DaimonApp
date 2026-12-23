@@ -279,6 +279,9 @@ K96 A compaction of the harness's own context is told to the core with its
     turn, and the continuity block the core gives with the next prompt reaches
     the harness first, framed as the Gateway's record; a prompt without one has
     none (#1802).
+K100 A harness that waits after a compaction is given the core's answer whole
+    before its model goes on, in as many parts as it takes, tells one compaction
+    and says how much it took; with no answer it goes on (#1914).
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -3865,6 +3868,40 @@ def k96(route):
         assert 'Gateway record' not in next(t for t in history(a) if 'Plain' in t)
 
 
+def k100(route):
+    lost = '\n'.join(f'- human:1 wrote: line {n} of what was lost' for n in range(330))
+    project = {'id': 'alpha', 'revision': 'r2', 'status': 'Guide at revision r2, which its origin has now.',
+               'brief': 'The criteria. ' * 600}
+    for how in ('ask', 'step'):
+        with Agy((), route) as a:
+            a.open()
+            for m in turn('t1', f'Long work [fixture:compact={how}]'):
+                a.w.send(m)
+            asked = a.w.wait('restore_request', 10, a.seen)
+            assert asked, 'the harness did not ask for what it lost'
+            a.w.send({'op': 'restore', 'request': asked['request'], 'continuity': lost, 'project': project})
+            assert answer(a.outcome('t1'))
+            told = [e for e in a.seen if e['event'] == 'compacted']
+            assert len(told) == 1 and told[0].get('turn') == 't1', f'one compaction, told as {told}'
+            [taken] = [e for e in a.seen if e['event'] == 'restored']
+            [given] = [r['parts'] for r in json.loads(next(a.state.glob('native-*.json')).read_text())['restored']]
+            text = '\n'.join(given)
+            assert all(f'line {n} of' in text for n in range(330)) and 'The criteria.' in text, len(text)
+            assert text.index('line 329') < text.index('[Project alpha') and 'revision r2' in text, text[-600:]
+            assert taken['request'] == asked['request'] and taken['bytes'] > 20_000, taken
+            if route == 'codex':
+                assert len(given) == 1
+            else:
+                assert len(given) == 3 and all(len(p.encode()) < 9_800 and f'part {n} of 3' in p for n, p in enumerate(given, 1))
+            a.run('t2', 'Plain')
+    with Agy(['--option', 'restore-wait-ms=700'], route) as a:
+        a.open()
+        a.run('t1', 'Long work [fixture:compact=ask]')  # nobody answers
+        assert not [e for e in a.seen if e['event'] == 'restored']
+        [r] = json.loads(next(a.state.glob('native-*.json')).read_text())['restored']
+        assert r['parts'] == [], r
+
+
 def k97(route):
     objective = 'Ship one release for all topics, with the planner and executor the human chose'
     with Agy((), route) as a:
@@ -4608,6 +4645,8 @@ def main():
                      ('K94 a harness that opens no file gets a long request whole', k94_inline),
                      *((f'K96 {r}: a compaction is told, and the record comes first in the next prompt',
                         lambda r=r: k96(r)) for r in ('codex', 'claude-sdk')),
+                     *((f'K100 {r}: a harness that waits after a compaction is given what it lost, or let go',
+                        lambda r=r: k100(r)) for r in ('codex', 'claude-sdk')),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),
