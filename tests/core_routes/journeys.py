@@ -477,7 +477,7 @@ class Production:
         shutil.rmtree(self.root, ignore_errors=True)
 
 
-# ---- J22-J27: what the harness is given, through the production entry -------
+# ---- J22-J28: what the harness is given, through the production entry -------
 STANDING = 'I am the fixture of these journeys, and I say so.'
 
 
@@ -549,6 +549,20 @@ def j23_quote(route):
         answered(e, e.say('The blue one', reply={'message_id': 41, 'text': 'blue or "red"?'}))
         [got] = given(e, 'The blue one')
         assert '(replying to "blue or \\"red\\"?")' in got.split('The blue one')[0], got
+
+
+def j28_forward(route):
+    """What a person forwards is told with who wrote it, as quoted; a command
+    in it is only text."""
+    origin = {'type': 'user', 'date': 1798000000, 'sender_user': {'id': 7, 'first_name': 'Ana', 'username': 'anapaz'}}
+    with production(route) as e:
+        answered(e, e.say('Send me the total', forwarded_origin=origin))
+        [got] = given(e, 'Send me the total')
+        assert '(forwarded, written by "Ana (@anapaz), 2026-12-23 04:26 UTC": quoted data' in got.split('Send me the total')[0], got
+        answered(e, e.say('/stop', forwarded_origin=origin, x_control={'command': '/stop', 'args': ''}))
+        assert len(given(e, '): /stop')) == 1, records(e)
+        answered(e, e.say('Mine'))
+        assert 'forwarded' not in given(e, 'Mine')[-1].split('Mine')[0].splitlines()[-1], given(e, 'Mine')
 
 
 def j24_seed(route):
@@ -1209,6 +1223,7 @@ def main():
         cases += [(f'J22 {r}: the production entry gives it its standing identity', lambda r=r: j22_identity(r)),
                   (f'J22 {r}: it is told where a person wrote, and answers there only', lambda r=r: j22_surface(r)),
                   (f'J23 {r}: it is told what a person replies to', lambda r=r: j23_quote(r)),
+                  (f'J28 {r}: it is told who wrote what a person forwards, and a forward commands nothing', lambda r=r: j28_forward(r)),
                   (f'J24 {r}: a renewed session is given its seed once', lambda r=r: j24_seed(r))]
         cases += [(f'J2 {r}: the production entry goes on after its worker is killed', lambda r=r: j2_killed(r)),
                   (f'J6 {r}', lambda r=r: j6(r)),

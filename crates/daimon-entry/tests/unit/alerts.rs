@@ -1056,6 +1056,8 @@ fn the_person_is_told_once_of_a_missing_server_and_once_that_it_is_back() {
         json!({ "servers": of.iter().map(one).collect::<Vec<_>>() })
     };
     assert_eq!(servers(&Value::Null, None), None);
+    let own = json!({ "servers": [], "core": [{ "name": "daimon", "connected": false }] });
+    assert_eq!(servers(&own, None).unwrap_or_default().0, "daimon");
     assert_eq!(servers(&report(&[("a", None)]), Some("a")), None);
     let down = report(&[("a", Some(false)), ("b", Some(true))]);
     let (told, text) = servers(&down, None).unwrap_or_default();

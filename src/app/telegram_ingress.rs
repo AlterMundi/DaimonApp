@@ -183,13 +183,24 @@ pub(super) fn release_rollout_held_topics(app: &App) -> Result<()> {
 /// callbacks and album members are never held.
 fn rollout_holdable(update: &Update) -> bool {
     update.message.as_ref().is_some_and(|message| {
-        message.media_group_id.is_none()
-            && message.from.as_ref().is_some_and(|from| !from.is_bot)
-            && message
-                .text
-                .as_deref()
-                .is_none_or(|text| !text.trim_start().starts_with('/'))
-    })
+        message.media_group_id.is_none() && message.from.as_ref().is_some_and(|from| !from.is_bot)
+    }) && typed_text(update).is_none_or(|text| !text.trim_start().starts_with('/'))
+}
+
+/// The text a command or a Stop is read from. What a person forwards is
+/// quoted: it commands nothing, whatever it says (#1930).
+fn typed_text(update: &Update) -> Option<&str> {
+    if update.forwarded_origin.is_some() {
+        return None;
+    }
+    update.message.as_ref()?.text.as_deref()
+}
+
+/// A person's `/stop` or `/interrupt`, which passes what waits.
+pub(super) fn stops(app: &App, update: &Update) -> bool {
+    typed_text(update)
+        .and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()))
+        .is_some_and(|(command, _)| matches!(command.as_str(), "/stop" | "/interrupt"))
 }
 
 async fn dispatch_work(app: &App, key: SessionKey, work: Dispatch) -> Result<()> {
@@ -209,12 +220,7 @@ async fn dispatch_work(app: &App, key: SessionKey, work: Dispatch) -> Result<()>
             {
                 return Ok(());
             }
-            let stop = update
-                .message
-                .as_ref()
-                .and_then(|message| message.text.as_deref())
-                .and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()))
-                .is_some_and(|(command, _)| matches!(command.as_str(), "/stop" | "/interrupt"));
+            let stop = stops(app, &update);
             if app.shared.store.begin_creation_aware_update(&update)? {
                 return Ok(());
             }
@@ -599,10 +605,7 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
         chat_id: message.chat.id,
         thread_id: message.message_thread_id.unwrap_or(0),
     };
-    let text = update
-        .message
-        .as_ref()
-        .and_then(|message| message.text.as_deref());
+    let text = typed_text(update);
     let command =
         text.and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()));
     // A typed stop order inside an ordinary message is a stop too.

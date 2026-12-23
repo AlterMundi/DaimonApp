@@ -69,6 +69,30 @@ fn m1() -> Value {
     b
 }
 
+/// A message that waited, forwarded, keeps who wrote it across the move.
+#[test]
+fn a_forward_keeps_its_origin_across_the_move() {
+    let mut b = m1();
+    let updates = &mut b["tables"]["incoming_updates"];
+    updates["columns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("forwarded_origin_json"));
+    let origin = json!({"type": "hidden_user", "sender_user_name": "Ana"}).to_string();
+    for (row, value) in updates["rows"].as_array_mut().unwrap().iter_mut().zip([
+        Value::Null,
+        json!(origin),
+        Value::Null,
+    ]) {
+        row.as_array_mut().unwrap().push(value);
+    }
+    stamp(&mut b);
+    let got = old_to_core(&b, &target()).unwrap();
+    let originals = &got.docs["original"];
+    assert_eq!(originals["o-tg2"]["envelope"]["forwarded"], "Ana");
+    assert!(originals["o-tg1"]["envelope"]["forwarded"].is_null());
+}
+
 fn target() -> Target {
     Target {
         conversation: "100:7".into(),

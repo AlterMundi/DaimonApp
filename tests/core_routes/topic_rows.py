@@ -306,6 +306,30 @@ def server_down(route):
             assert (len(x.texts('which did not connect')), len(x.texts('Connected again'))) == (1, 1), 'told again'
 
 
+def server_slow():
+    """One that needs more than a new Claude gets: the turns go without it and
+    the process that is connecting it is never replaced."""
+    core = {'automatic_limit': 99, 'human_goal_limit': 99, 'wait_backoff_ms': 0}
+    slow = {'name': 'notes', **SERVER, 'args': [MCP_SERVER, '--slow', '26']}
+    with topic('claude-agent-sdk', lambda root: {'mcp_servers': listed(root, [slow])}, core=core, alerts=alerts_config()) as x:
+        x.flag('assign', f'{CHAT}:7', 'old')
+        line, pids = 'are not connected now: notes.', set()
+
+        def went_on():
+            got = [line in t for t in history(x) if 'Continue working on the goal' in t]
+            if got:
+                pids.add((x.root / 'entry' / 'adapter' / 'claude.pid').read_text())
+            return got
+        goal = 'Polish it [fixture:slow=700]'
+        x.say(f'/goal {goal}', control={'command': '/goal', 'args': goal})
+        wait('continuations with it', lambda: went_on().count(False) > 2, 60)
+        got = went_on()
+        assert got[0] and got == sorted(got, reverse=True), got
+        assert len(pids) == 1, f'the process was replaced: {pids}'
+        wait('the person knows both', lambda: x.texts('Connected again: notes.'), 30)
+        assert (len(x.texts('did not connect: notes.')), len(x.texts('Connected again'))) == (1, 1)
+
+
 def stopped_by_quota():
     with topic('claude-agent-sdk') as x:
         x.say('Work one')
@@ -481,6 +505,7 @@ if __name__ == '__main__':
          ('H Codex: a topic gets its own Home grant, another gets none', home_grants),
          ("P Claude: the pool's seat is the only way to pay, across a restart", seat),
          ('T Claude: a server that does not connect is told to the model each turn and once to the person', lambda: server_down('claude-agent-sdk')),
+         ('T Claude: a server slower than a new Claude waits is had by the same process', server_slow),
          ('Q Claude: the subagents a quota cut stopped are named in the next prompt', stopped_by_quota),
          ('V Claude: another version than the qualified one is one alert, and shows in /status and health', another_version),
          ('S Claude: /status tells the context used, the models and the commands', offered),

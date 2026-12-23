@@ -784,11 +784,12 @@ const TOLD_SERVERS: &str = "mcp_servers";
 
 /// The person's notice of the MCP servers that is due, with the state it
 /// leaves told: the ones the harness's `report` says are not connected, new
-/// since the last notice, and the ones they were told of that are connected
+/// since the last notice, the core's own too, and the ones they were told of that are connected
 /// again. A harness that does not say (no `connected`) tells nothing.
 pub(crate) fn servers(report: &Value, told: Option<&str>) -> Option<(String, String)> {
     let named = |has: bool| {
-        let all = report["servers"].as_array().into_iter().flatten();
+        let of = |key: &str| report[key].as_array().into_iter().flatten();
+        let all = of("servers").chain(of("core"));
         all.filter(move |s| s["connected"] == has)
             .filter_map(|s| s["name"].as_str())
             .collect::<Vec<_>>()

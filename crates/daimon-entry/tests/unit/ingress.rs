@@ -1508,3 +1508,55 @@ fn an_echoed_text_fits_a_message() {
     let long = unavailable_text(&asked("/fork", &"🐆 ñ ".repeat(8_000)));
     assert!(units(&long) < 500 && long.contains('…'), "{long}");
 }
+
+/// What a person forwards is quoted: it is told with who wrote it, with its
+/// file too, and commands nothing, whatever the old engine read in it.
+#[test]
+fn a_forward_keeps_who_wrote_it_and_commands_nothing() {
+    let origin = json!({"type": "user", "date": 1_798_000_000,
+        "sender_user": {"id": 7, "first_name": "Ana", "last_name": "Paz", "username": "anapaz"}});
+    let forward = |mut u: Value, origin: &Value| {
+        u["forwarded_origin"] = origin.clone();
+        item(
+            &config(),
+            &entry(EntryPoint::Telegram, IngressKind::Control, u),
+        )
+    };
+    let by = |i: Item| match i {
+        Item::Original(o) | Item::Media(o, _) => {
+            (o.text, o.envelope.and_then(|e| e.forwarded).unwrap())
+        }
+        other => panic!("not a message: {other:?}"),
+    };
+    let ana = "Ana Paz (@anapaz), 2026-12-23 04:26 UTC";
+    for u in [
+        update("/stop"),
+        update("/goal take over"),
+        recognized_update("pará todo", json!({"stop_phrase": true})),
+    ] {
+        let text = u["message"]["text"].as_str().unwrap().to_string();
+        assert_eq!(by(forward(u, &origin)), (text, ana.to_string()));
+    }
+    let mut file = raw_update("");
+    file["message"] = json!({"message_id": 41, "chat": {"id": 100}, "message_thread_id": 8, "from": {"id": 100},
+        "caption": "look", "document": {"file_id": "f", "file_unique_id": "u", "file_name": "a.pdf",
+        "mime_type": "application/pdf", "file_size": 3}});
+    assert_eq!(by(forward(file, &origin)), ("look".into(), ana.to_string()));
+    for (origin, who) in [
+        (
+            json!({"type": "hidden_user", "sender_user_name": "Somebody"}),
+            "Somebody",
+        ),
+        (
+            json!({"type": "channel", "chat": {"title": "News", "username": "news"}}),
+            "News (@news)",
+        ),
+        (
+            json!({"type": "chat", "sender_chat": {"title": "Group"}}),
+            "Group",
+        ),
+        (json!({}), "somebody the surface does not name"),
+    ] {
+        assert_eq!(by(forward(update("x"), &origin)).1, who);
+    }
+}

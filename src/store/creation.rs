@@ -104,7 +104,9 @@ pub(super) fn creation_scope_for_update(
                 OR json_extract(doc,'$.context.empty_profile') IS NOT NULL)",
         params![topic, message.chat.id], |r| r.get(0),
     ).optional()?;
+    // What a person forwards is quoted: it is no Stop (#1930).
     let control = id.is_some()
+        && update.forwarded_origin.is_none()
         && message
             .text
             .as_deref()
