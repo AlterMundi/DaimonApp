@@ -815,7 +815,7 @@ pub(super) fn notice_context_unavailable(
     );
 }
 
-fn human_spanish(shared: &AppShared) -> bool {
+pub(super) fn human_spanish(shared: &AppShared) -> bool {
     matches!(
         shared.config.telegram.human_request_language,
         crate::config::HumanRequestLanguage::Es

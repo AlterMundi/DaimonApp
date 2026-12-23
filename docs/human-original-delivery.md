@@ -55,9 +55,13 @@ configuration again after Gateway committed the original. When it ends there
 (`console_draft_not_submitted`), it proves that it wrote nothing: the original
 becomes `retained_unsent` like one refused before the commit, and the same loop
 redelivers it in the same session. With any sign of exposure (a native
-acceptance or receipt, a correction taken along, a quota refusal) it is not.
+acceptance or receipt, a correction taken along, a quota refusal) it is not,
+and the notice says that it may have arrived and is not resent. The human is
+asked to send it again only when no resident attempt could have written it and
+nothing speaks of exposure.
 After six such refusals in a row, with no completed turn of the session in
-between, the loop and the late packets stop trying and the human is told; the
+between, the loop and the late packets stop trying and the human is told once,
+in the web conversation of origin when there is no Telegram message; the
 next turn that completes there starts them again. An original delivered after a
 later message of the human already ran says when it was written.
 

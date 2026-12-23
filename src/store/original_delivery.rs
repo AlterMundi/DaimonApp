@@ -668,6 +668,15 @@ impl Store {
             "retained_without_automatic_delivery"
         } else if next == "gateway_redelivers_automatically" && delivery_stopped_on(&conn, id)? {
             "waits_until_the_session_takes_another_message"
+        } else if next == "held_until_provider_capacity"
+            && instruction["subscription_limit"].is_null()
+        {
+            // Not a quota refusal: the action its notice names.
+            match instruction["gateway_failure"]["certainty"].as_str() {
+                Some("refused_before_work") => "human_sends_it_again",
+                Some("possibly_submitted") => "kept_uncertain_never_replayed",
+                _ => next,
+            }
         } else {
             next
         };
@@ -1100,12 +1109,73 @@ mod tests {
             "gateway_submission_not_recorded",
             "console_draft_not_submitted",
         ] {
-            for (earlier, exposure, resident, phase) in [
-                (true, "", true, "retained_unsent"),
-                (false, "", true, "retained_unsent"), // the first turn of its session
-                (true, "receipt", true, "rejected"),
-                (true, "accepted", true, "uncertain"),
-                (true, "", false, "rejected"), // no attempt to name: the person sends it again
+            for (earlier, exposure, resident, phase, certainty, action) in [
+                (
+                    true,
+                    "",
+                    true,
+                    "retained_unsent",
+                    "not_submitted",
+                    "gateway_redelivers_automatically",
+                ),
+                // The first turn of its session.
+                (
+                    false,
+                    "",
+                    true,
+                    "retained_unsent",
+                    "not_submitted",
+                    "gateway_redelivers_automatically",
+                ),
+                (
+                    true,
+                    "receipt",
+                    true,
+                    "rejected",
+                    "possibly_submitted",
+                    "kept_uncertain_never_replayed",
+                ),
+                (
+                    true,
+                    "receipt",
+                    false,
+                    "rejected",
+                    "possibly_submitted",
+                    "kept_uncertain_never_replayed",
+                ),
+                (
+                    true,
+                    "correction",
+                    true,
+                    "rejected",
+                    "possibly_submitted",
+                    "kept_uncertain_never_replayed",
+                ),
+                (
+                    true,
+                    "correction",
+                    false,
+                    "rejected",
+                    "possibly_submitted",
+                    "kept_uncertain_never_replayed",
+                ),
+                (
+                    true,
+                    "accepted",
+                    true,
+                    "uncertain",
+                    "accepted",
+                    "recover_native_reply_without_replay",
+                ),
+                // No attempt and no exposure: only the person can send it again.
+                (
+                    true,
+                    "",
+                    false,
+                    "rejected",
+                    "refused_before_work",
+                    "human_sends_it_again",
+                ),
             ] {
                 let case = format!("{reason} {earlier} {exposure:?} {resident}");
                 let (_file, store, key, session) = fixture_store()?;
@@ -1147,6 +1217,21 @@ mod tests {
                         [now_string()],
                     )?;
                 }
+                if exposure == "correction" {
+                    let conn = store.conn.lock().unwrap();
+                    conn.execute(
+                        "INSERT INTO interaction_sources(id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                         VALUES('steer',100,'telegram:123','63',100,7,'{}',?1)",
+                        [now_string()],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+                         SELECT 'steer','steer',session_id,sequence+1000,'accepted',
+                                json_object('local_turn',?2),instance_id
+                         FROM interaction_instructions WHERE id=?1",
+                        params![input.id, local],
+                    )?;
+                }
                 let input = store.interaction_instruction(&input.id, 100)?.unwrap();
                 store.finish_routed_portable(
                     &input,
@@ -1157,13 +1242,40 @@ mod tests {
                 )?;
                 let status = store.original_delivery_status(&input.id, 100)?;
                 assert_eq!(status["incorporation"]["phase"], phase, "{case}");
-                let certainty = match phase {
-                    "retained_unsent" => "not_submitted",
-                    "rejected" => "refused_before_work",
-                    _ => "accepted",
-                };
                 assert_eq!(status["failure"]["certainty"], certainty, "{case}");
                 assert_eq!(status["failure"]["local_turn"], local, "{case}");
+                assert_eq!(status["next_action"], action, "{case}");
+                // The notice written from this record. Whoever may have been
+                // heard is never asked to send the message again.
+                let told = |spanish: bool| {
+                    crate::interaction::delivery_failure::human_text(
+                        spanish,
+                        "Design",
+                        status["failure"]["certainty"].as_str().unwrap(),
+                        status["failure"]["cause"].as_str(),
+                        true,
+                    )
+                };
+                let (es, en) = (told(true), told(false));
+                let again = action == "human_sends_it_again";
+                assert_eq!(es.contains("que lo envíes de nuevo"), again, "{case}: {es}");
+                assert_eq!(en.contains("Please send it again"), again, "{case}: {en}");
+                let exposed = matches!(certainty, "possibly_submitted" | "accepted");
+                assert_eq!(
+                    es.contains("no llegó a la sesión"),
+                    !exposed,
+                    "{case}: {es}"
+                );
+                assert_eq!(
+                    es.contains("No lo reenvío para no duplicar"),
+                    exposed,
+                    "{case}: {es}"
+                );
+                assert_eq!(
+                    en.contains("not resent, to avoid duplicate"),
+                    exposed,
+                    "{case}: {en}"
+                );
                 let due = store.original_delivery_candidates(100, &cutoff, None, 16)?;
                 assert_eq!(
                     due.iter().any(|c| c.id == input.id),
@@ -1176,7 +1288,6 @@ mod tests {
                     "{case}"
                 );
                 if phase == "retained_unsent" {
-                    assert_eq!(status["next_action"], "gateway_redelivers_automatically");
                     let again = store.interaction_instruction(&input.id, 100)?.unwrap();
                     assert_eq!(again.phase, TransportPhase::Queued);
                     assert_eq!(
