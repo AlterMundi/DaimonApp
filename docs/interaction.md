@@ -3660,6 +3660,21 @@ The state is the `session_archive` table (one row per session id). The
 receipts are the append-only `session_archive_receipts` journal. Both survive
 a restart and are carried by continuity (contract item C2).
 
+An explicit owner decision can end one unresolved Claude draft attempt while
+archiving its topic. Use the local owner socket only:
+
+```sh
+daimon-gateway --control PROFILE topics archive --chat CHAT --request-id ID \
+  --dismiss-unknown-attempt INSTRUCTION_UUID --reason OWNER_DECISION -- THREAD
+```
+
+The exact retained Telegram instruction must belong to the owner and topic,
+match the last failed turn with an unconfirmed Claude draft, and have no
+recorded native acceptance or in-progress rollout claim. Other unsettled work
+still refuses the archive. Dismissal and archive commit together. The receipt
+records the owner, decision, attempt, and unknown preservation; it does not
+claim non-delivery. Neither archiving nor restoring resubmits that original.
+
 Default lists omit archived sessions: controller `targets` and capabilities,
 `topics list`, and the observer candidate and inventory views. A
 `session_request` to an archived session is refused with "archived; restore

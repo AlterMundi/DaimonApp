@@ -82,7 +82,11 @@ fn receipt(
     let mut value =
         json!({"chat_id":chat,"thread_id":thread,"session_id":session,"outcome":outcome,"at":at});
     if let Some(detail) = detail {
-        value["detail"] = json!(detail);
+        if let Some(decision) = detail.strip_prefix("owner_dismissal:") {
+            value["dismissal"] = serde_json::from_str(decision).unwrap_or(Value::Null);
+        } else {
+            value["detail"] = json!(detail);
+        }
     }
     value
 }
@@ -138,6 +142,31 @@ impl Store {
         chat: i64,
         threads: &[i64],
     ) -> Result<Value> {
+        self.session_archive_apply_with_dismissal(
+            scope, action, request_id, reason, chat, threads, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn session_archive_apply_with_dismissal(
+        &self,
+        scope: &ArchiveScope,
+        action: ArchiveAction,
+        request_id: &str,
+        reason: Option<&str>,
+        chat: i64,
+        threads: &[i64],
+        dismiss: Option<uuid::Uuid>,
+    ) -> Result<Value> {
+        anyhow::ensure!(
+            dismiss.is_none() || (action == ArchiveAction::Archive && threads.len() == 1),
+            "Dismissal requires archiving exactly one topic"
+        );
+        let dismiss = dismiss.map(|id| id.to_string());
+        let receipt_action = match &dismiss {
+            Some(id) => format!("archive_dismiss_unknown_attempt:{id}"),
+            None => action.as_str().to_owned(),
+        };
         anyhow::ensure!(
             valid_request_id(request_id),
             "request_id must be 1-128 characters of letters, digits, '_', '-', '.' or ':'"
@@ -188,7 +217,7 @@ impl Store {
             let same = prior.len() == threads.len()
                 && prior
                     .iter()
-                    .all(|(a, c, t, ..)| a == action.as_str() && *c == chat && unique.contains(t));
+                    .all(|(a, c, t, ..)| a == &receipt_action && *c == chat && unique.contains(t));
             anyhow::ensure!(
                 same,
                 "request_id {request_id} was already used for a different selection; choose a new request_id"
@@ -203,6 +232,7 @@ impl Store {
         let at = now_string();
         let mut receipts = Vec::with_capacity(threads.len());
         for &thread in threads {
+            let mut dismissal_detail = None;
             let key = SessionKey {
                 chat_id: chat,
                 thread_id: thread,
@@ -234,12 +264,44 @@ impl Store {
                         )
                         .optional()?;
                     let archived = current == Some(true);
-                    let unsettled = action == ArchiveAction::Archive && !archived
+                    let dismissal_turn: Option<i64> = if let Some(id) = &dismiss {
+                        tx.query_row(
+                            "SELECT t.id FROM interaction_instructions i
+                             JOIN interaction_sources x ON x.id=i.input_id
+                             JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn') AND t.session_id=i.session_id
+                             JOIN bot_state root ON root.key='execution_root:'||t.id AND root.value=json_quote(i.id)
+                             JOIN turn_failure_reasons f ON f.turn_id=t.id
+                             WHERE i.id=?1 AND i.session_id=?2 AND i.phase='uncertain'
+                               AND x.human_id=?3 AND x.origin_chat=?4 AND x.origin_thread=?5
+                               AND x.channel LIKE 'telegram:%' AND x.origin_message IS NOT NULL AND x.update_id IS NOT NULL
+                               AND t.from_user_id=?3 AND t.status='failed' AND t.execution_harness='claude'
+                               AND t.native_thread_id=json_extract(i.doc,'$.native_thread')
+                               AND f.reason='console_draft_unconfirmed'
+                               AND json_extract(i.doc,'$.native_turn') IS NULL
+                               AND coalesce(json_extract(i.doc,'$.native_input_accepted'),0)=0
+                               AND json_extract(i.doc,'$.rollout_cut.claim') IS NULL
+                               AND NOT EXISTS(SELECT 1 FROM incoming_updates u
+                                   JOIN native_input_receipts n ON n.update_id=u.update_id
+                                   WHERE u.turn_id=t.id)
+                               AND NOT EXISTS(SELECT 1 FROM native_input_receipts n WHERE n.update_id=x.update_id)
+                               AND NOT EXISTS(SELECT 1 FROM turns later
+                                   WHERE later.session_id=t.session_id AND later.id>t.id)",
+                            params![id, session, scope.human, chat, thread],
+                            |r| r.get(0),
+                        ).optional()?
+                    } else {
+                        None
+                    };
+                    let dismissal_held = dismiss.is_some()
+                        && (super::stopping::fenced_on(&tx, key)?
+                            || super::maintenance_writer_held_on(&tx, key)?);
+                    let unsettled = dismissal_held || (action == ArchiveAction::Archive && !archived
                         && tx.query_row(
                             "SELECT busy!=0
                                 OR EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id AND t.status IN ('queued','running'))
                                 OR EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id
                                     AND i.phase IN ('queued','submitting','steering','uncertain','retained_unsent')
+                                    AND (?2 IS NULL OR i.id!=?2)
                                     AND NOT (i.phase='retained_unsent' AND EXISTS (
                                         SELECT 1 FROM late_original_packets p
                                         JOIN json_each(p.originals) member ON member.value=i.id
@@ -252,16 +314,38 @@ impl Store {
                                                 OR json_extract(carrier.doc,'$.native_input_accepted')=1)
                                     )))
                              FROM sessions s WHERE s.id=?1",
-                            [session],
+                            params![session, dismiss.as_deref().filter(|_| dismissal_turn.is_some())],
                             |row| row.get::<_, bool>(0),
-                        )?;
+                        )?);
                     match (action, archived) {
+                        (ArchiveAction::Archive, _)
+                            if dismiss.is_some() && (archived || dismissal_turn.is_none()) =>
+                        {
+                            (
+                                Some(session),
+                                "refused",
+                                Some("unknown_attempt_not_eligible"),
+                            )
+                        }
                         (ArchiveAction::Archive, true) => (Some(session), "already_archived", None),
                         (ArchiveAction::Archive, false) if unsettled => {
                             (Some(session), "refused", Some("unsettled_work"))
                         }
                         (ArchiveAction::Restore, false) => (Some(session), "not_archived", None),
                         (ArchiveAction::Archive, false) | (ArchiveAction::Restore, true) => {
+                            if let (Some(id), Some(turn)) = (&dismiss, dismissal_turn) {
+                                let decision = json!({"decision":"dismissed_by_owner",
+                                    "human_id":scope.human,"instruction":id,"local_turn":turn,
+                                    "original_preservation":"unknown","replayed":false,
+                                    "reason":reason,"at":at});
+                                anyhow::ensure!(tx.execute(
+                                    "UPDATE interaction_instructions SET phase='cancelled',
+                                       doc=json_set(doc,'$.phase','cancelled','$.owner_archive_dismissal',json(?2))
+                                     WHERE id=?1 AND session_id=?3 AND phase='uncertain'",
+                                    params![id, decision.to_string(), session],
+                                )? == 1, "Selected attempt changed");
+                                dismissal_detail = Some(format!("owner_dismissal:{decision}"));
+                            }
                             tx.execute(
                                 "INSERT INTO session_archive(session_id,chat_id,thread_id,human_id,archived,reason,request_id,changed_at)
                                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
@@ -291,13 +375,14 @@ impl Store {
             } else {
                 (None, "refused", Some("unknown_session"))
             };
+            let detail = dismissal_detail.as_deref().or(detail);
             tx.execute(
                 "INSERT INTO session_archive_receipts(request_id,human_id,action,chat_id,thread_id,session_id,outcome,detail,reason,at)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     request_id,
                     scope.human,
-                    action.as_str(),
+                    receipt_action,
                     chat,
                     thread,
                     session,
@@ -425,6 +510,128 @@ mod tests {
                 r.get(0)
             })
             .unwrap()
+    }
+
+    #[test]
+    fn archive_owner_dismissal_is_exact_terminal_audited_and_atomic() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults)?;
+        let session = store.ensure_session(SessionKey::new(FORUM, Some(7)), 100, &defaults)?;
+        let instruction = uuid::Uuid::new_v4();
+        let native = uuid::Uuid::new_v4();
+        let attempt = {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,execution_harness,native_thread_id)
+                 VALUES(?1,100,'retained','failed','test','claude',?2)",
+                params![session.id, native.to_string()],
+            )?;
+            let attempt = conn.last_insert_rowid();
+            conn.execute("INSERT INTO turn_failure_reasons(turn_id,reason) VALUES(?1,'console_draft_unconfirmed')", [attempt])?;
+            conn.execute("INSERT INTO interaction_sources(id,human_id,update_id,channel,event_id,origin_chat,origin_thread,origin_message,doc,created_at)
+                 VALUES('original',100,198,'telegram:fixture','event',?1,7,13,'{}','test')", [FORUM])?;
+            conn.execute("INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+                 VALUES(?1,'original',?2,1,'uncertain',?3,'fixture')",
+                params![instruction.to_string(), session.id,
+                    json!({"phase":"uncertain","local_turn":attempt,"native_thread":native}).to_string()])?;
+            attempt
+        };
+        let apply = |actor: &ArchiveScope, request_id: &str, selection| {
+            store.session_archive_apply_with_dismissal(
+                actor,
+                ArchiveAction::Archive,
+                request_id,
+                Some("owner-approved archival"),
+                FORUM,
+                &[7],
+                Some(selection),
+            )
+        };
+        let mut foreign = scope();
+        foreign.human = 101;
+        assert_eq!(
+            apply(&foreign, "foreign", instruction)?["receipts"][0]["detail"],
+            "not_owned"
+        );
+        assert_eq!(
+            apply(&scope(), "wrong", uuid::Uuid::new_v4())?["receipts"][0]["detail"],
+            "unknown_attempt_not_eligible"
+        );
+        assert_eq!(
+            apply(&scope(), "no-root", instruction)?["receipts"][0]["detail"],
+            "unknown_attempt_not_eligible"
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+                params![format!("execution_root:{attempt}"), instruction.to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json) VALUES(198,'{}')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO native_input_receipts(update_id,native_thread,native_turn,observed_at)
+                 VALUES(198,?1,'accepted','test')",
+                [native.to_string()],
+            )?;
+        }
+        assert_eq!(
+            apply(&scope(), "has-receipt", instruction)?["receipts"][0]["detail"],
+            "unknown_attempt_not_eligible"
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM native_input_receipts WHERE update_id=198", [])?;
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE sessions SET busy=1 WHERE id=?1", [session.id])?;
+        assert_eq!(
+            apply(&scope(), "busy", instruction)?["receipts"][0]["detail"],
+            "unsettled_work"
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE sessions SET busy=0 WHERE id=?1", [session.id])?;
+        let first = apply(&scope(), "approved", instruction)?;
+        assert_eq!(first["receipts"][0]["outcome"], "archived");
+        let decision = &first["receipts"][0]["dismissal"];
+        assert_eq!(decision["local_turn"], attempt);
+        assert_eq!(decision["human_id"], 100);
+        assert_eq!(decision["original_preservation"], "unknown");
+        assert_eq!(decision["replayed"], false);
+        let again = apply(&scope(), "approved", instruction)?;
+        assert_eq!(again["replayed"], true);
+        assert_eq!(again["receipts"][0]["dismissal"], *decision);
+        assert!(apply(&scope(), "approved", uuid::Uuid::new_v4()).is_err());
+        store.session_archive_apply(
+            &scope(),
+            ArchiveAction::Restore,
+            "restore",
+            None,
+            FORUM,
+            &[7],
+        )?;
+        let conn = store.conn.lock().unwrap();
+        let (phase, doc): (String, String) = conn.query_row(
+            "SELECT phase,doc FROM interaction_instructions WHERE id=?1",
+            [instruction.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(phase, "cancelled");
+        assert_eq!(
+            serde_json::from_str::<Value>(&doc)?["owner_archive_dismissal"],
+            *decision
+        );
+        Ok(())
     }
 
     #[test]
