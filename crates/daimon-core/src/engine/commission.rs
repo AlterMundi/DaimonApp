@@ -398,7 +398,8 @@ impl Core {
     }
 
     /// Why it is blocked: what the last report says, else that its checks ran
-    /// out, else what whoever serves it answered.
+    /// out, else what whoever serves it answered, without what the person
+    /// wrote since the question ([`Core::queue_return`] adds it for its owner).
     fn why_blocked(&self, c: &Consultation) -> String {
         let Some(m) = &c.commission else {
             return String::new();
@@ -409,7 +410,10 @@ impl Core {
         }
         let given = m.returns.last().and_then(|r| self.state.originals.get(r));
         match given {
-            Some(answer) if m.checks < self.config.commission_checks => answer.text.clone(),
+            Some(answer) if m.checks < self.config.commission_checks => {
+                let authored = answer.text.split(CORRECTIONS).next();
+                authored.unwrap_or_default().to_string()
+            }
             _ => format!("checked {} times and not finished", m.checks),
         }
     }

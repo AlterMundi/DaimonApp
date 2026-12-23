@@ -11,7 +11,7 @@ use daimon_core::contract::{
     AdapterEvent, ContinuationDecision, ControllerOp, ControllerRefusal, ControllerReply, Request,
 };
 use daimon_core::ids::{RequestId, SessionId, TurnId};
-use daimon_core::model::{Author, ConsultScope, ConsultationState, Visibility};
+use daimon_core::model::{Author, CommissionState, ConsultScope, ConsultationState, Visibility};
 use daimon_core::{CoreConfig, Store};
 
 fn sim(outside: bool) -> Sim {
@@ -245,4 +245,39 @@ fn a_session_request_keeps_its_chain_depth_and_arbiter_scope() {
             reason: ControllerRefusal::OutOfScope
         }
     );
+}
+
+/// What the person wrote since the question comes with the return, and is no
+/// reason of whoever answered: the list of what waits for them never quotes
+/// it, as the notice did not.
+#[test]
+fn outside_a_later_message_of_the_person_is_never_the_reason_it_is_blocked() {
+    let mut s = sim(true);
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "ask c9");
+    let (turn, _) = s.start(&sid);
+    let mut ask = ask_c9();
+    if let ControllerOp::Consult { visibility, .. } = &mut ask {
+        *visibility = Visibility::Shared;
+    }
+    op(&mut s, &sid, &turn, ask);
+    s.complete(&sid, &turn, "asked");
+    s.say("c1", "words of another place");
+    let id = s.obs().consultations[0].id.clone();
+    let t = s.t();
+    let blocked = CommissionState::Blocked;
+    s.core
+        .receive_consultation_return(t, &id, "I need the key".into(), None, None, blocked)
+        .unwrap();
+    s.drain();
+    let given = s.obs().originals;
+    assert!(
+        given
+            .iter()
+            .any(|o| o.text.contains("I need the key") && o.text.contains("another place")),
+        "the return has it: {given:?}"
+    );
+    let waits = s.core.blocked_commissions(&c("c1"));
+    assert!(waits[0].contains("I need the key"), "{waits:?}");
+    assert!(!waits[0].contains("another place"), "{waits:?}");
 }
