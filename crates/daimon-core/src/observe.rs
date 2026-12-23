@@ -481,11 +481,12 @@ impl Core {
     fn awaits_publication(&self, o: &crate::model::Original) -> bool {
         matches!(o.phase, Phase::Answered)
             && o.receipts.publication.is_none()
-            && self.state.deliveries.values().any(|d| {
-                matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File)
-                    && d.covers.contains(&o.id)
-                    && !matches!(d.state, DeliveryState::Published { .. })
-            })
+            && (self.state.idx.covering.get(&o.id).into_iter().flatten())
+                .filter_map(|id| self.state.deliveries.get(id))
+                .any(|d| {
+                    matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File)
+                        && !matches!(d.state, DeliveryState::Published { .. })
+                })
     }
 
     /// What changed on a person's messages from `surface` since the outbox

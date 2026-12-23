@@ -1550,7 +1550,7 @@ the progress message is those with its message id (`progress.rs` of the core):
 |---|---|
 | Restart, or no answer that tells, during an edit | the edit is made again, later each time (1 s to 30 s), and holds no other message; if the text proves to be the answer meanwhile, it is taken out as one that was in |
 | Restart, or no answer, while the first text creates the message | that text may be there and is never sent again; the Bot API cannot tell its id, so what follows begins another message |
-| Restart, or no answer, while the answer is sent | the answer is uncertain, as any other; the progress message keeps it |
+| Restart, or no answer, while the answer is sent | the answer is uncertain, as any other; the progress message keeps it. Confirmed later, it is taken out; settled or dismissed by a person, it stays there for good |
 | Restart between the answer and its removal | it is taken out then |
 | 429 | nothing is written until its `retry_after`; then the same edit |
 | "message is not modified" | done |
@@ -1571,8 +1571,11 @@ message and so no line: the person sees "typing" meanwhile. A line brings no
 deleted message back: the next text does.
 
 The relay lets an edit or a deletion reach only a message that it sent to this
-conversation itself; it knows them from its log after a restart. With a relay of
-before this, each text is a silent message of its own. Journey:
+conversation itself; it knows them from its log after a restart. A relay of
+before this refuses every edit and every deletion, with two effects: each text
+is a silent message of its own, and an answer that was already shown as progress
+stays there too, so the chat has it twice. Restart the relay from the same
+package before the new entry serves. Journey:
 `tests/core_journeys/j_progress.py`.
 
 ## Requests across engines (`src/ledger.rs`)

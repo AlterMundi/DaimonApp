@@ -23,6 +23,8 @@ P11. killed once Telegram has the answer, before that is kept; and between the
 P13. quiet for 10 s, the message ends with a line of state, time and tools;
      it changes at most every 30 s, gives way to the next text and goes with
      the turn, also when the entry is killed while it stands.
+P14. a Stop in the middle: what was shown stays, nothing comes as an answer,
+     and the next turn has a message of its own.
 P12. the relay lets edits and deletions reach only messages it sent here.
 
 usage: j_progress.py <daimon-test-entry> <daimon-reference-adapter>
@@ -36,7 +38,7 @@ import urllib.request
 
 import j_files
 from harness import run
-from j_files import CHAT, RELAY, wait
+from j_files import CHAT, RELAY, kept, wait
 
 sys.path.insert(0, str(RELAY.parent))
 from telegram_relay import sent_before  # noqa: E402
@@ -157,6 +159,25 @@ def status_line():
         assert not any('Working' in t for t in loud(x)), loud(x)
 
 
+def stopped():
+    with Rig() as x:
+        x.say('Go [fixture:texts=One.+Two.+Three.+Built.,every=3000,linger=100]')
+        told(x, 'One.', 'Two.')
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        wait('the end of the turn', lambda: any(t['state'] == 'finished' for t in x.observe()['turns']))
+        wait('the word of it', lambda: any('topped' in t for t in shown(x)))
+        time.sleep(4)
+        got = shown(x)
+        assert got[0] in ('One.\n\nTwo.', 'One.\n\nTwo.\n\nThree.'), got
+        assert not any('Built.' in t or 'Working ·' in t or 'Stopping ·' in t for t in got), got
+        assert not any('One.' in t or 'Two.' in t for t in loud(x) + got[1:]), got
+        held = len(got)
+        x.say('/resume', control={'command': '/resume', 'args': ''})
+        x.say('Again [fixture:texts=New.+Done.,every=2500,linger=100]')
+        wait('the next answer', lambda: 'Done.' in loud(x))
+        assert shown(x)[0] == got[0] and 'New.' in shown(x)[held:], shown(x)
+
+
 def past_the_limit():
     with Rig() as x:
         x.say('Go [fixture:texts=A~3000+B~2000+C.+D~5000+E.,every=100,linger=100]')
@@ -186,6 +207,7 @@ def killed_in_the_middle():
     with Rig() as x:
         x.say('Go [fixture:texts=One.+Two.+Three.+Built.,every=3000,linger=100]')
         told(x, 'One.')
+        kept(x)
         x.restart()
         quiet(x)
         assert shown(x) == ['One.\n\nTwo.\n\nThree.', 'Built.'], shown(x)
@@ -334,4 +356,5 @@ if __name__ == '__main__':
          ('P10 killed before the id of the message is kept, no text is lost or twice', killed_at_the_first_message),
          ('P11 killed around the answer, it is there once', killed_around_the_answer),
          ('P13 a quiet turn has a last line of state, time and tools, and it goes', status_line),
+         ('P14 a Stop in the middle leaves what was shown, and nothing comes as the answer', stopped),
          ('P12 the relay edits and deletes only what it sent here', relay_filter)])

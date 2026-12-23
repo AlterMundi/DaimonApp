@@ -378,13 +378,56 @@ impl Core {
         self.put_delivery(d);
     }
 
+    /// Keeps [`Core::to_take_out`] with a delivery that changed: a text that
+    /// moved, or the answer that carries it.
+    pub(super) fn see_taken_out(&mut self, id: &DeliveryId) {
+        let mut texts: Vec<DeliveryId> = (self.state.idx.moved.get(id).into_iter().flatten())
+            .cloned()
+            .collect();
+        texts.push(id.clone());
+        for text in texts {
+            let due = (self.state.deliveries.get(&text)).is_some_and(|d| {
+                message(d).is_some()
+                    && matches!(&d.progress, Some(ProgressText::Moved { to })
+                        if (self.state.deliveries.get(to))
+                            .is_some_and(|a| matches!(a.state, DeliveryState::Published { .. })))
+            });
+            if due {
+                self.to_take_out.insert(text);
+            } else {
+                self.to_take_out.remove(&text);
+            }
+        }
+    }
+
+    /// The same for all there are, when the core opens.
+    pub(super) fn see_all_taken_out(&mut self) {
+        self.to_take_out.clear();
+        let answers: Vec<DeliveryId> = self.state.idx.moved.keys().cloned().collect();
+        for answer in answers {
+            self.see_taken_out(&answer);
+        }
+    }
+
+    /// A person settled an answer that may not have arrived: what the
+    /// progress message holds of it stays there.
+    pub(super) fn stays_in_progress(&mut self, answer: &DeliveryId) {
+        let texts = self.state.idx.moved.get(answer).cloned();
+        for id in texts.into_iter().flatten() {
+            if let Some(mut d) = self.state.deliveries.get(&id).cloned() {
+                d.progress = Some(ProgressText::Stands);
+                self.put_delivery(d);
+            }
+        }
+    }
+
     /// The answers to take out of a progress message, now that their own
     /// message is published.
     #[must_use]
     pub fn progress_removals(&self, surface: Surface) -> Vec<ProgressRemoval> {
         let mut out: BTreeMap<(String, String), ProgressRemoval> = BTreeMap::new();
         let mut seen: BTreeSet<&DeliveryId> = BTreeSet::new();
-        for d in (self.state.idx.moved.iter()).filter_map(|id| self.state.deliveries.get(id)) {
+        for d in (self.to_take_out.iter()).filter_map(|id| self.state.deliveries.get(id)) {
             let Some(m) = message(d).filter(|_| d.destination.surface == surface) else {
                 continue;
             };
@@ -393,16 +436,8 @@ impl Core {
             }
             let (moved, left): (Vec<&Delivery>, Vec<&Delivery>) = (self.beside(d).into_iter())
                 .filter(|x| message(x) == Some(m))
-                .partition(|x| !stands(x));
+                .partition(|x| self.to_take_out.contains(&x.id));
             seen.extend(moved.iter().map(|x| &x.id));
-            let answered = moved.iter().all(|x| match &x.progress {
-                Some(ProgressText::Moved { to }) => (self.state.deliveries.get(to))
-                    .is_some_and(|a| matches!(a.state, DeliveryState::Published { .. })),
-                _ => true,
-            });
-            if !answered {
-                continue;
-            }
             out.insert(
                 (d.destination.conversation.clone(), m.clone()),
                 ProgressRemoval {
