@@ -10,10 +10,15 @@
 //!   its conversation too, which ends what a later one said;
 //! - it waits here, in the journal's order (its position is one of the
 //!   journal's), where an earlier entry does not look;
-//! - one that nobody takes any more (an earlier entry serves the
-//!   conversation, the old engine has it back, or [`COMMAND_WAIT_MS`]
-//!   passed) is closed for every entry and answered by the Gateway in the
-//!   app: never applied late, never confirmed in silence.
+//! - one that nobody applies any more (an earlier entry serves the
+//!   conversation, it changed owner since, even if it came back, or
+//!   [`COMMAND_WAIT_MS`] passed) is closed for every entry and answered by
+//!   the Gateway in the app: never applied late, never confirmed in silence.
+//!
+//! An entry reserves a command with the items it takes, and starts it
+//! ([`FlagStore::start_command`]) only when its turn to be applied comes:
+//! reserved behind an item that waits (a voice of a stopped conversation) it
+//! still expires, and nothing of it was done.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
@@ -24,13 +29,14 @@ use crate::{ConversationKey, Engine, FlagError};
 
 pub(crate) const COMMANDS: &str = "CREATE TABLE IF NOT EXISTS commands(seq INTEGER PRIMARY KEY,
         conversation TEXT NOT NULL, entry TEXT NOT NULL, kind TEXT NOT NULL, dedup TEXT NOT NULL,
-        payload TEXT NOT NULL, at INTEGER NOT NULL, taken_by TEXT, applied INTEGER NOT NULL DEFAULT 0,
-        uncertain INTEGER NOT NULL DEFAULT 0, UNIQUE(conversation, dedup));
+        payload TEXT NOT NULL, at INTEGER NOT NULL, revision INTEGER NOT NULL,
+        taken_by TEXT, started INTEGER, applied INTEGER NOT NULL DEFAULT 0, UNIQUE(conversation, dedup));
      CREATE TABLE IF NOT EXISTS takes_commands(conversation TEXT PRIMARY KEY, at INTEGER NOT NULL);
      CREATE INDEX IF NOT EXISTS journal_dedup ON journal(dedup);
      CREATE INDEX IF NOT EXISTS commands_dedup ON commands(dedup);";
 
-/// How long a command waits for its entry to take it.
+/// How long a command waits for its entry to start it, and a started one for
+/// its entry to confirm it.
 pub const COMMAND_WAIT_MS: u64 = 5 * 60 * 1000;
 
 /// Who closed a command nobody took: the Gateway, which answers it.
@@ -63,10 +69,15 @@ pub enum CommandAdmission {
 pub struct ClosedCommand {
     /// The command.
     pub command: JournalEntry,
-    /// An entry had taken it and did not confirm it: it may have been
+    /// An entry had started it and did not confirm it: it may have been
     /// applied.
     pub uncertain: bool,
 }
+
+/// The conversation has the owner the command was given to: a change of owner
+/// counts one revision, an aborted handover none.
+const SAME_OWNER: &str = "commands.revision = COALESCE((SELECT revision FROM owners o
+    WHERE o.conversation = commands.conversation), 0)";
 
 /// Commands of the conversation waiting for the new engine (`taken`: those
 /// its entry took and did not confirm).
@@ -84,7 +95,7 @@ pub(crate) fn waiting_in(
         conn,
         &format!(
             "SELECT {ENTRY_COLUMNS} FROM commands WHERE conversation = ?1 AND applied = 0
-               AND taken_by {whose} ORDER BY seq"
+               AND taken_by {whose} AND {SAME_OWNER} ORDER BY seq"
         ),
         &[&key.as_str()],
     )
@@ -103,7 +114,7 @@ pub(crate) fn take_in(tx: &Transaction<'_>, seq: u64) -> Result<(), FlagError> {
 fn close_in(tx: &Transaction<'_>, which: &str, arg: &dyn rusqlite::ToSql) -> Result<(), FlagError> {
     tx.execute(
         &format!(
-            "UPDATE commands SET uncertain = (taken_by IS NOT NULL), taken_by = '{GATEWAY}'
+            "UPDATE commands SET taken_by = '{GATEWAY}'
              WHERE applied = 0 AND (taken_by IS NULL OR taken_by = 'new') AND ({which})"
         ),
         [arg],
@@ -188,9 +199,16 @@ impl FlagStore {
             let seq = tx.last_insert_rowid();
             tx.execute("DELETE FROM journal WHERE seq = ?1", [seq])?;
             tx.execute(
-                "INSERT INTO commands(seq, conversation, entry, kind, dedup, payload, at)
-                 VALUES(?1, ?2, 'web', 'control', ?3, ?4, ?5)",
-                params![seq, key.as_str(), dedup, payload.to_string(), i(now)],
+                "INSERT INTO commands(seq, conversation, entry, kind, dedup, payload, at, revision)
+                 VALUES(?1, ?2, 'web', 'control', ?3, ?4, ?5, ?6)",
+                params![
+                    seq,
+                    key.as_str(),
+                    dedup,
+                    payload.to_string(),
+                    i(now),
+                    i(owner_in(&tx, key)?.revision)
+                ],
             )?;
             CommandAdmission::Queued { seq: u(seq) }
         };
@@ -226,12 +244,7 @@ impl FlagStore {
         expire_in(&tx, now)?;
         close_in(
             &tx,
-            &format!(
-                "(taken_by IS NULL AND at < ?1)
-                 OR (NOT EXISTS(SELECT 1 FROM handovers h WHERE h.conversation = commands.conversation)
-                     AND (NOT {TAKES} OR COALESCE((SELECT engine FROM owners o
-                          WHERE o.conversation = commands.conversation), 'old') = 'old'))"
-            ),
+            &format!("COALESCE(started, at) < ?1 OR NOT {TAKES} OR NOT ({SAME_OWNER})"),
             &i(now.saturating_sub(COMMAND_WAIT_MS)),
         )?;
         let mut closed = Vec::new();
@@ -240,7 +253,7 @@ impl FlagStore {
                 &tx,
                 &format!(
                     "SELECT {ENTRY_COLUMNS} FROM commands WHERE applied = 0
-                       AND taken_by = '{GATEWAY}' AND uncertain = ?1 ORDER BY seq"
+                       AND taken_by = '{GATEWAY}' AND (started IS NOT NULL) = ?1 ORDER BY seq"
                 ),
                 &[&uncertain],
             )?;
@@ -252,6 +265,47 @@ impl FlagStore {
         }
         tx.commit()?;
         Ok(closed)
+    }
+
+    /// The conversation's entry is about to apply a command it reserved.
+    /// `applied`: it already did (its own record), and only confirms it.
+    /// False: it is closed, or closes here because it is too late or not for
+    /// this owner any more; the entry leaves it to the Gateway. An item of the
+    /// journal is not a command and always goes on.
+    pub fn start_command(&mut self, seq: u64, applied: bool, now: u64) -> Result<bool, FlagError> {
+        let tx = self.tx()?;
+        let late = i(now.saturating_sub(COMMAND_WAIT_MS));
+        let state: Option<(bool, bool)> = tx
+            .query_row(
+                &format!(
+                    "SELECT applied = 0 AND taken_by = 'new', at >= ?2 AND {TAKES} AND {SAME_OWNER}
+                     FROM commands WHERE seq = ?1"
+                ),
+                params![i(seq), late],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let go = match state {
+            None => true,
+            Some((reserved, current)) => reserved && (applied || current),
+        };
+        if go {
+            tx.execute(
+                "UPDATE commands SET started = COALESCE(started, ?2) WHERE seq = ?1",
+                params![i(seq), i(now)],
+            )?;
+        } else {
+            // Its entry knows it was not applied: started once or not.
+            tx.execute(
+                &format!(
+                    "UPDATE commands SET started = NULL, taken_by = '{GATEWAY}'
+                     WHERE seq = ?1 AND applied = 0 AND taken_by = 'new'"
+                ),
+                params![i(seq)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(go)
     }
 
     /// The Gateway answered a closed command in the app.

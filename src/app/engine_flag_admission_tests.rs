@@ -2206,7 +2206,9 @@ async fn a_command_never_waits_for_an_entry_that_does_not_take_it() {
 /// the app, once; no engine applies it, then or later.
 #[tokio::test]
 async fn a_waiting_command_nobody_takes_is_answered_in_the_app() {
-    for back in ["entry", "engine"] {
+    // "returned": the Gateway looks only after the conversation went to the
+    // old engine and came back.
+    for back in ["entry", "engine", "returned"] {
         let (app, _db, _dir, mut driver) = general_with_bee(Engine::New);
         entry_starts(&mut driver, B);
         let id = uuid::Uuid::now_v7().to_string();
@@ -2223,6 +2225,10 @@ async fn a_waiting_command_nobody_takes_is_answered_in_the_app() {
             assert!(driver.journal(&key(B)).unwrap().is_empty());
         } else {
             handed(&mut driver, B, Engine::Old);
+        }
+        if back == "returned" {
+            handed(&mut driver, B, Engine::New);
+            entry_starts(&mut driver, B);
         }
         for _ in 0..2 {
             Box::pin(super::telegram_ingress::engine_flag_pass(&app)).await;

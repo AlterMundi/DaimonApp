@@ -162,7 +162,9 @@ pub(crate) fn run(
                     }
                     Some(Ok((_, true))) => {
                         // A Resume after it does not wait for it either.
-                        if let Some((e, resume)) = later("resume") {
+                        if let Some((e, resume)) = later("resume")
+                            && starts(handle, flag, e) == Some(true)
+                        {
                             apply(handle, config, reports, e, resume.clone());
                         }
                         None
@@ -176,6 +178,18 @@ pub(crate) fn run(
                 };
                 let (message, told) = media::finish(*message, &brought, got);
                 what = Item::Read(Box::new(message), told);
+            }
+            match starts(handle, flag, e) {
+                Some(true) => {}
+                // Closed: the Gateway answers it in the app.
+                Some(false) => {
+                    eprintln!("daimon-entry: command {} is closed: not applied", e.seq);
+                    continue;
+                }
+                None => {
+                    whole = false;
+                    break;
+                }
             }
             // The items after one that waits do too.
             if !apply(handle, config, reports, e, what) {
@@ -220,6 +234,19 @@ fn accounted(handle: &HostHandle, config: &Config, flag: &Arc<Flag>) {
             }
         }
     });
+}
+
+/// Whether an item may be applied now. A command of the app was only
+/// reserved with its pass: waiting behind another item it may have expired,
+/// or the conversation changed owner (`FlagStore::start_command`). `None`:
+/// not known, the pass ends here and asks again.
+fn starts(handle: &HostHandle, flag: &Flag, e: &JournalEntry) -> Option<bool> {
+    if e.kind != IngressKind::Control || e.payload["op"] != "command" {
+        return Some(true);
+    }
+    let key = item_key(e);
+    let applied = call(handle, move |core, _| core.applied(&key))?.ok()?;
+    flag.with(|s| s.start_command(e.seq, applied, now()))?.ok()
 }
 
 /// Marks an applied item as done in the journal. Until it is, the receipt of its

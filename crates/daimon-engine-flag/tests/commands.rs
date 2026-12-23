@@ -4,6 +4,7 @@
 
 use daimon_engine_flag::{
     COMMAND_WAIT_MS, CommandAdmission, ConversationKey, Engine, EntryPoint, FlagStore, IngressKind,
+    WriterEvidence,
 };
 use serde_json::json;
 
@@ -107,12 +108,14 @@ fn only_an_entry_that_said_so_is_given_commands() {
 #[test]
 fn an_earlier_entry_sees_none_and_each_is_closed_once() {
     // (the Gateway looked while the earlier entry served, the entry had
-    // taken it)
+    // started it)
     for (looked, took) in [(true, false), (true, true), (false, false), (false, true)] {
         let mut s = served();
         command(&mut s, "c", 20);
         if took {
             assert_eq!(taken(&mut s, 21, 50), ["c"]);
+            let seq = s.commands(&key()).unwrap()[0].seq;
+            assert!(s.start_command(seq, false, 21).unwrap());
         }
         s.register_conversation(&key(), "Bee", 30).unwrap();
         assert!(s.journal(&key()).unwrap().is_empty());
@@ -164,4 +167,84 @@ fn a_conversation_that_changes_engine_leaves_none_behind() {
     let seq = s.commands(&key()).unwrap()[0].seq;
     s.ack(Engine::New, seq).unwrap();
     s.at_rest(&h.id, 27).unwrap();
+}
+
+/// #1922 review of a9c83e47, 1: reserved behind an item that waits, a command
+/// was not started; it expires as one nobody took, and its entry finds it
+/// closed.
+#[test]
+fn a_reserved_command_expires_until_it_starts() {
+    for entry_first in [false, true] {
+        let mut s = served();
+        message(&mut s, "audio", 20);
+        command(&mut s, "c", 21);
+        assert_eq!(taken(&mut s, 22, 50), ["audio", "c"]);
+        let seq = s.commands(&key()).unwrap()[0].seq;
+        assert!(s.closed_commands(23).unwrap().is_empty());
+        let late = 22 + COMMAND_WAIT_MS;
+        if entry_first {
+            assert!(!s.start_command(seq, false, late).unwrap());
+        }
+        let closed = s.closed_commands(late).unwrap();
+        assert_eq!(closed.len(), 1, "{entry_first}");
+        assert!(!closed[0].uncertain, "nothing of it was done");
+        assert!(!s.start_command(seq, false, late).unwrap());
+        let left = s.unapplied_conversation(Engine::New, &key()).unwrap();
+        assert_eq!(left.len(), 1, "only the audio: {left:?}");
+    }
+}
+
+/// One started and not confirmed: its entry knows whether it applied it, and
+/// only without it is it uncertain.
+#[test]
+fn a_started_command_is_uncertain_only_without_its_entry() {
+    let late = 30 + COMMAND_WAIT_MS;
+    let started = || {
+        let mut s = served();
+        command(&mut s, "c", 20);
+        taken(&mut s, 21, 50);
+        let seq = s.commands(&key()).unwrap()[0].seq;
+        assert!(s.start_command(seq, false, 22).unwrap());
+        // Tried again soon after (the write failed): it still goes on.
+        assert!(s.start_command(seq, false, 23).unwrap());
+        (s, seq)
+    };
+    // Its entry is back too late: applied, it confirms it; else it closes it.
+    let (mut s, seq) = started();
+    assert!(s.start_command(seq, true, late).unwrap());
+    s.ack(Engine::New, seq).unwrap();
+    assert!(s.closed_commands(late).unwrap().is_empty());
+    let (mut s, seq) = started();
+    assert!(!s.start_command(seq, false, late).unwrap());
+    assert!(!s.closed_commands(late).unwrap()[0].uncertain);
+    // Nobody is back.
+    let (mut s, _) = started();
+    assert!(s.closed_commands(23).unwrap().is_empty());
+    assert!(s.closed_commands(late).unwrap()[0].uncertain);
+}
+
+/// #1922 review of a9c83e47, 2: a change of owner closes what waited, also
+/// when the conversation is back before anybody looks (an aborted one does
+/// not: `a_conversation_that_changes_engine_leaves_none_behind`).
+#[test]
+fn a_command_does_not_survive_a_change_of_owner() {
+    let mut s = served();
+    command(&mut s, "c", 20);
+    for (to, now) in [(Engine::Old, 21), (Engine::New, 41)] {
+        let h = s.begin(&key(), to, now, 1_000).unwrap();
+        s.at_rest(&h.id, now).unwrap();
+        s.writer_yielded(&h.id, Some(WriterEvidence::NotDeclared), now)
+            .unwrap();
+        s.exported(&h.id, "digest", now).unwrap();
+        s.positioned(&h.id, now).unwrap();
+        s.imported(&h.id, now).unwrap();
+        s.verified(&h.id, true, now).unwrap();
+        s.flip(&h.id, now).unwrap();
+        s.release(&h.id, now).unwrap();
+    }
+    s.register_entry(&key(), "Bee", 50).unwrap();
+    assert!(taken(&mut s, 51, 50).is_empty());
+    let closed = s.closed_commands(52).unwrap();
+    assert_eq!(closed.len(), 1);
+    assert!(!closed[0].uncertain);
 }

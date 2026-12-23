@@ -34,7 +34,9 @@ B. (review of #1922) A long goal: /status fits one Telegram message and says
    shows another entry generation changes nothing. The same command id sent
    again after the entry and the Gateway start again is applied and answered
    once. A command that waits when an earlier entry takes over, or when the
-   Topic goes back to the old engine, is answered in the app and never applied.
+   Topic goes back to the old engine, is answered in the app and never
+   applied; so is one its entry reserved behind an unread audio of a stopped
+   Topic.
 3. a second entry for the same key refuses to start; another topic owned by
    the new engine keeps its items untaken.
 4. a send whose answer is lost after Telegram took it: one message at the
@@ -1104,14 +1106,47 @@ def app_commands_hold(x):
     assert counts == {'answers': 1, 'applied_again': False}, (counts, goal())
     report('B4 the same command id across restarts is applied once', counts)
 
-    # B5. A command that waits when an earlier entry takes over: that entry
+    # B5. The Topic is stopped with an audio unread: the entry reserves what
+    # comes after it and applies none of it. Five minutes later (their time in
+    # the queue is set back) the person is told, and a Resume does not bring
+    # them back.
+    def stopped():
+        return any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite)
+
+    def queue(sql, *args):
+        with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
+            return db.execute(sql, args).fetchall()
+    x.say('/stop')
+    wait('it is stopped', stopped)
+    answers = len(told('Status of Rewrite'))
+    x.bot.files['b5'] = b'sound'
+    x.j.admit('', topic=8, message_fields={'voice': {'file_id': 'b5', 'file_size': 5, 'duration': 1}})
+    waiting = "SELECT 1 FROM journal WHERE conversation = ? AND applied = 0"
+    wait('the audio is reserved', lambda: queue(waiting + " AND taken_by = 'new'", x.rewrite))
+    app.send('#Renamed /goal clear')
+    app.send('#Renamed /status')
+    wait('both are reserved', lambda: len(queue("SELECT 1 FROM commands WHERE taken_by = 'new' AND applied = 0")) == 2)
+    time.sleep(2)
+    early = len(told('was not applied'))
+    queue('UPDATE commands SET at = at - 300001 WHERE applied = 0')
+    wait('the person is told of both', lambda: len(told('was not applied')) == 2, 60)
+    x.say('/resume')
+    wait('it is resumed', lambda: not stopped())
+    wait('the audio is over', lambda: not queue(waiting, x.rewrite), 60)
+    time.sleep(2)
+    counts = {'told_early': early, 'told': len(told('was not applied')), 'goal': goal()['objective'],
+              'uncertain': len(told('may not have been')), 'status_answers': len(told('Status of Rewrite')) - answers}
+    assert counts == {'told_early': 0, 'told': 2, 'goal': 'B4 once', 'uncertain': 0, 'status_answers': 0}, counts
+    report('B5 a command reserved behind an unread audio expires', counts)
+
+    # B6. A command that waits when an earlier entry takes over: that entry
     # names the conversation when it starts, and says nothing of commands.
     x.kill()
     app.send('#Renamed /goal clear')
     with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
         db.execute('UPDATE conversations SET at = at + 1 WHERE id = ?', (x.rewrite,))
         journaled = db.execute("SELECT count(*) FROM journal WHERE conversation = ? AND applied = 0", (x.rewrite,)).fetchone()[0]
-    wait('the person is told in the app', lambda: told('/goal was not applied'), 60)
+    wait('the person is told in the app', lambda: len(told('/goal was not applied')) == 2, 60)
     reason = app.refused('#Renamed /status')
     # Back to this release, and later to the old engine with one waiting.
     x.start()
@@ -1122,12 +1157,12 @@ def app_commands_hold(x):
     # As a released handover leaves it.
     with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
         db.execute("UPDATE owners SET engine = 'old', revision = revision + 1 WHERE conversation = ?", (x.rewrite,))
-    wait('and when it goes back to the old engine', lambda: len(told('/goal was not applied')) == 2, 60)
+    wait('and when it goes back to the old engine', lambda: len(told('/goal was not applied')) == 3, 60)
     time.sleep(2)
-    counts = {'told': len(told('/goal was not applied')), 'goal_kept': kept, 'for_the_earlier_entry': journaled,
+    counts = {'told': len(told('/goal was not applied')) - 1, 'goal_kept': kept, 'for_the_earlier_entry': journaled,
               'refused_meanwhile': 'not available' in reason, 'on_telegram': len(x.posts('was not applied')) + len(x.posts('control command'))}
     assert counts == {'told': 2, 'goal_kept': True, 'for_the_earlier_entry': 0, 'refused_meanwhile': True, 'on_telegram': 0}, (counts, reason)
-    report('B5 a command nobody takes is answered in the app and never applied', counts)
+    report('B6 a command nobody takes is answered in the app and never applied', counts)
 
 
 def main():
