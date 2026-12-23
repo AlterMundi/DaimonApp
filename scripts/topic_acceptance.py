@@ -10,6 +10,9 @@ This script only gathers what the binary cannot know, read only:
   app, in any topic (what a person does elsewhere is what they will do here).
   Counts only: no text of a message is read out, printed or kept;
 - the entry's configuration, for the `set` cells;
+- the MCP servers the old engine gives the topic (its Gateway's configuration,
+  and the topic's own console profile), against the list of the entry: with one
+  that the entry's list lacks, `mcp_servers` is not set, and the server is named;
 - that the release's commit passed its whole acceptance run on master;
 - the person's words: `--word ROW=MESSAGE_ID`, one message for one row. The
   message has to be in the store and written by the entry's human.
@@ -18,13 +21,15 @@ The binary decides, with the catalog it was built from; this prints its
 decision, which says which rows are missing and how to clear each.
 
   python3 -B scripts/topic_acceptance.py KEY --entry entry.json \\
-      --flag PKG/bin/daimon-engine-flag --store OLD_STORE.sqlite3 --out REPORT.json \\
+      --flag PKG/bin/daimon-engine-flag --store OLD_STORE.sqlite3 \\
+      --gateway GATEWAY.toml --out REPORT.json [--session TRANSCRIPT.jsonl] \\
       [--replaces OLD_KEY] [--word ROW=MESSAGE_ID ...] [--record v1-acceptance-record.json]
 """
 import argparse
 import collections
 import contextlib
 import json
+import os
 import pathlib
 import re
 import sqlite3
@@ -32,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import v1_acceptance  # noqa: E402
@@ -79,7 +85,7 @@ FAMILIES = {'claude': 'claude', 'claude-sdk': 'claude', 'claude-agent-sdk': 'cla
 
 def measurable(term):
     """Whether this script can say how much one part of a `used` cell is used."""
-    return term in ('always', 'none') or term in MEASURES or term in KINDS or term in HARNESSES \
+    return term in ('always', 'none') or term.startswith('mcp:') or term in MEASURES or term in KINDS or term in HARNESSES \
         or re.fullmatch(r'command:[a-z_]+', term) is not None
 
 
@@ -147,10 +153,9 @@ def seen(db, human, chat, topic):
     return n
 
 
-def harnesses(db, entry, chat, topic):
-    """The `harness:` evidence of one topic: what the old engine recorded for it
-    and ran its last turn with, and for the entry's own (`entry`) what it serves.
-    One this cannot tell, or has no family for, may be any: all count."""
+def recorded(db, chat, topic):
+    """The harnesses the old engine recorded for a topic: chosen for it, or the
+    one that ran its last turn (None for a turn that does not say)."""
     at = {'chat': chat, 'topic': topic}
     names = {h for (h,) in db.execute(f'SELECT harness FROM new_topic_harness WHERE session_id IN {S}'
                                       f' UNION SELECT execution_harness FROM turns WHERE id = (SELECT max(id) FROM turns WHERE session_id IN {S})', at)}
@@ -159,6 +164,14 @@ def harnesses(db, entry, chat, topic):
                                  ' WHERE entry_chat = :chat AND topic = :topic', at):
         if profile:
             names.add(json.loads(profile).get('harness', 'codex'))
+    return names
+
+
+def harnesses(db, entry, chat, topic):
+    """The `harness:` evidence of one topic: what the old engine recorded, and
+    for the entry's own (`entry`) what it serves. One this cannot tell, or has
+    no family for, may be any: all count."""
+    names = recorded(db, chat, topic)
     if entry:
         names |= {entry['conversation'].get('harness'), *entry.get('adapters', {})}
     if not names or names - set(FAMILIES):
@@ -183,14 +196,101 @@ def evidence(db, terms, entry, human, chat, topic):
     return out
 
 
-def is_set(name, entry, db, human, chat, topic):
-    servers = entry['adapter'].get('mcp_servers')
-    if name == 'mcp_servers' or name.startswith('mcp:'):
-        if not servers or not pathlib.Path(servers).is_file():
-            return False
-        listed = json.loads(pathlib.Path(servers).read_text()).get('servers', [])
-        names = [s.get('name', '') for s in listed] if isinstance(listed, list) else list(listed)
-        return bool(names) if name == 'mcp_servers' else any(name[4:] in n for n in names)
+# The old engine's MCP servers with another name in an entry's list. The core
+# itself gives the controller (`gateway`); the body's status, a server of its
+# own there, is a tool of the foundation's.
+RENAMED = {'gateway': None, 'hmk': ('hmk', 'dmk', 'dmk_recall'), 'matrix': ('matrix', 'matrix_foundation'),
+           'home_publisher': ('home_publisher', 'home')}
+# The fields of a worker's profile that give a server, with its name. The old
+# engine's two Claude workers and its Muse one name them alike.
+FIELDS = {'sharedDmk': 'hmk', 'matrixFoundation': 'matrix_foundation', 'matrixMessaging': 'matrix_chat',
+          'matrixStatusCommand': 'matrix'}
+# Servers this cannot name: they count as any, and nothing stands for them.
+UNKNOWN = 'unreadable: the own list of '
+CONSOLES = pathlib.Path.home() / '.config/dm-claude-console/topics.json'
+
+
+def granted(selection, topic):
+    """Whether the topic was given a Home publisher, by the grant that opts it in
+    (one that expired says that it had it)."""
+    return bool(selection) and (pathlib.Path(selection['grants']) / f'{topic}.json').is_file()
+
+
+def old_servers(db, gateway, consoles, chat, topic):
+    """The names of the MCP servers the old engine gives a topic, from the
+    configuration its workers read. No command, path or credential is kept."""
+    names = recorded(db, chat, topic)
+    if not names:
+        return set()  # It ran nothing there.
+    config, out = tomllib.loads(pathlib.Path(gateway).read_text()), set()
+    # A turn that does not say its harness is of before there was another one.
+    for family in sorted({FAMILIES.get(n or 'codex', n) for n in names}):
+        if family == 'codex':
+            home = pathlib.Path(os.environ.get('CODEX_HOME') or pathlib.Path.home() / '.codex')
+            native = tomllib.loads((home / 'config.toml').read_text()).get('mcp_servers', {})
+            out |= {n for n, server in native.items() if server.get('enabled') is not False}
+            publisher = config['codex'].get('home_publisher')
+            if publisher and publisher['chat_id'] == chat and granted(publisher, topic):
+                out.add('home_publisher')
+            continue
+        worker = config.get('interaction', {}).get(f'{family}_foreground') if family in ('claude', 'muse') else None
+        if not worker:
+            # Its servers are in the harness's own files, which differ per route.
+            out.add(f'{UNKNOWN}{family}')
+            continue
+        command = worker['worker_command']
+        owner = json.loads(pathlib.Path(command[command.index('--profile') + 1]).read_text())
+        for (session,) in db.execute(f'SELECT id FROM sessions WHERE id IN {S}', {'chat': chat, 'topic': topic}).fetchall():
+            selected = json.loads(pathlib.Path(consoles).read_text()).get(str(session)) \
+                if family == 'claude' and pathlib.Path(consoles).is_file() else None
+            profile = json.loads(pathlib.Path(selected).read_text()) if isinstance(selected, str) else owner
+            out |= {n for field, n in FIELDS.items() if profile.get(field)} | set(profile.get('mcpServers') or {})
+            if granted(owner.get('homePublisher') if profile is owner else None, session):
+                out.add('home_publisher')
+    return out
+
+
+def session_servers(path):
+    """{server: calls} of a Claude session's own transcript: every MCP server it
+    was ever offered. Names only."""
+    out, name = {}, re.compile(r'mcp__(.+?)__')
+    with open(path) as lines:
+        for line in lines:
+            if '"mcp__' not in line:
+                continue
+            said = json.loads(line)
+            offered = (said.get('attachment') or {}).get('addedNames') or []
+            content = (said.get('message') or {}).get('content')
+            calls = [c.get('name', '') for c in content if isinstance(c, dict) and c.get('type') == 'tool_use'] \
+                if isinstance(content, list) else []
+            for tool, n in [*((t, 0) for t in offered if isinstance(t, str)), *((t, 1) for t in calls)]:
+                if m := name.match(tool):
+                    out[m[1]] = out.get(m[1], 0) + n
+    return out
+
+
+def listed(entry):
+    """The names of the entry's own list of MCP servers, for its harness."""
+    path = entry['adapter'].get('mcp_servers')
+    if not path or not pathlib.Path(path).is_file():
+        return []
+    servers = json.loads(pathlib.Path(path).read_text()).get('servers', [])
+    if not isinstance(servers, list):
+        return list(servers)
+    family = FAMILIES.get(entry['conversation'].get('harness'))
+    return [s.get('name', '') for s in servers if not family or family in s.get('harnesses', [family])]
+
+
+def lost(old, new):
+    """The servers of `old` that nothing in `new` stands for."""
+    return sorted(n for n in old if (same := RENAMED.get(n, (n,))) and not set(same) & set(new))
+
+
+def is_set(name, entry, db, human, chat, topic, missing=()):
+    if name == 'mcp_servers':
+        return bool(listed(entry)) and not missing
+    if name.startswith('mcp:'):
+        return any(name[4:] in n for n in listed(entry))
     value = entry
     for part in name.split('.'):
         value = value.get(part) if isinstance(value, dict) else None
@@ -219,7 +319,7 @@ def words(given, db, human, chat):
     return out
 
 
-def make(key, entry, store, wanted, record, given=(), now=None, replaces=None):
+def make(key, entry, store, gateway, wanted, record, given=(), now=None, replaces=None, sessions=(), consoles=CONSOLES):
     if entry['conversation']['id'] != key:
         raise ValueError(f'the entry configuration serves {entry["conversation"]["id"]}, not {key}')
     if not re.fullmatch(r'-?[1-9][0-9]*:(0|[1-9][0-9]*)', key):
@@ -234,16 +334,31 @@ def make(key, entry, store, wanted, record, given=(), now=None, replaces=None):
     human = int(entry['human'])
     terms = {part for r in wanted['rows'] for u in r['used'] for part in u.split('+')} - {'always', 'none'}
     terms |= {f'surface:{s}' for r in wanted['rows'] for s in r['surfaces'] if s not in ('telegram', 'daimon', 'owner')}
+    # A topic uses a server that the old engine gives it, not one it never had.
+    servers = {t for t in terms if t.startswith('mcp:')}
     with contextlib.closing(open_store(store)) as db:
-        found = [evidence(db, terms, entry if place == measured[0] else None, human, *place) for place in measured]
+        found = [evidence(db, terms - servers, entry if place == measured[0] else None, human, *place) for place in measured]
+        # Declared for a topic, or used by its session: it must have it. The rest
+        # a session was offered (its account's connectors, a plugin's) is only named.
+        had, seen_there = set(), {}
+        for place in measured:
+            had |= old_servers(db, gateway, consoles, *place)
+        for path in sessions:
+            for n, calls in session_servers(path).items():
+                seen_there[n] = seen_there.get(n, 0) + calls
+        had |= {n for n, calls in seen_there.items() if calls and n != 'daimon'}
+        missing = lost(had, listed(entry))
+        found.append({t: sum(t[4:] in n or n.startswith(UNKNOWN) for n in had) for t in servers})
         return {
             'schema': wanted['schema'], 'conversation': key, 'commit': wanted['commit'],
             'catalogue_sha256': wanted['catalogue_sha256'], 'accepted_commit': record['commit'],
             'made_at': int(time.time() * 1000) if now is None else now,
-            'measured': [f'{c}:{t}' for c, t in measured], 'evidence': {t: max(f[t] for f in found) for t in sorted(terms)},
-            'settings': {s: is_set(s, entry, db, human, chat, topic)
+            'measured': [f'{c}:{t}' for c, t in measured], 'evidence': {t: max(f.get(t, 0) for f in found) for t in sorted(terms)},
+            'settings': {s: is_set(s, entry, db, human, chat, topic, missing)
                          for s in sorted({s for r in wanted['rows'] for s in r['settings']})},
             'words': words(given, db, human, chat),
+            'mcp_servers': {'old': sorted(had), 'new': sorted(listed(entry)), 'lost': missing,
+                            'offered_unused': lost({n for n, calls in seen_there.items() if not calls} - had, listed(entry))},
         }
 
 
@@ -263,19 +378,29 @@ def flag(binary, *args):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('key')
-    for name in ('--entry', '--flag', '--store', '--out'):
+    for name in ('--entry', '--flag', '--store', '--gateway', '--out'):
         p.add_argument(name, required=True)
     p.add_argument('--replaces', metavar='KEY', help='the conversation a fresh topic takes over: its use counts too')
     p.add_argument('--word', action='append', default=[], metavar='ROW=MESSAGE_ID')
+    p.add_argument('--session', action='append', default=[], metavar='TRANSCRIPT',
+                   help="a native Claude session of the topic: a server it used counts too, also one its configuration no longer gives")
+    p.add_argument('--consoles', default=CONSOLES, help="the old engine's selection of consoles (%(default)s)")
     p.add_argument('--record', help='the acceptance record, when it is already here (else fetched with gh)')
     a = p.parse_args()
     try:
         _, wanted = flag(a.flag)
         v1_acceptance.stamped(pathlib.Path(a.flag).parent, wanted['commit'])
         record = v1_acceptance.read_record(a.record, wanted['commit']) if a.record else v1_acceptance.release(wanted['commit'])
-        report = make(a.key, json.loads(pathlib.Path(a.entry).read_text()), a.store, wanted, record, a.word, replaces=a.replaces)
+        report = make(a.key, json.loads(pathlib.Path(a.entry).read_text()), a.store, a.gateway, wanted, record, a.word,
+                      replaces=a.replaces, sessions=a.session, consoles=a.consoles)
         if not any(n for e, n in report['evidence'].items() if not e.startswith(('command:', 'harness:', 'surface:'))):
             print(f'{" and ".join(report["measured"])}: no use in the store. If it takes over another conversation, name that one with --replaces', file=sys.stderr)
+        servers = report['mcp_servers']
+        if servers['lost']:
+            print(f'{a.key} loses MCP servers that the old engine gives it: {", ".join(servers["lost"])}. Add them to'
+                  " the entry's adapter.mcp_servers, or the person lets go of mcp-per-topic", file=sys.stderr)
+        if servers['offered_unused']:
+            print(f'its session was also offered, and never used: {", ".join(servers["offered_unused"])}', file=sys.stderr)
         pathlib.Path(a.out).write_text(json.dumps(report, indent=1) + '\n')
         code, verdict = flag(a.flag, a.key, pathlib.Path(a.out).resolve())
     except (ValueError, KeyError, OSError, sqlite3.Error, subprocess.SubprocessError) as e:

@@ -10,7 +10,8 @@ N. the entry dies during a turn: the harness ends it with nobody there, and
 C. the session itself asks another conversation and sets and ends its own
    goal, with the controller's tools.
 M. a topic's sessions have the servers of its list and no other, also after
-   a restart and in a new session.
+   a restart and in a new session; one that the old engine gave the topic and
+   its list lacks holds the move.
 H. each topic gets its own Home grant: one without a grant has no publisher.
 P. the account pool's seat is the only way to pay a topic's Claude has, and
    it stays with the session across a restart.
@@ -24,6 +25,7 @@ import contextlib
 import json
 import os
 import pathlib
+import sqlite3
 import sys
 import tempfile
 import time
@@ -34,6 +36,9 @@ from j_direct import Node, answers, asked, consultation, returned  # noqa: E402
 from j_entry_alerts import alerts_config, failing_turns, published  # noqa: E402
 from j_files import BIN, CHAT, Rig, wait  # noqa: E402
 from routes import entry_adapter  # noqa: E402
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'scripts'))
+import topic_acceptance  # noqa: E402
 
 MCP_SERVER = str(pathlib.Path(__file__).resolve().parents[1] / 'native_fixtures' / 'mcp_server.py')
 SERVER = {'command': sys.executable, 'args': [MCP_SERVER]}
@@ -217,6 +222,51 @@ def servers(route):
         assert len(list(state.glob('native-*.json'))) == 2, 'the same session'
 
 
+def moved_servers(route):
+    """The servers of a topic in the old engine against its entry's list, as
+    the move's report compares them, and against what its session then has."""
+    with tempfile.TemporaryDirectory(prefix='core-old-') as tmp:
+        old = pathlib.Path(tmp)
+        plain = {'command': '/bin/true'}
+        (old / 'owner.json').write_text(json.dumps({'sharedDmk': {'x': 1}, 'mcpServers': {'drive': plain}}))
+        (old / 'config.toml').write_text(''.join(f'[mcp_servers.{n}]\ncommand="/bin/true"\n' for n in ('drive', 'hmk'))
+                                         + '[mcp_servers.off]\ncommand="/bin/true"\nenabled=false\n')
+        gateway = old / 'gateway.toml'
+        gateway.write_text(f'[codex]\n[interaction.claude_foreground]\nworker_command=["x", "--profile", "{old}/owner.json"]\n')
+        with contextlib.closing(sqlite3.connect(':memory:')) as db, codex_home(old):
+            db.executescript("""CREATE TABLE sessions(id, chat_id, thread_id); CREATE TABLE new_topic_harness(session_id, harness);
+                CREATE TABLE turns(id, session_id, execution_harness); CREATE TABLE interaction_creations(entry_chat, topic, doc);""")
+            db.execute('INSERT INTO sessions VALUES(1, ?, 8)', (CHAT,))
+            db.execute('INSERT INTO turns VALUES(1, 1, ?)', (topic_acceptance.FAMILIES[route],))
+            had = topic_acceptance.old_servers(db, gateway, old / 'none.json', CHAT, 8)
+        assert had == {'drive', 'hmk'}, had
+        entry = {'conversation': {'harness': route}, 'adapter': {'mcp_servers': listed(old, [{'name': 'drive', **SERVER}])}}
+
+        def judged():
+            lost = topic_acceptance.lost(had, topic_acceptance.listed(entry))
+            return lost, topic_acceptance.is_set('mcp_servers', entry, None, 0, CHAT, 8, lost)
+        assert judged() == (['hmk'], False), judged()
+        chosen = [{'name': 'drive', **SERVER}, {'name': 'dmk', **SERVER}]
+        listed(old, chosen)
+        assert judged() == ([], True), judged()
+        with topic(route, lambda root: {'mcp_servers': listed(root, chosen)}) as x:
+            x.say('Work here')
+            wait('the answer', lambda: settled(x, 'Work here'))
+            assert not topic_acceptance.lost(had, used(x)), used(x)
+
+
+@contextlib.contextmanager
+def codex_home(path):
+    was = os.environ.get('CODEX_HOME')
+    os.environ['CODEX_HOME'] = str(path)
+    try:
+        yield
+    finally:
+        os.environ.pop('CODEX_HOME')
+        if was is not None:
+            os.environ['CODEX_HOME'] = was
+
+
 def home_grants():
     with tempfile.TemporaryDirectory(prefix='core-grants-') as tmp:
         grants = pathlib.Path(tmp)
@@ -304,6 +354,8 @@ if __name__ == '__main__':
          ('C Muse: its session asks another conversation and rules its own goal', lambda: controller('acp-muse')),
          ('M Claude: every session of the topic has the servers of its list', lambda: servers('claude-agent-sdk')),
          ('M Codex: every session of the topic has the servers of its list', lambda: servers('codex')),
+         ('M Claude: a server the old engine gave and the entry lacks holds the move', lambda: moved_servers('claude-agent-sdk')),
+         ('M Codex: a server the old engine gave and the entry lacks holds the move', lambda: moved_servers('codex')),
          ('H Codex: a topic gets its own Home grant, another gets none', home_grants),
          ("P Claude: the pool's seat is the only way to pay, across a restart", seat),
          ('F a failure streak is told once to the person, and its end', told_of_failures)])

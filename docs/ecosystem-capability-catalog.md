@@ -100,7 +100,8 @@ hold again at the flip itself; a conversation that flipped is never held:
 
 ```sh
 python3 -B scripts/topic_acceptance.py $KEY --entry $ST/entry.json \
-  --flag $PKG/bin/daimon-engine-flag --store $OLD_STORE --out $WORK/acceptance.json
+  --flag $PKG/bin/daimon-engine-flag --store $OLD_STORE \
+  --gateway $OLD_GATEWAY_TOML --out $WORK/acceptance.json
 $PKG/bin/daimon-engine-flag acceptance $KEY $WORK/acceptance.json   # judges it, moves nothing
 ```
 
@@ -118,6 +119,15 @@ without a row. With `--replaces KEY`, a fresh topic is held to what
 it uses itself and to what the one it takes over uses, each with its own harness;
 a harness the report cannot tell counts as any. `begin KEY
 old`, `abort`, `stop` and `recover` never ask for a report.
+
+The report compares the MCP servers that the old engine gives the topic (its
+Gateway's configuration, the topic's console profile, its Home grant) with the
+entry's list, and prints the ones that are lost. With one lost, or an old list
+it cannot read (a harness whose servers are in its own files), `mcp_servers` is
+not set, so `mcp-per-topic` holds the move. A `used` cell `mcp:NAME` counts the
+servers of that name that the topic had. For a Claude topic,
+`--session TRANSCRIPT` adds the servers its session called, also when its
+configuration no longer gives them, and names those it was only offered.
 
 A conversation the new core creates by itself has nothing to lose and is not
 gated. The report is evidence honestly gathered, not a signature: whoever can
@@ -634,6 +644,6 @@ Counts: keep 185, doubt 60, drop 33, transition 18, next-stage 1, out-of-scope 1
 | c-background-wait | Given a turn left a task running in the background, when the task ends, then it wakes the conversation, and an incoming message does not end it | #Rewrite | keep | P | core | `tests/core_routes/journeys.py::J16 claude-agent-sdk: a goal waits for its background work, which wakes it`<br>`tests/core_routes/journeys.py::J19 acp-antigravity: background work survives an incoming turn` | Shown on the test entry only. | daimon: missing | missing | always | — | — |
 | s-failure-notice-way-out | Given a conversation whose turns fail, when the person is told, then the notice names the cause and the way out, and an all-clear follows | #Rewrite | keep | P | core | — | — | telegram: `tests/core_routes/topic_rows.py::F a failure streak is told once to the person, and its end` | shown | always | — | — |
 | mem-moved-harvest | Given a conversation served by the new core, when its memory is harvested, then its exchanges reach the daimon's memory as they did before the move | DMK | keep | P | core | — | The harvest reads the old engine's store only (#1828). | daimon: missing | missing | always | — | — |
-| mcp-per-topic | Given a topic with its own MCP servers, when it moves, then its sessions have the same servers | #Rewrite | keep | P | core | `tests/core_routes/kit_checks.py::K72 Claude runs the owner's MCP servers and no other`<br>`tests/core_routes/kit_checks.py::K9 the owner's MCP servers reach Codex, the rest are left out` | Which servers a topic had is not compared with what its entry gives (#1832 is Codex only). | daimon: `tests/core_routes/topic_rows.py::M Claude: every session of the topic has the servers of its list`<br>daimon: `tests/core_routes/topic_rows.py::M Codex: every session of the topic has the servers of its list` | missing | always | mcp_servers | — |
+| mcp-per-topic | Given a topic with its own MCP servers, when it moves, then its sessions have the same servers | #Rewrite | keep | P | core | `tests/core_routes/kit_checks.py::K72 Claude runs the owner's MCP servers and no other`<br>`tests/core_routes/kit_checks.py::K9 the owner's MCP servers reach Codex, the rest are left out` | — | daimon: `tests/core_routes/topic_rows.py::M Claude: every session of the topic has the servers of its list`<br>daimon: `tests/core_routes/topic_rows.py::M Codex: every session of the topic has the servers of its list`<br>daimon: `tests/core_routes/topic_rows.py::M Claude: a server the old engine gave and the entry lacks holds the move`<br>daimon: `tests/core_routes/topic_rows.py::M Codex: a server the old engine gave and the entry lacks holds the move` | shown | always | mcp_servers | — |
 | cmd-icon | Given a topic, when /icon, then its icon changes | TeleDaimon | doubt | P | core | — | In the command menu; no use found since 2026-10-06. |
 | cmd-allow-deny | Given a pending permission, when /allow or /deny, then it is settled | TeleDaimon | doubt | P | core | — | In the command menu; no use found since 2026-10-06. |
