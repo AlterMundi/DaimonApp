@@ -343,12 +343,14 @@ def core_texts(path, human, chat):
     return theirs, ours
 
 
-def item(text, number):
+def item(text, number, bare=False):
     """The item of this number in a message, with the lines under it. None if
-    it has none, more than one or an empty one."""
+    it has none, more than one or an empty one. With `bare`, a space after the
+    number is a mark too, as a person writes it."""
     found, here = [], False
+    mark = r'\s*([0-9]+)(?:\s*[.):-](?![0-9])\s*' + (r'|\s+|$' if bare else '') + ')(.*)'
     for line in text.splitlines():
-        if m := re.match(r'\s*([0-9]+)\s*[.):-](?![0-9])\s*(.*)', line):
+        if m := re.match(mark, line):
             here = m[1] == str(number)
             if here:
                 found.append([m[2].strip()])
@@ -387,7 +389,7 @@ def words(given, db, human, chat, answers=()):
         # A chat's messages are numbered in the order they were sent.
         if int(question) not in ours or int(question) >= int(answer):
             raise ValueError(f'--word {row}: message {question} is not one the daimon sent here before {answer}')
-        asked, said = item(ours[int(question)], number), item(theirs[int(answer)], number)
+        asked, said = item(ours[int(question)], number), item(theirs[int(answer)], number, bare=True)
         if not asked or not asked.endswith(f'({row})'):
             raise ValueError(f'--word {row}: the item {number} of the question {question} is not one that ends with ({row})')
         if not said:

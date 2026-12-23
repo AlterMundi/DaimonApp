@@ -271,7 +271,13 @@ class Report(unittest.TestCase):
                 self.make(given)
 
     ASKED = 'Each number decides one row.\n1. No drafts? (a)\n2. No icon\n   for now? (b)\n3. Which? (c) or not\n4. Same? (d)'
-    ANSWERED = 'ok\n1. yes\n2) yes, but\n  only this one\n4. yes\n4. no\n5.\n3.5 hours'
+    ANSWERED = 'ok\n1 yes\n2) yes, but\n  only this one\n4. yes\n4. no\n5.\n3.5 hours'
+
+    def test_the_mark_of_an_item(self):
+        for text, bare, want in (('1 sí', True, 'sí'), ('1 sí', False, None), ('1 - sí', True, 'sí'), ('1. sí', True, 'sí'),
+                                 ('1 sí\n2 no', True, 'sí'), ('1. sí\n1 no', True, None), ('1 sí\n1) no', True, None), ('1\nsí', True, None),
+                                 ('1 sí\n1', True, None), ('1.5 no', True, None), ('10 no', True, None), ('1°', True, None)):
+            self.assertEqual(report.item(text, 1, bare), want, (text, bare))
 
     def test_a_numbered_answer_is_a_word_for_the_row_its_question_named(self):
         """In the old store, and in the database of a conversation of the new core."""

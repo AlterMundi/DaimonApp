@@ -121,8 +121,8 @@ Several rows may be asked in one numbered message. Each answer is one word, cite
 as `telegram:QUESTION_ID/ANSWER_ID#N` (`--word ROW=QUESTION_ID/ANSWER_ID#N`): what a
 number means is fixed before it is answered. The script checks in the store that
 the daimon sent the question before the answer, that its item N ends in `(ROW)`,
-and that the answer has exactly one item N (`N.`, `N)`, `N-` or `N:` at the start of
-a line) with text; the report shows both together, and whoever reads it judges
+and that the answer has exactly one item N (`N.`, `N)`, `N-`, `N:` or, in the answer
+alone, `N` and a space, at the start of a line) with text; the report shows both together, and whoever reads it judges
 whether the answer lets go. A whole message and one of its numbers are never two
 words. `--answers DIR/core.sqlite` reads both messages from a conversation of the
 new core. In a `decision` cell the check of the catalog sees only the form.
