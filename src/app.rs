@@ -33,6 +33,8 @@ mod attention;
 mod auth;
 mod backend;
 mod claude_status;
+#[cfg(unix)]
+mod control_places;
 pub(crate) mod controller;
 mod conversation_inputs;
 mod conversation_requests;
