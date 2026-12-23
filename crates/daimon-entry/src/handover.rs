@@ -35,7 +35,7 @@
 use std::path::{Path, PathBuf};
 
 use daimon_continuity_bridge::{
-    Target, closing_message, old_to_core, read_m1, write_carried_files,
+    Target, closing_message, no_goal_left, old_to_core, read_m1, write_carried_files,
 };
 use daimon_core::Core;
 use daimon_core::engine::ConversationBundle;
@@ -124,7 +124,7 @@ fn bare(digest: &str) -> &str {
 /// The refusal of a move with a goal, with the steps out.
 fn goal_refusal(found: &[String]) -> String {
     format!(
-        "not moved: {}. No conversation with a goal moves, in any status. Check the flag first \
+        "not moved: {}. A conversation moves only without a goal, or with its goal cleared. Check the flag first \
          (daimon-engine-flag STORE handover KEY): the held start aborts the handover itself when \
          it can; if one is still in progress, abort it (daimon-engine-flag STORE abort ID REASON). \
          Then keep the goal's text in the continuity seed, have it cleared on the old engine \
@@ -135,18 +135,27 @@ fn goal_refusal(found: &[String]) -> String {
 }
 
 /// No conversation with a goal is moved (Nicolás, 2026-12-22: "No mudemos
-/// sesiones con objetivos"), whatever its status. Every source of the M1
+/// sesiones con objetivos"): its goal is cleared first. Every source of the M1
 /// bundle is read, not only its summary: the contract's goal list (which
 /// must be there), the store's `gateway_goals` table, and the native goal
 /// of the effective native session, which must have been read and found
-/// none. A native goal that was not read, or could not be read, is its own
-/// state and refuses: it is never taken as "no goal". A topic with no
-/// native session needs no native read.
+/// none or cleared (`no_goal_left`, the rule of every gate). A native goal
+/// that was not read, or could not be read, is its own state and refuses: it
+/// is never taken as "no goal". A topic with no native session needs no
+/// native read.
 pub(crate) fn no_goal(m1: &serde_json::Value) -> Result<(), String> {
     let Some(goals) = m1["contract"]["goals"].as_array() else {
         return Err(goal_refusal(&[
             "the bundle's contract has no goal list (contract.goals missing or not a list)".into(),
         ]));
+    };
+    let effective = m1["contract"]["native"]["effective"]["session"].as_str();
+    // Read, and none left. A cleared goal counts only for the session that moves.
+    let none_left = |g: &serde_json::Value| {
+        let status = g["status"].as_str();
+        g["state"] == "observed"
+            && no_goal_left(status)
+            && (status == Some("none") || g["native_session"].as_str() == effective)
     };
     let mut found = Vec::new();
     for g in goals {
@@ -155,7 +164,7 @@ pub(crate) fn no_goal(m1: &serde_json::Value) -> Result<(), String> {
             g["state"].as_str(),
             g["status"].as_str(),
         ) {
-            (Some("native"), Some("observed"), Some("none")) => {}
+            (Some("native"), ..) if none_left(g) => {}
             (Some("native"), Some("observed"), status) => found.push(format!(
                 "a native goal ({}) of session {}",
                 status.unwrap_or("status not recorded"),
@@ -179,16 +188,13 @@ pub(crate) fn no_goal(m1: &serde_json::Value) -> Result<(), String> {
     if table > 0 {
         found.push(format!("{table} row(s) in the store's gateway_goals table"));
     }
-    if let Some(session) = m1["contract"]["native"]["effective"]["session"].as_str() {
-        let read = goals.iter().any(|g| {
-            g["kind"] == "native"
-                && g["native_session"] == session
-                && g["state"] == "observed"
-                && g["status"] == "none"
-        });
+    if let Some(session) = effective {
+        let read = goals
+            .iter()
+            .any(|g| g["kind"] == "native" && g["native_session"] == session && none_left(g));
         if !read && !found.iter().any(|f| f.contains(session)) {
             found.push(format!(
-                "the native goal of the effective native session {session} has no reading of \"none\""
+                "the native goal of the effective native session {session} has no reading of \"none\" or \"cleared\""
             ));
         }
     }
@@ -276,7 +282,7 @@ pub(crate) fn with_closing_notice(
 }
 
 /// No goal in what is actually imported (fresh or kept translation): any
-/// goal document of the conversation that is not ended refuses.
+/// goal document of the conversation refuses, unless it was cleared.
 pub(crate) fn no_goal_imported(bundle: &ConversationBundle) -> Result<(), String> {
     let found: Vec<String> = bundle
         .docs
@@ -284,9 +290,8 @@ pub(crate) fn no_goal_imported(bundle: &ConversationBundle) -> Result<(), String
         .into_iter()
         .flat_map(|goals| goals.values())
         .filter(|g| {
-            let status = g["status"].as_str().unwrap_or_default();
             !(g["objective"].as_str().is_none_or(str::is_empty)
-                || matches!(status, "complete" | "cleared" | "none"))
+                || no_goal_left(g["status"].as_str()))
         })
         .map(|g| {
             format!(
@@ -814,6 +819,38 @@ mod tests {
         };
         // Goal-free: a reading of none for the effective session, no table row.
         assert!(no_goal(&with(json!([read_none.clone()]), json!([]), Some("n"))).is_ok());
+        // Cleared, as the refusal asks: the harness keeps the goal's record.
+        let native = |status: &str, session: &str| json!({"kind": "native", "state": "observed", "status": status, "native_session": session});
+        assert!(no_goal(&with(json!([native("cleared", "n")]), json!([]), Some("n"))).is_ok());
+        // The same rule in both gates, status by status.
+        for (status, moves) in [
+            ("none", true),
+            ("cleared", true),
+            ("active", false),
+            ("paused", false),
+            ("complete", false),
+            ("failed", false),
+        ] {
+            let listed = with(json!([native(status, "n")]), json!([]), Some("n"));
+            assert_eq!(no_goal(&listed).is_ok(), moves, "listed {status}");
+            let docs = [(
+                "goal".to_string(),
+                [("n".to_string(), json!({"objective": "o", "status": status}))].into(),
+            )];
+            let imported = ConversationBundle::new(ConversationId::new("c"), docs.into());
+            assert_eq!(
+                no_goal_imported(&imported).is_ok(),
+                moves,
+                "imported {status}"
+            );
+        }
+        // Cleared in another session says nothing of the one that moves.
+        for goals in [
+            json!([native("cleared", "m")]),
+            json!([native("cleared", "m"), read_none.clone()]),
+        ] {
+            assert!(no_goal(&with(goals, json!([]), Some("n"))).is_err());
+        }
         // A topic with no native session needs no native read.
         assert!(no_goal(&with(json!([]), json!([]), None)).is_ok());
         for (why, m1) in [

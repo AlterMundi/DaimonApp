@@ -204,12 +204,13 @@ nothing is redone on its own.
 `cargo run -p daimon-continuity-bridge --example census -- BUNDLE.json.gz`
 prints how many of each row an export holds, read only.
 
-No conversation with a goal moves, in any status (Nicolás, 2026-12-22: "No
-mudemos sesiones con objetivos"): the held start refuses to import a bundle
+No conversation with a goal moves; its goal is cleared first (Nicolás,
+2026-12-22: "No mudemos sesiones con objetivos"). The held start refuses to import a bundle
 whose contract does not list its goals, lists a Gateway goal, a native goal
-the adapter read with a status other than none, or a native goal that could
-not be read; whose `gateway_goals` table holds a row; or whose effective
-native session has no native read that says none. "Could not read" is its own
+the adapter read with a status other than none or cleared (Claude's transcript
+keeps the record of a goal `/goal clear` ended; a cleared goal of another
+session does not count), or a native goal that could not be read; whose `gateway_goals` table holds a row; or whose effective
+native session has no native read that says none or cleared. "Could not read" is its own
 state and refuses; it is never written as "no goal". The imported bundle is
 checked again (a kept translation too). The handover stays begun: the
 operator checks the flag first (`daimon-engine-flag STORE handover KEY`) and, if
