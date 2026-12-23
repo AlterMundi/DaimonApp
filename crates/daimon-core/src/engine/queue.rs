@@ -236,7 +236,10 @@ impl Core {
             || self.halting(id).is_some()
             || conv.and_then(|c| c.session.as_ref()).is_some_and(|sid| {
                 self.left.contains(sid)
-                    || self.links.get(sid).is_some_and(|l| l.leaving().is_some())
+                    || self
+                        .links
+                        .get(sid)
+                        .is_some_and(|l| l.leaving().is_some() || l.closes())
                     || (!self.link(sid).alone && !self.open_attempts(sid).is_empty())
             })
     }
@@ -268,6 +271,10 @@ impl Core {
             own.unwrap_or(format!(
                 "the {harness} worker has not said yet that no turn runs"
             ))
+        } else if link.is_some_and(|l| l.shut) {
+            format!("{harness} is in a turn it opened by itself")
+        } else if link.is_some_and(|l| l.closing.is_some()) {
+            format!("the {harness} worker is about to leave")
         } else {
             "the last turn has not said whether it took a message".into()
         }
@@ -325,6 +332,9 @@ impl Core {
         let Some(conv) = self.state.conversations.get(id).cloned() else {
             return;
         };
+        if self.crossing_holds(id) {
+            return;
+        }
         let Some(sid) = conv.session.clone() else {
             return; // No harness selected: originals wait (no default, F9).
         };
@@ -338,7 +348,7 @@ impl Core {
         // on until it is gone, also where nobody asked for a stop (a deadline).
         // So may a steer that has no answer yet.
         let link = self.link(&sid);
-        let busy = link.leaving().is_some() || link.steers_since.is_some();
+        let busy = link.leaving().is_some() || link.closes() || link.steers_since.is_some();
         if session.state != SessionState::Open || !link.opened || busy {
             return;
         }

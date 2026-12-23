@@ -1238,6 +1238,12 @@ RestartSec=2
 WantedBy=default.target
 ```
 
+`entry.json` and the MCP server lists name `current` too, never a release: the entry resolves them once, as it starts, to
+the release it runs. When `current` names another release the entry, at rest, has that one run the first phase of its
+start, leaves with status 75 and is started again by its unit; a release that does not start is left again for the one
+before: [One update for every Topic](core-topics-update.md). `daimon-entry check CONFIG` is that first phase alone, and
+`GET /v1/release` says which release runs and why it has not crossed.
+
 Neither unit sets a memory limit: no `MemoryHigh` and no `MemoryMax` per
 topic. The harness and every command of its turns (builds, tests, media
 rendering with ffmpeg) run inside the entry unit's cgroup, and a cap there

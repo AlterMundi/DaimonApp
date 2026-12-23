@@ -792,6 +792,7 @@ impl Core {
                 core.found.remove(conversation);
                 let ended = conv.session.as_ref();
                 if ended.is_some_and(|sid| core.ended_by_stop.remove(sid)) {
+                    core.crossing_reopened(conversation);
                     core.restart_worker(conversation);
                 }
                 conv.automatic = crate::model::Automatic::default();
@@ -1299,9 +1300,7 @@ impl Core {
     ) {
         // With the harness's background work pending the goal waits for its
         // end instead of continuing.
-        let checked = self
-            .continuation_check(sid, goal_revision)
-            .and_then(|()| self.background_check(sid));
+        let checked = self.hook_check(sid, goal_revision);
         let decision = match checked {
             Ok(()) => {
                 let Some(session) = self.state.sessions.get(sid).cloned() else {
@@ -1365,6 +1364,42 @@ impl Core {
             });
         }
         self.send(sid, Request::Continuation { request, decision });
+    }
+
+    /// Whether the harness's loop may go on now. Something short may hold a
+    /// goal that would: the entry has not accounted for its journal yet, or
+    /// another version of the core is current and the adapter is asked first
+    /// whether it is at rest. The harness does not ask again, so the refused
+    /// continuation becomes the goal's one stored wake, in the write of the
+    /// refusal, and exactly one turn takes it: the core's own once nothing
+    /// holds it, here or in the next process.
+    fn hook_check(
+        &mut self,
+        sid: &SessionId,
+        goal_revision: u64,
+    ) -> Result<(), ContinuationRefusal> {
+        let Some(conversation) = self.state.sessions.get(sid).map(|s| s.conversation.clone())
+        else {
+            return Err(ContinuationRefusal::Held);
+        };
+        let accounting = self.ingress_owed.remove(&conversation);
+        let checked = self
+            .continuation_check(sid, goal_revision)
+            .and_then(|()| self.background_check(sid));
+        if accounting {
+            self.ingress_owed.insert(conversation.clone());
+        }
+        checked?;
+        let leaving = self.crossing.is_some() && self.link(sid).caps().close_at_rest;
+        if !accounting && !leaving {
+            return Ok(());
+        }
+        // Its hook has asked: none is to come, and nothing waits for one.
+        self.hook_window.remove(&conversation);
+        self.became_eligible(&conversation, "its next step was held for a moment", None);
+        self.owe_ingress(&conversation);
+        self.ask_soon(&conversation);
+        Err(ContinuationRefusal::Held)
     }
 
     // ---- goal resume ----------------------------------------------------

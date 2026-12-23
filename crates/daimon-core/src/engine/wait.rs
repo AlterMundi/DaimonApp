@@ -487,6 +487,11 @@ impl Core {
                 halt.hold(&tasks);
             }
         }
+        if tasks.is_empty()
+            && let Some(s) = self.state.sessions.get(sid)
+        {
+            self.ask_soon(&s.conversation.clone());
+        }
         let Some(conversation) = self.state.sessions.get(sid).map(|s| s.conversation.clone())
         else {
             return;

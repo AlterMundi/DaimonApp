@@ -946,7 +946,8 @@ or the adapter's configuration, never from the harness's ambient environment
 `late_text(id, turn?, text)` (1.6), `message(turn, number, text)` and
 `silent(turn)` (1.7, optional), `steer_read(attempt)` and the `unread` flag
 of a steer's answer (1.12, optional, *Words before work* above),
-`compacted(turn?)` (1.13, optional), `halted(order, runs?, background[])` (1.15). A
+`compacted(turn?)` (1.13, optional), `halted(order, runs?, background[])` (1.15),
+`close(stays|rests|closed)` (1.16). A
 completed `outcome` may carry `files` (1.9, *Files* above). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another
@@ -1033,6 +1034,42 @@ lost:
 - A goal continuation carries the objective in full on the first one of a
   worker, when the revision changes and after a compaction; otherwise a short
   reference to the revision and `goal_get`.
+
+### Leaving at rest for another release (contract 1.16)
+
+Rest is what the adapter declares, never what the core infers. When another
+release is current (`Core::update_to`), the core asks each session with no
+turn of its own whether the end of its worker would cut anything
+(`close_at_rest`, only where that capability is declared). The adapter looks
+then, with everything its harness said so far read, and answers `close` with
+`stays {why}` or `rests`. One that rests goes on as it was, and says `stays`
+by itself the moment that something begins.
+
+Once every session rests and nothing is being sent (`Core::resting`, which
+names that moment), the entry has the other release look whether it can start,
+with every worker still up. Then it says `Core::leave` for that same moment;
+anything that began since has withdrawn it. Each adapter gets `leave`, looks
+again, closes its harness's input and answers `closed` once that ended and
+everything is written.
+
+So a close ends in one of two ways, closed or withdrawn because there is work,
+and no answer asks for more time. A turn that the harness opens in the very
+moment that its input closes withdraws it too (`stays` with `shut`): it is not
+cut, the worker takes nothing more and ends by itself after it, and another
+one serves what waits. Until then the turn may run, so a Stop is not confirmed;
+a Stop does end it. A worker told to leave that does not, and does not say why,
+is ended after 60 s, whatever it says meanwhile and whatever is current by
+then.
+
+A turn the harness opened by itself and work in the background are not rest;
+neither is what an adapter cannot tell, nor no answer in 30 s. While the
+question is out, or the session rests for it, it is given nothing, and a
+continuation its stop hook asks for is refused and stored as the goal's one
+wake in the same write: exactly one turn takes it, here or in the next process,
+after a person's messages, and only once the entry accounted again for what
+its journal took meanwhile. A session that this process cannot open keeps
+nothing. The entry ends once every session closed:
+[One update for every Topic](core-topics-update.md).
 
 ### A.4 Minimal reference harness and conformance suite
 

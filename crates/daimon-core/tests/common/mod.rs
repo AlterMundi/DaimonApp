@@ -7,7 +7,7 @@ use std::path::Path;
 
 use daimon_core::contract::{
     AdapterEvent, CONTRACT_VERSION, Capabilities, Descriptor, IdentityCheck, InterruptSupport,
-    NativeGoal, Request, TurnInput,
+    NativeGoal, RecoveredTurn, Request, TurnInput,
 };
 use daimon_core::engine::{Incoming, NewConversation};
 use daimon_core::ids::{
@@ -207,6 +207,11 @@ impl Sim {
 
     /// The worker of a session announces itself and opens.
     pub fn boot(&mut self, sid: &SessionId) {
+        self.boot_with(sid, Vec::new());
+    }
+
+    /// The same, with what its journal holds of turns the core recovers.
+    pub fn boot_with(&mut self, sid: &SessionId, recovered: Vec<RecoveredTurn>) {
         let caps = self
             .caps
             .get(sid)
@@ -239,7 +244,7 @@ impl Sim {
                     identity: IdentityCheck::Attestation {
                         identity: "b@e".into(),
                     },
-                    recovered: Vec::new(),
+                    recovered,
                 },
             );
         }

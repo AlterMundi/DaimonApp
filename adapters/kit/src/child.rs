@@ -263,6 +263,11 @@ impl Proc {
             .is_ok()
     }
 
+    /// Closes its input: a harness at rest then ends by itself.
+    pub fn close_input(&mut self) {
+        self.stdin = None;
+    }
+
     /// Who it is, as seen when it started; none when it ended at once.
     pub fn process(&self) -> Option<&ProcessId> {
         self.process.as_ref()

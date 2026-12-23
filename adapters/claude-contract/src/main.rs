@@ -49,6 +49,7 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         acceptance_receipt: true,
         work_receipt: true,
         controller_tools: true,
+        close_at_rest: true,
         halt: true,
         attachments: vec!["image/*".into(), "audio/*".into()],
         // Claude lists its tasks, says how each ended and reopens its own
@@ -301,6 +302,12 @@ impl Backend for Claude {
     }
     fn transcript(&self, _kit: &Kit) -> Option<String> {
         self.0.transcript()
+    }
+    fn rest(&mut self, _kit: &mut Kit) -> Result<(), daimon_adapter_kit::Unrest> {
+        self.0.rest()
+    }
+    fn leave(&mut self) -> bool {
+        self.0.leave()
     }
     fn runs(&mut self, _kit: &mut Kit) -> Runs {
         self.0.runs()

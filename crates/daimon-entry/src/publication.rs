@@ -89,11 +89,7 @@ impl Publisher {
         conversation: &str,
     ) -> Result<Self, String> {
         let failed = |e: &dyn std::fmt::Display| format!("matrix_publication: {e}");
-        cfg.validate().map_err(|e| failed(&e))?;
-        cfg.signer().map_err(|e| failed(&e))?;
-        let human = human
-            .parse()
-            .map_err(|_| failed(&format!("the paired human {human} is not a Telegram id")))?;
+        let human = check(&cfg, human)?;
         let mut conn = Connection::open(dir.join("publications.sqlite")).map_err(|e| failed(&e))?;
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(|e| failed(&e))?;
@@ -378,6 +374,16 @@ fn hold_cli_inner(args: &[String]) -> Result<Value, (i32, String)> {
         v
     })
     .map_err(failed)
+}
+
+/// What the publications need to be served, read only: the paired human.
+pub(crate) fn check(cfg: &PublicationConfig, human: &str) -> Result<i64, String> {
+    let failed = |e: &dyn std::fmt::Display| format!("matrix_publication: {e}");
+    cfg.validate().map_err(|e| failed(&e))?;
+    cfg.signer().map_err(|e| failed(&e))?;
+    human
+        .parse()
+        .map_err(|_| failed(&format!("the paired human {human} is not a Telegram id")))
 }
 
 /// The socket's configuration: both or neither.

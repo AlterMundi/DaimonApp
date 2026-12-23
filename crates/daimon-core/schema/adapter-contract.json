@@ -434,6 +434,24 @@
           "type": "object"
         },
         {
+          "description": "Answer to [`Request::CloseAtRest`] and [`Request::Leave`] (1.16).",
+          "properties": {
+            "answer": {
+              "$ref": "#/$defs/CloseAnswer",
+              "description": "Answer."
+            },
+            "event": {
+              "const": "close",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "answer"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Answer to [`Request::Halt`] (1.15), again each time it changes until\nthe halt is over: with `runs`, a turn that the core did not give, or a\nsubagent, is at work and was asked to stop. Without it, every kind of\nwork is known to be over: evidence of the harness now, never an\nassumption, and only for now. An adapter that cannot tell says so in\n`runs`.",
           "properties": {
             "background": {
@@ -941,6 +959,11 @@
           ],
           "description": "The adapter reports the harness's own background work (tasks,\nsubagents) and its end ([`AdapterEvent::Background`], 1.14). Absent:\nit does not, and the session is told so when it registers a worker."
         },
+        "close_at_rest": {
+          "default": false,
+          "description": "The adapter can say whether its session is at rest, and leave then\n(1.16): [`Request::CloseAtRest`]. Without it the core never takes the\nsession for one at rest, and an update waits.",
+          "type": "boolean"
+        },
         "controller_tools": {
           "description": "The session can make controller calls.",
           "type": "boolean"
@@ -1038,6 +1061,60 @@
         "id"
       ],
       "type": "object"
+    },
+    "CloseAnswer": {
+      "description": "What an adapter asked to end at rest answers (1.16). There is no answer\nthat asks for more time: it is at rest, or it stays because of work.",
+      "oneOf": [
+        {
+          "description": "It is not at rest, or cannot tell: the session goes on as it was. Also\nsaid of itself by one that had accepted, when something began.",
+          "properties": {
+            "shut": {
+              "default": false,
+              "description": "A turn began in the moment it was leaving, and its harness has no\ninput any more: this worker takes nothing more, and ends by itself\nonce that turn is over.",
+              "type": "boolean"
+            },
+            "state": {
+              "const": "stays",
+              "type": "string"
+            },
+            "why": {
+              "description": "What runs, by name, or what it cannot tell; for a person.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "why"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "It is at rest.",
+          "properties": {
+            "state": {
+              "const": "rests",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Its harness ended and everything is written: the process leaves.",
+          "properties": {
+            "state": {
+              "const": "closed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "ConsultScope": {
       "description": "The consulted side's scope.",
@@ -2249,6 +2326,32 @@
           "required": [
             "op",
             "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contract 1.16, where `close_at_rest` is declared, with no turn of the\ncore's running: would the end of this worker cut anything now, a turn\n(also one the harness opened by itself) or work in the background?\nAnswered by [`AdapterEvent::Close`]. One that accepts changes nothing\nyet, and says so at once if anything begins after all; one that cannot\ntell stays. Anything the core gives it afterwards ends the question.",
+          "properties": {
+            "op": {
+              "const": "close_at_rest",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contract 1.16, to an adapter that accepted: leave now, if it is still\nat rest. Answered by [`AdapterEvent::Close`] too.",
+          "properties": {
+            "op": {
+              "const": "leave",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
           ],
           "type": "object"
         },

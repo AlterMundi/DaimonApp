@@ -648,7 +648,7 @@ class Sdk(Harness):
                    'tasks': [{'task_id': w[2].get('task_id') or 'task-' + w[1],
                               'task_type': w[2].get('task_type') or 'local_bash', 'description': 'work',
                               **({} if w[2].get('list_anon') else {'tool_use_id': w[1]})}
-                             for w in self.wakes if w[2].get('wake') != 'at_close']})
+                             for w in self.wakes if w[2].get('wake') not in ('at_close', 'unlisted')]})
 
     def notified(self, tool, d):
         named = {} if d.get('wake_anon') else {'tool_use_id': tool}

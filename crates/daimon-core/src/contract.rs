@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 15,
+    minor: 16,
 };
 
 impl ContractVersion {
@@ -103,6 +103,11 @@ pub struct Capabilities {
     /// [`DURING_TURN`].
     #[serde(default)]
     pub interrupt_at_rest: bool,
+    /// The adapter can say whether its session is at rest, and leave then
+    /// (1.16): [`Request::CloseAtRest`]. Without it the core never takes the
+    /// session for one at rest, and an update waits.
+    #[serde(default)]
+    pub close_at_rest: bool,
     /// The adapter knows everything its harness runs, also a turn that nobody
     /// gave it (work in the background woke it, a subagent goes on), stops it
     /// and says when no turn runs (1.15, [`Request::Halt`]). Without it a
@@ -757,6 +762,16 @@ pub enum Request {
         /// Turn.
         turn: TurnId,
     },
+    /// Contract 1.16, where `close_at_rest` is declared, with no turn of the
+    /// core's running: would the end of this worker cut anything now, a turn
+    /// (also one the harness opened by itself) or work in the background?
+    /// Answered by [`AdapterEvent::Close`]. One that accepts changes nothing
+    /// yet, and says so at once if anything begins after all; one that cannot
+    /// tell stays. Anything the core gives it afterwards ends the question.
+    CloseAtRest,
+    /// Contract 1.16, to an adapter that accepted: leave now, if it is still
+    /// at rest. Answered by [`AdapterEvent::Close`] too.
+    Leave,
     /// Contract 1.15, where `halt` is declared: a person stopped the
     /// conversation. Stop whatever turn the harness runs, whoever opened it,
     /// and let none that it opens by itself go on, until `on` is false.
@@ -805,6 +820,28 @@ pub enum Request {
         /// Reply.
         reply: ControllerReply,
     },
+}
+
+/// What an adapter asked to end at rest answers (1.16). There is no answer
+/// that asks for more time: it is at rest, or it stays because of work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CloseAnswer {
+    /// It is not at rest, or cannot tell: the session goes on as it was. Also
+    /// said of itself by one that had accepted, when something began.
+    Stays {
+        /// What runs, by name, or what it cannot tell; for a person.
+        why: String,
+        /// A turn began in the moment it was leaving, and its harness has no
+        /// input any more: this worker takes nothing more, and ends by itself
+        /// once that turn is over.
+        #[serde(default)]
+        shut: bool,
+    },
+    /// It is at rest.
+    Rests,
+    /// Its harness ended and everything is written: the process leaves.
+    Closed,
 }
 
 /// Adapter → Gateway.
@@ -937,6 +974,11 @@ pub enum AdapterEvent {
     SteerRead {
         /// Attempt.
         attempt: AttemptId,
+    },
+    /// Answer to [`Request::CloseAtRest`] and [`Request::Leave`] (1.16).
+    Close {
+        /// Answer.
+        answer: CloseAnswer,
     },
     /// Answer to [`Request::Halt`] (1.15), again each time it changes until
     /// the halt is over: with `runs`, a turn that the core did not give, or a

@@ -44,6 +44,7 @@
 
 mod alerts;
 mod body;
+mod crossing;
 mod deliveries;
 mod door;
 mod gateway;
@@ -57,8 +58,10 @@ mod leftover;
 mod media;
 mod operator;
 mod publication;
+mod release;
 mod role;
 mod rollback;
+mod start;
 mod status;
 mod stream;
 mod stream_point;
@@ -723,26 +726,43 @@ fn main() {
     if args.first().map(String::as_str) == Some("publication-hold") {
         std::process::exit(publication::hold_cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("check") {
+        std::process::exit(start::cli(&args[1..]));
+    }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | check <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
-    let config: Config = match std::fs::read(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-    {
+    let path = PathBuf::from(path);
+    let release = release::Release::here();
+    let trial = crossing::gate(&path, release.as_ref());
+    let config = match release::load(&path, release.as_ref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("bad config: {e}");
+            trial.failed(&format!("bad config: {e}"));
             std::process::exit(2);
         }
     };
-    if let Err(e) = run(config) {
-        eprintln!("daimon-entry failed: {e}");
-        std::process::exit(1);
+    match run(config, &path, release, &trial) {
+        Ok(Ended::Done) => {}
+        Ok(Ended::Crossed) => std::process::exit(release::CROSSED),
+        Err(e) => {
+            eprintln!("daimon-entry failed: {e}");
+            trial.failed(&e);
+            std::process::exit(1);
+        }
     }
+}
+
+/// Why the entry ended.
+enum Ended {
+    /// It serves nothing (a handover that was aborted).
+    Done,
+    /// It left at rest for the release that `current` names.
+    Crossed,
 }
 
 pub(crate) fn core_config(config: &Config) -> CoreConfig {
@@ -774,14 +794,45 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
     }
 }
 
+/// Opens the core of a topic in its store.
+fn open_core(store: &Path, config: CoreConfig) -> Result<Core, String> {
+    let store = Store::open(store).map_err(|e| e.to_string())?;
+    Core::open(store, config, Timestamp::now()).map_err(|e| e.to_string())
+}
+
+/// The core as this topic is served: its conversation is here, on a harness
+/// that has its adapter.
+fn set_home(
+    core: &mut Core,
+    config: &Config,
+    identity: Option<String>,
+    harnesses: &[String],
+) -> Result<(), String> {
+    // A copy a handover imported runs here once the flag released it (also
+    // after a restart between the release and this point).
+    handover::activate(core, &ConversationId::new(&config.conversation.id))?;
+    if let Some(text) = identity {
+        core.set_standing_identity(text);
+    }
+    // The seed is of the first session alone: a topic that has one starts
+    // without it, whatever became of its file.
+    let bound = bound_harness(core, &config.conversation.id);
+    let seed = if bound.is_none() {
+        seed_text(config)?
+    } else {
+        None
+    };
+    prepare(core, config, seed).map_err(|e| e.to_string())?;
+    bound_harness_served(core, config, harnesses)
+}
+
 /// The served conversation, created once with its seed.
 pub(crate) fn prepare(
     core: &mut Core,
     config: &Config,
     seed: Option<String>,
 ) -> Result<(), CoreError> {
-    let workspace = config.dir.join("workspace");
-    let _ = std::fs::create_dir_all(&workspace);
+    let workspace = workspace(config);
     bind_home(
         core,
         config,
@@ -799,6 +850,10 @@ pub(crate) fn prepare(
             arbiter: false,
         },
     )
+}
+
+fn workspace(config: &Config) -> PathBuf {
+    config.dir.join("workspace")
 }
 
 /// Creates the served conversation and binds its first native session with
@@ -844,7 +899,14 @@ fn bind_home(
     Ok(())
 }
 
-fn seed_text(config: &Config) -> Result<Option<String>, String> {
+/// The harness the served conversation is on; none before its first start.
+pub(crate) fn bound_harness(core: &Core, home: &str) -> Option<String> {
+    let conversations = core.observe().conversations;
+    let home = conversations.into_iter().find(|c| c.id.as_str() == home)?;
+    home.harness
+}
+
+pub(crate) fn seed_text(config: &Config) -> Result<Option<String>, String> {
     config
         .conversation
         .seed_file
@@ -882,24 +944,28 @@ fn writer_lock(
     }
 }
 
-fn run(config: Config) -> Result<(), String> {
+/// Starts the entry and serves. Until `trial` is told that it is ready it
+/// takes no message, starts no worker and resumes no goal: one that fails
+/// before leaves the topic as a restart does.
+fn run(
+    mut config: Config,
+    path: &Path,
+    release: Option<release::Release>,
+    trial: &crossing::Trial,
+) -> Result<Ended, String> {
+    let start::Start {
+        control,
+        standing,
+        publication,
+        lacks,
+        // Refused below, once it is known that this entry is the one.
+        identity: _,
+    } = start::Start::of(path, &config, release.as_ref())?;
+    for lack in lacks {
+        eprintln!("daimon-entry: it serves without this: {lack}");
+    }
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
-    let launcher = EntryLauncher::of(&config)?;
-    launcher.check()?;
-    if let Some(file) = &config.relay_secret {
-        media::secret(file)?;
-    }
-    let control = operator::control_secret(&config)?;
-    let standing = config
-        .standing_identity
-        .as_ref()
-        .map(|file| Arc::new(identity::Identity::new(file, &config.dir)));
-    // A role whose duties cannot be read refuses the start.
-    if let Some(role) = &config.role {
-        role.duties()?;
-    }
-    // So does a body orientation or a DMK writer that is not valid.
-    body::check(&config)?;
+    let _ = std::fs::create_dir_all(workspace(&config));
     let key = ConversationKey::new(&config.conversation.id);
     // Opening makes the store when there is none, so it has a path to lock.
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
@@ -908,21 +974,20 @@ fn run(config: Config) -> Result<(), String> {
     // to start. The lock lives beside the flag store both engines share and is
     // held for the life of this process (released by the kernel when it ends).
     let _writer = writer_lock(&config.flag_store, &key)?;
-    // One writer: the flag must name this core the owner before it serves,
-    // or a handover must be moving the conversation here (a held start).
-    let owner = store.owner(&key).map_err(|e| e.to_string())?;
-    let moving = store.handover(&key).map_err(|e| e.to_string())?;
-    let held = match (&owner.engine, &moving) {
-        (Engine::New, None) => false,
-        (Engine::New, Some(_)) => return Err(format!("{key} has a handover in progress")),
-        (Engine::Old, Some(h)) if h.to == Engine::New => true,
-        (Engine::Old, _) => {
-            return Err(format!(
-                "the engine flag names {} the owner of {key}; assign it to new, or move it here by R2 (runbook)",
-                owner.engine
-            ));
+    let held = start::held(&store, &key)?;
+    // The lists are this release's while it runs, whatever `current` names.
+    // Written under the lock: a second entry leaves the first one's as they are.
+    let follower = match release {
+        Some(release) => {
+            let dir = config.dir.join("run");
+            let lists = release::Lists::copy(&mut config, &release, &dir)?;
+            Some(Arc::new(release::Follower::new(
+                release, path, &config, lists,
+            )))
         }
+        None => None,
     };
+    let launcher = EntryLauncher::of(&config)?;
     // No valid standing identity refuses the start. Not silent: holding the
     // writer lock, and with the flag naming this engine the owner, its
     // identity episode is opened first (#1848); a blocked duplicate never
@@ -947,9 +1012,7 @@ fn run(config: Config) -> Result<(), String> {
     let flag = Arc::new(Flag(Mutex::new(store)));
     ledger::install(flag.clone());
 
-    let core_store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
-    let mut core = Core::open(core_store, core_config(&config), Timestamp::now())
-        .map_err(|e| e.to_string())?;
+    let mut core = open_core(&config.dir.join("core.sqlite"), core_config(&config))?;
     if held {
         let ended = handover::incoming(
             &mut core,
@@ -961,31 +1024,44 @@ fn run(config: Config) -> Result<(), String> {
         if let handover::Held::Aborted(reason) = ended {
             // The old engine keeps the conversation; nothing was served here.
             eprintln!("daimon-entry: not serving {key}: {reason}");
-            return Ok(());
+            return Ok(Ended::Done);
         }
     }
-    // A copy a handover imported runs here once the flag released it (also
-    // after a restart between the release and this point).
-    handover::activate(&mut core, &ConversationId::new(&config.conversation.id))?;
+    let harnesses = launcher.harnesses();
+    set_home(&mut core, &config, text, &harnesses)?;
     // The other entries of this engine find it by its name (#1778).
     flag.with(|s| s.register_entry(&key, &config.conversation.name, now()))
         .ok_or("engine flag store poisoned")?
         .map_err(|e| e.to_string())?;
-    if let Some(text) = text {
-        core.set_standing_identity(text);
-    }
-    prepare(&mut core, &config, seed_text(&config)?).map_err(|e| e.to_string())?;
-    let harnesses = launcher.harnesses();
-    bound_harness_served(&core, &config, &harnesses)?;
+    // Everything that can fail comes before anything that acts.
+    let alerting = match config.alerts.clone() {
+        Some(a) => Some((a, alerts::load(&config)?)),
+        None => None,
+    };
+    let writer = match &config.app_stream {
+        Some(_) => Some(app_writer(&config)?),
+        None => None,
+    };
+    let publishing = match publication {
+        Some((cfg, path)) => {
+            let (dir, human, id) = (&config.dir, &config.human, &config.conversation.id);
+            let publisher = publication::Publisher::open(cfg, dir, human, id)?;
+            Some((Arc::new(publisher), door::open(&path)?))
+        }
+        None => None,
+    };
+    let door = config.door.as_deref().map(door::open).transpose()?;
+    let listener = TcpListener::bind(&config.status).map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let mut ready = std::fs::File::create(&config.ready_file)
+        .map_err(|e| format!("{}: {e}", config.ready_file.display()))?;
     let reports = Arc::new(launcher.reports());
     // Before anything is served: what is answered from here on is told.
-    let app = if config.app_stream.is_some() {
-        let (writer, now) = (app_writer(&config)?, Timestamp::now());
+    let app = writer.as_ref().map(|writer| {
+        let now = Timestamp::now();
         let switch = stream_point::Switch::open(&mut core, now, writer.scope());
-        Some(Arc::new(switch))
-    } else {
-        None
-    };
+        Arc::new(switch)
+    });
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
     let config = Arc::new(config);
@@ -1018,8 +1094,7 @@ fn run(config: Config) -> Result<(), String> {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         std::thread::spawn(move || gateway::run(&handle, &config, &flag));
     }
-    if let Some(a) = config.alerts.clone() {
-        let state = alerts::load(&config)?;
+    if let Some((a, state)) = alerting {
         let (handle, config, flag, identity) = (
             handle.clone(),
             config.clone(),
@@ -1030,8 +1105,7 @@ fn run(config: Config) -> Result<(), String> {
             alerts::run(&handle, &config, &a, &flag, identity.as_ref(), state);
         });
     }
-    if let Some(app) = app.clone() {
-        let writer = app_writer(&config)?;
+    if let Some((app, writer)) = app.clone().zip(writer) {
         let (handle, home, space) = (
             handle.clone(),
             config.conversation.id.clone(),
@@ -1043,17 +1117,7 @@ fn run(config: Config) -> Result<(), String> {
         let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || identity.watch(&handle, &config));
     }
-    if let Some((cfg, path)) = publication::configured(
-        config.matrix_publication.as_ref(),
-        config.publication_socket.as_ref(),
-    )? {
-        let publisher = Arc::new(publication::Publisher::open(
-            cfg,
-            &config.dir,
-            &config.human,
-            &config.conversation.id,
-        )?);
-        let listener = door::open(&path)?;
+    if let Some((publisher, listener)) = publishing {
         let socket = Arc::new(publication::Socket {
             handle: handle.clone(),
             config: config.clone(),
@@ -1063,13 +1127,10 @@ fn run(config: Config) -> Result<(), String> {
         });
         std::thread::spawn(move || publication::serve(&listener, &socket));
     }
-    if let Some(path) = &config.door {
-        let listener = door::open(path)?;
+    if let Some(listener) = door {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         std::thread::spawn(move || door::serve(&listener, &handle, &config, &flag));
     }
-    let listener = TcpListener::bind(&config.status).map_err(|e| e.to_string())?;
-    let addr = listener.local_addr().map_err(|e| e.to_string())?;
     {
         let (handle, config) = (handle.clone(), config.clone());
         let home = config.conversation.id.clone();
@@ -1078,8 +1139,19 @@ fn run(config: Config) -> Result<(), String> {
             home: home.clone(),
             harnesses,
         };
+        let follower = follower.clone();
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
+                if (req.method.as_str(), req.path.as_str()) == ("GET", "/v1/release") {
+                    return match follower.as_ref().map(|f| f.status(&handle)) {
+                        Some(Some(v)) => (200, v.to_string()),
+                        Some(None) => (500, json!({ "error": "no answer" }).to_string()),
+                        None => (
+                            404,
+                            json!({ "error": "not run from a release" }).to_string(),
+                        ),
+                    };
+                }
                 operator::serve(&handle, &home, control.as_deref(), req)
                     .or_else(|| deliveries::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| {
@@ -1101,13 +1173,25 @@ fn run(config: Config) -> Result<(), String> {
             });
         });
     }
-    let mut ready = std::fs::File::create(&config.ready_file).map_err(|e| e.to_string())?;
     let _ = writeln!(
         ready,
         "{}",
         json!({ "status": addr.to_string(), "pid": std::process::id() })
     );
-    host.run(|| false).map_err(|e| e.to_string())
+    trial.ready();
+    if let Some(follower) = &follower {
+        let (follower, handle) = (follower.clone(), handle.clone());
+        std::thread::spawn(move || follower.run(&handle));
+    }
+    loop {
+        host.step(Duration::from_millis(25))
+            .map_err(|e| e.to_string())?;
+        if host.core.crossed() && follower.as_ref().is_some_and(|f| f.may_leave(&mut host)) {
+            eprintln!("daimon-entry: at rest; leaving for the current release");
+            host.shutdown();
+            return Ok(Ended::Crossed);
+        }
+    }
 }
 
 /// The writer of the app's stream, for this conversation.
@@ -1292,7 +1376,7 @@ mod tests {
             attachments: "/a".into(),
             running: Arc::default(),
         };
-        let reports = launcher.reports();
+        let reports = Arc::new(launcher.reports());
         let health = || {
             let mut health = json!({});
             reports.add(&mut health);

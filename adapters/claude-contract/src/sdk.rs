@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, Waited,
-    bridge,
+    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, Unrest,
+    Waited, bridge,
 };
 use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -175,15 +175,16 @@ pub struct Sdk {
     working: bool,
     /// What Claude last said of its session (`session_state_changed`): idle,
     /// once a turn and all that follows it is over, or running, from the
-    /// moment work in the background wakes it, seconds before its first word.
-    /// None: it never said.
+    /// moment work in the background wakes it. None: it never said.
     idles: Option<bool>,
-    /// A task of its ended, and it has not ended a turn or said that it is
-    /// idle since: a Claude that says no state may be about to open one.
+    /// A task of its ended and it has not said since that it is idle, nor
+    /// ended a turn: the turn that reports it may still be to come.
     woken: bool,
     /// This process was given a message: from then on only its own word says
     /// that it is idle.
     given: bool,
+    /// When its list of background work last changed.
+    changed: Option<Instant>,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Value>>,
 }
@@ -191,6 +192,10 @@ pub struct Sdk {
 /// The most picture bytes one message carries, as in the old engine. Claude
 /// opens any other by the path its text gives.
 const MAX_PICTURE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// After its list of background work changed, Claude is looked at again: it
+/// says that it runs right after.
+const SETTLED: Duration = Duration::from_secs(1);
 
 /// How many messages of earlier turns are remembered.
 const PAST: usize = 256;
@@ -229,6 +234,7 @@ impl Sdk {
         self.over.clear();
         self.working = false;
         (self.idles, self.woken, self.given) = (None, false, false);
+        self.changed = None;
         self.held = None;
         let mut extra = vec![
             "-p".into(),
@@ -441,7 +447,7 @@ impl Sdk {
         self.native.clone_from(&native);
         (self.args, self.placement) = crate::common_args(kit, req, &native)?;
         self.standing.clone_from(&req.identity);
-        // The second: Claude says when its session is idle (`runs`).
+        // The second: Claude says when its session is idle (`rest`).
         for (name, value) in crate::BILLED_ELSEWHERE
             .into_iter()
             .chain([("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1")])
@@ -545,6 +551,47 @@ impl Sdk {
         self.proc.is_none() || (self.background.is_empty() && !self.working)
     }
 
+    /// Whether Claude does nothing that its end would cut (contract 1.16).
+    /// Its own word decides: `idle` is never said while a turn runs, nor once
+    /// a task that ended is about to open one, before any of its words. A
+    /// Claude that was given a prompt and does not say it cannot be told to be
+    /// at rest. What it lists as work in the background is the kit's to tell.
+    /// Neither says anything of its scheduled wake-ups, nor of a process a
+    /// tool detached.
+    pub fn rest(&self) -> Result<(), Unrest> {
+        if self.proc.is_none() {
+            return Ok(());
+        }
+        if self.woken && self.idles != Some(false) {
+            return Err(Unrest::Ending(
+                "a task in the background ended, and its turn may be still to come".into(),
+            ));
+        }
+        match self.idles {
+            None if !self.given && !self.working => Ok(()),
+            None => Err(Unrest::Works(
+                "this Claude Code does not say whether it is idle".into(),
+            )),
+            Some(false) => Err(Unrest::Ending("Claude is in a turn".into())),
+            Some(true) if self.changed.is_some_and(|at| at.elapsed() < SETTLED) => Err(
+                Unrest::Ending("its work in the background has just ended".into()),
+            ),
+            Some(true) => Ok(()),
+        }
+    }
+
+    /// Closes Claude's input: it ends by itself, within milliseconds. Only
+    /// what `rest` cannot see (a scheduled wake-up) could open a turn in
+    /// them: that one still ends and its words are kept, but Claude 2.1.354
+    /// refuses it any tool whose hook nobody is left to answer.
+    pub fn leave(&mut self) -> bool {
+        let Some(p) = self.proc.as_mut() else {
+            return false;
+        };
+        p.close_input();
+        true
+    }
+
     /// What Claude runs, by its own word (contract 1.15): `idle` is never said
     /// while a turn runs, nor once a task that ended opened one, nor while a
     /// subagent works. A Claude that never said its state is not known to rest,
@@ -573,6 +620,7 @@ impl Sdk {
     /// whether or not a new list follows).
     fn background_frame(&mut self, v: &Value) -> Vec<Native> {
         let mut out = Vec::new();
+        self.changed = Some(Instant::now());
         if v["subtype"] == "background_tasks_changed" {
             let now = background_tasks(&v["tasks"]);
             let left = std::mem::replace(&mut self.background, now);

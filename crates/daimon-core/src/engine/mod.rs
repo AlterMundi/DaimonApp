@@ -15,6 +15,7 @@ mod brake;
 mod commission;
 pub mod continuity;
 mod control;
+mod crossing;
 mod deadline;
 mod files;
 mod halt;
@@ -49,6 +50,7 @@ use crate::wake::Wake;
 pub use control::{
     ControllerToken, GoalChange, GoalReport, HumanGoal, NewConversation, human_renew_reason,
 };
+pub use crossing::CrossingView;
 pub use handover::{
     BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
     ReturnKey, WriterYield,
@@ -379,6 +381,12 @@ pub(crate) struct Link {
     /// When the core asked the host to end this worker, whose end it has not
     /// observed yet.
     pub ending: Option<Listened>,
+    /// Since when it was told to leave (1.16): it takes nothing more, whatever
+    /// version is current since, and its answer or its end is due.
+    pub closing: Option<Listened>,
+    /// A turn of its harness's own began as it left: it takes nothing more,
+    /// and ends by itself once that turn is over.
+    pub shut: bool,
     /// It did not open, and says that all an earlier one ran has ended.
     pub alone: bool,
     /// Its process, once the host tried to end it and could not see that it
@@ -440,6 +448,11 @@ impl Link {
     /// Since when its worker is to end, if its end was not observed yet.
     pub(crate) fn leaving(&self) -> Option<Listened> {
         self.ending.or(self.unended.map(|(_, at)| at))
+    }
+
+    /// It was told to leave for another version, and has not ended.
+    pub(crate) fn closes(&self) -> bool {
+        self.closing.is_some() || self.shut
     }
 }
 
@@ -517,6 +530,9 @@ pub struct Core {
     /// The checks and wake prompts of waiting goals (not stored: derived
     /// from the goals' durable waits).
     pub(crate) waits: wait::Waits,
+    /// Another version of the core is current, and this one leaves for it at
+    /// rest (not stored: the next process is that version).
+    pub(crate) crossing: Option<crossing::Crossing>,
     effects: Vec<Effect>,
     events: Vec<CoreEvent>,
     dirty: BTreeSet<(&'static str, String)>,
@@ -702,6 +718,7 @@ impl Core {
             resume: BTreeMap::new(),
             ingress_owed: BTreeSet::new(),
             waits: wait::Waits::default(),
+            crossing: None,
             effects: Vec::new(),
             events: Vec::new(),
             dirty: BTreeSet::new(),
@@ -801,6 +818,7 @@ impl Core {
         let resume = self.resume.clone();
         let waits = self.waits.clone();
         let owed = self.ingress_owed.clone();
+        let crossing = self.crossing.clone();
         self.depth = 1;
         let outcome = f(self).and_then(|value| {
             self.pump();
@@ -835,6 +853,7 @@ impl Core {
             self.resume = resume;
             self.waits = waits;
             self.ingress_owed = owed;
+            self.crossing = crossing;
             self.state = State::load(&self.store)?;
         }
         outcome

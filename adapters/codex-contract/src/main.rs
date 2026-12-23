@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
     Args, Backend, BackgroundTask, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc,
-    Runs, Server, SteerAnswer, Transport, bridge,
+    Runs, Server, SteerAnswer, Transport, Unrest, bridge,
 };
 use daimon_core::contract::{
     BackgroundSupport, Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal,
@@ -1085,6 +1085,7 @@ impl Backend for Codex {
             acceptance_receipt: true,
             work_receipt: true,
             controller_tools: true,
+            close_at_rest: true,
             halt: true,
             attachments: vec!["image/*".into()],
             background: Some(BackgroundSupport { wakes: false }),
@@ -1311,6 +1312,26 @@ impl Backend for Codex {
                 Err("silent".into())
             }
             Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Codex opens no turn by itself (its goal is held, `goal_sync`): with
+    /// none running and nothing left in the background, its end cuts nothing.
+    fn rest(&mut self, kit: &mut Kit) -> Result<(), Unrest> {
+        if self.proc.is_none() {
+            return Ok(());
+        }
+        if self.turn.is_some() || self.starting {
+            return Err(Unrest::Ending("Codex is in a turn".into()));
+        }
+        let runs = self.at_work(kit);
+        match runs.works {
+            Some(why) => Err(Unrest::Works(why)),
+            None if runs.background.is_empty() => Ok(()),
+            None => Err(Unrest::Works(format!(
+                "in the background: {}",
+                runs.background.join("; ")
+            ))),
         }
     }
 

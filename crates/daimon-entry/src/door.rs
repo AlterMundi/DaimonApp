@@ -65,8 +65,9 @@ pub(crate) struct SessionRequest {
     pub arbiter: bool,
 }
 
-/// Opens the socket: mode 0600 in a directory only this user enters.
-pub(crate) fn open(path: &Path) -> Result<UnixListener, String> {
+/// Whether a start may open it there: in a directory only this user enters,
+/// in the place of nothing but a socket of ours. Nothing is touched.
+pub(crate) fn place(path: &Path) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("door {}: {e}", path.display());
     let me = rustix::process::geteuid().as_raw();
     let directory = path.parent().ok_or("the door has no directory")?;
@@ -77,10 +78,19 @@ pub(crate) fn open(path: &Path) -> Result<UnixListener, String> {
             path.display()
         ));
     }
-    if let Ok(old) = std::fs::symlink_metadata(path) {
-        if !old.file_type().is_socket() || old.uid() != me {
-            return Err(format!("door {}: not a socket of ours", path.display()));
-        }
+    if let Ok(old) = std::fs::symlink_metadata(path)
+        && (!old.file_type().is_socket() || old.uid() != me)
+    {
+        return Err(format!("door {}: not a socket of ours", path.display()));
+    }
+    Ok(())
+}
+
+/// Opens the socket: mode 0600 in a directory only this user enters.
+pub(crate) fn open(path: &Path) -> Result<UnixListener, String> {
+    place(path)?;
+    let failed = |e: std::io::Error| format!("door {}: {e}", path.display());
+    if std::fs::symlink_metadata(path).is_ok() {
         if UnixStream::connect(path).is_ok() {
             return Err(format!("door {}: already served", path.display()));
         }

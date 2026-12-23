@@ -228,6 +228,7 @@ impl Core {
                 goal_revision,
             } => self.on_continuation_request(sid, request, goal_revision),
             AdapterEvent::GoalSynced { .. } => {}
+            AdapterEvent::Close { answer } => self.on_close(sid, answer),
             AdapterEvent::Relocated { workspace } => self.on_relocated(sid, workspace),
             AdapterEvent::RelocateFailed { workspace, .. } => {
                 // Not settled: the conversation keeps its workspace (F9).
@@ -707,6 +708,7 @@ impl Core {
             self.hook_window
                 .insert(turn.conversation.clone(), self.listened);
         }
+        self.ask_soon(&turn.conversation);
         self.put_turn(turn.clone());
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
@@ -1675,7 +1677,7 @@ impl Core {
         }
     }
 
-    fn start_worker(&mut self, sid: &SessionId) {
+    pub(crate) fn start_worker(&mut self, sid: &SessionId) {
         if let Some(s) = self.state.sessions.get(sid)
             && s.state != SessionState::Archived
         {
@@ -1720,7 +1722,12 @@ impl Core {
         }
         // Its stop hook went with it.
         self.hook_window.remove(&session.conversation);
-        if !restart || session.state == SessionState::Archived || self.stays_ended(sid, &link) {
+        let left = self.left_at_rest(&session.conversation);
+        if !restart
+            || left
+            || session.state == SessionState::Archived
+            || self.stays_ended(sid, &link)
+        {
             return;
         }
         // A worker that served and went away on its own took its stop hook
@@ -1845,6 +1852,7 @@ impl Core {
     /// Deadlines, interrupts past their grace, retries, holds, consultations.
     pub(crate) fn on_tick(&mut self) {
         self.wait_tick();
+        self.closing_tick();
         let (now, listened) = (self.now, self.listened);
         let grace = self.config.interrupt_grace_ms;
         let due: Vec<OriginalId> = self

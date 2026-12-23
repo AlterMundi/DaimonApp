@@ -78,6 +78,9 @@ K21 The worker whose core died keeps its turn. A frozen one is ended, with its
 K22 A harness that outlives its killed worker is ended before the next worker
     opens; so is a turn that the new core does not know.
 K23 Codex's requests to approve a command or a file change are declined.
+K100 Asked to leave at rest, the Codex worker stays while a command it left in
+    a background terminal, a subagent or a turn runs, and where Codex does not
+    say so; at rest it ends in order.
 K24 While no core hears it, nobody can read the first words: a turn that its
     worker keeps is refused no tool for them, none waits, and it is not steered.
 K25 A turn's outcome that the journal cannot take stays with its worker, also
@@ -1981,6 +1984,41 @@ def k98():
         got = (w.wait('outcome', 20) or {}).get('result') or {}
         assert answer(got) and 'Subagent' not in json.dumps(got), got
     codex_turns(body)
+
+
+def k100():
+    """Contract 1.16: what Codex runs is asked of Codex at that moment."""
+    def asked(w):
+        w.send({'op': 'close_at_rest'})
+        return (w.wait('close', 15) or {}).get('answer')
+
+    def stays(w, *words):
+        said = asked(w)
+        assert said and said['state'] == 'stays' and all(x in said['why'] for x in words), said
+
+    def leaves(w):
+        assert asked(w) == {'state': 'rests'}
+        w.send({'op': 'leave'})
+        assert (w.wait('close', 15) or {}).get('answer') == {'state': 'closed'}
+        assert w.p.wait(10) == 0, w.p.returncode
+
+    def body(w, state, ws, native):
+        for tid, left, why in (('t1', 'background=2500', 'sleep 600'),
+                               ('t2', 'background=2500,task_type=local_agent', 'subagent')):
+            submit(w, tid, f'Leave it running [fixture:{left}]')
+            assert w.wait('outcome', 20), 'no outcome'
+            stays(w, why)
+            time.sleep(2.6)
+        (state / 'no-lists').write_text('')
+        stays(w, 'does not say what it runs')
+        (state / 'no-lists').unlink()
+        submit(w, 't3', 'Work [fixture:slow=1500]')
+        assert w.wait('accepted', 10)
+        stays(w, 't3')
+        assert w.wait('outcome', 20), 'cut'
+        leaves(w)
+    codex_turns(body)
+    codex_turns(lambda w, *_: leaves(w))
 
 
 def k24():
@@ -4527,6 +4565,7 @@ def main():
                      ('K22 the record of an earlier release: a proven harness is ended, another is waited for', k22_earlier),
                      ('K22 a harness whose number is somebody else\'s by the time it is recorded', k22_reused),
                      ('K23 a Codex approval request is declined', k23),
+                     ('K100 Codex leaves at rest, never with work of its own', k100),
                      ('K98 only a Codex session\'s own thread speaks, never its subagent\'s', k98),
                      ('K24 a turn whose core died is refused no tool and asked for no words', k24),
                      ('K25 an answer the journal cannot take stays with its worker until it can, or a Stop', k25),

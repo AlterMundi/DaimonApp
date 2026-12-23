@@ -28,13 +28,14 @@
 //! | `consulted_script=FILE` | the consulted side follows the script FILE |
 //! | `create_topic=NAME` | ask the core to create a topic named NAME (#1778) |
 //! | `hook_delay=MS` | the stop hook asks to continue only after MS |
+//! | `background=MS` | the turn leaves work in the background for MS |
 //! | `external=TEXT` | after the turn, someone types TEXT into the console |
 //! | `env_probe` | run a helper process with a stripped environment (F16) |
 //! | `steer_silent` | incorporate steers without acknowledging them |
 //! | `steer_drop` | lose steers: neither record nor acknowledge them |
 //! | `repeat_continuations` | goal continuations give the same answer (no progress) |
 //! | `reply_empty` | in a goal's objective: its continuations say nothing |
-//! | `tool_steps` | goal continuations run a tool |
+//! | `tool_steps`, `tool_steps=MS` | goal continuations run a tool (for MS) |
 //! | `finish_after=N` | the session completes its goal at continuation N |
 //! | `slow_prepare=MS` | answer `prepare` only after MS |
 //! | `slow_interrupt=MS` | confirm an interrupt only after MS |
@@ -58,7 +59,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
-    AdapterConfig, AdapterEvent, CONTRACT_VERSION, ContinuationDecision, ControllerOp,
+    AdapterConfig, AdapterEvent, CONTRACT_VERSION, CloseAnswer, ContinuationDecision, ControllerOp,
     ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn, Request,
     SteerAck, TurnInput, WaitCondition,
 };
@@ -96,6 +97,7 @@ struct Directives {
     wait_files: Option<String>,
     consulted_script: Option<String>,
     hook_delay_ms: Option<u64>,
+    background_ms: Option<u64>,
     external: Option<String>,
     env_probe: bool,
     steer_silent: bool,
@@ -106,7 +108,7 @@ struct Directives {
     steer_drop: bool,
     repeat_continuations: bool,
     reply_empty: bool,
-    tool_steps: bool,
+    tool_steps: Option<u64>,
     finish_after: Option<u32>,
     steer_ack_late: bool,
     draft: Option<String>,
@@ -148,13 +150,14 @@ fn parse(text: &str) -> Directives {
                 "consulted_script" => d.consulted_script = Some(value),
                 "create_topic" => d.create_topic = Some(value),
                 "hook_delay" => d.hook_delay_ms = value.parse().ok(),
+                "background" => d.background_ms = value.parse().ok(),
                 "external" => d.external = Some(value),
                 "env_probe" => d.env_probe = true,
                 "steer_silent" => d.steer_silent = true,
                 "steer_drop" => d.steer_drop = true,
                 "repeat_continuations" => d.repeat_continuations = true,
                 "reply_empty" => d.reply_empty = true,
-                "tool_steps" => d.tool_steps = true,
+                "tool_steps" => d.tool_steps = Some(value.parse().unwrap_or(0)),
                 "finish_after" => d.finish_after = value.parse().ok(),
                 "slow_prepare" => d.slow_prepare_ms = value.parse().ok(),
                 "slow_interrupt" => d.slow_interrupt_ms = value.parse().ok(),
@@ -296,7 +299,7 @@ struct NativeRecord {
     #[serde(default)]
     repeat: bool,
     #[serde(default)]
-    tool_steps: bool,
+    tool_steps: Option<u64>,
     #[serde(default)]
     finish_after: Option<u32>,
 }
@@ -320,6 +323,7 @@ enum Timer {
     Hook(u64),
     Prepared(TurnId),
     Interrupted(TurnId),
+    BackgroundOver,
 }
 
 pub struct Fixture {
@@ -440,6 +444,15 @@ impl Fixture {
                 .unwrap_or(Duration::from_millis(500))
                 .min(Duration::from_millis(500));
             match rx.recv_timeout(wait) {
+                Ok(Some(Request::CloseAtRest)) => self.close(CloseAnswer::Rests),
+                Ok(Some(Request::Leave)) => {
+                    if self.unrest().is_none() {
+                        self.finish_on_close();
+                        self.close(CloseAnswer::Closed);
+                        return;
+                    }
+                    self.close(CloseAnswer::Closed);
+                }
                 Ok(Some(request)) => self.handle(request),
                 Ok(None) | Err(RecvTimeoutError::Disconnected) => {
                     self.finish_on_close();
@@ -462,6 +475,7 @@ impl Fixture {
                         }
                     }
                     Timer::Interrupted(turn) => self.confirm_interrupt(&turn),
+                    Timer::BackgroundOver => Self::background(&[]),
                 }
             }
         }
@@ -502,7 +516,7 @@ impl Fixture {
                     self.interrupt(&turn);
                 }
             }
-            Request::InterruptAtRest { .. } => {}
+            Request::InterruptAtRest { .. } | Request::CloseAtRest | Request::Leave => {}
             Request::Halt { order, on } => self.halted = on.then_some(order),
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
@@ -586,7 +600,8 @@ impl Fixture {
                     });
                     self.persist();
                     self.timers.push((
-                        Instant::now() + Duration::from_millis(30),
+                        Instant::now()
+                            + Duration::from_millis(self.record.tool_steps.unwrap_or(0).max(30)),
                         Timer::Complete(turn),
                     ));
                 }
@@ -708,7 +723,7 @@ impl Fixture {
         if directives.repeat_continuations {
             self.record.repeat = true;
         }
-        self.record.tool_steps |= directives.tool_steps;
+        self.record.tool_steps = directives.tool_steps.or(self.record.tool_steps);
         if directives.finish_after.is_some() {
             self.record.finish_after = directives.finish_after;
         }
@@ -937,7 +952,8 @@ impl Fixture {
             });
         }
         let hold = c.directives.hold;
-        let delay = c.directives.slow_ms.unwrap_or(40);
+        let step = self.record.tool_steps.filter(|_| c.continuation);
+        let delay = c.directives.slow_ms.unwrap_or(step.unwrap_or(0).max(40));
         self.current = Some(c);
         if !hold {
             self.timers.push((
@@ -1216,9 +1232,10 @@ impl Fixture {
         let continuation = c.continuation;
         let external = c.directives.external.clone();
         let hook_delay = c.directives.hook_delay_ms;
+        let background = c.directives.background_ms;
         let late_acks = c.late_acks.clone();
         self.current = None;
-        let ran_tool = continuation && self.record.tool_steps;
+        let ran_tool = continuation && self.record.tool_steps.is_some();
         if continuation {
             self.record.continuations += 1;
             if self
@@ -1251,6 +1268,11 @@ impl Fixture {
                 unread: false,
             });
         }
+        if let Some(ms) = background {
+            Self::background(&["a fixture build"]);
+            let at = Instant::now() + Duration::from_millis(ms);
+            self.timers.push((at, Timer::BackgroundOver));
+        }
         if let Some(text) = external {
             Self::emit(&AdapterEvent::ExternalOriginal {
                 id: None,
@@ -1278,6 +1300,36 @@ impl Fixture {
             Instant::now() + Duration::from_millis(delay.unwrap_or(20)),
             Timer::Hook(revision),
         ));
+    }
+
+    fn background(tasks: &[&str]) {
+        Self::emit(&AdapterEvent::Background {
+            tasks: tasks.iter().map(ToString::to_string).collect(),
+            ids: Vec::new(),
+            ended: Vec::new(),
+            told: Vec::new(),
+        });
+    }
+
+    /// What the end of this session would cut.
+    fn unrest(&self) -> Option<&'static str> {
+        let left = |(_, t): &(_, Timer)| matches!(t, Timer::BackgroundOver);
+        if self.current.is_some() {
+            Some("a turn runs")
+        } else if self.timers.iter().any(left) {
+            Some("in the background: a fixture build")
+        } else {
+            (!self.timers.is_empty()).then_some("a turn is ending")
+        }
+    }
+
+    /// Answers the core (contract 1.16): this, at rest; else why it stays.
+    fn close(&self, at_rest: CloseAnswer) {
+        let answer = self.unrest().map_or(at_rest, |why| CloseAnswer::Stays {
+            why: why.into(),
+            shut: false,
+        });
+        Self::emit(&AdapterEvent::Close { answer });
     }
 
     fn hook(&mut self, revision: u64) {

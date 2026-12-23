@@ -971,3 +971,34 @@ fn a_queued_routine_original_at_rest_is_named_for_a_rollback() {
     assert!(s.core.goals_waiting_behind_routine().is_empty());
     let _ = sid;
 }
+
+/// After a restart a message may be served before the entry has accounted for
+/// its journal (a voice is still being written down): the stop hook of that
+/// turn is refused, and nothing asks again. The goal goes on, once, as soon
+/// as the journal holds nothing.
+#[test]
+fn a_hook_refused_while_the_journal_is_read_is_owed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    let now = s.now + 10;
+    drop(s);
+    let gated = CoreConfig {
+        ingress_gate: true,
+        ..limited()
+    };
+    let mut s = Sim::reopen(&path, gated, caps(), now);
+    s.boot(&sid);
+    s.say("c1", "are you back?");
+    s.serve(&sid, "yes");
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Held));
+    s.advance(10_000);
+    assert!(s.take_prepare(&sid).is_none(), "before the account");
+    let t = s.t();
+    s.core.ingress_accounted(t, &c("c1")).unwrap();
+    s.drain();
+    let turn = s.take_core_continuation(&sid).expect("the goal goes on");
+    s.complete(&sid, &turn, "step");
+    s.advance(10_000);
+    assert!(s.take_prepare(&sid).is_none(), "once");
+}
