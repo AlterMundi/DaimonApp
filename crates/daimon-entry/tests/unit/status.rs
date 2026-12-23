@@ -51,6 +51,7 @@ fn the_status_says_what_runs_and_what_waits() {
         "Model: family:one",
         "Effort: medium",
         "Seat: none taken since its worker started",
+        "Usage: the harness has told none",
         "State: at rest",
         "Goal: none",
     ] {
@@ -75,6 +76,25 @@ fn the_status_says_what_runs_and_what_waits() {
     }
     let told = text(&core, Timestamp(2_000), &c, &started(&c, "other"));
     assert!(has(&told, "Model: family:one"), "another's report: {told}");
+
+    // The limits: the one that started again says nothing, an old reading its age.
+    let window = |minutes: u64, used: f64, resets_at: u64, seen_at: u64| json!({"minutes": minutes, "used_percent": used, "resets_at": resets_at, "seen_at": seen_at});
+    let now = Timestamp(1_796_000_000_000);
+    let windows = json!([
+        window(60, 5.0, 1_796_000_000, 1_795_999_990),
+        window(300, 90.5, 1_796_003_600, 1_795_999_990),
+        window(10_080, 120.0, 1_796_090_000, 1_795_999_100),
+    ]);
+    write("usage.json", json!({"harness": "h", "windows": windows}));
+    let told = text(&core, now, &c, &reports);
+    let usage: Vec<&str> = told.lines().filter(|l| l.starts_with("Usage")).collect();
+    assert_eq!(
+        usage,
+        [
+            "Usage, 5-hour limit: 9% left, resets at 22:53 on 2026-11-29 (UTC-3)",
+            "Usage, weekly limit: 0% left, resets at 22:53 on 2026-11-30 (UTC-3) (seen 15 min ago)",
+        ]
+    );
 
     // A goal, and a Stop with a message waiting behind it.
     let person = crate::human(&c);

@@ -47,6 +47,8 @@ def child(args, **kwargs):
     return subprocess.Popen(args, preexec_fn=lambda: LIBC.prctl(1, signal.SIGKILL), **kwargs)  # PR_SET_PDEATHSIG
 
 
+# The methods that carry a file.
+UPLOADS = ('sendPhoto', 'sendVideo', 'sendAudio', 'sendDocument')
 WAIT_SCALE = float(os.environ.get('CORE_JOURNEY_WAIT_SCALE', '1'))
 # M4: run the journeys with every entry point resolving the owner from the
 # engine flag, set to this engine for every conversation ('' = no flag).
@@ -92,7 +94,8 @@ def upload(content_type, body):
 
 class FakeBot:
     """A fake Telegram Bot API: getUpdates, sendMessage, sendPhoto,
-    sendDocument, setMessageReaction, sendChatAction, createForumTopic. It
+    sendVideo, sendAudio, sendDocument, editMessageText, deleteMessage,
+    setMessageReaction, sendChatAction, createForumTopic. It
     refuses a text over MAX_TEXT, as Telegram does."""
 
     def __init__(self):
@@ -101,6 +104,8 @@ class FakeBot:
         self.next_update = 1
         self.next_message = 1000
         self.sent = []            # messages the bot published (what the human saw)
+        self.edits = []           # every edit and deletion of one of them
+        self.deleted = []         # those taken away again
         self.drafts = []          # drafts shown while a turn runs
         self.reactions = []
         self.topics = []          # topics created (createForumTopic)
@@ -145,14 +150,15 @@ class FakeBot:
                     return self.reply(b'', 400)
                 body = upload(kind, body) if kind.startswith('multipart/') else json.loads(body)
                 method = self.path.rsplit('/', 1)[-1]
-                if method in ('sendMessage', 'sendPhoto', 'sendDocument', 'sendMessageDraft', 'setMessageReaction',
+                if method in ('sendMessage', *UPLOADS, 'sendMessageDraft', 'setMessageReaction',
+                              'editMessageText', 'deleteMessage',
                               'sendChatAction', 'createForumTopic'):
                     with bot.lock:
                         limited = bool(bot.limit_when and bot.limit_when(method, body))
                         if limited:
                             bot.limit_when = None
                         refused = bot.refuse_when(method, body) if bot.refuse_when else None
-                        long = (method in ('sendMessage', 'sendMessageDraft')
+                        long = (method in ('sendMessage', 'sendMessageDraft', 'editMessageText')
                                 and text_units(body) > MAX_TEXT)
                         if long:
                             refused = 400
@@ -173,7 +179,7 @@ class FakeBot:
                                 break
                             bot.lock.wait(0.05)
                     return self.reply({'ok': True, 'result': ready})
-                if method in ('sendMessage', 'sendPhoto', 'sendDocument'):
+                if method in ('sendMessage', *UPLOADS):
                     with bot.lock:
                         message_id = bot.next_message
                         bot.next_message += 1
@@ -199,6 +205,21 @@ class FakeBot:
                             pass
                         return
                     return self.reply({'ok': True, 'result': {'message_id': message_id}})
+                if method in ('editMessageText', 'deleteMessage'):
+                    with bot.lock:
+                        drop = bool(bot.drop_when and bot.drop_when(dict(body, x_method=method)))
+                        why = bot.change(method, body)
+                        if drop:
+                            bot.drop_when = None
+                        bot.lock.notify_all()
+                    if drop:
+                        self.close_connection = True
+                        self.connection.close()
+                        return
+                    if why:
+                        return self.reply({'ok': False, 'error_code': 400, 'description': f'Bad Request: {why}'}, 400)
+                    return self.reply({'ok': True, 'result': True if method == 'deleteMessage'
+                                       else {'message_id': body['message_id']}})
                 if method == 'getFile':
                     bot.looked_up.append(body['file_id'])
                     if body['file_id'] not in bot.files:
@@ -264,6 +285,31 @@ class FakeBot:
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.api = f'http://127.0.0.1:{self.server.server_address[1]}/bot{TOKEN}'
+
+    def change(self, method, body):
+        """An edit or a deletion of a message the bot sent, or why not."""
+        found = next((m for m in self.sent if m['message_id'] == body['message_id']
+                      and m.get('chat_id') == body['chat_id']), None)
+        if method == 'deleteMessage':
+            if found is None:
+                return 'message to delete not found'
+            self.sent.remove(found)
+            self.deleted.append(found)
+        elif found is None:
+            return 'message to edit not found'
+        elif found.get('text') == body['text']:
+            return 'message is not modified: specified new message content is exactly the same'
+        else:
+            found['text'] = body['text']
+        self.edits.append(dict(body, x_method=method, t=time.monotonic()))
+        return None
+
+    def take_away(self, message_id):
+        """A person deletes one of the bot's messages."""
+        with self.lock:
+            found = next(m for m in self.sent if m['message_id'] == message_id)
+            self.sent.remove(found)
+            self.deleted.append(found)
 
     def restart(self, down_seconds):
         """The Bot API goes away (connection refused) and comes back on the same port."""

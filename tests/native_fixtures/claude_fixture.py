@@ -18,7 +18,7 @@ import time
 import uuid
 
 from codex_fixture import ask_server
-from directives import Mcp, Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, working
+from directives import Mcp, Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, usage, working
 
 CONT = 'Continue working on the goal: '
 # A command given without a description: Claude Code describes it by all of it.
@@ -204,6 +204,7 @@ class Harness:
             return self.interrupted()
         if d.get('compact'):
             self.compacted()
+        self.told_usage(d)
         marks = set()
         self.soak = lambda kind: soak_mark(self.state, d, kind, marks)
         self.soak('committed')
@@ -278,6 +279,9 @@ class Harness:
         pass
 
     def compacted(self):
+        pass
+
+    def told_usage(self, d):
         pass
 
     def tool(self, tool, started, message=None, refused=None):
@@ -639,6 +643,13 @@ class Sdk(Harness):
         self.emit({'type': 'system', 'subtype': 'compact_boundary', 'session_id': self.session,
                    'compact_metadata': {'trigger': 'auto', 'pre_tokens': 368000}})
 
+    def told_usage(self, d):
+        # One event for each window.
+        for minutes, used, resets in usage(d):
+            self.emit({'type': 'rate_limit_event', 'session_id': self.session, 'rate_limit_info': {
+                'status': 'allowed', 'rateLimitType': {300: 'five_hour', 10080: 'seven_day'}[minutes],
+                'utilization': used / 100, 'resetsAt': resets}})
+
     def state_changed(self, state):
         """As Claude Code 2.1.354 tells whoever asks for it: `running` from the
         moment a task's end wakes it, `idle` once the turn gave its result. One
@@ -673,7 +684,8 @@ class Sdk(Harness):
         self.tasks()
         if agent := self.waiting.pop(d['owner'], None):
             time.sleep(0.01)
-            self.wakes.append((time.monotonic() + 1, *agent))
+            tool, d = agent
+            self.wakes.append((time.monotonic() + 1, tool, {**d, 'resumed': True}))
             self.tasks()
 
     def agent_ends(self, tool, d):
@@ -702,7 +714,8 @@ class Sdk(Harness):
         deaf = d.get('deaf') or d.get('wake') == 'deaf'
         mark(self.state, 'began')
         # Its prompt is the notification, by the task's id and its tool call's.
-        named = '' if d.get('wake_anon') else f'<tool-use-id>{tool}</tool-use-id>'
+        # Without the call where Claude resumed it by itself (#1961).
+        named = '' if d.get('wake_anon') or d.get('resumed') else f'<tool-use-id>{tool}</tool-use-id>'
         self.call_hook('UserPromptSubmit', {'hook_event_name': 'UserPromptSubmit', 'prompt':
                        f'<task-notification>\n<task-id>{d.get("task_id") or "task-" + tool}</task-id>\n{named}\n'
                        '<status>completed</status>\n<summary>done</summary>\n</task-notification>'})

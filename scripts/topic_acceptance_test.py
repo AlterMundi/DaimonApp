@@ -29,7 +29,7 @@ CREATE TABLE interaction_instructions(id INTEGER, session_id INTEGER);
 CREATE TABLE arbiter_consultations(caller_chat INTEGER, caller_topic INTEGER);
 CREATE TABLE interaction_creations(entry_chat INTEGER, entry_topic INTEGER, doc TEXT, topic INTEGER);
 CREATE TABLE new_topic_harness(session_id INTEGER, harness TEXT);
-CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, execution_harness TEXT);
+CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, execution_harness TEXT, native_thread_id TEXT);
 CREATE TABLE interaction_workflows(entry_chat INTEGER, entry_topic INTEGER);
 CREATE TABLE team_tasks(chat_id INTEGER, owner_topic INTEGER, created_by_topic INTEGER);
 INSERT INTO sessions VALUES(1, 100, 8, 100), (2, 100, 9, 100);
@@ -52,6 +52,9 @@ class Report(unittest.TestCase):
             {'used': r.used, 'settings': r.settings, 'surfaces': {s: bool(n) for s, n in r.production.items()}}
             for r in table if r.v1]}
         self.record = {'commit': COMMIT, 'catalogue_sha256': 'c'}
+        self.gateway, self.owner = self.dir / 'gateway.toml', self.dir / 'owner.json'
+        self.gateway.write_text(f'[codex]\n[interaction.claude_foreground]\nworker_command=["n", "--profile", "{self.owner}"]\n')
+        self.owner.write_text(json.dumps({'sharedDmk': {'a': 1}}))
 
     def say(self, topic=8, who=100, forwarded=None, **message):
         self.n += 1
@@ -61,13 +64,14 @@ class Report(unittest.TestCase):
 
     def make(self, words=(), **more):
         self.db.commit()
-        return report.make('100:8', self.entry, self.store, self.wanted, self.record, words, now=5, **more)
+        return report.make('100:8', self.entry, self.store, self.gateway, self.wanted, self.record, words,
+                           now=5, consoles=self.dir / 'topics.json', **more)
 
     def test_a_topic_has_one_spelling(self):
         for key in ('+100:8', '0100:8', '100:08', ' 100:8', '#100:8'):
             self.entry['conversation']['id'] = key
             with self.assertRaisesRegex(ValueError, 'not how a topic is written'):
-                report.make(key, self.entry, self.store, self.wanted, self.record, (), now=5)
+                report.make(key, self.entry, self.store, self.gateway, self.wanted, self.record, (), now=5)
 
     def test_every_use_the_catalog_names_is_measured(self):
         terms = {p for r in self.wanted['rows'] for u in r['used'] for p in u.split('+')}
@@ -164,6 +168,97 @@ class Report(unittest.TestCase):
         # The stream writes nothing for a topic with no session of the person.
         self.db.execute('UPDATE sessions SET creator_user_id = 7')
         self.assertFalse(self.make()['settings']['app_stream'])
+
+    def test_the_servers_a_topic_had_are_the_ones_it_keeps(self):
+        """Claude 100:8, with a Home grant of its own and without."""
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'claude', 'one')")
+        quiet = self.dir / 'one.jsonl'
+        quiet.write_text('{}')
+        self.entry['conversation']['harness'] = 'claude'
+        self.wanted['rows'].append({'used': ['mcp:home'], 'settings': ['mcp:home'], 'surfaces': {}})
+        servers = self.dir / 'mcp.json'
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+
+        def judge(*names, **more):
+            servers.write_text(json.dumps({'servers': [n if isinstance(n, dict) else {'name': n} for n in names]}))
+            r = self.make(**{'sessions': [quiet], **more})
+            return r['mcp_servers']['lost'], r['settings']['mcp_servers'], r['evidence']['mcp:home']
+        self.assertEqual(judge('dmk'), ([], True, 0))
+        # The old profile also gives the command that writes.
+        (self.dir / 'dmk').touch(0o700)
+        for tools, lacks in (({}, ['hmk (writing)']), ({'hostTools': ['Read']}, [])):
+            self.owner.write_text(json.dumps({'sharedDmk': {'a': 1}, 'hostToolDirectory': str(self.dir), **tools}))
+            self.assertEqual(judge('dmk'), (lacks, not lacks, 0))
+            self.assertEqual(judge('dmk', 'dmk_curate'), ([], True, 0))
+        self.owner.write_text(json.dumps({'sharedDmk': {'a': 1}}))
+        self.assertEqual(judge('drive'), (['hmk'], False, 0))
+        self.assertEqual(judge({'name': 'dmk', 'harnesses': ['codex']}), (['hmk'], False, 0))
+        grants = self.dir / 'grants'
+        grants.mkdir()
+        self.owner.write_text(json.dumps({'sharedDmk': {'a': 1}, 'homePublisher': {'grants': str(grants)}}))
+        (grants / '2.json').write_text('{}')  # another topic's
+        self.assertEqual(judge('dmk'), ([], True, 0))
+        (grants / '1.json').write_text('{}')
+        self.assertEqual(judge('dmk'), (['home_publisher'], False, 1))
+        self.assertEqual(judge('dmk', 'home'), ([], True, 1))
+        # Its console's own profile, in the place of the owner's.
+        console = self.dir / 'console.json'
+        console.write_text(json.dumps({'matrixStatusCommand': ['x'], 'mcpServers': {'cad': {}}}))
+        (self.dir / 'topics.json').write_text(json.dumps({'1': str(console)}))
+        self.assertEqual(judge('dmk'), (['cad', 'matrix'], False, 0))
+        self.assertEqual(judge('cad', 'matrix_foundation'), ([], True, 0))
+        # What its session called counts; what it was only offered is named.
+        said = self.dir / 'more' / 'one.jsonl'
+        said.parent.mkdir()
+        said.write_text('\n'.join(map(json.dumps, (
+            {'attachment': {'addedNames': ['mcp__daimon_drive__read', 'mcp__mail__send', 'Read']}},
+            {'message': {'content': [{'type': 'tool_use', 'name': 'mcp__daimon_drive__read'}]}}, {'message': {'content': 'mcp__x__y'}}))))
+        self.assertEqual(judge('cad', 'matrix', sessions=[said]), (['daimon_drive'], False, 0))
+        self.assertEqual(self.make(sessions=[said])['mcp_servers']['offered_unused'], ['mail'])
+        (said.parent / 'one' / 'subagents').mkdir(parents=True)
+        (said.parent / 'one' / 'subagents' / 'agent-a.jsonl').write_text(
+            json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'mcp__mail__send'}]}}))
+        self.assertEqual(judge('cad', 'matrix', 'daimon_drive', sessions=[said]), (['mail'], False, 0))
+
+    def test_every_claude_session_of_the_topic_is_read_or_named(self):
+        """100:8: Codex, a Claude console, then the SDK worker with a new session."""
+        add = 'INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, ?, ?)'
+        self.db.execute(add, ('claude', None))
+        servers = self.dir / 'mcp.json'
+        servers.write_text(json.dumps({'servers': [{'name': 'dmk'}]}))
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+        self.wanted['rows'].append({'used': ['mcp:home'], 'settings': ['mcp_servers'], 'surfaces': {}})
+        paths = {n: self.dir / f'{n}.jsonl' for n in ('console', 'worker')}
+        paths['console'].write_text(json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'mcp__mail__send'}]}}))
+        paths['worker'].write_text('{}')
+
+        def judge(*given):
+            r = self.make(sessions=[paths[n] for n in given])
+            return r['mcp_servers']['lost'], r['mcp_servers']['sessions_not_read'], r['settings']['mcp_servers'], r['evidence']['mcp:home']
+
+        def unread(*names):
+            return [f'unreadable: the claude session {n}, not given with --session' for n in names]
+        lacks, _, ok, home = judge()
+        self.assertEqual((len(lacks), ok, home), (1, False, 1))
+        for turn in (('codex', 'thread'), ('claude', 'console'), ('claude-sdk', 'worker')):
+            self.db.execute(add, turn)
+        named = ['the claude session console', 'the claude session worker', 'the codex session thread']
+        self.assertEqual(judge(), (unread('console', 'worker'), named, False, 2))
+        self.assertEqual(judge('worker'), (unread('console'), [named[0], named[2]], False, 1))
+        self.assertEqual(judge('worker', 'console'), (['mail'], named[2:], False, 0))
+        servers.write_text(json.dumps({'servers': [{'name': 'dmk'}, {'name': 'mail'}]}))
+        self.assertEqual(judge('worker'), (unread('console'), [named[0], named[2]], False, 1))
+        self.assertEqual(judge('worker', 'console'), ([], named[2:], True, 0))
+
+    def test_servers_it_cannot_read_hold_the_move(self):
+        self.db.execute("INSERT INTO turns(session_id, execution_harness) VALUES(1, 'antigravity')")
+        servers = self.dir / 'mcp.json'
+        servers.write_text(json.dumps({'servers': [{'name': 'home'}, {'name': 'dmk'}]}))
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+        self.wanted['rows'].append({'used': ['mcp:home'], 'settings': [], 'surfaces': {}})
+        r = self.make()
+        self.assertEqual((r['settings']['mcp_servers'], r['evidence']['mcp:home']), (False, 1))
+        self.assertIn('antigravity', r['mcp_servers']['lost'][0])
 
     def test_a_word_is_a_message_the_person_wrote(self):
         mine, theirs = self.say(topic=9, text='x'), self.say(who=7, text='x')
