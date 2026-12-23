@@ -63,6 +63,7 @@ mod role;
 mod rollback;
 mod start;
 mod stream;
+mod stream_point;
 mod switch;
 mod telegram;
 
@@ -686,6 +687,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("switch-harness") {
         std::process::exit(switch::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("app-stream") {
+        std::process::exit(stream_point::cli(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("deliveries") {
         std::process::exit(deliveries::cli(&args[1..]));
     }
@@ -1011,11 +1015,7 @@ fn run(
         None => None,
     };
     let writer = match &config.app_stream {
-        Some(app) => Some(stream::Writer::new(
-            &app.store,
-            &config.human,
-            &config.conversation.id,
-        )?),
+        Some(_) => Some(app_writer(&config)?),
         None => None,
     };
     let publishing = match publication {
@@ -1032,6 +1032,12 @@ fn run(
     let mut ready = std::fs::File::create(&config.ready_file)
         .map_err(|e| format!("{}: {e}", config.ready_file.display()))?;
     let reports = launcher.reports();
+    // Before anything is served: what is answered from here on is told.
+    let app = writer.as_ref().map(|writer| {
+        let now = Timestamp::now();
+        let switch = stream_point::Switch::open(&mut core, now, writer.scope());
+        Arc::new(switch)
+    });
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
     let config = Arc::new(config);
@@ -1070,13 +1076,13 @@ fn run(
             alerts::run(&handle, &config, &a, &flag, identity.as_ref(), state);
         });
     }
-    if let Some(writer) = writer {
+    if let Some((app, writer)) = app.clone().zip(writer) {
         let (handle, home, space) = (
             handle.clone(),
             config.conversation.id.clone(),
             core_config(&config).id_space,
         );
-        std::thread::spawn(move || stream::run(&handle, &home, &space, writer));
+        std::thread::spawn(move || stream::run(&handle, &home, &space, &app, writer));
     }
     if let Some(identity) = standing.clone() {
         let (handle, config) = (handle.clone(), config.clone());
@@ -1097,7 +1103,7 @@ fn run(
         std::thread::spawn(move || door::serve(&listener, &handle, &config, &flag));
     }
     {
-        let handle = handle.clone();
+        let (handle, config) = (handle.clone(), config.clone());
         let home = config.conversation.id.clone();
         let role = config.role.clone();
         let switching = switch::Switching {
@@ -1119,9 +1125,21 @@ fn run(
                 }
                 operator::serve(&handle, &home, control.as_deref(), req)
                     .or_else(|| deliveries::serve(&handle, &home, control.as_deref(), req))
+                    .or_else(|| {
+                        let told = || app_writer(&config)?.told();
+                        stream_point::serve(&handle, app.as_ref(), told, control.as_deref(), req)
+                    })
                     .or_else(|| switch::serve(&handle, &switching, control.as_deref(), req))
                     .unwrap_or_else(|| {
-                        status(&handle, &reports, standing.as_deref(), role.as_ref(), req)
+                        let app = app.as_deref();
+                        status(
+                            &handle,
+                            &reports,
+                            standing.as_deref(),
+                            role.as_ref(),
+                            app,
+                            req,
+                        )
                     })
             });
         });
@@ -1147,6 +1165,12 @@ fn run(
     }
 }
 
+/// The writer of the app's stream, for this conversation.
+fn app_writer(config: &Config) -> Result<stream::Writer, String> {
+    let app = config.app_stream.as_ref().ok_or("no app_stream")?;
+    stream::Writer::new(&app.store, &config.human, &config.conversation.id)
+}
+
 /// The entry serves with or without the owner's MCP servers and plugins: one
 /// left out is named here with its reason and `ok` stays true.
 fn health(
@@ -1170,11 +1194,15 @@ fn status(
     reports: &Reports,
     standing: Option<&identity::Identity>,
     role: Option<&role::Role>,
+    app: Option<&stream_point::Switch>,
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/health") => {
             let mut h = health(reports, standing, role);
+            if let Some(app) = app {
+                h["app_stream"] = app.health();
+            }
             // The rollback gate (#1823): a binary without the wake class would
             // resume these goals earlier; hold or pause them before a
             // downgrade. Only an explicit `safe: true` clears one: a core
