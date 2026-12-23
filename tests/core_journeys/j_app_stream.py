@@ -513,8 +513,7 @@ def acknowledged_only():
 
 def switched_on_late():
     with Gateway() as g, Rig() as x:
-        x.say('Before the switch [fixture:reply=Antes]')
-        wait('the first answer on Telegram', lambda: x.texts('Antes'))
+        answer_to(x, 'Before the switch', 'Antes')
         x.say('/stop', control={'command': '/stop', 'args': ''})
         x.say('Waits across the switch [fixture:reply=Durante]')
         wait('the held message', lambda: any('Waits across' in o['text'] for o in x.observe()['originals']))
@@ -578,8 +577,11 @@ def done(count):
 
 
 def answer_to(x, text, reply):
+    """Answered, and its receipt kept: an entry killed before that is right
+    to call the delivery uncertain."""
     x.say(f'{text} [fixture:reply={reply}]')
-    wait(f'{reply} on Telegram', lambda: x.texts(reply))
+    wait(f'{reply} acknowledged', lambda: x.texts(reply) and any(
+        o['text'].startswith(f'{text} [') and o['receipts']['publication'] for o in x.observe()['originals']))
 
 
 def uncertain_part():
