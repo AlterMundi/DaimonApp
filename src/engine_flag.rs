@@ -394,6 +394,17 @@ impl EngineFlag {
         Ok(())
     }
 
+    /// The names persons gave conversations of the new core.
+    pub(crate) fn renames(&self) -> Result<Vec<(String, String)>> {
+        Ok(self.with(|s| s.renames())?.unwrap_or_default())
+    }
+
+    /// The name was taken into this engine's store.
+    pub(crate) fn rename_taken(&self, conversation: &str, name: &str) -> Result<()> {
+        self.with(|s| s.rename_taken(conversation, name))?;
+        Ok(())
+    }
+
     /// Whether an item this engine reserved from the journal is being applied
     /// (not a new one from outside).
     pub(crate) fn applying_one() -> bool {

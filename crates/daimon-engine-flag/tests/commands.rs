@@ -263,3 +263,25 @@ fn a_command_does_not_survive_a_change_of_owner() {
     assert_eq!(closed.len(), 1);
     assert!(!closed[0].uncertain);
 }
+
+/// Named again as an entry names itself, the conversation would take no
+/// command any more: that is how an earlier release is known.
+#[test]
+fn a_renamed_conversation_still_takes_commands_and_the_gateway_takes_its_name_once() {
+    let mut s = served();
+    s.rename_conversation(&key(), "Plan B").unwrap();
+    assert!(matches!(
+        command(&mut s, "a", 20),
+        CommandAdmission::Queued { .. }
+    ));
+    let named = s.conversation_named("#plan b").unwrap().unwrap();
+    assert_eq!(named, (key(), "Plan B".to_string()));
+    let [(conversation, name)] = &s.renames().unwrap()[..] else {
+        panic!("not one rename");
+    };
+    s.rename_conversation(&key(), "Plan C").unwrap();
+    s.rename_taken(conversation, name).unwrap();
+    assert_eq!(s.renames().unwrap()[0].1, "Plan C", "a later one was lost");
+    s.rename_taken(conversation, "Plan C").unwrap();
+    assert!(s.renames().unwrap().is_empty());
+}

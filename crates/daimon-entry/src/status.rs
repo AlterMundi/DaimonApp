@@ -12,6 +12,7 @@ use daimon_core::model::{Goal, GoalStatus};
 use daimon_core::segment::shortened;
 use serde_json::Value;
 
+use crate::settings::Chosen;
 use crate::{Config, Reports};
 
 /// How much of a goal's objective, or of what it waits for, `/status` shows,
@@ -27,7 +28,13 @@ const USAGE: &str = "usage.json";
 const FRESH: u64 = 300;
 
 /// The conversation's state, for a person.
-pub(crate) fn text(core: &Core, now: Timestamp, config: &Config, reports: &Reports) -> String {
+pub(crate) fn text(
+    core: &Core,
+    now: Timestamp,
+    config: &Config,
+    reports: &Reports,
+    chosen: &Chosen,
+) -> String {
     let seen = core.observe();
     let id = ConversationId::new(&config.conversation.id);
     let view = seen.conversations.iter().find(|c| c.id == id);
@@ -35,11 +42,17 @@ pub(crate) fn text(core: &Core, now: Timestamp, config: &Config, reports: &Repor
         .and_then(|c| c.harness.as_deref())
         .unwrap_or(&config.conversation.harness);
     let mut lines = vec![
-        format!("Status of {} (new engine)", config.conversation.name),
+        format!(
+            "Status of {} (new engine)",
+            chosen.name.as_deref().unwrap_or(&config.conversation.name)
+        ),
         String::new(),
         format!("Harness: {harness}"),
     ];
-    lines.extend(runs_with(config, reports, harness));
+    lines.extend(runs_with(config, reports, harness, chosen));
+    if let Some(r) = &chosen.rename {
+        lines.push(format!("Rename to \"{}\": not settled yet", r.name));
+    }
     lines.extend(usage(reports.of(harness, USAGE).as_ref(), now));
 
     let turn = seen.turns.iter().find(|t| {
@@ -94,21 +107,26 @@ pub(crate) fn text(core: &Core, now: Timestamp, config: &Config, reports: &Repor
 }
 
 /// The model, the effort and the seat the harness runs with.
-fn runs_with(config: &Config, reports: &Reports, harness: &str) -> Vec<String> {
+fn runs_with(config: &Config, reports: &Reports, harness: &str, chosen: &Chosen) -> Vec<String> {
     let adapters = config.harness_adapters().unwrap_or_default();
     let configured = |key: &str| adapters.get(harness).and_then(|a| a.option(key));
     let reported = reports.of(harness, MODEL);
-    let of = |key: &str| {
-        reported
-            .as_ref()
-            .and_then(|r| r[key].as_str())
-            .or(configured(key))
-            .unwrap_or("the harness's default")
-            .to_string()
+    let of = |key: &str, chosen: Option<String>| {
+        let ran = reported.as_ref().and_then(|r| r[key].as_str());
+        match (chosen, ran) {
+            // A family of models, or a choice no turn ran with yet.
+            (Some(c), Some(ran)) if c != ran => format!("{c} (chosen; the last turn: {ran})"),
+            (Some(c), _) => format!("{c} (chosen)"),
+            (None, ran) => ran
+                .or(configured(key))
+                .unwrap_or("the harness's default")
+                .to_string(),
+        }
     };
+    let chosen = chosen.of(harness);
     let mut lines = vec![
-        format!("Model: {}", of("model")),
-        format!("Effort: {}", of("effort")),
+        format!("Model: {}", of("model", chosen.model)),
+        format!("Effort: {}", of("effort", chosen.effort)),
     ];
     let seat = reports.of(harness, SEAT);
     match seat.as_ref().and_then(|r| r["slot"].as_str()) {
@@ -131,7 +149,6 @@ fn usage(reported: Option<&Value>, now: Timestamp) -> Vec<String> {
         .flatten()
         .filter_map(|w| {
             let resets = w["resets_at"].as_u64().filter(|at| *at > seconds)?;
-            let left = (100.0 - w["used_percent"].as_f64()?).clamp(0.0, 100.0);
             let window = match w["minutes"].as_u64()? {
                 10_080 => "weekly".into(),
                 m if m % 1_440 == 0 => format!("{}-day", m / 1_440),
@@ -144,10 +161,13 @@ fn usage(reported: Option<&Value>, now: Timestamp) -> Vec<String> {
                 s => format!(" (seen {} h ago)", s / 3_600),
             };
             // Rounded down: what is left is never told as more than it is.
-            let left = left.floor();
+            let left = match w["used_percent"].as_f64() {
+                Some(used) => format!("{}% left", (100.0 - used).clamp(0.0, 100.0).floor()),
+                None => "how much is left was not told".into(),
+            };
             let at = people_time(Timestamp(resets.saturating_mul(1000)));
             Some(format!(
-                "Usage, {window} limit: {left}% left, resets at {at}{age}"
+                "Usage, {window} limit: {left}, resets at {at}{age}"
             ))
         })
         .collect();

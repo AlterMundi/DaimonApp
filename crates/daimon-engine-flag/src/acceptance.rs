@@ -8,7 +8,7 @@
 //! `scripts/topic_acceptance.py` writes it; the decision is made here, by the
 //! command that moves. Going back and aborting never ask for a report.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -120,7 +120,7 @@ pub struct Accepted {
 
 const HOW: &str = "Clear a row by a production scenario that shows it (its catalog row, then a new release), \
 by turning on the setting it names, or by the person's word for that row alone, in a message the catalog does not cite: \
-`scripts/topic_acceptance.py ... --word ROW=MESSAGE_ID`. \
+`scripts/topic_acceptance.py ... --word ROW=MESSAGE_ID`, or `ROW=QUESTION_ID/ANSWER_ID#N` for the item N of an answer. \
 Going back to the old engine and aborting need no report.";
 
 /// Whether a use was found. `a+b` is both; a use the report did not measure
@@ -168,17 +168,33 @@ fn lacks(row: &Row, report: &Report) -> Result<Vec<String>, String> {
     Ok(why)
 }
 
-/// Whether it cites a message, in the one way to write it: a leading zero
-/// would make two citations of one message.
-fn telegram(citation: &str) -> bool {
-    citation.strip_prefix("telegram:").is_some_and(|n| {
-        !n.starts_with('0') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-    })
+/// The person's message it cites, and which numbered answer of it:
+/// `telegram:MESSAGE`, or `telegram:QUESTION/ANSWER#N`, whose question is the
+/// message that named the row (`scripts/topic_acceptance.py` reads both). One
+/// way to write each: a leading zero would make two citations of one message.
+fn telegram(citation: &str) -> Option<(&str, Option<&str>)> {
+    let plain =
+        |n: &str| !n.starts_with('0') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let cited = citation.strip_prefix("telegram:")?;
+    let Some((question, answer)) = cited.split_once('/') else {
+        return plain(cited).then_some((cited, None));
+    };
+    let (answer, item) = answer.split_once('#')?;
+    (plain(question) && plain(answer) && plain(item)).then_some((answer, Some(item)))
+}
+
+/// Whether both cite the same word: one message, or one numbered answer. A
+/// whole message and an answer in it are never two words.
+pub(crate) fn same_word(a: &str, b: &str) -> bool {
+    match (telegram(a), telegram(b)) {
+        (Some((a, x)), Some((b, y))) => a == b && (x.is_none() || y.is_none() || x == y),
+        _ => a == b,
+    }
 }
 
 /// The messages the catalog's own decisions cite, with their row: each has
 /// decided already.
-fn decided(catalog: &str) -> BTreeMap<&str, &str> {
+fn decided(catalog: &str) -> Vec<(&str, &str)> {
     catalog
         .lines()
         .filter_map(|line| {
@@ -186,7 +202,7 @@ fn decided(catalog: &str) -> BTreeMap<&str, &str> {
             let mut cells = line.split(" | ").map(str::trim);
             let id = cells.next()?;
             let citation = cells.last()?.split(' ').nth(1)?;
-            telegram(citation).then_some((citation, id))
+            telegram(citation).map(|_| (citation, id))
         })
         .collect()
 }
@@ -223,26 +239,27 @@ fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result
         return Err(format!("the report is not of the last 24 hours; {again}"));
     }
     let rows = rows(catalog);
-    let (decided, mut cited) = (decided(catalog), BTreeSet::new());
+    let (decided, mut cited) = (decided(catalog), Vec::<&String>::new());
     for (id, citation) in &report.words {
         if !rows.iter().any(|r| r.id == *id) {
             return Err(format!("the word for {id} names no row of the v1 list"));
         }
-        if !telegram(citation) {
+        if telegram(citation).is_none() {
             return Err(format!(
                 "the word for {id} cites no message of the person ({citation})"
             ));
         }
-        if let Some(row) = decided.get(citation.as_str()) {
+        if let Some((_, row)) = decided.iter().find(|(c, _)| same_word(c, citation)) {
             return Err(format!(
                 "{citation}, given as the word for {id}, already decides {row} in the catalog, and nothing else: a move without a row takes a message of its own"
             ));
         }
-        if !cited.insert(citation) {
+        if cited.iter().any(|c| same_word(c, citation)) {
             return Err(format!(
                 "{citation} is given as the word for more than one row: one word lets go of one row"
             ));
         }
+        cited.push(citation);
     }
     let (mut missing, mut words) = (Vec::new(), BTreeMap::new());
     for row in &rows {

@@ -32,6 +32,7 @@ pub(crate) const COMMANDS: &str = "CREATE TABLE IF NOT EXISTS commands(seq INTEG
         payload TEXT NOT NULL, at INTEGER NOT NULL, revision INTEGER NOT NULL,
         taken_by TEXT, started INTEGER, applied INTEGER NOT NULL DEFAULT 0, UNIQUE(conversation, dedup));
      CREATE TABLE IF NOT EXISTS takes_commands(conversation TEXT PRIMARY KEY, at INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS renames(conversation TEXT PRIMARY KEY, name TEXT NOT NULL);
      CREATE INDEX IF NOT EXISTS journal_dedup ON journal(dedup);
      CREATE INDEX IF NOT EXISTS commands_dedup ON commands(dedup);";
 
@@ -159,6 +160,46 @@ impl FlagStore {
             params![key.as_str(), i(at)],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// The person renamed the conversation: the others find it by this name,
+    /// and the app, whose names the Gateway keeps, is to show it
+    /// ([`FlagStore::renames`]). Its entry stays the one that serves it.
+    pub fn rename_conversation(
+        &mut self,
+        key: &ConversationKey,
+        name: &str,
+    ) -> Result<(), FlagError> {
+        let tx = self.tx()?;
+        tx.execute(
+            "UPDATE conversations SET name = ?2 WHERE id = ?1",
+            params![key.as_str(), name],
+        )?;
+        tx.execute(
+            "INSERT INTO renames(conversation, name) VALUES(?1, ?2)
+             ON CONFLICT(conversation) DO UPDATE SET name = excluded.name",
+            params![key.as_str(), name],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The renames the Gateway has not taken yet: conversation and name.
+    pub fn renames(&self) -> Result<Vec<(String, String)>, FlagError> {
+        let mut q = self
+            .conn
+            .prepare("SELECT conversation, name FROM renames ORDER BY conversation")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The Gateway took this rename; a later one stays.
+    pub fn rename_taken(&mut self, conversation: &str, name: &str) -> Result<(), FlagError> {
+        self.conn.execute(
+            "DELETE FROM renames WHERE conversation = ?1 AND name = ?2",
+            params![conversation, name],
+        )?;
         Ok(())
     }
 

@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::engine::Core;
 use crate::error::CoreError;
 use crate::events::EventKind;
-use crate::ids::{ConversationId, OriginalId, SessionId, Timestamp, TurnId};
+use crate::ids::{ConsultationId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Attempt, Author, Commission, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop,
     Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Shown,
@@ -485,11 +485,12 @@ impl Core {
     fn awaits_publication(&self, o: &crate::model::Original) -> bool {
         matches!(o.phase, Phase::Answered)
             && o.receipts.publication.is_none()
-            && self.state.deliveries.values().any(|d| {
-                matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File)
-                    && d.covers.contains(&o.id)
-                    && !matches!(d.state, DeliveryState::Published { .. })
-            })
+            && (self.state.idx.covering.get(&o.id).into_iter().flatten())
+                .filter_map(|id| self.state.deliveries.get(id))
+                .any(|d| {
+                    matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File)
+                        && !matches!(d.state, DeliveryState::Published { .. })
+                })
     }
 
     /// What changed on a person's messages from `surface` since the outbox
@@ -575,6 +576,27 @@ impl Core {
             .originals
             .get(original)
             .map(|o| o.conversation.clone())
+    }
+
+    /// One consultation, by its id.
+    pub fn consultation(&self, id: &ConsultationId) -> Option<&Consultation> {
+        self.state.consultations.get(id)
+    }
+
+    /// The original a conversation has under this surface key, if any.
+    pub fn original_under(
+        &self,
+        conversation: &ConversationId,
+        dedup: &str,
+    ) -> Option<&OriginalId> {
+        self.state
+            .dedup
+            .get(&(conversation.clone(), dedup.to_owned()))
+    }
+
+    /// The surface key of an original.
+    pub fn key_of(&self, original: &OriginalId) -> Option<&str> {
+        self.state.originals.get(original)?.dedup.as_deref()
     }
 
     /// The observation view of the whole state.

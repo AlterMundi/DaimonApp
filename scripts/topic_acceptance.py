@@ -15,7 +15,14 @@ This script only gathers what the binary cannot know, read only:
   that the entry's list lacks, `mcp_servers` is not set, and the server is named;
 - that the release's commit passed its whole acceptance run on master;
 - the person's words: `--word ROW=MESSAGE_ID`, one message for one row. The
-  message has to be in the store and written by the entry's human.
+  message has to be in the store and written by the entry's human, not
+  forwarded. Several rows asked in one numbered message take `--word
+  ROW=QUESTION_ID/ANSWER_ID#N`: the first line of the question says "Each number
+  decides one row" (or "Cada número decide una sola cosa"), its item N ends in
+  `(ROW)`, and the answer is a reply to it, or the first thing answered after it
+  with no other numbered message between, with nothing but numbered lines, each
+  number once. `--answers DIR/core.sqlite` reads both from a conversation of the
+  new core.
 
 The binary decides, with the catalog it was built from; this prints its
 decision, which says which rows are missing and how to clear each.
@@ -36,8 +43,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import tomllib
+import unicodedata
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import v1_acceptance  # noqa: E402
@@ -322,25 +331,177 @@ def is_set(name, entry, db, human, chat, topic, missing=()):
     return bool(value)
 
 
-def words(given, db, human, chat):
-    """{row: citation}, each a message the person wrote."""
-    out = {}
-    for item in given:
-        row, _, message = item.partition('=')
-        if not re.fullmatch('[1-9][0-9]*', message) or row in out:
-            raise ValueError(f'--word {item}: want ROW=MESSAGE_ID, one per row, the number as Telegram gives it')
-        if f'telegram:{message}' in out.values():
-            raise ValueError(f'--word {item}: that message already lets go of another row')
-        out[row] = f'telegram:{message}'
-    if out:
-        written = {m.get('message_id') for _, m, _ in messages(db, human, chat)}
-        for row, citation in out.items():
-            if int(citation.split(':')[1]) not in written:
-                raise ValueError(f'--word {row}: message {citation.split(":")[1]} is not one the person wrote here')
+Said = collections.namedtuple('Said', 'topic text own replied')
+Said.__doc__ = """A message: `own` if its author wrote it (no forward, no bot in
+between), `replied` the message it answers: None, an id, or `OTHER`."""
+OTHER = object()
+
+
+def said(update, topic):
+    """What a retained Telegram update says. The Gateway marks what came
+    straight from a person as it receives it, and nothing else proves it."""
+    m, to = update.get('message') or {}, None
+    if r := m.get('reply_to_message'):
+        # A reply carries the words it answers. One without them is how every
+        # message of a topic names the topic's first one, or answers one with
+        # no words: `answered` tells them apart.
+        to = (r.get('message_id'), bool(m.get('quote') or r.get('text') or r.get('caption')))
+    elif m.get('external_reply') or m.get('quote'):
+        to = OTHER
+    own = bool(update.get('direct_human_text') or update.get('direct_human_attachment'))
+    return Said(topic or 1, m.get('text') or m.get('caption') or '', own, to)
+
+
+def old_texts(db, human, chat):
+    """What the person wrote in the chat, and what the daimon sent there."""
+    theirs = {}
+    for (payload,) in db.execute('SELECT payload_json FROM incoming_updates'):
+        update = json.loads(payload)
+        m = update.get('message') or {}
+        if (m.get('from') or {}).get('id') == human and (m.get('chat') or {}).get('id') == chat:
+            theirs[m.get('message_id')] = said(update, m.get('message_thread_id'))
+    sent = db.execute('SELECT message_id, thread_id, text FROM handoff_messages WHERE chat_id = ?', (chat,))
+    return theirs, {n: Said(topic or 1, text or '', True, None) for n, topic, text in sent}
+
+
+def core_texts(path, human, chat):
+    """The same, as the database of a conversation of the new core keeps it."""
+    theirs, ours = {}, {}
+    with contextlib.closing(sqlite3.connect(f'{pathlib.Path(path).resolve().as_uri()}?mode=ro', uri=True, timeout=5)) as db:
+        for kind, body in db.execute("SELECT kind, body FROM docs WHERE kind IN ('original', 'delivery')"):
+            doc = json.loads(body)
+            if kind == 'original':
+                if doc['surface'] != 'telegram' or doc['author'] != {'kind': 'human', 'id': str(human)}:
+                    continue
+                to, message, out = doc['return_address'], doc['return_address'].get('message'), theirs
+            else:
+                to, message, out = doc['destination'], doc['state'].get('message'), ours
+            at, _, topic = to['conversation'].partition(':')
+            if to['surface'] != 'telegram' or at != str(chat) or not str(message).isdecimal():
+                continue
+            topic = int(topic or 1)
+            if kind == 'original':
+                raw = (doc.get('envelope') or {}).get('raw')
+                out[int(message)] = said(raw if isinstance(raw, dict) else {}, topic)._replace(text=doc['text'])
+            else:
+                out[int(message)] = Said(topic or 1, doc['text'], True, None)
+    return theirs, ours
+
+
+def numbered(line, bare=False):
+    """(number, text) of a line that begins with one, or None. With `bare`, a
+    space after the number is a mark too, as a person writes it."""
+    mark = r'\s*([0-9]+)(?:\s*[.):-](?![0-9])\s*' + (r'|\s+|$' if bare else '') + ')(.*)'
+    m = re.match(mark, line)
+    return m and (m[1], m[2].strip())
+
+
+def item(text, number):
+    """The item of this number in a question, with the lines under it. None if
+    it has none, more than one or an empty one."""
+    found, here = [], False
+    for line in text.splitlines():
+        if m := numbered(line):
+            here = m[0] == str(number)
+            if here:
+                found.append([m[1]])
+        elif here and line.strip():
+            found[-1].append(line.strip())
+    return ' '.join(found[0]).strip() or None if len(found) == 1 and found[0][0] else None
+
+
+# The question's first line says that each number decides one row, so that the
+# person consents to the form too.
+FORM = re.compile(r'\b(each number decides (only )?one|cada número decide (una sola|un solo|una|un))\b', re.IGNORECASE)
+
+
+def first_line(text):
+    return next((line.strip() for line in unicodedata.normalize('NFC', text).splitlines() if line.strip()), '')
+
+
+def answered(answer, message, ours):
+    """The question a numbered answer is to, which whoever cites it does not
+    choose: the message it replies to, or else the last one with numbers that
+    the daimon sent before it in its conversation. None if there is none."""
+    here = {n for n, m in ours.items() if m.topic == message.topic}
+    if message.replied is OTHER:
+        return None
+    if message.replied:
+        to, words = message.replied
+        # A topic's first message is before all that was sent in it.
+        if words or to in ours or not here or to > min(here):
+            return to
+    # A chat's messages are numbered in the order they were sent.
+    return max((n for n in here if n < answer and any(map(numbered, ours[n].text.splitlines()))), default=None)
+
+
+def replies(text, question):
+    """{number: answer} of a numbered message. The question pasted back is not
+    an answer. What is outside its numbered lines, or a number that is there
+    twice, may change what the others say: then none of it is an answer."""
+    plain = lambda line: ' '.join(line.split())  # noqa: E731
+    pasted, out = {plain(line) for line in question.splitlines()}, {}
+    for line in text.splitlines():
+        if not line.strip() or plain(line) in pasted:
+            continue
+        if not (m := numbered(line, bare=True)):
+            raise ValueError('has text outside its numbered lines')
+        if m[0] in out:
+            raise ValueError(f'has the number {m[0]} twice')
+        asked = item(question, m[0])
+        out[m[0]] = plain(m[1]).removeprefix(asked).strip() if asked else plain(m[1])
     return out
 
 
-def make(key, entry, store, gateway, wanted, record, given=(), now=None, replaces=None, sessions=(), consoles=CONSOLES):
+def words(given, db, human, chat, answers=()):
+    """({row: citation}, {row: its question and answer}), each a message the
+    person wrote, or the numbered answer to a question that names the row:
+    what a number means was fixed before it was answered."""
+    out, told = {}, {}
+    for word in given:
+        row, _, cited = word.partition('=')
+        if not re.fullmatch('[1-9][0-9]*(/[1-9][0-9]*#[1-9][0-9]*)?', cited) or row in out:
+            raise ValueError(f'--word {word}: want ROW=MESSAGE_ID or ROW=QUESTION_ID/ANSWER_ID#N, one per row, the numbers as Telegram gives them')
+        if v1_acceptance.spent(v1_acceptance.citation(f'telegram:{cited}'), map(v1_acceptance.citation, out.values())):
+            raise ValueError(f'--word {word}: that message, or that number of it, already lets go of another row')
+        out[row] = f'telegram:{cited}'
+    if not out:
+        return out, told
+    theirs, ours = old_texts(db, human, chat)
+    for path in answers:
+        wrote, sent = core_texts(path, human, chat)
+        theirs, ours = theirs | wrote, ours | sent
+    for row, citation in out.items():
+        question, _, answer = citation.removeprefix('telegram:').rpartition('/')
+        answer, _, number = answer.partition('#')
+        message = theirs.get(int(answer))
+        if not message:
+            raise ValueError(f'--word {row}: message {answer} is not one the person wrote here')
+        if not message.own:
+            raise ValueError(f'--word {row}: message {answer} is not marked as written by the person: it is a forward, or older than that mark')
+        if not number:
+            continue
+        if int(question) not in ours or int(question) >= int(answer):
+            raise ValueError(f'--word {row}: message {question} is not one the daimon sent here before {answer}')
+        if (to := answered(int(answer), message, ours)) != int(question):
+            raise ValueError(f'--word {row}: message {answer} answers {to or "another message"}, not {question}')
+        text = ours[int(question)].text
+        if not FORM.search(first_line(text)):
+            raise ValueError(f'--word {row}: the first line of the question {question} does not say that each number decides one row')
+        asked = item(text, number)
+        if not asked or not asked.endswith(f'({row})'):
+            raise ValueError(f'--word {row}: the item {number} of the question {question} is not one that ends with ({row})')
+        try:
+            reply = replies(message.text, text).get(number)
+        except ValueError as e:
+            raise ValueError(f'--word {row}: message {answer} {e}: ask the person again') from e
+        if not reply:
+            raise ValueError(f'--word {row}: message {answer} has no item {number} with an answer')
+        told[row] = {'form': first_line(text), 'question': f'{number}. {asked}', 'answer': f'{number}. {reply}', 'message': message.text}
+    return out, told
+
+
+def make(key, entry, store, gateway, wanted, record, given=(), now=None, replaces=None, sessions=(), consoles=CONSOLES, answers=()):
     if entry['conversation']['id'] != key:
         raise ValueError(f'the entry configuration serves {entry["conversation"]["id"]}, not {key}')
     if not re.fullmatch(r'-?[1-9][0-9]*:(0|[1-9][0-9]*)', key):
@@ -373,6 +534,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
                 seen_there[n] = seen_there.get(n, 0) + calls
         had |= {n for n, calls in seen_there.items() if calls and n != 'daimon'}
         missing = lost(had, listed(entry))
+        let_go, told = words(given, db, human, chat, answers)
         found.append({t: sum(t[4:] in n or n.startswith(UNKNOWN) for n in had) for t in servers})
         return {
             'schema': wanted['schema'], 'conversation': key, 'commit': wanted['commit'],
@@ -381,7 +543,8 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             'measured': [f'{c}:{t}' for c, t in measured], 'evidence': {t: max(f.get(t, 0) for f in found) for t in sorted(terms)},
             'settings': {s: is_set(s, entry, db, human, chat, topic, missing)
                          for s in sorted({s for r in wanted['rows'] for s in r['settings']})},
-            'words': words(given, db, human, chat),
+            'words': let_go,
+            'answers': told,
             'mcp_servers': {'old': sorted(had), 'new': sorted(listed(entry)), 'lost': missing,
                             'sessions_not_read': sorted(what for _, what in unread),
                             'offered_unused': lost({n for n, calls in seen_there.items() if not calls} - had, listed(entry))},
@@ -407,7 +570,11 @@ def main():
     for name in ('--entry', '--flag', '--store', '--gateway', '--out'):
         p.add_argument(name, required=True)
     p.add_argument('--replaces', metavar='KEY', help='the conversation a fresh topic takes over: its use counts too')
-    p.add_argument('--word', action='append', default=[], metavar='ROW=MESSAGE_ID')
+    p.add_argument('--word', action='append', default=[], metavar='ROW=MESSAGE_ID',
+                   help='a message the person wrote for that row, or ROW=QUESTION_ID/ANSWER_ID#N: the item N of their answer'
+                        ' to the item N, ending in (ROW), of a message the daimon sent before')
+    p.add_argument('--answers', action='append', default=[], metavar='CORE_SQLITE',
+                   help='the database of a conversation of the new core where those messages are (its DIR/core.sqlite)')
     p.add_argument('--session', action='extend', nargs='+', default=[], metavar='TRANSCRIPT',
                    help="the native Claude sessions of the topic, all of them, each with its copy in every account: a server"
                         " that one used counts too. With one not given, mcp_servers is not set")
@@ -419,7 +586,7 @@ def main():
         v1_acceptance.stamped(pathlib.Path(a.flag).parent, wanted['commit'])
         record = v1_acceptance.read_record(a.record, wanted['commit']) if a.record else v1_acceptance.release(wanted['commit'])
         report = make(a.key, json.loads(pathlib.Path(a.entry).read_text()), a.store, a.gateway, wanted, record, a.word,
-                      replaces=a.replaces, sessions=a.session, consoles=a.consoles)
+                      replaces=a.replaces, sessions=a.session, consoles=a.consoles, answers=a.answers)
         if not any(n for e, n in report['evidence'].items() if not e.startswith(('command:', 'harness:', 'surface:'))):
             print(f'{" and ".join(report["measured"])}: no use in the store. If it takes over another conversation, name that one with --replaces', file=sys.stderr)
         servers = report['mcp_servers']
@@ -433,7 +600,15 @@ def main():
             print(f'not read, of another harness (its servers are not compared): {", ".join(other)}', file=sys.stderr)
         if servers['offered_unused']:
             print(f'its session was also offered, and never used: {", ".join(servers["offered_unused"])}', file=sys.stderr)
-        pathlib.Path(a.out).write_text(json.dumps(report, indent=1) + '\n')
+        for row, pair in report['answers'].items():
+            print(f'{row}\n  {pair["form"]}\n  {pair["question"]}\n  {pair["answer"]}', file=sys.stderr)
+        for whole in dict.fromkeys(pair['message'] for pair in report['answers'].values()):
+            print('the whole answer:\n' + textwrap.indent(whole, '  '), file=sys.stderr)
+        out = pathlib.Path(a.out)
+        out.touch(0o600)
+        if report['answers']:
+            out.chmod(0o600)  # It holds the person's answers.
+        out.write_text(json.dumps(report, indent=1) + '\n')
         code, verdict = flag(a.flag, a.key, pathlib.Path(a.out).resolve())
     except (ValueError, KeyError, OSError, sqlite3.Error, subprocess.SubprocessError) as e:
         sys.exit(f'no report: {e}')

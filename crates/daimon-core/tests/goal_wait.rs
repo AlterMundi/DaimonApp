@@ -1227,3 +1227,24 @@ fn the_cores_continuation_parks_behind_background_work() {
     s.advance(60_000);
     assert!(s.take_prepare(&sid).is_none(), "once");
 }
+
+/// The person edits the goal while a continuation of it runs: what that one
+/// says is of the former goal, and the first of the new one, in the same
+/// words, is not a repetition.
+#[test]
+fn what_the_former_goal_said_does_not_make_an_edited_one_wait() {
+    let (mut s, sid) = with_goal();
+    let turn = ask(&mut s, &sid).expect("granted");
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "ship it in Spanish".into(), human())
+        .unwrap();
+    s.drain();
+    idle_outcome(&mut s, &sid, &turn);
+    let turn = ask(&mut s, &sid).expect("the edited goal goes on");
+    idle_outcome(&mut s, &sid, &turn);
+    assert!(s.obs().goals[0].waiting.is_none(), "one alone says nothing");
+    let turn = ask(&mut s, &sid).expect("granted");
+    idle_outcome(&mut s, &sid, &turn);
+    assert!(s.obs().goals[0].waiting.is_some(), "the same again");
+}

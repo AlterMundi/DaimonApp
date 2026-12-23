@@ -601,6 +601,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             arbiter: false,
             // The entry sets it at every start (#1779 review).
             home_surface: None,
+            told_closed: false,
         },
     )?;
     // The topic's durable stop decides whether it is stopped (crosscheck 7a
@@ -610,7 +611,11 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
         .into_iter()
         .rfind(|s| !RELEASED.contains(&text(s.get("phase")).as_str()));
     for u in table_rows(m1, "incoming_updates") {
-        let payload = parsed(u.get("payload_json"));
+        let mut payload = parsed(u.get("payload_json"));
+        // The old engine keeps a forward's origin beside the update.
+        if let Some(origin) = u.get("forwarded_origin_json").filter(|o| o.is_string()) {
+            payload["forwarded_origin"] = parsed(Some(origin));
+        }
         let m = &payload["message"];
         let update = u.get("update_id").and_then(Value::as_i64).unwrap_or(0);
         // Only what the inventory counts: a person's message, not a command,
@@ -719,6 +724,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
         StopRecord {
             confirmed_at: (text(s.get("phase")) == "stopped").then_some(at),
             by: human_author(s.get("human")),
+            evidence: None,
             at,
             said: false,
             resume: None,
@@ -1657,6 +1663,7 @@ fn carry_more(
             depth: 0,
             stopped_early: None,
             commission: None,
+            withdrawn: false,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),

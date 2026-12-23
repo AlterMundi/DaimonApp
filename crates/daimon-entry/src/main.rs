@@ -44,6 +44,7 @@
 
 mod alerts;
 mod body;
+mod commands;
 mod deliveries;
 mod door;
 mod gateway;
@@ -56,9 +57,11 @@ mod ledger;
 mod leftover;
 mod media;
 mod operator;
+mod pending;
 mod publication;
 mod role;
 mod rollback;
+mod settings;
 mod status;
 mod stream;
 mod stream_point;
@@ -378,7 +381,10 @@ pub(crate) struct Tunables {
 
 type Running = Arc<Mutex<Option<(String, SystemTime)>>>;
 
-struct EntryLauncher {
+/// How long the adapter may take to check a person's choice.
+const CHOICE_CHECK: Duration = Duration::from_secs(10);
+
+pub(crate) struct EntryLauncher {
     /// Every adapter by the harness it serves (`Config::harness_adapters`):
     /// a session runs the adapter of its own harness, so a harness switch
     /// starts the other adapter with no restart.
@@ -387,11 +393,14 @@ struct EntryLauncher {
     attachments: PathBuf,
     /// The harness whose adapter was started last, and when.
     running: Running,
+    /// The model and the effort the person chose, after the configured ones.
+    settings: Arc<settings::Settings>,
 }
 
 impl Launcher for EntryLauncher {
     fn command(&self, _session: &SessionId, harness: &HarnessName) -> Option<Command> {
-        self.adapter_command(harness)
+        let chosen = self.settings.get().of(harness.as_str());
+        self.adapter_command(harness, &chosen)
     }
 
     fn started(&self, harness: &HarnessName) {
@@ -419,16 +428,19 @@ fn state_dir(cmd: &Command) -> Option<PathBuf> {
 }
 
 impl EntryLauncher {
-    fn of(config: &Config) -> Result<Self, String> {
+    fn of(config: &Config, settings: &Arc<settings::Settings>) -> Result<Self, String> {
         Ok(Self {
             adapters: config.harness_adapters()?,
             state_dir: adapter_state(config),
             attachments: config.attachments(),
             running: Arc::default(),
+            settings: settings.clone(),
         })
     }
 
-    fn adapter_command(&self, harness: &HarnessName) -> Option<Command> {
+    /// The adapter's command line for a worker of `harness`, with what the
+    /// person chose for it after the configured options.
+    fn adapter_command(&self, harness: &HarnessName, chosen: &settings::Choice) -> Option<Command> {
         let adapter = self.adapters.get(harness.as_str())?;
         let mut cmd = Command::new(&adapter.program);
         cmd.arg("--harness")
@@ -440,6 +452,7 @@ impl EntryLauncher {
             .arg("--option")
             .arg(format!("attachments={}", self.attachments.display()))
             .args(&adapter.args)
+            .args(chosen.options())
             .env_clear();
         if let Some(list) = &adapter.mcp_servers {
             cmd.arg("--mcp-servers").arg(list);
@@ -460,7 +473,7 @@ impl EntryLauncher {
                 continue;
             }
             let out = self
-                .adapter_command(&HarnessName::new(harness))
+                .adapter_command(&HarnessName::new(harness), &settings::Choice::default())
                 .ok_or("no adapter")?
                 .arg("--check-config")
                 .stdin(std::process::Stdio::null())
@@ -476,6 +489,66 @@ impl EntryLauncher {
         Ok(())
     }
 
+    /// Whether the adapter takes the model and the effort of `chosen` together
+    /// with the configured options (#1846): it checks them with
+    /// `--check-config`, as its next worker would get them, before the entry
+    /// keeps them. An adapter that does not answer in time refuses them. The
+    /// model it would run is returned: what a family of the registry is now.
+    pub(crate) fn check_choice(
+        &self,
+        harness: &str,
+        chosen: &settings::Choice,
+    ) -> Result<Option<String>, String> {
+        let mut child = self
+            .adapter_command(&HarnessName::new(harness), chosen)
+            .ok_or_else(|| format!("there is no adapter for {harness}"))?
+            .arg("--check-config")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("the adapter could not check it: {e}"))?;
+        let until = std::time::Instant::now() + CHOICE_CHECK;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) | Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("the adapter did not check it in time".into());
+                }
+            }
+        };
+        if status.success() {
+            let mut told = String::new();
+            if let Some(mut out) = child.stdout.take() {
+                use std::io::Read as _;
+                let _ = out.by_ref().take(4096).read_to_string(&mut told);
+            }
+            let told: Option<serde_json::Value> = serde_json::from_str(&told).ok();
+            return Ok(told.and_then(|t| t["model"].as_str().map(str::to_string)));
+        }
+        let mut why = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            use std::io::Read as _;
+            let _ = err.by_ref().take(4096).read_to_string(&mut why);
+        }
+        let why = why.trim();
+        Err(if why.is_empty() {
+            format!("the adapter refuses it ({status})")
+        } else {
+            format!("the adapter refuses it: {why}")
+        })
+    }
+
+    /// What the entry's configuration gives this harness's adapter.
+    pub(crate) fn configured(&self, harness: &str, option: &str) -> Option<&str> {
+        self.adapters.get(harness)?.option(option)
+    }
+
     /// The harnesses a worker can start for.
     fn harnesses(&self) -> Vec<String> {
         self.adapters.keys().cloned().collect()
@@ -484,7 +557,8 @@ impl EntryLauncher {
     /// Where each adapter reports what its harness runs with.
     fn reports(&self) -> Reports {
         let of = |(harness, adapter): (&String, &AdapterFile)| {
-            let cmd = self.adapter_command(&HarnessName::new(harness))?;
+            let cmd =
+                self.adapter_command(&HarnessName::new(harness), &settings::Choice::default())?;
             let reporter = Reporter {
                 state: state_dir(&cmd)?,
                 servers: adapter.mcp_servers.is_some(),
@@ -536,7 +610,9 @@ impl Reports {
     /// A report the adapter of `harness` wrote after it was started: an
     /// earlier one, also of the same harness, is not of what runs now.
     fn read(path: &Path, harness: &str, since: SystemTime) -> Option<serde_json::Value> {
-        let written = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+        // A file's time comes from a clock some milliseconds behind.
+        let written =
+            std::fs::metadata(path).and_then(|m| m.modified()).ok()? + Duration::from_millis(20);
         let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
         (written >= since && report["harness"] == harness).then_some(report)
     }
@@ -891,7 +967,8 @@ fn writer_lock(
 
 fn run(config: Config) -> Result<(), String> {
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
-    let launcher = EntryLauncher::of(&config)?;
+    let settings = Arc::new(settings::Settings::open(&config.dir)?);
+    let launcher = EntryLauncher::of(&config, &settings)?;
     launcher.check()?;
     if let Some(file) = &config.relay_secret {
         media::secret(file)?;
@@ -974,8 +1051,13 @@ fn run(config: Config) -> Result<(), String> {
     // A copy a handover imported runs here once the flag released it (also
     // after a restart between the release and this point).
     handover::activate(&mut core, &ConversationId::new(&config.conversation.id))?;
-    // The other entries of this engine find it by its name (#1778).
-    flag.with(|s| s.register_entry(&key, &config.conversation.name, now()))
+    // The other entries of this engine find it by its name (#1778): the one
+    // a /rename gave it, else the configured one.
+    let name = settings
+        .get()
+        .name
+        .unwrap_or_else(|| config.conversation.name.clone());
+    flag.with(|s| s.register_entry(&key, &name, now()))
         .ok_or("engine flag store poisoned")?
         .map_err(|e| e.to_string())?;
     if let Some(text) = text {
@@ -999,14 +1081,13 @@ fn run(config: Config) -> Result<(), String> {
 
     let gate = Arc::new(StartGate::default());
     {
-        let (handle, config, flag, gate, reports) = (
-            handle.clone(),
-            config.clone(),
-            flag.clone(),
-            gate.clone(),
-            reports.clone(),
-        );
-        std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate, &reports));
+        let (handle, config, flag, gate) =
+            (handle.clone(), config.clone(), flag.clone(), gate.clone());
+        let known = Arc::new(ingress::Known {
+            reports: reports.clone(),
+            settings: settings.clone(),
+        });
+        std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate, &known));
     }
     {
         let (handle, config) = (handle.clone(), config.clone());
@@ -1015,10 +1096,11 @@ fn run(config: Config) -> Result<(), String> {
     {
         let (handle, config, flag, gate) =
             (handle.clone(), config.clone(), flag.clone(), gate.clone());
+        let settings = settings.clone();
         std::thread::spawn(move || {
             // Never ahead of a Stop the journal held at start.
             gate.wait();
-            telegram::run(&handle, &config, &flag);
+            telegram::run(&handle, &config, &flag, &settings);
         });
     }
     {
@@ -1231,6 +1313,7 @@ mod tests {
             state_dir: "/s".into(),
             attachments: "/a".into(),
             running: Arc::default(),
+            settings: Arc::default(),
         };
         assert_eq!(launcher.harnesses(), ["h", "other"]);
         let argv = |harness: &str| {
@@ -1298,6 +1381,7 @@ mod tests {
             state_dir: shared.clone(),
             attachments: "/a".into(),
             running: Arc::default(),
+            settings: Arc::default(),
         };
         let reports = launcher.reports();
         let health = || {
@@ -1336,6 +1420,7 @@ mod tests {
         write(&shared, "skills.json", skills, SystemTime::now());
         let plugins = json!({"harness": "other", "plugins": []});
         write(&shared, "plugins.json", plugins, SystemTime::now());
+        std::thread::sleep(Duration::from_millis(50));
         launcher.started(&HarnessName::new("h"));
         assert_eq!(
             health(),
@@ -1344,6 +1429,7 @@ mod tests {
         write(&shared, "mcp-servers.json", mine.clone(), SystemTime::now());
         assert_eq!(health(), json!({"mcp_servers": mine, "plugins": unknown}));
         // The same harness started again, and wrote nothing yet.
+        std::thread::sleep(Duration::from_millis(50));
         launcher.started(&HarnessName::new("h"));
         assert_eq!(
             health(),

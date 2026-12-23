@@ -427,3 +427,28 @@ fn the_author_evidence_stays_what_earlier_releases_read() {
         serde_json::json!({"kind": "human", "id": "tribe-member"})
     );
 }
+
+/// What the paired human forwards reaches the harness with who wrote it, and
+/// a message kept before that was recorded is read as before.
+#[test]
+fn a_forward_reaches_the_harness_with_who_wrote_it() {
+    let mut s = described();
+    let sid = s.conversation("c1", "h");
+    let author = || Author::Human {
+        id: HumanId::new("100"),
+    };
+    let forwarded = SurfaceEnvelope {
+        forwarded: Some("Ana, 2026-12-23 04:26 UTC".into()),
+        ..carried()
+    };
+    let input = handed(&mut s, &sid, Surface::Telegram, author(), Some(forwarded));
+    assert_eq!(
+        input.forwarded.as_deref(),
+        Some("Ana, 2026-12-23 04:26 UTC")
+    );
+    let own = handed(&mut s, &sid, Surface::Telegram, author(), Some(carried()));
+    assert_eq!(own.forwarded, None);
+    let old: SurfaceEnvelope =
+        serde_json::from_value(serde_json::json!({"chat_type": null, "raw": null})).unwrap();
+    assert_eq!(old.forwarded, None);
+}

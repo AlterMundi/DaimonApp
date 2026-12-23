@@ -145,6 +145,14 @@ impl Core {
         let shown = exchanges.len().saturating_sub(EXCHANGES);
         let decisions = self.decisions(&exchanges, shown);
 
+        let waiting: Vec<String> = self
+            .person_items(conv)
+            .into_iter()
+            .rev()
+            .take(OPEN)
+            .map(|(id, what)| format!("- commission {id}: {what}"))
+            .collect();
+
         let mut keep = exchanges.len().min(EXCHANGES);
         loop {
             let text = render(
@@ -152,6 +160,7 @@ impl Core {
                 &exchanges[exchanges.len() - keep..],
                 &open,
                 &decisions,
+                &waiting,
             );
             if text.len() <= MAX_BYTES {
                 return Some(text);
@@ -342,6 +351,7 @@ fn render(
     exchanges: &[Exchange<'_>],
     open: &[String],
     decisions: &[String],
+    waiting: &[String],
 ) -> String {
     let mut s = format!("{HEAD}\nCompacted at {}.\n", when(compacted));
     if !exchanges.is_empty() {
@@ -376,6 +386,12 @@ fn render(
             let _ = writeln!(s, "{}", indent(line));
         }
     }
+    if !waiting.is_empty() {
+        s.push_str("\nWhat you opened for them and is still open (report closes it):\n");
+        for line in waiting {
+            let _ = writeln!(s, "{line}");
+        }
+    }
     s.trim_end().to_string()
 }
 
@@ -392,7 +408,10 @@ fn who(o: &Original) -> String {
         return "a member of the tribe (who is not recorded; not your paired human)".into();
     }
     match &o.author {
-        Author::Human { id } => format!("human:{id}"),
+        Author::Human { id } => match o.forwarded() {
+            Some(by) => format!("human:{id}, forwarding a message of {by}"),
+            None => format!("human:{id}"),
+        },
         other => format!("{other:?}"),
     }
 }

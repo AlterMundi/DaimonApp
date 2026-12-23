@@ -133,6 +133,24 @@ pub const TELEGRAM_GROUP_OUTBOUND_INTERVAL_MS: u64 = 3_500;
 pub const TELEGRAM_PRIVATE_OUTBOUND_INTERVAL_MS: u64 = 1_000;
 const TELEGRAM_GLOBAL_OUTBOUND_INTERVAL_MS: u64 = 40;
 
+tokio::task_local! {
+    /// Set while a command given in the app runs: what would be sent as a
+    /// message is kept for the app instead.
+    static ANSWERS: Arc<std::sync::Mutex<Vec<String>>>;
+}
+
+/// Runs a command's handler and returns, in plain text, the messages it would
+/// have sent, which were not.
+pub(crate) async fn answers_of<F: Future>(handler: F) -> (F::Output, Vec<String>) {
+    let kept = Arc::default();
+    let output = ANSWERS.scope(Arc::clone(&kept), handler).await;
+    let answers = kept
+        .lock()
+        .map(|mut kept| std::mem::take(&mut *kept))
+        .unwrap_or_default();
+    (output, answers)
+}
+
 impl TelegramClient {
     /// A scoped presentation client rechecks after cooldown/file reads, directly
     /// before each HTTP attempt. It shares transport limits with the base client.
@@ -270,6 +288,14 @@ impl TelegramClient {
 
     pub async fn send_message(&self, request: SendMessage) -> Result<Message> {
         let chat_id = request.chat_id;
+        if let Ok(kept) = ANSWERS.try_with(Arc::clone) {
+            if let Ok(mut kept) = kept.lock() {
+                kept.push(crate::render::plain(&request.text));
+            }
+            return Ok(serde_json::from_value(
+                serde_json::json!({"message_id": 0, "chat": {"id": chat_id, "type": "private"}}),
+            )?);
+        }
         self.post_outbound(chat_id, "sendMessage", Some(&request))
             .await
     }
@@ -1699,7 +1725,7 @@ impl Update {
         Ok(input)
     }
 
-    fn from_poll(raw: serde_json::Value) -> Result<Self> {
+    pub(crate) fn from_poll(raw: serde_json::Value) -> Result<Self> {
         let human_origin = raw.get("message").is_some_and(|message| {
             [
                 "forward_origin",

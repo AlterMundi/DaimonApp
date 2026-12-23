@@ -526,6 +526,8 @@ pub(crate) struct Media {
     config: Config,
     jobs: BTreeMap<u64, (JoinHandle<Got>, Stopped)>,
     swept: Option<Instant>,
+    /// The receipts of an entry before this one were looked at.
+    looked: bool,
     /// The look through `incoming/`, which runs off the loop of items.
     bounding: Option<JoinHandle<()>>,
 }
@@ -537,6 +539,7 @@ impl Media {
             config: config.clone(),
             jobs: BTreeMap::new(),
             swept: None,
+            looked: false,
             bounding: None,
         }
     }
@@ -586,6 +589,18 @@ impl Media {
     /// The item is settled in the journal too: its receipt is not needed.
     pub fn settled(&self, seq: u64) {
         let _ = std::fs::remove_file(self.receipt(seq));
+    }
+
+    /// Removes, once, the receipts of items settled in the journal by an entry
+    /// that ended before it removed them ([`Self::settled`]): kept for a day,
+    /// they would hold a downgrade back for nothing. `items` are all that are
+    /// not settled.
+    /// Nothing else writes here meanwhile: only the ingress loop, which calls
+    /// this, starts the readers that write receipts ([`Self::take`]).
+    pub fn left_behind(&mut self, items: &[JournalEntry]) {
+        if !std::mem::replace(&mut self.looked, true) {
+            left_behind(&self.receipts(), |seq| items.iter().any(|e| e.seq == seq));
+        }
     }
 
     /// Removes, now and then, what nobody needs any more. `items` are all that
@@ -761,6 +776,17 @@ fn sweep_incoming(
         let now = std::fs::symlink_metadata(&path);
         if now.is_ok_and(|m| identity(&m) == was) && std::fs::remove_file(&path).is_ok() {
             total -= bytes;
+        }
+    }
+}
+
+/// Removes the receipts of the items that do not wait any more.
+fn left_behind(receipts: &Path, waits: impl Fn(u64) -> bool) {
+    for entry in std::fs::read_dir(receipts).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let seq = name.to_str().and_then(|n| n.strip_suffix(".json"));
+        if seq.and_then(|s| s.parse().ok()).is_some_and(|s| !waits(s)) {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
@@ -1946,6 +1972,22 @@ mod tests {
         });
         assert_eq!(long(), None);
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// An entry that ends between the journal's confirmation of an item and
+    /// the removal of its receipt leaves it: the next one removes it at its
+    /// start, and keeps those of the items that still wait.
+    #[test]
+    fn the_receipt_of_a_settled_item_goes_at_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("daimon-left-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let names = ["2.json", "12.json", "2.json.part"];
+        for name in names {
+            std::fs::write(dir.join(name), "{}").unwrap_or_else(|e| panic!("{e}"));
+        }
+        left_behind(&dir, |seq| seq == 12);
+        assert_eq!(names.map(|n| dir.join(n).exists()), [false, true, true]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

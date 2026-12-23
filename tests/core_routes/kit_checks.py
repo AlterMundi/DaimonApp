@@ -279,6 +279,11 @@ K96 A compaction of the harness's own context is told to the core with its
     turn, and the continuity block the core gives with the next prompt reaches
     the harness first, framed as the Gateway's record; a prompt without one has
     none (#1802).
+K100 The adapter reports the models that the harness itself lists, for the entry
+    to check a person's choice, and Codex gets the chosen effort.
+K101 The report tool, called by the harness, opens something for the person
+    and closes it; it stays in /pending when the entry starts again, and what
+    they take off is told to the harness once.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -3958,6 +3963,51 @@ def k84():
         assert counts == (1, 0, 1, 0), (counts, x.bot.sent)
 
 
+def k101(route):
+    sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+    sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
+    from j_files import Rig, wait
+    with Rig(adapter={'program': program(TARGET, route), 'profile': ROUTES[route][1], 'args': adapter_args(route)}) as x:
+        def opened(what):
+            x.say(f'Go on [fixture:person={what}/the site cannot go up]')
+            [text] = wait(f'{what} is shown', lambda: x.texts(f'«{what}»: the site cannot go up'))
+            rest()
+            return re.search(r'commission (\S+),', text)[1]
+
+        def rest():
+            wait('at rest', lambda: all(t['state'] == 'finished' for t in x.observe()['turns']))
+
+        def pending(args, start):
+            before = len(x.texts(start))
+            x.say(f'/pending {args}'.strip(), control={'command': '/pending', 'args': args})
+            return wait(f'/pending {args}', lambda: x.texts(start)[before:])[0]
+
+        def state(item):
+            [c] = [c for c in x.observe()['consultations'] if c['id'] == item]
+            return c['commission']['state']
+
+        def given(needle):
+            return sum(needle in h['text'] for p in (x.root / 'entry' / 'adapter').glob('native-*.json')
+                       for h in json.loads(p.read_text())['history'])
+        pay, name = opened('Pay the domain'), opened('Choose a name')
+        assert (state(pay), state(name)) == ('blocked', 'blocked')
+        x.restart()
+        listed = pending('', 'Waiting for you in Files')
+        numbers = [re.search(r'- (\S+)\. ' + what, listed)[1] for what in ('Pay the domain', 'Choose a name')]
+        assert listed.startswith('Waiting for you in Files: 2\n') and pay.endswith(numbers[0]), listed
+        x.say(f'On commission {pay}, which is still open [fixture:report=done:they paid]')
+        wait('the tool closed it', lambda: state(pay) == 'done')
+        rest()
+        pending(f'done {numbers[1]}', f'Taken off your list: {numbers[1]}. Choose a name.')
+        assert state(name) == 'done'
+        for text in ('And now', 'And then'):
+            x.say(text)
+            wait(f'{text} was read', lambda text=text: given(text))
+            rest()
+        assert given(f'took off their list, as done: commission {name}, «Choose a name»') == 1, 'not told once'
+        assert pending('', 'Waiting for you in Files').startswith('Waiting for you in Files: 0\n')
+
+
 def k62():
     with Muse() as a:
         a.open()
@@ -4278,6 +4328,32 @@ def k67():
         assert told(a) == ['chair'] * 4, a.late()
 
 
+def k100(route):
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k100-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker(route, str(state), 'h', ['--option', 'effort=high'])
+    listed = lambda: json.loads((state / 'models.json').read_text())  # noqa: E731
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'not opened'
+        runs(w, 't1')
+        want = {'codex': ['one', 'two'], 'acp-antigravity': ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-neon-high']}.get(
+            route, ['fixture-one', 'one', 'two'])
+        end = time.time() + 10
+        while not set(want) <= set(listed()['models']) and time.time() < end:
+            time.sleep(0.05)
+        got = listed()
+        assert set(want) <= set(got['models']) and got['harness'] == 'h', got
+        assert route == 'acp-antigravity' or set(got['models']) == set(want), got
+        if route == 'codex':
+            record = json.loads(next(state.glob('native-*.json')).read_text())
+            assert record['efforts'] == ['high'], record['efforts']
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def k69():
     def registry(path, **families):
         text = 'schema = "daimon.model-registry/v1"\n'
@@ -4593,6 +4669,10 @@ def main():
                      ('K68 a record that cannot be read gives no session away', k68_unknown),
                      ('K68 a harness that cannot be written down gets no work', k68_unwritten),
                      ("K69 a model family is the registry's model at each turn", k69),
+                     *((f'K100 {r}: the harness\'s own list of models is reported, and its effort chosen', lambda r=r: k100(r))
+                       for r in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-antigravity')),
+                     *((f'K101 {r}: the report tool opens and closes what waits for the person, also across a restart', lambda r=r: k101(r))
+                       for r in ('codex', 'claude-sdk')),
                      ('K70 what may have been given is on the disk before it is given', k70),
                      ('K77 what may have been given is no proof of a native session', k77),
                      ('K78 nothing a dead worker left runs when the next one opens', k78),

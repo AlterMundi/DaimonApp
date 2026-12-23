@@ -82,9 +82,11 @@ STATEMENT = re.compile(r'Given \S.*\bthen \S.*')
 # A human decision about one row: its date, where it is written, and what the
 # catalog may lose by it. A topic's move without a row is not one: that word is
 # given at the move (`topic_acceptance.py --word`). One citation decides one row; a word given in bulk decides none. A
+# numbered answer, `telegram:QUESTION/ANSWER#N`, is one word: the item N of the person's message ANSWER, to the item N of
+# the daimon's message QUESTION, which names the row (the script of a move reads both; here only the form is checked). A
 # message has one way to be written, with no leading zero (as acceptance.rs).
 DECISION = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2} '
-                      r'(telegram:[1-9][0-9]*|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull)/[1-9][0-9]*'
+                      r'(telegram:[1-9][0-9]*(?:/[1-9][0-9]*#[1-9][0-9]*)?|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull)/[1-9][0-9]*'
                       r'#(?:issuecomment-|discussion_r)[1-9][0-9]*)'
                       r' ((?:class|missing|scenario|open|surface|used|set)(?:, (?:class|missing|scenario|open|surface|used|set))*)')
 RECORD = 'daimon-acceptance-record/1'
@@ -317,12 +319,12 @@ def check(ran=None, not_run=(), text=None):
         if r.decision not in EMPTY:
             m = DECISION.fullmatch(r.decision)
             if not m:
-                fail(f'decision {r.decision!r}: want `YYYY-MM-DD CITATION WHAT`, CITATION telegram:MESSAGE or a GitHub comment link, '
+                fail(f'decision {r.decision!r}: want `YYYY-MM-DD CITATION WHAT`, CITATION telegram:MESSAGE, telegram:QUESTION/ANSWER#N or a GitHub comment link, '
                      'WHAT of class, missing, scenario, open, surface, used, set')
-            elif (said := citation(m[1])) in cited:
-                fail(f'its citation already decides {cited[said]}: one word decides one row')
+            elif by := spent(citation(m[1]), cited):
+                fail(f'its citation already decides {cited[by]}: one word decides one row')
             else:
-                cited[said] = r.id
+                cited[citation(m[1])] = r.id
         if not r.v1:
             continue
         if r.legacy:
@@ -354,8 +356,18 @@ def check(ran=None, not_run=(), text=None):
 
 def citation(text):
     """What a citation cites, however its link is written: one message, or one
-    comment (its number is GitHub's own, the same under issues and pull)."""
-    return text if text.startswith('telegram:') else text.rsplit('#', 1)[1]
+    comment (its number is GitHub's own, the same under issues and pull), or one
+    numbered answer (`telegram:ANSWER#N`, whatever the question it names)."""
+    if text.startswith('telegram:'):
+        return 'telegram:' + text.removeprefix('telegram:').rsplit('/', 1)[-1]
+    return text.rsplit('#', 1)[1]
+
+
+def spent(said, others):
+    """The one of `others` that is the same word as `said`, or None: a whole
+    message and one of its numbers are never two words."""
+    message = said.partition('#')[0]
+    return next((o for o in others if o == said or o.partition('#')[0] == message and ('#' in o) != ('#' in said)), None)
 
 
 def parts(cell):
@@ -383,7 +395,7 @@ def compare(base_text, text):
         return gone, next((c for p, c in gone if written(p, c.strip(), names)), None)
     for rid in sorted(set(old) | set(now)):
         was, new = old.get(rid), now.get(rid)
-        fresh = new is not None and new.cites() not in decided
+        fresh = new is not None and new.cites() is not None and not spent(new.cites(), decided)
 
         def loses(kind, what, new=new, fresh=fresh, rid=rid):
             if not (fresh and kind in new.allows()):

@@ -998,6 +998,7 @@ fn quick_continuations_around_a_wait_are_not_a_loop() {
                 AdapterEvent::Work {
                     turn: turn.clone(),
                     spend: Spend::default(),
+                    tools: None,
                 },
             );
             s.advance(5_000);
