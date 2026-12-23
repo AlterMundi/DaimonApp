@@ -11,6 +11,11 @@ in the middle of another. `rollback-check` names the setting to remove; the
 earlier entry then opens the same store, finishes what was cut, works on what
 is new, and repeats nothing that was done. This release takes it back and
 works for the project again once it is set.
+
+And the conversations of the projects (#1784): `rollback-check` names what is
+open in one and how to leave it, a hand-over to the main conversation clears
+it, the earlier entry then answers all alone, and this release finds the
+project's history and dossier as they were.
 """
 import json
 import pathlib
@@ -19,6 +24,7 @@ import sys
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+import project_conversations as own  # noqa: E402
 import routes  # noqa: E402
 from harness import run  # noqa: E402
 from j_direct import child  # noqa: E402
@@ -88,7 +94,60 @@ def there_and_back(old, route):
         assert CRITERION in seen[1] or CRITERION in seen[0], seen
 
 
+def check(node):
+    done = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(node.root / 'entry.json')],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode in (0, 1), done
+    return done.returncode, json.loads(done.stdout).get('blockers', done.stdout)
+
+
+def projects_there_and_back(old, route):
+    with own.entries(('Judge*', route), ('Alpha', 'codex')) as (_, judge, alpha):
+        own.ask(alpha, 'Judge', 'alpha-net', 'reply=First')
+        own.back(alpha, 'First')
+        session = own.of(judge, 'alpha-net')['id']
+        own.ask(alpha, 'Judge', 'alpha-net', 'slow=3000+reply=Second')
+        wait('the ruling', lambda: own.live(judge) == {f'{judge.key}#alpha-net'}, 40)
+        stop(judge)
+        code, blockers = check(judge)
+        named = [b for b in blockers if b.startswith('project alpha-net has open work')]
+        assert code == 1 and len(named) == 1 and 'project_place' in named[0] and '/stop' in named[0], blockers
+        assert any('`project_conversations`' in b for b in blockers), blockers
+        start(judge, BIN.resolve())
+        assert own.operator(judge, 'here').returncode == 0
+        own.back(alpha, 'Second')
+        own.rest(judge)
+        stop(judge)
+        path = judge.root / 'entry.json'
+        listed = json.loads(path.read_text())
+        kept = {k: listed[k] for k in ('projects_registry', 'project_conversations')}
+        configure(judge, old, route, **dict.fromkeys(kept))
+        assert check(judge) == (0, []), check(judge)
+        start(judge, old)
+        judge.say('Third [fixture:reply=three]')
+        wait('its own answer', lambda: 'three' in given(judge), 60)
+        own.rest(alpha)
+        alpha.say('Ask [fixture:consult=Judge,consulted_do=reply=Fourth]')
+        own.back(alpha, 'Fourth')
+        stop(judge)
+        configure(judge, BIN.resolve(), route, **kept)
+        start(judge, BIN.resolve())
+        own.ask(alpha, 'Judge', 'alpha-net', 'reply=Fifth')
+        own.back(alpha, 'Fifth')
+        r = own.of(judge, 'alpha-net')
+        seen = '\n'.join(own.texts(r))
+        assert r['id'] == session and all(f'reply={t}' in seen for t in ('First', 'Second', 'Fifth')), seen
+        dossier = own.tool(judge, 'dossier', 'project:alpha-net')
+        for once in ('First', 'Second', 'Fifth'):
+            assert dossier.count(f'→ {once}') == 1, dossier
+        for once in ('First', 'Second', 'Fourth', 'Fifth'):
+            assert len([o for o in alpha.observe()['originals'] if o['text'].startswith(once)]) == 1, once
+
+
 if __name__ == '__main__':
     run([(f'R{n} {old.parent.name} takes over and gives back, {route}',
           lambda old=old, route=route: there_and_back(old, route))
-         for n, (old, route) in enumerate(((o, r) for o in OLD for r in ('claude-agent-sdk', 'codex')), 1)])
+         for n, (old, route) in enumerate(((o, r) for o in OLD for r in ('claude-agent-sdk', 'codex')), 1)]
+        + [(f'C{n} {old.parent.name} takes over the conversations of the projects and gives them back, {route}',
+            lambda old=old, route=route: projects_there_and_back(old, route))
+           for n, (old, route) in enumerate(((o, r) for o in OLD for r in ('claude-agent-sdk', 'codex')), 1)])

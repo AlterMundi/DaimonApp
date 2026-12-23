@@ -25,7 +25,7 @@ use crate::ingress::{Item, item};
 use crate::{Config, core_config, media};
 
 /// Settings of this release that an earlier entry refuses.
-const NEW_SETTINGS: [&str; 12] = [
+const NEW_SETTINGS: [&str; 13] = [
     "max_file_bytes",
     "incoming_max_bytes",
     "adapters",
@@ -38,6 +38,7 @@ const NEW_SETTINGS: [&str; 12] = [
     "labels_registry",
     "human_identity",
     "projects_registry",
+    "project_conversations",
     "direction",
 ];
 
@@ -90,7 +91,21 @@ pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
         }
     }
     let keys: Vec<String> = waiting.iter().map(|seq| format!("journal:{seq}")).collect();
-    let (kept, applied, bound) = core_view(&config, &keys)?;
+    let CoreView {
+        kept,
+        applied,
+        bound,
+        projects,
+    } = core_view(&config, &keys)?;
+    // It would neither run nor answer what is open there (#1784). Their
+    // histories and dossiers stay in the store, for the release that knows
+    // them.
+    for (project, open) in projects {
+        blockers.push(format!(
+            "project {project} has open work in its own conversation, which an earlier entry does not serve: {}. Start this entry again and let it finish, stop it (/stop), or hand it to the main conversation (`project_place` with `here`, or `daimon-entry projects <config.json> here {project}`)",
+            open.join("; ")
+        ));
+    }
     // An earlier entry runs one adapter, for `conversation.harness`: a
     // conversation switched to another harness would have every worker
     // refused there.
@@ -347,9 +362,18 @@ fn journal_media(config: &Config) -> Result<Vec<u64>, String> {
 /// The originals not settled that carry a kept file, and whether the core
 /// applied each of these journal items, read from a snapshot of the store. A log
 /// without its store is an error.
-/// What the core holds: originals with a kept file, whether each journal key
-/// was applied, and the conversation's bound harness.
-type CoreView = (Vec<String>, Vec<bool>, Option<String>);
+/// What the core holds.
+#[derive(Default)]
+struct CoreView {
+    /// Originals with a kept file.
+    kept: Vec<String>,
+    /// Whether each journal key was applied.
+    applied: Vec<bool>,
+    /// The conversation's bound harness.
+    bound: Option<String>,
+    /// What is open in its projects' conversations.
+    projects: Vec<(String, Vec<String>)>,
+}
 
 fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
     let store = config.dir.join("core.sqlite");
@@ -357,7 +381,10 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
         if there(&config.dir.join("core.sqlite-wal"))? {
             return Err(format!("{}: a log without its store", store.display()));
         }
-        return Ok((Vec::new(), vec![false; keys.len()], None));
+        return Ok(CoreView {
+            applied: vec![false; keys.len()],
+            ..CoreView::default()
+        });
     }
     snapshot(&store, CORE, false, |copy| {
         let store = Store::open(copy).map_err(|e| e.to_string())?;
@@ -379,7 +406,12 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             .into_iter()
             .find(|c| c.id == home)
             .and_then(|c| c.harness);
-        Ok((kept.collect(), applied.collect::<Result<_, _>>()?, bound))
+        Ok(CoreView {
+            kept: kept.collect(),
+            applied: applied.collect::<Result<_, _>>()?,
+            bound,
+            projects: core.project_work(&home),
+        })
     })
 }
 

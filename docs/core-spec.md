@@ -1121,6 +1121,48 @@ Between entries the first line of a request names its project
 know it answers the request at once with the ids it knows. An entry with no list
 of projects reads that line as any other text.
 
+### A conversation per project (contract 1.18, #1784)
+
+With `CoreConfig.project_conversations` set, a request of another entry or
+conversation that names a project is worked in a conversation of that project
+alone (ADR 0013): a child of the one that was asked, opened by its first
+request, with its own native session and history. It is never addressed: it is
+`Conversation.parent` that is asked and that answers.
+
+- **Identity.** A child has its parent's being, standing text, workspace,
+  harness and tools. Its session begins with what it is for and with the
+  dossier. Its worker is started only while there is work for it.
+- **One allowance.** `project_conversations` is the most turns at once of the
+  parent and all its children together; the oldest request goes first. The loop
+  brake counts them as one, and an account that is out for one is out for all.
+- **Stop.** A Stop, a hold, a handover and a harness change of the parent are
+  its children's too. "Stopped" waits until none of them may run, names the
+  project of what goes on, and is taken back when work is found in one.
+- **What a person writes** comes to the parent. `project_tell` passes their
+  words on literally, as theirs, and the answer comes back to the parent. What
+  was written to one person alone is not passed: the parent gets it back in a
+  turn that has the project's guide and answers it itself, and the index says
+  that one was handled there, not what it said.
+- **The dossier** (`dossier.rs`) is written with the result itself: the
+  people's words and each ruling (who asked, the question, the answer, its
+  state, the guide's revision, and the revision given again after a
+  compaction), never changed; and the notes of whoever rules (`dossier`, with
+  the revision they read). After a compaction a child gets the direction, the
+  dossier and the whole guide.
+- **The index** (`project_index`) is read from the dossiers and the open
+  requests; it is no second record.
+
+| State | Way out |
+|---|---|
+| More requests than turns at once, or no quota | They wait and say so (`waits_for`); the oldest goes first |
+| A project's conversation does not go on | `project_place` `renew` opens another session with the dossier, `here` gives its work to the main one |
+| A project worked in the main one | `project_place` `own` |
+| A dossier that cannot be written to its files | It is kept, told once and tried again |
+| Notes written meanwhile by the other one | Refused with the revision there is: read and write again |
+
+A child's documents are kept under kinds of their own (`project_*`), which an
+earlier release does not read: it neither runs nor loses them.
+
 ### A.4 Minimal reference harness and conformance suite
 
 The base adapter is a *minimal reference harness*, and the new core is tested against it

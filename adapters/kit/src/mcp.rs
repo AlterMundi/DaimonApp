@@ -66,6 +66,22 @@ fn tools() -> Value {
           "inputSchema": obj(json!({
               "set": { "type": "string", "description": "Work for this one, by id or alias, from the next turn on." },
               "clear": { "type": "boolean", "description": "Work for none." } }), &[]) },
+        { "name": "project_index", "description": "What was asked and ruled about each project you are asked about, from the core's own record: who asked, what, the verdict's first line, the guide's revision, what is open, and what was handled in the main conversation. With `project`, its latest rulings one by one.", "annotations": reads,
+          "inputSchema": obj(json!({ "project": { "type": "string" } }), &[]) },
+        { "name": "dossier", "description": "The dossier of a project: the people's words and the rulings, kept by the core, and the notes of whoever rules, which you keep up. Without `notes` it is read (`of`: the one another conversation keeps, by its name, read only). With `notes` they replace yours whole: give the `revision` you read (0 if there were none). Keep there the standing instructions, the human's decisions as they said them, your own corrections, causes and round, what is open and with whom, and pointers to where the state is; close what is over.", "annotations": writes,
+          "inputSchema": obj(json!({
+              "project": { "type": "string", "description": "By id or alias; without it, the one this turn works for." },
+              "of": { "type": "string" },
+              "notes": { "type": "string" },
+              "revision": { "type": "integer", "minimum": 0 } }), &[]) },
+        { "name": "project_tell", "description": "Pass what this turn serves to the project's own conversation: the person's words go literally and as theirs, and the answer comes back here as a message for you to give them. Use it when somebody writes here about one project. What they wrote in private is not passed on: it comes back to you in the next turn with the project's guide, to be answered here.", "annotations": writes,
+          "inputSchema": obj(json!({
+              "project": { "type": "string" },
+              "note": { "type": "string", "description": "Your own words beside theirs, marked as yours; needed when no person wrote in this turn." } }), &["project"]) },
+        { "name": "project_place", "description": "Say where a project is worked. `here`: in this main conversation; what waits in the project's own comes here at once and what runs there once its turn ends (the way out when that conversation does not go on, and before an earlier release takes over). `own`: in its own again, with the history it had. `renew`: a new native session for it, with its dossier.", "annotations": writes,
+          "inputSchema": obj(json!({
+              "project": { "type": "string", "description": "Without it, every project." },
+              "place": { "type": "string", "enum": ["here", "own", "renew"] } }), &["place"]) },
         { "name": "create_topic", "description": "Create a topic on this conversation's surface (a Telegram forum topic in its chat), owned by the new core from its first moment. No human message is needed. The reply names the creation; how it ended (the new topic's thread, a refusal, or an unknown outcome) comes back to this conversation as a message of the core. Provisioning its entry is a separate host step.", "annotations": writes,
           "inputSchema": obj(json!({ "name": { "type": "string", "maxLength": 128 } }), &["name"]) },
         { "name": "status", "description": "Check that this session's adapter is reachable.", "annotations": reads,

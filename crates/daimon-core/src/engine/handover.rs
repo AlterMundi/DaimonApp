@@ -247,6 +247,8 @@ impl Core {
         conversation: &ConversationId,
         owner: Option<&str>,
     ) -> Vec<HoldId> {
+        // A project's conversation is held with the one that is asked.
+        let conversation = &self.address_of(conversation);
         self.state
             .holds
             .values()
@@ -411,8 +413,13 @@ impl Core {
         let rest = self.rest(conversation)?;
         // Nor while an earlier worker's end is not seen: it still counts as
         // alive, and forgetting it here would call that rest.
-        let session = self.conversation(conversation)?.session;
-        let unended = session.is_some_and(|s| self.link(&s).unended.is_some());
+        self.conversation(conversation)?;
+        let family = self.family(conversation);
+        let sessions: Vec<_> = family
+            .iter()
+            .filter_map(|c| self.state.conversations.get(c)?.session.clone())
+            .collect();
+        let unended = sessions.iter().any(|s| self.link(s).unended.is_some());
         if !rest.quiet() || unended {
             return Err(CoreError::Busy(conversation.clone()));
         }
@@ -422,12 +429,7 @@ impl Core {
         let conv = conversation.clone();
         let kept = evidence.clone();
         self.run(now, |core| {
-            if let Some(sid) = core
-                .state
-                .conversations
-                .get(&conv)
-                .and_then(|c| c.session.clone())
-            {
+            for sid in sessions {
                 core.failures.remove(&sid);
                 if core.links.remove(&sid).is_some() {
                     core.effect(super::Effect::End {
@@ -446,7 +448,8 @@ impl Core {
     pub fn rest(&self, conversation: &ConversationId) -> Result<Rest, CoreError> {
         self.conversation(conversation)?;
         let held = !self.handover_holds(conversation).is_empty();
-        let running_turn = self.live_turn_of(conversation).is_some();
+        let family = self.family(conversation);
+        let running_turn = family.iter().any(|c| self.live_turn_of(c).is_some());
         // Submitting: handed to the harness and not yet acknowledged. An
         // accepted original waiting for a consultation's return is at rest:
         // the consultation moves with the conversation.
@@ -454,19 +457,18 @@ impl Core {
             .state
             .originals
             .values()
-            .any(|o| &o.conversation == conversation && matches!(o.phase, Phase::Submitting));
+            .any(|o| family.contains(&o.conversation) && matches!(o.phase, Phase::Submitting));
         let delivering = self.state.deliveries.values().any(|d| {
             matches!(
                 d.state,
                 DeliveryState::Pending | DeliveryState::Sending { .. }
-            ) && self.delivers_for(d, conversation)
+            ) && family.iter().any(|c| self.delivers_for(d, c))
         });
-        let worker = self
-            .state
-            .conversations
-            .get(conversation)
-            .and_then(|c| c.session.as_ref())
-            .is_some_and(|s| self.links.contains_key(s));
+        let worker = family.iter().any(|c| {
+            let conv = self.state.conversations.get(c);
+            conv.and_then(|c| c.session.as_ref())
+                .is_some_and(|s| self.links.contains_key(s))
+        });
         Ok(Rest {
             running_turn,
             in_flight,

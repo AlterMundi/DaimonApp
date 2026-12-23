@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::brake::waits_on_brake;
 use super::commission::is_request;
-use super::{Core, Effect, binding_key};
+use super::{Core, binding_key};
 use crate::contract::{InterruptSupport, Request, TurnInput, during_turn};
 use crate::error::CoreError;
 use crate::events::EventKind;
@@ -137,6 +137,14 @@ impl Core {
         project: Option<String>,
     ) -> Result<Received, CoreError> {
         self.run(now, |core| {
+            let mut incoming = incoming;
+            // Another conversation's request about a project goes to where
+            // that project is worked, unless it came before.
+            let request = matches!(incoming.author, Author::Session { .. });
+            let known = core.received(&incoming);
+            if request && known.is_none() {
+                incoming.conversation = core.worked_at(&incoming.conversation, project.as_deref());
+            }
             let received = core.receive_inner(incoming)?;
             if let Some(id) = project
                 && !received.duplicate
@@ -149,19 +157,22 @@ impl Core {
         })
     }
 
+    /// The original this one came as before, to the conversation or to that
+    /// of one of its projects.
+    fn received(&self, incoming: &Incoming) -> Option<OriginalId> {
+        let key = incoming.dedup.as_ref()?;
+        let at = self.family(&incoming.conversation);
+        at.into_iter()
+            .find_map(|c| self.state.dedup.get(&(c, key.clone())).cloned())
+    }
+
     pub(crate) fn receive_inner(&mut self, incoming: Incoming) -> Result<Received, CoreError> {
         self.conversation(&incoming.conversation)?;
-        if let Some(key) = &incoming.dedup {
-            if let Some(existing) = self
-                .state
-                .dedup
-                .get(&(incoming.conversation.clone(), key.clone()))
-            {
-                return Ok(Received {
-                    original: existing.clone(),
-                    duplicate: true,
-                });
-            }
+        if let Some(original) = self.received(&incoming) {
+            return Ok(Received {
+                original,
+                duplicate: true,
+            });
         }
         // Routine attention never resets the count or lifts a brake: only
         // the evidence a goal waits for does (#1823, design §9.3).
@@ -243,11 +254,21 @@ impl Core {
 
     /// Makes every scheduling decision the current state allows. Idempotent.
     pub(crate) fn pump(&mut self) {
-        let ids: Vec<ConversationId> = self.state.conversations.keys().cloned().collect();
-        for id in ids {
+        // What a project's conversation gives back is there before the main
+        // one is served.
+        let mut done = Vec::new();
+        for id in self.served_in_order() {
+            let conv = self.state.conversations.get(&id).cloned();
+            if conv.is_some_and(|c| c.parent.is_some() && self.child_first(&c)) {
+                done.push(id);
+            }
+        }
+        for id in self.served_in_order() {
             self.halt(&id);
             self.confirm_stop(&id);
-            self.pump_conversation(&id);
+            if !done.contains(&id) {
+                self.pump_conversation(&id);
+            }
         }
     }
 
@@ -270,6 +291,14 @@ impl Core {
     /// What [`Core::may_run`] waits for, in words for a person.
     #[must_use]
     pub fn waits_for(&self, id: &ConversationId) -> String {
+        if !self.may_run(id) {
+            let of = self.children_of(id).into_iter().find(|c| self.may_run(c));
+            if let Some(child) = of {
+                let project = self.state.conversations.get(&child);
+                let project = project.and_then(|c| c.project.clone()).unwrap_or_default();
+                return format!("project {project}: {}", self.waits_for(&child));
+            }
+        }
         let conv = self.state.conversations.get(id);
         let sid = conv.and_then(|c| c.session.as_ref());
         let harness = conv.and_then(|c| c.harness.as_ref());
@@ -309,7 +338,7 @@ impl Core {
         let Some(stop) = conv.stop.as_mut() else {
             return;
         };
-        let rests = !self.may_run(id);
+        let rests = !self.family_runs(id);
         if stop.confirmed_at.is_some() == rests {
             return;
         }
@@ -317,12 +346,14 @@ impl Core {
         let resume = stop.resume.take_if(|_| rests);
         stop.said |= !rests;
         stop.confirmed_at = rests.then_some(self.now);
+        // A project's conversation stops with its parent, which says it once.
+        let quiet = conv.parent.is_some();
         self.put_conversation(conv);
         self.emit(EventKind::StopChanged {
             conversation: id.clone(),
             stopped: true,
         });
-        if !rests {
+        if quiet || !rests {
             return; // Nothing the human does not know.
         }
         if !again || self.found.contains_key(id) {
@@ -335,7 +366,10 @@ impl Core {
         if let Some(by) = resume
             && self.resume_as(self.now, id, by).is_ok()
         {
-            self.halt(id); // let go of before it is given anything
+            // Let go of before it is given anything.
+            for id in self.family(id) {
+                self.halt(&id);
+            }
         }
     }
 
@@ -357,6 +391,7 @@ impl Core {
         let Some(session) = self.state.sessions.get(&sid).cloned() else {
             return;
         };
+        self.wake_child(&conv, &session);
         if !self.ensure_open(&conv, &session) {
             return;
         }
@@ -383,6 +418,9 @@ impl Core {
         if self.held(&conv.id, &sid) {
             return;
         }
+        if self.child_leaves(&conv) {
+            return;
+        }
         if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
             self.pause_spent(id);
         }
@@ -390,7 +428,7 @@ impl Core {
         let batch = self.next_batch(&conv.id, separate);
         if batch.is_empty() {
             self.resume_goal_turn(&conv.id, &sid);
-        } else if self.batch_ready(&conv.id, &batch) {
+        } else if self.has_room(&conv) && self.batch_ready(&conv.id, &batch) {
             self.start_turn(&sid, &conv.id, &batch);
         }
     }
@@ -403,6 +441,8 @@ impl Core {
             .iter()
             .filter_map(of)
             .filter(|o| o.consultation.is_some() && !is_request(o))
+            // One that came back to be answered here is this one's own work.
+            .filter(|o| !self.answered_here(o))
             .filter_map(|o| o.project.clone())
             .filter(|m| Some(&m.id) == project.as_ref())
             .collect();
@@ -498,10 +538,12 @@ impl Core {
     }
 
     pub(crate) fn held(&self, conv: &ConversationId, sid: &SessionId) -> bool {
+        // What holds a conversation holds those of its projects.
+        let parent = self.address_of(conv);
         self.state.holds.values().any(|h| {
             h.expires_at > self.now
                 && match &h.scope {
-                    crate::model::HoldScope::Conversation { id } => id == conv,
+                    crate::model::HoldScope::Conversation { id } => id == conv || *id == parent,
                     crate::model::HoldScope::Session { id } => id == sid,
                 }
         })
@@ -514,7 +556,7 @@ impl Core {
             && self
                 .state
                 .conversations
-                .get(&o.conversation)
+                .get(&self.address_of(&o.conversation))
                 .is_some_and(|c| c.automatic.paused.is_some() || self.chain_spent(c))
     }
 
@@ -719,6 +761,11 @@ impl Core {
             o.attempts.push(aid);
             self.put_original(o);
             self.set_phase(oid, Phase::Submitting);
+        }
+        if let Some(note) = self.notes_changed(sid, conv)
+            && let Some(last) = inputs.last_mut()
+        {
+            last.text.push_str(&note);
         }
         if cut && let Some(last) = inputs.last_mut() {
             last.text.push_str(CUT_BEFORE);
@@ -1057,6 +1104,13 @@ impl Core {
         covers: Vec<OriginalId>,
         text: String,
     ) -> bool {
+        let conv = self.state.conversations.get(conversation);
+        if let Some((parent, project)) = conv.and_then(|c| c.parent.clone().zip(c.project.clone()))
+        {
+            // Nobody writes to it: what a person is told of it is told where
+            // they are.
+            return self.notice_home(&parent, Vec::new(), format!("[Project {project}] {text}"));
+        }
         let private = covers
             .iter()
             .filter_map(|o| self.state.originals.get(o))
@@ -1079,7 +1133,9 @@ impl Core {
             // the handover (R2/R3 one writer): it comes back only when the
             // handover is aborted (release_handover).
             .filter(|s| {
+                let conv = self.state.conversations.get(&s.conversation);
                 s.state != SessionState::Archived
+                    && !conv.is_some_and(|c| self.rests(c))
                     && !self.dormant(&s.conversation)
                     && self
                         .holds_owned(&s.conversation, Some(super::handover::HANDOVER_HOLD))
@@ -1088,10 +1144,7 @@ impl Core {
             .cloned()
             .collect();
         for s in sessions {
-            self.effect(Effect::Start {
-                session: s.id.clone(),
-                harness: s.harness.clone(),
-            });
+            self.start_worker(&s.id);
         }
     }
 }

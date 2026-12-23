@@ -17,6 +17,23 @@ fn told_before(stop: &StopRecord) -> bool {
 }
 
 impl Core {
+    /// Whether the human was told that this conversation stopped: a project's
+    /// own (#1784) stops with the one they wrote in.
+    fn told_stopped(&self, id: &ConversationId) -> bool {
+        let conv = self.state.conversations.get(&self.address_of(id));
+        conv.is_some_and(|c| c.stop.as_ref().is_some_and(told_before))
+    }
+
+    /// The words, with the project whose conversation it was.
+    fn of_project(&self, id: &ConversationId, what: String) -> String {
+        let conv = self.state.conversations.get(id);
+        let project = conv.filter(|c| c.parent.is_some());
+        match project.and_then(|c| c.project.as_deref()) {
+            Some(project) => format!("project {project}: {what}"),
+            None => what,
+        }
+    }
+
     /// Asks the harness of a stopped conversation to end every turn, and lets
     /// go of it once the conversation is resumed.
     pub(crate) fn halt(&mut self, id: &ConversationId) {
@@ -103,8 +120,9 @@ impl Core {
         };
         let id = conv.id.clone();
         // The confirmation itself is withdrawn by the pump (`confirm_stop`).
-        if conv.stop.as_ref().is_some_and(told_before) {
-            let found = self.found.entry(id).or_default();
+        if self.told_stopped(&id) {
+            let what = self.of_project(&id, what);
+            let found = self.found.entry(self.address_of(&id)).or_default();
             found.what.get_or_insert(what);
         } else if first {
             let text = format!("Stopping: {what}. It has been asked to stop.");
@@ -185,12 +203,11 @@ impl Core {
             }
             let held = halt.held.clone();
             link.stays_ended = true;
-            let conv = self.state.conversations.get(&id);
-            if self.found.contains_key(&id)
-                || conv.is_some_and(|c| c.stop.as_ref().is_some_and(told_before))
-            {
+            let home = self.address_of(&id);
+            if self.found.contains_key(&home) || self.told_stopped(&id) {
                 // Told once it is seen to have ended (`stopped_text`).
-                self.found.entry(id.clone()).or_default().ended = Some(held);
+                let found = self.found.entry(home).or_default();
+                found.ended.get_or_insert_default().extend(held);
             } else {
                 let why = self.waits_for(&id);
                 self.tell_worker_ends(&id, &format!("Not stopped yet: {why}"), &held);
@@ -265,22 +282,34 @@ impl Core {
     #[must_use]
     pub fn stopped_words(&self, id: &ConversationId) -> String {
         let conv = self.state.conversations.get(id);
-        let sid = conv.and_then(|c| c.session.as_ref());
-        let link = sid.and_then(|s| self.links.get(s)).filter(|l| l.opened);
-        let left = link.and_then(|l| l.halt.as_ref()).filter(|h| h.over);
-        if link.is_some_and(|l| !l.caps().halt) {
+        let mut left = Vec::new();
+        let mut mute = false;
+        for of in self.family(id) {
+            let conv = self.state.conversations.get(&of);
+            let sid = conv.and_then(|c| c.session.as_ref());
+            let Some(link) = sid.and_then(|s| self.links.get(s)).filter(|l| l.opened) else {
+                continue;
+            };
+            mute |= !link.caps().halt;
+            let halt = link.halt.as_ref().filter(|h| h.over);
+            for what in halt.map_or(&[][..], |h| &h.background) {
+                left.push(self.of_project(&of, what.clone()));
+            }
+        }
+        if mute {
             let harness = conv.and_then(|c| c.harness.as_ref());
             let harness = harness.map_or("harness", |h| h.as_str());
             return format!(
                 "Stopped: no turn that was asked for here runs, and none starts until you resume it. The {harness} adapter cannot say whether its harness still runs something by itself."
             );
         }
-        match left.map(|h| &h.background).filter(|l| !l.is_empty()) {
-            Some(left) => format!(
+        if left.is_empty() {
+            "Stopped. Nothing more runs in this conversation until you resume it.".into()
+        } else {
+            format!(
                 "Stopped. No turn runs in this conversation until you resume it. Not stopped, and still running in the background: {}. If its end opens a turn here before you resume, I end that turn.",
                 left.join("; ")
-            ),
-            None => "Stopped. Nothing more runs in this conversation until you resume it.".into(),
+            )
         }
     }
 }

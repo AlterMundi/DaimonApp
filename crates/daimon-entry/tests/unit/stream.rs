@@ -282,6 +282,7 @@ use daimon_core::model::DeliveryState;
 fn observed(deliveries: Vec<daimon_core::model::Delivery>) -> Observation {
     Observation {
         conversations: Vec::new(),
+        projects: Vec::new(),
         originals: Vec::new(),
         turns: Vec::new(),
         deliveries,

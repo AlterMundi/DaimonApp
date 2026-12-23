@@ -36,6 +36,7 @@ fn why(switch: &Switch) -> String {
 fn observed(deliveries: &[Delivery]) -> Observation {
     Observation {
         conversations: Vec::new(),
+        projects: Vec::new(),
         originals: Vec::new(),
         turns: Vec::new(),
         deliveries: deliveries.to_vec(),

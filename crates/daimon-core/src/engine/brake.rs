@@ -64,7 +64,7 @@ impl Core {
         if repeated || self.chain_spent(conv) {
             return;
         }
-        let consult_rounds = conv.automatic.consult_rounds;
+        let consult_rounds = self.count_of(conv).consult_rounds;
         self.set_automatic(
             conversation,
             Automatic {
@@ -74,8 +74,23 @@ impl Core {
         );
     }
 
+    /// The conversation whose count is this one's: those of its projects
+    /// spend its allowance, never one each (#1784).
+    pub(crate) fn counted(&self, conversation: &ConversationId) -> Option<Conversation> {
+        let at = self.address_of(conversation);
+        self.state.conversations.get(&at).cloned()
+    }
+
+    /// The same, for a conversation at hand.
+    fn count_of<'a>(&'a self, conv: &'a Conversation) -> &'a Automatic {
+        let parent = conv.parent.as_ref();
+        let asked = parent.and_then(|p| self.state.conversations.get(p));
+        &asked.unwrap_or(conv).automatic
+    }
+
     /// Writes a count with no pause, and lifts the goal's brake with it.
     fn set_automatic(&mut self, conversation: &ConversationId, automatic: Automatic) {
+        let conversation = &self.address_of(conversation);
         if let Some(mut c) = self.state.conversations.get(conversation).cloned()
             && c.automatic != automatic
         {
@@ -177,7 +192,7 @@ impl Core {
         if !counts {
             return;
         }
-        if let Some(mut c) = self.state.conversations.get(conversation).cloned() {
+        if let Some(mut c) = self.counted(conversation) {
             c.automatic.consult_rounds += 1;
             self.put_conversation(c);
         }
@@ -191,7 +206,7 @@ impl Core {
         let Some(conv) = self.state.conversations.get(conversation) else {
             return;
         };
-        let automatic = conv.automatic.clone();
+        let automatic = self.count_of(conv).clone();
         if automatic.paused.as_ref().is_none_or(|p| p.stalled) {
             self.set_automatic(
                 conversation,
@@ -210,7 +225,7 @@ impl Core {
     pub(crate) fn count_late_text(&mut self, conversation: &ConversationId) {
         self.background_ended(conversation);
         self.pause_spent(conversation);
-        if let Some(mut c) = self.state.conversations.get(conversation).cloned() {
+        if let Some(mut c) = self.counted(conversation) {
             c.automatic.late_texts += 1;
             self.put_conversation(c);
         }
@@ -219,20 +234,20 @@ impl Core {
     /// The conversation consulted on its own up to the bound: its returns
     /// wait in the queue.
     pub(crate) fn chain_spent(&self, conv: &Conversation) -> bool {
-        conv.automatic.consult_rounds >= self.config.automatic_limit
+        self.count_of(conv).consult_rounds >= self.config.automatic_limit
     }
 
     /// The last continuation was granted a moment ago: it did not wait, and
     /// nothing waited after it.
     fn is_quick(&self, conv: &Conversation) -> bool {
-        let last = conv.automatic.turn.as_ref();
+        let last = self.count_of(conv).turn.as_ref();
         last.and_then(|turn| self.state.turns.get(turn))
             .is_some_and(|turn| self.now.0.saturating_sub(turn.started_at.0) < self.config.quick_ms)
     }
 
     /// Its last turns did nothing, as the reason of its pause.
     fn stalled(&self, conv: &Conversation) -> Option<String> {
-        let (a, config) = (&conv.automatic, &self.config);
+        let (a, config) = (self.count_of(conv), &self.config);
         if a.idle >= config.idle_limit {
             return Some(format!(
                 "{} continuations in a row ran no tool",
@@ -251,7 +266,7 @@ impl Core {
 
     /// The backstop the conversation reached, as the reason of its pause.
     fn spent(&self, conv: &Conversation) -> Option<String> {
-        let (a, config) = (&conv.automatic, &self.config);
+        let (a, config) = (self.count_of(conv), &self.config);
         let limit = if a.own_goal >= config.automatic_limit
             || a.late_texts >= config.automatic_limit
             || self.chain_spent(conv)
@@ -269,7 +284,7 @@ impl Core {
 
     /// No further continuation until something new arrives.
     pub(crate) fn loop_braked(&self, conv: &Conversation) -> bool {
-        conv.automatic.paused.is_some()
+        self.count_of(conv).paused.is_some()
             || self.stalled(conv).is_some()
             || self.spent(conv).is_some()
     }
@@ -297,9 +312,10 @@ impl Core {
     /// Records the pause and its reason, once, and shows it at the
     /// conversation's home. The goal keeps its status.
     fn pause_loop(&mut self, conversation: &ConversationId, reason: &str, stalled: bool) {
-        let Some(mut c) = self.state.conversations.get(conversation).cloned() else {
+        let Some(mut c) = self.counted(conversation) else {
             return;
         };
+        let conversation = &c.id.clone();
         if c.automatic.paused.is_some() {
             return;
         }
@@ -337,9 +353,10 @@ impl Core {
     /// A pause from before any human wrote here had no address to be told
     /// at: it is told at the first one's.
     pub(crate) fn tell_missed_pause(&mut self, conversation: &ConversationId) {
-        let Some(mut c) = self.state.conversations.get(conversation).cloned() else {
+        let Some(mut c) = self.counted(conversation) else {
             return;
         };
+        let conversation = &c.id.clone();
         let Some(reason) = c.untold_pause.take() else {
             return;
         };

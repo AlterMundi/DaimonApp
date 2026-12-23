@@ -1513,6 +1513,7 @@ impl<B: Backend> Driver<B> {
                         ControllerReply::Refused { reason } => {
                             (false, format!("refused: {reason:?}. {}", way_out(*reason)))
                         }
+                        ControllerReply::NotDone { why } => (false, format!("not done: {why}")),
                         ControllerReply::UnknownProject { known, why } => {
                             let known = if known.is_empty() {
                                 "none".to_string()
@@ -2957,6 +2958,31 @@ impl<B: Backend> Driver<B> {
                 set: named(args, "set"),
                 clear: args["clear"] == true,
             },
+            "dossier" => ControllerOp::Dossier {
+                project: named(args, "project"),
+                of: named(args, "of"),
+                notes: args["notes"].as_str().map(Into::into),
+                revision: args["revision"].as_u64(),
+            },
+            "project_index" => ControllerOp::ProjectIndex {
+                project: named(args, "project"),
+            },
+            "project_tell" => ControllerOp::ProjectTell {
+                project: s("project"),
+                note: s("note"),
+            },
+            "project_place" => {
+                let place = serde_json::from_value(args["place"].clone());
+                let Ok(place) = place else {
+                    let why = "place is here, own or renew";
+                    let _ = reply.send(json!({ "ok": false, "text": why }));
+                    return;
+                };
+                ControllerOp::ProjectPlace {
+                    project: named(args, "project"),
+                    place,
+                }
+            }
             "create_topic" => ControllerOp::CreateTopic { name: s("name") },
             "consult" => ControllerOp::Consult {
                 to: ConversationId::new(s("to")),

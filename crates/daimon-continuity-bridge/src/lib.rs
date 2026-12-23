@@ -554,6 +554,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             transcript: None,
             projects: Vec::new(),
             restorations: Vec::new(),
+            notes: None,
         },
     )?;
     put(
@@ -576,6 +577,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             transcript: None,
             projects: Vec::new(),
             restorations: Vec::new(),
+            notes: None,
         },
     )?;
     let workspace = session_row
@@ -606,6 +608,9 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             // The entry sets it at every start (#1779 review).
             home_surface: None,
             project: None,
+            parent: None,
+            here: Vec::new(),
+            renew: None,
         },
     )?;
     // The topic's durable stop decides whether it is stopped (crosscheck 7a

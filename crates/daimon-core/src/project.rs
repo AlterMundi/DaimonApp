@@ -127,6 +127,15 @@ pub fn asked_about(text: &str) -> Option<&str> {
     Some(name.strip_suffix(']')?.trim()).filter(|n| !n.is_empty())
 }
 
+/// The request itself, without that line.
+#[must_use]
+pub fn unaddressed(text: &str) -> &str {
+    if asked_about(text).is_none() {
+        return text;
+    }
+    text.split_once('\n').map_or("", |(_, rest)| rest)
+}
+
 impl std::fmt::Display for Unknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let known = if self.known.is_empty() {

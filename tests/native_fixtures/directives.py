@@ -95,11 +95,16 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # #1914: about names the project of the consultation; works_for sets
         # the conversation's own with the `project` tool.
         # consulted_do=A=1+B is the directives of the question.
-        'about', 'works_for', 'consulted_do'}
+        'about', 'works_for', 'consulted_do',
+        # #1784: calls this tool of the Gateway with tool_args=KEY:VALUE+...;
+        # the answer says what it replied.
+        'tool', 'tool_args'}
 
 # What the Gateway gives after a compaction quotes earlier messages, their
 # directives with them: a model does not act on a quote (#1802).
-RECORD = re.compile(r'\[Gateway record after a compaction of your context\].*?\[end of the Gateway record\]', re.S)
+# Nor on what a return says was written since its question.
+RECORD = re.compile(r'\[Gateway record after a compaction of your context\].*?\[end of the Gateway record\]'
+                    r'|Since the question, the human also wrote: [^\n]*', re.S)
 
 
 def mark(state, what):
@@ -276,7 +281,7 @@ def controller(mcp_spec, d, prompt, refuses=None):
         return None, None
     consulted = hook = None
     need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('env_probe') \
-        or d.get('works_for')
+        or d.get('works_for') or d.get('tool')
     if not need:
         return None, None
     m = Mcp(*mcp_spec, refuses)
@@ -301,6 +306,10 @@ def controller(mcp_spec, d, prompt, refuses=None):
                 consulted = 'refused:' + text
         if d.get('works_for'):
             hook = m.tool('project', {'set': d['works_for']})[1]
+        if d.get('tool'):
+            pairs = [a.partition(':') for a in str(d.get('tool_args') or '').split('+') if a]
+            arguments = {k: int(v) if v.isdigit() else v for k, _, v in pairs}
+            hook = m.tool(d['tool'], arguments)[1]
         if d.get('goal'):
             m.tool('goal_set', {'objective': d['goal']})
         if d.get('goal_clear'):

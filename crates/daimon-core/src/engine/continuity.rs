@@ -423,8 +423,23 @@ impl Core {
                 .filter_map(|o| self.state.originals.get(o))
                 .collect()
         });
-        let direction = self.direction(&s.conversation, goal, asks.as_deref(), &mut given);
-        let block = self.continuity_block(&s.conversation, compacted, &direction);
+        let mut direction = self.direction(&s.conversation, goal, asks.as_deref(), &mut given);
+        let block = if self.state.is_child(&s.conversation) {
+            // Nobody writes to a project's conversation: its record is the
+            // dossier, whole within its own bound.
+            let (dossier, _) = self.dossier_now(&s.conversation);
+            if let Some(dossier) = dossier {
+                let _ = write!(
+                    direction,
+                    "\nThe dossier of its project, read now:\n{dossier}"
+                );
+            }
+            let head = format!("{HEAD}\nCompacted at {}.\n", when(compacted));
+            (!direction.is_empty()).then(|| format!("{head}{}", direction.trim_end()))
+        } else {
+            direction.push_str(&self.index_block(&s.conversation));
+            self.continuity_block(&s.conversation, compacted, &direction)
+        };
         let project = project.map_or(0, |p| {
             p.status.len() + p.guide.as_ref().map_or(0, String::len)
         });
@@ -458,6 +473,16 @@ impl Core {
             && s.compacted == Some(given.compacted)
         {
             s.compacted = None;
+            if self.state.is_child(&s.conversation) {
+                s.notes = self.state.dossiers.get(&s.conversation).map(|d| d.revision);
+                // It was given the guide whole.
+                if let Some(p) = given.project.clone().filter(|p| p.revision.is_some())
+                    && given.route == RestoreRoute::AtOnce
+                {
+                    s.projects.retain(|m| m.id != p.id);
+                    s.projects.push(p);
+                }
+            }
             s.restorations.push(given);
             let over = s.restorations.len().saturating_sub(RESTORATIONS);
             s.restorations.drain(..over);

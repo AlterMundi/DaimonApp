@@ -47,6 +47,7 @@ mod body;
 mod deliveries;
 mod direction;
 mod door;
+mod dossier;
 mod gateway;
 mod handover;
 mod http;
@@ -251,6 +252,11 @@ pub(crate) struct Config {
     /// the record alone are.
     #[serde(default)]
     pub direction: Option<direction::Files>,
+    /// Requests about a listed project are worked in a conversation of that
+    /// project alone, with its own history and dossier (#1784, dossier.rs).
+    /// Needs `projects_registry`. None: the main conversation works them all.
+    #[serde(default)]
+    pub project_conversations: Option<dossier::ProjectConversations>,
 }
 
 impl Config {
@@ -261,11 +267,13 @@ impl Config {
 
     /// The host's projects, if the owner lists them.
     pub fn projects(&self) -> Option<Arc<dyn daimon_core::project::Projects>> {
+        Some(Arc::new(self.project_source()?))
+    }
+
+    /// The owner's list of them, as this entry reads it.
+    pub fn project_source(&self) -> Option<project::Source> {
         let file = self.projects_registry.as_deref()?;
-        Some(Arc::new(project::Source::new(
-            file,
-            &self.dir.join("projects"),
-        )))
+        Some(project::Source::new(file, &self.dir.join("projects")))
     }
 
     /// Every adapter by the harness it serves: `adapter` for
@@ -741,12 +749,15 @@ fn main() {
     if args.first().map(String::as_str) == Some("rollback-check") {
         std::process::exit(rollback::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("projects") {
+        std::process::exit(dossier::cli(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("publication-hold") {
         std::process::exit(publication::hold_cli(&args[1..]));
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | projects <config.json> here|own|renew [PROJECT] | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
@@ -782,6 +793,9 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             .unwrap_or(d.consultation_deadline_ms),
         outside_consult: config.ask_outside,
         projects: config.projects(),
+        project_conversations: config.project_conversations.as_ref().map(|p| p.parallel),
+        dossiers: dossier::Files::of(config)
+            .map(|f| Arc::new(f) as Arc<dyn daimon_core::dossier::Dossiers>),
         direction: config
             .direction
             .clone()
@@ -926,6 +940,7 @@ fn run(config: Config) -> Result<(), String> {
     }
     // So does a body orientation or a DMK writer that is not valid.
     body::check(&config)?;
+    dossier::check(&config)?;
     let key = ConversationKey::new(&config.conversation.id);
     // Opening makes the store when there is none, so it has a path to lock.
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
@@ -1031,6 +1046,10 @@ fn run(config: Config) -> Result<(), String> {
         let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || reap(&handle, &config));
     }
+    if let Some(files) = dossier::Files::of(&config) {
+        let handle = handle.clone();
+        std::thread::spawn(move || files.run(&handle));
+    }
     {
         let (handle, config, flag, gate) =
             (handle.clone(), config.clone(), flag.clone(), gate.clone());
@@ -1108,6 +1127,7 @@ fn run(config: Config) -> Result<(), String> {
             http::serve(&listener, move |req| {
                 operator::serve(&handle, &home, control.as_deref(), req)
                     .or_else(|| deliveries::serve(&handle, &home, control.as_deref(), req))
+                    .or_else(|| dossier::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| {
                         let told = || app_writer(&config)?.told();
                         stream_point::serve(&handle, app.as_ref(), told, control.as_deref(), req)
@@ -1187,6 +1207,8 @@ fn status(
             };
             // What each compaction lost and was given back (#1914).
             h["compactions"] = json!(call(handle, |core, _| core.compactions()));
+            // Each project's own conversation and dossier (#1784).
+            h["projects"] = json!(call(handle, |core, _| core.projects()));
             (200, h.to_string())
         }
         ("GET", "/v1/observe") => {
