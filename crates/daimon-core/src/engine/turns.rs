@@ -776,6 +776,13 @@ impl Core {
                 }
                 let reset = *reset;
                 let mut told = Vec::new();
+                // A session that cannot serve may never do so again.
+                let way_out = match reason {
+                    RefusalReason::Unavailable => {
+                        " If this goes on, /renew opens a new session and sends it there at once."
+                    }
+                    RefusalReason::Quota | RefusalReason::Busy => "",
+                };
                 for oid in &not_sent {
                     let retry_at = reset.unwrap_or_else(|| self.now.plus(self.retry_delay(oid)));
                     self.force_phase(
@@ -793,7 +800,7 @@ impl Core {
                                 o.return_address.clone(),
                                 vec![o.id.clone()],
                                 format!(
-                                    "Not started ({}). Your message is kept and is sent again at {}.",
+                                    "Not started ({}). Your message is kept and is sent again at {}.{way_out}",
                                     reason_name(*reason),
                                     people_time(retry_at)
                                 ),

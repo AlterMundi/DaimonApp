@@ -609,12 +609,12 @@ def k5():
         shutil.rmtree(root, ignore_errors=True)
 
 
-def codex_turns(body):
+def codex_turns(body, extra=()):
     """Runs body(worker, state, workspace) on an open Codex session."""
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-codex-'))
     state, ws = root / 'state', root / 'ws'
     ws.mkdir()
-    w = Worker('codex', str(state), 'codex')
+    w = Worker('codex', str(state), 'codex', extra)
     try:
         w.send(open_req(str(ws)))
         opened = w.wait('opened', 30)
@@ -1687,6 +1687,46 @@ def k20():
         finally:
             again.close()
     codex_turns(body)
+
+
+def k20_revived():
+    """Codex starts again and refuses to resume the thread: the turn goes to
+    no process without it, and the next one to a new process that has it. The
+    number of the process that was ended is somebody else's meanwhile: they
+    never enter the record."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k20-'))
+    other, file, extra = reused(root / 'state')
+    number = file.read_text()
+    file.unlink()
+
+    def body(w, state, ws, native):
+        runs(w, 't1', 'One')
+        held = pathlib.Path(state) / 'writer-held'
+        held.write_text('2')
+        native_killed(state)
+        time.sleep(0.5)  # the adapter has seen its harness end
+        file.write_text(number)
+        for tid in ('t2', 't3'):
+            for r in turn(tid, 'Two'):
+                w.send(r)
+            out = w.wait('outcome', 20)
+            assert out and out['turn'] == tid and out['result'] == {
+                'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, out
+            assert not [p for p in below(w.p.pid) if started_at(p[0])], 'a process without the thread is left'
+        assert held.read_text() == '0' and not file.exists()
+        runs(w, 't4', 'Two')
+        _, lease = said_of(state)
+        natives = [str(p['pid']) for p in lease['natives']]
+        assert natives == [p[0] for p in below(w.p.pid) if p[0] in natives] and len(natives) == 1, (natives, number)
+        [record] = [json.loads(p.read_text()) for p in pathlib.Path(state).glob('native-*.json')]
+        assert record['id'] == native and sum('Two' in h['text'] for h in record['history']) == 1, record
+        assert other.poll() is None
+    try:
+        codex_turns(body, extra)
+    finally:
+        other.kill()
+        other.wait()
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def ends(state):
@@ -4475,6 +4515,7 @@ def main():
                      ('K17 an agent that can only be steered is asked for words once, then the core is told', k17),
                      ('K18 a Codex without our hook is steered for its words', k18),
                      ('K20 a thread its last app-server still holds is waited for', k20),
+                     ('K20 a thread refused to a new app-server gets no turn before it is resumed', k20_revived),
                      ('K21 a frozen owner is ended before its session opens again, a live one never', k21),
                      ('K22 nothing a dead worker or core left works beside the next worker', k22),
                      ('K22 a copy of a state directory waits for the processes of the original', k22_copy),
