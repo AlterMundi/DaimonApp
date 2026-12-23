@@ -1114,6 +1114,8 @@ jobs:
           python3 -B tests/core_routes/claude_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" claude_checks
       - name: A Stop reaches the turns that nobody gave, on the routes that serve topics
         run: python3 -B tests/core_routes/stop_own_turn.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
+      - name: The end of a subagent's command goes to that subagent (#1951)
+        run: python3 -B tests/core_routes/subagent_command.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
       - name: The Claude account pool, the old engine's own broker under both engines (#1628)
         run: |
           set -o pipefail

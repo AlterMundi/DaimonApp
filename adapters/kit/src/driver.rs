@@ -210,6 +210,9 @@ pub enum Native {
     TaskEnded {
         /// How it ended, named as it was described.
         ended: TaskEnded,
+        /// The harness tells it to the subagent that started the task: the
+        /// conversation is told of that subagent's own end instead.
+        heard: bool,
         /// What is left.
         tasks: Vec<BackgroundTask>,
     },
@@ -2165,9 +2168,14 @@ impl<B: Backend> Driver<B> {
                     self.tell_background(Vec::new(), Vec::new());
                 }
             }
-            Native::TaskEnded { ended, tasks } => {
+            Native::TaskEnded {
+                ended,
+                heard,
+                tasks,
+            } => {
                 self.background = tasks;
-                self.tell_background(vec![ended], Vec::new());
+                let told = ended.id.clone().filter(|_| heard);
+                self.tell_background(vec![ended], told.into_iter().collect());
             }
             Native::Told(id) => {
                 if !self.told.contains(&id) {
