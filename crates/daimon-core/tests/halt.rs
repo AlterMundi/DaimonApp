@@ -317,6 +317,54 @@ fn a_resume_waits_for_the_new_worker() {
     }
 }
 
+/// A resume that was kept stands where work is seen before the new worker
+/// rests: whoever asks again is told so, not to ask once more, and it is done
+/// once, with the line about that work, however the work ends.
+#[test]
+fn a_kept_resume_stands_when_work_is_found() {
+    for (again, ends) in [(true, true), (true, false), (false, true)] {
+        let (mut s, sid) = idle(halts());
+        stop(&mut s);
+        halted(&mut s, &sid, None, &[]);
+        s.exit(&sid);
+        s.boot(&sid);
+        s.say("c1", "Go on");
+        let ask = |s: &mut Sim| {
+            let t = s.t();
+            s.core.resume_or_tell(t, &c("c1"), human()).unwrap();
+            s.drain();
+        };
+        ask(&mut s);
+        halted(&mut s, &sid, Some("a late wake"), &[]);
+        let before = told(&s).len();
+        if again {
+            ask(&mut s);
+        }
+        let new = told(&s).split_off(before);
+        let stands =
+            "Not resumed yet: a late wake. You already asked: I resume it once it has stopped.";
+        assert_eq!(new, vec![stands; usize::from(again)]);
+        assert!(s.take_prepare(&sid).is_none());
+        let before = told(&s).len();
+        if ends {
+            halted(&mut s, &sid, None, &[]);
+        } else {
+            s.advance(config().interrupt_grace_ms + 1);
+            assert!(s.take_prepare(&sid).is_none() && told(&s).len() == before);
+            s.exit(&sid);
+            s.boot(&sid);
+        }
+        s.serve(&sid, "done");
+        let new = told(&s).split_off(before);
+        assert!(
+            new.len() == 1
+                && new[0].contains("work was found here: a late wake")
+                && new[0].ends_with("I resume it now, as you asked."),
+            "{new:?}"
+        );
+    }
+}
+
 /// Whoever asked for a resume that work held up is told when it can be.
 #[test]
 fn a_refused_resume_is_told_when_it_stopped() {

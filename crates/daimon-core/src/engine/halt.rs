@@ -129,6 +129,12 @@ impl Core {
         true
     }
 
+    /// Whether a resume waits for the Stop to be confirmed ([`Self::resumes_later`]).
+    pub(crate) fn resume_kept(&self, id: &ConversationId) -> bool {
+        let stop = (self.state.conversations.get(id)).and_then(|c| c.stop.as_ref());
+        stop.is_some_and(|s| s.resume.is_some())
+    }
+
     /// The human was just told again that it is stopping: "Stopped" follows.
     pub(crate) fn say_stopped_again(&mut self, id: &ConversationId) {
         if let Some(mut conv) = self.state.conversations.get(id).cloned()

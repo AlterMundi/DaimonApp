@@ -973,7 +973,8 @@ it is stopping and what still runs, and `resume` is refused. Work found after
 "Stopped" was said, or a new worker that was not asked yet, makes the Stop
 unconfirmed again. Once it is over the person gets one line that says what was
 found and that it ended, or nothing if nothing was found. A person's `/resume`
-that meets only such a new worker is kept, and done once that one confirms.
+that meets only such a new worker is kept, and done once that one confirms. It
+stands if work is found meanwhile: a second `/resume` is told so.
 
 Each Stop has a number (`order`), which its answers carry: an answer to an
 earlier Stop says nothing of the one that holds now.

@@ -299,7 +299,10 @@ impl Core {
             return; // Nothing the human does not know.
         }
         if !again || self.found.contains_key(id) {
-            let text = self.stopped_text(id);
+            let mut text = self.stopped_text(id);
+            if resume.is_some() {
+                text.push_str(" I resume it now, as you asked.");
+            }
             self.notice_home(id, Vec::new(), text);
         }
         if let Some(by) = resume

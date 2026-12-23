@@ -808,7 +808,8 @@ impl Core {
     /// For an entry that has no answer to give the human who asked: tells a
     /// resume by `by` that was refused ([`Core::resume_as`]) in the
     /// conversation. One that only a new worker holds up, with nothing seen at
-    /// work, is not refused but done once that one confirms.
+    /// work, is not refused but done once that one confirms. If work is seen
+    /// before that, it stands, and whoever asks again is told so.
     pub fn resume_or_tell(
         &mut self,
         now: Timestamp,
@@ -819,10 +820,16 @@ impl Core {
         self.run(now, |core| match core.resume_as(now, conversation, by) {
             Err(CoreError::StillStopping(id, _)) if core.resumes_later(&id, &again) => Ok(()),
             Err(CoreError::StillStopping(id, why)) => {
-                let text =
-                    format!("Not resumed: {why}. I tell you when it has stopped; resume it then.");
+                let kept = core.resume_kept(&id);
+                let text = if kept {
+                    format!("Not resumed yet: {why}. You already asked: I resume it once it has stopped.")
+                } else {
+                    format!("Not resumed: {why}. I tell you when it has stopped; resume it then.")
+                };
                 if core.notice_home(&id, Vec::new(), text) {
-                    core.say_stopped_again(&id);
+                    if !kept {
+                        core.say_stopped_again(&id);
+                    }
                     Ok(())
                 } else {
                     Err(CoreError::StillStopping(id, why))
