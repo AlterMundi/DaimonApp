@@ -577,7 +577,8 @@ impl FlagStore {
 
     /// Why a handover into the new core must not go on to its flip: it did
     /// not begin under an acceptance report of this release (an earlier
-    /// `daimon-engine-flag` began it, say), or the report is over. `None` when
+    /// `daimon-engine-flag` began it, say), the report is over, or another move
+    /// used a word of it. `None` when
     /// it may, and for any other handover. Never asked of one whose owner has
     /// changed: that one only goes on.
     pub fn unaccepted(&self, id: &str, now: u64) -> Result<Option<String>, FlagError> {
@@ -590,7 +591,7 @@ impl FlagStore {
         let given = acceptance_in(&self.conn, &h)?;
         let here = crate::acceptance::commit();
         Ok(match given["commit"].as_str() {
-            Some(c) if c == here => over(&given, now),
+            Some(c) if c == here => unfit(&self.conn, &h.conversation, &given, now)?,
             Some(c) => Some(format!(
                 "it began under an acceptance report of {c}, and this release is {here}"
             )),
@@ -1150,7 +1151,7 @@ impl FlagStore {
             return Err(FlagError::StopSettling(key.clone()));
         }
         // Before the conversation is held, not only at its flip.
-        if let Some(why) = unfit(&tx, key, &serde_json::to_value(accepted)?, now)? {
+        if let Some(why) = spent(&tx, key, &serde_json::to_value(accepted)?)? {
             return Err(FlagError::Unaccepted(key.as_str().into(), why));
         }
         let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;

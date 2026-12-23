@@ -1089,6 +1089,10 @@ mod tests {
     /// moves nothing: it aborts and the old engine keeps the conversation.
     #[test]
     fn a_move_with_no_acceptance_of_this_release_aborts() {
+        let word = daimon_engine_flag::acceptance::Accepted {
+            words: [("a-row".into(), "telegram:1".into())].into(),
+            ..accepted()
+        };
         for (name, given) in [
             ("none", None),
             (
@@ -1106,12 +1110,18 @@ mod tests {
                     ..accepted()
                 }),
             ),
+            // Its word served another conversation's move meanwhile.
+            ("spent", Some(word.clone())),
         ] {
             let r = rig(&format!("unaccepted-{name}"));
             let flag = r.flag();
             let key = ConversationKey::new(KEY);
             ok(ok(flag
                 .with(|s| s.begin_with(&key, Engine::New, now(), 600_000, given.as_ref()))
+                .ok_or("poisoned")));
+            let other = ConversationKey::new("100:9");
+            ok(ok(flag
+                .with(|s| s.assign_with(&other, Engine::New, now, Some(&word)))
                 .ok_or("poisoned")));
             let mut core = r.core();
             let held = r.run(&mut core, &flag);

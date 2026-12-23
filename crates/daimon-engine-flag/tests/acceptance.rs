@@ -323,6 +323,9 @@ fn a_word_lets_go_of_one_row_of_one_conversation() {
                 .unwrap();
         }
         for (key, id) in waiting {
+            // What the entry that drives it asks, to end it instead of trying on.
+            let why = s.unaccepted(&id, 10).unwrap().unwrap();
+            assert!(why.contains("already let go"), "{why}");
             used_up(s.flip(&id, || 10));
             s.abort(&id, "no", 11).unwrap();
             assert_eq!(
