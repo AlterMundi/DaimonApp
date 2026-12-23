@@ -47,6 +47,8 @@ def child(args, **kwargs):
     return subprocess.Popen(args, preexec_fn=lambda: LIBC.prctl(1, signal.SIGKILL), **kwargs)  # PR_SET_PDEATHSIG
 
 
+# The methods that carry a file.
+UPLOADS = ('sendPhoto', 'sendVideo', 'sendAudio', 'sendDocument')
 WAIT_SCALE = float(os.environ.get('CORE_JOURNEY_WAIT_SCALE', '1'))
 # M4: run the journeys with every entry point resolving the owner from the
 # engine flag, set to this engine for every conversation ('' = no flag).
@@ -92,7 +94,7 @@ def upload(content_type, body):
 
 class FakeBot:
     """A fake Telegram Bot API: getUpdates, sendMessage, sendPhoto,
-    sendDocument, setMessageReaction, sendChatAction, createForumTopic. It
+    sendVideo, sendAudio, sendDocument, setMessageReaction, sendChatAction, createForumTopic. It
     refuses a text over MAX_TEXT, as Telegram does."""
 
     def __init__(self):
@@ -144,7 +146,7 @@ class FakeBot:
                     return self.reply(b'', 400)
                 body = upload(kind, body) if kind.startswith('multipart/') else json.loads(body)
                 method = self.path.rsplit('/', 1)[-1]
-                if method in ('sendMessage', 'sendPhoto', 'sendDocument', 'sendMessageDraft', 'setMessageReaction',
+                if method in ('sendMessage', *UPLOADS, 'sendMessageDraft', 'setMessageReaction',
                               'sendChatAction', 'createForumTopic'):
                     with bot.lock:
                         limited = bool(bot.limit_when and bot.limit_when(method, body))
@@ -172,7 +174,7 @@ class FakeBot:
                                 break
                             bot.lock.wait(0.05)
                     return self.reply({'ok': True, 'result': ready})
-                if method in ('sendMessage', 'sendPhoto', 'sendDocument'):
+                if method in ('sendMessage', *UPLOADS):
                     with bot.lock:
                         message_id = bot.next_message
                         bot.next_message += 1

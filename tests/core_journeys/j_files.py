@@ -192,6 +192,28 @@ def refused_photo():
         assert len(x.writes('bad.glb')) == 1 and x.delivery('bad.glb') == 'uncertain'
 
 
+def plays():
+    """A video and a sound play in the chat; one Telegram refuses as such
+    goes as a document, once."""
+    with Rig() as x:
+        want = {'clip.mp4': ('sendVideo', 'video/mp4'), 'clip.mov': ('sendVideo', 'video/quicktime'),
+                'song.mp3': ('sendAudio', 'audio/mpeg'), 'note.m4a': ('sendAudio', 'audio/mp4'),
+                'draw.webp': ('sendPhoto', 'image/webp')}
+        for name, how in want.items():
+            x.say(f'Make it [fixture:file={name}]')
+            [got] = wait(name, lambda: x.files(name))
+            assert (got['x_method'], got['file'][1], got['message_thread_id']) == (*how, THREAD), got
+    # Of its own: the bot's budget of writes to one chat.
+    with Rig() as x:
+        for status, name, method in ((400, 'odd.mp4', 'sendVideo'), (400, 'odd.wav', 'sendAudio'), (403, 'new.mp4', 'sendVideo')):
+            x.bot.refuse_when = lambda m, body: status if m == method else None
+            x.say(f'Make it [fixture:file={name}]')
+            [got] = wait('the document', lambda: x.files(name))
+            assert [w['x_method'] for w in x.writes(name)] == [method, 'sendDocument'], x.writes(name)
+            wait('its receipt', lambda: x.delivery(name) == 'published')
+        assert not x.texts('cannot confirm'), x.texts('cannot confirm')
+
+
 def refused_photo_paced():
     with Rig(telegram_pacing_ms=700) as x:
         x.bot.refuse_when = lambda method, body: 400 if method == 'sendPhoto' else None
@@ -249,15 +271,20 @@ def relay_filter():
         got = {'here': post('sendDocument', here + file), 'another topic': post('sendDocument', there + file),
                'no topic': post('sendDocument', here[:1] + file), 'twice': post('sendDocument', here + there + file),
                'no file': post('sendDocument', here), 'a link for a file': post('sendDocument', here + [('document', 'http://x')]),
-               'not a form': post('sendDocument', here + file, 'application/json'), 'another method': post('sendVideo', here + file)}
+               'not a form': post('sendDocument', here + file, 'application/json'), 'another method': post('sendVideo', here + file),
+               'a video': post('sendVideo', here + [('video"; filename="a.mp4', 'a')]),
+               'a video elsewhere': post('sendVideo', there + [('video"; filename="a.mp4', 'a')]),
+               'an animation': post('sendAnimation', here + [('animation"; filename="a.gif', 'a')])}
         assert got == {'here': 200, 'another topic': 403, 'no topic': 400, 'twice': 400, 'no file': 400,
-                       'a link for a file': 400, 'not a form': 400, 'another method': 400}, got
-        assert len(x.bot.sent) == 1, x.bot.sent
+                       'a link for a file': 400, 'not a form': 400, 'another method': 400, 'a video': 200, 'a video elsewhere': 403,
+                       'an animation': 400}, got
+        assert len(x.bot.sent) == 2, x.bot.sent
 
 
 if __name__ == '__main__':
     run([('F1 a file and a picture arrive once, as the turn made them', arrive),
          ('F2 a picture refused as a photo goes as a document', refused_photo),
+         ('F7 a video and a sound play in the chat, or go as a document', plays),
          ('F2b the document after a refused photo keeps the pacing', refused_photo_paced),
          ('F3 an upload whose answer is lost is told and never sent again', lost_answer),
          ('F4 a rate limit holds a file', rate_limited),
