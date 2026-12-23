@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::control::{ResumeEnd, delivery_state, settle_moved};
+use super::control::{ResumeEnd, delivery_state, settle_progress};
 use super::{Core, Effect, conformance_key};
 use crate::contract::{
     AdapterEvent, CONTRACT_VERSION, InterruptSupport, RecoveredTurn, Request, SteerAck,
@@ -1804,13 +1804,14 @@ impl Core {
             .collect();
         for mut d in sending {
             // An edit is made again; anything else may have arrived.
-            let edits = matches!(d.state, DeliveryState::Sending { edits: true, .. });
-            d.state = if edits {
+            let edits = matches!(d.state, DeliveryState::Sending { edits: Some(_), .. });
+            let next = if edits {
                 DeliveryState::Pending
             } else {
                 self.uncertain_attempt()
             };
-            settle_moved(&mut d);
+            let was = std::mem::replace(&mut d.state, next);
+            settle_progress(&mut d, was, self.now);
             let id = d.id.clone();
             self.put_delivery(d.clone());
             self.emit(EventKind::Delivery {

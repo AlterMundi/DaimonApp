@@ -7,17 +7,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::control::settle_progress;
 use super::{Core, DeliveryId, Timestamp};
 use crate::error::CoreError;
 use crate::model::{
-    Delivery, DeliveryState, ProgressText, ResolveAction, ReturnAddress, Surface, TurnResult,
-    TurnState,
+    Delivery, DeliveryState, ProgressText, ReturnAddress, Surface, TurnResult, TurnState,
 };
 
 /// How long the newest text of a running turn waits before it is shown as
-/// progress: a turn that ends within it answers with that text. 98 in 100
-/// turns of the test conversations ended within 0.7 s of their last text.
-const MAY_BE_LAST_MS: u64 = 700;
+/// progress: a turn that ends within it answers with that text.
+const MAY_BE_LAST_MS: u64 = 2_000;
 
 /// One write of a progress message: these texts, together.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +51,14 @@ fn message(d: &Delivery) -> Option<&String> {
     }
 }
 
+/// Whether it is in the progress message, or to be added to it.
+const fn stands(d: &Delivery) -> bool {
+    matches!(
+        d.progress,
+        Some(ProgressText::Stands | ProgressText::Tried { .. } | ProgressText::Opens)
+    )
+}
+
 /// The texts one below the other; the pieces of one text as they were.
 fn joined(texts: &[&Delivery]) -> String {
     let mut out = String::new();
@@ -69,7 +76,7 @@ impl Core {
     /// just completed.
     #[must_use]
     pub fn may_be_last(&self, d: &Delivery, now: Timestamp) -> bool {
-        d.progress == Some(ProgressText::Stands)
+        stands(d)
             && now.0.saturating_sub(d.created_at.0) < MAY_BE_LAST_MS
             && (d.turn.as_ref())
                 .and_then(|t| self.state.turns.get(t))
@@ -84,12 +91,7 @@ impl Core {
                 (x.destination.surface, &x.destination.conversation)
                     == (d.destination.surface, &d.destination.conversation)
             })
-            .filter(|x| {
-                matches!(
-                    x.progress,
-                    Some(ProgressText::Stands | ProgressText::Moved { .. })
-                )
-            })
+            .filter(|x| stands(x) || matches!(x.progress, Some(ProgressText::Moved { .. })))
             .collect();
         all.sort_by_key(|x| (x.said, x.part, &x.id));
         all
@@ -101,7 +103,7 @@ impl Core {
     #[must_use]
     pub fn progress_write(&self, id: &DeliveryId, now: Timestamp) -> Option<ProgressWrite> {
         let d = self.state.deliveries.get(id)?;
-        if d.progress != Some(ProgressText::Stands) || d.state != DeliveryState::Pending {
+        if !stands(d) || d.state != DeliveryState::Pending {
             return None;
         }
         let all = self.beside(d);
@@ -112,7 +114,8 @@ impl Core {
                 .rev()
                 .find(|x| message(x).is_some())
                 .unwrap_or(&d),
-        );
+        )
+        .filter(|_| d.progress != Some(ProgressText::Opens));
         let mut texts: Vec<&Delivery> = (all.iter().copied())
             .filter(|x| to.is_some() && message(x) == to)
             .collect();
@@ -125,7 +128,8 @@ impl Core {
         for x in all.iter().skip_while(|x| x.id != d.id).skip(1) {
             texts.push(x);
             let due = x.state == DeliveryState::Pending
-                && x.progress == Some(ProgressText::Stands)
+                && stands(x)
+                && x.progress != Some(ProgressText::Opens)
                 && !self.may_be_last(x, now);
             if !due || !fits(&texts) {
                 texts.pop();
@@ -148,12 +152,15 @@ impl Core {
         &mut self,
         now: Timestamp,
         ids: &[DeliveryId],
-        edits: bool,
+        edits: Option<&str>,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             for id in ids {
                 core.delivery_transition(now, id, |d, now| match d.state {
-                    DeliveryState::Pending => Some(DeliveryState::Sending { since: now, edits }),
+                    DeliveryState::Pending => Some(DeliveryState::Sending {
+                        since: now,
+                        edits: edits.map(str::to_string),
+                    }),
                     _ => None,
                 })?;
             }
@@ -173,7 +180,7 @@ impl Core {
         })
     }
 
-    /// They were not written: owed again.
+    /// They were not written, or nobody knows whether an edit was: owed again.
     pub fn progress_unsent(&mut self, now: Timestamp, ids: &[DeliveryId]) -> Result<(), CoreError> {
         self.run(now, |core| {
             (ids.iter()).try_for_each(|id| core.delivery_unsent(now, id))
@@ -200,9 +207,7 @@ impl Core {
         gone: &str,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
-            for id in ids {
-                core.delivery_unsent(now, id)?;
-            }
+            core.not_added(now, ids, false)?;
             let Some(first) = ids.first().and_then(|id| core.state.deliveries.get(id)) else {
                 return Ok(());
             };
@@ -211,7 +216,8 @@ impl Core {
                 .cloned()
                 .collect();
             for mut x in held {
-                if x.progress == Some(ProgressText::Stands) {
+                if stands(&x) {
+                    x.progress = Some(ProgressText::Stands);
                     x.state = DeliveryState::Pending;
                 } else {
                     x.progress = Some(ProgressText::Gone);
@@ -222,28 +228,46 @@ impl Core {
         })
     }
 
-    /// The surface does not take the edit: these texts are owed as messages
-    /// of their own.
-    pub fn progress_apart(&mut self, now: Timestamp, ids: &[DeliveryId]) -> Result<(), CoreError> {
-        self.run(now, |core| {
-            for id in ids {
-                core.delivery_unsent(now, id)?;
-                if let Some(mut d) = core.state.deliveries.get(id).cloned()
-                    && d.progress == Some(ProgressText::Stands)
-                {
-                    d.progress = None;
-                    core.put_delivery(d);
-                }
+    /// The surface does not take the edit: these texts begin a new message.
+    pub fn progress_refused(
+        &mut self,
+        now: Timestamp,
+        ids: &[DeliveryId],
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| core.not_added(now, ids, true))
+    }
+
+    /// These texts are proven not to be in the message they were to be added
+    /// to: owed again, the first of them in a new message if it `opens` one.
+    fn not_added(
+        &mut self,
+        now: Timestamp,
+        ids: &[DeliveryId],
+        opens: bool,
+    ) -> Result<(), CoreError> {
+        for (n, id) in ids.iter().enumerate() {
+            self.delivery_unsent(now, id)?;
+            let Some(mut d) = self.state.deliveries.get(id).cloned() else {
+                continue;
+            };
+            if stands(&d) {
+                d.progress = Some(if opens && n == 0 {
+                    ProgressText::Opens
+                } else {
+                    ProgressText::Stands
+                });
+            } else {
+                d.progress = Some(ProgressText::Gone);
             }
-            Ok(())
-        })
+            self.put_delivery(d);
+        }
+        Ok(())
     }
 
     /// The answer of a completed turn is a message of its own: what a text
     /// that is its last part becomes, once the turn ends. True when a new
     /// delivery has to carry it.
     pub(crate) fn answer_apart(&mut self, pieces: &mut [Delivery]) -> bool {
-        let stands = |d: &Delivery| d.progress == Some(ProgressText::Stands);
         let completed = pieces
             .first()
             .and_then(|d| d.turn.as_ref())
@@ -269,7 +293,11 @@ impl Core {
         if !completed || unsure || !pieces.iter().all(stands) {
             return false;
         }
-        if pieces.iter().all(|d| d.state == DeliveryState::Pending) {
+        let tried = |d: &Delivery| matches!(d.progress, Some(ProgressText::Tried { .. }));
+        if pieces
+            .iter()
+            .all(|d| d.state == DeliveryState::Pending && !tried(d))
+        {
             // Not shown yet.
             for d in pieces {
                 d.progress = None;
@@ -281,14 +309,18 @@ impl Core {
 
     /// This text is the answer, which `to` carries now.
     pub(crate) fn move_out(&mut self, mut d: Delivery, to: DeliveryId) {
-        if d.state == DeliveryState::Pending {
-            d.state = DeliveryState::Resolved {
-                action: ResolveAction::Dismissed,
-            };
-            d.progress = Some(ProgressText::Gone);
-        } else {
-            d.progress = Some(ProgressText::Moved { to });
-        }
+        let was = match d.progress.take() {
+            // Perhaps there: taken out like one that is.
+            Some(ProgressText::Tried { message }) if d.state == DeliveryState::Pending => {
+                DeliveryState::Sending {
+                    since: self.now,
+                    edits: Some(message),
+                }
+            }
+            _ => d.state.clone(),
+        };
+        d.progress = Some(ProgressText::Moved { to });
+        settle_progress(&mut d, was, self.now);
         self.put_delivery(d);
     }
 
@@ -307,7 +339,7 @@ impl Core {
             }
             let (moved, left): (Vec<&Delivery>, Vec<&Delivery>) = (self.beside(d).into_iter())
                 .filter(|x| message(x) == Some(m))
-                .partition(|x| x.progress != Some(ProgressText::Stands));
+                .partition(|x| !stands(x));
             seen.extend(moved.iter().map(|x| &x.id));
             let answered = moved.iter().all(|x| match &x.progress {
                 Some(ProgressText::Moved { to }) => (self.state.deliveries.get(to))

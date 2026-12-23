@@ -972,9 +972,9 @@ pub enum DeliveryState {
     Sending {
         /// Since when.
         since: Timestamp,
-        /// It is added to a message by an edit, which may be repeated.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        edits: bool,
+        /// The message it is added to by an edit, which may be repeated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edits: Option<String>,
     },
     /// Acknowledged by the surface.
     Published {
@@ -1072,6 +1072,14 @@ pub struct Delivery {
 pub enum ProgressText {
     /// It is there, or is to be added.
     Stands,
+    /// It is to be added, and may be there: an edit that adds it was made,
+    /// and nobody knows whether it arrived.
+    Tried {
+        /// The message.
+        message: String,
+    },
+    /// It begins a new message: the one before it takes no edit.
+    Opens,
     /// It proved to be the answer, which has its own message: it is taken
     /// out once that one is published.
     Moved {

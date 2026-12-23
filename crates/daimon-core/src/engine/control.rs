@@ -2677,7 +2677,7 @@ impl Core {
         self.delivery_transition(now, id, |d, now| match d.state {
             DeliveryState::Pending => Some(DeliveryState::Sending {
                 since: now,
-                edits: false,
+                edits: None,
             }),
             _ => None,
         })
@@ -2756,8 +2756,8 @@ impl Core {
         self.run(now, |core| {
             let mut d = delivery(core, id)?;
             let next = f(&d, core.now).ok_or_else(|| CoreError::DeliveryTransition(id.clone()))?;
-            d.state = next;
-            settle_moved(&mut d);
+            let was = std::mem::replace(&mut d.state, next);
+            settle_progress(&mut d, was, core.now);
             let name = delivery_state(&d.state);
             core.put_delivery(d);
             core.emit(EventKind::Delivery {
@@ -2947,18 +2947,35 @@ pub(crate) const fn delivery_state(state: &DeliveryState) -> &'static str {
     }
 }
 
-/// A progress text whose answer has its own message (#1931) and that did not
-/// arrive, or may not have, is owed to nobody.
-pub(crate) fn settle_moved(d: &mut Delivery) {
-    if matches!(d.progress, Some(ProgressText::Moved { .. }))
-        && matches!(
-            d.state,
-            DeliveryState::Pending | DeliveryState::Uncertain { .. }
-        )
-    {
-        d.state = DeliveryState::Resolved {
-            action: ResolveAction::Dismissed,
-        };
-        d.progress = Some(ProgressText::Gone);
+/// What a progress text (#1931) becomes with its new state. One that left an
+/// edit unconfirmed may be in that message: it is written there again, or
+/// taken out if its answer has a message of its own by now. One of those that
+/// was in no edit is owed to nobody.
+pub(crate) fn settle_progress(d: &mut Delivery, was: DeliveryState, now: Timestamp) {
+    let moved = matches!(d.progress, Some(ProgressText::Moved { .. }));
+    match (&d.state, was) {
+        (
+            DeliveryState::Pending,
+            DeliveryState::Sending {
+                edits: Some(message),
+                ..
+            },
+        ) => {
+            if moved {
+                d.state = DeliveryState::Published {
+                    message: Some(message),
+                    at: now,
+                };
+            } else {
+                d.progress = Some(ProgressText::Tried { message });
+            }
+        }
+        (DeliveryState::Pending | DeliveryState::Uncertain { .. }, _) if moved => {
+            d.state = DeliveryState::Resolved {
+                action: ResolveAction::Dismissed,
+            };
+            d.progress = Some(ProgressText::Gone);
+        }
+        _ => {}
     }
 }

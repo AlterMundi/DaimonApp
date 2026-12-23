@@ -84,7 +84,7 @@ impl Chat {
             };
             assert!(w.text.encode_utf16().count() <= 4_096);
             s.core
-                .progress_sending(now, &w.deliveries, w.message.is_some())
+                .progress_sending(now, &w.deliveries, w.message.as_deref())
                 .unwrap();
             let id = match w.message {
                 Some(id) if self.has(&id) => {
@@ -127,7 +127,7 @@ impl Chat {
 fn told(s: &mut Sim, chat: &mut Chat, sid: &SessionId, turn: &TurnId, texts: &[&str]) {
     for (n, text) in (0..).zip(texts) {
         message(s, sid, turn, n, text);
-        s.advance(1_000);
+        s.advance(2_000);
         chat.pass(s);
     }
 }
@@ -258,7 +258,7 @@ fn a_message_sent_meanwhile_is_answered_on_its_own_and_moves_nothing() {
     message(&mut s, &sid, &turn, 1, "In red, then.");
     assert_eq!(chat.all(&mut s), ["One.", "In red, then."]);
     message(&mut s, &sid, &turn, 2, "Two.");
-    s.advance(1_000);
+    s.advance(2_000);
     assert_eq!(chat.all(&mut s), ["One.\n\nTwo.", "In red, then."]);
     let all = ["One.", "In red, then.", "Two.", "Built."];
     s.outcome(&sid, &turn, completed(&all));
@@ -277,7 +277,7 @@ fn a_message_that_is_gone_is_followed_by_one_with_everything() {
     told(&mut s, &mut chat, &sid, &turn, &["One.", "Two."]);
     chat.shown.clear();
     message(&mut s, &sid, &turn, 2, "Three.");
-    s.advance(1_000);
+    s.advance(2_000);
     assert_eq!(chat.all(&mut s), ["One.\n\nTwo.\n\nThree."]);
 }
 
@@ -294,15 +294,17 @@ fn a_restart_goes_on_in_the_same_message() {
     let (turn, _) = s.start(&sid);
     told(&mut s, &mut chat, &sid, &turn, &["One."]);
     message(&mut s, &sid, &turn, 1, "Two.");
-    s.advance(1_000);
+    s.advance(2_000);
     let now = s.t();
     let due = s.core.pending_deliveries(Surface::Telegram);
     let w = s.core.progress_write(&due[0].id, now).unwrap();
     assert_eq!(w.message.as_deref(), Some("1"));
-    s.core.progress_sending(now, &w.deliveries, true).unwrap();
+    s.core
+        .progress_sending(now, &w.deliveries, w.message.as_deref())
+        .unwrap();
     let now = s.now;
     drop(s);
-    let mut s = Sim::reopen(&path, config(), plain(), now + 1_000);
+    let mut s = Sim::reopen(&path, config(), plain(), now + 2_000);
     assert_eq!(chat.all(&mut s), ["One.\n\nTwo."]);
     assert_eq!(chat.next, 1);
 
@@ -312,9 +314,9 @@ fn a_restart_goes_on_in_the_same_message() {
     let (turn, _) = s.start(&sid);
     message(&mut s, &sid, &turn, 0, "One.");
     let due = s.core.pending_deliveries(Surface::Telegram);
-    let later = Timestamp(s.now + 1_000);
+    let later = Timestamp(s.now + 2_000);
     s.core
-        .progress_sending(later, &[due[0].id.clone()], false)
+        .progress_sending(later, &[due[0].id.clone()], None)
         .unwrap();
     s.core
         .progress_unacknowledged(later, &[due[0].id.clone()])
@@ -325,22 +327,86 @@ fn a_restart_goes_on_in_the_same_message() {
     ));
 }
 
-/// A surface that takes no edits gets each text as a message of its own.
+/// The edit that adds the second text was made and nobody knows whether it
+/// arrived, or the turn ends while it is under way. That text proves to be the
+/// answer: it is sent, and is in the progress message no more.
 #[test]
-fn a_text_that_cannot_be_added_is_sent_alone() {
+fn an_answer_perhaps_added_is_taken_out_too() {
+    for (arrived, ends_first, restart) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, true, false),
+        (true, false, true),
+        (false, false, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let mut chat = Chat::default();
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), plain());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "build it");
+        let (turn, _) = s.start(&sid);
+        told(&mut s, &mut chat, &sid, &turn, &["One."]);
+        message(&mut s, &sid, &turn, 1, "Built.");
+        s.advance(2_000);
+        let now = s.t();
+        let due = s.core.pending_deliveries(Surface::Telegram);
+        let w = s.core.progress_write(&due[0].id, now).unwrap();
+        s.core
+            .progress_sending(now, &w.deliveries, w.message.as_deref())
+            .unwrap();
+        if arrived {
+            chat.shown.insert(1, w.text);
+        }
+        if restart {
+            let now = s.now;
+            drop(s);
+            s = Sim::reopen(&path, config(), plain(), now + 1);
+        }
+        if ends_first {
+            s.outcome(&sid, &turn, completed(&["One.", "Built."]));
+        }
+        if !restart {
+            let now = s.t();
+            s.core.progress_unsent(now, &w.deliveries).unwrap();
+        }
+        if !ends_first && !restart {
+            s.outcome(&sid, &turn, completed(&["One.", "Built."]));
+        }
+        if restart {
+            // The turn is recovered with its outcome, or goes on: either way
+            // the text stands once.
+            assert_eq!(chat.all(&mut s), ["One.\n\nBuilt."]);
+        } else {
+            assert_eq!(chat.all(&mut s), ["One.", "Built."]);
+        }
+        assert!(s.core.pending_deliveries(Surface::Telegram).is_empty());
+    }
+}
+
+/// A message that takes no edit stays as it is: the next texts go on in a new
+/// one, silent too, and what was in the first is not said again.
+#[test]
+fn a_message_that_takes_no_edit_is_followed_by_a_new_one() {
     let (mut s, mut chat) = (sim(), Chat::default());
     let sid = s.conversation("c1", "alpha");
     s.say("c1", "build it");
     let (turn, _) = s.start(&sid);
     told(&mut s, &mut chat, &sid, &turn, &["One."]);
     message(&mut s, &sid, &turn, 1, "Two.");
-    s.advance(1_000);
+    s.advance(2_000);
     let now = s.t();
     let due = s.core.pending_deliveries(Surface::Telegram);
     let w = s.core.progress_write(&due[0].id, now).unwrap();
-    s.core.progress_sending(now, &w.deliveries, true).unwrap();
-    s.core.progress_apart(now, &w.deliveries).unwrap();
+    s.core
+        .progress_sending(now, &w.deliveries, w.message.as_deref())
+        .unwrap();
+    s.core.progress_refused(now, &w.deliveries).unwrap();
     assert_eq!(chat.all(&mut s), ["One.", "Two."]);
-    s.outcome(&sid, &turn, completed(&["One.", "Two."]));
-    assert_eq!(chat.all(&mut s), ["One.", "Two."]);
+    message(&mut s, &sid, &turn, 2, "Three.");
+    s.advance(2_000);
+    assert_eq!(chat.all(&mut s), ["One.", "Two.\n\nThree."]);
+    s.outcome(&sid, &turn, completed(&["One.", "Two.", "Three."]));
+    assert_eq!(chat.all(&mut s), ["One.", "Two.", "Three."]);
 }

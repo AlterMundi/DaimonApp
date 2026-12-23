@@ -382,7 +382,7 @@ fn only_an_acknowledged_reply_is_written() {
     assert_eq!(
         shown(DeliveryState::Sending {
             since: Timestamp(11),
-            edits: false
+            edits: None
         }),
         0,
         "sending"
