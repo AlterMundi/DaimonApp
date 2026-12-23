@@ -494,6 +494,10 @@ def app_session(x):
         stranger, first, second = (f'app-{n}-{time.time_ns()}' for n in ('stranger', 'first', 'second'))
         x.j.admit(stranger, topic=13, user=999)
         wait('the stranger\'s message is journaled', lambda: journaled(stranger), 20)
+        # Its turn over: a message that comes while it runs would join it, and
+        # not get an answer of its own.
+        wait('the stranger is answered', lambda: [
+            o for o in observe()['originals'] if stranger in o['text'] and o['phase']['phase'] == 'answered'], 40)
         of_stranger = sessions()
         x.j.admit(f'{first} [fixture:reply=Echo answers {first}]', topic=13)
         wait('the first answer is in the app\'s stream', lambda: stream(f'Echo answers {first}', 'reply'), 60)

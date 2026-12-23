@@ -694,6 +694,8 @@ impl Core {
                     by: by.clone(),
                     at: core.now,
                     confirmed_at: None,
+                    said: false,
+                    resume: None,
                     paused_goal: None,
                 });
                 core.put_conversation(conv.clone());
@@ -701,6 +703,9 @@ impl Core {
                     conversation: conversation.clone(),
                     stopped: true,
                 });
+            } else if let Some(stop) = conv.stop.as_mut().filter(|s| s.resume.is_some()) {
+                stop.resume = None;
+                core.put_conversation(conv.clone());
             }
             let active = core
                 .state
@@ -725,13 +730,8 @@ impl Core {
                 core.request_interrupt(&t, InterruptReason::Human);
             }
             // "Stopped" is said only once the stop is confirmed (pump).
-            let unconfirmed = core
-                .state
-                .conversations
-                .get(conversation)
-                .and_then(|c| c.stop.as_ref())
-                .is_some_and(|s| s.confirmed_at.is_none());
-            if unconfirmed && core.may_run(conversation) {
+            if core.may_run(conversation) {
+                core.say_stopped_again(conversation);
                 core.notice_home(
                     conversation,
                     Vec::new(),
@@ -744,8 +744,8 @@ impl Core {
 
     /// Refuses what would go on beside something that was stopped and may run.
     fn still_stopping(&self, conv: &Conversation) -> Result<(), CoreError> {
-        let unconfirmed = conv.stop.as_ref().is_some_and(|s| s.confirmed_at.is_none());
-        if unconfirmed && self.may_run(&conv.id) {
+        // Also one that was confirmed: what may run now came after that.
+        if conv.stop.is_some() && self.may_run(&conv.id) {
             let why = self.waits_for(&conv.id);
             return Err(CoreError::StillStopping(conv.id.clone(), why));
         }
@@ -789,6 +789,11 @@ impl Core {
             let mut conv = core.conversation(conversation)?;
             core.still_stopping(&conv)?;
             if let Some(stop) = conv.stop.take() {
+                core.found.remove(conversation);
+                let ended = conv.session.as_ref();
+                if ended.is_some_and(|sid| core.ended_by_stop.remove(sid)) {
+                    core.restart_worker(conversation);
+                }
                 conv.automatic = crate::model::Automatic::default();
                 core.put_conversation(conv);
                 core.emit(EventKind::StopChanged {
@@ -808,18 +813,29 @@ impl Core {
 
     /// For an entry that has no answer to give the human who asked: tells a
     /// resume by `by` that was refused ([`Core::resume_as`]) in the
-    /// conversation.
+    /// conversation. One that only a new worker holds up, with nothing seen at
+    /// work, is not refused but done once that one confirms. If work is seen
+    /// before that, it stands, and whoever asks again is told so.
     pub fn resume_or_tell(
         &mut self,
         now: Timestamp,
         conversation: &ConversationId,
         by: Author,
     ) -> Result<(), CoreError> {
+        let again = by.clone();
         self.run(now, |core| match core.resume_as(now, conversation, by) {
+            Err(CoreError::StillStopping(id, _)) if core.resumes_later(&id, &again) => Ok(()),
             Err(CoreError::StillStopping(id, why)) => {
-                let text =
-                    format!("Not resumed: {why}. I tell you when it has stopped; resume it then.");
+                let kept = core.resume_kept(&id);
+                let text = if kept {
+                    format!("Not resumed yet: {why}. You already asked: I resume it once it has stopped.")
+                } else {
+                    format!("Not resumed: {why}. I tell you when it has stopped; resume it then.")
+                };
                 if core.notice_home(&id, Vec::new(), text) {
+                    if !kept {
+                        core.say_stopped_again(&id);
+                    }
                     Ok(())
                 } else {
                     Err(CoreError::StillStopping(id, why))
