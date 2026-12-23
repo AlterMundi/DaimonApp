@@ -1441,28 +1441,33 @@ worker.main(sys.argv[3])
         spec.loader.exec_module(cmw)
         with TemporaryDirectory(prefix="claude-relocation-") as config:
             native = str(uuid4())
+            guarded = []
+            guard = lambda: guarded.append(1)
             old = cmw.workspace_transcript(config, "/topics/shared", native)
             new = cmw.workspace_transcript(config, "/topics/Design--1-2/project", native)
-            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native),
+            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native, guard=guard),
                              "missing")
             (old.parent / native / "subagents").mkdir(parents=True)
             old.write_text("prior\n")
             inode = old.stat().st_ino
-            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native),
+            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native, guard=guard),
                              "relocated")
             self.assertEqual((new.stat().st_ino, new.read_text()), (inode, "prior\n"))
             self.assertTrue((new.parent / native / "subagents").is_dir())
             self.assertFalse(old.exists() or (old.parent / native).exists())
-            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native),
+            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native, guard=guard),
                              "already")
             os.link(new, old)
-            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native),
+            self.assertEqual(cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native, guard=guard),
                              "relocated")
             self.assertFalse(old.exists())
             old.write_text("different\n")
             with self.assertRaises(cmw.RelocationConflict):
-                cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native)
+                cmw.relocate_transcript(config, "/topics/shared", "/topics/Design--1-2/project", native, guard=guard)
             self.assertEqual((old.read_text(), new.read_text()), ("different\n", "prior\n"))
+            # Only the two effective moves asked the guard; missing, already
+            # and a conflict never do.
+            self.assertEqual(len(guarded), 2)
             start = {"workspace": "/topics/new", "relocation": {"sessionId": native, "from": "/topics/old"}}
             self.assertEqual(cmw.selected_relocation(start, "/topics/new"), start["relocation"])
             self.assertIsNone(cmw.selected_relocation({"workspace": "/topics/new"}, "/topics/new"))
@@ -1797,6 +1802,54 @@ worker.run_turn({"workspace": str(new)}, "fixture-scope", str(config), {}, start
                             child.kill()
                 self.assertEqual(json.loads((state / "events.json").read_text()), expected_events)
                 self.assertTrue((project / (native + ".jsonl")).exists(), "the history did not move")
+
+    def test_relocate_everywhere_guards_each_effective_move_and_refuses_all_or_none(self):
+        spec = importlib.util.spec_from_file_location("cmw_guard", CONSOLE.with_name("code-mode-worker.py"))
+        cmw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cmw)
+        src, dst = "/topics/shared", "/topics/Design--1-2/project"
+
+        class Refused(Exception):
+            pass
+
+        def refuse():
+            raise Refused()
+        with TemporaryDirectory(prefix="claude-relocation-guard-") as root:
+            native = str(uuid4())
+            configs = [str(Path(root) / name) for name in ("served", "earlier", "other")]
+            for config in configs[:2]:
+                path = cmw.workspace_transcript(config, src, native)
+                path.parent.mkdir(parents=True)
+                path.write_text("history\n")
+            # A refusal with two movable copies moves none.
+            with self.assertRaises(Refused):
+                cmw.relocate_everywhere(configs, src, dst, native, guard=refuse)
+            for config in configs[:2]:
+                self.assertTrue(cmw.workspace_transcript(config, src, native).is_file())
+                self.assertFalse(cmw.workspace_transcript(config, dst, native).exists())
+            # A copy that appears after the decision is still guarded.
+            calls = []
+            def appear_late():
+                calls.append(1)
+                if len(calls) == 1:
+                    late = cmw.workspace_transcript(configs[2], src, native)
+                    late.parent.mkdir(parents=True)
+                    late.write_text("history\n")
+            moved = cmw.relocate_everywhere(configs, src, dst, native, guard=appear_late)
+            self.assertEqual([result for _, result in moved], ["relocated", "relocated", "relocated"])
+            self.assertEqual(len(calls), 3, "the late copy asked the guard before it moved")
+            # A retry after everything moved calls no guard (nothing effective).
+            self.assertEqual([r for _, r in cmw.relocate_everywhere(configs, src, dst, native, guard=refuse)],
+                             ["already", "already", "already"])
+            # A crash between two copies: the retry finishes the unmoved one.
+            os.link(cmw.workspace_transcript(configs[1], dst, native), cmw.workspace_transcript(configs[1], src, native))
+            calls.clear()
+            self.assertEqual([r for _, r in cmw.relocate_everywhere(configs, src, dst, native, guard=lambda: calls.append(1))],
+                             ["already", "relocated", "already"])
+            self.assertEqual(len(calls), 1)
+            # The guard is required: no caller moves without one.
+            with self.assertRaises(TypeError):
+                cmw.relocate_everywhere(configs, src, dst, native)
 
     def test_console_start_fault_settles_only_this_topic_as_not_submitted(self):
         # 2026-12-05: an adapter fault while (re)starting a console made every
@@ -5020,6 +5073,20 @@ class ConsoleWorkspaceSettle(unittest.TestCase):
         outcome = {item["config"]: item["result"] for item in result["transcripts"]}
         self.assertEqual(outcome[str(self.served)], "relocated")
         self.assertEqual(outcome[str(self.earlier)], "conflict")
+        self.assertTrue(self.transcript(self.earlier, self.old).is_file())
+        # SabioAstra's sequence (round 6): the console now runs in the new
+        # directory. A divergent secondary copy kept in the old one is not a
+        # move: later turns carrying the relocation and another settle pass
+        # without asking the installed console to end.
+        self.assertTrue(self.fake.server_alive())
+        self.worker.unit_ended = lambda name: False
+        self.worker.native_processes = lambda native: True
+        for _ in range(2):
+            moved = self.worker.relocate_history(self.fake, self.worker.transcript_configs(
+                json.loads(self.profile.read_text()), self.native), str(self.old), str(self.new), self.native)
+            self.assertEqual({config: result for config, result in moved}[str(self.served)], "already")
+        again = self.settle()
+        self.assertTrue(again["settled"], again)
         self.assertTrue(self.transcript(self.earlier, self.old).is_file())
 
     def test_settle_without_a_resident_console_moves_and_starts_nothing(self):

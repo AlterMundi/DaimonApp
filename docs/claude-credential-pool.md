@@ -377,9 +377,18 @@ ignored and journaled once as `pool_configuration_leftover`. Remove it.
 
 A console worker moves a session's history to another directory only through
 `relocate_history`: a settled workspace move and a turn that carries one both
-go through it. Before anything moves it needs `writer_ended`, the same
+go through it. Its guard runs inside `relocate_everywhere`, immediately
+before each copy's first rename, after that copy is known to move (no
+conflict, something left to rename): it needs `writer_ended`, the same
 positive evidence as above, whether or not tmux answers; a caller that proved
-the console idle stops it first. Otherwise nothing moves: the settle refuses
+the console idle stops it first. A copy already moved, missing, or kept for a
+conflict never asks it, so a divergent copy left in the old directory does
+not hold later turns. The first effective copy asks before anything moved,
+so a refusal moves none; a copy appearing late still asks before it moves;
+a crash between copies is finished by the retry. The guard is a required
+argument of `relocate_everywhere` and `relocate_transcript`; the code-mode
+worker (one Claude process per turn, started after the move) passes
+`no_resident_writer`. Otherwise nothing moves: the settle refuses
 and a turn is held, both with `console_stop_unconfirmed`, and the next
 delivery checks again. A console that survives its stop, or a silent tmux
 with a live unit or process, is never taken for gone.

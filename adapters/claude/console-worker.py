@@ -505,17 +505,17 @@ def relocate_history(console, configs, source, workspace, native):
     """The one way a console worker moves a session's history to another
     directory (a settled workspace move, or a turn that carries one).
 
-    Before anything moves, the console's writer must be observed gone
+    Its guard runs inside cmw.relocate_everywhere, immediately before each
+    effective rename: the console's writer must be observed gone
     (`writer_ended`), whether or not tmux answers; callers that proved the
-    console idle stop it first (`observed_stop`). Raises WriterNotObserved
-    otherwise, so the move is refused with `console_stop_unconfirmed` and
-    tried again at the next delivery. Nothing to move needs no proof."""
-    pending = [config for config in configs
-               if (cmw.workspace_transcript(config, source, native).exists()
-                   or cmw.workspace_transcript(config, source, native).with_suffix("").exists())]
-    if pending and not writer_ended(console, native):
-        raise WriterNotObserved()
-    return cmw.relocate_everywhere(configs, source, workspace, native)
+    console idle stop it first (`observed_stop`). Otherwise WriterNotObserved
+    is raised before that copy moves, so the move is refused with
+    `console_stop_unconfirmed` and tried again at the next delivery. A copy
+    already moved, missing or kept for a conflict needs no proof."""
+    def guard():
+        if not writer_ended(console, native):
+            raise WriterNotObserved()
+    return cmw.relocate_everywhere(configs, source, workspace, native, guard=guard)
 
 
 def observed_stop(console, native=None):
