@@ -36,8 +36,8 @@ use crate::error::CoreError;
 use crate::events::{CoreEvent, EventKind};
 use crate::files::Root;
 use crate::ids::{
-    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, OriginalId,
-    SessionId, Timestamp, TopicCreationId, TurnId,
+    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, Listened,
+    OriginalId, SessionId, Timestamp, TopicCreationId, TurnId,
 };
 use crate::model::{
     Attempt, BindingState, Consultation, ConsultationState, Conversation, Delivery, DeliveryState,
@@ -378,17 +378,17 @@ pub(crate) struct Link {
     pub writer_yield: Option<(Option<String>, Option<String>, Timestamp)>,
     /// When the core asked the host to end this worker, whose end it has not
     /// observed yet.
-    pub ending: Option<Timestamp>,
+    pub ending: Option<Listened>,
     /// It did not open, and says that all an earlier one ran has ended.
     pub alone: bool,
     /// Its process, once the host tried to end it and could not see that it
     /// and all it started have ended, and since when.
-    pub unended: Option<(u32, Timestamp)>,
+    pub unended: Option<(u32, Listened)>,
     /// The human who waits for that end was told that it takes long.
     pub end_told: bool,
-    /// Its turn is over and a steer of it has no answer yet: how long that is
-    /// waited for.
-    pub steers_due: Option<Timestamp>,
+    /// Its turn is over and a steer of it has no answer yet: since when that
+    /// is waited for.
+    pub steers_since: Option<Listened>,
     /// The harness's own background work, as this worker last reported it
     /// (`None`: it never did).
     pub background: Option<Vec<String>>,
@@ -408,7 +408,7 @@ pub(crate) struct Link {
 pub(crate) struct Halt {
     /// The Stop it was asked for: only its answers count.
     pub order: u64,
-    pub asked: Timestamp,
+    pub asked: Listened,
     /// The work of its own that still runs, as the adapter names it.
     pub runs: Option<String>,
     /// The last answer is that no turn runs. The next may be another.
@@ -438,7 +438,7 @@ pub(crate) struct Found {
 
 impl Link {
     /// Since when its worker is to end, if its end was not observed yet.
-    pub(crate) fn leaving(&self) -> Option<Timestamp> {
+    pub(crate) fn leaving(&self) -> Option<Listened> {
         self.ending.or(self.unended.map(|(_, at)| at))
     }
 }
@@ -508,7 +508,7 @@ pub struct Core {
     /// When each conversation's latest turn that did work ended in this
     /// process: that turn's stop hook may still ask (not stored: after a
     /// restart no earlier worker's hook can ask).
-    pub(crate) hook_window: BTreeMap<ConversationId, Timestamp>,
+    pub(crate) hook_window: BTreeMap<ConversationId, Listened>,
     /// Conversations whose carried goal waits for the entry to account for
     /// what its journal holds ([`CoreConfig::ingress_gate`]; not stored: a
     /// restart rebuilds it for every active goal, since the entry replays
@@ -521,6 +521,9 @@ pub struct Core {
     events: Vec<CoreEvent>,
     dirty: BTreeSet<(&'static str, String)>,
     pub(crate) now: Timestamp,
+    /// The listened clock. Stored in every commit, so never behind a moment
+    /// stored on it; it writes nothing by itself.
+    pub(crate) listened: Listened,
     ticks: u64,
     /// Nesting of [`Core::run`]: an operation made of public operations
     /// (as [`Core::apply_once`]) commits once, as one.
@@ -539,6 +542,9 @@ pub struct Core {
     /// Bumped after every operation that changed something (a6).
     wake: std::sync::Arc<Wake>,
 }
+
+/// The key of the listened clock in the store.
+const LISTENED: &str = "listened_ms";
 
 /// Counters of the core's own work since it was opened (the latency
 /// benchmark reads them to tell CPU, disk and transport apart).
@@ -672,6 +678,9 @@ impl Core {
     /// turns wait for their adapter's recovered evidence.
     pub fn open(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
         let state = State::load(&store)?;
+        // From 1: the clock of a turn that has none reads as 0.
+        let listened = store.meta(LISTENED)?.and_then(|v| v.parse().ok());
+        let listened = Listened(listened.unwrap_or(1));
         let outputs = config.adapter.outputs.as_ref();
         let output_root = outputs.and_then(|dir| Root::made(dir.as_ref()).ok());
         let mut core = Self {
@@ -694,6 +703,7 @@ impl Core {
             events: Vec::new(),
             dirty: BTreeSet::new(),
             now,
+            listened,
             ticks: 0,
             depth: 0,
             meta_writes: Vec::new(),
@@ -705,6 +715,7 @@ impl Core {
             wake: std::sync::Arc::default(),
         };
         core.run(now, |core| {
+            core.adopt_turns();
             core.recover();
             Ok(())
         })?;
@@ -876,7 +887,10 @@ impl Core {
                 body: self.state.body(kind, id)?,
             });
         }
-        let mut meta = vec![("counter", self.state.counter.to_string())];
+        let mut meta = vec![
+            ("counter", self.state.counter.to_string()),
+            (LISTENED, self.listened.0.to_string()),
+        ];
         meta.extend(
             self.meta_writes
                 .iter()

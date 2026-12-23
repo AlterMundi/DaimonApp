@@ -21,7 +21,7 @@ use crate::model::{
     DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold, HoldScope, InputKind,
     InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, Receipts,
     RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface,
-    Turn, TurnKind, TurnResult, TurnState, WakeClass,
+    Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -1313,7 +1313,8 @@ impl Core {
                     originals: Vec::new(),
                     state: TurnState::Running,
                     started_at: self.now,
-                    deadline: self.turn_deadline(self.now),
+                    deadline: self.turn_deadline(),
+                    clock: TurnClock::at(self.listened),
                     interrupt_requested: None,
                     rest_requested: None,
                     progress: Vec::new(),
@@ -1574,9 +1575,9 @@ impl Core {
         let hook_due = self
             .hook_window
             .get(conversation)
-            .map(|at| at.plus(self.config.interrupt_grace_ms));
+            .is_some_and(|at| self.listened_since(*at) < self.config.interrupt_grace_ms);
         let hooked = self.link(sid).caps().native_goal.is_some();
-        if native_wake && hooked && hook_due.is_some_and(|due| due > self.now) {
+        if native_wake && hooked && hook_due {
             return;
         }
         // A step that ended uncertain or under reconciliation since it was
@@ -1661,6 +1662,7 @@ impl Core {
             state: TurnState::Preparing,
             started_at: self.now,
             deadline: self.now.plus(self.config.prepare_deadline_ms),
+            clock: TurnClock::at(self.listened),
             interrupt_requested: None,
             rest_requested: None,
             progress: Vec::new(),

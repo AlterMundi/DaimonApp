@@ -365,6 +365,27 @@ fn a_kept_resume_stands_when_work_is_found() {
     }
 }
 
+/// A pause of the host is not a worker's silence, here either: the grace of a
+/// Stop runs only while the host listens.
+#[test]
+fn a_host_that_did_not_listen_ends_no_worker() {
+    let (mut s, sid) = idle(halts());
+    stop(&mut s);
+    let grace = config().interrupt_grace_ms;
+    s.now += 100 * grace;
+    s.advance(1);
+    assert!(!s.ended.contains(&sid));
+    halted(&mut s, &sid, None, &[]);
+    assert!(told(&s).last().unwrap().starts_with("Stopped."));
+    // Work seen later has a grace of its own, measured the same way.
+    halted(&mut s, &sid, Some("a late wake"), &[]);
+    s.now += 100 * grace;
+    s.advance(1);
+    assert!(!s.ended.contains(&sid));
+    s.advance(grace);
+    assert!(s.ended.contains(&sid));
+}
+
 /// Whoever asked for a resume that work held up is told when it can be.
 #[test]
 fn a_refused_resume_is_told_when_it_stopped() {

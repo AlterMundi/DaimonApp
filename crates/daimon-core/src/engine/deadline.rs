@@ -6,16 +6,19 @@
 //! the request that started the work, once, and starts nothing; where that
 //! request is not certain it is kept, unpublished.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use super::Core;
 use super::queue::admission;
 use super::turns::{authorized, surface_texts};
 use crate::contract::{AdapterEvent, SteerAck};
-use crate::ids::{ConversationId, DeliveryId, OriginalId, SessionId, Timestamp, TurnId};
+use crate::ids::{ConversationId, DeliveryId, Listened, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Audience, Author, ConsultationState, Delivery, DeliveryKind, EarlyStop, InterruptReason,
-    KeptText, ObligationState, Phase, ResultPart, ReturnAddress, Session, Surface, Turn,
+    KeptText, ObligationState, Phase, ResultPart, ReturnAddress, Session, Surface, TimeOver, Turn,
+    TurnClock, TurnState,
 };
 
 /// A place to tell something: the destination and its audience, and the
@@ -23,12 +26,90 @@ use crate::model::{
 type Place = (Surface, String, Audience, Option<OriginalId>);
 
 impl Core {
-    /// When a turn that started then, and shows work now, is asked to stop.
-    pub(crate) fn turn_deadline(&self, started: Timestamp) -> Timestamp {
-        let silence = self.config.turn_deadline_ms;
-        self.now
-            .plus(silence)
-            .min(started.plus(self.config.turn_max_ms.max(silence)))
+    /// The date a turn that shows work now is asked to stop, if it falls
+    /// silent and the host is not held ([`Core::time_is_over`]).
+    pub(crate) fn turn_deadline(&self) -> Timestamp {
+        self.now.plus(self.config.turn_deadline_ms)
+    }
+
+    /// The host listened to its workers for that long since the last call:
+    /// the only thing the listened clock runs on. A time in which the host
+    /// was itself held (its disk stalled, the machine slept) is not told, so
+    /// it is nobody's silence.
+    pub fn host_listened(&mut self, time: Duration) {
+        let ms = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        self.listened.0 = self.listened.0.saturating_add(ms);
+    }
+
+    /// How long the host has listened since then.
+    pub(crate) fn listened_since(&self, at: Listened) -> u64 {
+        self.listened.0.saturating_sub(at.0)
+    }
+
+    /// A live turn with no moments on the listened clock was last written by
+    /// an earlier release, whose dates do not say what was listened: its time
+    /// begins whole now. So a version change never cuts a turn, which may
+    /// last up to once more its limit for it. Stored with the commit of the
+    /// open.
+    pub(crate) fn adopt_turns(&mut self) {
+        let turns = self.state.turns.values();
+        let unknown: Vec<Turn> = turns
+            .filter(|t| t.is_live() && t.clock == TurnClock::default())
+            .cloned()
+            .collect();
+        for mut t in unknown {
+            t.clock = TurnClock::at(self.listened);
+            if let Some((at, _)) = t.interrupt_requested {
+                t.clock.stopped = Some(self.listened);
+                t.clock.over = self.dated_over(&t, at);
+            }
+            self.put_turn(t);
+        }
+    }
+
+    /// Why an earlier release asked a turn to stop at its deadline, where its
+    /// row proves it; it only names the cause. That release waited until the
+    /// earlier of its last work plus the silence and its start plus the limit,
+    /// and kept that date from then on, unless it lost the worker or was
+    /// opened again: then the turn is recovering, and the date is a new one
+    /// that proves nothing (the clock may have been set back meanwhile).
+    fn dated_over(&self, t: &Turn, at: Timestamp) -> Option<TimeOver> {
+        let limit = t.started_at.plus(self.turn_max());
+        if at < limit {
+            return Some(TimeOver::Silence);
+        }
+        if t.state != TurnState::Running {
+            return None;
+        }
+        match t.deadline.cmp(&limit) {
+            Ordering::Less => Some(TimeOver::Silence),
+            Ordering::Equal => Some(TimeOver::Limit),
+            Ordering::Greater => None,
+        }
+    }
+
+    /// Which time of a turn is over now: its silence, or else its limit.
+    pub(crate) fn over(&self, t: &Turn) -> TimeOver {
+        if self.listened_since(t.clock.worked) >= self.config.turn_deadline_ms {
+            TimeOver::Silence
+        } else {
+            TimeOver::Limit
+        }
+    }
+
+    /// Whether the time of a turn is over: to get ready, or else its silence
+    /// or its limit, all of them time the host listened.
+    pub(crate) fn time_is_over(&self, t: &Turn) -> bool {
+        if t.state == TurnState::Preparing {
+            return self.listened_since(t.clock.started) >= self.config.prepare_deadline_ms;
+        }
+        self.listened_since(t.clock.worked) >= self.config.turn_deadline_ms
+            || self.listened_since(t.clock.started) >= self.turn_max()
+    }
+
+    /// The limit of a whole turn, never below that of its silence.
+    fn turn_max(&self) -> u64 {
+        self.config.turn_max_ms.max(self.config.turn_deadline_ms)
     }
 
     /// An event that shows its turn at work moves the deadline. Kept in
@@ -65,22 +146,26 @@ impl Core {
         else {
             return;
         };
-        t.deadline = self.turn_deadline(t.started_at);
+        t.deadline = self.turn_deadline();
+        t.clock.worked = self.listened;
         self.put_turn_volatile(t);
     }
 
     /// The status of a turn the deadline asked to stop; `None` when a human
     /// or a hold did, or nobody.
     pub(crate) fn past_deadline(&self, turn: &Turn) -> Option<EarlyStop> {
-        let Some((at, InterruptReason::Deadline)) = turn.interrupt_requested else {
+        let Some((_, InterruptReason::Deadline)) = turn.interrupt_requested else {
             return None;
         };
-        let silence = self.config.turn_deadline_ms;
-        let max = self.config.turn_max_ms.max(silence);
-        let reason = if max > silence && turn.started_at.plus(max) <= at {
-            format!("the turn reached the limit of {}", span(max))
-        } else {
-            format!("the turn showed no sign of work for {}", span(silence))
+        let reason = match turn.clock.over {
+            Some(TimeOver::Limit) => {
+                format!("the turn reached the limit of {}", span(self.turn_max()))
+            }
+            Some(TimeOver::Silence) => {
+                let silence = span(self.config.turn_deadline_ms);
+                format!("the turn showed no sign of work for {silence}")
+            }
+            None => "the turn reached a time limit".into(),
         };
         Some(EarlyStop {
             reason,

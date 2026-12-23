@@ -23,7 +23,7 @@ impl Core {
         let Some(conv) = self.state.conversations.get(id) else {
             return;
         };
-        let (stopped, now) = (conv.stop.is_some(), self.now);
+        let (stopped, now) = (conv.stop.is_some(), self.listened);
         let Some(sid) = conv.session.clone() else {
             return;
         };
@@ -70,7 +70,7 @@ impl Core {
         runs: Option<String>,
         background: Vec<String>,
     ) {
-        let now = self.now;
+        let now = self.listened;
         let link = self.links.get_mut(sid);
         let halt = link.and_then(|l| l.halt.as_mut());
         let Some(halt) = halt.filter(|h| h.order == order) else {
@@ -159,7 +159,7 @@ impl Core {
     /// a turn that was given; its observed end is then the evidence. What it
     /// ran in the background ends with it, and the person is told that first.
     pub(crate) fn halts_due(&mut self) {
-        let (now, grace) = (self.now, self.config.interrupt_grace_ms);
+        let (now, grace) = (self.listened, self.config.interrupt_grace_ms);
         let asked: Vec<(ConversationId, SessionId)> = self
             .state
             .conversations
@@ -179,7 +179,7 @@ impl Core {
             if given {
                 halt.asked = now;
             }
-            if leaving || halt.asked.plus(grace) > now {
+            if leaving || now.0.saturating_sub(halt.asked.0) < grace {
                 continue;
             }
             let held = halt.held.clone();
