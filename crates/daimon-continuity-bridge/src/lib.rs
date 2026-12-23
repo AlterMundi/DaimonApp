@@ -610,7 +610,11 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
         .into_iter()
         .rfind(|s| !RELEASED.contains(&text(s.get("phase")).as_str()));
     for u in table_rows(m1, "incoming_updates") {
-        let payload = parsed(u.get("payload_json"));
+        let mut payload = parsed(u.get("payload_json"));
+        // The old engine keeps a forward's origin beside the update.
+        if let Some(origin) = u.get("forwarded_origin_json").filter(|o| o.is_string()) {
+            payload["forwarded_origin"] = parsed(Some(origin));
+        }
         let m = &payload["message"];
         let update = u.get("update_id").and_then(Value::as_i64).unwrap_or(0);
         // Only what the inventory counts: a person's message, not a command,

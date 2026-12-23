@@ -200,6 +200,9 @@ pub(crate) fn run(
             stops.retain(|s| *s != e.seq);
         }
         // After the items: a Stop among them never waits for it.
+        if drained {
+            media.left_behind(&items);
+        }
         media.sweep(&items);
         if drained && stops.is_empty() && !gate.is_open() {
             gate.open();
@@ -1342,7 +1345,10 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     // command or a typed stop. State changes only on it, applied as it is: an
     // update without it is an ordinary message, whatever its text or caption
     // says (switch-on requires a Gateway that records it; review r3).
-    let c = &u["x_control"];
+    // What a person forwards is quoted: it commands nothing, whatever it says.
+    let forwarded = u["forwarded_origin"].is_object();
+    let none = Value::Null;
+    let c = if forwarded { &none } else { &u["x_control"] };
     if let Some(name) = c["command"].as_str() {
         let name = name.to_lowercase();
         let args = c["args"].as_str().unwrap_or_default().trim();
@@ -1361,7 +1367,7 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     }
     // A control the old engine did not name: no state change. It journals the
     // members of an album as controls too (#1554).
-    if control && !album(u) {
+    if control && !album(u) && !forwarded {
         return unavailable("This control");
     }
     let from = m["from"]["id"].as_i64();

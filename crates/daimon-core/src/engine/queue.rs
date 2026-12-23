@@ -532,7 +532,8 @@ impl Core {
         let Author::Human { id } = &o.author else {
             return false;
         };
-        if o.tribe_member() {
+        // What they forward is somebody else's words.
+        if o.tribe_member() || o.forwarded().is_some() {
             return false;
         }
         self.config
@@ -610,6 +611,7 @@ impl Core {
             )),
             surface: matches!(o.author, Author::Human { .. }).then_some(o.surface),
             speaker: None,
+            forwarded: o.forwarded().map(str::to_owned),
             kind: o.kind.clone(),
             text: o.text.clone(),
             // One the surface kept for the session to open by its path, which
