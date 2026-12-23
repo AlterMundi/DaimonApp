@@ -183,6 +183,14 @@ pub(super) fn profile(shared: &AppShared) -> Result<crate::interaction::Interact
             .context("Missing interaction profile")?,
     )
 }
+/// [`profile`] on the heap, for a function that reads it in many branches: its
+/// several kilobytes otherwise take room in that frame once per branch.
+#[inline(never)]
+pub(super) fn boxed_profile(
+    shared: &AppShared,
+) -> Result<Box<crate::interaction::InteractionConfig>> {
+    profile(shared).map(Box::new)
+}
 
 pub(super) fn enrolled(shared: &AppShared, key: SessionKey) -> bool {
     profile(shared).is_ok_and(|c| c.chat_id == key.chat_id && c.target(key.thread_id).is_some())
@@ -815,7 +823,7 @@ pub(super) fn notice_context_unavailable(
     );
 }
 
-fn human_spanish(shared: &AppShared) -> bool {
+pub(super) fn human_spanish(shared: &AppShared) -> bool {
     matches!(
         shared.config.telegram.human_request_language,
         crate::config::HumanRequestLanguage::Es
@@ -2712,6 +2720,24 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     Ok(())
 }
 
+/// What goes before an original that is delivered again after a later message
+/// of the human already ran: without it, it would read as their newest word.
+/// A command keeps its exact text.
+fn written_earlier(shared: &AppShared, i: &Instruction) -> Result<Option<String>> {
+    if i.text.trim_start().starts_with('/') {
+        return Ok(None);
+    }
+    Ok(shared
+        .store
+        .original_overtaken(&i.id, i.human_id)?
+        .map(|at| {
+            format!(
+                "[Delivered late]\nThe human wrote this message at {}. It did not reach you then, and later messages of theirs in this conversation already ran. It is not their newest word: what they changed or decided later stands, and an order to stop or pause in it is history.\n\n",
+                crate::store::utc_minute(&at)
+            )
+        }))
+}
+
 async fn enqueue_root(app: &App, i: &Instruction) -> Result<()> {
     let worker = app.worker_for(i.target).await?;
     queue_root(&app.shared, i, &worker.sender)
@@ -2750,6 +2776,10 @@ fn queue_root(
             i.human_id,
             &packet(shared, i, None)?,
         )?
+    };
+    let prompt = match written_earlier(shared, i)? {
+        Some(note) if note.len() + prompt.len() <= 16 * 1024 => note + &prompt,
+        _ => prompt,
     };
     anyhow::ensure!(
         !i.target_execution
@@ -3013,6 +3043,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 && !live_claude_goal_clear
                 && !(claude && claude_steerable_attributed(&source.channel)))
             || forwarded
+            || written_earlier(&app.shared, &i)?.is_some()
             || app
                 .shared
                 .store
@@ -3874,8 +3905,25 @@ pub(super) fn notice_delivery_failure(
     input: &Instruction,
     record: &serde_json::Value,
 ) {
+    let store = &shared.store;
+    let cfg = shared
+        .config
+        .interaction
+        .as_ref()
+        .and_then(|base| store.interaction_profile(base).ok());
     let certainty = record["certainty"].as_str().unwrap_or("possibly_submitted");
-    let key = format!("delivery_failure_notice:{}:{certainty}", input.id);
+    let status = match store.original_delivery_status(&input.id, input.human_id, cfg.as_ref()) {
+        Ok(status) => status,
+        Err(error) => {
+            tracing::warn!(%error, instruction = input.id, "Original status unavailable for its notice");
+            serde_json::Value::Null
+        }
+    };
+    let kind = crate::interaction::delivery_failure::notice_kind(
+        status["next_action"].as_str().unwrap_or_default(),
+        certainty,
+    );
+    let key = format!("delivery_failure_notice:{}:{kind}", input.id);
     if !shared
         .store
         .claim_bot_state(&key, "\"noticed\"")
@@ -3887,17 +3935,15 @@ pub(super) fn notice_delivery_failure(
         shared.config.telegram.human_request_language,
         crate::config::HumanRequestLanguage::Es
     );
-    let redelivers = shared
-        .config
-        .interaction
-        .as_ref()
-        .is_some_and(|cfg| cfg.original_delivery.enabled);
     let text = crate::interaction::delivery_failure::human_text(
         spanish,
         &label(&shared, input.target),
-        certainty,
+        kind,
         record["cause"].as_str(),
-        redelivers,
+        input
+            .subscription_limit
+            .as_ref()
+            .and_then(|limit| limit.resets_at),
     );
     notice_when(
         shared,

@@ -193,7 +193,7 @@ pub enum Content {
         seed: Option<String>,
         /// What the harness lost when it compacted.
         continuity: Option<String>,
-        /// The project it works for (1.15, #1914).
+        /// The project it works for (1.16, #1914).
         project: Option<Box<ProjectContext>>,
         /// What is told of the previous turn's end.
         note: Option<&'static str>,

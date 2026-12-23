@@ -295,6 +295,8 @@ pub(super) async fn engine_flag_pass(app: &App) {
         deliver_obligation_events(app).await;
         // #1785: answers new-core conversations owe in the app.
         super::new_core::show_answers(app);
+        // #1922: the commands of the app no entry takes any more.
+        super::new_core::answer_closed_commands(app);
         Box::pin(routing::resend_through_doors(app)).await;
         release_stop_held_carries(app).await;
         // What this engine reserved and did not confirm (a crash between the
@@ -633,11 +635,40 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
     flag.admit(key, EntryPoint::Telegram, kind, &dedup, payload)
 }
 
-async fn run_journaled_update(app: &App, update: Update) {
+/// A topic born on the new engine has no session here, and DaimonApp and the
+/// Mini App show a conversation under its human's session (#1917). The first
+/// message of an allowed human makes the same inert anchor a request of that
+/// topic would (`new_engine_anchor`), bound to the sender: no turn, no
+/// message, no other state.
+fn anchor_handed_over(app: &App, update: &Update) -> anyhow::Result<()> {
+    let Some(message) = &update.message else {
+        return Ok(());
+    };
+    let Some(from) = message.from.as_ref().filter(|from| !from.is_bot) else {
+        return Ok(());
+    };
+    let key = SessionKey::new(message.chat.id, message.message_thread_id);
+    let shared = &app.shared;
+    if shared.store.get_session(key)?.is_some()
+        || !shared.store.get_user(from.id)?.is_some_and(|u| u.allowed)
+        || !shared.engine_flag.foreign(key)?
+    {
+        return Ok(());
+    }
+    shared
+        .store
+        .new_engine_anchor(key, from.id, &shared.session_defaults)
+}
+
+pub(super) async fn run_journaled_update(app: &App, update: Update) {
     let route = match engine_flag_route(app, &update) {
         Ok(route @ Route::Here(_)) => route,
         // In the ingress journal for the owning engine: not accepted here.
         Ok(Route::Journaled) => {
+            // Never holds the hand-over: the next message tries again.
+            if let Err(error) = anchor_handed_over(app, &update) {
+                tracing::error!("Could not create a handed-over topic's session: {error:#}");
+            }
             if let Err(error) = app.shared.store.mark_update_journaled(update.update_id) {
                 tracing::error!("Could not record a journaled Telegram update: {error:#}");
             }
@@ -1752,13 +1783,30 @@ async fn engine_flag_web_control(app: &App, item: &daimon_engine_flag::JournalEn
         "set_goal" | "goal" if !objective.trim().is_empty() => format!("/goal {objective}"),
         "pause_goal" | "pause" => "/goal pause".to_string(),
         "resume_goal" => "/goal resume".to_string(),
+        // It interrupted a turn of the other engine, which has none here.
+        "interrupt" => return true,
+        // Never confirmed in silence: the person is told where they asked.
         other => {
             tracing::error!(
                 seq = item.seq,
                 op = other,
-                "Journaled web control has no equivalent in this engine; refused (the human is told by the client's error)"
+                "Journaled web control has no equivalent in this engine; refused"
             );
-            return true;
+            let what = item.payload["command"].as_str().unwrap_or(other);
+            let told = super::new_core::answer_in_app(
+                app,
+                item,
+                format!(
+                    "{what} was not applied: the conversation went back to the old engine, which does not have it. Nothing was changed."
+                ),
+            );
+            if let Err(error) = &told {
+                tracing::warn!(
+                    seq = item.seq,
+                    "Refused web control not answered yet: {error:#}"
+                );
+            }
+            return told.is_ok();
         }
     };
     // The topic's human: the person whose command this is.

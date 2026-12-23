@@ -20,6 +20,7 @@ import time
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+from acceptance import gated  # noqa: E402
 from harness import GENERAL, OTHER, TOPIC, WAIT_SCALE, Entry, FakeBot, answers, check_j1_invariants  # noqa: E402
 from routes import ROUTES, entry_adapter  # noqa: E402
 
@@ -399,7 +400,7 @@ class Production:
         self.status = 'http://' + json.loads(ready.read_text())['status']
 
     def flag(self, *args):
-        subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), self.store, *args], check=True,
+        subprocess.run(gated([pathlib.Path(TARGET) / 'daimon-engine-flag', self.store, *args]), check=True,
                        capture_output=True, timeout=20)
 
     def say(self, text, **more):
@@ -460,19 +461,22 @@ class Production:
 
 
 def j2_killed(route):
-    e = Production(route)
+    e, resident = Production(route), None
     try:
         for what, how in (('In a tool', 'work_first=speak,tool_ms=6000'), ('Thinking', 'slow=6000')):
             lost = e.say(f'{what} [fixture:{how}]')
             e.wait('the turn at work', lambda: received(e, what) and (
                 'slow' in how or any(f'Understood: {what}' in m['text'] for m in e.bot.sent)))
             time.sleep(0.5)
+            # One worker for the turns of the session, not one each.
+            assert resident in (None, e.worker()), 'another worker for the next turn'
             following = e.kill_worker(unread=f'After: {what}' if what == 'Thinking' else None) or e.say(f'After: {what}')
             e.wait('the next message served', lambda: e.outcome(following) == 'settled')
             # It is settled in the core before it is sent.
             e.wait('its answer shown', lambda: any(f'After: {what}' in m['text'] for m in list(e.bot.sent)))
             assert (received(e, what), received(e, f'After: {what}')) == (2, 1), 'sent again'
             told = sum('cannot confirm' in m['text'] for m in e.bot.sent)
+            resident = e.worker()
             assert (e.outcome(lost), told) == ('uncertain', 1), (e.outcome(lost), told)
             with e.bot.lock:
                 assert not any('esolve' in m['text'] for m in e.bot.sent), e.bot.sent
@@ -642,7 +646,7 @@ def j16(route):
         if background:
             assert shown(e, TOPIC, 'Background report'), 'the late text is lost'
             e.restart()
-            e.bot.send(*TOPIC, 'Stop me [fixture:hold,background=1500]')
+            e.bot.send(*TOPIC, 'Stop me [fixture:hold,background=1500,wake=deaf]')
             e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']), timeout=20)
             time.sleep(0.5)
             e.bot.send(*TOPIC, '/stop')

@@ -8,12 +8,15 @@
 //! owner has claimed and applied them and they are older than the
 //! retention given.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
+use crate::acceptance::Accepted;
+use crate::commands::{COMMAND_WAIT_MS, take_in, waiting_in};
 use crate::handover::{Handover, Step, StopOutcome, WriterEvidence};
 use crate::journal::{Admission, EntryPoint, IngressKind, JournalEntry};
 use crate::{ConversationKey, Engine, FlagError, Owner};
@@ -23,7 +26,8 @@ use crate::{ConversationKey, Engine, FlagError, Owner};
 /// `obligation_log` (cross-check items 5 and 9). 3: `obligations.content`;
 /// later in 3, the `conversations` the new engine's entries name (#1778), a
 /// table of its own that no earlier reader touches; later still in 3, the
-/// `gateway_answers` an entry hands to the old Gateway (#1785), likewise.
+/// `gateway_answers` an entry hands to the old Gateway (#1785), likewise, and
+/// the `commands` of the app with who takes them (#1922).
 const SCHEMA_VERSION: &str = "3";
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
@@ -138,6 +142,113 @@ fn handover_by_id(conn: &Connection, id: &str) -> Result<Option<Handover>, FlagE
     Ok(handovers(conn, "id = ?1", &id)?.pop())
 }
 
+/// The acceptance a handover began under, as its history keeps it.
+fn acceptance_in(conn: &Connection, h: &Handover) -> Result<Value, FlagError> {
+    let events = conn
+        .prepare("SELECT event FROM history WHERE conversation = ?1 ORDER BY seq")?
+        .query_map(params![h.conversation.as_str()], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for e in &events {
+        let mut e: Value = serde_json::from_str(e)?;
+        if e["event"] == "begun" && e["handover"] == h.id.as_str() {
+            return Ok(e["acceptance"].take());
+        }
+    }
+    Ok(Value::Null)
+}
+
+/// Why this acceptance does not let its conversation go to the new core: it is
+/// over, its key is another spelling of a topic's, or a word of it let another
+/// loss go already. Asked by whoever changes
+/// the owner, in that same transaction.
+fn unfit(
+    conn: &Connection,
+    key: &ConversationKey,
+    accepted: &Value,
+    now: u64,
+) -> Result<Option<String>, FlagError> {
+    if let Some(why) = over(accepted, now) {
+        return Ok(Some(why));
+    }
+    spent(conn, key, accepted)
+}
+
+fn words(accepted: &Value) -> Option<&serde_json::Map<String, Value>> {
+    accepted["words"].as_object().filter(|w| !w.is_empty())
+}
+
+/// The word of this acceptance that already let go of another row, or of the
+/// same one of another conversation. Only a move that changed the owner uses a
+/// word, and its history says which: `assigned`, or the `begun` of a handover
+/// that `flipped`. A message is its chat's: other chats count from one too.
+fn spent(
+    conn: &Connection,
+    key: &ConversationKey,
+    accepted: &Value,
+) -> Result<Option<String>, FlagError> {
+    // One spelling per topic: another would be another conversation here, and
+    // a message is of the chat its key names.
+    match canonical_key(key.as_str()) {
+        Some(c) if c != key.as_str() => {
+            return Ok(Some(format!("{key} is not how its topic is written: {c}")));
+        }
+        None if words(accepted).is_some() => {
+            return Ok(Some(format!(
+                "{key} names no chat, so no message in it lets go of a row"
+            )));
+        }
+        _ => {}
+    }
+    let Some(words) = words(accepted) else {
+        return Ok(None);
+    };
+    let chat = |k: &str| explicit_key(k).map(|(chat, _)| chat);
+    let events = conn
+        .prepare("SELECT conversation, event FROM history ORDER BY seq")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut begun = BTreeMap::new();
+    for (moved, event) in events {
+        // One that cannot be read may be of this chat.
+        if chat(&moved).is_some_and(|c| Some(c) != chat(key.as_str())) {
+            continue;
+        }
+        let mut e: Value = serde_json::from_str(&event)?;
+        let id = e["handover"].as_str().unwrap_or_default().to_string();
+        let used = match e["event"].as_str() {
+            Some("begun") => {
+                begun.insert(id, e["acceptance"]["words"].take());
+                continue;
+            }
+            Some("flipped") => begun.remove(&id).unwrap_or(Value::Null),
+            Some("assigned") => e["acceptance"]["words"].take(),
+            _ => continue,
+        };
+        for (row, citation) in used.as_object().into_iter().flatten() {
+            if let Some((now_for, _)) = words.iter().find(|(r, c)| {
+                *c == citation
+                    && (*r != row || canonical_key(&moved).as_deref() != Some(key.as_str()))
+            }) {
+                return Ok(Some(format!(
+                    "{}, given as the word for {now_for}, already let go of {row} when {moved} moved: a word is for one conversation and one row, so ask for a message of its own",
+                    citation.as_str().unwrap_or_default()
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Why this acceptance does not speak for its conversation any more.
+fn over(accepted: &Value, now: u64) -> Option<String> {
+    match accepted["until"].as_u64() {
+        _ if accepted.is_null() => None,
+        Some(until) if now <= until => None,
+        Some(_) => Some("its acceptance report is over 24 hours old".into()),
+        None => Some("its acceptance report does not say until when it holds".into()),
+    }
+}
+
 fn put_handover(tx: &Transaction<'_>, h: &Handover) -> Result<(), FlagError> {
     tx.execute(
         "INSERT INTO handovers(id, conversation, from_engine, to_engine, expected_revision, step, position, bundle, writer, lease_until, started_at)
@@ -206,7 +317,7 @@ fn release_in(tx: &Transaction<'_>, h: &Handover, now: u64, reason: &str) -> Res
 
 /// Orphan recovery (§6.6): a handover whose lease ran out is aborted, or
 /// released if its conditional write already committed.
-fn expire_in(tx: &Transaction<'_>, now: u64) -> Result<(), FlagError> {
+pub(crate) fn expire_in(tx: &Transaction<'_>, now: u64) -> Result<(), FlagError> {
     for h in handovers(tx, "lease_until < ?1", &i(now))? {
         if h.step == Step::Flipped {
             release_in(tx, &h, now, "lease expired after the flip")?;
@@ -258,7 +369,7 @@ fn unapplied_in(
         "SELECT COUNT(*) FROM journal WHERE conversation = ?1 AND taken_by = ?2 AND applied = 0",
         params![key.as_str(), engine.as_str()],
         |r| r.get::<_, i64>(0),
-    )?))
+    )?) + waiting_in(conn, key, engine, true)?.len() as u64)
 }
 
 fn unclaimed_in(
@@ -271,13 +382,14 @@ fn unclaimed_in(
         "SELECT COUNT(*) FROM journal WHERE conversation = ?1 AND seq > ?2",
         params![key.as_str(), i(cursor)],
         |r| r.get::<_, i64>(0),
-    )?))
+    )?) + waiting_in(conn, key, engine, false)?.len() as u64)
 }
 
-const ENTRY_COLUMNS: &str = "json_object('seq', seq, 'conversation', conversation, 'entry', entry,
+pub(crate) const ENTRY_COLUMNS: &str =
+    "json_object('seq', seq, 'conversation', conversation, 'entry', entry,
     'kind', kind, 'dedup', dedup, 'payload', json(payload), 'at', at)";
 
-fn entries(
+pub(crate) fn entries(
     conn: &Connection,
     sql: &str,
     args: &[&dyn rusqlite::ToSql],
@@ -320,6 +432,7 @@ impl FlagStore {
         tx.execute_batch(crate::bot::BOT_BUDGET)?;
         tx.execute_batch(crate::gateway::GATEWAY_DELIVERIES)?;
         tx.execute_batch(crate::gateway::JOURNAL_OUTCOMES)?;
+        tx.execute_batch(crate::commands::COMMANDS)?;
         for (column, definition) in crate::gateway::GATEWAY_COLUMNS {
             let sql =
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('gateway_answers') WHERE name = ?1)";
@@ -485,6 +598,30 @@ impl FlagStore {
             .collect()
     }
 
+    /// Why a handover into the new core must not go on to its flip: it did
+    /// not begin under an acceptance report of this release (an earlier
+    /// `daimon-engine-flag` began it, say), the report is over, or another move
+    /// used a word of it. `None` when
+    /// it may, and for any other handover. Never asked of one whose owner has
+    /// changed: that one only goes on.
+    pub fn unaccepted(&self, id: &str, now: u64) -> Result<Option<String>, FlagError> {
+        let Some(h) = handover_by_id(&self.conn, id)? else {
+            return Ok(None);
+        };
+        if h.to != Engine::New || h.step == Step::Flipped {
+            return Ok(None);
+        }
+        let given = acceptance_in(&self.conn, &h)?;
+        let here = crate::acceptance::commit();
+        Ok(match given["commit"].as_str() {
+            Some(c) if c == here => unfit(&self.conn, &h.conversation, &given, now)?,
+            Some(c) => Some(format!(
+                "it began under an acceptance report of {c}, and this release is {here}"
+            )),
+            None => Some("it began without an acceptance report".into()),
+        })
+    }
+
     /// Names the owner of a conversation that was never moved and has
     /// nothing journaled (a conversation created on that engine). Refused
     /// with [`FlagError::Conflict`] otherwise: a conversation with history
@@ -497,7 +634,20 @@ impl FlagStore {
         engine: Engine,
         now: u64,
     ) -> Result<Owner, FlagError> {
+        self.assign_with(key, engine, || now, None)
+    }
+
+    /// [`Self::assign`] under an accepted report, which its history keeps and
+    /// which still has to hold once the store is this writer's (`clock`).
+    pub fn assign_with(
+        &mut self,
+        key: &ConversationKey,
+        engine: Engine,
+        clock: impl FnOnce() -> u64,
+        accepted: Option<&Accepted>,
+    ) -> Result<Owner, FlagError> {
         let tx = self.tx()?;
+        let now = clock();
         let existing = owner_in(&tx, key)?;
         let recorded: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM owners WHERE conversation = ?1)
@@ -512,6 +662,11 @@ impl FlagStore {
             }
             return Err(FlagError::Conflict(key.clone()));
         }
+        if engine == Engine::New
+            && let Some(why) = unfit(&tx, key, &serde_json::to_value(accepted)?, now)?
+        {
+            return Err(FlagError::Unaccepted(key.as_str().into(), why));
+        }
         tx.execute(
             "INSERT INTO owners(conversation, engine, revision, position, changed_at) VALUES(?1, ?2, 0, 0, ?3)",
             params![key.as_str(), engine.as_str(), i(now)],
@@ -520,7 +675,7 @@ impl FlagStore {
             &tx,
             key,
             now,
-            &json!({"event": "assigned", "owner": engine.as_str()}),
+            &json!({"event": "assigned", "owner": engine.as_str(), "acceptance": accepted}),
         )?;
         tx.commit()?;
         Ok(Owner {
@@ -824,7 +979,7 @@ impl FlagStore {
     ) -> Result<Vec<JournalEntry>, FlagError> {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
-        let found = entries(
+        let mut found = entries(
             &tx,
             &format!(
                 "SELECT {ENTRY_COLUMNS} FROM journal j
@@ -836,7 +991,26 @@ impl FlagStore {
             ),
             &[&engine.as_str(), &i64::try_from(limit).unwrap_or(i64::MAX), &only],
         )?;
+        // The conversation's commands of the app, in the same order: an entry
+        // that takes one has taken every earlier item.
+        let mut commands = std::collections::BTreeSet::new();
+        if let Some(key) = only.map(ConversationKey::new) {
+            if owner_in(&tx, &key)?.engine == engine && handover_of(&tx, &key)?.is_none() {
+                let since = now.saturating_sub(COMMAND_WAIT_MS);
+                let given = waiting_in(&tx, &key, engine, false)?;
+                for command in given.into_iter().filter(|c| c.at >= since) {
+                    commands.insert(command.seq);
+                    found.push(command);
+                }
+                found.sort_by_key(|e| e.seq);
+                found.truncate(limit);
+            }
+        }
         for e in &found {
+            if commands.contains(&e.seq) {
+                take_in(&tx, e.seq)?;
+                continue;
+            }
             set_cursor(&tx, &e.conversation, engine, e.seq)?;
             tx.execute(
                 "UPDATE journal SET taken_by = ?1 WHERE seq = ?2",
@@ -867,13 +1041,16 @@ impl FlagStore {
         engine: Engine,
         key: &ConversationKey,
     ) -> Result<Vec<JournalEntry>, FlagError> {
-        entries(
+        let mut found = entries(
             &self.conn,
             &format!(
                 "SELECT {ENTRY_COLUMNS} FROM journal WHERE taken_by = ?1 AND applied = 0 AND conversation = ?2 ORDER BY seq"
             ),
             &[&engine.as_str(), &key.as_str()],
-        )
+        )?;
+        found.extend(waiting_in(&self.conn, key, engine, true)?);
+        found.sort_by_key(|e| e.seq);
+        Ok(found)
     }
 
     /// Every item of one conversation that waits for this engine, read and
@@ -884,7 +1061,7 @@ impl FlagStore {
         engine: Engine,
         key: &ConversationKey,
     ) -> Result<Vec<JournalEntry>, FlagError> {
-        entries(
+        let mut found = entries(
             &self.conn,
             &format!(
                 "SELECT {ENTRY_COLUMNS} FROM journal j WHERE j.conversation = ?2 AND j.applied = 0
@@ -893,7 +1070,12 @@ impl FlagStore {
                  ORDER BY j.seq"
             ),
             &[&engine.as_str(), &key.as_str()],
-        )
+        )?;
+        for taken in [true, false] {
+            found.extend(waiting_in(&self.conn, key, engine, taken)?);
+        }
+        found.sort_by_key(|e| e.seq);
+        Ok(found)
     }
 
     /// The engine durably applied the item (its original is accepted, its
@@ -902,6 +1084,10 @@ impl FlagStore {
         let tx = self.tx()?;
         tx.execute(
             "UPDATE journal SET applied = 1 WHERE seq = ?1 AND taken_by = ?2",
+            params![i(seq), engine.as_str()],
+        )?;
+        tx.execute(
+            "UPDATE commands SET applied = 1 WHERE seq = ?1 AND taken_by = ?2",
             params![i(seq), engine.as_str()],
         )?;
         tx.commit()?;
@@ -967,7 +1153,9 @@ impl FlagStore {
     /// Deletes journal items older than `keep_ms` that their owner already
     /// claimed and applied, outside any handover. Returns how many. A
     /// claimed item not yet applied stays: its engine applies it again
-    /// after a crash or a failed pass (cross-check item 3).
+    /// after a crash or a failed pass (cross-check item 3). A finished
+    /// command loses only its payload: its id and how it ended stay, so the
+    /// same id sent again is never a new command.
     pub fn compact(&mut self, now: u64, keep_ms: u64) -> Result<u64, FlagError> {
         let tx = self.tx()?;
         let n = tx.execute(
@@ -975,6 +1163,9 @@ impl FlagStore {
                AND NOT EXISTS(SELECT 1 FROM handovers h WHERE h.conversation = journal.conversation)
                AND seq <= COALESCE((SELECT position FROM cursors c WHERE c.conversation = journal.conversation
                    AND c.engine = COALESCE((SELECT engine FROM owners o WHERE o.conversation = journal.conversation), 'old')), 0)",
+            params![i(now.saturating_sub(keep_ms))],
+        )? + tx.execute(
+            "UPDATE commands SET payload = 'null' WHERE at < ?1 AND applied = 1 AND payload <> 'null'",
             params![i(now.saturating_sub(keep_ms))],
         )?;
         tx.commit()?;
@@ -994,6 +1185,19 @@ impl FlagStore {
         now: u64,
         lease_ms: u64,
     ) -> Result<Handover, FlagError> {
+        self.begin_with(key, to, now, lease_ms, None)
+    }
+
+    /// [`Self::begin`] under an accepted report, which its history keeps:
+    /// the incoming entry moves nothing into the new core without it.
+    pub fn begin_with(
+        &mut self,
+        key: &ConversationKey,
+        to: Engine,
+        now: u64,
+        lease_ms: u64,
+        accepted: Option<&Accepted>,
+    ) -> Result<Handover, FlagError> {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let owner = owner_in(&tx, key)?;
@@ -1006,6 +1210,12 @@ impl FlagStore {
         // Crosscheck review: the owner settles an open stop before it lets go.
         if crate::intent::stop_open(&tx, key)? {
             return Err(FlagError::StopSettling(key.clone()));
+        }
+        // Before the conversation is held, not only at its flip.
+        if to == Engine::New
+            && let Some(why) = spent(&tx, key, &serde_json::to_value(accepted)?)?
+        {
+            return Err(FlagError::Unaccepted(key.as_str().into(), why));
         }
         let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
         let h = Handover {
@@ -1027,7 +1237,7 @@ impl FlagStore {
             key,
             now,
             &json!({"handover": h.id, "event": "begun", "from": h.from.as_str(), "to": to.as_str(),
-                    "revision": owner.revision}),
+                    "revision": owner.revision, "acceptance": accepted}),
         )?;
         tx.commit()?;
         Ok(h)
@@ -1154,9 +1364,11 @@ impl FlagStore {
     /// engine at the expected revision, the outgoing engine's journal
     /// position is still the recorded one, and the handover is still in
     /// progress (not aborted by a stop, not expired). The incoming engine
-    /// takes items from that position on.
-    pub fn flip(&mut self, id: &str, now: u64) -> Result<Owner, FlagError> {
+    /// takes items from that position on. `clock` is read once the store is
+    /// this writer's: waiting for another one takes time off a report.
+    pub fn flip(&mut self, id: &str, clock: impl FnOnce() -> u64) -> Result<Owner, FlagError> {
         let tx = self.tx()?;
+        let now = clock();
         expire_in(&tx, now)?;
         let mut h = handover_by_id(&tx, id)?.ok_or_else(|| FlagError::NoHandover(id.into()))?;
         if h.step != Step::Verified {
@@ -1168,6 +1380,13 @@ impl FlagStore {
             });
         }
         let key = h.conversation.clone();
+        // In the transaction that changes the owner: a report that ended, or
+        // a word another move used, since the last look moves nothing.
+        if h.to == Engine::New
+            && let Some(why) = unfit(&tx, &key, &acceptance_in(&tx, &h)?, now)?
+        {
+            return Err(FlagError::Unaccepted(id.into(), why));
+        }
         let position = cursor_in(&tx, &key, h.from)?;
         if h.position != Some(position) {
             return Err(FlagError::Conflict(key));

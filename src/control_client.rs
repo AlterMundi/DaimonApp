@@ -262,12 +262,27 @@ pub(crate) async fn request(
     request_with_timeout(path, request, 30).await
 }
 
+/// A busy Gateway did nothing with the request. The words "Connection reset"
+/// are for the callers of this program: an installed `daimon-deploy` of an
+/// earlier release asks again on them, and takes any other error for final.
+#[cfg(unix)]
+fn busy() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "Gateway control busy: nothing was done, ask again (Connection reset)",
+    )
+}
+
 #[cfg(unix)]
 async fn request_with_timeout(
     path: &std::path::Path,
-    request: serde_json::Value,
+    mut request: serde_json::Value,
     timeout: u64,
 ) -> Result<serde_json::Value> {
+    // An envelope takes no other field; there a busy Gateway resets.
+    if request.get("command").is_some() {
+        request["accepts"] = serde_json::json!(["busy"]);
+    }
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     tokio::time::timeout(std::time::Duration::from_secs(timeout), async {
         let mut stream = connect_owner(path).await?;
@@ -287,7 +302,11 @@ async fn request_with_timeout(
         if bytes.len() > 262144 {
             bail!("Control reply exceeds bound");
         }
-        Ok(serde_json::from_slice(&bytes)?)
+        let reply: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if reply["busy"] == true {
+            return Err(busy().into());
+        }
+        Ok(reply)
     })
     .await
     .context("Control acceptance unavailable; inspect the retained operation before retrying")?

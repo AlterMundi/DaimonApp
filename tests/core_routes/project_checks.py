@@ -42,7 +42,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
 import routes  # noqa: E402
 from harness import FakeBot, run  # noqa: E402
-from j_direct import Node, answers, asked, flag_cli, rows  # noqa: E402
+from j_direct import answers, asked, flag_cli, rows  # noqa: E402
 from j_files import BIN, CHAT, wait  # noqa: E402
 
 CRITERION = 'Judge the first way.'
@@ -90,6 +90,7 @@ class Project:
 
 def served_by(route, project, listed=True):
     """A production entry with a route's real adapter over its fixture."""
+    from j_direct import Node  # here, where the catalog's check reads which entry a case runs
     harness = {} if route == 'reference' else {
         'harness': route, 'adapter': routes.entry_adapter(BIN.resolve(), route)}
     return type('Served', (Node,), {
@@ -200,6 +201,11 @@ def changes(route):
             assert sum(asked_once in p for p in prompts(node)) == 1, prompts(node)
         last = [t for t in node.observe()['turns'] if t.get('project')][-1]
         assert last['project']['revision'] == head and last['project']['at_return']['state'] == 'current', last
+
+
+def changes_on_each():
+    for route in ('claude-agent-sdk', 'codex'):
+        changes(route)
 
 
 def unrelated():
@@ -315,8 +321,7 @@ def hostile():
 if __name__ == '__main__':
     run([("P1 a request brings its project's guide to Claude", lambda: asks('claude-agent-sdk', 'codex')),
          ("P2 a request brings its project's guide to Codex", lambda: asks('codex', 'claude-agent-sdk')),
-         ('P3 a guide that changes under a turn and over a restart',
-          lambda: [changes(r) for r in ('claude-agent-sdk', 'codex')]),
+         ('P3 a guide that changes under a turn and over a restart', changes_on_each),
          ('P4 what is not the guide changes nothing', unrelated),
          ('P5 a request about a project nobody lists is answered with the known ones', unknown),
          ('P6 a compaction in the middle of a request is told and the guide given again', compacted),

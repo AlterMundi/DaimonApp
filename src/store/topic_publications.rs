@@ -487,7 +487,8 @@ pub(super) fn claude_quota_notice_on(
     conn.execute(
         "INSERT OR IGNORE INTO topic_publications
          (local_turn,session_id,human_id,kind,source,body,phase,instance_id)
-         SELECT ?1,i.session_id,x.human_id,'claude_quota_notice',?3,?4,'ready',''
+         SELECT ?1,i.session_id,x.human_id,'claude_quota_notice',?3,
+           CASE WHEN i.phase='rejected' THEN ?5 ELSE ?4 END,'ready',''
          FROM interaction_instructions i
          JOIN interaction_sources x ON x.id=i.input_id
          JOIN sessions s ON s.id=i.session_id AND s.creator_user_id=x.human_id
@@ -502,7 +503,8 @@ pub(super) fn claude_quota_notice_on(
             local,
             instruction,
             format!("{window}:{reset}"),
-            limit.message()
+            limit.message(),
+            limit.refusal_message()
         ],
     )?;
     Ok(())

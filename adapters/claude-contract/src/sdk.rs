@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, SteerAnswer, Waited, bridge,
+    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, Waited,
+    bridge,
 };
 use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -48,6 +49,9 @@ struct Task {
     tool: Option<String>,
     /// How it is described (its description and kind): what the core is told.
     described: String,
+    /// A command, which works for nobody. Any other kind, a subagent first of
+    /// all, is work as a turn is; so is one that Claude does not name.
+    command: bool,
 }
 
 /// Claude Code's list of background tasks: each one's ids, and how it is
@@ -75,6 +79,7 @@ fn background_tasks(tasks: &Value) -> Vec<Task> {
                 id,
                 tool,
                 described,
+                command: t["task_type"] == "local_bash",
             }
         })
         .collect()
@@ -168,6 +173,17 @@ pub struct Sdk {
     held: Option<Value>,
     /// Claude is in a turn, ours or one its background work woke.
     working: bool,
+    /// What Claude last said of its session (`session_state_changed`): idle,
+    /// once a turn and all that follows it is over, or running, from the
+    /// moment work in the background wakes it, seconds before its first word.
+    /// None: it never said.
+    idles: Option<bool>,
+    /// A task of its ended, and it has not ended a turn or said that it is
+    /// idle since: a Claude that says no state may be about to open one.
+    woken: bool,
+    /// This process was given a message: from then on only its own word says
+    /// that it is idle.
+    given: bool,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Value>>,
 }
@@ -212,6 +228,7 @@ impl Sdk {
         self.background.clear();
         self.over.clear();
         self.working = false;
+        (self.idles, self.woken, self.given) = (None, false, false);
         self.held = None;
         let mut extra = vec![
             "-p".into(),
@@ -425,7 +442,11 @@ impl Sdk {
         self.native.clone_from(&native);
         (self.args, self.placement) = crate::common_args(kit, req, &native)?;
         self.standing.clone_from(&req.identity);
-        for (name, value) in crate::BILLED_ELSEWHERE {
+        // The second: Claude says when its session is idle (`runs`).
+        for (name, value) in crate::BILLED_ELSEWHERE
+            .into_iter()
+            .chain([("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1")])
+        {
             kit.args.env.retain(|(k, _)| k != name);
             kit.args.env.push((name.into(), value.into()));
         }
@@ -508,6 +529,8 @@ impl Sdk {
                     self.proc = None;
                 }
                 self.transcript = transcript;
+                // The slot alone: the account stays with the pool.
+                kit.report("seat.json", &json!({ "slot": pool.slot() }));
                 Ok(moved)
             }
             Err(refusal) => {
@@ -521,6 +544,29 @@ impl Sdk {
     /// and no turn of its own.
     fn idle(&self) -> bool {
         self.proc.is_none() || (self.background.is_empty() && !self.working)
+    }
+
+    /// What Claude runs, by its own word (contract 1.15): `idle` is never said
+    /// while a turn runs, nor once a task that ended opened one, nor while a
+    /// subagent works. A Claude that never said its state is not known to rest,
+    /// unless its process was given nothing and did nothing.
+    pub fn runs(&self) -> Runs {
+        if self.proc.is_none() {
+            return Runs::default();
+        }
+        let (commands, agents): (Vec<_>, Vec<_>) = self.background.iter().partition(|t| t.command);
+        let quiet = !self.given && !self.working && !self.woken && self.background.is_empty();
+        let works = match self.idles {
+            _ if !agents.is_empty() => Some("Claude has a subagent at work"),
+            Some(false) => Some("Claude is at work by itself"),
+            None if self.working || self.woken => Some("Claude is at work by itself"),
+            None if !quiet => Some("Claude does not say whether it is at work"),
+            _ => None,
+        };
+        Runs {
+            works: works.map(Into::into),
+            background: commands.iter().map(|t| t.described.clone()).collect(),
+        }
     }
 
     /// A frame about Claude's background tasks: a new list of them, or one
@@ -540,6 +586,7 @@ impl Sdk {
             out.push(Native::Background(self.tasks()));
             return out;
         }
+        self.woken = true;
         out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
         // It may have left the list just before.
         let id = v["task_id"].as_str().unwrap_or_default();
@@ -700,6 +747,9 @@ impl Sdk {
     /// that reads what a move cut ends; its identity.
     fn send_user(&mut self, text: &str, hold: bool) -> Result<String, String> {
         let id = crate::new_id();
+        // It is about to run: what it said of its session before is over.
+        self.idles = self.idles.map(|_| false);
+        self.given = true;
         let mut content = vec![json!({ "type": "text", "text": text })];
         content.extend(self.pictures.get(text).into_iter().flatten().cloned());
         let m = json!({ "type": "user", "uuid": id, "message": { "role": "user", "content": content },
@@ -833,6 +883,10 @@ impl Sdk {
                 let can = can.is_some_and(|c| c.iter().any(|x| x == "interrupt_cancel_queued_v1"));
                 self.cancels = can;
             }
+            "system" if v["subtype"] == "session_state_changed" => {
+                self.idles = Some(v["state"] == "idle");
+                self.woken &= v["state"] != "idle";
+            }
             // Claude compacted its context (auto or /compact): the core
             // gives the next prompt what the summary lost (#1802).
             "system" if v["subtype"] == "compact_boundary" => out.push(Native::Compacted),
@@ -919,6 +973,7 @@ impl Sdk {
             }
             "result" => {
                 self.working = false;
+                self.woken = false;
                 let ids: Vec<&str> = v["user_message_uuids"]
                     .as_array()
                     .into_iter()
@@ -1012,6 +1067,7 @@ impl Sdk {
             // Nothing more goes to this process: the next turn starts another.
             self.proc = None;
             out.push(Native::Ended(End::Interrupted));
+            out.extend(self.process_ended());
         }
         out
     }

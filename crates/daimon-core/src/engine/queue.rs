@@ -245,6 +245,7 @@ impl Core {
     pub(crate) fn pump(&mut self) {
         let ids: Vec<ConversationId> = self.state.conversations.keys().cloned().collect();
         for id in ids {
+            self.halt(&id);
             self.confirm_stop(&id);
             self.pump_conversation(&id);
         }
@@ -258,6 +259,7 @@ impl Core {
         let conv = self.state.conversations.get(id);
         self.live_turn_of(id).is_some()
             || self.checks_out(id)
+            || self.halting(id).is_some()
             || conv.and_then(|c| c.session.as_ref()).is_some_and(|sid| {
                 self.left.contains(sid)
                     || self.links.get(sid).is_some_and(|l| l.leaving().is_some())
@@ -266,7 +268,8 @@ impl Core {
     }
 
     /// What [`Core::may_run`] waits for, in words for a person.
-    pub(crate) fn waits_for(&self, id: &ConversationId) -> String {
+    #[must_use]
+    pub fn waits_for(&self, id: &ConversationId) -> String {
         let conv = self.state.conversations.get(id);
         let sid = conv.and_then(|c| c.session.as_ref());
         let harness = conv.and_then(|c| c.harness.as_ref());
@@ -286,13 +289,19 @@ impl Core {
             "the current turn was asked to stop and it has not ended".into()
         } else if self.checks_out(id) {
             "a check for its goal's wait is still running".into()
+        } else if let Some((_, halt)) = self.halting(id) {
+            let own = halt.runs.clone();
+            own.unwrap_or(format!(
+                "the {harness} worker has not said yet that no turn runs"
+            ))
         } else {
             "the last turn has not said whether it took a message".into()
         }
     }
 
     /// A requested stop is confirmed once nothing of the conversation can
-    /// still run. Only then is the human told it stopped.
+    /// still run. Only then is the human told it stopped. It holds only while
+    /// that does: with a new worker, or work seen, it is to be confirmed anew.
     fn confirm_stop(&mut self, id: &ConversationId) {
         let Some(mut conv) = self.state.conversations.get(id).cloned() else {
             return;
@@ -300,20 +309,34 @@ impl Core {
         let Some(stop) = conv.stop.as_mut() else {
             return;
         };
-        if stop.confirmed_at.is_some() || self.may_run(id) {
+        let rests = !self.may_run(id);
+        if stop.confirmed_at.is_some() == rests {
             return;
         }
-        stop.confirmed_at = Some(self.now);
+        let again = stop.said;
+        let resume = stop.resume.take_if(|_| rests);
+        stop.said |= !rests;
+        stop.confirmed_at = rests.then_some(self.now);
         self.put_conversation(conv);
         self.emit(EventKind::StopChanged {
             conversation: id.clone(),
             stopped: true,
         });
-        self.notice_home(
-            id,
-            Vec::new(),
-            "Stopped. Nothing more runs in this conversation until you resume it.".into(),
-        );
+        if !rests {
+            return; // Nothing the human does not know.
+        }
+        if !again || self.found.contains_key(id) {
+            let mut text = self.stopped_text(id);
+            if resume.is_some() {
+                text.push_str(" I resume it now, as you asked.");
+            }
+            self.notice_home(id, Vec::new(), text);
+        }
+        if let Some(by) = resume
+            && self.resume_as(self.now, id, by).is_ok()
+        {
+            self.halt(id); // let go of before it is given anything
+        }
     }
 
     /// This running turn declined a steer of it.
@@ -1015,7 +1038,8 @@ impl Core {
 
     /// The address a conversation's own notices and continuations go to: the
     /// surface of its latest human original, in admission order.
-    pub(crate) fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
+    #[must_use]
+    pub fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
         self.state
             .originals
             .values()

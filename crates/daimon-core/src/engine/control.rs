@@ -107,6 +107,12 @@ pub fn human_renew_reason(reason: &str) -> String {
     }
 }
 
+/// The keys of a mark: its own, and the one it is kept under when the store
+/// refuses that row ([`Core::owe_mark`]).
+pub(super) fn mark_keys(name: &str) -> [String; 2] {
+    [format!("mark:{name}"), format!("mark-owed:{name}")]
+}
+
 impl Core {
     /// Creates a conversation. It serves nothing until a harness is
     /// selected: there is no default harness (F9).
@@ -690,6 +696,8 @@ impl Core {
                     by: by.clone(),
                     at: core.now,
                     confirmed_at: None,
+                    said: false,
+                    resume: None,
                     paused_goal: None,
                 });
                 core.put_conversation(conv.clone());
@@ -697,6 +705,9 @@ impl Core {
                     conversation: conversation.clone(),
                     stopped: true,
                 });
+            } else if let Some(stop) = conv.stop.as_mut().filter(|s| s.resume.is_some()) {
+                stop.resume = None;
+                core.put_conversation(conv.clone());
             }
             let active = core
                 .state
@@ -724,13 +735,8 @@ impl Core {
                 core.release_held(&sid, "it was stopped before the guide was looked at");
             }
             // "Stopped" is said only once the stop is confirmed (pump).
-            let unconfirmed = core
-                .state
-                .conversations
-                .get(conversation)
-                .and_then(|c| c.stop.as_ref())
-                .is_some_and(|s| s.confirmed_at.is_none());
-            if unconfirmed && core.may_run(conversation) {
+            if core.may_run(conversation) {
+                core.say_stopped_again(conversation);
                 core.notice_home(
                     conversation,
                     Vec::new(),
@@ -743,8 +749,8 @@ impl Core {
 
     /// Refuses what would go on beside something that was stopped and may run.
     fn still_stopping(&self, conv: &Conversation) -> Result<(), CoreError> {
-        let unconfirmed = conv.stop.as_ref().is_some_and(|s| s.confirmed_at.is_none());
-        if unconfirmed && self.may_run(&conv.id) {
+        // Also one that was confirmed: what may run now came after that.
+        if conv.stop.is_some() && self.may_run(&conv.id) {
             let why = self.waits_for(&conv.id);
             return Err(CoreError::StillStopping(conv.id.clone(), why));
         }
@@ -788,6 +794,11 @@ impl Core {
             let mut conv = core.conversation(conversation)?;
             core.still_stopping(&conv)?;
             if let Some(stop) = conv.stop.take() {
+                core.found.remove(conversation);
+                let ended = conv.session.as_ref();
+                if ended.is_some_and(|sid| core.ended_by_stop.remove(sid)) {
+                    core.restart_worker(conversation);
+                }
                 conv.automatic = crate::model::Automatic::default();
                 core.put_conversation(conv);
                 core.emit(EventKind::StopChanged {
@@ -807,18 +818,29 @@ impl Core {
 
     /// For an entry that has no answer to give the human who asked: tells a
     /// resume by `by` that was refused ([`Core::resume_as`]) in the
-    /// conversation.
+    /// conversation. One that only a new worker holds up, with nothing seen at
+    /// work, is not refused but done once that one confirms. If work is seen
+    /// before that, it stands, and whoever asks again is told so.
     pub fn resume_or_tell(
         &mut self,
         now: Timestamp,
         conversation: &ConversationId,
         by: Author,
     ) -> Result<(), CoreError> {
+        let again = by.clone();
         self.run(now, |core| match core.resume_as(now, conversation, by) {
+            Err(CoreError::StillStopping(id, _)) if core.resumes_later(&id, &again) => Ok(()),
             Err(CoreError::StillStopping(id, why)) => {
-                let text =
-                    format!("Not resumed: {why}. I tell you when it has stopped; resume it then.");
+                let kept = core.resume_kept(&id);
+                let text = if kept {
+                    format!("Not resumed yet: {why}. You already asked: I resume it once it has stopped.")
+                } else {
+                    format!("Not resumed: {why}. I tell you when it has stopped; resume it then.")
+                };
                 if core.notice_home(&id, Vec::new(), text) {
+                    if !kept {
+                        core.say_stopped_again(&id);
+                    }
                     Ok(())
                 } else {
                     Err(CoreError::StillStopping(id, why))
@@ -2696,6 +2718,43 @@ impl Core {
     /// The state of `topic` that was told last, if any was.
     pub fn told_state(&self, topic: &str) -> Result<Option<String>, CoreError> {
         self.store.meta(&format!("told:{topic}"))
+    }
+
+    /// A record of the core's embedder under a name of its own, kept in this
+    /// store and changed by nothing else; an earlier release ignores and
+    /// keeps it.
+    pub fn mark(&self, name: &str) -> Result<Option<String>, CoreError> {
+        let [key, second] = mark_keys(name);
+        match self.store.meta(&key)? {
+            None => self.store.meta(&second),
+            found => Ok(found),
+        }
+    }
+
+    /// Writes it, in one commit; nothing is owed of it then.
+    pub fn set_mark(&mut self, now: Timestamp, name: &str, value: String) -> Result<(), CoreError> {
+        let [key, _] = mark_keys(name);
+        self.run(now, |core| {
+            core.meta_writes.push((key, value));
+            Ok(())
+        })?;
+        self.owed_marks.remove(name);
+        Ok(())
+    }
+
+    /// A first value that could not be written alone goes with the next
+    /// commit, in its transaction, so nothing this core does from here on is
+    /// kept without it. It never replaces one that is there. A store that
+    /// refuses the record alone gets it under a second key, and refusing
+    /// both fails no commit: it is owed to the next one.
+    pub fn owe_mark(&mut self, name: &str, value: String) {
+        self.owed_marks.insert(name.to_string(), value);
+    }
+
+    /// The number of the newest id this core gave: later ones are greater,
+    /// also after a restart, whatever the clock says.
+    pub fn sequence(&self) -> u64 {
+        self.state.counter
     }
 
     /// The owner's standing identity as it is now: a session takes it when

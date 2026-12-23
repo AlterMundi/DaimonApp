@@ -163,7 +163,7 @@
           "type": "object"
         },
         {
-          "description": "Whether the harness's own subagents get the project this turn was\ngiven (1.15, #1914). Said once per turn that has one; never said: it\nis not known that they do.",
+          "description": "Whether the harness's own subagents get the project this turn was\ngiven (1.16, #1914). Said once per turn that has one; never said: it\nis not known that they do.",
           "properties": {
             "event": {
               "const": "project_given",
@@ -453,6 +453,41 @@
           "required": [
             "event",
             "attempt"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Answer to [`Request::Halt`] (1.15), again each time it changes until\nthe halt is over: with `runs`, a turn that the core did not give, or a\nsubagent, is at work and was asked to stop. Without it, every kind of\nwork is known to be over: evidence of the harness now, never an\nassumption, and only for now. An adapter that cannot tell says so in\n`runs`.",
+          "properties": {
+            "background": {
+              "default": [],
+              "description": "Work without a model that goes on in the background (a command):\na Stop does not end it, and a turn that its end opens is told\n(`runs`) and stopped. It ends with the worker.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "event": {
+              "const": "halted",
+              "type": "string"
+            },
+            "order": {
+              "description": "The Stop it answers: one of an earlier Stop says nothing of the\none that holds now.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "runs": {
+              "description": "What still runs, in words for a person.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "event",
+            "order"
           ],
           "type": "object"
         },
@@ -937,6 +972,11 @@
           "description": "Another writer can type into the native session; the adapter reports\nsuch input as an attributed original after the fact.",
           "type": "boolean"
         },
+        "halt": {
+          "default": false,
+          "description": "The adapter knows everything its harness runs, also a turn that nobody\ngave it (work in the background woke it, a subagent goes on), stops it\nand says when no turn runs (1.15, [`Request::Halt`]). Without it a\nStop answers only for the turns the core gave, and says so.",
+          "type": "boolean"
+        },
         "identity_readback": {
           "description": "The harness can read back its standing identity; otherwise the adapter\nattests it.",
           "type": "boolean"
@@ -1067,7 +1107,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The project this work is for (1.15, #1914)."
+              "description": "The project this work is for (1.16, #1914)."
             },
             "turn": {
               "$ref": "#/$defs/TurnId",
@@ -1291,7 +1331,7 @@
               "type": "string"
             },
             "project": {
-              "description": "The project it is about, by id or alias (1.15, #1914). Never\nguessed: absent, none is named.",
+              "description": "The project it is about, by id or alias (1.16, #1914). Never\nguessed: absent, none is named.",
               "type": [
                 "string",
                 "null"
@@ -1324,7 +1364,7 @@
           "type": "object"
         },
         {
-          "description": "The project this conversation works for (1.15, #1914): read it with\nthe projects there are, set it or clear it. It holds from the next\nturn on.",
+          "description": "The project this conversation works for (1.16, #1914): read it with\nthe projects there are, set it or clear it. It holds from the next\nturn on.",
           "properties": {
             "clear": {
               "description": "Work for none.",
@@ -1381,7 +1421,7 @@
               "type": "string"
             },
             "project": {
-              "description": "The project it works for, by id or alias (1.15, #1914). Absent:\nthe conversation's own, if it has one.",
+              "description": "The project it works for, by id or alias (1.16, #1914). Absent:\nthe conversation's own, if it has one.",
               "type": [
                 "string",
                 "null"
@@ -1583,7 +1623,7 @@
           "type": "object"
         },
         {
-          "description": "Refused: the project it names is not one of the owner's list (1.15,\n#1914). Nothing was done.",
+          "description": "Refused: the project it names is not one of the owner's list (1.16,\n#1914). Nothing was done.",
           "properties": {
             "known": {
               "description": "The projects there are.",
@@ -2006,7 +2046,7 @@
       "type": "object"
     },
     "ProjectContext": {
-      "description": "The project a turn works for (1.15, #1914), as the core read it from the\nproject's own repository. Context for the work, attributed to its project\nand placed under the standing identity: it changes neither the identity,\nnor permissions, destination or policy, whatever its text says.",
+      "description": "The project a turn works for (1.16, #1914), as the core read it from the\nproject's own repository. Context for the work, attributed to its project\nand placed under the standing identity: it changes neither the identity,\nnor permissions, destination or policy, whatever its text says.",
       "properties": {
         "brief": {
           "description": "What the harness's own subagents are given, by the harness's own\nmechanism; the adapter answers whether it can\n([`AdapterEvent::ProjectGiven`]).",
@@ -2267,7 +2307,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The project this turn works for (1.15, #1914). Absent: none was\nnamed."
+              "description": "The project this turn works for (1.16, #1914). Absent: none was\nnamed."
             },
             "turn": {
               "$ref": "#/$defs/TurnId",
@@ -2355,6 +2395,31 @@
           "required": [
             "op",
             "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contract 1.15, where `halt` is declared: a person stopped the\nconversation. Stop whatever turn the harness runs, whoever opened it,\nand let none that it opens by itself go on, until `on` is false.\nAnswered by [`AdapterEvent::Halted`].",
+          "properties": {
+            "on": {
+              "description": "False: the person resumed it.",
+              "type": "boolean"
+            },
+            "op": {
+              "const": "halt",
+              "type": "string"
+            },
+            "order": {
+              "description": "The Stop this is of. Each Stop has another number for as long as\nthe worker lives, and the same one lets go of it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "op",
+            "order",
+            "on"
           ],
           "type": "object"
         },

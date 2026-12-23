@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
     Args, Backend, BackgroundTask, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc,
-    Server, SteerAnswer, Transport, bridge,
+    Runs, Server, SteerAnswer, Transport, bridge,
 };
 use daimon_core::contract::{
     BackgroundSupport, Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal,
@@ -37,6 +37,8 @@ use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
 const START: Duration = Duration::from_secs(30);
+/// How long Codex has to say what it runs, for each question.
+const LOOK: Duration = Duration::from_secs(3);
 /// How long a thread held by another Codex process is waited for.
 const WRITER_WAIT: Duration = Duration::from_secs(10);
 /// Codex's refusal to resume a thread another process holds.
@@ -98,6 +100,9 @@ struct Codex {
     skills: Value,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Picture>>,
+    /// The turns that run and were not given here, by their thread: a
+    /// subagent's, or a continuation that nobody granted.
+    others: BTreeMap<String, String>,
     /// The subagents' threads: how each is called, where it is kept and
     /// whether a turn of it runs. Codex reopens nothing when one ends, so the
     /// core tells the session of one that outlived the turn that started it.
@@ -422,6 +427,70 @@ impl Codex {
         }
     }
 
+    /// What Codex says it runs now, over every thread it has loaded (its
+    /// subagents too): a turn, and the commands that turns left in background
+    /// terminals, which do not show in a thread's status. Asked at this
+    /// moment, never remembered; what it does not answer counts as work. The
+    /// caller reads what Codex said meanwhile before it believes it.
+    fn at_work(&mut self, kit: &mut Kit) -> Runs {
+        let mut runs = Runs::default();
+        let Some(mut p) = self.proc.take() else {
+            return runs;
+        };
+        if let Err(unknown) = self.look(kit, &mut p, &mut runs) {
+            runs.works = Some(unknown);
+        }
+        self.proc = Some(p);
+        if runs.works.is_none() && !self.others.is_empty() {
+            runs.works = Some("Codex is in a turn that nobody here gave it".into());
+        }
+        runs
+    }
+
+    fn look(&self, kit: &mut Kit, p: &mut Proc, runs: &mut Runs) -> Result<(), String> {
+        let mut ask = |method: &str, params: Value| {
+            kit.rpc(p, method, &params, LOOK)
+                .map_err(|e| format!("Codex does not say what it runs ({method}: {e})"))
+        };
+        let mut threads = vec![json!(self.thread)];
+        let mut cursor = Value::Null;
+        loop {
+            let page = ask("thread/loaded/list", json!({ "cursor": cursor }))?;
+            let more = page["data"]
+                .as_array()
+                .ok_or("Codex does not list its threads")?;
+            threads.extend(more.iter().filter(|t| **t != self.thread).cloned());
+            cursor = page["nextCursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+        }
+        for thread in threads {
+            let terminals = ask(
+                "thread/backgroundTerminals/list",
+                json!({ "threadId": thread }),
+            )?;
+            let terminals = terminals["data"]
+                .as_array()
+                .ok_or("Codex does not list its background terminals")?;
+            let commands = terminals.iter().map(|t| t["command"].as_str());
+            runs.background
+                .extend(commands.map(|c| c.unwrap_or("a command").chars().take(80).collect()));
+            let read = ask("thread/read", json!({ "threadId": thread }))?;
+            if !matches!(
+                read["thread"]["status"]["type"].as_str(),
+                Some("idle" | "notLoaded" | "systemError")
+            ) {
+                runs.works = Some(if thread == self.thread {
+                    "Codex is in a turn it opened by itself".to_string()
+                } else {
+                    "a subagent of Codex is at work".to_string()
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a notification is of a thread other than the session's: the
     /// app-server tells its client of every thread it runs, a subagent's
     /// too, each notification naming its own `threadId`. One that names no
@@ -589,6 +658,15 @@ impl Codex {
             let s = self.subagents.entry(id.to_string()).or_default();
             (s.name, s.path) = (given("agentNickname").or(given("name")), given("path"));
             return vec![Native::Busy];
+        }
+        if let (Some(t), Some(id)) = (p["threadId"].as_str(), p["turn"]["id"].as_str()) {
+            let given = self.starting || self.turn.as_deref() == Some(id);
+            if method == "turn/started" && (self.another_thread(p) || !given) {
+                self.others.insert(t.into(), id.into());
+                out.push(Native::Own);
+            } else if method == "turn/completed" {
+                self.others.remove(t);
+            }
         }
         if self.another_thread(p) {
             // A subagent's thread (`spawn_agent`, `followup_task`): its
@@ -1035,6 +1113,7 @@ impl Backend for Codex {
             acceptance_receipt: true,
             work_receipt: true,
             controller_tools: true,
+            halt: true,
             attachments: vec!["image/*".into()],
             background: Some(BackgroundSupport { wakes: false }),
             ..Capabilities::default()
@@ -1151,6 +1230,22 @@ impl Backend for Codex {
                 &json!({ "threadId": self.thread, "turnId": turn }),
                 None,
             );
+        }
+    }
+
+    fn runs(&mut self, kit: &mut Kit) -> Runs {
+        let mut runs = self.at_work(kit);
+        if self.proc.is_some() && (self.turn.is_some() || self.starting) {
+            runs.works = Some("Codex is in a turn".into());
+        }
+        runs
+    }
+
+    fn halt(&mut self, kit: &mut Kit) {
+        self.interrupt(kit);
+        for (thread, turn) in self.others.clone() {
+            let turn = json!({ "threadId": thread, "turnId": turn });
+            let _ = self.send("turn/interrupt", &turn, None);
         }
     }
 
