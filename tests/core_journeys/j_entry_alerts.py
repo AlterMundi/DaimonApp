@@ -409,7 +409,7 @@ def failure_circuit():
             return len(x.observe()['turns'])
 
         def held():
-            return x.observe()['conversations'][0]['loop_paused']
+            return x.observe()['conversations'][0].get('failures_held')
         for n in (1, 2, 3):
             assert not held(), 'held too soon'
             round_(n, f'Round {n} [fixture:fail]')

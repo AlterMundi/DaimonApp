@@ -1964,6 +1964,14 @@ pub struct Automatic {
     pub turn: Option<TurnId>,
     /// The pause, until something new arrives.
     pub paused: Option<LoopPause>,
+    /// Automatic turns that failed in a row (#1833).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub failures: u32,
+    /// Held for them: what comes by itself waits until a person writes or
+    /// a turn completes. Apart from the pause: neither hides nor lifts the
+    /// other.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failing: Option<LoopPause>,
     /// What the last continuation that ran no tool said, reduced to its
     /// letters: one that says the same again made no progress.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1987,10 +1995,6 @@ pub struct LoopPause {
     /// ends also lifts the pause.
     #[serde(default)]
     pub stalled: bool,
-    /// Its turns failed in a row (#1833): whatever no person sent waits, and
-    /// a person's message, or a turn that completes, lifts the pause.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub failing: bool,
 }
 
 /// Verification state of an identity binding (F11).

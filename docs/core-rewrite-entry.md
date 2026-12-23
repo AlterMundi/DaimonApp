@@ -682,12 +682,19 @@ episodes are:
   incident is opened, written and offered first, and the next start that
   serves resolves it.
 - `loop_brake`: the loop brake paused the conversation or its active goal.
-  A pause for failed turns is not this: after three automatic turns in a row
-  that failed (their end is unknown, or the harness was unavailable; not the
-  quota, which waits for its reset), what no person sent waits in the queue,
-  with one notice in the topic. A person's message, or a turn that completes,
-  lets it go on. A turn that carried a person's message begins the streak
-  anew. Its incident is `topic_turns`.
+  The hold for failed turns (#1833) is another, and neither hides nor lifts
+  this one: after three automatic turns in a row that failed, however far
+  apart, what comes by itself waits in the queue (the goal, a module's rounds
+  and events, returns, requests of other entries), with one notice in the
+  topic. A turn failed if its end is unknown, if the harness was unavailable,
+  or if the core cut it because it showed no sign of work. A stop, a hold, the
+  quota (which waits for its reset), a busy harness and a turn cut at the limit
+  of a whole turn, which did work, are neither failures nor successes. A
+  person's message, a Resume, or a turn that completes lets it go on; a
+  person's message or Resume also begins the streak anew. In an entry, which
+  serves one conversation, nothing starts by itself while it is held, so in
+  practice a person lets it go on. Its incident is `topic_turns`, open as long
+  as the hold and until a turn completes.
 - `goal_recovery`: the active goal's own continuations (its revision, its
   session) keep failing for `goal_after_seconds` from the first failure
   observed. A new revision or session supersedes the chain.

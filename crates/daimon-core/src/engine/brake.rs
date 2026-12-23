@@ -7,18 +7,20 @@
 //! goal a human set. The pause has its reason stored and shown, and nothing
 //! queued is dropped.
 //!
-//! A conversation whose turns fail in a row is paused the same way (#1833),
-//! or each automatic turn would spend on the same failure. Then everything
-//! that no person sent waits, and a person's message or a completed turn
-//! lets it go on. The streak is read from the recorded turns. The
-//! quota is no such failure: its own wait ends with its reset.
+//! A conversation whose automatic turns fail in a row is held too (#1833),
+//! or each would spend on the same failure. Then what
+//! comes by itself waits (its goal, a module's rounds and events, returns, the
+//! requests of other entries), and a person's message or a completed turn lets it go on. The
+//! two holds are apart: neither hides the other, nor is lifted with it, save
+//! by a person, who lifts both. The quota is no such failure: its own wait
+//! ends with its reset.
 
 use super::Core;
 use crate::events::EventKind;
-use crate::ids::{ConversationId, OriginalId, Timestamp, TurnId};
+use crate::ids::{ConversationId, OriginalId, TurnId};
 use crate::model::{
-    Author, Automatic, Brake, Conversation, GoalStatus, LoopPause, Original, RefusalReason, Turn,
-    TurnKind, TurnResult, TurnState,
+    Author, Automatic, Brake, Conversation, GoalStatus, InterruptReason, LoopPause, Original,
+    RefusalReason, TimeOver, Turn, TurnKind, TurnResult,
 };
 
 /// The return of a consultation, in the consulting conversation's queue.
@@ -32,32 +34,28 @@ pub(crate) fn waits_on_brake(o: &Original) -> bool {
     is_return(o) || matches!(o.author, Author::Session { .. })
 }
 
-/// Why a conversation is paused.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Cause {
-    /// Its last turns did nothing.
-    Stalled,
-    /// It reached a backstop.
-    Spent,
-    /// Its last turns failed.
-    Failing,
-}
-
 /// Failed turns in a row that pause a conversation (the alerts client opens
 /// its incident at the same number).
-const FAILED_LIMIT: usize = 3;
+const FAILED_LIMIT: u32 = 3;
 
-/// Whether a turn with this result failed. None: neither a failure nor a
-/// success (a stop, a hold, the quota, a busy harness).
-fn failed(result: &TurnResult) -> Option<bool> {
+/// Whether a turn that ended so failed. None: neither a failure nor a success
+/// (a stop, a hold, the quota, a busy harness). One the core cut because it
+/// showed no sign of work failed; one cut at the limit of a whole turn worked.
+fn failed(turn: &Turn, result: &TurnResult) -> Option<bool> {
     match result {
         TurnResult::Completed { .. } => Some(false),
         TurnResult::RefusedBeforeWork {
             reason: RefusalReason::Quota | RefusalReason::Busy,
             ..
-        }
-        | TurnResult::Interrupted { .. } => None,
+        } => None,
         TurnResult::RefusedBeforeWork { .. } | TurnResult::Uncertain => Some(true),
+        TurnResult::Interrupted { .. } => {
+            let deadline = matches!(
+                turn.interrupt_requested,
+                Some((_, InterruptReason::Deadline))
+            );
+            (deadline && turn.clock.over == Some(TimeOver::Silence)).then_some(true)
+        }
     }
 }
 
@@ -74,71 +72,72 @@ impl Core {
             return;
         }
         let person = matches!(author, Author::Human { .. } | Author::ExternalWriter { .. });
-        if !person && self.failing(conversation) {
-            return;
-        }
-        self.set_automatic(conversation, Automatic::default());
-    }
-
-    /// Paused for its failed turns.
-    fn failing(&self, conversation: &ConversationId) -> bool {
-        (self.state.conversations.get(conversation))
-            .and_then(|c| c.automatic.paused.as_ref())
-            .is_some_and(|p| p.failing)
-    }
-
-    /// Whether the pause for failed turns keeps this original in the queue:
-    /// one that no person sent.
-    pub(crate) fn waits_on_failures(&self, o: &Original) -> bool {
-        !matches!(
-            o.author,
-            Author::Human { .. } | Author::ExternalWriter { .. }
-        ) && self.failing(&o.conversation)
-    }
-
-    /// A turn ended: the pause for failed turns begins with the last of a
-    /// streak and ends with a success. A turn that carried a person's message
-    /// begins the streak anew: they see how it ends, and may try again.
-    pub(crate) fn count_failure(&mut self, turn: &Turn, result: &TurnResult) {
-        match failed(result) {
-            Some(false) => {
-                if self.failing(&turn.conversation)
-                    && let Some(c) = self.state.conversations.get(&turn.conversation)
-                {
-                    let automatic = Automatic {
-                        paused: None,
-                        ..c.automatic.clone()
-                    };
-                    self.set_automatic(&turn.conversation, automatic);
-                }
-            }
-            Some(true) if self.failed_in_a_row(turn) >= FAILED_LIMIT => {
-                let reason = format!("{FAILED_LIMIT} automatic turns in a row failed");
-                self.pause_loop(&turn.conversation, &reason, Cause::Failing);
-            }
-            None | Some(true) => {}
-        }
-    }
-
-    /// The failed turns of this one's session, up to it, with no success and
-    /// no person's message among them.
-    fn failed_in_a_row(&self, turn: &Turn) -> usize {
-        let mut ended: Vec<(Timestamp, &Turn, bool)> = (self.state.turns.values())
-            .filter(|t| t.session == turn.session)
-            .filter_map(|t| match &t.state {
-                TurnState::Finished { result, at } => Some((*at, t, failed(result)?)),
-                _ => None,
-            })
-            .collect();
-        ended.sort_by(|a, b| (b.0, &b.1.id).cmp(&(a.0, &a.1.id)));
-        let person = |t: &Turn| {
-            (t.originals.iter())
-                .filter_map(|o| self.state.originals.get(o))
-                .any(|o| matches!(o.author, Author::Human { .. }))
+        let automatic = if person {
+            Automatic::default()
+        } else {
+            self.with_failures(conversation, Automatic::default())
         };
-        (ended.iter())
-            .take_while(|(_, t, failed)| *failed && !person(t))
-            .count()
+        self.set_automatic(conversation, automatic);
+    }
+
+    /// A count that starts again and keeps what the failed turns left.
+    fn with_failures(&self, conversation: &ConversationId, automatic: Automatic) -> Automatic {
+        let Some(c) = self.state.conversations.get(conversation) else {
+            return automatic;
+        };
+        Automatic {
+            failures: c.automatic.failures,
+            failing: c.automatic.failing.clone(),
+            ..automatic
+        }
+    }
+
+    /// Whether the hold for failed turns keeps this original in the queue:
+    /// what the loop brake keeps, and a module's rounds and events, which
+    /// that lets through. A question of a conversation of this same core is
+    /// served, as there.
+    pub(crate) fn waits_on_failures(&self, o: &Original) -> bool {
+        (waits_on_brake(o) || matches!(o.author, Author::Module { .. }))
+            && (self.state.conversations.get(&o.conversation))
+                .is_some_and(|c| c.automatic.failing.is_some())
+    }
+
+    /// A turn ended: the hold for failed turns begins with the last of a
+    /// streak and ends with a success. A turn that carried a person's message
+    /// begins the streak anew, however it ends: they see it, and may try
+    /// again.
+    pub(crate) fn count_failure(&mut self, turn: &Turn, result: &TurnResult) {
+        let person = (turn.originals.iter())
+            .filter_map(|o| self.state.originals.get(o))
+            .any(|o| matches!(o.author, Author::Human { .. }));
+        let Some(mut c) = self.state.conversations.get(&turn.conversation).cloned() else {
+            return;
+        };
+        let was = c.automatic.clone();
+        match failed(turn, result) {
+            Some(false) => {
+                c.automatic.failures = 0;
+                c.automatic.failing = None;
+            }
+            _ if person => c.automatic.failures = 0,
+            Some(true) => c.automatic.failures += 1,
+            None => {}
+        }
+        let begins = c.automatic.failures >= FAILED_LIMIT && c.automatic.failing.is_none();
+        let reason = format!("{FAILED_LIMIT} automatic turns in a row failed");
+        if begins {
+            c.automatic.failing = Some(LoopPause {
+                reason: reason.clone(),
+                at: self.now,
+                stalled: false,
+            });
+        }
+        if c.automatic != was {
+            self.put_conversation(c);
+        }
+        if begins {
+            self.tell_pause(&turn.conversation, &reason);
+        }
     }
 
     /// A consultation returned. A new answer is a new result, so
@@ -161,17 +160,16 @@ impl Core {
         let Some(conv) = self.state.conversations.get(conversation) else {
             return;
         };
-        if repeated || self.chain_spent(conv) || self.failing(conversation) {
+        if repeated || self.chain_spent(conv) {
             return;
         }
         let consult_rounds = conv.automatic.consult_rounds;
-        self.set_automatic(
-            conversation,
-            Automatic {
-                consult_rounds,
-                ..Automatic::default()
-            },
-        );
+        let automatic = Automatic {
+            consult_rounds,
+            ..Automatic::default()
+        };
+        let automatic = self.with_failures(conversation, automatic);
+        self.set_automatic(conversation, automatic);
     }
 
     /// Writes a count with no pause, and lifts the goal's brake with it.
@@ -369,7 +367,8 @@ impl Core {
 
     /// No further continuation until something new arrives.
     pub(crate) fn loop_braked(&self, conv: &Conversation) -> bool {
-        conv.automatic.paused.is_some()
+        conv.automatic.failing.is_some()
+            || conv.automatic.paused.is_some()
             || self.stalled(conv).is_some()
             || self.spent(conv).is_some()
     }
@@ -388,15 +387,15 @@ impl Core {
             return;
         };
         if let Some(reason) = self.stalled(conv) {
-            self.pause_loop(conversation, &reason, Cause::Stalled);
+            self.pause_loop(conversation, &reason, true);
         } else if let Some(reason) = self.spent(conv) {
-            self.pause_loop(conversation, &reason, Cause::Spent);
+            self.pause_loop(conversation, &reason, false);
         }
     }
 
     /// Records the pause and its reason, once, and shows it at the
     /// conversation's home. The goal keeps its status.
-    fn pause_loop(&mut self, conversation: &ConversationId, reason: &str, cause: Cause) {
+    fn pause_loop(&mut self, conversation: &ConversationId, reason: &str, stalled: bool) {
         let Some(mut c) = self.state.conversations.get(conversation).cloned() else {
             return;
         };
@@ -406,8 +405,7 @@ impl Core {
         c.automatic.paused = Some(LoopPause {
             reason: reason.to_string(),
             at: self.now,
-            stalled: cause == Cause::Stalled,
-            failing: cause == Cause::Failing,
+            stalled,
         });
         self.put_conversation(c);
         if let Some(mut g) = self.state.goals.get(conversation).cloned()
@@ -420,6 +418,11 @@ impl Core {
             });
             self.put_goal(g);
         }
+        self.tell_pause(conversation, reason);
+    }
+
+    /// Shows a pause at the conversation's home, and records it.
+    fn tell_pause(&mut self, conversation: &ConversationId, reason: &str) {
         self.emit(EventKind::ContinuationDecided {
             conversation: conversation.clone(),
             decision: format!("braked: {reason}"),

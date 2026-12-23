@@ -200,6 +200,13 @@ fn paused(s: &Sim) -> Option<String> {
         .map(|p| p.reason)
 }
 
+/// Held for its failed turns (#1833).
+fn failing(s: &Sim) -> Option<String> {
+    let mut all = s.obs().conversations.into_iter();
+    let view = all.find(|v| v.id == c("c1")).unwrap();
+    view.failures_held.map(|p| p.reason)
+}
+
 fn notices(s: &Sim) -> usize {
     s.obs()
         .deliveries
@@ -1542,11 +1549,11 @@ fn a_streak_of_failed_turns_holds_the_automatic_ones_until_a_person_writes() {
         s.routine("c1", round);
         fails(&mut s, &sid);
     }
-    assert_eq!(paused(&s), None);
+    assert_eq!(failing(&s), None);
     s.routine("c1", "three");
     fails(&mut s, &sid);
     assert_eq!(
-        paused(&s).as_deref(),
+        failing(&s).as_deref(),
         Some("3 automatic turns in a row failed")
     );
     // Neither another round, a module's evidence nor another conversation's
@@ -1566,7 +1573,7 @@ fn a_streak_of_failed_turns_holds_the_automatic_ones_until_a_person_writes() {
     assert_eq!(notices(&s), told + 1, "told once");
     // A person's message is served first, and nothing was lost.
     let message = s.say("c1", "try now");
-    assert_eq!(paused(&s), None);
+    assert_eq!(failing(&s), None);
     let mut served = Vec::new();
     while let Some((turn, inputs)) = s.take_prepare(&sid) {
         s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
@@ -1590,7 +1597,7 @@ fn a_person_a_success_and_the_quota_are_no_streak() {
         s.say("c1", "again");
         fails(&mut s, &sid);
     }
-    assert_eq!(paused(&s), None);
+    assert_eq!(failing(&s), None);
     for _ in 0..2 {
         s.routine("c1", "round");
         fails(&mut s, &sid);
@@ -1602,7 +1609,7 @@ fn a_person_a_success_and_the_quota_are_no_streak() {
         s.routine("c1", "round");
         fails(&mut s, &sid);
     }
-    assert_eq!(paused(&s), None);
+    assert_eq!(failing(&s), None);
     for _ in 0..3 {
         s.routine("c1", "round");
         let (turn, _) = s.start(&sid);
@@ -1612,5 +1619,113 @@ fn a_person_a_success_and_the_quota_are_no_streak() {
             TurnResult::interrupted(InterruptCause::QuotaAfterWork { observed_spend: 1 }),
         );
     }
-    assert_eq!(paused(&s), None);
+    assert_eq!(failing(&s), None);
+}
+
+fn rounds_fail(s: &mut Sim, sid: &SessionId, n: usize) {
+    for _ in 0..n {
+        s.routine("c1", "round");
+        fails(s, sid);
+    }
+}
+
+/// #1989 review: heartbeats go on while the loop brake holds a conversation,
+/// and their failures open the other hold, told too. Neither lifts the other.
+#[test]
+fn the_loop_brake_and_the_hold_for_failures_are_apart() {
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    continue_times(&mut s, &sid, LIMIT);
+    assert!(ask(&mut s, &sid).is_err());
+    assert!(paused(&s).is_some());
+    let told = notices(&s);
+    rounds_fail(&mut s, &sid, 3);
+    assert!(paused(&s).is_some() && failing(&s).is_some());
+    assert_eq!(notices(&s), told + 1, "the failures are told as well");
+    s.routine("c1", "round");
+    assert!(s.take_prepare(&sid).is_none(), "served while held");
+    // Another conversation's question is served, and its success ends the
+    // hold for failures alone, with no word of a person.
+    s.say_as(
+        "c1",
+        "how is it going?",
+        Surface::Internal,
+        InputKind::Text,
+        Author::Conversation { id: c("c2") },
+        Audience::Everyone,
+    );
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "well");
+    assert!(failing(&s).is_none(), "a success lifts it");
+    assert!(paused(&s).is_some(), "and not the loop brake");
+    assert!(
+        s.take_prepare(&sid).is_some(),
+        "the round that waited goes on"
+    );
+    s.exit(&sid);
+    s.boot(&sid);
+
+    // The other way: something new from outside lifts the loop brake alone.
+    s.say("c1", "both");
+    assert!(failing(&s).is_none() && paused(&s).is_none());
+}
+
+#[test]
+fn a_modules_evidence_lifts_the_loop_brake_and_not_the_hold_for_failures() {
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    continue_times(&mut s, &sid, LIMIT);
+    assert!(ask(&mut s, &sid).is_err());
+    rounds_fail(&mut s, &sid, 3);
+    s.say_as(
+        "c1",
+        "the build ended",
+        Surface::Internal,
+        InputKind::Text,
+        Author::Module { name: "ci".into() },
+        Audience::Everyone,
+    );
+    assert!(paused(&s).is_none() && failing(&s).is_some());
+    assert!(s.take_prepare(&sid).is_none());
+}
+
+/// A turn the core cut because it showed no sign of work failed. One of a
+/// person begins the streak anew however it ends, and so does their Resume.
+#[test]
+fn silent_turns_count_and_a_person_begins_anew() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    let stopped = |s: &mut Sim| {
+        let (turn, _) = s.start(&sid);
+        s.advance(config().turn_deadline_ms + 1_000);
+        s.outcome(
+            &sid,
+            &turn,
+            TurnResult::interrupted(InterruptCause::Requested),
+        );
+    };
+    rounds_fail(&mut s, &sid, 2);
+    // By the quota, which is no failure: the two before are forgotten.
+    s.say("c1", "again");
+    let (turn, _) = s.start(&sid);
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::interrupted(InterruptCause::QuotaAfterWork { observed_spend: 1 }),
+    );
+    for _ in 0..2 {
+        s.routine("c1", "round");
+        stopped(&mut s);
+    }
+    assert_eq!(failing(&s), None);
+    s.routine("c1", "round");
+    stopped(&mut s);
+    assert!(failing(&s).is_some());
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.core.resume(t, &c("c1"), human()).unwrap();
+    s.drain();
+    assert_eq!(failing(&s), None);
+    rounds_fail(&mut s, &sid, 2);
+    assert_eq!(failing(&s), None, "the old failures counted");
 }
