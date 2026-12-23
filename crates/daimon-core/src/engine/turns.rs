@@ -2040,7 +2040,8 @@ fn result_name(r: &TurnResult) -> &'static str {
 
 /// A time as the people of the tribe read it (Argentina, UTC-3, as the old
 /// engine's `limits.rs`): `15:40 on 2026-12-16 (UTC-3)`.
-fn people_time(t: Timestamp) -> String {
+#[must_use]
+pub fn people_time(t: Timestamp) -> String {
     let minutes = (t.0 / 60_000).saturating_sub(3 * 60);
     // The civil date of a day count (H. Hinnant's algorithm).
     let z = minutes / 1_440 + 719_468;

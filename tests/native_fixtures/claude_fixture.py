@@ -18,7 +18,7 @@ import time
 import uuid
 
 from codex_fixture import ask_server
-from directives import Mcp, Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, working
+from directives import Mcp, Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, usage, working
 
 CONT = 'Continue working on the goal: '
 # A command given without a description: Claude Code describes it by all of it.
@@ -204,6 +204,7 @@ class Harness:
             return self.interrupted()
         if d.get('compact'):
             self.compacted()
+        self.told_usage(d)
         marks = set()
         self.soak = lambda kind: soak_mark(self.state, d, kind, marks)
         self.soak('committed')
@@ -278,6 +279,9 @@ class Harness:
         pass
 
     def compacted(self):
+        pass
+
+    def told_usage(self, d):
         pass
 
     def tool(self, tool, started, message=None, refused=None):
@@ -638,6 +642,13 @@ class Sdk(Harness):
         # As Claude Code 2.1 writes it after an automatic compaction.
         self.emit({'type': 'system', 'subtype': 'compact_boundary', 'session_id': self.session,
                    'compact_metadata': {'trigger': 'auto', 'pre_tokens': 368000}})
+
+    def told_usage(self, d):
+        # One event for each window.
+        for minutes, used, resets in usage(d):
+            self.emit({'type': 'rate_limit_event', 'session_id': self.session, 'rate_limit_info': {
+                'status': 'allowed', 'rateLimitType': {300: 'five_hour', 10080: 'seven_day'}[minutes],
+                'utilization': used / 100, 'resetsAt': resets}})
 
     def state_changed(self, state):
         """As Claude Code 2.1.354 tells whoever asks for it: `running` from the
