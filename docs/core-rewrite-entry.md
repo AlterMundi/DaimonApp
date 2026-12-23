@@ -117,7 +117,10 @@ moves as history (interrupted) and never runs.
 What the import maps, and what proves it (SabioAstra on #1883). An original
 is answered only with a proof of its answer in the export; without the proof
 it is uncertain (visible, never replayed) or still open, never silently
-closed. An unknown state stops the move. An instruction accepted in the old
+closed. An original the old engine packed into a late packet stays kept
+unsent there for good: it has the outcome of its packet, by the recorded link
+between both (answered with the packet's answer; uncertain, refused or cut as
+the packet was), and is pending only while the packet is. An unknown state stops the move. An instruction accepted in the old
 store with no proof of its answer, which the new core then never offered or
 answered, goes back (R3) as it was: its row is left unchanged. The rows marked
 pending below make the held start refuse (above); the translation itself
