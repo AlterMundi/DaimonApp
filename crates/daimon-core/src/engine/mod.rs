@@ -406,6 +406,8 @@ pub(crate) struct Link {
 /// What a harness was asked by a Stop, and what it answered.
 #[derive(Debug, Clone)]
 pub(crate) struct Halt {
+    /// The Stop it was asked for: only its answers count.
+    pub order: u64,
     pub asked: Timestamp,
     /// The work of its own that still runs, as the adapter names it.
     pub runs: Option<String>,
@@ -425,12 +427,13 @@ impl Halt {
 }
 
 /// Work that was found after its conversation was told that it stopped.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Found {
-    /// As the adapter named it.
-    pub what: String,
-    /// The worker was ended for it.
-    pub ended: bool,
+    /// As the adapter named it; none where a new worker did not say what its
+    /// harness runs.
+    pub what: Option<String>,
+    /// The worker was ended for it, and what its background held.
+    pub ended: Option<Vec<String>>,
 }
 
 impl Link {
@@ -490,6 +493,9 @@ pub struct Core {
     /// Sessions whose worker a Stop ended: the resume starts another (not
     /// stored: a core that opens starts them all).
     pub(crate) ended_by_stop: BTreeSet<SessionId>,
+    /// The number of the last Stop an adapter was asked for (not stored: no
+    /// worker outlives the core that asked it).
+    pub(crate) halt_order: u64,
     /// Writer evidence taken by [`Core::end_writer`] for a handover in
     /// progress (not stored: a restart takes it again).
     pub(crate) handover_evidence: BTreeMap<ConversationId, handover::WriterYield>,
@@ -677,6 +683,7 @@ impl Core {
             left: BTreeSet::new(),
             found: BTreeMap::new(),
             ended_by_stop: BTreeSet::new(),
+            halt_order: 0,
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
             hook_window: BTreeMap::new(),
@@ -772,6 +779,8 @@ impl Core {
         let links = self.links.clone();
         let failures = self.failures.clone();
         let left = self.left.clone();
+        let found = self.found.clone();
+        let ended_by_stop = self.ended_by_stop.clone();
         let evidence = self.handover_evidence.clone();
         let requested = self.yield_requested.clone();
         let resume = self.resume.clone();
@@ -804,6 +813,8 @@ impl Core {
             self.links = links;
             self.failures = failures;
             self.left = left;
+            self.found = found;
+            self.ended_by_stop = ended_by_stop;
             self.handover_evidence = evidence;
             self.yield_requested = requested;
             self.resume = resume;

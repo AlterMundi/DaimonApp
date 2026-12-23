@@ -762,6 +762,9 @@ pub enum Request {
     /// and let none that it opens by itself go on, until `on` is false.
     /// Answered by [`AdapterEvent::Halted`].
     Halt {
+        /// The Stop this is of. Each Stop has another number for as long as
+        /// the worker lives, and the same one lets go of it.
+        order: u64,
         /// False: the person resumed it.
         on: bool,
     },
@@ -942,6 +945,9 @@ pub enum AdapterEvent {
     /// assumption, and only for now. An adapter that cannot tell says so in
     /// `runs`.
     Halted {
+        /// The Stop it answers: one of an earlier Stop says nothing of the
+        /// one that holds now.
+        order: u64,
         /// What still runs, in words for a person.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runs: Option<String>,

@@ -8,9 +8,13 @@
 
 use super::{Core, Found, Halt, Link};
 use crate::contract::Request;
-use crate::events::EventKind;
 use crate::ids::{ConversationId, SessionId};
-use crate::model::Turn;
+use crate::model::{StopRecord, Turn};
+
+/// Its human was told that it stopped, and nothing since.
+fn told_before(stop: &StopRecord) -> bool {
+    stop.said || stop.confirmed_at.is_some()
+}
 
 impl Core {
     /// Asks the harness of a stopped conversation to end every turn, and lets
@@ -33,14 +37,18 @@ impl Core {
         {
             return;
         }
+        // Let go of with the number it was asked with.
+        let order = link.halt.as_ref().map_or(self.halt_order + 1, |h| h.order);
+        self.halt_order = self.halt_order.max(order);
         link.halt = stopped.then_some(Halt {
+            order,
             asked: now,
             runs: None,
             over: false,
             background: Vec::new(),
             held: link.background.clone().unwrap_or_default(),
         });
-        self.send(&sid, Request::Halt { on: stopped });
+        self.send(&sid, Request::Halt { order, on: stopped });
     }
 
     /// The question of a Stop whose last answer, if there is one, is not that
@@ -58,13 +66,15 @@ impl Core {
     pub(crate) fn on_halted(
         &mut self,
         sid: &SessionId,
+        order: u64,
         runs: Option<String>,
         background: Vec<String>,
     ) {
         let now = self.now;
         let link = self.links.get_mut(sid);
-        let Some(halt) = link.and_then(|l| l.halt.as_mut()) else {
-            return; // It was resumed meanwhile.
+        let halt = link.and_then(|l| l.halt.as_mut());
+        let Some(halt) = halt.filter(|h| h.order == order) else {
+            return; // It was resumed meanwhile, and perhaps stopped again.
         };
         halt.hold(&background);
         halt.background = background;
@@ -84,29 +94,31 @@ impl Core {
         if std::mem::take(&mut halt.over) {
             halt.asked = now;
         }
-        let Some(mut conv) = id
+        let Some(conv) = id
             .as_ref()
             .and_then(|id| self.state.conversations.get(id))
             .filter(|c| c.session.as_ref() == Some(sid))
-            .cloned()
         else {
             return;
         };
         let id = conv.id.clone();
-        if let Some(stop) = conv.stop.as_mut().filter(|s| s.confirmed_at.is_some()) {
-            stop.confirmed_at = None;
-            if let Some(halt) = self.links.get_mut(sid).and_then(|l| l.halt.as_mut()) {
-                halt.asked = now;
-            }
-            self.found.insert(id.clone(), Found { what, ended: false });
-            self.put_conversation(conv);
-            self.emit(EventKind::StopChanged {
-                conversation: id,
-                stopped: true,
-            });
-        } else if first && !self.found.contains_key(&id) {
+        // The confirmation itself is withdrawn by the pump (`confirm_stop`).
+        if conv.stop.as_ref().is_some_and(told_before) {
+            let found = self.found.entry(id).or_default();
+            found.what.get_or_insert(what);
+        } else if first {
             let text = format!("Stopping: {what}. It has been asked to stop.");
             self.notice_home(&id, Vec::new(), text);
+        }
+    }
+
+    /// The human was just told again that it is stopping: "Stopped" follows.
+    pub(crate) fn say_stopped_again(&mut self, id: &ConversationId) {
+        if let Some(mut conv) = self.state.conversations.get(id).cloned()
+            && let Some(stop) = conv.stop.as_mut().filter(|s| told_before(s))
+        {
+            (stop.confirmed_at, stop.said) = (None, false);
+            self.put_conversation(conv);
         }
     }
 
@@ -149,11 +161,12 @@ impl Core {
             }
             let held = halt.held.clone();
             link.stays_ended = true;
-            if let Some(found) = self.found.get_mut(&id) {
-                found.ended = true;
-                if !held.is_empty() {
-                    self.background_gone(&id, &held);
-                }
+            let conv = self.state.conversations.get(&id);
+            if self.found.contains_key(&id)
+                || conv.is_some_and(|c| c.stop.as_ref().is_some_and(told_before))
+            {
+                // Told once it is seen to have ended (`stopped_text`).
+                self.found.entry(id.clone()).or_default().ended = Some(held);
             } else {
                 let why = self.waits_for(&id);
                 self.tell_worker_ends(&id, &format!("Not stopped yet: {why}"), &held);
@@ -176,14 +189,11 @@ impl Core {
     /// Tells, before "Stopped", that the worker is ended and what goes with it.
     pub(crate) fn tell_worker_ends(&mut self, id: &ConversationId, why: &str, held: &[String]) {
         let with = if held.is_empty() {
-            "Any command it left in the background ends with it.".into()
+            "any command it left in the background".into()
         } else {
-            format!(
-                "This runs in its background and ends too: {}.",
-                held.join("; ")
-            )
+            format!("what runs in its background: {}", held.join("; "))
         };
-        let text = format!("{why}. I end its worker. {with}");
+        let text = format!("{why}. I end its worker, and with it {with}.");
         self.notice_home(id, Vec::new(), text);
     }
 
@@ -207,10 +217,22 @@ impl Core {
     /// was confirmed before says only what was found since.
     pub(crate) fn stopped_text(&mut self, id: &ConversationId) -> String {
         if let Some(Found { what, ended }) = self.found.remove(id) {
-            let with = if ended { " with its worker" } else { "" };
-            return format!(
-                "After \"Stopped\", work was found here: {what}. It ended{with}. If it wrote something, you get it when you resume."
-            );
+            let with = match &ended {
+                None => String::new(),
+                Some(held) if held.is_empty() => " with its worker".into(),
+                Some(held) => format!(
+                    " with its worker, and so did what ran in its background: {}",
+                    held.join("; ")
+                ),
+            };
+            return match what {
+                Some(what) => format!(
+                    "After \"Stopped\", work was found here: {what}. It ended{with}. If it wrote something, you get it when you resume."
+                ),
+                None => format!(
+                    "After \"Stopped\", a new worker here did not say whether something runs. All it ran ended{with}."
+                ),
+            };
         }
         let conv = self.state.conversations.get(id);
         let sid = conv.and_then(|c| c.session.as_ref());

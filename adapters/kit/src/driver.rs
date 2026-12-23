@@ -1396,7 +1396,7 @@ impl<B: Backend> Driver<B> {
                     self.rest_due();
                 }
             }
-            Request::Halt { on } => self.halt = on.then(halt::Halt::default),
+            Request::Halt { order, on } => self.halt = on.then(|| halt::Halt::new(order)),
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
                 let now = self.b.goal_sync(&mut self.kit, &goal);

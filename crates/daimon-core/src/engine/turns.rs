@@ -254,7 +254,11 @@ impl Core {
             AdapterEvent::ExternalOriginal { id, label, text } => {
                 self.external_original(sid, id, label, text);
             }
-            AdapterEvent::Halted { runs, background } => self.on_halted(sid, runs, background),
+            AdapterEvent::Halted {
+                order,
+                runs,
+                background,
+            } => self.on_halted(sid, order, runs, background),
             AdapterEvent::Background {
                 tasks,
                 ids,

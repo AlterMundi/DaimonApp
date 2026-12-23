@@ -37,14 +37,35 @@ fn resume(s: &mut Sim) -> Result<(), CoreError> {
 }
 
 fn asked(s: &mut Sim, sid: &SessionId, on: bool) -> bool {
-    s.take_request(sid, |r| *r == Request::Halt { on })
-        .is_some()
+    order(s, sid, on).is_some()
 }
 
+/// The number of the Stop it is asked for, or let go of.
+fn order(s: &mut Sim, sid: &SessionId, on: bool) -> Option<u64> {
+    let of = |r: &Request| matches!(r, Request::Halt { on: o, .. } if *o == on);
+    match s.take_request(sid, of)? {
+        Request::Halt { order, .. } => Some(order),
+        _ => None,
+    }
+}
+
+/// The answer to the last Stop asked for, whether the test took it or not.
 fn halted(s: &mut Sim, sid: &SessionId, runs: Option<&str>, background: &[&str]) {
+    let order = s.halts.get(sid).copied().unwrap_or_default();
+    answers(s, sid, order, runs, background);
+}
+
+fn answers(s: &mut Sim, sid: &SessionId, order: u64, runs: Option<&str>, background: &[&str]) {
     let runs = runs.map(Into::into);
     let background = background.iter().map(ToString::to_string).collect();
-    s.event(sid, AdapterEvent::Halted { runs, background });
+    s.event(
+        sid,
+        AdapterEvent::Halted {
+            order,
+            runs,
+            background,
+        },
+    );
 }
 
 /// What the person was told of the Stop.
@@ -110,7 +131,10 @@ fn no_answer_is_not_stopped() {
         assert!(heard.iter().all(|t| !t.starts_with("Stopped")), "{heard:?}");
         assert!(heard.last().unwrap().starts_with("Not stopped yet"));
         assert!(resume(&mut s).is_err());
-        assert_eq!(heard.last().unwrap().contains("ends too: make"), says);
+        assert_eq!(
+            heard.last().unwrap().contains("in its background: make"),
+            says
+        );
         s.started.clear();
         s.exit(&sid);
         s.advance(60_000);
@@ -156,15 +180,121 @@ fn what_is_seen_after_stopped_is_ended_the_same_way() {
     s.exit(&sid);
     let heard = told(&s);
     assert!(
-        heard.len() == 5 && heard[4].contains("ended with its worker"),
+        heard.len() == 5
+            && heard[4]
+                .contains("ended with its worker, and so did what ran in its background: make."),
         "{heard:?}"
     );
-    let all = s.obs().deliveries;
-    let gone = all
-        .iter()
-        .filter(|d| d.text.ends_with("has ended too: make."));
-    assert_eq!(gone.count(), 1);
     resume(&mut s).unwrap();
+}
+
+/// An answer to a Stop that was resumed says nothing of the next one.
+#[test]
+fn an_answer_to_an_earlier_stop_does_not_confirm_the_next() {
+    let (mut s, sid) = idle(halts());
+    stop(&mut s);
+    let first = order(&mut s, &sid, true).unwrap();
+    answers(&mut s, &sid, first, None, &[]);
+    answers(&mut s, &sid, first, Some("a quick wake"), &[]);
+    answers(&mut s, &sid, first, None, &[]);
+    resume(&mut s).unwrap();
+    assert_eq!(order(&mut s, &sid, false), Some(first));
+    stop(&mut s);
+    let second = order(&mut s, &sid, true).unwrap();
+    assert_ne!(first, second);
+    let before = told(&s).len();
+    answers(&mut s, &sid, first, None, &[]);
+    answers(&mut s, &sid, first, Some("a quick wake"), &[]);
+    assert_eq!(told(&s).len(), before);
+    assert!(resume(&mut s).is_err(), "the second has no answer");
+    answers(&mut s, &sid, second, None, &[]);
+    assert!(told(&s).last().unwrap().starts_with("Stopped"));
+    resume(&mut s).unwrap();
+}
+
+/// A resume whose write fails changes nothing: the next one starts the worker
+/// that the Stop ended. So does a Stop's own step.
+#[test]
+fn a_failed_write_keeps_what_a_stop_holds() {
+    let (mut s, sid) = idle(halts());
+    stop(&mut s);
+    s.advance(config().interrupt_grace_ms + 1);
+    s.exit(&sid);
+    s.say("c1", "Go on");
+    s.started.clear();
+    s.core.inject_commit_failures(1);
+    assert!(resume(&mut s).is_err());
+    assert!(s.started.is_empty());
+    resume(&mut s).unwrap();
+    assert!(s.started.iter().any(|(id, _)| *id == sid), "it starts");
+    s.boot(&sid);
+    s.serve(&sid, "done");
+    // What was found is still told once the write that says so succeeds.
+    stop(&mut s);
+    halted(&mut s, &sid, None, &[]);
+    halted(&mut s, &sid, Some("a late wake"), &[]);
+    let order = s.halts[&sid];
+    let rest = AdapterEvent::Halted {
+        order,
+        runs: None,
+        background: Vec::new(),
+    };
+    s.core.inject_commit_failures(1);
+    let t = s.t();
+    assert!(s.core.on_adapter(t, &sid, rest.clone()).is_err());
+    let before = told(&s).len();
+    s.event(&sid, rest);
+    let heard = told(&s);
+    assert!(heard.len() == before + 1 && heard[before].contains("a late wake"));
+}
+
+/// The worker of a stopped conversation dies by itself: the next one is asked
+/// too, and until it answers, or is seen to have ended, nothing is resumed.
+#[test]
+fn a_new_worker_has_to_confirm_the_stop_too() {
+    for says in [true, false] {
+        let (mut s, sid) = idle(halts());
+        stop(&mut s);
+        halted(&mut s, &sid, None, &["make"]);
+        s.exit(&sid);
+        s.boot(&sid);
+        assert!(resume(&mut s).is_err(), "nobody knows what it runs");
+        if says {
+            halted(&mut s, &sid, None, &[]);
+            assert_eq!(told(&s).len(), 1, "nothing new: {:?}", told(&s));
+        } else {
+            s.advance(config().interrupt_grace_ms + 1);
+            assert_eq!(s.ended, std::slice::from_ref(&sid));
+            s.advance(60_000);
+            assert!(resume(&mut s).is_err(), "its end was not seen");
+            let heard = told(&s);
+            assert!(
+                !heard
+                    .iter()
+                    .any(|t| t.contains("It ended") || t.starts_with("After")),
+                "{heard:?}"
+            );
+            s.exit(&sid);
+            assert!(told(&s).last().unwrap().contains("ended with its worker"));
+        }
+        resume(&mut s).unwrap();
+    }
+}
+
+/// Whoever asked for the resume that was refused is told when it can be.
+#[test]
+fn a_refused_resume_is_told_when_it_stopped() {
+    let (mut s, sid) = idle(halts());
+    stop(&mut s);
+    halted(&mut s, &sid, None, &[]);
+    s.exit(&sid);
+    s.boot(&sid);
+    let t = s.t();
+    s.core.resume_or_tell(t, &c("c1"), human()).unwrap();
+    s.drain();
+    halted(&mut s, &sid, None, &[]);
+    let stopped = told(&s).iter().filter(|t| t.starts_with("Stopped")).count();
+    assert_eq!(stopped, 2);
 }
 
 #[test]
