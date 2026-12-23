@@ -68,6 +68,8 @@ class JourneyClose(unittest.TestCase):
             j.record_web_input('input submit ' + json.dumps({**body, 'id': 'b', 'binding': '8' * 64, 'target': 'claude'}),
                                {'id': 'b'})
             j.record_web_input('input submit ' + json.dumps({**body, 'id': 'c'}), None)  # refused: not accepted
+            j.record_web_input('input submit ' + json.dumps({**body, 'id': 'd'}),
+                               {'id': 'd', 'phase': 'journaled'})  # the other engine's
             self.assertEqual(j.web_originals, [(100, 1, 'a'), (100, 8, 'b')])
         finally:
             j.started = False

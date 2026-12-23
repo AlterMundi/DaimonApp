@@ -1068,6 +1068,29 @@ fn a_long_word_of_a_blocked_commission_keeps_its_provenance() {
     assert!(shown.contains("NOT CURRENT"), "{shown}");
 }
 
+/// Review of #1924: whoever asked says themselves that it is blocked, outside
+/// any turn that serves it. Those words have no turn, so no revision.
+#[test]
+fn a_blocked_word_of_whoever_asked_is_unverified() {
+    let (mut s, _) = sim();
+    let (one, two) = two(&mut s);
+    ask(&mut s, &one, ConsultScope::Conversation, Some("alpha"));
+    let (turn, _, _) = start(&mut s, &two);
+    let blocked = ControllerOp::Report {
+        commission: s.obs().consultations[0].id.0.clone(),
+        state: ReportState::Blocked,
+        text: "the bench gave 42".into(),
+    };
+    call(&mut s, &one, None, blocked);
+    let shown = posts(&s, DeliveryKind::Notice).join("\n");
+    assert!(shown.contains("the bench gave 42"), "{shown}");
+    let says =
+        "[Project alpha: UNVERIFIED: it was reported apart from the turn that worked on it.]";
+    assert_eq!(shown.matches(says).count(), 1, "{shown}");
+    assert!(!shown.contains("revision"), "{shown}");
+    s.complete(&two, &turn, "done");
+}
+
 /// The owner's files, as each test leaves them.
 #[derive(Debug, Default)]
 struct Files(Mutex<Vec<DirectionFile>>);

@@ -130,7 +130,8 @@ impl Core {
     }
 
     /// Whether a resume waits for the Stop to be confirmed ([`Self::resumes_later`]).
-    pub(crate) fn resume_kept(&self, id: &ConversationId) -> bool {
+    #[must_use]
+    pub fn resume_kept(&self, id: &ConversationId) -> bool {
         let stop = (self.state.conversations.get(id)).and_then(|c| c.stop.as_ref());
         stop.is_some_and(|s| s.resume.is_some())
     }
@@ -257,6 +258,12 @@ impl Core {
                 ),
             };
         }
+        self.stopped_words(id)
+    }
+
+    /// What is known of a conversation that stopped, in words for a person.
+    #[must_use]
+    pub fn stopped_words(&self, id: &ConversationId) -> String {
         let conv = self.state.conversations.get(id);
         let sid = conv.and_then(|c| c.session.as_ref());
         let link = sid.and_then(|s| self.links.get(s)).filter(|l| l.opened);

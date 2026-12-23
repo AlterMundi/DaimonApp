@@ -230,17 +230,37 @@ impl Core {
         }
     }
 
-    /// Queues the core's own words to an address, about no turn. `conversation`: the one it is
-    /// about, so that a handover waits for it (it may cover no original).
+    /// Queues the core's own words to an address, about no turn.
+    /// `conversation`: the one it is about, so that a handover waits for it (it may cover no original).
     /// About given originals, it is for their audience (one per turn), so a
     /// private one stays private. An item between conversations has no human
-    /// audience of its own.
+    /// audience of its own. One longer than a message of its surface holds is
+    /// written as ordered parts, as a turn's text is: it is always deliverable.
+    #[allow(clippy::needless_pass_by_value)] // each caller hands over what it made for it
     pub(crate) fn notice(
         &mut self,
         conversation: Option<&ConversationId>,
         address: ReturnAddress,
         covers: Vec<OriginalId>,
         text: String,
+    ) {
+        let texts = match address.surface.text_limit() {
+            Some(limit) => crate::segment::segments(&text, limit),
+            None => vec![text],
+        };
+        let parts = u32::try_from(texts.len()).unwrap_or(u32::MAX);
+        for (part, text) in (0..).zip(texts) {
+            self.notice_part(conversation, &address, &covers, text, (part, parts));
+        }
+    }
+
+    fn notice_part(
+        &mut self,
+        conversation: Option<&ConversationId>,
+        address: &ReturnAddress,
+        covers: &[OriginalId],
+        text: String,
+        (part, parts): (u32, u32),
     ) {
         let id = crate::ids::DeliveryId::new(self.next_id("d"));
         let internal = address.surface == Surface::Internal;
@@ -254,11 +274,11 @@ impl Core {
             id: id.clone(),
             conversation: conversation.cloned(),
             turn: None,
-            covers,
-            destination: address,
+            covers: covers.to_vec(),
+            destination: address.clone(),
             audience,
-            part: 0,
-            parts: 1,
+            part,
+            parts,
             kind: DeliveryKind::Notice,
             text,
             file: None,

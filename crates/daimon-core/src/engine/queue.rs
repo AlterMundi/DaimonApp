@@ -268,7 +268,8 @@ impl Core {
     }
 
     /// What [`Core::may_run`] waits for, in words for a person.
-    pub(crate) fn waits_for(&self, id: &ConversationId) -> String {
+    #[must_use]
+    pub fn waits_for(&self, id: &ConversationId) -> String {
         let conv = self.state.conversations.get(id);
         let sid = conv.and_then(|c| c.session.as_ref());
         let harness = conv.and_then(|c| c.harness.as_ref());
@@ -1034,7 +1035,8 @@ impl Core {
 
     /// The address a conversation's own notices and continuations go to: the
     /// surface of its latest human original, in admission order.
-    pub(crate) fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
+    #[must_use]
+    pub fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
         self.state
             .originals
             .values()

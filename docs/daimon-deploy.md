@@ -105,7 +105,10 @@ A Gateway deploy runs these steps in order:
    TeleDaimon adapter identity, the coordination graph, Alerts, resident worker
    adoption, Codex turn continuity, a fresh Activity readback and unchanged
    protected PIDs. If verification fails, the selector restores the exact previous
-   drop-in and the predecessor (exit 70). Its receipt is
+   drop-in and the predecessor (exit 70). The failed candidate has 15 s to end
+   after SIGTERM; then its main process, and nothing else, is killed. Resident
+   workers run in their own units and stay. A normal roll keeps the unit's own
+   stop time (`TimeoutStopSec`). Its receipt is
    `<release>/rolling-selection-receipt.json`. The tool then checks that
    `/proc/<pid>/exe` is the release binary.
 7. **Recover** cut work (`cut_recovery.py recover`). An instruction known to be
@@ -156,6 +159,12 @@ A Gateway deploy runs these steps in order:
 
 `daimon-deploy gateway rollback --launch` selects `previous` through the same
 selector, watches it and swaps the links.
+
+It also works when the serving Gateway hangs. If that Gateway answers nothing for
+30 s (silence, or only `busy`), no fence is asked of it, and it has the same 15 s
+to end before its main process is killed (`predecessor_silent` and
+`predecessor_killed` in the receipt). A running portable turn without a resident
+binding still refuses the rollback.
 
 TeleDaimon (`daimon-deploy teledaimon deploy [--tag T]`, default: the current
 Gateway release) writes one owned drop-in that sorts last, compare-and-swap. It

@@ -62,6 +62,14 @@ changed, and nothing in it said so (#1914, part of #1784).
 
 ## Consequences
 
+- In a rare case the notice that a guide changed can be missing (accepted,
+  2026-12-23). Deliveries are made in one place and work cannot leave there
+  without its provenance, but the code that hands a text over says whether it
+  is work or the core's own words. Review found authored text passed as the
+  core's words, and a cut that dropped the warning; both are fixed. A place
+  like them that nobody has found would give the work whole, without its line.
+  The turn's record (`GET /v1/observe`, its `project`) still has the revision
+  it used and how the guide stood.
 - A turn about a project starts after a look at its origin (seconds, bounded).
   An origin that is away delays a turn by its bound once a minute, not more.
 - Harnesses whose subagents cannot be reached (all but Claude and Codex today)

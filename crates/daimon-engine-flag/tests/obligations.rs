@@ -59,7 +59,7 @@ fn move_requester(s: &mut FlagStore, now: u64) -> Result<(), FlagError> {
     s.positioned(&h.id, now)?;
     s.imported(&h.id, now)?;
     s.verified(&h.id, true, now)?;
-    s.flip(&h.id, now)?;
+    s.flip(&h.id, || now)?;
     s.release(&h.id, now)?;
     Ok(())
 }
