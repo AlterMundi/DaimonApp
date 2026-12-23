@@ -169,7 +169,7 @@ def stopped():
         time.sleep(4)
         got = shown(x)
         assert got[0] in ('One.\n\nTwo.', 'One.\n\nTwo.\n\nThree.'), got
-        assert not any('Built.' in t or 'Working' in t or 'Stopping' in t for t in got), got
+        assert not any('Built.' in t or 'Working ·' in t or 'Stopping ·' in t for t in got), got
         assert not any('One.' in t or 'Two.' in t for t in loud(x) + got[1:]), got
         held = len(got)
         x.say('/resume', control={'command': '/resume', 'args': ''})

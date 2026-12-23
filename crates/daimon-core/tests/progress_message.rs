@@ -225,7 +225,7 @@ fn a_person_who_settles_an_answer_that_may_be_lost_ends_its_removal() {
         let id = s.core.pending_deliveries(Surface::Telegram)[0].id.clone();
         s.core.delivery_sending(now, &id).unwrap();
         s.core.delivery_unacknowledged(now, &id).unwrap();
-        let lost = s.delivery(&id);
+        let lost = s.obs().deliveries.into_iter().find(|d| d.id == id).unwrap();
         let attempt = lost.state.attempt().unwrap().to_string();
         let by = Author::Human {
             id: HumanId::new("100"),
