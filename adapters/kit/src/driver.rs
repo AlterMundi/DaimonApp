@@ -233,6 +233,14 @@ pub enum Native {
     /// How much of the account's usage windows is used, as the harness hears
     /// it from its provider (an entry's `/status`).
     Usage(Vec<UsageWindow>),
+    /// How many tokens of its context window the session uses, as the harness
+    /// told at the end of a turn (an entry's `/status`).
+    Context {
+        /// What the last message of the model read and wrote.
+        used: u64,
+        /// The window of that model.
+        window: u64,
+    },
     /// The harness changed its own goal (a model tool): the session's
     /// controller call for it.
     Controller(ControllerOp),
@@ -2375,6 +2383,10 @@ impl<B: Backend> Driver<B> {
                 Kit::emit(&AdapterEvent::Compacted { turn });
             }
             Native::Usage(windows) => self.kit.used(windows),
+            Native::Context { used, window } => {
+                let report = json!({ "used": used, "window": window });
+                self.kit.report("context.json", &report);
+            }
             Native::Controller(op) => {
                 let call = RequestId::new(self.kit.next_id("native"));
                 let turn = self

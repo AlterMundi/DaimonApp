@@ -20,6 +20,8 @@ import uuid
 from codex_fixture import ask_server
 from directives import Mcp, Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, usage, working
 
+SAMPLE = pathlib.Path(__file__).resolve().parents[2] / 'adapters/claude-contract/tests/samples/claude-tasks.json'
+
 CONT = 'Continue working on the goal: '
 # A command given without a description: Claude Code describes it by all of it.
 SCRIPT = 'set -e\nmake all\necho "the end of the script"'
@@ -643,7 +645,7 @@ class Sdk(Harness):
         """The turn's result names the user messages it consumed."""
         ids, self.consumed = self.consumed, []
         named = {'user_message_uuid': ids[-1], 'user_message_uuids': ids} if ids else {}
-        self.emit({'type': 'result', 'session_id': self.session, **named, **fields})
+        self.emit({'type': 'result', 'session_id': self.session, 'modelUsage': {'fixture': {'contextWindow': 200000}}, **named, **fields})
 
     def tool(self, tool, started, message=None, refused=None):
         self.emit(super().tool(tool, started, message, refused))
@@ -934,7 +936,10 @@ class Sdk(Harness):
                                 self.hooks[cb] = event
                     if self.seat and (slow := pathlib.Path(self.seat) / 'slow-start').exists():
                         time.sleep(float(slow.read_text()))
-                    self.respond(ev['request_id'], {'commands': []})
+                    version = self.state / 'claude-version'  # a test's own, or the qualified one
+                    self.respond(ev['request_id'], {
+                        'commands': [{'name': 'compact'}, {'name': 'context'}], 'models': [{'value': 'default'}, {'value': 'opus'}],
+                        'claude_code_version': version.read_text() if version.exists() else json.loads(SAMPLE.read_text())['claude']})
                 elif req.get('subtype') == 'interrupt':
                     self.end_agents()
                     self.receipt(ev)

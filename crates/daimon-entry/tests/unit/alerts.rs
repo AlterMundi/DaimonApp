@@ -1009,6 +1009,41 @@ fn a_refused_start_keeps_and_delivers_what_is_owed_to_the_general() {
     );
 }
 
+/// Another version opens one episode, says what to do to operations and ends
+/// when they match; with no report since a restart it stays as it is.
+#[test]
+fn a_version_that_is_not_qualified_is_one_episode() {
+    let report =
+        |v: &str| json!({ "version": v, "qualified": "2", "requalify": "Record it again." });
+    let mut state = State::default();
+    let mut at = 1_000;
+    let mut look = |state: &mut State, r: Option<&Value>| {
+        at += 1_000;
+        let found = version(r, state).map(|why| (Kind::HarnessVersion, why));
+        decide(
+            &alerts(),
+            &topic(),
+            state,
+            &found.into_iter().collect(),
+            None,
+            at,
+        );
+        state.outbox.len()
+    };
+    assert_eq!(look(&mut state, None), 0);
+    assert_eq!(look(&mut state, Some(&report("2"))), 0);
+    assert_eq!(look(&mut state, Some(&report("3"))), 1);
+    assert_eq!(look(&mut state, Some(&report("4"))), 1);
+    assert_eq!(look(&mut state, None), 1);
+    let open = &state.outbox[0].payload;
+    let summary = open["summary"].as_str().unwrap_or_default();
+    assert!(summary.contains("3 runs, 2 is qualified"), "{open}");
+    assert_eq!(open["action"], "Record it again.");
+    assert_eq!(person(&state, None), None);
+    assert_eq!(look(&mut state, Some(&report("2"))), 2);
+    assert!(state.active.is_empty());
+}
+
 /// The person is told of each server once, and once that it is back; a
 /// harness that does not say what connected tells nothing.
 #[test]

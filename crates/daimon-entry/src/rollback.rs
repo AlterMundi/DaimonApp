@@ -112,7 +112,35 @@ pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
         ));
     }
     blockers.extend(publication_holds(&config)?);
+    blockers.extend(alert_episodes(&config)?);
     Ok(blockers)
+}
+
+/// An alert episode of a kind that an earlier entry does not know, open or
+/// still owed: it cannot read the alerts' state and refuses to start.
+fn alert_episodes(config: &Config) -> Result<Vec<String>, String> {
+    let path = config.dir.join("alerts.json");
+    if !there(&path)? {
+        return Ok(Vec::new());
+    }
+    let failed = |e: String| format!("{}: {e}", path.display());
+    let body = std::fs::read(&path).map_err(|e| failed(e.to_string()))?;
+    let state: Value = serde_json::from_slice(&body).map_err(|e| failed(e.to_string()))?;
+    Ok(new_episodes(&state))
+}
+
+fn new_episodes(state: &Value) -> Vec<String> {
+    let owed = |kind: &str| {
+        let mut all = state["outbox"].as_array().into_iter().flatten();
+        all.any(|p| p["kind"] == kind)
+    };
+    ["session_start", "harness_version"]
+        .into_iter()
+        .filter(|kind| state["active"].get(*kind).is_some() || owed(kind))
+        .map(|kind| {
+            format!("wait for the alert episode `{kind}` to end and be delivered: an earlier entry cannot read it")
+        })
+        .collect()
 }
 
 /// The durable publication hold (#1829, review of #1862): an earlier entry

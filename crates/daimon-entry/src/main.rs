@@ -568,6 +568,8 @@ impl Reports {
             ("plugins", "plugins.json", expected(|a| a.plugins)),
             // Only an adapter whose harness lists its skills writes it.
             ("skills", "skills.json", false),
+            // Only one whose harness says it: its version and the qualified one.
+            ("harness", "harness.json", false),
         ] {
             if let Some(report) = self.latest(file) {
                 health[field] = report;

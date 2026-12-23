@@ -566,6 +566,8 @@ impl Kit {
             "skills.json",
             "model.json",
             "seat.json",
+            "harness.json",
+            "context.json",
         ] {
             let path = self.args.state_dir.join(name);
             if is_report(&path) {

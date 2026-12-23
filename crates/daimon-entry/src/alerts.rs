@@ -18,6 +18,9 @@
 //!   ([`startup_refused`]: opened before the refusal, resolved by the next
 //!   start that serves);
 //! - `loop_brake`: the loop brake paused the conversation or its goal;
+//! - `harness_version`: the harness runs a version other than the one its
+//!   adapter was qualified with, by the adapter's own report. The turns run;
+//!   it says how to qualify the version, and ends when they match;
 //! - `goal_recovery`: the active goal's own continuations (its revision, its
 //!   session) keep failing for `goal_after_seconds` from the first failure
 //!   observed; a new revision or session supersedes the chain.
@@ -126,6 +129,7 @@ fn goal_after() -> u64 {
 pub(crate) enum Kind {
     TopicTurns,
     SessionStart,
+    HarnessVersion,
     Identity,
     LoopBrake,
     GoalRecovery,
@@ -136,6 +140,7 @@ impl Kind {
         match self {
             Kind::TopicTurns => "topic_turns",
             Kind::SessionStart => "session_start",
+            Kind::HarnessVersion => "harness_version",
             Kind::Identity => "identity",
             Kind::LoopBrake => "loop_brake",
             Kind::GoalRecovery => "goal_recovery",
@@ -415,6 +420,20 @@ fn turns_failing(
     (recent && within >= FAILURE_STREAK).then_some(why)
 }
 
+/// Another version than the qualified one, from the harness's `report`: the two,
+/// and in a second line what the adapter says to do about it. With no report
+/// since the adapter started, an open episode stays as it is.
+pub(crate) fn version(report: Option<&Value>, state: &State) -> Option<String> {
+    if let Some(r) = report {
+        crate::status::other_version(r).map(|(runs, qualified)| {
+            let todo = r["requalify"].as_str().unwrap_or_default();
+            format!("{runs} runs, {qualified} is qualified\n{todo}")
+        })
+    } else {
+        state.active.get(&Kind::HarnessVersion)?.reason.clone()
+    }
+}
+
 /// When the newest failure of the current session finished.
 fn newest_failure(obs: &Observation, conversation: &str) -> Option<u64> {
     obs.turns
@@ -439,6 +458,10 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         Kind::TopicTurns => (
             format!("Turns in the new-core topic {name} keep failing ({FAILURE_STREAK} or more in a row, no completed turn between them). Reason class: {reason}."),
             "Inspect the topic's turn outcomes (/v1/observe of its entry) and its harness. The human's messages are retained; this notice starts no work.".into(),
+        ),
+        Kind::HarnessVersion => (
+            format!("The new-core topic {name} runs a harness version that is not the qualified one: {}. Its turns run; what the adapter reads of it may have changed, and a report or a Stop could be lost without a word.", reason.lines().next().unwrap_or_default()),
+            reason.lines().skip(1).collect(),
         ),
         Kind::SessionStart => (
             format!("The session of the new-core topic {name} does not open ({FAILURE_STREAK} or more attempts in a row): it answers nothing."),
@@ -1010,7 +1033,11 @@ pub(crate) fn run(
         }) else {
             return;
         };
-        let (found, newest, mut next, at) = observed;
+        let (mut found, newest, mut next, at) = observed;
+        let harness = reports.latest("harness.json");
+        if let Some(why) = version(harness.as_ref(), &next) {
+            found.insert(Kind::HarnessVersion, why);
+        }
         decide(a, &topic, &mut next, &found, newest, at);
         if next != state {
             state = next;

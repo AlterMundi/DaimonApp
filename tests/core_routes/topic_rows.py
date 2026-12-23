@@ -18,6 +18,9 @@ P. the account pool's seat is the only way to pay a topic's Claude has, and
 T. a server of the list that does not connect is told: to the model in every
    turn, to the person once and once that it is back. The turns run.
 Q. the subagents that a quota cut stopped are named in the next prompt.
+V. another version of the harness than the qualified one: one alert to
+   operations, both in /status and health, and its end when they match.
+S. /status tells the context used, and the models and commands offered.
 F. failed turns in a row: the person is told once in the topic, with the
    cause, across a restart, and once that it answers again.
 
@@ -327,6 +330,53 @@ def stopped_by_quota():
         assert 'stopped at that boundary: c1cut4, a1cut2. Resume' in prompt, prompt
 
 
+def status(x):
+    before = len(x.texts('Status of'))
+    x.say('/status', control={'command': '/status', 'args': ''})
+    return wait('its status', lambda: x.texts('Status of')[before:])[0].splitlines()
+
+
+def another_version():
+    with topic('claude-agent-sdk', alerts=alerts_config()) as x:
+        x.flag('assign', f'{CHAT}:7', 'old')
+        state = x.root / 'entry' / 'adapter'
+        x.say('Work one')
+        wait('the answer', lambda: settled(x, 'Work one'))
+        qualified = x.health()['harness']['qualified']
+        assert x.health()['harness']['version'] == qualified and not any('Harness version' in line for line in status(x))
+        (state / 'claude-version').write_text('9.9.9')
+        x.restart()
+        x.say('Work two')  # The turn runs.
+        wait('the answer', lambda: settled(x, 'Work two'))
+        [opened] = wait('the alert', lambda: published(x), 30)
+        assert (opened['phase'], opened['processing_state']) == ('harness_version', 'open'), opened
+        assert '9.9.9' in opened['summary'] and qualified in opened['summary'] and 'claude_tasks_real.py' in opened['action'], opened
+        assert x.health()['harness']['version'] == '9.9.9', x.health()['harness']
+        assert f'Harness version: 9.9.9, not the qualified one ({qualified})' in status(x), status(x)
+        x.restart()
+        x.say('Work three')
+        wait('the answer', lambda: settled(x, 'Work three'))
+        time.sleep(6)
+        assert len(published(x)) == 1, 'an alert for each start'
+        (state / 'claude-version').unlink()
+        x.restart()
+        x.say('Work four')
+        wait('its end', lambda: len(published(x)) == 2, 30)
+        assert published(x)[1]['processing_state'] == 'resolved', published(x)
+        assert not x.texts('9.9.9') or all('Status of' in t for t in x.texts('9.9.9')), 'the person was told'
+
+
+def offered():
+    with topic('claude-agent-sdk') as x:
+        assert 'Context: the harness has told none' in status(x)
+        x.say('Work one')
+        wait('the answer', lambda: settled(x, 'Work one'))
+        lines = status(x)
+        for line in ('Context: 1% used (15 of 200000 tokens)', 'Models it offers: default, opus',
+                     "The harness's own commands (2, not run from here): compact, context"):
+            assert line in lines, (line, lines)
+
+
 @contextlib.contextmanager
 def codex_home(path):
     was = os.environ.get('CODEX_HOME')
@@ -432,4 +482,6 @@ if __name__ == '__main__':
          ("P Claude: the pool's seat is the only way to pay, across a restart", seat),
          ('T Claude: a server that does not connect is told to the model each turn and once to the person', lambda: server_down('claude-agent-sdk')),
          ('Q Claude: the subagents a quota cut stopped are named in the next prompt', stopped_by_quota),
+         ('V Claude: another version than the qualified one is one alert, and shows in /status and health', another_version),
+         ('S Claude: /status tells the context used, the models and the commands', offered),
          ('F a failure streak is told once to the person, and its end', told_of_failures)])
