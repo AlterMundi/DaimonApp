@@ -1026,7 +1026,14 @@ impl Core {
             "original" => self.store_original(serde_json::from_value(v)?),
             "attempt" => self.put_attempt(serde_json::from_value(v)?),
             "turn" => self.put_turn(serde_json::from_value(v)?),
-            "delivery" => self.put_delivery(serde_json::from_value(v)?),
+            "delivery" => {
+                let d: Delivery = serde_json::from_value(v)?;
+                // No attempt of it is numbered again either.
+                if let DeliveryState::Uncertain { revision, .. } = d.state {
+                    self.state.counter = self.state.counter.max(revision);
+                }
+                self.put_delivery(d);
+            }
             "consultation" => self.put_consultation(serde_json::from_value(v)?),
             "goal" => self.put_goal(serde_json::from_value(v)?),
             "module" => {
