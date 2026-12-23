@@ -4350,6 +4350,9 @@ def k69():
             registry(host, **{family: models[1]})
             runs(w, 't2')
             assert used() == models[1], f'{route}: {used()}'
+            # What the entry's /status says the harness runs with.
+            told = json.loads((state / 'model.json').read_text())
+            assert told['model'] == models[1], f'{route}: {told}'
             host.unlink()
             for request in turn('t3', 'To whom?')[:1]:
                 w.send(request)

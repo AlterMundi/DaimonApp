@@ -62,6 +62,7 @@ mod release;
 mod role;
 mod rollback;
 mod start;
+mod status;
 mod stream;
 mod stream_point;
 mod switch;
@@ -316,6 +317,20 @@ pub(crate) struct AdapterFile {
     plugins: Vec<PathBuf>,
 }
 
+impl AdapterFile {
+    /// The value of an adapter option the configuration gives
+    /// (`--option KEY=VALUE`; the last one wins, as the adapters read them).
+    pub fn option(&self, key: &str) -> Option<&str> {
+        self.args
+            .windows(2)
+            .filter(|w| w[0] == "--option")
+            .filter_map(|w| w[1].split_once('='))
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| v)
+            .next_back()
+    }
+}
+
 /// The conversation this entry serves.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -497,7 +512,7 @@ struct Reporter {
 /// What the adapters write, at each native start, in their own state
 /// directories: which of the owner's MCP servers and plugins the harness got
 /// and why others were left out, and the skills the harness itself lists.
-struct Reports {
+pub(crate) struct Reports {
     adapters: BTreeMap<String, Reporter>,
     /// The default state directory.
     state: PathBuf,
@@ -524,6 +539,15 @@ impl Reports {
         let written = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
         let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
         (written >= since && report["harness"] == harness).then_some(report)
+    }
+
+    /// What the adapter of `harness` reported in `file`, if that is the one
+    /// started last and it wrote it since.
+    pub fn of(&self, harness: &str, file: &str) -> Option<serde_json::Value> {
+        let (running, since, adapter) = self.running()?;
+        (running == harness)
+            .then(|| Self::read(&adapter.state.join(file), harness, since))
+            .flatten()
     }
 
     /// Adds to the health what the adapter started last reported.
@@ -1006,7 +1030,7 @@ fn run(
     let harnesses = launcher.harnesses();
     set_home(&mut core, &config, text, &harnesses)?;
     // The other entries of this engine find it by its name (#1778).
-    flag.with(|s| s.register_conversation(&key, &config.conversation.name, now()))
+    flag.with(|s| s.register_entry(&key, &config.conversation.name, now()))
         .ok_or("engine flag store poisoned")?
         .map_err(|e| e.to_string())?;
     // Everything that can fail comes before anything that acts.
@@ -1031,7 +1055,7 @@ fn run(
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let mut ready = std::fs::File::create(&config.ready_file)
         .map_err(|e| format!("{}: {e}", config.ready_file.display()))?;
-    let reports = launcher.reports();
+    let reports = Arc::new(launcher.reports());
     // Before anything is served: what is answered from here on is told.
     let app = writer.as_ref().map(|writer| {
         let now = Timestamp::now();
@@ -1044,9 +1068,14 @@ fn run(
 
     let gate = Arc::new(StartGate::default());
     {
-        let (handle, config, flag, gate) =
-            (handle.clone(), config.clone(), flag.clone(), gate.clone());
-        std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate));
+        let (handle, config, flag, gate, reports) = (
+            handle.clone(),
+            config.clone(),
+            flag.clone(),
+            gate.clone(),
+            reports.clone(),
+        );
+        std::thread::spawn(move || ingress::run(&handle, &config, &flag, &gate, &reports));
     }
     {
         let (handle, config) = (handle.clone(), config.clone());
@@ -1347,7 +1376,7 @@ mod tests {
             attachments: "/a".into(),
             running: Arc::default(),
         };
-        let reports = launcher.reports();
+        let reports = Arc::new(launcher.reports());
         let health = || {
             let mut health = json!({});
             reports.add(&mut health);

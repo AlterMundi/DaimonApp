@@ -534,6 +534,8 @@ impl Sdk {
                     self.proc = None;
                 }
                 self.transcript = transcript;
+                // The slot alone: the account stays with the pool.
+                kit.report("seat.json", &json!({ "slot": pool.slot() }));
                 Ok(moved)
             }
             Err(refusal) => {
