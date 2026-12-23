@@ -743,8 +743,10 @@ fn a_session_request_is_told_of_the_deadline() {
 }
 
 /// A worker that speaks the contract: it accepts a turn and goes on in
-/// silence, and confirms an interrupt.
-struct Quiet;
+/// silence, and confirms an interrupt unless it is deaf to it.
+struct Quiet {
+    deaf: bool,
+}
 
 impl daimon_core::host::Launcher for Quiet {
     fn command(
@@ -779,14 +781,14 @@ while read -r line; do
   case "$line" in
     *'"op":"open"'*) say '{"event":"opened","native_session":"n1","identity":{"kind":"attestation","identity":"'"$identity"'"},"recovered":[]}' ;;
     *'"op":"prepare"'*) say "$PREPARED" ;;
-    *'"op":"interrupt"'*) say "$STOPPED" ;;
+    *'"op":"interrupt"'*) [ -z "$STOPPED" ] || say "$STOPPED" ;;
   esac
 done"#;
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", script])
             .env("DESCRIPTOR", descriptor)
             .env("PREPARED", prepared)
-            .env("STOPPED", stopped);
+            .env("STOPPED", if self.deaf { "" } else { &stopped });
         Some(cmd)
     }
 }
@@ -809,11 +811,21 @@ impl TestClock {
 
 /// A host whose worker was just given a turn.
 fn host_at_work(config: CoreConfig) -> (daimon_core::host::Host, TestClock) {
+    host_after(0, Quiet { deaf: false }, config)
+}
+
+/// The same, on a host held that often before, ten seconds apart: for 1.2 s,
+/// and for a minute the last time.
+fn host_after(
+    pauses: u32,
+    worker: Quiet,
+    config: CoreConfig,
+) -> (daimon_core::host::Host, TestClock) {
     let clock = TestClock(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
         1_000,
     )));
     let core = daimon_core::Core::open(Store::memory().unwrap(), config, clock.now()).unwrap();
-    let mut host = daimon_core::host::Host::new(core, Box::new(Quiet), Box::new(clock.clone()));
+    let mut host = daimon_core::host::Host::new(core, Box::new(worker), Box::new(clock.clone()));
     let now = host.now();
     host.core
         .create_conversation(
@@ -840,6 +852,12 @@ fn host_at_work(config: CoreConfig) -> (daimon_core::host::Host, TestClock) {
             None,
         )
         .unwrap();
+    for i in 1..=pauses {
+        listens(&mut host, &clock, 10_000);
+        clock.advance(if i == pauses { 60_000 } else { 1_200 });
+        host.step(std::time::Duration::ZERO).unwrap();
+    }
+    let now = host.now();
     host.core
         .receive(
             now,
@@ -912,31 +930,62 @@ fn a_long_suspension_does_not_cut_a_turn() {
     }
 }
 
+/// How often the host was held before the turn (second review of #1896: what
+/// came before a turn is no part of it).
+const HELD_BEFORE: [u32; 3] = [0, 64, 1_000];
+
 /// Review of #1896: what the host listened between its pauses adds up, so a
 /// silent turn ends also on a host that is held again and again.
 #[test]
 fn silence_adds_up_between_pauses() {
-    let config = CoreConfig {
-        turn_deadline_ms: 2_000,
-        ..config()
-    };
     let wait = 25;
-    let steps = config.turn_deadline_ms / wait;
-    let (mut host, clock) = host_at_work(config);
-    for i in 1..=steps + 10 {
-        assert!(i <= steps || has(&host, INTERRUPT), "never");
-        assert!(i > steps || !has(&host, INTERRUPT), "cut at step {i}");
-        clock.advance(1_200 + wait);
-        host.step(std::time::Duration::from_millis(wait)).unwrap();
+    let steps = config().turn_deadline_ms / wait;
+    // Without a history the whole limit; with one a shorter, to be quick.
+    for (pauses, steps) in HELD_BEFORE.into_iter().zip([steps, steps / 4, steps / 4]) {
+        let config = CoreConfig {
+            turn_deadline_ms: steps * wait,
+            ..config()
+        };
+        let (mut host, clock) = host_after(pauses, Quiet { deaf: false }, config);
+        for i in 1..=steps {
+            assert!(!has(&host, INTERRUPT), "{pauses}: cut before step {i}");
+            clock.advance(1_200 + wait);
+            host.step(std::time::Duration::from_millis(wait)).unwrap();
+        }
+        assert!(has(&host, INTERRUPT), "{pauses}: never");
+    }
+}
+
+/// The same for the grace of a stop its worker does not answer.
+#[test]
+fn a_worker_that_does_not_stop_is_ended_between_pauses() {
+    for pauses in HELD_BEFORE {
+        let config = CoreConfig {
+            interrupt_grace_ms: 5_000,
+            turn_deadline_ms: 600_000,
+            ..config()
+        };
+        let (mut host, clock) = host_after(pauses, Quiet { deaf: true }, config);
+        let now = host.now();
+        host.core.stop(now, &c("c1"), &human()).unwrap();
+        host.apply();
+        let runs = |host: &daimon_core::host::Host| {
+            let turns = host.core.observe().turns;
+            assert_eq!(turns.len(), 1);
+            turns[0].result.is_none()
+        };
+        listens(&mut host, &clock, 4_000);
+        clock.advance(2_000);
+        host.step(std::time::Duration::ZERO).unwrap();
+        assert!(runs(&host), "{pauses}: ended before its grace");
+        listens(&mut host, &clock, 1_000);
+        assert!(!runs(&host), "{pauses}: never ended");
     }
 }
 
 /// The core's host was held for that long.
 fn held(s: &mut Sim, ms: u64) {
     s.now += ms;
-    let held = std::time::Duration::from_millis(ms);
-    s.core
-        .not_listening(daimon_core::ids::Timestamp(s.now), held);
     s.advance(0);
 }
 
@@ -1004,5 +1053,57 @@ fn a_pause_does_not_count_for_the_limit_of_a_turn() {
         s.advance(more);
         s.boot(&sid);
         assert_eq!(asked_to_stop(&mut s, &sid), over, "{more} ms later");
+    }
+}
+
+/// A store of an earlier release has dates only. The live turn it left keeps
+/// the time it had, once, also when that release ran again on a store that
+/// had the clock already.
+#[test]
+fn a_turn_of_an_earlier_release_keeps_its_time() {
+    let limited = || CoreConfig {
+        turn_max_ms: 30_000,
+        ..config()
+    };
+    for went_back in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let mut s = Sim::with(limited(), Store::open(&path).unwrap(), caps());
+        let sid = s.conversation("c1", "alpha");
+        // The clock is behind the dates by this.
+        held(&mut s, 100_000);
+        s.say("c1", "loop");
+        let (turn, _) = s.start(&sid);
+        let started = s.obs().turns[0].started_at.0;
+        for _ in 0..5 {
+            s.advance(5_000);
+            work(&mut s, &sid, &turn);
+        }
+        s.conversation("c2", "alpha");
+        let now = s.now;
+        drop(s);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE docs SET body = json_remove(body, '$.clock') WHERE kind = 'turn'",
+            [],
+        )
+        .unwrap();
+        if !went_back {
+            let key = "DELETE FROM meta WHERE key = 'listened_ms'";
+            assert_eq!(db.execute(key, []).unwrap(), 1);
+        }
+        drop(db);
+        // Opened twice: what the first open made of it stands.
+        drop(Sim::reopen(&path, limited(), caps(), now));
+        let left = started + 30_000 - now;
+        for (more, over) in [(left - 1_000, false), (left, true)] {
+            let copy = dir.path().join(format!("{more}.sqlite"));
+            std::fs::copy(&path, &copy).unwrap();
+            let mut s = Sim::reopen(&copy, limited(), caps(), now + 50_000);
+            s.advance(more);
+            s.boot(&sid);
+            let asked = asked_to_stop(&mut s, &sid);
+            assert_eq!(asked, over, "went back: {went_back}, {more} ms later");
+        }
     }
 }

@@ -13,10 +13,11 @@ use super::Core;
 use super::queue::admission;
 use super::turns::{authorized, surface_texts};
 use crate::contract::{AdapterEvent, SteerAck};
-use crate::ids::{ConversationId, DeliveryId, OriginalId, SessionId, Timestamp, TurnId};
+use crate::ids::{ConversationId, DeliveryId, Listened, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Audience, Author, ConsultationState, Delivery, DeliveryKind, EarlyStop, InterruptReason,
-    KeptText, ObligationState, Phase, ResultPart, ReturnAddress, Session, Surface, Turn, TurnState,
+    KeptText, ObligationState, Phase, ResultPart, ReturnAddress, Session, Surface, Turn, TurnClock,
+    TurnState,
 };
 
 /// A place to tell something: the destination and its audience, and the
@@ -24,36 +25,65 @@ use crate::model::{
 type Place = (Surface, String, Audience, Option<OriginalId>);
 
 impl Core {
-    /// When a turn that shows work now is asked to stop, if it falls silent
-    /// and the host listens until then ([`Core::time_is_over`]).
+    /// The date a turn that shows work now is asked to stop, if it falls
+    /// silent and the host is not held ([`Core::time_is_over`]).
     pub(crate) fn turn_deadline(&self) -> Timestamp {
         self.now.plus(self.config.turn_deadline_ms)
     }
 
-    /// How long the host has listened since then
-    /// ([`Listened`](super::listened::Listened)).
-    pub(crate) fn listened_since(&self, at: Timestamp) -> u64 {
-        self.listened.between(at, self.now)
+    /// The host listened to its workers for that long since the last call:
+    /// the only thing the listened clock runs on. A time in which the host
+    /// was itself held (its disk stalled, the machine slept) is not told, so
+    /// it is nobody's silence.
+    pub fn host_listened(&mut self, time: Duration) {
+        let ms = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        self.listened.0 = self.listened.0.saturating_add(ms);
     }
 
-    /// The host heard none of its workers for the last `time`, until now.
-    pub fn not_listening(&mut self, now: Timestamp, time: Duration) {
-        let ms = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
-        self.listened.pause(now, ms);
+    /// How long the host has listened since then.
+    pub(crate) fn listened_since(&self, at: Listened) -> u64 {
+        self.listened.0.saturating_sub(at.0)
+    }
+
+    /// Puts the live turns an earlier release wrote, which have dates only,
+    /// on the listened clock: each moment as long ago on it as its date is.
+    /// Once: they are stored so with the commit of the open.
+    pub(crate) fn adopt_clock(&mut self) {
+        let turns = self.state.turns.values();
+        let dated: Vec<Turn> = turns
+            .filter(|t| t.is_live() && t.clock == TurnClock::default())
+            .cloned()
+            .collect();
+        let on_clock = |at: Timestamp| {
+            let ago = self.now.0.saturating_sub(at.0);
+            Listened(self.listened.0.saturating_sub(ago))
+        };
+        let silence = self.config.turn_deadline_ms;
+        let turns: Vec<Turn> = dated
+            .into_iter()
+            .map(|mut t| {
+                let worked = Timestamp(t.deadline.0.saturating_sub(silence));
+                t.clock = TurnClock {
+                    started: on_clock(t.started_at),
+                    worked: on_clock(worked.max(t.started_at)),
+                    stopped: t.interrupt_requested.map(|(at, _)| on_clock(at)),
+                };
+                t
+            })
+            .collect();
+        for t in turns {
+            self.put_turn(t);
+        }
     }
 
     /// Whether the time of a turn is over: to get ready, or else its silence
     /// or its limit, all of them time the host listened.
     pub(crate) fn time_is_over(&self, t: &Turn) -> bool {
-        let ready = t.state != TurnState::Preparing;
-        let time = if ready {
-            self.config.turn_deadline_ms
-        } else {
-            self.config.prepare_deadline_ms
-        };
-        let last = Timestamp(t.deadline.0.saturating_sub(time));
-        self.listened_since(last) >= time
-            || ready && self.listened_since(t.started_at) >= self.turn_max()
+        if t.state == TurnState::Preparing {
+            return self.listened_since(t.clock.started) >= self.config.prepare_deadline_ms;
+        }
+        self.listened_since(t.clock.worked) >= self.config.turn_deadline_ms
+            || self.listened_since(t.clock.started) >= self.turn_max()
     }
 
     /// The limit of a whole turn, never below that of its silence.
@@ -96,18 +126,20 @@ impl Core {
             return;
         };
         t.deadline = self.turn_deadline();
+        t.clock.worked = self.listened;
         self.put_turn_volatile(t);
     }
 
     /// The status of a turn the deadline asked to stop; `None` when a human
     /// or a hold did, or nobody.
     pub(crate) fn past_deadline(&self, turn: &Turn) -> Option<EarlyStop> {
-        let Some((at, InterruptReason::Deadline)) = turn.interrupt_requested else {
+        let Some((_, InterruptReason::Deadline)) = turn.interrupt_requested else {
             return None;
         };
+        let stopped = turn.clock.stopped.unwrap_or(self.listened).0;
         let silence = self.config.turn_deadline_ms;
         let max = self.turn_max();
-        let whole = self.listened.between(turn.started_at, at);
+        let whole = stopped.saturating_sub(turn.clock.started.0);
         let reason = if max > silence && whole >= max {
             format!("the turn reached the limit of {}", span(max))
         } else {

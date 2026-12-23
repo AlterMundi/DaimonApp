@@ -783,9 +783,15 @@ about every 30 seconds while a tool runs or the model works without writing, so
 one silent tool of an hour is healthy; a dead worker is seen at once, a hung one
 or a harness silent with no tool running at the deadline, and a harness hung
 inside a tool only at `turn_max_ms`. All of it, and the grace of a stop, is
-time the host listened to its workers: one clock, which stands still while the
-host itself is held (its disk stalled, the machine slept: more than a second in
-which it did not come back to wait for them) and never goes back. A turn stopped at its deadline delivers
+measured on one counter, `listened_ms`, which grows only while the host listens
+to its workers. While the host itself is held (its disk stalled, the machine
+slept: more than a second in which it did not come back to wait for them) or is
+not running, it stands still, and it never goes back. Each turn keeps its value
+from when it started, last showed work and was asked to stop (`clock`), and what
+went by is the difference. The counter is stored in every commit, with them. A
+store of an earlier release has only dates: the counter begins at the date of
+the first open, in milliseconds, and the live turns are put on it then, each
+moment as long ago as its date was. A turn stopped at its deadline delivers
 what it had written (`interrupted {parts}`), once per destination and audience,
 and one notice per original, at its own full address (its message included) and
 for its audience, that says why and that it can be continued; a

@@ -13,7 +13,7 @@ use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
     DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
     Obligation, ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState,
-    Shown, Surface, SurfaceEnvelope, Turn, TurnKind, TurnResult, TurnState, WakeClass,
+    Shown, Surface, SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// An original as a transport hands it to the core.
@@ -651,6 +651,7 @@ impl Core {
             state: TurnState::Preparing,
             started_at: self.now,
             deadline: self.now.plus(self.config.prepare_deadline_ms),
+            clock: TurnClock::at(self.listened),
             interrupt_requested: None,
             rest_requested: None,
             progress: Vec::new(),

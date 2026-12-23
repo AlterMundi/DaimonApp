@@ -154,7 +154,7 @@ impl HostHandle {
 
 const TRACE_KEEP: usize = 400;
 /// Past this, what the host does without waiting for its workers is a pause:
-/// its disk stalled, or the machine slept ([`Core::not_listening`]).
+/// its disk stalled, or the machine slept ([`Core::host_listened`]).
 const STALL: Duration = Duration::from_secs(1);
 const RESTART_DELAY_MS: u64 = 100;
 /// How long the processes below a killed worker may take to end.
@@ -431,8 +431,8 @@ impl Host {
         } else if ended {
             return true;
         }
-        let (now, process) = (self.now(), w.child.id());
-        self.core.on_adapter_unended(now, session, process);
+        let process = w.child.id();
+        self.core.on_adapter_unended(session, process);
         self.unreaped.push(Killed {
             session: session.clone(),
             worker: w,
@@ -635,8 +635,8 @@ impl Host {
                 return true;
             }
             if Instant::now() >= deadline {
-                let (now, process) = (self.now(), worker.child.id());
-                self.core.on_adapter_unended(now, session, process);
+                let process = worker.child.id();
+                self.core.on_adapter_unended(session, process);
                 self.unreaped.push(Killed {
                     session: session.clone(),
                     worker,
@@ -709,9 +709,10 @@ impl Host {
         Ok(())
     }
 
-    /// Accounts for the time since the last call, in which the host waited
-    /// for its workers for `wait` at most: what goes well past that is a
-    /// pause, and the wait itself is not. Returns the time now.
+    /// Tells the core how long it listened since the last call, in which the
+    /// host waited for its workers for `wait` at most: all of it, unless it
+    /// went well past that wait ([`STALL`]), and then the wait alone.
+    /// Returns the time now.
     fn listened(&mut self, wait: Duration) -> Timestamp {
         let now = self.now();
         let since = Duration::from_millis(now.0.saturating_sub(self.accounted.0));
@@ -719,7 +720,9 @@ impl Host {
         let paused = since.saturating_sub(wait);
         if paused > STALL {
             self.note(format!("!! not listening for {} ms", paused.as_millis()));
-            self.core.not_listening(now, paused);
+            self.core.host_listened(wait);
+        } else {
+            self.core.host_listened(since);
         }
         now
     }

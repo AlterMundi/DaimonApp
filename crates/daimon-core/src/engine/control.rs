@@ -21,7 +21,7 @@ use crate::model::{
     DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold, HoldScope, InputKind,
     InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, Receipts,
     RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface,
-    Turn, TurnKind, TurnResult, TurnState, WakeClass,
+    Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -1298,6 +1298,7 @@ impl Core {
                     state: TurnState::Running,
                     started_at: self.now,
                     deadline: self.turn_deadline(),
+                    clock: TurnClock::at(self.listened),
                     interrupt_requested: None,
                     rest_requested: None,
                     progress: Vec::new(),
@@ -1645,6 +1646,7 @@ impl Core {
             state: TurnState::Preparing,
             started_at: self.now,
             deadline: self.now.plus(self.config.prepare_deadline_ms),
+            clock: TurnClock::at(self.listened),
             interrupt_requested: None,
             rest_requested: None,
             progress: Vec::new(),

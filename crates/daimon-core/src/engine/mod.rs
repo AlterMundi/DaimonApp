@@ -17,7 +17,6 @@ mod control;
 mod deadline;
 mod files;
 mod handover;
-mod listened;
 mod module;
 mod queue;
 mod topics;
@@ -35,8 +34,8 @@ use crate::error::CoreError;
 use crate::events::{CoreEvent, EventKind};
 use crate::files::Root;
 use crate::ids::{
-    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, OriginalId,
-    SessionId, Timestamp, TopicCreationId, TurnId,
+    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, Listened,
+    OriginalId, SessionId, Timestamp, TopicCreationId, TurnId,
 };
 use crate::model::{
     Attempt, BindingState, Consultation, Conversation, Delivery, DeliveryState, Goal, Hold,
@@ -355,17 +354,17 @@ pub(crate) struct Link {
     pub writer_yield: Option<(Option<String>, Option<String>, Timestamp)>,
     /// When the core asked the host to end this worker, whose end it has not
     /// observed yet.
-    pub ending: Option<Timestamp>,
+    pub ending: Option<Listened>,
     /// It did not open, and says that all an earlier one ran has ended.
     pub alone: bool,
     /// Its process, once the host tried to end it and could not see that it
     /// and all it started have ended, and since when.
-    pub unended: Option<(u32, Timestamp)>,
+    pub unended: Option<(u32, Listened)>,
     /// The human who waits for that end was told that it takes long.
     pub end_told: bool,
     /// Its turn is over and a steer of it has no answer yet: since when that
     /// is waited for.
-    pub steers_since: Option<Timestamp>,
+    pub steers_since: Option<Listened>,
     /// The harness's own background work, as this worker last reported it
     /// (`None`: it never did).
     pub background: Option<Vec<String>>,
@@ -376,7 +375,7 @@ pub(crate) struct Link {
 
 impl Link {
     /// Since when its worker is to end, if its end was not observed yet.
-    pub(crate) fn leaving(&self) -> Option<Timestamp> {
+    pub(crate) fn leaving(&self) -> Option<Listened> {
         self.ending.or(self.unended.map(|(_, at)| at))
     }
 }
@@ -437,7 +436,7 @@ pub struct Core {
     /// When each conversation's latest turn that did work ended in this
     /// process: that turn's stop hook may still ask (not stored: after a
     /// restart no earlier worker's hook can ask).
-    pub(crate) hook_window: BTreeMap<ConversationId, Timestamp>,
+    pub(crate) hook_window: BTreeMap<ConversationId, Listened>,
     /// Conversations whose carried goal waits for the entry to account for
     /// what its journal holds ([`CoreConfig::ingress_gate`]; not stored: a
     /// restart rebuilds it for every active goal, since the entry replays
@@ -450,9 +449,9 @@ pub struct Core {
     events: Vec<CoreEvent>,
     dirty: BTreeSet<(&'static str, String)>,
     pub(crate) now: Timestamp,
-    /// The time the host listened. Stored with the next durable change: a
-    /// pause writes nothing by itself.
-    pub(crate) listened: listened::Listened,
+    /// The listened clock. Stored in every commit, so never behind a moment
+    /// stored on it; it writes nothing by itself.
+    pub(crate) listened: Listened,
     ticks: u64,
     /// Nesting of [`Core::run`]: an operation made of public operations
     /// (as [`Core::apply_once`]) commits once, as one.
@@ -472,8 +471,8 @@ pub struct Core {
     wake: std::sync::Arc<Wake>,
 }
 
-/// The key of the host's pauses in the store ([`listened::Listened`]).
-const PAUSES: &str = "pauses";
+/// The key of the listened clock in the store.
+const LISTENED: &str = "listened_ms";
 
 /// Counters of the core's own work since it was opened (the latency
 /// benchmark reads them to tell CPU, disk and transport apart).
@@ -606,7 +605,11 @@ impl Core {
     /// turns wait for their adapter's recovered evidence.
     pub fn open(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
         let state = State::load(&store)?;
-        let listened = listened::Listened::stored(store.meta(PAUSES)?.as_deref());
+        // A store without the clock begins it at the date, in milliseconds:
+        // the dates of an earlier release are values of it already
+        // ([`Core::adopt_clock`]).
+        let listened = store.meta(LISTENED)?.and_then(|v| v.parse().ok());
+        let listened = Listened(listened.unwrap_or(now.0));
         let outputs = config.adapter.outputs.as_ref();
         let output_root = outputs.and_then(|dir| Root::made(dir.as_ref()).ok());
         let mut core = Self {
@@ -638,6 +641,7 @@ impl Core {
             wake: std::sync::Arc::default(),
         };
         core.run(now, |core| {
+            core.adopt_clock();
             core.recover();
             Ok(())
         })?;
@@ -802,18 +806,17 @@ impl Core {
                 body: self.state.body(kind, id)?,
             });
         }
-        let mut meta = vec![("counter", self.state.counter.to_string())];
+        let mut meta = vec![
+            ("counter", self.state.counter.to_string()),
+            (LISTENED, self.listened.0.to_string()),
+        ];
         meta.extend(
             self.meta_writes
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.clone())),
         );
-        if self.listened.unsaved {
-            meta.push((PAUSES, self.listened.text()?));
-        }
         self.store
             .commit(&docs, &self.file_writes, &meta, &self.events)?;
-        self.listened.unsaved = false;
         self.meta_writes.clear();
         self.file_writes.clear();
         self.dirty.clear();

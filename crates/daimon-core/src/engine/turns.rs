@@ -12,7 +12,8 @@ use crate::contract::{
 use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{
-    AttemptId, ConsultationId, ConversationId, DeliveryId, OriginalId, SessionId, Timestamp, TurnId,
+    AttemptId, ConsultationId, ConversationId, DeliveryId, Listened, OriginalId, SessionId,
+    Timestamp, TurnId,
 };
 use crate::model::{
     AttemptState, AttemptVia, Audience, Author, ConsultationState, Delivery, DeliveryKind,
@@ -56,8 +57,8 @@ impl Core {
     /// when it did.
     /// Also for a worker that never sent its descriptor: what may still run
     /// is accounted for until its end is observed (#1870 review).
-    pub fn on_adapter_unended(&mut self, now: Timestamp, session: &SessionId, process: u32) {
-        self.links.entry(session.clone()).or_default().unended = Some((process, now));
+    pub fn on_adapter_unended(&mut self, session: &SessionId, process: u32) {
+        self.links.entry(session.clone()).or_default().unended = Some((process, self.listened));
     }
 
     /// The end of a worker nobody was to be told of (it was ended for a
@@ -693,7 +694,8 @@ impl Core {
                 ..
             }
         ) {
-            self.hook_window.insert(turn.conversation.clone(), self.now);
+            self.hook_window
+                .insert(turn.conversation.clone(), self.listened);
         }
         self.put_turn(turn.clone());
         let TurnState::Finished { result, .. } = &turn.state else {
@@ -859,7 +861,7 @@ impl Core {
             self.end_worker(&turn.session);
         } else if self.has_open(tid) {
             // The answer to a steer may cross the end of its turn.
-            self.links.entry(turn.session).or_default().steers_since = Some(self.now);
+            self.links.entry(turn.session).or_default().steers_since = Some(self.listened);
         }
     }
 
@@ -1804,6 +1806,7 @@ impl Core {
     fn recovering(&mut self, mut t: Turn) {
         t.state = TurnState::Recovering;
         t.deadline = self.turn_deadline();
+        t.clock.worked = self.listened;
         self.put_turn(t);
     }
 
@@ -1900,7 +1903,8 @@ impl Core {
     /// Deadlines, interrupts past their grace, retries, holds, consultations.
     pub(crate) fn on_tick(&mut self) {
         self.wait_tick();
-        let (now, grace) = (self.now, self.config.interrupt_grace_ms);
+        let (now, listened) = (self.now, self.listened);
+        let grace = self.config.interrupt_grace_ms;
         let due: Vec<OriginalId> = self
             .state
             .idx
@@ -1960,7 +1964,7 @@ impl Core {
             .links
             .iter_mut()
             .filter_map(|(sid, l)| {
-                let over = |at: &mut Timestamp| self.listened.between(*at, now) >= grace;
+                let over = |at: &mut Listened| listened.0.saturating_sub(at.0) >= grace;
                 l.steers_since.take_if(over).map(|_| sid.clone())
             })
             .collect();
@@ -1981,8 +1985,11 @@ impl Core {
                 }
                 // The worker that waits for a turn's owner bounds that itself;
                 // ending it would leave the owner alone with the turn.
-                Some((at, _))
-                    if t.state != TurnState::Recovering && self.listened_since(at) >= grace =>
+                Some(_)
+                    if t.state != TurnState::Recovering
+                        && t.clock
+                            .stopped
+                            .is_some_and(|at| self.listened_since(at) >= grace) =>
                 {
                     self.end_worker(&t.session);
                 }
@@ -2024,6 +2031,7 @@ impl Core {
             return;
         }
         turn.interrupt_requested = Some((self.now, reason));
+        turn.clock.stopped = Some(self.listened);
         self.put_turn(turn.clone());
         if turn.state == TurnState::Recovering {
             // Its owner is not this session's worker, which passes it on; one
@@ -2048,7 +2056,7 @@ impl Core {
     /// here: the turn stays live until the host reports the observed end
     /// of that worker (`on_adapter_exit`).
     pub(crate) fn end_worker(&mut self, sid: &SessionId) {
-        let now = self.now;
+        let now = self.listened;
         let link = self.links.entry(sid.clone()).or_default();
         if link.ending.is_some() {
             return;
