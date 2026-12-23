@@ -343,7 +343,7 @@ impl Core {
                 .filter(|s| core.links.contains_key(s));
             // It was ended and that is not seen yet: the next one starts once
             // it is, and reclaims the writer when it opens.
-            let now = core.now;
+            let now = core.listened;
             let gone = live.as_ref().and_then(|sid| core.links.get_mut(sid));
             if let Some(link) = gone.filter(|l| l.unended.is_some() && l.descriptor.is_none()) {
                 link.ending = link.ending.or(Some(now));

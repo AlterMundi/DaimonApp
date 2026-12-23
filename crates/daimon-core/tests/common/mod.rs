@@ -126,12 +126,19 @@ impl Sim {
     }
 
     pub fn t(&mut self) -> Timestamp {
-        self.now += 10;
+        self.listens(10);
         Timestamp(self.now)
     }
 
-    pub fn advance(&mut self, ms: u64) {
+    /// Time goes by, and the core is told that its host listened meanwhile.
+    fn listens(&mut self, ms: u64) {
         self.now += ms;
+        self.core
+            .host_listened(std::time::Duration::from_millis(ms));
+    }
+
+    pub fn advance(&mut self, ms: u64) {
+        self.listens(ms);
         self.core.tick(Timestamp(self.now)).unwrap();
         self.drain();
     }
