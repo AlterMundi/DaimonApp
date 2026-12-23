@@ -1847,6 +1847,9 @@ pub struct Session {
 pub struct StopRecord {
     /// Who stopped it.
     pub by: Author,
+    /// What the door said of `by`, when it said anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<AuthorEvidence>,
     /// When the stop was requested; from then on it is durable and nothing
     /// new starts.
     pub at: Timestamp,

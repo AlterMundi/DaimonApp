@@ -384,7 +384,7 @@ fn apply(
             .map(|_| ())
         }),
         Item::Control(op) => {
-            let author = human(config);
+            let (author, evidence) = who_gave(config, e);
             let asked = match e.entry {
                 EntryPoint::Telegram => {
                     Some(home(config, message_of(&e.payload)["message_id"].as_i64()))
@@ -395,7 +395,7 @@ fn apply(
             let done = call(handle, move |core, now| {
                 let already = core.stop_confirmed(&conv);
                 core.apply_once(now, &key, |core, now| {
-                    control(core, now, &conv, &op, &author).map(|()| already)
+                    control(core, now, &conv, &op, &author, evidence).map(|()| already)
                 })
             });
             match (done, asked) {
@@ -506,6 +506,16 @@ fn asked_in_app(config: &Config, e: &JournalEntry) -> Option<ReturnAddress> {
         .filter(|id| !id.is_empty())?;
     let app = e.entry == EntryPoint::Web && e.payload["return"].is_object();
     app.then(|| web_return(config, &e.payload, Some(id)))?
+}
+
+/// Who gave a Stop: the sender its door carried, or the paired human by
+/// default (a door that names nobody, as the operator's socket, still stops).
+fn who_gave(config: &Config, e: &JournalEntry) -> (Author, AuthorEvidence) {
+    let from = match e.entry {
+        EntryPoint::Telegram => &message_of(&e.payload)["from"]["id"],
+        _ => &e.payload["author"],
+    };
+    app_author(config, &serde_json::json!({ "author": from }))
 }
 
 /// The person who gave a command or a control and the name they gave it, for
@@ -935,11 +945,11 @@ pub(crate) fn control(
     conv: &ConversationId,
     op: &str,
     author: &Author,
+    evidence: AuthorEvidence,
 ) -> Result<(), CoreError> {
     match op {
-        "stop" => {
-            ledger::withdraw_requested_by(conv.as_str()).and_then(|()| core.stop(now, conv, author))
-        }
+        "stop" => ledger::withdraw_requested_by(conv.as_str())
+            .and_then(|()| core.stop_from(now, conv, author, Some(evidence))),
         other => Err(CoreError::Rejected(format!("unknown control {other}"))),
     }
 }

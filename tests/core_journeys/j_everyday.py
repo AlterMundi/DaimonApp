@@ -15,7 +15,8 @@ E5. the entry dies: the next one serves at once, and what was written in
     between is answered once.
 E6. two topics side by side, each with its own conversation, name, native
     session and folder, also after a restart.
-E7. a Stop, a Resume, a goal and a renewal each leave a dated record.
+E7. a Stop, a Resume, a goal and a renewal each leave a dated record that names
+    who gave it.
 E8. a session that does not start: the person is told once why, and that what
     they write waits, however many messages they send; once it starts, each
     is answered once.
@@ -186,13 +187,14 @@ def recorded():
         command('/renew', 'a clean start', 'Session renewed')
         with contextlib.closing(sqlite3.connect(x.root / 'entry' / 'core.sqlite')) as db:
             log = [(at, json.loads(body)['kind']) for at, body in db.execute('SELECT at, body FROM outbox ORDER BY seq')]
-        kinds = [e.get('stopped', e['event']) for _, e in log if e['event'] in ('stop_changed', 'goal_changed', 'session_renewed')]
+        given = [e for _, e in log if e['event'] in ('stop_changed', 'goal_changed', 'session_renewed')]
+        kinds = [e.get('stopped', e['event']) for e in given]
         assert kinds.index(True) < kinds.index(False) < kinds.index('goal_changed') < kinds.index('session_renewed'), kinds
         assert all(since - 1000 <= at <= time.time() * 1000 + 1000 for at, _ in log), log
+        assert all(e.get('by') == {'kind': 'human', 'id': '100'} for e in given), given
+        assert all(e.get('evidence') == 'carried' for e in given if e.get('stopped')), given
         [renewed] = [e for _, e in log if e['event'] == 'session_renewed']
-        assert (renewed['by'], renewed['reason']) == ({'kind': 'human', 'id': '100'}, 'a clean start'), renewed
-        [goal] = x.observe()['goals']
-        assert goal['updated_by'] is not None, goal
+        assert renewed['reason'] == 'a clean start', renewed
 
 
 def told_once():

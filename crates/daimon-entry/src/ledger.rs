@@ -1053,7 +1053,14 @@ mod tests {
                 };
                 crate::ingress::resume_and_tell_goal(&mut s.core, t, &home, &sim::human(), app)
             } else {
-                crate::ingress::control(&mut s.core, t, &home, op, &sim::human())
+                crate::ingress::control(
+                    &mut s.core,
+                    t,
+                    &home,
+                    op,
+                    &sim::human(),
+                    daimon_core::model::AuthorEvidence::Carried,
+                )
             };
             done.unwrap_or_else(|e| panic!("{op}: {e}"));
             s.drain();
@@ -1109,7 +1116,15 @@ mod tests {
             };
             let reply = if in_app { app } else { home };
             let t = s.t();
-            control(&mut s.core, t, &conv, "stop", &sim::human()).unwrap_or_else(|e| panic!("{e}"));
+            control(
+                &mut s.core,
+                t,
+                &conv,
+                "stop",
+                &sim::human(),
+                daimon_core::model::AuthorEvidence::Carried,
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
             s.drain();
             let answer = |s: &sim::Sim| stop_answer(&s.core, &conv, false, &reply);
             // Not confirmed: the app is not told "Stopped".

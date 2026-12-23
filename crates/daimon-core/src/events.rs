@@ -68,6 +68,10 @@ pub enum EventKind {
         conversation: ConversationId,
         /// Revision.
         revision: u64,
+        /// Who changed it. Optional, so that an event of an earlier release
+        /// reads as before, and an earlier release reads this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<crate::model::Author>,
     },
     /// A continuation was decided.
     ContinuationDecided {
@@ -92,6 +96,12 @@ pub enum EventKind {
         conversation: ConversationId,
         /// Stopped now.
         stopped: bool,
+        /// Who stopped or resumed it. Optional, as a goal's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<crate::model::Author>,
+        /// What the door said of `by`: `presumed` where it named nobody.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<crate::model::AuthorEvidence>,
     },
     /// A harness was selected: a new session at a new revision. The first
     /// selection binds the conversation; a switch of a bound conversation to
