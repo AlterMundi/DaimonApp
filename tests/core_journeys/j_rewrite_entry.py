@@ -1121,8 +1121,7 @@ class App:
 
     def conversation(self, needle):
         """The answers with the text in the app's conversation."""
-        items = self.call('/api/interaction')['items']
-        return [i['preview'] for i in items if i['kind'] == 'integrator_answer' and needle in i.get('preview', '')]
+        return [text for text in self.answers() if needle in text]
 
     def topic_view(self, thread, needle):
         """The messages of the daimon with the text in the Topic's own view,
