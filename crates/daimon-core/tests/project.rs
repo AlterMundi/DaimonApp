@@ -15,8 +15,8 @@ use daimon_core::contract::{
 use daimon_core::engine::LOOK_MAX_MS;
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    ConsultScope, DeliveryKind, InterruptCause, ReportState, ResultPart, Surface, TurnResult,
-    Visibility,
+    Author, ConsultScope, DeliveryKind, InterruptCause, ReportState, ResultPart, Surface,
+    TurnResult, Visibility,
 };
 use daimon_core::project::{Guide, KnownProject, Look, Projects};
 use daimon_core::{CoreConfig, Store};
@@ -143,6 +143,16 @@ fn posts(s: &Sim, kind: DeliveryKind) -> Vec<String> {
     all.into_iter().map(|d| d.text).collect()
 }
 
+/// The revision the return with these words carries.
+fn given_at(s: &Sim, words: &str) -> Option<String> {
+    let all = s.obs().originals;
+    let mut all = all
+        .into_iter()
+        .filter(|o| matches!(o.author, Author::Conversation { .. }) && o.conversation == c("c1"));
+    let one = all.find(|o| o.text.contains(words));
+    one.expect("a return").project?.revision
+}
+
 /// Asker `c1`, executor `c2`, both served.
 fn two(s: &mut Sim) -> (SessionId, SessionId) {
     let (one, two) = (s.conversation("c1", "x"), s.conversation("c2", "y"));
@@ -253,9 +263,7 @@ fn an_answer_says_the_project_and_the_revision_it_was_worked_at() {
     let project = told(project);
     assert_eq!((project.id.as_str(), project.guide), ("alpha", None));
     s.complete(&one, &turn, "thanks");
-    let c = &s.obs().consultations[0];
-    let mark = c.project.as_ref().unwrap();
-    assert_eq!(mark.revision.as_deref(), Some("alpha-0"));
+    assert_eq!(given_at(&s, "it goes").as_deref(), Some("alpha-0"));
 }
 
 /// An arbiter asked with no project says so; any other answer does not.
@@ -350,9 +358,7 @@ fn a_report_of_a_cut_turn_keeps_its_revision() {
         for said in ["judged", "guide at revision alpha-0: UNVERIFIED"] {
             assert!(text.contains(said), "{said}: {text}");
         }
-        let c = &s.obs().consultations[0];
-        let mark = c.project.as_ref().unwrap();
-        assert_eq!(mark.revision.as_deref(), Some("alpha-0"));
+        assert_eq!(given_at(&s, "judged").as_deref(), Some("alpha-0"));
         assert!(s.take_prepare(&two).is_none(), "nothing is worked on again");
     }
 }
@@ -820,4 +826,243 @@ fn a_request_that_leaves_this_core_names_its_project() {
         Some("alpha")
     );
     assert!(asked.question.ends_with("judge it"));
+}
+
+/// How the guide stands when the work ends, and what is said of it then.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stands {
+    Same,
+    Changed,
+    Unreadable,
+}
+
+impl Stands {
+    const ALL: [Self; 3] = [Self::Same, Self::Changed, Self::Unreadable];
+
+    fn becomes(self, source: &Fake) {
+        match self {
+            Self::Same => {}
+            Self::Changed => source.change("alpha", &["NORTE.md"]),
+            Self::Unreadable => source.away(true),
+        }
+    }
+
+    fn says(self) -> &'static str {
+        match self {
+            Self::Same => "current at its return",
+            Self::Changed => "NOT CURRENT",
+            Self::Unreadable => "UNVERIFIED",
+        }
+    }
+}
+
+/// A conversation in a real directory that works for alpha; with `goal`, in
+/// a continuation of its goal, else in a turn a person asked for.
+fn working(goal: bool) -> (place::Place, Arc<Fake>, TurnId) {
+    let mut p = place::place();
+    let source = Arc::new(Fake::default());
+    let settings = CoreConfig {
+        projects: Some(source.clone()),
+        turn_deadline_ms: 10 * LOOK_MAX_MS,
+        ..place::settings(p.dir.path())
+    };
+    let path = p.dir.path().join("core.sqlite");
+    p.s = Sim::reopen(&path, settings, caps(), p.s.now);
+    let sid = p.sid.clone();
+    p.s.boot(&sid);
+    works_for(&mut p.s, &sid, "alpha");
+    p.s.say("a", "make it");
+    let (turn, _, _) = start(&mut p.s, &sid);
+    if !goal {
+        return (p, source, turn);
+    }
+    let objective = "finish".into();
+    let set = ControllerOp::GoalSet { objective };
+    call(&mut p.s, &sid, Some(&turn), set);
+    p.s.complete(&sid, &turn, "begun");
+    let goal_revision = p.s.obs().goals[0].revision;
+    let request = RequestId::new("r");
+    p.s.event(
+        &sid,
+        AdapterEvent::ContinuationRequest {
+            request,
+            goal_revision,
+        },
+    );
+    let answer =
+        p.s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }));
+    let Some(Request::Continuation {
+        decision: ContinuationDecision::Continue { turn, .. },
+        ..
+    }) = answer
+    else {
+        panic!("not continued: {answer:?}");
+    };
+    (p, source, turn)
+}
+
+/// Whatever leaves for a person, by its class, and however the guide stands:
+/// one notice for each work that is not known to be current, none else.
+#[test]
+fn every_work_for_a_person_is_told_once_how_its_guide_stands() {
+    for stands in Stands::ALL {
+        for goal in [false, true] {
+            for (text, file) in [("done", false), ("", true), ("done", true)] {
+                let (mut p, source, turn) = working(goal);
+                stands.becomes(&source);
+                let files = file.then(|| place::file_at(&p.ws().join("m.glb"), b"a model"));
+                let sid = p.sid.clone();
+                let result = place::done(text, files.into_iter().collect());
+                p.s.outcome(&sid, &turn, result);
+                let case = format!("{stands:?} goal {goal} text {text:?} file {file}");
+                let given = posts(&p.s, DeliveryKind::File).len();
+                assert_eq!(given, usize::from(file), "{case}");
+                let words = posts(&p.s, DeliveryKind::Answer);
+                assert_eq!(words.contains(&"done".into()), !text.is_empty(), "{case}");
+                let mut notices = posts(&p.s, DeliveryKind::Notice);
+                notices.retain(|n| n.contains("[Project"));
+                let due = usize::from(stands != Stands::Same);
+                assert_eq!(notices.len(), due, "{case}: {notices:?}");
+                assert!(notices.iter().all(|n| n.contains(stands.says())), "{case}");
+            }
+        }
+        // Text written outside any turn: no revision answers for it.
+        let (mut p, source, turn) = working(false);
+        let sid = p.sid.clone();
+        p.s.complete(&sid, &turn, "left it running");
+        stands.becomes(&source);
+        for _ in 0..2 {
+            let late = AdapterEvent::LateText {
+                id: "l1".into(),
+                turn: Some(turn.clone()),
+                text: "the report".into(),
+            };
+            p.s.event(&sid, late);
+        }
+        let answers = posts(&p.s, DeliveryKind::Answer);
+        assert_eq!(answers, ["left it running", "the report"]);
+        let notices = posts(&p.s, DeliveryKind::Notice);
+        assert_eq!(notices.len(), 1, "{stands:?}: {notices:?}");
+        assert!(notices[0].contains("UNVERIFIED: it was written outside any turn"));
+        // What a turn cut at its deadline wrote.
+        let (mut p, source, turn) = working(false);
+        let sid = p.sid.clone();
+        stands.becomes(&source);
+        p.s.advance(11 * LOOK_MAX_MS);
+        let parts = vec![ResultPart {
+            text: "half of it".into(),
+            audience: None,
+        }];
+        let cause = InterruptCause::Requested;
+        p.s.outcome(&sid, &turn, TurnResult::Interrupted { cause, parts });
+        assert_eq!(posts(&p.s, DeliveryKind::Answer), ["half of it"]);
+        let mut notices = posts(&p.s, DeliveryKind::Notice);
+        notices.retain(|n| n.contains("[Project"));
+        assert_eq!(notices.len(), 1, "{stands:?}: {notices:?}");
+        assert!(notices[0].contains("UNVERIFIED"), "{notices:?}");
+    }
+}
+
+/// The same of what returns to another conversation: it is said in its text,
+/// and its mark has the revision only where a turn answers for it.
+#[test]
+fn every_return_says_where_it_comes_from() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Way {
+        Answer,
+        WithReport,
+        ReportOfACut,
+        Apart,
+        ApartAfterAnAnswer,
+    }
+    let report = |s: &Sim, text: &str| ControllerOp::Report {
+        commission: s.obs().consultations[0].id.0.clone(),
+        state: ReportState::Done,
+        text: text.into(),
+    };
+    for stands in Stands::ALL {
+        for way in [
+            Way::Answer,
+            Way::WithReport,
+            Way::ReportOfACut,
+            Way::Apart,
+            Way::ApartAfterAnAnswer,
+        ] {
+            let case = format!("{stands:?} {way:?}");
+            let (mut s, source) = sim();
+            let (one, two) = two(&mut s);
+            ask(&mut s, &one, ConsultScope::Conversation, Some("alpha"));
+            let (turn, _, _) = start(&mut s, &two);
+            if way == Way::ApartAfterAnAnswer {
+                s.complete(&two, &turn, "first word");
+                let (back, _, _) = start(&mut s, &one);
+                s.complete(&one, &back, "fine");
+            } else if way == Way::Apart {
+                let cut = TurnResult::interrupted(InterruptCause::Requested);
+                s.outcome(&two, &turn, cut);
+            }
+            stands.becomes(&source);
+            let done = report(&s, "judged");
+            match way {
+                Way::Answer => s.complete(&two, &turn, "judged"),
+                Way::WithReport => {
+                    call(&mut s, &two, Some(&turn), done);
+                    s.complete(&two, &turn, "it goes");
+                }
+                Way::ReportOfACut => {
+                    call(&mut s, &two, Some(&turn), done);
+                    let cut = TurnResult::interrupted(InterruptCause::Requested);
+                    s.outcome(&two, &turn, cut);
+                }
+                Way::Apart | Way::ApartAfterAnAnswer => {
+                    call(&mut s, &two, None, done);
+                }
+            }
+            let of_a_turn = !matches!(way, Way::Apart | Way::ApartAfterAnAnswer);
+            let compared = matches!(way, Way::Answer | Way::WithReport);
+            let revision = of_a_turn.then_some("alpha-0");
+            assert_eq!(given_at(&s, "judged").as_deref(), revision, "{case}");
+            let (_, inputs, context) = start(&mut s, &one);
+            let text = &inputs[0].text;
+            assert_eq!(text.matches("[Project").count(), 1, "{case}: {text}");
+            let says = if compared {
+                stands.says()
+            } else {
+                "UNVERIFIED"
+            };
+            assert!(text.contains(says), "{case}: {text}");
+            assert_eq!(text.contains("alpha-0"), of_a_turn, "{case}: {text}");
+            // What its receiver is told compares no revision nobody gave.
+            let status = told(context).status;
+            if stands == Stands::Changed {
+                assert!(status.contains("alpha-1"), "{case}: {status}");
+                assert_eq!(status.contains("alpha-0"), of_a_turn, "{case}: {status}");
+            }
+            // An earlier return keeps what it said.
+            if way == Way::ApartAfterAnAnswer {
+                assert_eq!(given_at(&s, "first word").as_deref(), Some("alpha-0"));
+            }
+        }
+    }
+}
+
+/// What a person is shown of a blocked commission is cut, and never what is
+/// said of its guide.
+#[test]
+fn a_long_word_of_a_blocked_commission_keeps_its_provenance() {
+    let (mut s, source) = sim();
+    let (one, two) = two(&mut s);
+    ask(&mut s, &one, ConsultScope::Conversation, Some("alpha"));
+    let (turn, _, _) = start(&mut s, &two);
+    source.change("alpha", &["NORTE.md"]);
+    let blocked = ControllerOp::Report {
+        commission: String::new(),
+        state: ReportState::Blocked,
+        text: "no way ".repeat(400),
+    };
+    call(&mut s, &two, Some(&turn), blocked);
+    s.complete(&two, &turn, "");
+    let shown = posts(&s, DeliveryKind::Notice).join("\n");
+    assert!(shown.contains("no way") && shown.len() < 2_000, "{shown}");
+    assert!(shown.contains("NOT CURRENT"), "{shown}");
 }

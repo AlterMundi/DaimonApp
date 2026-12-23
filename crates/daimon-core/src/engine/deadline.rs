@@ -336,7 +336,7 @@ impl Core {
                 covers: &covers,
             };
             let by = Provenance::of(Born::Turn(turn));
-            self.deliver_parts(&by, Stage::Interim, &to, &[&part]);
+            self.deliver_parts(&by, Stage::Unfinished, &to, &[&part]);
         }
     }
 

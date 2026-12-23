@@ -23,13 +23,16 @@ pub(crate) enum Stage {
     Final,
     /// The work goes on: its result comes later.
     Interim,
+    /// What there is of a work that was cut: shown as progress, and nothing
+    /// follows it.
+    Unfinished,
 }
 
 impl Stage {
     fn kind(self) -> DeliveryKind {
         match self {
             Self::Final => DeliveryKind::Answer,
-            Self::Interim => DeliveryKind::Progress,
+            Self::Interim | Self::Unfinished => DeliveryKind::Progress,
         }
     }
 }
@@ -118,15 +121,17 @@ impl Core {
         taken
     }
 
-    /// The files of a result for one destination.
+    /// The files of a result for one destination. `given`: some of them were
+    /// given there before, which is no less of a result.
     pub(crate) fn deliver_all(
         &mut self,
         by: &Provenance,
         stage: Stage,
         to: &To<'_>,
         files: Vec<TurnFile>,
+        given: bool,
     ) {
-        if files.is_empty() {
+        if files.is_empty() && !given {
             return;
         }
         for file in files {
@@ -203,7 +208,7 @@ impl Core {
         to: &To<'_>,
         late: Option<&Late<'_>>,
     ) {
-        let Some(warning) = by.warning().filter(|_| stage == Stage::Final) else {
+        let Some(warning) = by.warning().filter(|_| stage != Stage::Interim) else {
             return;
         };
         if to.address.surface == Surface::Internal {
@@ -225,8 +230,60 @@ impl Core {
         }
     }
 
-    /// Makes a delivery. Only here: everything that leaves goes through the
-    /// functions of this module.
+    /// Queues the core's own words to an address, about no turn. `conversation`: the one it is
+    /// about, so that a handover waits for it (it may cover no original).
+    /// About given originals, it is for their audience (one per turn), so a
+    /// private one stays private. An item between conversations has no human
+    /// audience of its own.
+    pub(crate) fn notice(
+        &mut self,
+        conversation: Option<&ConversationId>,
+        address: ReturnAddress,
+        covers: Vec<OriginalId>,
+        text: String,
+    ) {
+        let id = crate::ids::DeliveryId::new(self.next_id("d"));
+        let internal = address.surface == Surface::Internal;
+        let audience = covers
+            .first()
+            .and_then(|o| self.state.originals.get(o))
+            .map(|o| o.audience.clone())
+            .filter(|a| !matches!(a, Audience::Conversation { .. }))
+            .unwrap_or(Audience::Everyone);
+        self.put_delivery(Delivery {
+            id: id.clone(),
+            conversation: conversation.cloned(),
+            turn: None,
+            covers,
+            destination: address,
+            audience,
+            part: 0,
+            parts: 1,
+            kind: DeliveryKind::Notice,
+            text,
+            file: None,
+            state: if internal {
+                DeliveryState::Published {
+                    message: None,
+                    at: self.now,
+                }
+            } else {
+                DeliveryState::Pending
+            },
+            created_at: self.now,
+            late: None,
+            said: None,
+        });
+        self.emit(EventKind::Delivery {
+            delivery: id,
+            state: "pending".into(),
+            by: None,
+            reason: None,
+        });
+    }
+
+    /// Makes a delivery of a turn. Deliveries are made only in this module: what
+    /// leaves goes through its functions.
     fn create(
         &mut self,
         turn: Option<&TurnId>,

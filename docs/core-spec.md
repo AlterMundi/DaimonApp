@@ -1009,16 +1009,27 @@ steer enters a running turn only when both have the same one, or both none.
   form for the harness's own subagents. The kit writes it before the inputs,
   as the project's word and not a person's. Claude and Codex give the short
   form to each subagent by their `SubagentStart` hook; `project_given` says
-  whether the serving process does.
+  whether the serving process does. What a subagent finds comes back into the
+  turn that started it, and leaves with that turn's provenance; the short form
+  asks it to name the revision it used, which is an instruction and is not
+  checked.
 - The session remembers which revision it was given (`Session.projects`): one
   whose guide it was handed whole in a turn the harness took, or one proven to
   have the same guide. It forgets it at a compaction.
-- Every result ends with one line, also a report whose turn was cut or that was
-  made apart from it, and an answer made of files alone: the project, the
-  revision, and `current at its return`, `NOT CURRENT` with the files that
-  changed, or `UNVERIFIED` with the reason. It goes with a consultation's
-  return, with the event of a request another entry made, and as one notice per
-  destination after a person's answer when it is not current.
+- Work is born with its provenance (`provenance.rs`), and nothing that sends
+  works it out: a turn's is the project and revision it was given and the line
+  written when it ended; a report or a text no turn answers for has none, with
+  the reason, whatever was said before of the same commission; what another
+  entry gave has what that entry said, and none when it said nothing.
+  `Provenance::of` is the only way to one. A return and an event are made of a
+  `Told`, which only a provenance gives.
+- The line it says: the project, the revision, and `current at its return`,
+  `NOT CURRENT` with the files that changed, or `UNVERIFIED` with the reason. It
+  ends a consultation's return and the event of a request another entry made. A
+  person gets it as a notice after the work, once for each work and
+  destination, when it is not current. Deliveries are made in one module
+  (`engine/door.rs`), which needs the provenance and whether the work ends
+  there, and alone decides that notice.
 - A result is delivered once, as the harness wrote it. The core never gives it
   back to be done again: whoever asked reads the line and decides (ADR 0012).
   A turn whose harness compacted says that too.

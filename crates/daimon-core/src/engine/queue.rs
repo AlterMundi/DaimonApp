@@ -11,11 +11,10 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
-    DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
-    Obligation, ObligationState, Original, Phase, ProjectMark, Receipts, ReturnAddress, Session,
-    SessionState, Shown, Surface, SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult,
-    TurnState, WakeClass,
+    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Evidence,
+    EvidenceKind, FenceReason, InputKind, InterruptCause, Obligation, ObligationState, Original,
+    Phase, ProjectMark, Receipts, ReturnAddress, Session, SessionState, Shown, Surface,
+    SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// An original as a transport hands it to the core.
@@ -1047,58 +1046,6 @@ impl Core {
         };
         self.notice(Some(conversation), home, covers, text);
         true
-    }
-
-    /// Queues a core notice to an address. `conversation`: the one it is
-    /// about, so that a handover waits for it (it may cover no original).
-    /// About given originals, it is for their audience (one per turn), so a
-    /// private one stays private. An item between conversations has no human
-    /// audience of its own.
-    pub(crate) fn notice(
-        &mut self,
-        conversation: Option<&ConversationId>,
-        address: ReturnAddress,
-        covers: Vec<OriginalId>,
-        text: String,
-    ) {
-        let id = crate::ids::DeliveryId::new(self.next_id("d"));
-        let internal = address.surface == Surface::Internal;
-        let audience = covers
-            .first()
-            .and_then(|o| self.state.originals.get(o))
-            .map(|o| o.audience.clone())
-            .filter(|a| !matches!(a, Audience::Conversation { .. }))
-            .unwrap_or(Audience::Everyone);
-        self.put_delivery(Delivery {
-            id: id.clone(),
-            conversation: conversation.cloned(),
-            turn: None,
-            covers,
-            destination: address,
-            audience,
-            part: 0,
-            parts: 1,
-            kind: DeliveryKind::Notice,
-            text,
-            file: None,
-            state: if internal {
-                DeliveryState::Published {
-                    message: None,
-                    at: self.now,
-                }
-            } else {
-                DeliveryState::Pending
-            },
-            created_at: self.now,
-            late: None,
-            said: None,
-        });
-        self.emit(EventKind::Delivery {
-            delivery: id,
-            state: "pending".into(),
-            by: None,
-            reason: None,
-        });
     }
 
     /// Starts every worker the stored sessions need (called at open).

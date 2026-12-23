@@ -332,6 +332,33 @@ fn a_guide_whose_origin_does_not_answer_is_unverified() {
     assert!(look.unverified.is_some() && look.guide.is_none());
 }
 
+/// The mark some editors begin a file with is no text: a map nobody wrote
+/// stays unwritten behind it, and a heading stays a heading.
+#[test]
+fn a_mark_of_the_encoding_is_no_text() {
+    for map in [
+        "\u{feff}# Map\n\nSTATUS: TO BE COMPLETED\n",
+        "\u{feff}STATUS: TO BE COMPLETED\n",
+        "# Map\n\n\u{feff}\n\u{feff}STATUS: TO BE COMPLETED\n",
+    ] {
+        assert!(unwritten(map), "{map:?}");
+    }
+    assert!(!unwritten("\u{feff}# Map\n\nWe go there.\n"));
+    let host = Host::new("bom");
+    host.write(
+        "NORTE.md",
+        "\u{feff}# Map\n\nSTATUS: TO BE COMPLETED\n\n[y](docs/plan.md#plan)\n",
+    );
+    host.write("docs/plan.md", "\u{feff}# Plan\n\nThe first section.\n");
+    host.commit();
+    let look = host.source().look("alpha", &[]);
+    let g = guide(&look);
+    let gaps = g.gaps.join("\n");
+    assert!(gaps.contains("is still to be completed"), "{gaps}");
+    assert!(!gaps.contains("section"), "{gaps}");
+    assert!(g.text.contains("The first section."), "{}", g.text);
+}
+
 /// What a project does not state is a gap that is told, never invented.
 #[test]
 fn what_a_project_does_not_state_is_told() {

@@ -686,6 +686,16 @@ fn emit_answers(view: &Observation, flag: &Flag) {
             if let Some(stopped) = &answer.stopped_early {
                 body["stopped_early"] = json!(stopped);
             }
+            // As the production entry's: with the provenance of its turn.
+            if let Some(t) = view.turns.iter().find(|t| t.id.0 == answer.result) {
+                let told = t
+                    .provenance
+                    .tells(body["text"].as_str().unwrap_or_default());
+                body["text"] = json!(told.text());
+                if told.project().is_some() {
+                    body["project"] = json!(told.project());
+                }
+            }
             let r = flag.with(|s| {
                 s.register_obligation(&o, now())?;
                 s.emit(&obligation, &event, kind, &body, flag.me, now())

@@ -30,10 +30,16 @@ changed, and nothing in it said so (#1914, part of #1784).
    `UNVERIFIED` with the reason. Whoever asked decides whether to ask again.
    Commits that touch none of the guide's files change nothing. The wait for
    that comparison has a time limit; past it the result goes out `UNVERIFIED`.
+   All work is born with that provenance and nothing that sends works it out:
+   deliveries, returns and events cannot be made without one, and one place
+   decides what a person is told. What no turn answers for has no revision.
 7. **What is not known is said.** A guide whose origin did not answer is
    `UNVERIFIED`; a map nobody wrote is a gap; a harness that does not give its
    subagents the guide is named in the result.
-8. **The context grants nothing.** It is attributed, comes after the identity
+8. **A project's repository is not trusted.** Its text and names never begin a
+   line of ours, what it can make us say, keep and fetch is bounded, and what is
+   fetched goes to a repository of the entry's own.
+9. **The context grants nothing.** It is attributed, comes after the identity
    and the doctrine, and changes no permission, destination or policy.
 
 ## Rejected
@@ -44,6 +50,10 @@ changed, and nothing in it said so (#1914, part of #1784).
   nobody worked on, an earlier release that takes over repeats work that was
   done, and reports have to be carried from one round to the next. The issue
   asks that an old result never reads as current, and the line on it does that.
+
+- **Deciding at each output** whether its work was current, from what it
+  covered, the commission or the return before. Each review found another output
+  that decided wrong.
 
 ## Consequences
 

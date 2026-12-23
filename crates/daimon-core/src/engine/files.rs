@@ -195,6 +195,7 @@ impl Core {
             return;
         }
         let (mut refused, mut sent) = (Vec::new(), Vec::<TurnFile>::new());
+        let mut given = false;
         for (i, f) in files.iter().enumerate() {
             if !self.addressed(turn, f, audience) {
                 continue;
@@ -206,6 +207,7 @@ impl Core {
                         == (destination.surface, &destination.conversation)
                     && &d.audience == audience
             });
+            given |= known;
             if known || sent.iter().any(|s| s.digest == f.digest) {
                 continue;
             }
@@ -227,7 +229,7 @@ impl Core {
             sent.push(file);
         }
         let by = Provenance::of(Born::Turn(turn));
-        self.deliver_all(&by, stage, to, sent);
+        self.deliver_all(&by, stage, to, sent, given);
         let text = format!("[Not sent. {}]", refused.join(" "));
         // Two messages of one turn that nothing answers are told once.
         let told = self.state.deliveries.values().any(|d| {

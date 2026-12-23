@@ -74,6 +74,8 @@ impl Statement {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Told {
     text: String,
+    /// How much of it is the work's, before what is said of its provenance.
+    work: usize,
     project: Option<ProjectMark>,
 }
 
@@ -150,12 +152,13 @@ impl Provenance {
     /// This text as it is given to whoever is no person.
     #[must_use]
     pub fn tells(&self, text: &str) -> Told {
-        let text = match (&self.says, text.trim_end()) {
-            (None, _) => text.to_string(),
-            (Some(says), "") => says.clone(),
-            (Some(says), text) => format!("{text}\n\n{says}"),
+        let (work, text) = match (&self.says, text.trim_end()) {
+            (None, _) => (text.len(), text.to_string()),
+            (Some(says), "") => (0, says.clone()),
+            (Some(says), text) => (text.len(), format!("{text}\n\n{says}")),
         };
         Told {
+            work: work.min(text.len()),
             text,
             project: self.project.clone(),
         }
@@ -167,6 +170,27 @@ impl Told {
     #[must_use]
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// The same with the work's own words cut by `cut`: what is said of its
+    /// provenance is never what is lost.
+    pub(crate) fn shortened(&self, cut: impl Fn(&str) -> String) -> String {
+        let (work, says) = self.text.split_at(self.work);
+        let short = cut(work);
+        if short == work.trim() {
+            return self.text.clone();
+        }
+        // What another entry said of it is in its text, which was cut.
+        match &self.project {
+            Some(p) if says.is_empty() => format!(
+                "{short}\n\n[Project {}: worked at {}.]",
+                p.id,
+                p.revision
+                    .as_ref()
+                    .map_or_else(|| "no known revision".into(), |r| format!("revision {r}"))
+            ),
+            _ => format!("{short}{says}"),
+        }
     }
 
     /// The project it was worked on for, at the revision that is known.

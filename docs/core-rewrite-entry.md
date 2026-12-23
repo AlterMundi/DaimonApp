@@ -652,9 +652,12 @@ project is added, renamed or removed with no restart.
   "compare": ["scripts/check_direction.py"]}]}
 ```
 
-`source` is any local clone: the entry reads commits from it, fetches the
-missing ones into it by their objects only, and moves none of its refs, its
-index or its files. `compare` (optional) lists paths whose change makes the
+`source` is any local clone, and is only read. What it lacks is fetched into a
+bare repository of the entry's own, `projects/ID.git` in its directory, which
+borrows the clone's objects: the command a session is given to read a file
+names that one, where every commit is. One fetch brings at most 512 MB, what it
+leaves when it is cut is removed, and a repository of more than 1 GB is begun
+again. `compare` (optional) lists paths whose change makes the
 guide change though the map does not link them; they are never read or run. A
 list that is not valid is used for nothing and is named in the refusal.
 `map_from` (optional) names the listed project whose guide holds this one's
@@ -671,6 +674,13 @@ and what that block links is compared and named). A session is given at most
 reads it at that commit. A symbolic link, a path outside the repository, a file
 that is not text and a missing one are not given, and are told as gaps.
 
+A project's repository is not trusted to speak for anybody. Its text is indented
+under the entry's own lines, whatever it uses to end a line, and its names are
+written with their control and invisible characters escaped, at most 200 bytes
+each. All the gaps take at most 4 KiB and at most 20 changed files are named;
+the entry keeps at most 256 KiB of a guide while it reads it. What git complains
+of goes to the service's log, not to the session.
+
 A conversation sets its project with the `project` tool (`set`, `clear`, or
 nothing to read it and the known ones); `consult` and `register_worker` take
 `project`. A session of the old engine names it in the first line of its
@@ -684,6 +694,8 @@ request, `[project: ID]`.
 | No `NORTE.md`, or one still to be completed | The guide is what there is, and the gap is told |
 | The guide changed under a result | It is delivered once, `NOT CURRENT` with the files: whoever asked decides whether to ask again |
 | The comparison at the return does not end | After 60 seconds the result is delivered `UNVERIFIED` |
+| One link cannot be read | Only that one is lost: a gap, and the result is `UNVERIFIED` |
+| A fetch is cut or too large | As an origin that does not answer; nothing of it stays |
 | More links or files than are read | A gap; what is not read is compared by its directory, or the result is `UNVERIFIED` |
 
 `projects_registry` is refused by an earlier entry: `rollback-check` names it.

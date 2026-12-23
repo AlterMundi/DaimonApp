@@ -45,6 +45,8 @@ const REPORT_MAX: usize = 16 * 1024;
 /// How much of a question a reminder repeats.
 const QUOTED: usize = 300;
 /// The key of a reminder to an executor, before the commission's id.
+/// What is shown to the human of a blocked commission's words, in characters.
+const SHOWN: usize = 1_000;
 /// Why a report no turn carries has no revision.
 const REPORTED_APART: &str = "it was reported apart from the turn that worked on it";
 const REMINDER: &str = "reminder:";
@@ -368,12 +370,7 @@ impl Core {
                 c.id, c.to
             )
         } else {
-            format!(
-                "Blocked: commission {}, {}: {}",
-                c.id,
-                Self::named(c),
-                clip(why, 1_000)
-            )
+            format!("Blocked: commission {}, {}: {}", c.id, Self::named(c), why)
         };
         self.notice_home(&c.from, c.original.iter().cloned().collect(), text);
     }
@@ -533,7 +530,7 @@ impl Core {
                 consultation: cid.clone(),
             });
         } else if state == CommissionState::Blocked && !shown {
-            self.show(&c, told.text());
+            self.show(&c, &told.shortened(|t| clip(t, SHOWN)));
         }
         Some(rid)
     }

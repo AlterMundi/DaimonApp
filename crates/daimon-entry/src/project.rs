@@ -38,6 +38,8 @@ use serde::Deserialize;
 const SCHEMA: &str = "daimon.projects/v1";
 const MAP: &str = "NORTE.md";
 const RULES: &str = "AGENTS.md";
+/// What some editors begin a file with.
+const BOM: char = '\u{feff}';
 /// The first line of a map nobody wrote yet (daimon-matrix).
 const PLACEHOLDER: &str = "STATUS: TO BE COMPLETED";
 
@@ -689,7 +691,10 @@ impl Git {
         }
         let body = self.run(&["cat-file", "blob", &e.oid], LOOK)?;
         match String::from_utf8(body) {
-            Ok(text) if !text.contains('\0') => Ok(text),
+            // A mark of the encoding is no text: a heading behind it is one.
+            Ok(text) if !text.contains('\0') => {
+                Ok(text.strip_prefix(BOM).map(str::to_string).unwrap_or(text))
+            }
             _ => Err("is not text".into()),
         }
     }
@@ -999,7 +1004,7 @@ fn differ(before: &BTreeMap<String, String>, now: &BTreeMap<String, String>) -> 
 /// Whether nobody wrote the map yet, by daimon-matrix's rule.
 fn unwritten(map: &str) -> bool {
     map.lines()
-        .map(str::trim)
+        .map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == BOM))
         .find(|l| !l.is_empty() && !l.starts_with('#'))
         .is_none_or(|l| l.starts_with(PLACEHOLDER))
 }
