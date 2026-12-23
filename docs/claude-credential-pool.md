@@ -949,92 +949,109 @@ call's usage windows for that slot, and moves to a second slot only when the
 first was refused before any work (quota) or is logged out. `pool-call.py call
 <socket> < request.json` sends one request by hand.
 
-## Login swap (renewing a slot's login in place)
+## Login swap
 
-`adapters/claude/login-swap.py` renews one enrolled slot's login without
-draining it and without moving any session: only the slot's
+`adapters/claude/login-swap.py` puts a new login into one enrolled slot
+without draining it and without moving any session: only the slot's
 `.credentials.json` changes. The directory, its `.claude.json`, history,
 pins and the pool file stay as they are, so every conversation keeps its
 history and the next request through the slot uses the new login. **It is not
 run on the live pool without the owner's explicit agreement for that case.**
-One slot at a time, one command at a time.
+
+The rule it keeps: the slot holds the old login or the new one, whole, and
+nothing of the tool stops the next attempt. It keeps no state besides one
+previous copy per slot, and nothing it does blocks another slot. Output names
+slots, states, dates and counts only.
+
+**The risk starts at signing in, not at the swap.** Signing in again may
+itself end the slot's current login at the provider (not known). So first,
+read-only:
 
 ```sh
-python3 -B adapters/claude/login-swap.py preflight "$pool_file" ai002   # read-only
-python3 -B adapters/claude/login-swap.py stage     "$pool_file" ai002
-python3 -B adapters/claude/login-swap.py login     "$pool_file" ai002   # the person signs in
-python3 -B adapters/claude/login-swap.py promote   "$pool_file" ai002 --confirm slot-1
-python3 -B adapters/claude/login-swap.py close     "$pool_file" ai002 --confirm slot-1
-python3 -B adapters/claude/login-swap.py revert    "$pool_file" ai002 --confirm slot-1   # instead of close
-python3 -B adapters/claude/login-swap.py list      "$pool_file"
+python3 -B adapters/claude/login-swap.py preflight "$pool_file" ai002
 ```
 
-`SLOT` is the pool's name for the slot or its directory's name; output names
-the pool's slot name, states, dates and counts only.
+It shows the slot's pinned sessions, consoles and active sessions, the other
+slots' state, headroom and login end, how many could take its sessions over,
+and whether failover is on. Sign in only when other slots can carry them.
 
-**The risk starts at `login`, not at `promote`.** Signing in again may itself
-end the slot's current login at the provider; that is not known (see below).
-So before `login`, `preflight` shows, read-only, the slot's pinned sessions,
-consoles and active sessions, and the other slots that could take them over
-(state, headroom, login end, and whether failover is on). Sign in only when
-other slots can carry the slot's sessions. **`revert` is not a guaranteed way
-back:** the kept login may no longer be accepted.
+1. **Sign in, in a separate private directory**, never the slot's, as the
+   Gateway user, with the official command. The person's one-time code comes
+   back through a secure drop and is pasted into the same terminal, as in
+   [Adding a plan](#adding-a-plan). The command's output (the sign-in link)
+   goes only to a private file the operator reads, removed afterwards:
 
-- **stage** makes a private staging directory under the pool's state
-  directory. **login** runs `claude auth login --claudeai` there under
-  `script`: it reads the operator's terminal (the person's code comes back
-  through a secure drop and is pasted there, as in
-  [Adding a plan](#adding-a-plan)), and everything it prints, the sign-in link
-  included, goes only to the private file
-  `<stateDirectory>/login-swap/<slot>/login.txt` (0600), which the operator
-  reads for the link and which is deleted when the login ends. Then the
-  staged login is checked: first-party, the pool entry's account (compared,
-  never printed) and an end later than the slot's. The slot is untouched.
-- **promote** takes Claude Code's own locks in the slot directory
-  (`.oauth_refresh.lock`, then `.storage-write.lock`), waiting for them and
-  never removing one that is not its own. Its lock is a directory made beside
-  the lock with a random marker inside, recorded (inode and marker) before a
-  no-replace rename moves it into place, so a lock of this tool always has a
-  record and anything else is left alone, however old. Under the locks it
-  reads the slot's login, keeps it, and replaces the file only if it is still
-  exactly that login (read again just before the atomic replace). It deletes
-  the staging copy, since two holders of one refresh token would spend it.
-  `promoted` needs, in this order: `claude auth status` in the slot is
-  first-party and the same account, one real answer comes from the slot, and
-  a fresh read of the slot's file after that answer is the staged login or a
-  refresh of it (the same bytes, or the same `refreshTokenExpiresAt` to the
-  millisecond, which a refresh keeps and another sign-in does not share).
-  Otherwise the state is `promoted_unverified` or `overwritten`. Every step is
-  recorded before the next, so running `promote` again after a cut anywhere
-  finishes it; on a finished promotion it checks again.
-- **close** checks again and only then deletes the kept login. Until a
-  promotion is closed the operation is open: `stage` refuses with
-  `operation_open` and its two exits, `promote` (check again) and `revert`.
-- **revert** drops the stage before a swap. After one, it puts the kept login
-  back under the same locks only while the slot still holds the promoted
-  login (or a refresh of it), and refuses a newer login (`newer_login`) or one
-  it cannot tell (`unknown_login`); verified the same way, then `close`.
-- Every command is bound to the slot, account and directory recorded at
-  `stage` (`slot_changed`, `account_changed`).
+   ```sh
+   umask 077
+   new=$(mktemp -d)                                  # 0700
+   out=$(mktemp)                                     # 0600
+   CLAUDE_CONFIG_DIR="$new" script -q -f -c 'claude auth login --claudeai' "$out" >/dev/null
+   # read the link from "$out" in another pane while it waits; after it ends:
+   shred -u "$out"
+   ```
 
-**Running conversations (observed, Claude Code 2.1.325, 2.1.345, 2.1.346,
-2.1.354).** Measured with the installed binaries against fake Anthropic
+2. **Check** (writes nothing): the new login is first-party, the slot's
+   account (compared, never printed), and ends later than the slot's.
+
+   ```sh
+   python3 -B adapters/claude/login-swap.py check "$pool_file" ai002 "$new"
+   ```
+
+3. **Swap**:
+
+   ```sh
+   python3 -B adapters/claude/login-swap.py swap "$pool_file" ai002 "$new" --confirm slot-1
+   ```
+
+   One short process. It checks again, takes Claude Code's own locks in the
+   slot (`.oauth_refresh.lock`, then `.storage-write.lock`), reads the slot's
+   login again and goes on only if it did not change, keeps it as the slot's
+   one previous copy (`<stateDirectory>/login-swap/<slot>.previous.json`,
+   0600, replaced by the next swap), replaces the file atomically, and
+   releases the locks on every exit, errors included. Then: `claude auth
+   status` in the slot is first-party and the same account, one real answer
+   comes from the slot, and a fresh read of its file after that answer is the
+   new login or a refresh of it (the same bytes, or the same
+   `refreshTokenExpiresAt` to the millisecond, which a refresh keeps and
+   another sign-in does not share). Only then is the new directory's copy
+   deleted and the state `swapped`. Otherwise `unconfirmed` (exit 2) and the
+   copy stays: run `swap` again, which repeats the swap if the slot holds the
+   old login, or confirms if it holds the new one. After `swapped`, a rerun
+   says `no_new_login`. Remove `$new` afterwards.
+
+A cut anywhere leaves the slot whole, and `swap` again repeats or confirms.
+**There is no way back in the tool:** the previous copy is kept, but the
+provider may no longer accept it; the way out of a bad login is a new sign-in.
+
+**Locks.** Claude Code's locks are empty directories. A lock that exists when
+`swap` wants it is waited for up to 10 s and then reported (`lock_held`, with
+its age, and `owner`: `login-swap` when a marker this tool writes beside the
+locks is there, otherwise `other`); the tool never removes it. There is no
+manual step: Claude Code itself takes over a lock older than about a minute at
+its next refresh (measured below), so `swap` is simply run again later. This
+tool's own locks stay empty for the same reason (a lock with anything inside
+is never taken over by 2.1.325 or 2.1.346).
+
+**Running Claude Code when the file changes (observed).** Installed 2.1.325,
+2.1.345, 2.1.346 (the pool's binary) and 2.1.354 against fake Anthropic
 endpoints, in a network namespace with no route out, with fake tokens:
 
 | Case | What the running process does |
 |---|---|
 | The file is replaced; the next request gets a 401 | Reads the file again and retries with the new login, without a refresh |
 | The file is replaced; the held access token comes due | Reads the file again and uses the new login, without a refresh |
-| The file is replaced while the process is refreshing the old login | Its refresh with the old refresh token completes, but it does not write the result over the changed file; it uses the new login |
-| The lock is held (by this tool) when the process needs a refresh | It waits, then reads the file again and uses the new login; it does not steal an ownerless lock (after a wait of some seconds it gives up that refresh with "another Claude Code process is refreshing it") |
+| The file is replaced while it refreshes the old login | Finishes that refresh but does not write it over the changed file; uses the new login |
+| A lock is held while it needs a refresh | Waits (about 8 s on 2.1.325/2.1.346, 15 s on 2.1.354), reads the file again and uses the new login if there is one; otherwise gives up that refresh ("another Claude Code process is refreshing it") |
+| An empty lock, with or without an owner file naming a dead process, older than about a minute | Takes it over and refreshes: at 70 s and older on every version, and at 45 s plus its 16 s wait on 2.1.354; not at 20 s, nor at 45 s plus an 8 s wait on 2.1.325/2.1.346 |
+| A lock left by a Claude Code killed mid-refresh, a few seconds old | Not taken over yet (it lapses as above) |
+| A lock directory with a file inside, ten minutes old | Never taken over by 2.1.325 or 2.1.346; 2.1.354 sets it aside |
 
 So no observed version writes an old login back over a newer one. If one did,
-the slot's end date would fall back: `promote` reports `overwritten`, the
-slot's login-end incident does not resolve, and the exit is a new sign-in
-(`preflight`, `stage`, `login`, `promote`); the staging copy is gone by then on purpose.
-Not observed: the real token endpoint's answers (whether a new sign-in
-revokes the older login's tokens, whether refresh tokens are single-use,
-whether a refresh keeps `refreshTokenExpiresAt`).
+the slot's end date would fall back, `swap` would report `unconfirmed`, the
+slot's login-end incident would not resolve, and the exit is a new sign-in.
+Not observed: the real token endpoint's answers (whether a new sign-in ends
+the older login, whether refresh tokens are single-use, whether a refresh
+keeps `refreshTokenExpiresAt`).
 
 ## Inventory (ITACA, 2026-12-05)
 
