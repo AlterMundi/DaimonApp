@@ -24,6 +24,9 @@ R8. #Rewrite withdraws one request by itself, with no Stop: while Alpha works
    on it (Alpha finishes; the answer is kept and never read), and after an
    answer that did not say it was the end. The old engine's own request is
    withdrawn too, so it holds back no move of Alpha; a fresh one is answered.
+R9. The same while the request waits in the old engine, behind a turn of a
+   portable Alpha that nothing can steer: Alpha is never given it, and a
+   fresh one is answered.
 R5. The Gateway refuses (no topic of that name; #Rewrite itself): #Rewrite
    reads the refusal, which is final.
 R6. Alpha served by a portable session: one request, one answer.
@@ -290,18 +293,19 @@ def native(x):
     report('R4 a Stop while the answer is pending: kept, never read', counts)
 
 
+def withdraw(x, c):
+    at_rest(x)
+    x.say(f'No need of commission {c["id"]}, which is still open [fixture:report=declined:not needed]')
+    wait('the request is withdrawn', lambda: requests(x, c['id']) == ['withdrawn']
+         and [s for _, s in obligations(x, c['id'])] == ['withdrawn'], 30)
+    wait("the old engine's request too", lambda: [p for p, _ in old_requests(x, c['id'])] == ['withdrawn'], 30)
+
+
 def withdrawn(x):
     """R8: the conversation that asked withdraws its own request."""
-    def withdraw(c):
-        at_rest(x)
-        x.say(f'No need of commission {c["id"]}, which is still open [fixture:report=declined:not needed]')
-        wait('the request is withdrawn', lambda: requests(x, c['id']) == ['withdrawn']
-             and [s for _, s in obligations(x, c['id'])] == ['withdrawn'], 30)
-        wait("the old engine's request too", lambda: [p for p, _ in old_requests(x, c['id'])] == ['withdrawn'], 30)
-
     m = f'reverse-withdrawn-{time.time_ns()}'
     c = ask(x, m)
-    alpha_answers(x, c['id'], m, f'Alpha answers {m}', meanwhile=lambda: withdraw(c))
+    alpha_answers(x, c['id'], m, f'Alpha answers {m}', meanwhile=lambda: withdraw(x, c))
     wait('the answer is kept, not read', lambda: [
         e for e in x.events(x.rewrite) if m in json.dumps(e['body']) and (e['receipt'] or '').startswith('suppressed:')], 30)
 
@@ -310,7 +314,7 @@ def withdrawn(x):
     alpha_answers(x, c['id'], late, f'Alpha answers {late}', declares=False)
     wait('#Rewrite read the answer', lambda: x.harness_read(f'Alpha answers {late}'), 60)
     before = [s for _, s in obligations(x, c['id'])] + [p for p, _ in old_requests(x, c['id'])]
-    withdraw(c)
+    withdraw(x, c)
     time.sleep(3)
     counts = {'read': x.harness_read(f'Alpha answers {m}'), 'returned': len(returned(x, m)),
               'open_after_an_unconfirmed_answer': before, 'stopped': any(v['stopped'] for v in x.observe()['conversations'])}
@@ -399,6 +403,31 @@ def portable(x):
               'obligations': len(obligations(x, c['id']))}
     assert counts == {'requests_in_alpha': 1, 'read': 1, 'returned': 1, 'obligations': 1}, counts
     report('R6 #Rewrite asks a portable topic: one request, one answer', counts)
+
+
+def waiting(x):
+    """R9: withdrawn while it waits behind a turn of the old engine (the portable Alpha of R6)."""
+    j, log, go = x.j, x.root / 'portable-7.jsonl', x.root / 'portable-7.jsonl.go'
+    m, busy = f'reverse-waiting-{time.time_ns()}', f'alpha-busy-{time.time_ns()}'
+    go.unlink(missing_ok=True)
+    j.admit(f'{busy} fixture-worker-waits', topic=7)
+    wait('Alpha is at work', lambda: busy in log.read_text(), 60)
+    c = ask(x, m)
+
+    def phase():
+        return [p for i, p, *_ in j.instructions(7) if i in {t for _, t in old_requests(x, c['id'])}]
+    wait('its request waits behind that turn', lambda: phase() == ['queued'], 60)
+    withdraw(x, c)
+    go.touch()
+    n = f'reverse-after-waiting-{time.time_ns()}'
+    fresh = ask(x, n)
+    wait('Alpha is given a fresh request', lambda: n in log.read_text(), 60)
+    wait('#Rewrite read its answer', lambda: returned(x, n, 'Alpha read the return.'), 60)
+    time.sleep(3)
+    counts = {'given_to_alpha': m in log.read_text(), 'returned': len(returned(x, m, 'Alpha read the return.')),
+              'obligation': [s for _, s in obligations(x, c['id'])], 'fresh': len(obligations(x, fresh['id']))}
+    assert counts == {'given_to_alpha': False, 'returned': 0, 'obligation': ['withdrawn'], 'fresh': 1}, (counts, phase())
+    report('R9 withdrawn while it waits behind a turn of the old engine: it never runs there', counts)
 
 
 def alpha_entry(x, key=None, name='Alpha', **extra):
@@ -946,7 +975,7 @@ def plant(x, cid, state, to, text='planted'):
 def main():
     # Alpha moves in R7 and is served by a portable session in R6; the late
     # rows have a short deadline: three rigs.
-    for rows, deadline in (('native,withdrawn,gateway_down,refused,born_new,app_session,moved,offline', None), ('portable', None), ('late', 8000),
+    for rows, deadline in (('native,withdrawn,gateway_down,refused,born_new,app_session,moved,offline', None), ('portable,waiting', None), ('late', 8000),
                            ('commits', None)):
         x = base.Rig(cross_engine=False, door=True)
         try:

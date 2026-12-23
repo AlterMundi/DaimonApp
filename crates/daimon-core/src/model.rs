@@ -1281,6 +1281,11 @@ pub struct Consultation {
     /// one an earlier release closed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commission: Option<Commission>,
+    /// Whoever asked withdrew it, by its own word: what still comes for it is
+    /// not given. Written with that word and never cleared. One closed with
+    /// `declined` before a withdrawal existed was only closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
 }
 
 impl Consultation {
@@ -1301,14 +1306,6 @@ impl Consultation {
             (None, ConsultationState::Returned { .. }) => CommissionState::Done,
             (None, _) => CommissionState::Asked,
         }
-    }
-
-    /// Whether whoever asked withdrew it, for one asked outside this core: a
-    /// `declined` of whoever serves it comes as a return, never as a report.
-    pub fn withdrawn(&self) -> bool {
-        let last = self.commission.as_ref().and_then(|m| m.reports.last());
-        self.state != ConsultationState::Open
-            && last.is_some_and(|r| r.state == ReportState::Declined)
     }
 
     /// The external work or the condition it waits for, when nobody was

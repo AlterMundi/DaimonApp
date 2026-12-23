@@ -809,6 +809,7 @@ impl Core {
                 serves,
                 ..Commission::default()
             }),
+            withdrawn: false,
         });
         self.emit(EventKind::ConsultationOpened {
             consultation: cid.clone(),
@@ -1493,7 +1494,7 @@ impl Core {
             }
             // Asked outside: closed by an answer, or withdrawn already.
             _ => {
-                c.withdrawn()
+                c.withdrawn
                     || c.commission
                         .as_ref()
                         .is_some_and(|m| m.state.closes() && m.reports.is_empty())
@@ -1515,6 +1516,7 @@ impl Core {
             turn: None,
         });
         c.commission = Some(m);
+        c.withdrawn = true;
         let (cid, request) = (c.id.clone(), c.request.clone());
         let last = c.last_return().unwrap_or(&request).clone();
         self.close(c, last);

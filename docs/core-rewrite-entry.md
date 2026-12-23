@@ -1835,7 +1835,11 @@ somebody closes it.
   answer that comes in between is suppressed too. The old engine reads the
   withdrawal in its next pass and withdraws its own request, so the row holds
   back no move of the topic that was asked. A conversation of the old engine
-  that asks still withdraws only by a Stop.
+  that asks still withdraws only by a Stop. The withdrawal is a fact of the
+  consultation (`withdrawn`): one closed with `declined` by an earlier release
+  was only closed, and stays so. Entries of different versions: one from before
+  the withdrawal runs a request that already waited in its queue, and only its
+  answer is suppressed.
 - **Checks.** The first after `consultation_deadline_ms` (2 h in Ratios), then
   each twice as late, at most 24 h apart. After `commission_checks` (4) over
   the commission's whole life it is `blocked`, shown once, and not checked
