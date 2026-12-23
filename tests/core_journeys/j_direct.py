@@ -9,6 +9,10 @@ D2. Beta restarts while it holds the request: the answer is neither lost
     nor received twice.
 D3. a Stop in Alpha withdraws the request; Beta's later answer is
     suppressed.
+D5. Alpha withdraws one request of several by itself, with no Stop: Beta,
+    which runs it already, finishes it, and its answer is suppressed.
+D6. Alpha withdraws a request that waits behind Beta's turn: it never runs.
+    A new request is answered after both.
 D4. a conversation the old engine owns is still asked through the old
     engine: the request stays pending in the ledger for it.
 
@@ -205,6 +209,58 @@ def stop_withdraws():
         assert not answers(alpha, 'Beta'), alpha.observe()['originals']
 
 
+def withdraw(node, cid):
+    """The conversation withdraws its request with its own `report`."""
+    node.say(f'No need of commission {cid}, which is still open [fixture:report=declined:not needed]')
+
+
+def of(flag, cid):
+    """The ledger's request of a consultation, its obligation, and the
+    receipts of what came for it."""
+    [(request, oid, state)] = rows(flag, 'SELECT r.state, o.id, o.state FROM requests r JOIN obligations o'
+                                         f" ON o.id = r.obligation WHERE r.consultation = '{cid}'")
+    return request, state, [r for (r,) in rows(
+        flag, f"SELECT receipt FROM obligation_events WHERE obligation = '{oid}'")]
+
+
+def fresh(alpha, beta, before):
+    """The positive control: a new request is answered and read."""
+    alpha.say('Ask again [fixture:consult=Beta]')
+    wait('the fresh answer', lambda: len(answers(alpha, 'Beta')) == before + 1, 30)
+
+
+def withdraws_running():
+    with pair() as (alpha, beta, flag):
+        alpha.say('Ask [fixture:consult=Beta,consulted_slow=4000]')
+        wait("Beta's turn", lambda: any(t['state'] == 'running' for t in beta.observe()['turns']))
+        cid = consultation(alpha)['id']
+        withdraw(alpha, cid)
+        wait('the withdrawal', lambda: of(flag, cid)[:2] == ('withdrawn', 'withdrawn'))
+        assert any(t['state'] == 'running' for t in beta.observe()['turns']), 'Beta was cut'
+        wait("Beta's answer, suppressed", lambda: of(flag, cid)[2] == ['suppressed:request withdrawn'], 30)
+        assert [(o['outcome'], o['answers']) for o in asked(beta)] == [('settled', 1)], asked(beta)
+        assert not answers(alpha, 'Beta'), alpha.observe()['originals']
+        assert not any(c['stopped'] for c in alpha.observe()['conversations'])
+        fresh(alpha, beta, 0)
+
+
+def withdraws_waiting():
+    with pair() as (alpha, beta, flag):
+        beta.say('Work [fixture:slow=6000]')
+        wait("Beta's own turn", lambda: any(t['state'] == 'running' for t in beta.observe()['turns']))
+        alpha.say('Ask [fixture:consult=Beta]')
+        [o] = wait('the request at Beta', lambda: asked(beta))
+        assert o['outcome'] == 'queued', o
+        cid = consultation(alpha)['id']
+        withdraw(alpha, cid)
+        wait('it is not to run', lambda: [o['outcome'] for o in asked(beta)] == ['interrupted'])
+        assert any(t['state'] == 'running' for t in beta.observe()['turns']), "Beta's own turn was cut"
+        fresh(alpha, beta, 0)
+        [first] = [q for q in asked(beta) if q['id'] == o['id']]
+        assert first['outcome'] == 'interrupted' and not first['attempts'], first
+        assert of(flag, cid) == ('withdrawn', 'withdrawn', []), of(flag, cid)
+
+
 def old_owner():
     with pair() as (alpha, beta, flag):
         with contextlib.closing(sqlite3.connect(flag, timeout=10)) as db, db:
@@ -221,4 +277,6 @@ if __name__ == '__main__':
     run([('D1 a goal turn consults another conversation of the engine directly', goal_asks),
          ('D2 a restart of the asked entry loses and repeats nothing', restart_holds),
          ('D3 a Stop withdraws the request; the late answer is suppressed', stop_withdraws),
+         ('D5 a conversation withdraws its running request by itself; the late answer is suppressed', withdraws_running),
+         ('D6 a conversation withdraws its waiting request: it never runs', withdraws_waiting),
          ('D4 a conversation of the old engine is still asked through it', old_owner)])
