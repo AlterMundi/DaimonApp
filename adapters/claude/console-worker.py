@@ -3686,26 +3686,44 @@ class SettleInvalid(ValueError):
     """The settle request or selection is invalid; nothing was changed."""
 
 
-def destination_history(profile, native, workspace):
-    """Whether any copy of NATIVE's history is in WORKSPACE, in any of the
-    configuration directories that can hold it. This is what a settle's
+def history_moved(profile, native, source, workspace):
+    """Whether some of NATIVE's history already left SOURCE for WORKSPACE, so
+    the old directory can no longer serve it alone. This is what a settle's
     `effects` reports on a refusal: Gateway keeps abort fenced while it is
-    true, since restoring the previous directory would strand that history.
-    False only when every place was read and holds nothing; unsure is True."""
+    true. For each configuration directory that can hold the session:
+    - the transcript is in WORKSPACE and gone from SOURCE (moved), or both
+      names are the same file or hold identical bytes (a crash between the
+      link and the unlink): moved;
+    - the session directory (subagents) is in WORKSPACE and gone from SOURCE:
+      moved (it is renamed whole);
+    - anything unreadable: unsure, so moved.
+    A copy in WORKSPACE that differs from the one SOURCE still holds was not
+    moved by anyone here (an old unrelated copy): it does not count."""
     try:
         configs = transcript_configs(profile, native)
     except Exception:  # noqa: BLE001 - unreadable pool: unsure
         return True
-    for config in configs:
-        transcript = cmw.workspace_transcript(config, workspace, native)
-        for entry in (transcript, transcript.with_suffix("")):
-            try:
-                os.lstat(entry)
+
+    def present(path):
+        try:
+            return os.lstat(path)
+        except FileNotFoundError:
+            return None
+    try:
+        for config in configs:
+            new_file = cmw.workspace_transcript(config, workspace, native)
+            old_file = cmw.workspace_transcript(config, source, native)
+            new, old = present(new_file), present(old_file)
+            if new is not None:
+                if old is None or (new.st_dev, new.st_ino) == (old.st_dev, old.st_ino):
+                    return True
+                if (new.st_size == old.st_size
+                        and Path(new_file).read_bytes() == Path(old_file).read_bytes()):
+                    return True
+            if present(new_file.with_suffix("")) is not None and present(old_file.with_suffix("")) is None:
                 return True
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return True
+    except OSError:
+        return True
     return False
 
 
@@ -3715,15 +3733,17 @@ def settle_effects(path, request):
     try:
         profile, _ = load_profile(path)
         workspace, native = request["workspace"], request.get("sessionId")
+        source = request.get("from") or profile["workspace"]
     except Exception:  # noqa: BLE001 - nothing readable to look at: unsure
         return True
     if native is None:
         # No native session: no history of one can be anywhere.
         return False
     if not (isinstance(native, str) and cmw.canonical_uuid(native) and isinstance(workspace, str)
-            and os.path.isabs(workspace)):
+            and os.path.isabs(workspace) and isinstance(source, str) and os.path.isabs(source)
+            and source != workspace):
         return True
-    return destination_history(profile, native, workspace)
+    return history_moved(profile, native, source, workspace)
 
 
 def settle_workspace(path, request):

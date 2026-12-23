@@ -388,14 +388,16 @@ conflict never asks it, so a divergent copy left in the old directory does
 not hold later turns. A crash between copies is finished by the retry.
 
 A settle that does not complete reports `effects` from the files, not from
-its own attempt: false only when no copy of the session's history is in the
-new directory in any configuration directory (unsure is true). Gateway
-withdraws its fence, leaving abort available, only for `effects: false`;
-otherwise abort is refused and rerunning the settle with the same ID
-completes the move once the writer is gone. A conflicting old copy of the
-session already in the new directory also counts as history there: abort
-stays fenced and the exit is forward (set the stray copy aside, settle
-again). The guard is a required
+its own attempt, by the question abort depends on: can the old directory
+still serve the session? It is true when, in any configuration directory,
+the new directory has the transcript and the old one no longer does, both
+names are the same file or hold identical bytes (a crash between link and
+unlink), the session directory left the old one for the new one, or
+something is unreadable. A copy in the new directory that differs from the
+one the old directory still holds was not moved: an old unrelated copy does
+not count. Gateway withdraws its fence, leaving abort available, only for
+`effects: false`; otherwise abort is refused and rerunning the settle with
+the same ID completes the move once the writer is gone. The guard is a required
 argument of `relocate_everywhere` and `relocate_transcript`; the code-mode
 worker (one Claude process per turn, started after the move) passes
 `no_resident_writer`. Otherwise nothing moves: the settle refuses

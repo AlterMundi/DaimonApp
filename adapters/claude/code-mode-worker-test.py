@@ -5089,7 +5089,7 @@ class ConsoleWorkspaceSettle(unittest.TestCase):
                              (False, "console_stop_unconfirmed", True))
         # Unsure (an unreadable pool) is true too.
         with patch.object(self.worker, "transcript_configs", side_effect=OSError("unreadable")):
-            self.assertTrue(self.worker.destination_history({}, self.native, str(self.new)))
+            self.assertTrue(self.worker.history_moved({}, self.native, str(self.old), str(self.new)))
         # The writer gone: the same settle completes the move.
         self.worker.unit_ended = lambda name: True
         self.worker.native_processes = lambda native: False
@@ -5097,6 +5097,36 @@ class ConsoleWorkspaceSettle(unittest.TestCase):
         self.assertTrue(done["settled"], done)
         self.assertTrue(self.transcript(self.earlier, self.new).is_file())
         self.assertFalse(self.transcript(self.earlier, self.old).exists())
+
+    def test_a_stray_copy_in_the_new_directory_is_not_a_move_but_a_half_done_link_is(self):
+        self.fake = self.make_console(alive=False)
+        self.worker.unit_ended = lambda name: False
+        self.worker.native_processes = lambda native: True
+        stray = self.transcript(self.served, self.new)
+        stray.parent.mkdir(parents=True)
+        # An old unrelated copy of the session, divergent from the one /old
+        # still holds: nothing was moved, so a clean refusal leaves abort open.
+        stray.write_text("old unrelated copy\n")
+        refused = self.settle()
+        self.assertEqual((refused["settled"], refused["effects"]), (False, False), refused)
+        # The same with a stray subagents directory while /old keeps its own.
+        (self.transcript(self.served, self.old).with_suffix("") / "subagents").mkdir(parents=True, exist_ok=True)
+        (stray.with_suffix("") / "subagents").mkdir(parents=True)
+        self.assertFalse(self.settle()["effects"])
+        stray.unlink()
+        # A crash between link and unlink: the same file under both names.
+        os.link(self.transcript(self.served, self.old), stray)
+        self.assertTrue(self.settle()["effects"])
+        # Identical bytes under two files count as moved too.
+        stray.unlink()
+        stray.write_bytes(self.transcript(self.served, self.old).read_bytes())
+        self.assertTrue(self.settle()["effects"])
+        # The session directory gone from /old and present in /new: moved.
+        stray.unlink()
+        (stray.with_suffix("") / "subagents").rmdir()
+        stray.with_suffix("").rmdir()
+        self.transcript(self.served, self.old).with_suffix("").rename(stray.with_suffix(""))
+        self.assertTrue(self.settle()["effects"])
 
     def test_a_conflicting_earlier_slot_copy_is_kept_and_reported(self):
         self.transcript(self.earlier, self.new).parent.mkdir(parents=True)
