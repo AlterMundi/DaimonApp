@@ -849,8 +849,10 @@ continuation left `uncertain` is told at the home.
 A session that does not open (`open_failed`, a worker that ends before it opens,
 an adapter that does not start) is tried again with a new worker after
 `retry_backoff_ms`, doubled each time up to `retry_backoff_max_ms`, and at once
-when a human writes. From the second failure in a row its human is told, once
-until it opens.
+when a human writes. From the second failure in a row its human is told why and
+what they can do, once until it opens, and then that it is open again
+(`Conversation.told_closed`, stored: a renewed session, or the next start of the
+entry, may be what ends it).
 *Late text* (#1680): what a native session writes outside any turn, after an
 interrupt or woken by its own background work, is published as its own text
 (`late_text {id, turn?, text}`), once per id, where the request that started the

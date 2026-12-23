@@ -503,8 +503,6 @@ pub(crate) struct Failures {
     pub count: u32,
     /// When it is tried again, with a new worker.
     pub retry_at: Option<Timestamp>,
-    /// Its human was told.
-    pub told: bool,
 }
 
 impl Link {
