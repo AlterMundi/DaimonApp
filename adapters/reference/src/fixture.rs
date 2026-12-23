@@ -6,8 +6,8 @@
 //! | Directive | Behaviour |
 //! |---|---|
 //! | `reply=TEXT` | answer with TEXT |
-//! | `slow=MS` | answer after MS milliseconds |
-//! | `hold` | keep the turn running until interrupted |
+//! | `slow=MS` | answer after MS milliseconds; in a goal's objective, each continuation |
+//! | `hold` | keep the turn running until interrupted; in a goal's objective, each continuation |
 //! | `parts=N` | answer in N parts |
 //! | `private=HUMAN` | add a part visible only to HUMAN |
 //! | `quota_once` | refuse before work with a quota reset, the first time |
@@ -608,11 +608,18 @@ impl Fixture {
                             },
                         });
                     }
+                    // Its objective says how long a step takes, whoever starts
+                    // it: this stop hook, or the core with its own prompt.
+                    let Directives { slow_ms, hold, .. } = parse(&self.goal.objective);
                     self.current = Some(Current {
                         turn: turn.clone(),
                         inputs: Vec::new(),
                         steered: Vec::new(),
-                        directives: Directives::default(),
+                        directives: Directives {
+                            slow_ms,
+                            hold,
+                            ..Directives::default()
+                        },
                         committed: true,
                         waiting,
                         consulted: None,
@@ -629,10 +636,12 @@ impl Fixture {
                         committed: true,
                     });
                     self.persist();
-                    self.timers.push((
-                        Instant::now() + Duration::from_millis(30),
-                        Timer::Complete(turn),
-                    ));
+                    if !hold {
+                        self.timers.push((
+                            Instant::now() + Duration::from_millis(slow_ms.unwrap_or(30)),
+                            Timer::Complete(turn),
+                        ));
+                    }
                 }
                 ContinuationDecision::Refuse { .. } => {}
             },

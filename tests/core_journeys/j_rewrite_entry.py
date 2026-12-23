@@ -1277,6 +1277,11 @@ def every_command_answers(x):
     """C. Every command and control of the app, in any spelling, with and
     without a goal, stopped or not, each sent twice under its id, while
     Telegram refuses everything: one answer in the app each."""
+    # The goal's turn runs until the Stop, however slow the machine is.
+    x.kill()
+    x.config['core']['turn_deadline_ms'] = 600000
+    (x.root / 'entry.json').write_text(json.dumps(x.config))
+    x.start()
     app = App(x)
     x.bot.refuse_when = lambda method, body: 502
     # (state, what is typed for the Topic, how its answer starts)
@@ -1302,7 +1307,7 @@ def every_command_answers(x):
     # the wait. One that works has nothing to resume.
     asked += [('goal waiting', '/GOAL RESUME', 'Goal resumed')]
     asked += [('goal working', t, a) for t, a in [
-        ('/goal edit [fixture:slow=15000] keep that', 'Goal set'), ('/GOAL RESUME', 'Nothing was paused'),
+        ('/goal edit [fixture:hold] keep that', 'Goal set'), ('/GOAL RESUME', 'Nothing was paused'),
         ('/status', 'State: working on its goal'), ('/renew', 'Not renewed: a turn is running'), ('/resume', nothing), ('/STOP', 'Stopp')]]
     asked += [('goal paused by the Stop', t, a) for t, a in [('/goal', 'Goal: paused'), ('/status', 'Status of')]]
 
@@ -1315,7 +1320,7 @@ def every_command_answers(x):
     table, sent = [], []
     for state, text, start in asked:
         if state == 'goal waiting':
-            wait('the goal waits', lambda: goal()['waiting'], 60)
+            wait('the goal waits', lambda: goal().get('waiting'), 60)
         if state == 'goal working' and table[-1][1].startswith('/goal edit'):
             wait('it works', lambda: any(t['continuation'] and t['state'] == 'running' and t['goal_revision'] == goal()['revision']
                                          for t in x.observe()['turns']))
