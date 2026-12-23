@@ -392,7 +392,10 @@ fn who(o: &Original) -> String {
         return "a member of the tribe (who is not recorded; not your paired human)".into();
     }
     match &o.author {
-        Author::Human { id } => format!("human:{id}"),
+        Author::Human { id } => match o.forwarded() {
+            Some(by) => format!("human:{id}, forwarding a message of {by}"),
+            None => format!("human:{id}"),
+        },
         other => format!("{other:?}"),
     }
 }

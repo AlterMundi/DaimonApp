@@ -196,7 +196,7 @@ pub struct Attachment {
 /// What a surface gave with an original beyond its text and files (review
 /// crosscheck 7f), kept from ingress as received: the original can then be
 /// handed back to another engine whole, and a move that cannot do so says
-/// what it would lose. The core reads only `author`.
+/// what it would lose. The core reads only `author` and `forwarded`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SurfaceEnvelope {
     /// The surface's kind of conversation (Telegram: `private`, `group`,
@@ -215,10 +215,44 @@ pub struct SurfaceEnvelope {
     /// entry wrote its paired human by default (`presumed`: a DaimonApp
     /// submission without an author, a Telegram update without `from`). A
     /// Tribu mention has none: its author is [`TRIBE_MEMBER`]. Absent: not recorded (an original kept before this
-    /// field, or a door that does not say), never taken as carried. The one
-    /// field the core reads.
+    /// field, or a door that does not say), never taken as carried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<AuthorEvidence>,
+    /// Who wrote what the author only forwarded, and when: the text and the
+    /// files are quoted, not the author's words. Absent: not a forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded: Option<String>,
+}
+
+/// Who wrote a forwarded Telegram message, and when, from the origin the
+/// Gateway keeps beside it (`forwarded_origin`).
+fn forwarded(origin: &serde_json::Value) -> Option<String> {
+    let origin = origin.as_object()?;
+    let text = |v: &serde_json::Value| v.as_str().map(str::to_owned);
+    let user = &origin.get("sender_user").cloned().unwrap_or_default();
+    let chat = origin
+        .get("sender_chat")
+        .or_else(|| origin.get("chat"))
+        .cloned()
+        .unwrap_or_default();
+    let full = [&user["first_name"], &user["last_name"]]
+        .into_iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut by = Some(full)
+        .filter(|name| !name.is_empty())
+        .or_else(|| origin.get("sender_user_name").and_then(text))
+        .or_else(|| text(&chat["title"]))
+        .unwrap_or_else(|| "somebody the surface does not name".into());
+    if let Some(name) = user["username"].as_str().or(chat["username"].as_str()) {
+        by = format!("{by} (@{name})");
+    }
+    if let Some(at) = origin.get("date").and_then(serde_json::Value::as_u64) {
+        let at = crate::ids::Timestamp(at.saturating_mul(1000)).rfc3339();
+        by = format!("{by}, {} {} UTC", &at[..10], &at[11..16]);
+    }
+    Some(by)
 }
 
 /// What a door said of an original's author.
@@ -276,6 +310,7 @@ impl SurfaceEnvelope {
             files,
             raw: update.clone(),
             author: None,
+            forwarded: forwarded(&update["forwarded_origin"]),
         }
     }
 }
@@ -517,6 +552,11 @@ impl WakeClass {
 }
 
 impl Original {
+    /// Who wrote it and when, where its author only forwarded it.
+    pub fn forwarded(&self) -> Option<&str> {
+        self.envelope.as_ref()?.forwarded.as_deref()
+    }
+
     /// Written by an unnamed member of the tribe: recorded as
     /// [`TRIBE_MEMBER`], or a Tribu mention an earlier entry kept under the
     /// paired human's identifier (on Matrix, under a `tribu:` key). Never
