@@ -1827,17 +1827,20 @@ worker.run_turn({"workspace": str(new)}, "fixture-scope", str(config), {}, start
             for config in configs[:2]:
                 self.assertTrue(cmw.workspace_transcript(config, src, native).is_file())
                 self.assertFalse(cmw.workspace_transcript(config, dst, native).exists())
-            # A copy that appears after the decision is still guarded.
+            # The guard decides once per batch: the writer reappearing after
+            # it passed (a second call would refuse) and a copy appearing
+            # late are both covered by that one proof; nothing is half moved.
             calls = []
-            def appear_late():
+            def once_then_refuse():
                 calls.append(1)
-                if len(calls) == 1:
-                    late = cmw.workspace_transcript(configs[2], src, native)
-                    late.parent.mkdir(parents=True)
-                    late.write_text("history\n")
-            moved = cmw.relocate_everywhere(configs, src, dst, native, guard=appear_late)
+                if len(calls) > 1:
+                    raise Refused()
+                late = cmw.workspace_transcript(configs[2], src, native)
+                late.parent.mkdir(parents=True)
+                late.write_text("history\n")
+            moved = cmw.relocate_everywhere(configs, src, dst, native, guard=once_then_refuse)
             self.assertEqual([result for _, result in moved], ["relocated", "relocated", "relocated"])
-            self.assertEqual(len(calls), 3, "the late copy asked the guard before it moved")
+            self.assertEqual(len(calls), 1)
             # A retry after everything moved calls no guard (nothing effective).
             self.assertEqual([r for _, r in cmw.relocate_everywhere(configs, src, dst, native, guard=refuse)],
                              ["already", "already", "already"])
@@ -5064,6 +5067,36 @@ class ConsoleWorkspaceSettle(unittest.TestCase):
         self.worker.native_processes = lambda native: False
         self.assertTrue(self.settle()["settled"])
         self.assertTrue(self.transcript(self.served, self.new).is_file())
+
+    def test_effects_on_a_refusal_say_what_the_files_show(self):
+        # A clean refusal: nothing of the session in the new directory, so
+        # Gateway may withdraw its fence and abort stays available.
+        self.fake = self.make_console(alive=False)
+        self.worker.unit_ended = lambda name: False
+        self.worker.native_processes = lambda native: True
+        clean = self.settle()
+        self.assertEqual((clean["reason"], clean["effects"]), ("console_stop_unconfirmed", False))
+        # A crash after the first copy moved (the served one is in /new, the
+        # earlier slot's copy still in /old), then a refusal: effects true, on
+        # this attempt and on every retry, so abort stays fenced.
+        self.transcript(self.served, self.new).parent.mkdir(parents=True, exist_ok=True)
+        os.link(self.transcript(self.served, self.old), self.transcript(self.served, self.new))
+        self.transcript(self.served, self.old).unlink()
+        self.assertTrue(self.transcript(self.earlier, self.old).is_file())
+        for _ in range(2):
+            refused = self.settle()
+            self.assertEqual((refused["settled"], refused["reason"], refused["effects"]),
+                             (False, "console_stop_unconfirmed", True))
+        # Unsure (an unreadable pool) is true too.
+        with patch.object(self.worker, "transcript_configs", side_effect=OSError("unreadable")):
+            self.assertTrue(self.worker.destination_history({}, self.native, str(self.new)))
+        # The writer gone: the same settle completes the move.
+        self.worker.unit_ended = lambda name: True
+        self.worker.native_processes = lambda native: False
+        done = self.settle()
+        self.assertTrue(done["settled"], done)
+        self.assertTrue(self.transcript(self.earlier, self.new).is_file())
+        self.assertFalse(self.transcript(self.earlier, self.old).exists())
 
     def test_a_conflicting_earlier_slot_copy_is_kept_and_reported(self):
         self.transcript(self.earlier, self.new).parent.mkdir(parents=True)

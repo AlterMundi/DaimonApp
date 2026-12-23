@@ -3686,12 +3686,52 @@ class SettleInvalid(ValueError):
     """The settle request or selection is invalid; nothing was changed."""
 
 
+def destination_history(profile, native, workspace):
+    """Whether any copy of NATIVE's history is in WORKSPACE, in any of the
+    configuration directories that can hold it. This is what a settle's
+    `effects` reports on a refusal: Gateway keeps abort fenced while it is
+    true, since restoring the previous directory would strand that history.
+    False only when every place was read and holds nothing; unsure is True."""
+    try:
+        configs = transcript_configs(profile, native)
+    except Exception:  # noqa: BLE001 - unreadable pool: unsure
+        return True
+    for config in configs:
+        transcript = cmw.workspace_transcript(config, workspace, native)
+        for entry in (transcript, transcript.with_suffix("")):
+            try:
+                os.lstat(entry)
+                return True
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+    return False
+
+
+def settle_effects(path, request):
+    """`effects` of a settle that did not complete, from the files rather
+    than from this attempt (an earlier attempt may have crashed mid-move)."""
+    try:
+        profile, _ = load_profile(path)
+        workspace, native = request["workspace"], request.get("sessionId")
+    except Exception:  # noqa: BLE001 - nothing readable to look at: unsure
+        return True
+    if native is None:
+        # No native session: no history of one can be anywhere.
+        return False
+    if not (isinstance(native, str) and cmw.canonical_uuid(native) and isinstance(workspace, str)
+            and os.path.isabs(workspace)):
+        return True
+    return destination_history(profile, native, workspace)
+
+
 def settle_workspace(path, request):
     try:
         return _settle_workspace(path, request)
     except SettleInvalid as error:
         return {"schema": SETTLE_SCHEMA, "settled": False, "reason": "settle_selection_invalid",
-                "detail": str(error), "effects": False}
+                "detail": str(error), "effects": settle_effects(path, request)}
 
 
 def _settle_workspace(path, request):
@@ -3718,8 +3758,10 @@ def _settle_workspace(path, request):
     native = request.get("sessionId")
 
     def refused(reason, **detail):
-        # Every refusal happens before a transcript or the profile changed.
-        return {"schema": SETTLE_SCHEMA, "settled": False, "reason": reason, "effects": False, **detail}
+        # This attempt changed nothing, but an earlier one may have crashed
+        # after moving a copy: `effects` says what the files show.
+        return {"schema": SETTLE_SCHEMA, "settled": False, "reason": reason,
+                "effects": settle_effects(path, request), **detail}
 
     console = Console(topic)
     fd = os.open(console.state / "writer.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)

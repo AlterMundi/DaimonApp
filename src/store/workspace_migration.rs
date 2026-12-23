@@ -821,6 +821,53 @@ mod tests {
     }
 
     #[test]
+    fn a_settle_refusal_keeps_abort_fenced_only_while_history_reached_the_new_directory() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store
+            .ensure_session(key, 100, &super::super::tests::defaults())
+            .unwrap()
+            .id;
+        store
+            .set_session_cwd(key, std::path::Path::new("/new"))
+            .unwrap();
+        let native = "0b6b3f5e-9a31-4c47-8d2f-2b1a7f0c1e11";
+        turn(&store, session, "failed", Some(native));
+        let id = "018f0c7e-0000-7000-8000-0000000000c2";
+        store
+            .record_workspace_repair(&migration(id, key, session, native, "/old", "/new"))
+            .unwrap();
+        // A refusal with history already in /new (effects: true, an earlier
+        // attempt crashed after the first copy): the fence stays, abort is
+        // refused, and the same settle rerun completes it.
+        store
+            .record_workspace_settle(id, key, 100, session, None)
+            .unwrap();
+        assert!(
+            store
+                .abort_workspace_migration(id, key, 100, session)
+                .is_err()
+        );
+        store
+            .record_workspace_settle(id, key, 100, session, None)
+            .unwrap();
+        let (_, value) = store.workspace_migration(id, key, 100).unwrap().unwrap();
+        assert_eq!(value["console_settle"], "settling");
+        // A clean refusal (effects: false) withdraws the fence: abort allowed.
+        store.withdraw_workspace_settle(id).unwrap();
+        let (_, value) = store.workspace_migration(id, key, 100).unwrap().unwrap();
+        assert_eq!(value["console_settle"], "none");
+        store
+            .abort_workspace_migration(id, key, 100, session)
+            .unwrap();
+        assert_eq!(
+            store.get_session(key).unwrap().unwrap().cwd,
+            PathBuf::from("/old")
+        );
+    }
+
+    #[test]
     fn claude_migration_commits_once_and_relocates_the_same_native_session_until_it_resumes() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();

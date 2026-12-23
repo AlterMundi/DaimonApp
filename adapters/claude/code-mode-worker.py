@@ -198,13 +198,14 @@ def relocate_everywhere(configs, source, workspace, native, *, guard):
     a conflicting one is reported and kept as it is, since a later slot move
     only accepts a target copy that is a prefix of the served transcript.
 
-    Every copy is decided first (conflict, nothing to move, or move); GUARD
-    is then called immediately before each copy's first rename, inside
-    relocate_transcript. The first effective copy calls it before anything
-    moved, so a refusal moves none. A copy that appears after the decision
-    still passes GUARD before it moves. A crash or a later refusal between two
-    copies leaves each copy whole (moved or not), and a retry finishes them:
-    a copy already moved reports `already` without calling GUARD.
+    Every copy is decided first (conflict, nothing to move, or move). GUARD
+    decides once per batch: it is called immediately before the first
+    effective rename, before anything moved, so a refusal moves none. Once it
+    passed, the whole batch completes under that proof (the caller holds the
+    topic's writer lease and the renames take milliseconds), including a
+    copy that appears after the decision. Only a crash can leave a batch
+    partly moved; each copy is still whole (moved or not) and a retry
+    finishes them: a copy already moved reports `already` and asks nothing.
     Returns [(config, result)].
     """
     if not configs:
@@ -217,13 +218,19 @@ def relocate_everywhere(configs, source, workspace, native, *, guard):
             decided.append(config)
         except RelocationConflict:
             decided.append((config, "conflict"))
+    proven = []
+
+    def once():
+        if not proven:
+            guard()
+            proven.append(True)
     moved = []
     for index, item in enumerate(decided):
         if isinstance(item, tuple):
             moved.append(item)
             continue
         try:
-            moved.append((item, relocate_transcript(item, source, workspace, native, guard=guard)))
+            moved.append((item, relocate_transcript(item, source, workspace, native, guard=once)))
         except RelocationConflict:
             if index == 0:
                 raise
