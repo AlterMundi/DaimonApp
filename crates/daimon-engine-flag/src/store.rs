@@ -156,7 +156,8 @@ fn acceptance_in(conn: &Connection, h: &Handover) -> Result<Value, FlagError> {
 }
 
 /// Why this acceptance does not let its conversation go to the new core: it is
-/// over, or a word of it let another loss go already. Asked by whoever changes
+/// over, its key is another spelling of a topic's, or a word of it let another
+/// loss go already. Asked by whoever changes
 /// the owner, in that same transaction.
 fn unfit(
     conn: &Connection,
@@ -164,10 +165,14 @@ fn unfit(
     accepted: &Value,
     now: u64,
 ) -> Result<Option<String>, FlagError> {
-    Ok(match over(accepted, now) {
-        None => spent(conn, key, accepted)?,
-        why => why,
-    })
+    if let Some(why) = over(accepted, now) {
+        return Ok(Some(why));
+    }
+    spent(conn, key, accepted)
+}
+
+fn words(accepted: &Value) -> Option<&serde_json::Map<String, Value>> {
+    accepted["words"].as_object().filter(|w| !w.is_empty())
 }
 
 /// The word of this acceptance that already let go of another row, or of the
@@ -179,17 +184,31 @@ fn spent(
     key: &ConversationKey,
     accepted: &Value,
 ) -> Result<Option<String>, FlagError> {
-    let Some(words) = accepted["words"].as_object().filter(|w| !w.is_empty()) else {
+    // One spelling per topic: another would be another conversation here, and
+    // a message is of the chat its key names.
+    match canonical_key(key.as_str()) {
+        Some(c) if c != key.as_str() => {
+            return Ok(Some(format!("{key} is not how its topic is written: {c}")));
+        }
+        None if words(accepted).is_some() => {
+            return Ok(Some(format!(
+                "{key} names no chat, so no message in it lets go of a row"
+            )));
+        }
+        _ => {}
+    }
+    let Some(words) = words(accepted) else {
         return Ok(None);
     };
-    let chat = |k: &str| k.split(':').next().map(str::to_string);
+    let chat = |k: &str| explicit_key(k).map(|(chat, _)| chat);
     let events = conn
         .prepare("SELECT conversation, event FROM history ORDER BY seq")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     let mut begun = BTreeMap::new();
     for (moved, event) in events {
-        if chat(&moved) != chat(key.as_str()) {
+        // One that cannot be read may be of this chat.
+        if chat(&moved).is_some_and(|c| Some(c) != chat(key.as_str())) {
             continue;
         }
         let mut e: Value = serde_json::from_str(&event)?;
@@ -204,10 +223,10 @@ fn spent(
             _ => continue,
         };
         for (row, citation) in used.as_object().into_iter().flatten() {
-            if let Some((now_for, _)) = words
-                .iter()
-                .find(|(r, c)| *c == citation && (*r != row || moved != key.as_str()))
-            {
+            if let Some((now_for, _)) = words.iter().find(|(r, c)| {
+                *c == citation
+                    && (*r != row || canonical_key(&moved).as_deref() != Some(key.as_str()))
+            }) {
                 return Ok(Some(format!(
                     "{}, given as the word for {now_for}, already let go of {row} when {moved} moved: a word is for one conversation and one row, so ask for a message of its own",
                     citation.as_str().unwrap_or_default()
@@ -639,7 +658,9 @@ impl FlagStore {
             }
             return Err(FlagError::Conflict(key.clone()));
         }
-        if let Some(why) = unfit(&tx, key, &serde_json::to_value(accepted)?, now)? {
+        if engine == Engine::New
+            && let Some(why) = unfit(&tx, key, &serde_json::to_value(accepted)?, now)?
+        {
             return Err(FlagError::Unaccepted(key.as_str().into(), why));
         }
         tx.execute(
@@ -1151,7 +1172,9 @@ impl FlagStore {
             return Err(FlagError::StopSettling(key.clone()));
         }
         // Before the conversation is held, not only at its flip.
-        if let Some(why) = spent(&tx, key, &serde_json::to_value(accepted)?)? {
+        if to == Engine::New
+            && let Some(why) = spent(&tx, key, &serde_json::to_value(accepted)?)?
+        {
             return Err(FlagError::Unaccepted(key.as_str().into(), why));
         }
         let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
