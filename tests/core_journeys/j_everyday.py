@@ -227,5 +227,5 @@ if __name__ == '__main__':
          ('E4 a quota refusal says why and when, and the message goes by itself after it', quota),
          ('E5 the next entry serves at once when one is gone', takeover),
          ('E6 two topics side by side, each with its own conversation and folder', two_topics),
-         ('E7 a Stop, a Resume, a goal and a renewal leave a dated record', recorded),
+         ('E7 a Stop, a Resume, a goal and a renewal leave a dated record of who gave them', recorded),
          ('E8 a session that does not start: told once, and every message answered after it', told_once)])
