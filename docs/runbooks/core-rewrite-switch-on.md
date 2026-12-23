@@ -32,9 +32,11 @@ W=/srv/development/debian/worktrees/core-rewrite-entry   # or a fresh worktree o
 C=$(git -C $W rev-parse --short=8 HEAD)
 python3 -B $W/scripts/v1_acceptance.py --release HEAD || exit 1    # the commit's whole run passed on master
 (cd $W && CARGO_TARGET_DIR=/srv/development/debian/build/rewrite-entry-target \
-  DAIMON_SOURCE_COMMIT=$(git rev-parse HEAD) \
   cargo build --locked --release -p daimon-entry -p daimon-adapter-claude -p daimon-engine-flag)
 PKG=/srv/development/debian/releases/daimon-core/rewrite-$C
+# The binaries say which commit they are of (git gives it to the build). One of a changed tree, or of
+# another commit, is not a release: no acceptance report can be made for it.
+python3 -B $W/scripts/v1_acceptance.py --release HEAD --bin /srv/development/debian/build/rewrite-entry-target/release || exit 1
 mkdir -p $PKG/bin $PKG/scripts $PKG/seed $PKG/adapters/claude-contract
 cp /srv/development/debian/build/rewrite-entry-target/release/{daimon-entry,daimon-claude-adapter,daimon-engine-flag} $PKG/bin/
 cp $W/scripts/m5/telegram_relay.py $PKG/scripts/

@@ -25,9 +25,10 @@ a Rust test, its function's name. In a suite that names its cases per route
       names suites whose job did not run (skipped by the path filter).
       --record writes this commit's acceptance record, only when nothing was
       skipped and nothing failed.
-  python3 -B scripts/v1_acceptance.py --release COMMIT
+  python3 -B scripts/v1_acceptance.py --release COMMIT [--bin DIR]
       fetches (gh) the record of that commit's run on master and fails unless
-      the whole run passed: no record, no release.
+      the whole run passed: no record, no release. With --bin, the core's
+      binaries in DIR must have been built from that commit, unchanged.
 """
 import hashlib
 import json
@@ -427,6 +428,19 @@ def release(commit):
         return {**read_record(pathlib.Path(d) / 'v1-acceptance-record.json', commit), 'run': good[0]}
 
 
+def stamped(folder, commit):
+    """Refuses the core's binaries that do not carry this commit, whole."""
+    for name in ('daimon-entry', 'daimon-engine-flag'):
+        binary = pathlib.Path(folder) / name
+        if not binary.is_file():
+            raise ValueError(f'{binary} is not there')
+        code = binary.read_bytes()
+        if commit.encode() not in code:
+            raise ValueError(f'{binary} was not built from {commit}, or by a release before the gate')
+        if f'{commit}-dirty'.encode() in code:
+            raise ValueError(f'{binary} was built from {commit} with changes: build it from a clean checkout')
+
+
 def main():
     args = sys.argv[1:]
 
@@ -440,7 +454,10 @@ def main():
         del args[i:i + 2]
         return value
     if commit := option('--release'):
+        folder = option('--bin')
         try:
+            if folder:
+                stamped(folder, git('rev-parse', f'{commit}^{{commit}}').strip())
             print(json.dumps(release(commit)))
         except (ValueError, OSError, subprocess.CalledProcessError) as e:
             sys.exit(f'not releasable: {e}')

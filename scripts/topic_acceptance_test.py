@@ -118,7 +118,8 @@ class Report(unittest.TestCase):
 
     def test_a_report_is_of_its_entry_its_commit_and_its_run(self):
         for change in (lambda: self.entry['conversation'].update(id='100:9'), lambda: self.record.update(commit='b' * 40),
-                       lambda: self.record.update(catalogue_sha256='d'), lambda: self.wanted.update(commit='unstamped')):
+                       lambda: self.record.update(catalogue_sha256='d'), lambda: self.wanted.update(commit='unstamped'),
+                       lambda: self.wanted.update(commit=COMMIT + '-dirty')):
             self.setUp()
             change()
             with self.assertRaises(ValueError):

@@ -207,6 +207,20 @@ class Base(unittest.TestCase):
 
 
 class Record(unittest.TestCase):
+    def test_a_release_carries_its_commit_whole(self):
+        c = 'a' * 40
+        with tempfile.TemporaryDirectory() as d:
+            entry, flag = (pathlib.Path(d) / n for n in ('daimon-entry', 'daimon-engine-flag'))
+            entry.write_bytes(b'..' + c.encode() + b'..')
+            with self.assertRaises(ValueError):
+                gate.stamped(d, c)
+            flag.write_bytes(c.encode())
+            gate.stamped(d, c)
+            for bad in (b'unstamped', b'b' * 40, c.encode() + b'-dirty'):
+                flag.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    gate.stamped(d, c)
+
     def test_a_record_is_of_one_commit_and_a_complete_run(self):
         good = gate.record('c1', shown(S1))
         self.assertEqual(good['rows'], {'r1': 'shown'})

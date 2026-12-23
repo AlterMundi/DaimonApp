@@ -20,14 +20,12 @@ const SCHEMA: &str = "daimon-topic-acceptance/1";
 /// configuration go on changing.
 const VALID_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// The commit this binary was built from (`DAIMON_SOURCE_COMMIT` at build
-/// time), `unstamped` when the build did not say.
+/// The commit this binary was built from, as git gave it to the build
+/// (`build.rs`): `-dirty` after one whose tree was changed, `unstamped`
+/// without git.
 #[must_use]
 pub const fn commit() -> &'static str {
-    match option_env!("DAIMON_SOURCE_COMMIT") {
-        Some(c) => c,
-        None => "unstamped",
-    }
+    env!("DAIMON_SOURCE_COMMIT")
 }
 
 /// One keep/core row of the catalog.

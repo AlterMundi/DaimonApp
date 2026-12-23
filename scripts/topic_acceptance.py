@@ -172,7 +172,7 @@ def make(key, entry, store, wanted, record, given=(), now=None, replaces=None):
     if entry['conversation']['id'] != key:
         raise ValueError(f'the entry configuration serves {entry["conversation"]["id"]}, not {key}')
     if not re.fullmatch(r'[0-9a-f]{40}', wanted['commit']):
-        raise ValueError('this release does not know its commit: build it with DAIMON_SOURCE_COMMIT=$(git rev-parse HEAD)')
+        raise ValueError(f'this binary is of {wanted["commit"]}, no commit: build the release from a clean checkout')
     if record['commit'] != wanted['commit'] or record['catalogue_sha256'] != wanted['catalogue_sha256']:
         raise ValueError(f'the acceptance run is of {record["commit"]}, and this release is {wanted["commit"]}, or their catalogs differ')
     chat, topic = map(int, (replaces or key).split(':'))
@@ -215,9 +215,7 @@ def main():
     a = p.parse_args()
     try:
         _, wanted = flag(a.flag)
-        beside = pathlib.Path(a.flag).with_name('daimon-entry')
-        if beside.is_file() and wanted['commit'].encode() not in beside.read_bytes():
-            raise ValueError(f'{beside} is not of commit {wanted["commit"]}, as {a.flag} is')
+        v1_acceptance.stamped(pathlib.Path(a.flag).parent, wanted['commit'])
         record = v1_acceptance.read_record(a.record, wanted['commit']) if a.record else v1_acceptance.release(wanted['commit'])
         report = make(a.key, json.loads(pathlib.Path(a.entry).read_text()), a.store, wanted, record, a.word, replaces=a.replaces)
         if not any(n for e, n in report['evidence'].items() if not e.startswith(('command:', 'harness:', 'surface:'))):

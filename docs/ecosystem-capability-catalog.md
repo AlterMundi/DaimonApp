@@ -78,13 +78,15 @@ they may only go down.
 **Every release.** A push to master runs every production scenario, whatever it
 touched. Only a complete run that passed writes the commit's record (the
 `v1-acceptance-record` artifact), and `scripts/v1_acceptance.py --release COMMIT`
-fails without it. `daimon-deploy build` asks for it, and the core's package does
+fails without it; with `--bin DIR` it also refuses binaries that were not built
+from that commit, unchanged. `daimon-deploy build` asks for the record, and the
+core's package for both
 ([switch-on](runbooks/core-rewrite-switch-on.md), section 1).
 
 ### The gate of a move
 
 `daimon-engine-flag` holds this catalog as it was at its commit
-(`DAIMON_SOURCE_COMMIT` at build time). It gives no conversation to the new core
+(git gives it to the build). It gives no conversation to the new core
 (`begin KEY new`, `assign KEY new`, or the flip of a handover begun some other way)
 without an
 acceptance report for that conversation and that commit, at most a day old:
