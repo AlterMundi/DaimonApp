@@ -999,11 +999,12 @@ steer enters a running turn only when both have the same one, or both none.
 - The session remembers which revision it was given (`Session.projects`): one
   whose guide it was handed whole in a turn the harness took, or one proven to
   have the same guide. It forgets it at a compaction.
-- The result ends with one line: the project, the revision, and `current at its
-  return`, `NOT CURRENT` with the files that changed, or `UNVERIFIED` with the
-  reason. It goes with a consultation's return, with the event of a request
-  another entry made, and as a notice after a person's answer when it is not
-  current.
+- Every result ends with one line, also a report whose turn was cut or that was
+  made apart from it, and an answer made of files alone: the project, the
+  revision, and `current at its return`, `NOT CURRENT` with the files that
+  changed, or `UNVERIFIED` with the reason. It goes with a consultation's
+  return, with the event of a request another entry made, and as one notice per
+  destination after a person's answer when it is not current.
 - A result is delivered once, as the harness wrote it. The core never gives it
   back to be done again: whoever asked reads the line and decides (ADR 0012).
   A turn whose harness compacted says that too.

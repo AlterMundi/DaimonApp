@@ -2,18 +2,21 @@
 //! guide, when, at which revision, and what a result says of it.
 
 mod common;
+#[path = "common/place.rs"]
+mod place;
 
 use std::sync::{Arc, Mutex};
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
-    AdapterEvent, ControllerOp, ControllerReply, ProjectContext, RecoveredTurn, Request, SteerAck,
-    TurnInput,
+    AdapterEvent, ContinuationDecision, ControllerOp, ControllerReply, ProjectContext,
+    RecoveredTurn, Request, SteerAck, TurnInput,
 };
 use daimon_core::engine::LOOK_MAX_MS;
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    ConsultScope, DeliveryKind, ReportState, ResultPart, Surface, TurnResult, Visibility,
+    ConsultScope, DeliveryKind, InterruptCause, ReportState, ResultPart, Surface, TurnResult,
+    Visibility,
 };
 use daimon_core::project::{Guide, KnownProject, Look, Projects};
 use daimon_core::{CoreConfig, Store};
@@ -318,6 +321,127 @@ fn a_result_of_an_old_guide_is_delivered_once_and_says_so() {
     let c = &s.obs().consultations[0];
     assert_eq!(c.commission.as_ref().unwrap().reports.len(), 1, "{c:?}");
     assert!(!format!("{:?}", c.state).contains("Open"), "{c:?}");
+}
+
+/// A turn that reported and was then cut says the same of its project: the
+/// report goes out by itself, with the revision, and as not compared.
+#[test]
+fn a_report_of_a_cut_turn_keeps_its_revision() {
+    for lost in [false, true] {
+        let (mut s, source) = sim();
+        let (one, two) = two(&mut s);
+        ask(&mut s, &one, ConsultScope::Arbiter, Some("alpha"));
+        let (turn, _, _) = start(&mut s, &two);
+        source.change("alpha", &["NORTE.md"]);
+        let done = ControllerOp::Report {
+            commission: String::new(),
+            state: ReportState::Done,
+            text: "judged".into(),
+        };
+        call(&mut s, &two, Some(&turn), done);
+        let end = if lost {
+            TurnResult::Uncertain
+        } else {
+            TurnResult::interrupted(InterruptCause::Requested)
+        };
+        s.outcome(&two, &turn, end);
+        let (_, inputs, _) = start(&mut s, &one);
+        let text = &inputs[0].text;
+        for said in ["judged", "guide at revision alpha-0: UNVERIFIED"] {
+            assert!(text.contains(said), "{said}: {text}");
+        }
+        let c = &s.obs().consultations[0];
+        let mark = c.project.as_ref().unwrap();
+        assert_eq!(mark.revision.as_deref(), Some("alpha-0"));
+        assert!(s.take_prepare(&two).is_none(), "nothing is worked on again");
+    }
+}
+
+/// Nor does a report made outside the turn that served the request read as
+/// if it had been compared.
+#[test]
+fn a_report_apart_from_its_turn_is_unverified() {
+    let (mut s, _) = sim();
+    let (one, two) = two(&mut s);
+    ask(&mut s, &one, ConsultScope::Conversation, Some("alpha"));
+    s.serve(&two, "later");
+    let (turn, _, _) = start(&mut s, &one);
+    s.complete(&one, &turn, "fine");
+    let done = ControllerOp::Report {
+        commission: s.obs().consultations[0].id.0.clone(),
+        state: ReportState::Done,
+        text: "judged".into(),
+    };
+    call(&mut s, &two, None, done);
+    let (_, inputs, _) = start(&mut s, &one);
+    let text = &inputs[0].text;
+    assert!(text.contains("judged"), "{text}");
+    assert!(text.contains("[Project alpha: UNVERIFIED"), "{text}");
+}
+
+/// A file can be the whole answer: its person is told as well, and once when
+/// there are words too.
+#[test]
+fn an_answer_of_files_alone_is_told_as_not_current() {
+    for text in ["", "Here it is"] {
+        let mut p = place::place();
+        let source = Arc::new(Fake::default());
+        let settings = CoreConfig {
+            projects: Some(source.clone()),
+            ..place::settings(p.dir.path())
+        };
+        let path = p.dir.path().join("core.sqlite");
+        p.s = Sim::reopen(&path, settings, caps(), p.s.now);
+        let sid = p.sid.clone();
+        p.s.boot(&sid);
+        works_for(&mut p.s, &sid, "alpha");
+        p.s.say("a", "make it");
+        let (turn, _, _) = start(&mut p.s, &sid);
+        source.change("alpha", &["NORTE.md"]);
+        let file = place::file_at(&p.ws().join("m.glb"), b"a model");
+        p.s.outcome(&sid, &turn, place::done(text, vec![file]));
+        assert_eq!(posts(&p.s, DeliveryKind::File), ["m.glb"]);
+        let notices = posts(&p.s, DeliveryKind::Notice);
+        assert_eq!(notices.len(), 1, "{text}: {notices:?}");
+        assert!(notices[0].contains("NOT CURRENT"), "{notices:?}");
+    }
+}
+
+/// A Stop with no turn running answers at once a request to continue that
+/// waits for a look.
+#[test]
+fn a_stop_refuses_a_continuation_that_waits_for_a_look() {
+    let (mut s, _) = sim();
+    let sid = s.conversation("c1", "x");
+    works_for(&mut s, &sid, "alpha");
+    s.say("c1", "work");
+    let (turn, _, _) = start(&mut s, &sid);
+    let goal = ControllerOp::GoalSet {
+        objective: "finish".into(),
+    };
+    call(&mut s, &sid, Some(&turn), goal);
+    s.complete(&sid, &turn, "begun");
+    s.hold_looks = true;
+    let goal_revision = s.obs().goals[0].revision;
+    let request = RequestId::new("r");
+    s.event(
+        &sid,
+        AdapterEvent::ContinuationRequest {
+            request,
+            goal_revision,
+        },
+    );
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    let answer = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }));
+    let Some(Request::Continuation { decision, .. }) = answer else {
+        panic!("no answer");
+    };
+    assert!(
+        matches!(decision, ContinuationDecision::Refuse { .. }),
+        "{decision:?}"
+    );
 }
 
 /// A person gets the answer once too, and one notice that it is not current.

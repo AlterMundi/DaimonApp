@@ -706,15 +706,8 @@ impl Core {
         ) {
             self.hook_window.insert(turn.conversation.clone(), self.now);
         }
-        if matches!(
-            turn.state,
-            TurnState::Finished {
-                result: TurnResult::Completed { .. },
-                ..
-            }
-        ) {
-            turn.project_line = self.project_says(&turn);
-        }
+        // Also of a turn that was cut: what it reported goes out by itself.
+        turn.project_line = self.project_says(&turn);
         self.put_turn(turn.clone());
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
@@ -1296,25 +1289,8 @@ impl Core {
                 stopped.notice(true),
             );
         }
-        let warned = turn
-            .and_then(|t| self.state.turns.get(t))
-            .filter(|t| Self::project_warns(t))
-            .and_then(|t| t.project_line.clone());
-        if let Some(line) = warned
-            && n > 0
-            && kind == DeliveryKind::Answer
-            && destination.surface != Surface::Internal
-        {
-            self.create_delivery(
-                turn.cloned(),
-                covers.to_vec(),
-                destination.clone(),
-                audience.clone(),
-                0,
-                1,
-                DeliveryKind::Notice,
-                line,
-            );
+        if let Some(turn) = turn.filter(|_| n > 0 && kind == DeliveryKind::Answer) {
+            self.warn_project(turn, covers, destination, audience);
         }
         taken
     }

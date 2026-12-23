@@ -719,6 +719,9 @@ impl Core {
             core.cancel_checks(conversation);
             if let Some(t) = core.live_turn_of(conversation) {
                 core.request_interrupt(&t, InterruptReason::Human);
+            } else if let Some(sid) = core.conversation(conversation)?.session {
+                // A request to continue that waits for a look: refused now.
+                core.release_held(&sid, "it was stopped before the guide was looked at");
             }
             // "Stopped" is said only once the stop is confirmed (pump).
             let unconfirmed = core

@@ -1238,8 +1238,10 @@ impl Core {
                 // Answered with the turn's result (`answer`); a report of a
                 // turn that was cut goes by itself.
                 Side::Served(cid) if !completed => {
-                    let (state, lines) = self.said_of(&cid, &OriginalId::new(""), turn, &[]);
+                    let (state, mut lines) = self.said_of(&cid, &OriginalId::new(""), turn, &[]);
                     if !lines.is_empty() {
+                        lines.extend(turn.project_line.clone());
+                        self.worked_at(&cid, turn);
                         self.give_result(&cid, lines.join("\n\n"), state, None);
                     }
                 }
@@ -1413,7 +1415,10 @@ impl Core {
             return closed_note(&cid.0);
         };
         let mut m = c.commission.take().unwrap_or_default();
-        let (with, line, state) = (report.turn.is_some(), report.line(), report.state);
+        let (with, mut line, state) = (report.turn.is_some(), report.line(), report.state);
+        if let Some(p) = &c.project {
+            line = format!("{line}\n\n{}", crate::project::reported_apart(&p.id));
+        }
         m.reports.push(report);
         c.commission = Some(m);
         self.put_consultation(c);

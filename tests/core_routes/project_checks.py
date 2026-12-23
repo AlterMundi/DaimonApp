@@ -19,6 +19,8 @@ P5. a request that names a project nobody lists is answered at once with the
 P6. a compaction in the middle of a request: the answer says so, and the next
     request has the whole guide again.
 P7. with no list of projects, a request that begins `[project: X]` is text.
+P8. between entries, a turn that reported and was then stopped without a word:
+    the report arrives with its revision and as unverified, and once.
 
 usage: project_checks.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and the adapters are taken from beside them)
@@ -84,8 +86,10 @@ class Project:
 
 def served_by(route, project, listed=True):
     """A production entry with a route's real adapter over its fixture."""
+    harness = {} if route == 'reference' else {
+        'harness': route, 'adapter': routes.entry_adapter(BIN.resolve(), route)}
     return type('Served', (Node,), {
-        'harness': route, 'adapter': routes.entry_adapter(BIN.resolve(), route),
+        **harness,
         'more': {'projects_registry': str(project.list)} if listed else {}})
 
 
@@ -259,6 +263,18 @@ def compacted():
         assert len([p for p in prompts(beta) if CRITERION in p]) == 2, prompts(beta)
 
 
+def cut():
+    with entries(('Alpha', 'codex'), ('Beta', 'reference')) as (project, alpha, beta):
+        alpha.say('Ask [fixture:consult=Beta,about=alpha-net,consulted_do=report=done:judged+hold]')
+        wait('the report at Beta', lambda: any(
+            r for o in beta.observe()['originals'] for r in (o.get('commission') or {}).get('reports', [])), 40)
+        beta.say('/stop', control={'command': '/stop', 'args': ''})
+        [back] = wait('the report at Alpha', lambda: answers(alpha, 'Beta') or answers(alpha, beta.key), 40)
+        for says in ('[report: done] judged', f'guide at revision {project.head()}: UNVERIFIED'):
+            assert says in back['text'], (says, back['text'])
+        assert len(asked(beta)) == 1, asked(beta)
+
+
 if __name__ == '__main__':
     run([("P1 a request brings its project's guide to Claude", lambda: asks('claude-agent-sdk', 'codex')),
          ("P2 a request brings its project's guide to Codex", lambda: asks('codex', 'claude-agent-sdk')),
@@ -267,4 +283,5 @@ if __name__ == '__main__':
          ('P4 what is not the guide changes nothing', unrelated),
          ('P5 a request about a project nobody lists is answered with the known ones', unknown),
          ('P6 a compaction in the middle of a request is told and the guide given again', compacted),
-         ('P7 without a list of projects the first line is text', no_list)])
+         ('P7 without a list of projects the first line is text', no_list),
+         ('P8 a report of a turn that was stopped keeps its revision', cut)])

@@ -115,6 +115,8 @@ pub struct OriginalView {
     /// The commission of a request of another entry served here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commission: Option<Commission>,
+    /// The project it is about, where it names one (#1914).
+    pub project: Option<crate::model::ProjectMark>,
 }
 
 /// One turn's answer to one original, as authored: its parts in order, all
@@ -665,6 +667,7 @@ impl Core {
                     receipts: o.receipts.clone(),
                     dedup: o.dedup.clone(),
                     commission: o.commission.clone(),
+                    project: o.project.clone(),
                 }
             })
             .collect();

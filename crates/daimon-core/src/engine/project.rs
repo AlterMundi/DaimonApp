@@ -13,10 +13,10 @@ use std::collections::BTreeMap;
 use super::{Core, Effect};
 use crate::contract::{AdapterEvent, ControllerReply, ProjectContext};
 use crate::error::CoreError;
-use crate::ids::{ConsultationId, ConversationId, SessionId, Timestamp, TurnId};
+use crate::ids::{ConsultationId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    AttemptState, Author, ConsultScope, ConsultationState, Conversation, Original, ProjectMark,
-    ProjectState, Turn, TurnProject, TurnResult,
+    AttemptState, Audience, Author, ConsultScope, ConsultationState, Conversation, DeliveryKind,
+    Original, ProjectMark, ProjectState, ReturnAddress, Surface, Turn, TurnProject, TurnResult,
 };
 use crate::project::{Look, Unknown, resolve};
 
@@ -655,12 +655,45 @@ impl Core {
                 .any(|o| o.project.is_none() && arbiter(o))
     }
 
-    /// Whether this turn's project is not known to be current, which a
-    /// person is told as well.
-    pub(crate) fn project_warns(turn: &Turn) -> bool {
-        turn.project
-            .as_ref()
-            .is_some_and(|p| p.at_return != Some(ProjectState::Current))
+    /// A person whose answer is not known to be current is told so, once per
+    /// destination, whatever the answer is made of.
+    pub(crate) fn warn_project(
+        &mut self,
+        turn: &TurnId,
+        covers: &[OriginalId],
+        to: &ReturnAddress,
+        audience: &Audience,
+    ) {
+        let current = |p: &TurnProject| p.at_return == Some(ProjectState::Current);
+        let Some(line) = self
+            .state
+            .turns
+            .get(turn)
+            .filter(|t| t.project.as_ref().is_some_and(|p| !current(p)))
+            .and_then(|t| t.project_line.clone())
+        else {
+            return;
+        };
+        let told = self.state.deliveries.values().any(|d| {
+            d.turn.as_ref() == Some(turn)
+                && d.text == line
+                && (d.destination.surface, &d.destination.conversation)
+                    == (to.surface, &to.conversation)
+                && &d.audience == audience
+        });
+        if told || to.surface == Surface::Internal {
+            return;
+        }
+        self.create_delivery(
+            Some(turn.clone()),
+            covers.to_vec(),
+            to.clone(),
+            audience.clone(),
+            0,
+            1,
+            DeliveryKind::Notice,
+            line,
+        );
     }
 }
 

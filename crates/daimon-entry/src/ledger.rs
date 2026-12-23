@@ -29,7 +29,7 @@ use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, Timestamp};
 use daimon_core::model::{
     Audience, Author, CommissionState, ConsultScope, Consultation, ConsultationState, InputKind,
-    Report, ReportState, ReturnAddress, Surface, Visibility,
+    ProjectMark, Report, ReportState, ReturnAddress, Surface, Visibility,
 };
 use daimon_core::observe::{LogicalAnswer, Observation, OriginalView};
 use daimon_core::{Core, CoreError};
@@ -768,6 +768,20 @@ fn about(
     (kind, id, value)
 }
 
+/// The same of a report no turn that served the request made.
+fn reported_apart(
+    project: Option<&ProjectMark>,
+    (kind, id, mut value): (EventKind, String, Value),
+) -> (EventKind, String, Value) {
+    if let Some(p) = project {
+        let text = value["text"].as_str().unwrap_or_default().trim_end();
+        let line = daimon_core::project::reported_apart(&p.id);
+        value["text"] = json!(format!("{text}\n\n{line}"));
+        value["project"] = json!({"id": p.id, "revision": null});
+    }
+    (kind, id, value)
+}
+
 /// The ledger's kind of a report. A commission that is over is `completed`
 /// there, also when it was declined: the text says which.
 fn reported(state: ReportState) -> EventKind {
@@ -854,7 +868,11 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
             if due {
                 let body = json!({"text": r.line(), "report": {"state": r.state},
                     "history": format!("core:{}", original.id)});
-                events.push((reported(r.state), format!("report:{n}"), body));
+                let event = (reported(r.state), format!("report:{n}"), body);
+                events.push(match &r.turn {
+                    Some(turn) => about(view, &turn.0, event),
+                    None => reported_apart(original.project.as_ref(), event),
+                });
             }
         }
         for (kind, suffix, body) in events {

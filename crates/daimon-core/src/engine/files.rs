@@ -192,7 +192,7 @@ impl Core {
         if destination.surface == Surface::Internal {
             return;
         }
-        let mut refused = Vec::new();
+        let (mut refused, mut sent) = (Vec::new(), false);
         for (i, f) in files.iter().enumerate() {
             if !self.addressed(turn, f, audience) {
                 continue;
@@ -228,6 +228,7 @@ impl Core {
                 DeliveryKind::File,
                 name.clone(),
             );
+            sent = true;
             if let Some(mut d) = self.state.deliveries.get(&id).cloned() {
                 let plain_type = f.media_type.chars().all(|c| c.is_ascii_graphic());
                 let mut file = TurnFile { name, ..f.clone() };
@@ -257,6 +258,10 @@ impl Core {
                 DeliveryKind::Notice,
                 text,
             );
+        }
+        // A file can be the whole answer.
+        if sent && !covers.is_empty() {
+            self.warn_project(&turn.id, covers, destination, audience);
         }
     }
 
