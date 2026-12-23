@@ -421,6 +421,9 @@ pub struct Kit {
     pub version: String,
     /// The latest turn answers a person.
     pub from_person: bool,
+    /// The person's original that turn answers (the last one), while it does:
+    /// the pool brake's proof.
+    pub person: Option<String>,
     /// The HOME of the harness alone, where it is not the configuration's: an
     /// account's. What else the kit starts stays on that one.
     pub native_home: Option<String>,
@@ -904,6 +907,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         seq: 0,
         version: String::new(),
         from_person: false,
+        person: None,
         prepared: std::sync::Mutex::new(None),
         composer: None,
     };
@@ -1677,6 +1681,11 @@ impl<B: Backend> Driver<B> {
             std::process::exit(3);
         }
         self.kit.from_person = inputs.iter().any(render::from_person);
+        self.kit.person = inputs
+            .iter()
+            .rev()
+            .find(|i| render::from_person(i))
+            .map(|i| i.original.to_string());
         let content = match self.ready(&mut inputs, continuity) {
             Ok(content) => content,
             Err(e) => {
@@ -2677,6 +2686,7 @@ impl<B: Backend> Driver<B> {
                 a.granted = Some(revision);
                 self.turn = Some(a);
                 self.kit.from_person = false;
+                self.kit.person = None;
                 if !self.save() {
                     // No continuation reaches the harness without its journal
                     // entry: the hook is released without a prompt.

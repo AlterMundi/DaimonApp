@@ -467,6 +467,7 @@ impl Sdk {
             idle,
             busy,
             human: kit.from_person,
+            person: kit.person.as_deref(),
         };
         let (proc, background, file) = (
             &mut self.proc,

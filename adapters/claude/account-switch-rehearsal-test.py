@@ -308,6 +308,8 @@ class AccountSwitchRehearsal(unittest.TestCase):
         self.setUp()
         with pool_module.Transaction(self.r.pool) as db:
             db.execute("DELETE FROM usage WHERE email=?", (self.r.slot("ai007")["email"],))
+        # The ranking, not the pool's brake (which holds automatic moves here).
+        self.r.pool["breaker"] = {"depletedAccounts": 7}
         for slot in ("ai002", "ai003", "ai004", "ai005", "ai006"):
             self.r.reading(slot, "five_hour", 1.0, status="rejected")
         self.r.cut("ai001")
@@ -318,6 +320,8 @@ class AccountSwitchRehearsal(unittest.TestCase):
         self.assertEqual(decision["candidates"][0], {"slot": "ai007", "verdict": "unverified"})
 
     def test_last_free_slot_is_used_then_the_decision_waits_for_the_earliest_reset(self):
+        # The ranking, not the pool's brake (which holds automatic moves here).
+        self.r.pool["breaker"] = {"depletedAccounts": 7}
         for slot in ("ai002", "ai003", "ai004", "ai005", "ai006"):
             self.r.reading(slot, "five_hour", 1.0, status="rejected", resets=self.r.now + 7200)
         self.r.cut("ai001")

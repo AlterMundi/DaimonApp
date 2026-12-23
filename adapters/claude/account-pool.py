@@ -122,6 +122,10 @@ BREAKER_DEFAULTS = {
     # loop changes seats like any session. False restores the counters above
     # (`continuations`, `turns`) as the rule for keeping a seat.
     "loopAware": True,
+    # The pool's brake (docs/claude-credential-pool.md#pool-brake): while this
+    # many accounts are exhausted, no caller is handed an account it is not
+    # already on unless it proves a person's message, and each proof buys one.
+    "depletedAccounts": 3,
 }
 # Breaker keys that are switches, not bounds.
 BREAKER_FLAGS = {"loopAware"}
@@ -129,6 +133,8 @@ BREAKER_FLAGS = {"loopAware"}
 LOOP_VERDICTS = ("stuck", "valid")
 BREAKER_HELD = "claude_pool_session_held"
 FAILOVER_REFUSED = "claude_pool_failover_refused"
+DEPLETED_HELD = "claude_pool_depleted_held"
+PROOF = re.compile(r"[A-Za-z0-9_.:-]{1,200}")
 BREAKER_ALERT_SCHEMA = "claude-pool-breaker-alert/v1"
 # Text that starts a turn without a human: Claude Code's Stop-hook feedback
 # (which also carries native /goal continuations) and Gateway goal rounds.
@@ -294,6 +300,10 @@ def database(pool, read_only=False):
                 email TEXT NOT NULL, config TEXT, transition INTEGER, at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS move_blocks(native TEXT PRIMARY KEY, reason TEXT NOT NULL,
                 since INTEGER NOT NULL, last INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS human_buys(proof TEXT PRIMARY KEY, email TEXT NOT NULL, at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS proven_sessions(key TEXT PRIMARY KEY, proof TEXT NOT NULL, at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS brake_passes(key TEXT PRIMARY KEY, proof TEXT NOT NULL,
+                until INTEGER NOT NULL, at INTEGER NOT NULL);
         """)
     except Exception:
         db.close()
@@ -470,8 +480,70 @@ def eligible(account, now, fresh):
     return ends > now
 
 
-def ranked(db, pool, now, exclude=(), fresh=True):
-    """Eligible slots, best first: most headroom, then least live load, then rotation order."""
+class Ranking(tuple):
+    """`(candidates, resets)`; `held` names the pool's brake when it narrowed them."""
+    held = None
+
+
+def exhausted(db, pool, now):
+    """The pool's accounts that are exhausted now, each with when it may serve
+    again: limited until a later reset, or refused without a date and not
+    answering since (`usage`; checked again UNDATED_REJECTION_SECONDS after).
+    Expired and retired accounts are out of the pool, not exhausted."""
+    limits = dict(db.execute("""SELECT email, max(observed)+? FROM usage WHERE status='rejected'
+                                AND resets IS NULL AND observed+?>? GROUP BY email""",
+                             (UNDATED_REJECTION_SECONDS, UNDATED_REJECTION_SECONDS, now)))
+    limits.update(db.execute("SELECT email,resets FROM limits WHERE resets>?", (now,)))
+    return {a["email"]: limits[a["email"]] for a in pool["accounts"]
+            if a["email"] in limits and eligible(a, now, fresh=False)}
+
+
+def brake(db, pool, now, current, proof):
+    """None while the caller may be handed any account; else (the accounts it
+    may still have, the hold). While `depletedAccounts` or more accounts are
+    exhausted, a caller keeps the account it is on; a proof of a person's
+    message (its original's id) adds the one account that proof bought, or
+    buys one when it has bought none."""
+    out = exhausted(db, pool, now)
+    threshold = breaker_settings(pool)["depletedAccounts"]
+    if len(out) < threshold:
+        return None
+    allowed = {current} if current else set()
+    if proof:
+        bought = db.execute("SELECT email FROM human_buys WHERE proof=?", (proof,)).fetchone()
+        if bought is None:
+            return None
+        allowed.add(bought[0])
+    # The earliest the caller can go on: when so few accounts are out that the
+    # brake lifts, or when its own account serves again, if that is sooner.
+    lifts = sorted(out.values())[len(out) - threshold]
+    resets = min(lifts, out[current]) if current in out else lifts
+    return allowed, {"reason": DEPLETED_HELD, "exhausted": len(out), "depletedAccounts": threshold,
+                     "resetsAt": resets, "proof": "spent" if proof else "none"}
+
+
+def buy(db, proof, email, now):
+    """The account a person's message got: its proof buys no other."""
+    if proof:
+        db.execute("INSERT OR IGNORE INTO human_buys VALUES(?,?,?)", (proof, email, now))
+        db.execute("DELETE FROM human_buys WHERE at<?", (now - 30 * 86400,))
+
+
+def proof_for(db, key, proof, now):
+    """The caller's proof of a person's message, or the owner's pass for KEY."""
+    if proof is not None:
+        if not isinstance(proof, str) or not PROOF.fullmatch(proof):
+            raise ValueError("Invalid human proof")
+        return proof
+    passed = db.execute("SELECT proof FROM brake_passes WHERE key=? AND until>?", (key, now)).fetchone()
+    return passed[0] if passed else None
+
+
+def ranked(db, pool, now, exclude=(), fresh=True, *, current=None, proof=None):
+    """Eligible slots, best first: most headroom, then least live load, then rotation order.
+
+    The pool's brake (`brake`) narrows them for a caller on CURRENT (None: a
+    new session or call) with PROOF (a person's message, or None)."""
     accounts = pool["accounts"]
     keys = [a["email"] for a in accounts]
     previous = db.execute("SELECT email FROM cursor WHERE singleton=1").fetchone()
@@ -494,7 +566,38 @@ def ranked(db, pool, now, exclude=(), fresh=True):
         score = room - burn(db, email, now) * BOUNDARY_MINUTES
         candidates.append((-round(score, 2), load(db, email, now), order[email], account))
     candidates.sort(key=lambda item: item[:3])
-    return [item[3] for item in candidates], resets
+    held = brake(db, pool, now, current, proof)
+    kept = [item[3] for item in candidates if held is None or item[3]["email"] in held[0]]
+    result = Ranking((kept, resets))
+    if held is not None and len(kept) < len(candidates):
+        result.held = held[1]  # only where the brake took a candidate away
+    return result
+
+
+def resident(pool, home, workspace):
+    """The account a new native session of WORKSPACE is already on: the one
+    whose configuration holds that workspace's latest history (a renewal,
+    restart or compaction of the same conversation). Evidence on the pool's
+    own disk, not the caller's word: a caller can only land where that
+    workspace already ran."""
+    newest = None
+    for account in pool["accounts"]:
+        project = transcript_paths(config_root(account["configurationDirectory"], home), workspace, "x")[0]
+        try:
+            latest = max((p.stat().st_mtime for p in project.glob("*.jsonl")), default=None)
+        except OSError:
+            latest = None
+        if latest is not None and (newest is None or latest > newest[0]):
+            newest = latest, account["email"]
+    return newest and newest[1]
+
+
+def depleted_refusal(db, key, held, now, move=None):
+    """The brake's refusal, journaled once an hour per session."""
+    refusal = {**held, **({"move": move} if move else {})}
+    journal_once(db, "depleted_held", now, key=key, exhausted=held["exhausted"],
+                 depletedAccounts=held["depletedAccounts"], resetsAt=held["resetsAt"], move=move)
+    return refusal
 
 
 def touch(db, native, email, now):
@@ -713,7 +816,7 @@ def interrupt_transfers_on(db, native, now):
                   WHERE native=? AND step IN ('decided','writer_retired')""", (now, native))
 
 
-def decide_on(db, pool, native, now, *, home, workspace, authenticate, pinned_email, pinned_state):
+def decide_on(db, pool, native, now, *, home, workspace, authenticate, pinned_email, pinned_state, proof=None):
     """The broker's versioned quota decision for one session, recorded durably.
 
     Candidates are tried in rank order until one is viable or all authorized
@@ -724,7 +827,8 @@ def decide_on(db, pool, native, now, *, home, workspace, authenticate, pinned_em
     accounts = {a["email"]: a for a in pool["accounts"]}
     interrupt_transfers_on(db, native, now)
     limits = dict(db.execute("SELECT email,resets FROM limits WHERE resets>?", (now,)))
-    ordered, _ = ranked(db, pool, now, exclude={pinned_email}, fresh=True)
+    ranking = ranked(db, pool, now, exclude={pinned_email}, fresh=True, current=pinned_email, proof=proof)
+    ordered, _ = ranking
     ranked_emails = {a["email"] for a in ordered}
     # Slots with a recent reading first, each group in rank order; logins are
     # checked in that order until one candidate is usable.
@@ -754,6 +858,8 @@ def decide_on(db, pool, native, now, *, home, workspace, authenticate, pinned_em
         resets = [resets for email, resets in limits.items() if email in accounts]
         if resets:
             doc["resetsAt"] = min(resets)
+        if ranking.held is not None:
+            doc["held"] = ranking.held
     previous = db.execute("SELECT max(revision) FROM decisions WHERE native=?", (native,)).fetchone()[0]
     doc["revision"] = (previous or 0) + 1
     db.execute("INSERT INTO decisions VALUES(?,?,?,?)", (native, doc["revision"], json.dumps(doc), now))
@@ -1007,7 +1113,7 @@ def leftover_configuration(db, pool, now):
 
 def select_account(pool, *, home, workspace, native, resumed, original, scope=None, now=None,
                    authenticate=verified, allowHandoff=True, allowProactive=True, sdk=False, activeAgents=0,
-                   separate=False, humanOriginal=None):
+                   separate=False, humanOriginal=None, humanProof=None):
     """Select or keep the session's slot.
 
     `separate` (arbiter sessions): never share a slot with another session active
@@ -1020,6 +1126,10 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
     a held session, holds one over its spend bound and holds, instead of
     moving, a runaway session whose slot cannot serve it. None (a caller that
     does not know) leaves the breaker out of this selection.
+
+    `humanProof` (the id of the person's original the turn answers; never
+    with `humanOriginal` False) is the proof the pool's brake asks for
+    (`brake`); without it the turn is automatic.
     """
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
@@ -1031,6 +1141,8 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
             # The legacy session already chose this identity before pooling.
             pin = original["email"], original["configurationDirectory"], original["binary"]
         automatic = None
+        # A Gateway or core turn marked automatic proves nothing, whatever it sends.
+        proof = proof_for(db, native, humanProof if humanOriginal is not False else None, now)
         if humanOriginal is True:
             reset_on(db, native, now, "human")
         elif humanOriginal is False:
@@ -1085,6 +1197,10 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                     journal_once(db, "owner_move_held", now, key=native,
                                  origin=account["slot"] if account else "retired", target=owned["slot"], why=why)
                     return {"reason": OWNER_MOVE_UNAVAILABLE, "slot": owned["slot"], "why": why}
+                # The pool's brake (the rule `ranked` applies) holds this move like any.
+                held = brake(db, pool, now, email, proof)
+                if held is not None and owned["email"] not in held[0]:
+                    return depleted_refusal(db, native, held[1], now, move="owner")
                 journal_once(db, "owner_move_offer", now, key=native,
                              origin=account["slot"] if account else "retired", target=owned["slot"])
                 return {"reason": "claude_pool_owner_handoff", "handoff": {
@@ -1106,7 +1222,7 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                         and allowProactive and resumed and not activeAgents and not automatic and owner is None
                         and room <= proactive_threshold(db, email, now, activeAgents)
                         and not recently_moved_early(db, native, now)):
-                    for target in ranked(db, pool, now, exclude={email})[0]:
+                    for target in ranked(db, pool, now, exclude={email}, current=email, proof=proof)[0]:
                         if round(100 * headroom(db, target["email"], now)) - room >= 15 and authenticate(
                                 pool["binary"], target, home, workspace):
                             return {"reason": "claude_pool_headroom_handoff", "handoff": {
@@ -1115,7 +1231,7 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                 if (separate and sdk and pool.get("failover") and allowHandoff and resumed and not automatic
                         and others(db, email, native, now)
                         and not recently_moved(db, native, now, "separate")):
-                    for target in ranked(db, pool, now, exclude={email})[0]:
+                    for target in ranked(db, pool, now, exclude={email}, current=email, proof=proof)[0]:
                         if not others(db, target["email"], native, now) and authenticate(
                                 pool["binary"], target, home, workspace):
                             return {"reason": "claude_pool_separate_handoff", "handoff": {
@@ -1148,8 +1264,10 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                 # retires the writer.
                 decided = decide_on(db, pool, native, now, home=home, workspace=workspace,
                                     authenticate=authenticate, pinned_email=email,
-                                    pinned_state=pinned_state(account, email in limits, now))
+                                    pinned_state=pinned_state(account, email in limits, now), proof=proof)
                 result["decision"] = decided
+                if decided.get("held"):
+                    return depleted_refusal(db, native, decided["held"], now)
                 if decided["action"] == "transfer":
                     target = next(a for a in accounts.values() if a["slot"] == decided["target"])
                     result["handoff"] = {
@@ -1163,7 +1281,9 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
             return result
 
         floor_watch(db, pool, now)
-        candidates, resets = ranked(db, pool, now)
+        on = resident(pool, home, workspace)
+        ranking = ranked(db, pool, now, proof=proof, current=on)
+        candidates, resets = ranking
         if separate:
             # Free slots first, then the least used; ranking order breaks ties.
             candidates = sorted(candidates, key=lambda a: others(db, a["email"], native, now))
@@ -1174,7 +1294,11 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
             db.execute("INSERT INTO cursor VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET email=excluded.email",
                        (account["email"],))
             touch(db, native, account["email"], now)
+            if account["email"] != on:
+                buy(db, proof, account["email"], now)
             return account_result(account, pool["binary"])
+        if ranking.held is not None:
+            return depleted_refusal(db, native, ranking.held, now)
         result = {"reason": "claude_subscription_pool_unavailable"}
         if resets:
             result["resetsAt"] = min(resets)
@@ -1186,19 +1310,23 @@ def select_call(pool, *, now=None, exclude=()):
 
     Used by pool-call for bounded model requests that never resume. The cursor
     advances like a new session so calls spread across slots. Slots in
-    `exclude` (by slot name) were already tried for this call.
+    `exclude` (by slot name) were already tried for this call. A call proves
+    no person's message and is on no account: the pool's brake holds it.
     """
     now = int(time.time()) if now is None else now
     named(pool)
     skip = {a["email"] for a in pool["accounts"] if a["slot"] in set(exclude)}
     with Transaction(pool) as db:
-        candidates, resets = ranked(db, pool, now, exclude=skip)
+        ranking = ranked(db, pool, now, exclude=skip)
+        candidates, resets = ranking
         for account in candidates:
             if account["configurationDirectory"] is None:
                 continue
             db.execute("INSERT INTO cursor VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET email=excluded.email",
                        (account["email"],))
             return account_result(account, pool["binary"])
+        if ranking.held is not None:
+            return depleted_refusal(db, "call", ranking.held, now)
     result = {"reason": "claude_subscription_pool_unavailable"}
     if resets:
         result["resetsAt"] = min(resets)
@@ -1538,6 +1666,32 @@ def declared_origin(pool, *, key, digest=None, digests=()):
     return "human" if "human" in found else ("automatic" if "automatic" in found else None)
 
 
+def declare_proof(pool, *, key, proof, now=None):
+    """A body's proof that the turn its proxied session KEY starts answers a
+    person's message: that original's id (the pool's brake, `brake`)."""
+    breaker_key(key)
+    if not isinstance(proof, str) or not PROOF.fullmatch(proof):
+        raise ValueError("Invalid human proof")
+    now = int(time.time()) if now is None else now
+    with Transaction(pool) as db:
+        db.execute("INSERT OR REPLACE INTO proven_sessions VALUES(?,?,?)", (key, proof, now))
+        db.execute("DELETE FROM proven_sessions WHERE at<?", (now - 30 * 86400,))
+
+
+def brake_pass(pool, *, key, minutes, now=None):
+    """The owner's pass for one session: until it expires, the session counts
+    as proving a person's message, and buys one account like one."""
+    breaker_key(key)
+    if type(minutes) is not int or not 1 <= minutes <= 24 * 60:
+        raise ValueError("A pass needs an expiry of 1 to 1440 minutes")
+    now = int(time.time()) if now is None else now
+    with Transaction(pool) as db:
+        db.execute("INSERT OR REPLACE INTO brake_passes VALUES(?,?,?,?)",
+                   (key, f"pass:{key}:{now}", now + 60 * minutes, now))
+        journal(db, "brake_pass", now, key=key, minutes=minutes)
+    return {"key": key, "until": now + 60 * minutes}
+
+
 def breaker_observe(pool, *, key, kind, fingerprint=None, context=None, now=None):
     """Count one model request of a proxied session; hold it only on sustained velocity.
 
@@ -1765,12 +1919,24 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
     refused = {a["email"] for a in pool["accounts"] if a["slot"] in set(exclude)}
     passing = {a["email"] for a in pool["accounts"] if a["slot"] in set(skip)}
     with Transaction(pool) as db:
-        candidates, resets = ranked(db, pool, now, exclude=refused)
-        candidates = [a for a in candidates if a["configurationDirectory"] is not None]
         pinned = db.execute("SELECT email FROM leases WHERE key=?", (key,)).fetchone()
+        # The body's proof of the person's message this session last served
+        # (`declare_proof`), parent and subagents alike, or the owner's pass.
+        proven = db.execute("SELECT proof FROM proven_sessions WHERE key=?", (key,)).fetchone()
+        proof = proof_for(db, key, proven[0] if proven else None, now)
+        # A new session of the body (a renewal, a restart) is already on the
+        # body's latest seat: the body is the proxy's authenticated peer.
+        body = db.execute("SELECT email FROM leases WHERE key LIKE ? ORDER BY last DESC LIMIT 1",
+                          (key.split(":", 1)[0] + ":%",)).fetchone()
+        on = (pinned or body or (None,))[0]
+        ranking = ranked(db, pool, now, exclude=refused, current=on, proof=proof)
+        candidates, resets = ranking
+        candidates = [a for a in candidates if a["configurationDirectory"] is not None]
         if pinned and pinned[0] in passing and any(a["email"] == pinned[0] for a in candidates):
             # The pinned slot is still the session's slot; only this request goes elsewhere.
             others = [a for a in candidates if a["email"] not in passing]
+            if not others and ranking.held is not None:
+                return depleted_refusal(db, key, ranking.held, now)
             if not others:
                 return {"reason": "claude_subscription_pool_unavailable"}
             return {"slot": others[0]["slot"], "configurationDirectory": others[0]["configurationDirectory"],
@@ -1806,6 +1972,8 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
                 projected(db, a["email"], now, PROXY_HORIZON_MINUTES, agents) <= FLOAT_FLOOR,
                 load(db, a["email"], now) >= per_slot, order[a["email"]]))
         floor_watch(db, pool, now)
+        if account is None and ranking.held is not None:
+            return depleted_refusal(db, key, ranking.held, now)
         if account is None:
             result = {"reason": "claude_subscription_pool_unavailable"}
             if resets:
@@ -1822,6 +1990,8 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
         if pinned is None:
             db.execute("INSERT INTO cursor VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET email=excluded.email",
                        (account["email"],))
+        if account["email"] != on:
+            buy(db, proof, account["email"], now)
         if moved:
             origin = next((a["slot"] for a in pool["accounts"] if a["email"] == pinned[0]), "unknown")
             db.execute("INSERT INTO transitions(native,origin,target,reason,at) VALUES(?,?,?,?,?)",
@@ -1943,7 +2113,8 @@ def console_handoff_matches(pool, native, profile_scope, previous_scope, account
 
 
 def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", now=None, authenticate=verified,
-             console_scopes=None, sdk_scope=None, activeAgents=0, decision=None, transfer=None, writerGone=None):
+             console_scopes=None, sdk_scope=None, activeAgents=0, decision=None, transfer=None, writerGone=None,
+             humanProof=None):
     """Commit an offered handoff: copy the history, then move the pin, atomically per host.
 
     With `decision`, only the latest recorded decision for this session may
@@ -1953,7 +2124,9 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
 
     Whatever its reason, the move commits only through `move_gate`. A console
     move (`console_scopes`) also needs `writerGone`: its caller observed the
-    console's process end.
+    console's process end. The pool's brake is asked again here, in the
+    commit's transaction (`humanProof`: the person's original's id, as at
+    the selection).
     """
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
@@ -1996,6 +2169,10 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
                           workspace=workspace, authenticate=authenticate, console=console, writer_gone=writerGone)
         if gated is not None:
             return refused(gated)
+        proof = proof_for(db, native, humanProof, now)
+        ranking = ranked(db, pool, now, exclude={origin}, current=origin, proof=proof)
+        if ranking.held is not None and target not in {a["email"] for a in ranking[0]}:
+            return refused(depleted_refusal(db, native, ranking.held, now, move=reason))
         if reason == "headroom":
             room = round(100 * headroom(db, origin, now))
             if (room > proactive_threshold(db, origin, now, activeAgents) or recently_moved_early(db, native, now)
@@ -2027,13 +2204,20 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
             db.execute("""UPDATE transfers SET step='committed', transition=?, updated=? WHERE id=? AND native=?
                           AND step IN ('decided','writer_retired')""", (transition, now, transfer, native))
         clear_move_block(db, native, "moved", now)
+        buy(db, proof, target, now)
         touch(db, native, target, now)
         return account_result(account, pool["binary"], handedOff=True)
 
 
 def record_limit(pool, native, resets_at):
-    # A rejection without a proven reset cannot invent one.
-    if type(resets_at) is not int or resets_at <= int(time.time()):
+    now = int(time.time())
+    if resets_at is None:
+        # A refusal without a date: an undated rejection the brake counts
+        # (`exhausted`) until the account answers again, or for
+        # UNDATED_REJECTION_SECONDS.
+        record_usage(pool, native, [{"window": "five_hour", "status": "rejected"}], now=now)
+        return
+    if type(resets_at) is not int or resets_at <= now:
         return
     with Transaction(pool) as db:
         db.execute("""
@@ -2369,6 +2553,14 @@ def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status,
         alerting = [{"key": key, "tier": tier, "since": at} for key, tier, at in db.execute(
             "SELECT key, tier, opened FROM breaker_open ORDER BY opened")]
         entries = journal_entries(db, limit=20)
+        out = exhausted(db, pool, now)
+        passes = [{"key": key, "until": until, "bought": next((a["slot"] for a in pool["accounts"]
+                   if a["email"] == bought), None)} for key, until, bought in db.execute(
+            """SELECT p.key, p.until, b.email FROM brake_passes p LEFT JOIN human_buys b ON b.proof=p.proof
+               WHERE p.until>? ORDER BY p.until""", (now,))]
+        undated = sorted(a["slot"] for a in pool["accounts"] if a["email"] in {e for (e,) in db.execute(
+            "SELECT email FROM usage WHERE status='rejected' AND resets IS NULL AND observed+?>?",
+            (UNDATED_REJECTION_SECONDS, now))} and a["email"] in out)
         reserve = db.execute("SELECT opened FROM breaker_open WHERE key=? AND tier='reserve'",
                              (POOL_KEY,)).fetchone()
     floor = {"percent": FLOAT_FLOOR, "reserve": reserve is not None,
@@ -2380,7 +2572,12 @@ def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status,
               "floor": floor, "recentJournal": entries,
               "recentTransitions": transitions, "recentTransfers": transfers,
               "decisionSchema": DECISION_SCHEMA, "breaker": breaker_settings(pool),
-              "heldSessions": held, "openBreakerAlerts": alerting, "stuckSessions": stuck}
+              "heldSessions": held, "openBreakerAlerts": alerting, "stuckSessions": stuck,
+              "brake": {"exhausted": sorted(a["slot"] for a in pool["accounts"] if a["email"] in out),
+                        "depletedAccounts": breaker_settings(pool)["depletedAccounts"],
+                        "holding": len(out) >= breaker_settings(pool)["depletedAccounts"],
+                        "earliestReset": min(out.values(), default=None), "undated": undated,
+                        "passes": passes}}
     if profile is not None:
         result["profileConsistent"] = all(s.get("profile") != "drift" for s in slots)
     return result
@@ -2739,7 +2936,7 @@ def session_plugins(pool_path, directory):
 def main(argv):
     if len(argv) >= 3 and argv[1] in {"report", "prepare-slot", "enroll", "sync-profile", "limit-waste",
                                        "refresh-idle", "release", "breaker-alerts", "breaker-drain", "journal",
-                                       "adopt-proxy", "loop-verdict"}:
+                                       "adopt-proxy", "loop-verdict", "pass"}:
         operation, path = argv[1], argv[2]
         if operation == "journal":
             # Floor moves, reserve changes and limit moves, oldest first.
@@ -2758,6 +2955,12 @@ def main(argv):
             parsed = parser.parse_args(argv[3:])
             print(json.dumps(adopt_proxy(load_pool(path), body_config=parsed.body_config,
                                          workspace=parsed.workspace, native=parsed.native)))
+            return
+        if operation == "pass":
+            # The owner's exit from the pool's brake for one session: pass POOL KEY MINUTES.
+            if len(argv) != 5 or not argv[4].isdigit():
+                raise SystemExit("usage: account-pool.py pass POOL KEY MINUTES")
+            print(json.dumps(brake_pass(load_pool(path), key=argv[3], minutes=int(argv[4]))))
             return
         if operation == "loop-verdict":
             # The loop guard's verdict on one session: loop-verdict POOL KEY stuck|valid [DECISION].
@@ -2829,7 +3032,7 @@ def main(argv):
     elif operation == "handoff":
         print(json.dumps(hand_off(pool, **request)))
     elif operation == "limit":
-        record_limit(pool, request["native"], request["resetsAt"])
+        record_limit(pool, request["native"], request.get("resetsAt"))
     elif operation == "observe":
         record_usage(pool, request.get("native"), request.get("observations"),
                      directory=request.get("configurationDirectory"))

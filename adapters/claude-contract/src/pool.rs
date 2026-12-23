@@ -47,6 +47,9 @@ pub struct Session<'a> {
     pub busy: bool,
     /// A person wrote what it is about to answer (the pool's breaker).
     pub human: bool,
+    /// That person's original, while its turn runs: the pool brake's proof,
+    /// which buys one account however often the turn asks.
+    pub person: Option<&'a str>,
 }
 
 /// An account that is out `until` then (seconds since the epoch). Its name is
@@ -293,7 +296,8 @@ impl Pool {
         let human = (!self.held_up || session.idle || !session.human).then_some(session.human);
         self.held_up = false;
         let take = json!({ "native": session.native, "home": self.home, "workspace": workspace, "started": session.started,
-                           "idle": session.idle, "busy": session.busy, "human": human });
+                           "idle": session.idle, "busy": session.busy, "human": human,
+                           "person": session.person });
         let mut answer = self.answer(&take);
         let mut was_cut = false;
         if let (Some(why), Some(to)) = (answer["cut"].as_str(), answer["to"].as_str()) {
