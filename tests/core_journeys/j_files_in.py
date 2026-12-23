@@ -240,6 +240,7 @@ def voice():
         assert shown['text'] == 'Transcripción automática · Automatic voice transcript:\ngood morning' and shown['reply_parameters']['message_id'] == 1, shown
         first, second = x.originals()
         assert (first['text'], first['kind']) == ('good morning', {'kind': 'voice_transcript'}), first
+        assert (first['author'], first['surface']) == ({'kind': 'human', 'id': '100'}, 'telegram'), first
         assert (first['receipts']['reception'], second['text']) < (second['receipts']['reception'], 'b'), (first, second)
         assert x.asked() == ['good morning'], x.asked()
 
@@ -410,6 +411,10 @@ def another_sender():
         assert x.bot.looked_up == ['v1', 'p1'] and x.asked() == ['spend it'], (x.bot.looked_up, x.asked())
         first, second = x.originals()
         assert first['text'] == 'spend it' and len(second['attachments']) == 1, (first, second)
+        # Kept as that person's, never as the paired human's; theirs is theirs.
+        x.say('And mine')
+        wait('the answer', lambda: x.texts('And mine'))
+        assert [o['author'] for o in x.originals()] == [{'kind': 'human', 'id': i} for i in ('200', '200', '100')], x.originals()
 
 
 def relay_files():

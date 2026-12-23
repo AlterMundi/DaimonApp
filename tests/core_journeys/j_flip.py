@@ -32,11 +32,22 @@ import threading
 import time
 import urllib.request
 
-from harness import TOPIC, Entry, FakeBot, answers, quiesce_new_engine, run
+from acceptance import gated
+from harness import TOPIC, Entry, FakeBot, answers, default_conversations, quiesce_new_engine, run
 
 ENTRY, ADAPTER = sys.argv[1], sys.argv[2]
 FLAG = sys.argv[3] if len(sys.argv) > 3 else str(pathlib.Path(ENTRY).with_name('daimon-engine-flag'))
+# The topic by the name both engines give it: what moves is a topic, and the
+# person's words for it are messages of its chat.
+KEY = f'{TOPIC[0]}:{TOPIC[1]}'
+APP = f'{TOPIC[0]}:9'
 LIVE = ('preparing', 'running', 'recovering')
+
+
+def conversations():
+    named = {'topic': KEY, 'app': APP}
+    return [{**c, 'id': named.get(c['id'], c['id']), 'reachable': [named.get(r, r) for r in c.get('reachable', [])]}
+            for c in default_conversations()]
 
 
 class Pair:
@@ -48,9 +59,9 @@ class Pair:
         shared = self.root / 'native'
         self.bot = FakeBot() if telegram else None
         core = {'turn_deadline_ms': 8000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400}
-        self.a = Entry(ENTRY, ADAPTER, bot=self.bot, telegram=telegram, adapter_state=shared,
+        self.a = Entry(ENTRY, ADAPTER, bot=self.bot, conversations=conversations(), telegram=telegram, adapter_state=shared,
                        core=dict(core, id_space='a'), flag={'store': self.store, 'engine': 'old'})
-        self.b = Entry(ENTRY, ADAPTER, bot=self.bot, telegram=telegram, telegram_poll=False, adapter_state=shared,
+        self.b = Entry(ENTRY, ADAPTER, bot=self.bot, conversations=conversations(), telegram=telegram, telegram_poll=False, adapter_state=shared,
                        core=dict(core, id_space='b'), flag={'store': self.store, 'engine': 'new'})
         self.entries = {'old': self.a, 'new': self.b}
         self.overlaps = []
@@ -59,7 +70,7 @@ class Pair:
         self.watcher.start()
 
     def flag(self, *args, ok=True):
-        r = subprocess.run([FLAG, self.store, *map(str, args)], capture_output=True, text=True)
+        r = subprocess.run(gated([FLAG, self.store, *args]), capture_output=True, text=True)
         out = json.loads(r.stdout or '{}')
         if ok:
             assert r.returncode == 0, f'flag {args}: {out}'
@@ -133,37 +144,37 @@ def flip_old_new_old():
         a.wait_outcome(lambda o: a.telegram_original(o, u1), 'settled')
         # Held on the old engine: an active goal (its continuation
         # suppressed), a queued original and a retained return.
-        a.request('POST', '/v1/handover/hold', {'conversation': 'topic'})
+        a.request('POST', '/v1/handover/hold', {'conversation': KEY})
         bot.send(*TOPIC, '/goal Keep the report current')
-        a.wait('goal', lambda o: any(g['conversation'] == 'topic' and g['status'] == 'active' for g in o['goals']))
+        a.wait('goal', lambda o: any(g['conversation'] == KEY and g['status'] == 'active' for g in o['goals']))
         u2, _ = bot.send(*TOPIC, 'Queued while held')
         a.wait_outcome(lambda o: a.telegram_original(o, u2), 'queued')
-        post_return(a, 'topic', 'Return of an earlier session request', 'ret:1')
+        post_return(a, KEY, 'Return of an earlier session request', 'ret:1')
         a.wait('retained return', lambda o: any(x.get('dedup') == 'ret:1' and x['outcome'] == 'queued' for x in o['originals']))
         injected = []
 
         def at_flip_there():
             u, _ = bot.send(*TOPIC, 'Human message exactly at the flip')
             injected.append(u)
-            post_return(a, 'topic', 'Late return at the flip', 'ret:2')
+            post_return(a, KEY, 'Late return at the flip', 'ret:2')
             time.sleep(0.3)   # A's poller journals it before the flip
 
-        there, owner = p.move('topic', 'new', at_flip=at_flip_there, crash_outgoing_before=True, crash_incoming_after=True)
+        there, owner = p.move(KEY, 'new', at_flip=at_flip_there, crash_outgoing_before=True, crash_incoming_after=True)
         assert owner == {'engine': 'new', 'revision': 1, 'position': owner['position']}
         obs = b.wait('all served on the new engine', lambda o: all(
             (b.telegram_original(o, u) or {}).get('outcome') == 'settled' for u in (u1, u2, *injected))
             and all(any(x.get('dedup') == d and x['outcome'] == 'settled' for x in o['originals']) for d in ('ret:1', 'ret:2')), timeout=30)
-        assert any(g['conversation'] == 'topic' and g['objective'] == 'Keep the report current' and g['status'] == 'active' for g in obs['goals'])
+        assert any(g['conversation'] == KEY and g['objective'] == 'Keep the report current' and g['status'] == 'active' for g in obs['goals'])
         u3, _ = bot.send(*TOPIC, 'After the move')
         b.wait_outcome(lambda o: b.telegram_original(o, u3), 'settled')
 
         def at_flip_back():
             u, _ = bot.send(*TOPIC, 'Human message exactly at the flip back')
             injected.append(u)
-            post_return(a, 'topic', 'Late return at the flip back', 'ret:3')
+            post_return(a, KEY, 'Late return at the flip back', 'ret:3')
             time.sleep(0.3)
 
-        back, owner = p.move('topic', 'old', at_flip=at_flip_back, crash_outgoing_before=True, crash_incoming_after=True)
+        back, owner = p.move(KEY, 'old', at_flip=at_flip_back, crash_outgoing_before=True, crash_incoming_after=True)
         assert owner['engine'] == 'old' and owner['revision'] == 2, owner
         humans = (u1, u2, u3, *injected)
         obs = a.wait('all served back on the old engine', lambda o: all(
@@ -179,12 +190,12 @@ def flip_old_new_old():
         rets = [x for x in obs['originals'] if (x.get('dedup') or '').startswith('ret:')]
         assert sorted(x['dedup'] for x in rets) == ['ret:1', 'ret:2', 'ret:3'], rets
         assert all(a.received(x['id']) <= 1 for x in rets)
-        assert any(g['conversation'] == 'topic' and g['objective'] == 'Keep the report current' for g in obs['goals'])
-        history = [e['event'] for e in p.flag('history', 'topic')]
+        assert any(g['conversation'] == KEY and g['objective'] == 'Keep the report current' for g in obs['goals'])
+        history = [e['event'] for e in p.flag('history', KEY)]
         assert history.count('flipped') == 2 and 'aborted' not in history, history
         # The new engine keeps a dormant copy: held, never running.
-        b.wait('dormant copy', lambda _: b.request('GET', '/v1/handover/rest/topic')['rest']['held'])
-        journal = {e['dedup'] for e in p.flag('journal', 'topic')}
+        b.wait('dormant copy', lambda _: b.request('GET', '/v1/handover/rest/' + KEY)['rest']['held'])
+        journal = {e['dedup'] for e in p.flag('journal', KEY)}
         assert {f'tg:{u}' for u in injected} <= journal and {'ret:2', 'ret:3'} <= journal, journal
         assert not p.overlaps, f'two writers at once: {p.overlaps[:3]}'
     finally:
@@ -197,30 +208,30 @@ def stop_during_flip():
     try:
         u1, _ = bot.send(*TOPIC, 'Hello')
         a.wait_outcome(lambda o: a.telegram_original(o, u1), 'settled')
-        h = p.flag('begin', 'topic', 'new', 60000)
-        a.request('POST', '/v1/handover/hold', {'conversation': 'topic', 'handover': h['id']})
-        evidence = quiesce_new_engine(a, 'topic', h['id'])
+        h = p.flag('begin', KEY, 'new', 60000)
+        a.request('POST', '/v1/handover/hold', {'conversation': KEY, 'handover': h['id']})
+        evidence = quiesce_new_engine(a, KEY, h['id'])
         p.flag('at-rest', h['id'])
         p.flag('writer', h['id'], evidence)
-        bundle = a.request('GET', '/v1/handover/export/topic')
+        bundle = a.request('GET', '/v1/handover/export/' + KEY)
         p.flag('exported', h['id'], bundle['digest'])
         p.flag('positioned', h['id'])
         b.request('POST', '/v1/handover/import', bundle)
         p.flag('imported', h['id'])
         u2, _ = bot.send(*TOPIC, 'Sent during the handover')
         bot.send(*TOPIC, '/stop')
-        a.wait('stopped where it was', lambda o: any(c['id'] == 'topic' and c['stopped'] for c in o['conversations']))
+        a.wait('stopped where it was', lambda o: any(c['id'] == KEY and c['stopped'] for c in o['conversations']))
         refused = p.flag('verified', h['id'], 'clean', ok=False)
         assert 'error' in refused, refused
-        assert p.flag('owner', 'topic') == {'engine': 'old', 'revision': 0, 'position': 0}
-        assert p.flag('handover', 'topic') is None
+        assert p.flag('owner', KEY) == {'engine': 'old', 'revision': 0, 'position': 0}
+        assert p.flag('handover', KEY) is None
         # Released on the old engine; the copy on the new engine stays dormant.
-        a.wait('hold released', lambda _: not a.request('GET', '/v1/handover/rest/topic')['rest']['held'])
-        assert b.request('GET', '/v1/handover/rest/topic')['rest']['held']
+        a.wait('hold released', lambda _: not a.request('GET', '/v1/handover/rest/' + KEY)['rest']['held'])
+        assert b.request('GET', '/v1/handover/rest/' + KEY)['rest']['held']
         bot.send(*TOPIC, '/resume')
         obs = a.wait_outcome(lambda o: a.telegram_original(o, u2), 'settled', timeout=20)
         assert a.telegram_original(obs, u2)['answers'] == 1
-        assert not any(t['conversation'] == 'topic' for t in b.observe()['turns'] if t['state'] in LIVE)
+        assert not any(t['conversation'] == KEY for t in b.observe()['turns'] if t['state'] in LIVE)
         assert not p.overlaps
     finally:
         p.close()
@@ -230,14 +241,14 @@ def j16_flip_at_the_correction():
     p = Pair(telegram=False)
     a, b = p.a, p.b
     try:
-        a.web_send('app', 'Is this split fair? [fixture:arbiter=arbiter,consulted_slow=2500]', 'q1')
+        a.web_send(APP, 'Is this split fair? [fixture:arbiter=arbiter,consulted_slow=2500]', 'q1')
         a.wait('consultation open', lambda o: any(c['state']['state'] == 'open' for c in o['consultations']))
 
         def correction():
-            r = a.request('POST', '/v1/conversations/app/messages', {'text': 'Correction: the split is 60/40', 'client_id': 'q2'})
+            r = a.request('POST', f'/v1/conversations/{APP}/messages', {'text': 'Correction: the split is 60/40', 'client_id': 'q2'})
             assert r.get('journaled'), r
 
-        p.move('app', 'new', at_flip=correction)
+        p.move(APP, 'new', at_flip=correction)
         obs = b.wait('answered on the new engine', lambda o: all(
             (b.web_original(o, q) or {}).get('outcome') == 'settled' for q in ('q1', 'q2')), timeout=30)
         q1, q2 = b.web_original(obs, 'q1'), b.web_original(obs, 'q2')
@@ -245,13 +256,13 @@ def j16_flip_at_the_correction():
         # Only the consulted obligation waits (ADR 0007): the correction is
         # answered on its own, and the one answer at q1 integrates the
         # arbiter's return and the correction.
-        b.wait('visible', lambda o: any(m['kind'] == 'answer' and q1['id'] in m['covers'] for m in b.web_messages('app')))
-        shown = [m for m in b.web_messages('app') + a.web_messages('app') if m['kind'] == 'answer' and q1['id'] in m['covers']]
+        b.wait('visible', lambda o: any(m['kind'] == 'answer' and q1['id'] in m['covers'] for m in b.web_messages(APP)))
+        shown = [m for m in b.web_messages(APP) + a.web_messages(APP) if m['kind'] == 'answer' and q1['id'] in m['covers']]
         assert len({m['delivery'] for m in shown}) == 1, f'{len(shown)} answers shown for q1'
         assert shown[0]['reply_to'] == 'q1', f'answered at {shown[0]["reply_to"]}, promised q1'
         assert '60/40' in shown[0]['text'], shown[0]['text']
         assert 'conversation:arbiter' in shown[0]['text'], 'the arbiter answer is missing'
-        assert any(m['kind'] == 'answer' and q2['id'] in m['covers'] for m in b.web_messages('app') + a.web_messages('app')), 'the correction got no answer'
+        assert any(m['kind'] == 'answer' and q2['id'] in m['covers'] for m in b.web_messages(APP) + a.web_messages(APP)), 'the correction got no answer'
         arbiter_turns = [t for t in a.observe()['turns'] if t['conversation'] == 'arbiter']
         assert len(arbiter_turns) == 1, f'arbiter answered {len(arbiter_turns)} times'
         assert b.received(q1['id']) == 1 and b.received(q2['id']) == 1
@@ -268,7 +279,7 @@ def crash_between_reservation_and_effect():
     p = Pair()
     a, b, bot = p.a, p.b, p.bot
     try:
-        p.move('topic', 'new')
+        p.move(KEY, 'new')
         marker = p.root / 'new-crashed-after-claim'
         os.environ['DAIMON_TEST_CRASH_AFTER_CLAIM'] = str(marker)
         try:
@@ -279,7 +290,7 @@ def crash_between_reservation_and_effect():
         # Journal all three before the new engine takes any: a dormant pause
         # of its claim loop is the restart itself.
         u, _ = bot.send(*TOPIC, 'Message reserved before the crash')
-        post_return(a, 'topic', 'Return reserved before the crash', 'ret:crash')
+        post_return(a, KEY, 'Return reserved before the crash', 'ret:crash')
         bot.send(*TOPIC, '/stop')
         deadline = time.time() + 20
         while time.time() < deadline and not (marker.exists() and b.proc.poll() is not None):
@@ -288,7 +299,7 @@ def crash_between_reservation_and_effect():
         b.start()
         obs = b.wait('applied after the restart', lambda o: b.telegram_original(o, u)
                      and any(x.get('dedup') == 'ret:crash' for x in o['originals'])
-                     and any(c['id'] == 'topic' and c['stopped'] for c in o['conversations']), timeout=20)
+                     and any(c['id'] == KEY and c['stopped'] for c in o['conversations']), timeout=20)
         assert sum(1 for x in obs['originals'] if x.get('dedup') == f'tg:{u}') == 1
         assert sum(1 for x in obs['originals'] if x.get('dedup') == 'ret:crash') == 1
         assert b.received(b.telegram_original(obs, u)['id']) <= 1
@@ -307,8 +318,8 @@ def journal_controls_once():
     p = Pair()
     a, b = p.a, p.b
     try:
-        p.move('topic', 'new')
-        before = next(c for c in b.observe()['conversations'] if c['id'] == 'topic')['session']
+        p.move(KEY, 'new')
+        before = next(c for c in b.observe()['conversations'] if c['id'] == KEY)['session']
         crashed = p.root / 'new-crashed-after-apply'
         failed = p.root / 'new-failed-first-control'
         os.environ['DAIMON_TEST_CRASH_AFTER_APPLY'] = str(crashed)
@@ -320,7 +331,7 @@ def journal_controls_once():
             del os.environ['DAIMON_TEST_FAIL_FIRST_CONTROL']
         b.wait('ready', lambda o: True)
         # Received by the old engine's entry point: journaled for the owner.
-        r = a.request('POST', '/v1/conversations/topic/control', {'op': 'set_goal', 'objective': 'Ship the report'})
+        r = a.request('POST', f'/v1/conversations/{KEY}/control', {'op': 'set_goal', 'objective': 'Ship the report'})
         assert r.get('journaled'), r
         deadline = time.time() + 20
         while time.time() < deadline and not (crashed.exists() and b.proc.poll() is not None):
@@ -330,18 +341,18 @@ def journal_controls_once():
         b.start()
         b.wait('ready', lambda o: True)
         time.sleep(1.0)
-        goals = [g for g in b.observe()['goals'] if g['conversation'] == 'topic']
+        goals = [g for g in b.observe()['goals'] if g['conversation'] == KEY]
         assert len(goals) == 1 and goals[0]['revision'] == 1, f'set_goal applied more than once: {goals}'
-        r = a.request('POST', '/v1/conversations/topic/control', {'op': 'select_harness', 'harness': 'reference-b', 'seed': 'Seed.'})
+        r = a.request('POST', f'/v1/conversations/{KEY}/control', {'op': 'select_harness', 'harness': 'reference-b', 'seed': 'Seed.'})
         assert r.get('journaled'), r
-        obs = b.wait('both controls applied', lambda o: any(c['id'] == 'topic' and c['session'] != before for c in o['conversations']))
+        obs = b.wait('both controls applied', lambda o: any(c['id'] == KEY and c['session'] != before for c in o['conversations']))
         time.sleep(1.0)
         obs = b.observe()
-        goals = [g for g in obs['goals'] if g['conversation'] == 'topic']
+        goals = [g for g in obs['goals'] if g['conversation'] == KEY]
         # The harness change moves the goal to the new session: one revision more.
         assert len(goals) == 1 and goals[0]['revision'] == 2, f'goal: {goals}'
-        topic = next(c for c in obs['conversations'] if c['id'] == 'topic')
-        assert topic['harness'] == 'reference-b' and topic['session'] == 'topic~2', topic
+        topic = next(c for c in obs['conversations'] if c['id'] == KEY)
+        assert topic['harness'] == 'reference-b' and topic['session'] == f'{KEY}~2', topic
         # Each effect is recorded with its journal item, in the core's store.
         import sqlite3
         keys = set()
@@ -378,11 +389,11 @@ def flag_failure_is_not_a_received_stop():
         bot.send(*TOPIC, '/stop')
         time.sleep(1.5)
         obs = a.observe()
-        assert not any(c['id'] in ('topic', 'other') and c['stopped'] for c in obs['conversations']), 'stopped without the flag'
+        assert not any(c['id'] in (KEY, 'other') and c['stopped'] for c in obs['conversations']), 'stopped without the flag'
         # The flag works again: Telegram delivers the stop again; the web
         # client sends its stop again.
         failing.unlink()
-        a.wait('telegram stop applied', lambda o: any(c['id'] == 'topic' and c['stopped'] for c in o['conversations']), timeout=10)
+        a.wait('telegram stop applied', lambda o: any(c['id'] == KEY and c['stopped'] for c in o['conversations']), timeout=10)
         assert a.request('POST', '/v1/conversations/other/control', {'op': 'stop'}).get('ok')
         a.wait('web stop applied', lambda o: any(c['id'] == 'other' and c['stopped'] for c in o['conversations']), timeout=10)
     finally:
@@ -409,11 +420,11 @@ def telegram_core_failure_after_admission():
         u, _ = bot.send(*TOPIC, 'Applied once after a failed commit')
         bot.send(*TOPIC, '/goal Keep the report current')
         obs = a.wait('the message and the goal applied after redelivery', lambda o: a.telegram_original(o, u)
-                     and any(g['conversation'] == 'topic' for g in o['goals']), timeout=20)
-        goals = [g for g in obs['goals'] if g['conversation'] == 'topic']
+                     and any(g['conversation'] == KEY for g in o['goals']), timeout=20)
+        goals = [g for g in obs['goals'] if g['conversation'] == KEY]
         assert len(goals) == 1 and goals[0]['revision'] == 1, f'the goal applied more than once: {goals}'
         bot.send(*TOPIC, '/stop')
-        obs = a.wait('the stop applied after redelivery', lambda o: any(c['id'] == 'topic' and c['stopped'] for c in o['conversations']), timeout=20)
+        obs = a.wait('the stop applied after redelivery', lambda o: any(c['id'] == KEY and c['stopped'] for c in o['conversations']), timeout=20)
         assert len(list(failing.iterdir())) == 3, 'each update failed once'
         assert sum(1 for x in obs['originals'] if x.get('dedup') == f'tg:{u}') == 1
     finally:
@@ -437,9 +448,9 @@ def alert_between_export_and_flip():
         finally:
             del os.environ['DAIMON_TEST_FAIL_FIRST_ATTENTION']
         b.wait('ready', lambda o: True)
-        offer = {'conversation': 'topic', 'kind': 'alert', 'key': 'disk-1', 'text': 'Disk almost full'}
+        offer = {'conversation': KEY, 'kind': 'alert', 'key': 'disk-1', 'text': 'Disk almost full'}
         answers = []
-        p.move('topic', 'new', at_flip=lambda: answers.append(a.request('POST', '/v1/attention', offer)))
+        p.move(KEY, 'new', at_flip=lambda: answers.append(a.request('POST', '/v1/attention', offer)))
         assert answers and answers[0].get('journaled'), answers
         # The module wraps the producer's text for the session.
         b.wait('the alert on the final owner', lambda o: any('Disk almost full' in x['text'] for x in o['originals']))
@@ -459,20 +470,20 @@ def redelivered_goal_after_the_journal_applied_it():
     p = Pair()
     a, bot = p.a, p.bot
     try:
-        h = p.flag('begin', 'topic', 'new', 60000)
+        h = p.flag('begin', KEY, 'new', 60000)
         bot.send(*TOPIC, '/goal Keep the report current')
         deadline = time.time() + 10
-        while time.time() < deadline and not p.flag('journal', 'topic'):
+        while time.time() < deadline and not p.flag('journal', KEY):
             time.sleep(0.05)
-        assert p.flag('journal', 'topic'), 'the goal was not journaled during the handover'
-        p.flag('stop', 'topic')  # aborted: the old engine takes the journal
-        a.wait('goal from the journal', lambda o: any(g['conversation'] == 'topic' for g in o['goals']))
+        assert p.flag('journal', KEY), 'the goal was not journaled during the handover'
+        p.flag('stop', KEY)  # aborted: the old engine takes the journal
+        a.wait('goal from the journal', lambda o: any(g['conversation'] == KEY for g in o['goals']))
         # The entry restarts from offset 0: Telegram delivers every update
         # again, the /goal included, now admitted directly.
         a.restart()
         a.wait('ready', lambda o: True)
         time.sleep(2.0)
-        goals = [g for g in a.observe()['goals'] if g['conversation'] == 'topic']
+        goals = [g for g in a.observe()['goals'] if g['conversation'] == KEY]
         assert len(goals) == 1 and goals[0]['revision'] == 1, f'the goal was applied again: {goals} ({h["id"]})'
     finally:
         p.close()
@@ -486,7 +497,7 @@ def two_goals_first_fails():
     p = Pair()
     a, b = p.a, p.b
     try:
-        p.move('topic', 'new')
+        p.move(KEY, 'new')
         failed = p.root / 'first-control-failed'
         os.environ['DAIMON_TEST_FAIL_FIRST_CONTROL'] = str(failed)
         try:
@@ -495,11 +506,11 @@ def two_goals_first_fails():
             del os.environ['DAIMON_TEST_FAIL_FIRST_CONTROL']
         b.wait('ready', lambda o: True)
         for objective in ('Goal A', 'Goal B'):
-            r = a.request('POST', '/v1/conversations/topic/control', {'op': 'set_goal', 'objective': objective})
+            r = a.request('POST', f'/v1/conversations/{KEY}/control', {'op': 'set_goal', 'objective': objective})
             assert r.get('journaled'), r
-        b.wait('both goals applied', lambda o: any(g['conversation'] == 'topic' and g['revision'] == 2 for g in o['goals']))
+        b.wait('both goals applied', lambda o: any(g['conversation'] == KEY and g['revision'] == 2 for g in o['goals']))
         time.sleep(1.0)
-        goal = next(g for g in b.observe()['goals'] if g['conversation'] == 'topic')
+        goal = next(g for g in b.observe()['goals'] if g['conversation'] == KEY)
         assert failed.exists(), 'the first control did not fail'
         assert goal['objective'] == 'Goal B' and goal['revision'] == 2, goal
     finally:

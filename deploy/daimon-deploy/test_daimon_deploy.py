@@ -3,11 +3,16 @@ import datetime
 import json
 import os
 import re
+import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -1270,6 +1275,223 @@ class FleetBody(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# A Gateway stand-in: "deaf" ignores SIGTERM, as one whose store is held by a read.
+_STAND_IN = ("import signal,sys,time\n"
+             "if sys.argv[1] == 'deaf': signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+             "print('up', flush=True)\n"
+             "while True: time.sleep(.05)\n")
+
+
+class _Unit:
+    """What systemd does with one unit in a restart, over real processes."""
+
+    def __init__(self, first, then):
+        self.next, self.asked = [first, then], []
+        self.main = self.active = None
+        self.start()
+
+    def start(self):
+        self.main = subprocess.Popen([sys.executable, "-c", _STAND_IN, self.next.pop(0)], stdout=subprocess.PIPE)
+        self.main.stdout.readline()
+        self.active = True
+
+    def _restart(self):
+        self.active = False
+        self.main.terminate()
+        self.main.wait()
+        self.main.stdout.close()
+        self.start()
+
+    def service(self, *args, timeout=18):
+        self.asked.append((args, timeout))
+        if args[0] == "restart":
+            job = threading.Thread(target=self._restart, daemon=True)
+            job.start()
+            if "--no-block" not in args:
+                job.join()
+        if args[0] == "show":
+            return {"MainPID": str(self.main.pid), "ActiveState": "active" if self.active else "deactivating"}[args[3]]
+        return ""
+
+    def close(self):
+        self.main.kill()
+        self.main.wait()
+        self.main.stdout.close()
+
+
+class FailedStop(unittest.TestCase):
+    """A Gateway that failed is replaced soon, also when it ignores SIGTERM; workers stay."""
+
+    def setUp(self):
+        self.sel = _load_selector()
+        self.sel.FAILED_STOP_SECONDS = 1
+        self.worker = subprocess.Popen([sys.executable, "-c", _STAND_IN, "worker"], stdout=subprocess.PIPE)
+        self.worker.stdout.readline()
+        self.addCleanup(self.worker.stdout.close)
+        self.addCleanup(self.worker.wait)
+        self.addCleanup(self.worker.kill)
+
+    def unit(self, first, then="polite"):
+        unit = _Unit(first, then)
+        self.addCleanup(unit.close)
+        self.sel.service = unit.service
+        return unit
+
+    def test_the_stop_time_of_a_failed_gateway(self):
+        self.assertEqual(_load_selector().FAILED_STOP_SECONDS, 15)
+
+    def test_a_deaf_candidate_is_replaced_and_its_worker_stays(self):
+        unit = self.unit("deaf")
+        deaf, start = unit.main, time.monotonic()
+        self.assertTrue(self.sel.restart("gateway.service", deaf.pid))
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(deaf.returncode, -signal.SIGKILL)
+        self.assertNotEqual(unit.main.pid, deaf.pid)
+        self.assertIsNone(unit.main.poll())
+        self.assertIsNone(self.worker.poll())
+
+    def test_a_candidate_that_ends_by_itself_is_not_killed(self):
+        unit = self.unit("polite")
+        first = unit.main
+        self.assertFalse(self.sel.restart("gateway.service", first.pid))
+        self.assertEqual(first.returncode, -signal.SIGTERM)
+
+    def test_a_normal_roll_keeps_the_time_of_the_unit(self):
+        unit = self.unit("polite")
+        first = unit.main
+        self.assertFalse(self.sel.restart("gateway.service"))
+        self.assertEqual(unit.asked, [(("restart", "gateway.service"), 90)])
+        self.assertEqual(first.returncode, -signal.SIGTERM)
+
+    def test_only_the_process_that_still_serves_is_killed(self):
+        unit = self.unit("polite")
+        self.assertFalse(self.sel.end_main("gateway.service", self.worker.pid))
+        self.assertIsNone(self.worker.poll())
+        self.assertIsNone(unit.main.poll())
+
+    def roll(self, tmp, unit, hung=False):
+        """The selection itself; the reads of the host are stand-ins."""
+        sel, tmp = self.sel, Path(tmp)
+        old, new = tmp / "g-1", tmp / "g-2"
+        for release in (old, new):
+            release.mkdir()
+            (release / "daimon-gateway").write_text(release.name)
+            (release / "gateway.toml").write_text("")
+        selector = tmp / "selector.conf"
+        before = sel.selection(old / "daimon-gateway", old / "gateway.toml")
+        selector.write_bytes(before)
+        host = mock.Mock(unit="gateway.service", listener="gateway.socket", selector=selector, activity_unit=None,
+                         socket=tmp / "s.sock", config={"codex": {"binary": "codex"}})
+        for name, value in {"protected_pids": {}, "owned_listener": 1, "resident_rows": {}, "reconcile_native": True,
+                            "verify_resident_adoptions": {}, "cgroup_of": "/gateway", "observe": {"turns": []},
+                            "db_state": {"owned": [], "max_turn_id": 0}, "carry_unconfirmed_collectors": []}.items():
+            setattr(sel, name, mock.Mock(return_value=value))
+        show = unit.service
+        sel.service = lambda *a, **k: "active" if a[:2] == ("show", host.listener) else show(*a, **k)
+
+        def verify_selected(_host, binary, _profile):
+            if binary.parent == new and not hung:
+                raise TimeoutError("timed out")
+            return unit.main.pid
+        sel.verify_selected = verify_selected
+        live = (unit.main.pid, old / "daimon-gateway", old / "gateway.toml")
+        chosen = (new / "daimon-gateway", new / "gateway.toml", "0" * 64)
+        try:
+            sel.roll_preflighted(host, live, chosen, "fence", lambda: None, None, hung)
+        finally:
+            self.receipt = json.loads((new / "rolling-selection-receipt.json").read_text())
+            self.restored = selector.read_bytes() == before
+
+    def test_a_deaf_candidate_that_fails_its_check_gives_way_to_the_predecessor(self):
+        unit = self.unit("polite", "deaf")
+        unit.next.append("polite")
+        with tempfile.TemporaryDirectory() as tmp:
+            start = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                self.roll(tmp, unit)
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(self.receipt["phase"], "compatible-rollback-observed")
+        self.assertTrue(self.receipt["candidate_killed"])
+        self.assertFalse(self.receipt["predecessor_killed"])
+        self.assertEqual(self.receipt["rollback_pid"], unit.main.pid)
+        self.assertTrue(self.restored)
+        self.assertIsNone(self.worker.poll())
+        # The roll onto the candidate kept the time of the unit.
+        self.assertIn((("restart", "gateway.service"), 90), unit.asked)
+
+    def test_a_rollback_replaces_a_deaf_gateway(self):
+        unit = self.unit("deaf")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.roll(tmp, unit, hung=True)
+        self.assertEqual(self.receipt["phase"], "serving")
+        self.assertTrue(self.receipt["predecessor_silent"] and self.receipt["predecessor_killed"])
+        self.assertIsNone(self.worker.poll())
+
+    def test_silence_is_no_answer_or_only_busy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "daimon-gateway"
+            for script, silent in (("exec sleep 5", True), ("echo 'Error: control busy' >&2; exit 1", True),
+                                   ("echo '{\"ok\":true}'", False), ("echo 'Error: unknown rollout' >&2; exit 1", False)):
+                binary.write_text(f"#!/bin/sh\n{script}\n")
+                binary.chmod(0o700)
+                self.assertEqual(self.sel.silent(binary, "g.toml", seconds=.3, ask=.5, sleep=lambda _s: None), silent, script)
+
+    def test_a_rollback_asks_no_fence_of_a_silent_gateway(self):
+        for fence, answers, fenced in ((None, True, False), (None, False, True), ("given", True, True)):
+            sel = _load_selector()
+            sel.silent = lambda *_a, answers=answers: answers
+            sel.collector_fence = mock.MagicMock()
+            sel.roll_preflighted = mock.Mock()
+            sel.load_host = mock.Mock(return_value=mock.Mock(config={"db_path": "j"}))
+            sel.prop = lambda _unit, key: "active" if key == "ActiveState" else ""
+            sel.pid, sel.digest, sel.receiving_roots = (lambda _u: 7), (lambda _p: "sha"), (lambda *_a: {})
+            sel.subprocess = mock.Mock()
+            with tempfile.TemporaryDirectory() as tmp:
+                old, new = Path(tmp).resolve() / "old", Path(tmp).resolve() / "new"
+                old.write_text('db_path = "j"')
+                sel.argv = lambda _pid: ["/old-binary", str(old)]
+                sel.roll("/new-binary", new, "sha", fence)
+            self.assertEqual(sel.collector_fence.called, fenced)
+            self.assertEqual(sel.roll_preflighted.call_args.args[-1], not fenced)
+
+
+@unittest.skipUnless(shutil.which("systemd-run") and subprocess.run(
+    ["systemctl", "--user", "show", "-p", "Version"], env=dict(os.environ, **dd.user_env()),
+    capture_output=True).returncode == 0, "no systemd user manager")
+class FailedStopUnderSystemd(unittest.TestCase):
+    """The same over two private transient units: a deaf main process and a worker in its own unit."""
+
+    def test_only_the_main_process_is_killed(self):
+        sel = _load_selector()
+        sel.FAILED_STOP_SECONDS = 2
+        name = f"daimon-deploy-test-{uuid.uuid4().hex}"
+        env = dict(os.environ, **dd.user_env())
+        with tempfile.TemporaryDirectory() as tmp:
+            program, once = Path(tmp) / "main.py", Path(tmp) / "once"
+            # Deaf the first time, polite after it.
+            program.write_text("import os,signal,sys,time\n"
+                               "if sys.argv[1:] and not os.path.exists(sys.argv[1]):\n"
+                               "    signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], 'w').close()\n"
+                               "while True: time.sleep(.05)\n")
+            gateway, worker = f"{name}.service", f"{name}-worker.service"
+            try:
+                for unit, args in ((gateway, [str(once)]), (worker, [])):
+                    subprocess.run(["systemd-run", "--user", "--quiet", f"--unit={unit}", "-p", "TimeoutStopSec=90",
+                                    "-p", "Restart=on-failure", sys.executable, str(program), *args], env=env, check=True)
+                limit = time.monotonic() + 10
+                while not once.exists() and time.monotonic() < limit:
+                    time.sleep(.05)
+                deaf, working, start = sel.pid(gateway), sel.pid(worker), time.monotonic()
+                self.assertTrue(deaf and working)
+                self.assertTrue(sel.restart(gateway, deaf))
+                self.assertLess(time.monotonic() - start, 8)
+                self.assertNotIn(sel.pid(gateway), (0, deaf))
+                self.assertFalse(Path(f"/proc/{deaf}").exists())
+                self.assertEqual(sel.pid(worker), working)
+            finally:
+                subprocess.run(["systemctl", "--user", "stop", gateway, worker], env=env, capture_output=True)
 
 
 class WatchAndRollback(unittest.TestCase):
