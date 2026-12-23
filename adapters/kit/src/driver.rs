@@ -1383,7 +1383,9 @@ impl<B: Backend> Driver<B> {
             return match r {
                 Request::Controller { call, reply } => self.answered(&call, &reply),
                 Request::Steer { input, .. } => decline(input.attempt),
-                Request::Halt { on } => self.halt = on.then(halt::Halt::default),
+                Request::Halt { order, on } => {
+                    self.halt = on.then(|| halt::Halt::new(order));
+                }
                 _ => {}
             };
         }
