@@ -20,6 +20,8 @@
 //!   asked entry takes it from the store with the door's checks
 //!   (`door::take`). No old engine is between them; answers come back as
 //!   the same ledger events.
+//! - **Projects (#1784).** The conversation of a project is known to nobody
+//!   else: outside, what it asks and answers is its parent's ([`outside`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -624,7 +626,7 @@ fn refusals(core: &mut Core, now: Timestamp, home: &str, flag: &Flag) {
     if refused.is_empty() {
         return;
     }
-    let view = core.observe();
+    let view = outside(core);
     for r in refused.into_iter().filter(|r| ours(r, &view)) {
         let why = r.reason.as_deref().unwrap_or("refused");
         let to = r.body["selector"].as_str().unwrap_or_default();
@@ -682,7 +684,21 @@ fn internal(conversation: &str, name: &str, text: String, dedup: String) -> Inco
 /// The history, when the outbox is not where it was, and where it is now.
 fn news(core: &Core, after: Option<u64>) -> Option<(u64, Observation)> {
     let (_, at) = core.store().outbox_bounds().ok()?;
-    (after != Some(at)).then(|| (at, core.observe()))
+    (after != Some(at)).then(|| (at, outside(core)))
+}
+
+/// What the core holds, as the others of the ledger know it: what is of a
+/// project's conversation is its parent's.
+fn outside(core: &Core) -> Observation {
+    let mut view = core.observe();
+    for o in &mut view.originals {
+        o.conversation = core.address_of(&o.conversation);
+    }
+    for c in &mut view.consultations {
+        c.from = core.address_of(&c.from);
+        c.to = core.address_of(&c.to);
+    }
+    view
 }
 
 /// The disposition of an answer by the shared rule, and the answer without
@@ -976,7 +992,7 @@ fn receive_event(
     held: Option<&[Request]>,
 ) -> Result<String, CoreError> {
     // An answer to a consultation reaches only the request it was made for.
-    let foreign = held.is_some_and(|h| !h.first().is_some_and(|h| ours(h, &core.observe())));
+    let foreign = held.is_some_and(|h| !h.first().is_some_and(|h| ours(h, &outside(core))));
     let why = revoked.or(foreign.then_some("another request"));
     let text = e.body["text"].as_str().unwrap_or_default().to_string();
     // The one meaning of what its executor said, in either engine's words.
@@ -1045,6 +1061,13 @@ fn receive(
     }
     let told = by.tells(&incoming.text);
     incoming.text = told.text().to_string();
+    // What comes late goes where it was asked, which may be a project's own.
+    let asked = |(cid, _): (&ConsultationId, _)| view.consultations.iter().find(|c| &c.id == cid);
+    if let Some(c) = of.and_then(asked)
+        && core.address_of(&c.from) == incoming.conversation
+    {
+        incoming.conversation = c.from.clone();
+    }
     let open = |(cid, _): &(&ConsultationId, CommissionState)| {
         view.consultations
             .iter()

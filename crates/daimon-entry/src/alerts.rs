@@ -277,16 +277,19 @@ pub(crate) fn failing(
     let mut finished: Vec<(&TurnView, &TurnResult, u64)> = obs
         .turns
         .iter()
-        .filter(|t| t.conversation.as_str() == conversation)
+        .filter(|t| of_its_own(obs, conversation, t))
         .filter_map(|t| Some((t, t.result.as_ref()?, t.finished_at?.0)))
         .collect();
     finished.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.id.cmp(&b.0.id)));
-    if let Some(why) = turns_failing(
-        &finished,
-        conv.and_then(|c| c.session.as_ref()),
-        state,
-        now_ms,
-    ) {
+    // Its projects' conversations too (#1784): each session by itself.
+    let mut sessions = vec![conv.and_then(|c| c.session.as_ref())];
+    let projects = || {
+        let all = obs.projects.iter();
+        all.filter(|p| p.parent.as_str() == conversation)
+    };
+    sessions.extend(projects().map(|p| p.session.as_ref()));
+    let failing = |s| turns_failing(&finished, s, state, now_ms);
+    if let Some(why) = sessions.into_iter().find_map(failing) {
         out.insert(Kind::TopicTurns, why);
     }
     if conv.is_some_and(|c| c.session_state == IDENTITY_FENCE) {
@@ -393,11 +396,20 @@ fn turns_failing(
     (recent && within >= FAILURE_STREAK).then_some(why)
 }
 
+/// Whether a turn is the conversation's, or of one of its projects'.
+fn of_its_own(obs: &Observation, conversation: &str, t: &TurnView) -> bool {
+    t.conversation.as_str() == conversation
+        || obs
+            .projects
+            .iter()
+            .any(|p| p.parent.as_str() == conversation && p.conversation == t.conversation)
+}
+
 /// When the newest failure of the current session finished.
 fn newest_failure(obs: &Observation, conversation: &str) -> Option<u64> {
     obs.turns
         .iter()
-        .filter(|t| t.conversation.as_str() == conversation)
+        .filter(|t| of_its_own(obs, conversation, t))
         .filter(|t| t.result.as_ref().and_then(failed).is_some())
         .filter_map(|t| t.finished_at.map(|f| f.0))
         .max()

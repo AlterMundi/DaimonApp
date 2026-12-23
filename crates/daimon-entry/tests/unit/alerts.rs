@@ -98,6 +98,7 @@ fn conv(session: &str, session_state: &str) -> ConversationView {
 fn obs(session: &str, turns: Vec<TurnView>) -> Observation {
     Observation {
         conversations: vec![conv(session, "open")],
+        projects: Vec::new(),
         originals: Vec::new(),
         turns,
         deliveries: Vec::new(),

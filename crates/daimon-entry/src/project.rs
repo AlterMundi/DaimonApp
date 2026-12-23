@@ -104,6 +104,11 @@ pub(crate) struct Project {
     /// level only.
     #[serde(default)]
     pub map_from: Option<String>,
+    /// The directory of its dossiers (#1784): what each conversation asked
+    /// about it keeps, in files the others and people read. None: they stay
+    /// in each entry's own directory.
+    #[serde(default)]
+    pub dossier: Option<PathBuf>,
 }
 
 /// The registry of the owner's file.
@@ -268,6 +273,15 @@ fn valid(p: &Project) -> Result<(), String> {
     }
     if !p.source.is_absolute() {
         return Err(format!("the source of {} is not an absolute path", p.id));
+    }
+    if let Some(d) = &p.dossier {
+        if !d.is_absolute() {
+            return Err(format!("the dossier of {} is not an absolute path", p.id));
+        }
+        // The project's repository is never written.
+        if d.starts_with(&p.source) {
+            return Err(format!("the dossier of {} is inside its source", p.id));
+        }
     }
     match p.compare.iter().find(|c| joined("", c).is_none()) {
         Some(c) => Err(format!("{} compares {c:?}, outside its repository", p.id)),
