@@ -36,9 +36,8 @@ Only when the line can no longer be edited is a new one sent.
 The wording is short and plain Spanish (or English for an English profile).
 A cause is named only when it is known (`cause_words`: a console waiting on
 a confirmation dialog, the account's usage limit, a busy console, an
-unavailable session, a failed sign-in, a console that could not start); an
-unknown cause is not guessed and an
-internal code is never shown. A turn that fails shows "No pude terminar este
+unavailable session, a failed sign-in, a console that could not start or that
+closed while working); an unknown cause is not guessed and an internal code is never shown. A turn that fails shows "No pude terminar este
 turno…" with such a cause, never the raw error chain, which stays in the log. Originals captured before the supervisor
 first started are history and get no late status. The per-route ten-second
 waiting notice is replaced while supervision is enabled. The status is also
@@ -63,13 +62,49 @@ announced as a run of failures.
 The notice is the Gateway's own, sent through the topic publication journal in
 the failing conversation's own thread, the general conversation included, with
 no model and no turn. In the human's language it says what happened (with the
-cause when known), that the messages are kept, and what the person can do:
+cause when known), what becomes of the messages, and what the person can do:
 wait, or `/new` for a fresh session in that topic, which starts without the
 earlier conversation. In the general it suggests another topic instead of
-`/new`. A message whose native session is gone is kept but not promised a
-delivery. There is one notice per episode, however long it lasts, and one
-short all-clear when a turn completes, only if the notice was sent and the
-session is not failing again. Neither starts, retries or replays anything.
+`/new`. There is one notice per episode, however long it lasts. An episode ends
+when the latest finished turn of the session completed; a turn that completed
+between two looks and was followed by failures ends nothing. One short all-clear
+follows, only if the notice was sent; that the latest finished turn completed is
+checked again in the transaction that sends it. Neither starts, retries or
+replays anything.
+
+What the notice says of the messages comes from the receipts of the originals
+of those turns, never from the failure's reason (`original_fates_on`, over the
+same `REDELIVERED` rule that the delivery loop selects with):
+
+- delivered again by itself: "los entrego cuando vuelva a responder";
+- never reached the session and nothing sends it again: "no se reenvían solos,
+  si hacen falta, mandalos de nuevo";
+- may have reached the session: "no se sabe si llegó a procesar", with the
+  advice to look for an answer and send it again if needed;
+- several of these at once: "no todos se reenvían solos";
+- still in progress, stopped, waiting for a usage limit, or no original at all
+  (a goal's rounds): only that messages are kept.
+
+The Claude general does not use the delivery loop: a message it could not take
+is kept, and only a usage limit continues it. There the "delivered again" column
+is always "no".
+
+| Reasons | Cause in the notice | Delivered again by itself? |
+|---|---|---|
+| `console_unit_start_failed`, `console_start_failed` | the Claude console could not start | yes: nothing was submitted |
+| `console_permission_waiting`, `console_dialog_waiting`, `console_quota_menu` | the console was waiting for a confirmation | yes |
+| `console_writer_busy`, `console_workspace_busy` | the console was busy with other work | yes |
+| `topic_native_session_unavailable` | the session was unavailable | yes |
+| `claude_resume_session_missing` | the session was unavailable | no: the human chooses `/new` and sends it again |
+| `claude_api_auth_unverified`, `claude_subscription_auth_unverified`, `muse_subscription_credential_required`, `login_missing` | the account could not sign in | yes before submission |
+| `console_native_continued_after_quota`, `console_native_active_after_quota` | the session went on working by itself after the usage limit | yes, unless a native receipt shows it has the message |
+| `quota_exhausted` and other usage-limit reasons | the account's usage limit was reached | yes before submission; a refusal after it waits for the reset, and the notice promises nothing |
+| `console_exited` | the console closed while it was working | no: not known whether it was processed |
+| `console_turn_deadline`, `console_original_write_unconfirmed`, `console_native_acceptance_unconfirmed`, `console_native_goal_unverified`, `console_correction_terminal_unconfirmed`, `console_interrupted_with_corrections`, `native_result_unconfirmed`, any other `uncertain` outcome | none | no: not known whether it was processed |
+| `console_draft_not_submitted` and any other `not_submitted` outcome after the submission was recorded | by reason, else none | no: it did not arrive and is not sent again |
+| any other `not_submitted` reason before submission (workspace, relocation, pool, identity, goal control, other harnesses) | by reason, else none | yes |
+| `interrupted`, `console_loop_guard_stopped` | none | no: a confirmed stop promises nothing; in the general it is not known whether it was processed |
+| `resident_outcome_missing`, `native_failure_receipt_missing`, `preparation_failure_receipt_missing`, `unclassified` | none | by the message's own receipts |
 
 
 While a circuit is open:

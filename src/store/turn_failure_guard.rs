@@ -5,6 +5,7 @@
 //! turn resolves the incident, with one short all-clear in the topic when the
 //! notice was sent. The guard only observes settled turns: it starts, retries
 //! or replays no work.
+use super::original_delivery::{OriginalFates, original_fates_on};
 use super::*;
 use crate::config::GoalRecoveryAlerts;
 use serde_json::{Value, json};
@@ -80,25 +81,54 @@ pub(crate) struct NoticeVoice {
     /// The general conversation: its notice does not suggest a fresh session,
     /// which would drop the daimon's main thread of work.
     pub(crate) general: Option<SessionKey>,
+    /// The cutoff of automatic original delivery; None while it is off.
+    pub(crate) delivers_since: Option<String>,
 }
 
-/// The one notice of a failure episode: what happened, that the messages are
-/// kept, and what the human can do. The cause is named only when it is known,
-/// in plain words; the internal reason code stays in the incident.
-pub(crate) fn notice_text(reason: &str, voice: &NoticeVoice, general: bool) -> String {
-    let es = voice.spanish;
+/// The one notice of a failure episode: what happened, what becomes of the
+/// messages, and what the human can do. The cause is named only when it is
+/// known, in plain words; the internal reason code stays in the incident. The
+/// messages' fate comes from their own receipts (`original_fates_on`).
+fn notice_text(reason: &str, fates: OriginalFates, spanish: bool, general: bool) -> String {
+    let es = spanish;
     let why = super::silence::cause_words(reason, es)
         .map(|why| format!(" ({why})"))
         .unwrap_or_default();
-    // An original whose native session is gone is never redelivered by itself.
-    let kept = match (reason.contains("session_missing"), es) {
-        (true, true) => "Tus mensajes quedan guardados.",
-        (true, false) => "Your messages are kept.",
-        (false, true) => {
-            "Tus mensajes quedan guardados: los entrego cuando vuelva a responder, no hace falta reenviarlos."
+    let messages = match (fates.redelivered > 0, fates.held > 0, fates.uncertain > 0) {
+        (false, false, false) => {
+            if es {
+                "Tus mensajes quedan guardados."
+            } else {
+                "Your messages are kept."
+            }
         }
-        (false, false) => {
-            "Your messages are kept: I will deliver them when it answers again, no need to resend them."
+        (true, false, false) => {
+            if es {
+                "Tus mensajes quedan guardados: los entrego cuando vuelva a responder, no hace falta reenviarlos."
+            } else {
+                "Your messages are kept: I will deliver them when it answers again, no need to resend them."
+            }
+        }
+        (false, true, false) => {
+            if es {
+                "Tus mensajes no llegaron a la sesión. Quedan guardados, pero no se reenvían solos: si hacen falta, mandalos de nuevo."
+            } else {
+                "Your messages did not reach the session. They are kept but not resent by themselves: send them again if they are needed."
+            }
+        }
+        (false, false, true) => {
+            if es {
+                "No se sabe si llegó a procesar tus mensajes. Quedan guardados y no los reenvío, para no duplicarlos: revisá si hay respuesta y, si hace falta, mandalos de nuevo."
+            } else {
+                "It is not known whether it processed your messages. They are kept and I do not resend them, to avoid duplicates: check for an answer and send them again if needed."
+            }
+        }
+        _ => {
+            if es {
+                "Tus mensajes quedan guardados, pero no todos se reenvían solos: antes de mandar alguno de nuevo, revisá si hay respuesta."
+            } else {
+                "Your messages are kept, but not all of them are resent by themselves: check for an answer before sending one again."
+            }
         }
     };
     let way_out = match (general, es) {
@@ -112,9 +142,9 @@ pub(crate) fn notice_text(reason: &str, voice: &NoticeVoice, general: bool) -> S
         }
     };
     if es {
-        format!("Esta sesión falló varias veces seguidas{why}. {kept} {way_out}")
+        format!("Esta sesión falló varias veces seguidas{why}. {messages} {way_out}")
     } else {
-        format!("This session failed several times in a row{why}. {kept} {way_out}")
+        format!("This session failed several times in a row{why}. {messages} {way_out}")
     }
 }
 
@@ -185,12 +215,19 @@ impl Store {
                 )
                 .optional()?;
             if let Some((incident, first, opened, reason)) = open {
-                let completed: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND id>=?2 AND status='completed')",
-                    params![session, first],
-                    |r| r.get(0),
-                )?;
-                if completed {
+                // The session answers again only if its latest finished turn
+                // completed: one that failed after a completed turn between
+                // two looks is the same episode.
+                let answered: Option<i64> = tx
+                    .query_row(
+                        "SELECT t.id FROM turns t WHERE t.id>=?2 AND t.status='completed'
+                           AND t.id=(SELECT MAX(n.id) FROM turns n WHERE n.session_id=?1
+                             AND n.status IN ('completed','failed'))",
+                        params![session, first],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(answered) = answered {
                     tx.execute(
                         "UPDATE turn_failure_incidents SET resolved_at=?2 WHERE incident=?1",
                         params![incident, now],
@@ -206,22 +243,20 @@ impl Store {
                             json!("No action is needed. This notice started no work.");
                         insert_outbox(&tx, settings, &incident, &payload)?;
                     }
-                    // The all-clear answers a notice the human saw: it is
-                    // written only after one, on the turn that completed, and
-                    // the publication scope checks again that it was sent.
+                    // The all-clear answers a notice the human saw: written
+                    // only after one, on the turn that completed. The
+                    // publication scope checks both again when it is sent.
                     let cleared = tx.execute(
                         "INSERT OR IGNORE INTO topic_publications
                            (local_turn,session_id,human_id,kind,source,body,phase,instance_id)
-                         SELECT MIN(t.id),t.session_id,?3,'turn_failure_notice',?4||':resolved',?5,'ready',''
-                         FROM turns t WHERE t.session_id=?1 AND t.id>=?2 AND t.status='completed'
-                           AND t.from_user_id=?3
+                         SELECT t.id,t.session_id,?3,'turn_failure_notice',?4||':resolved',?5,'ready',''
+                         FROM turns t WHERE t.id=?2 AND t.session_id=?1 AND t.from_user_id=?3
                            AND EXISTS(SELECT 1 FROM topic_publications p
                              WHERE p.kind='turn_failure_notice' AND p.source=?4 AND p.session_id=?1
-                               AND p.phase IN ('publishing','sent'))
-                         HAVING MIN(t.id) IS NOT NULL",
+                               AND p.phase IN ('publishing','sent'))",
                         params![
                             session,
-                            first,
+                            answered,
                             human,
                             incident,
                             resolved_text(voice.spanish)
@@ -288,6 +323,13 @@ impl Store {
             }
             // One notice per episode, anchored to the newest failed turn.
             let key = session_key(&tx, session)?;
+            let fates = original_fates_on(
+                &tx,
+                session,
+                human,
+                (first, last),
+                voice.delivers_since.as_deref(),
+            )?;
             let notice = tx.execute(
                 "INSERT OR IGNORE INTO topic_publications
                    (local_turn,session_id,human_id,kind,source,body,phase,instance_id)
@@ -300,7 +342,7 @@ impl Store {
                     session,
                     human,
                     incident,
-                    notice_text(&reason, voice, voice.general == Some(key))
+                    notice_text(&reason, fates, voice.spanish, voice.general == Some(key))
                 ],
             )?;
             if notice > 0 {
@@ -388,6 +430,7 @@ mod tests {
         NoticeVoice {
             spanish: true,
             general: None,
+            delivers_since: None,
         }
     }
 
@@ -541,7 +584,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(body, notice_text(reason, &voice(), false));
+        assert_eq!(
+            body,
+            notice_text(reason, OriginalFates::default(), true, false)
+        );
         assert!(!body.contains(reason), "No internal reason code: {body}");
         assert!(!body.contains("incidente"), "No internal jargon: {body}");
         let receipt = json!({"schema":"daimon-alerts/v1","producer_id":alerts.producer_id,
@@ -659,7 +705,10 @@ mod tests {
             .unwrap()
             .query_row("SELECT body FROM topic_publications", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(body, notice_text("console_writer_busy", &voice(), false));
+        assert_eq!(
+            body,
+            notice_text("console_writer_busy", OriginalFates::default(), true, false)
+        );
         assert_eq!(
             count(&store, "SELECT COUNT(*) FROM incoming_updates"),
             0,
@@ -757,6 +806,7 @@ mod tests {
                 let voice = NoticeVoice {
                     spanish,
                     general: general.then_some(key),
+                    delivers_since: None,
                 };
                 let now = Utc::now().timestamp();
                 let observe = || {
@@ -830,7 +880,7 @@ mod tests {
                 assert_eq!(observe(), vec![key]);
                 assert_eq!(
                     publish(&store, key).unwrap(),
-                    notice_text("", &voice(), false)
+                    notice_text("", OriginalFates::default(), true, false)
                 );
             } else {
                 store
@@ -855,9 +905,181 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_session_is_not_promised_a_redelivery() {
-        let text = notice_text("claude_resume_session_missing", &voice(), false);
-        assert!(text.contains("quedan guardados.") && text.contains("/new"));
-        assert!(!text.contains("los entrego"), "{text}");
+    fn failures_after_a_completed_turn_are_the_same_episode_and_clear_nothing() {
+        let key = SessionKey::new(100, Some(7));
+        let now = Utc::now().timestamp();
+        let observe = |store: &Store| {
+            store
+                .turn_failure_guard_prepare(100, None, now, &voice())
+                .unwrap()
+        };
+        let fail = |store: &Store, session: i64, times: usize| {
+            for _ in 0..times {
+                turn(store, session, "failed", None);
+            }
+        };
+        for later in [1, 3] {
+            // Completed and failing again before the guard looks.
+            let (_file, store, session) = fixture();
+            fail(&store, session, 3);
+            observe(&store);
+            publish(&store, key).unwrap();
+            turn(&store, session, "completed", None);
+            fail(&store, session, later);
+            assert!(observe(&store).is_empty());
+            assert_eq!(publish(&store, key), None, "It is failing again");
+            turn(&store, session, "completed", None);
+            assert_eq!(observe(&store), vec![key]);
+            assert_eq!(publish(&store, key).unwrap(), resolved_text(true));
+
+            // Failing again after the guard looked, before the claim or
+            // between the claim and the send.
+            for claimed in [false, true] {
+                let (_file, store, session) = fixture();
+                fail(&store, session, 3);
+                observe(&store);
+                publish(&store, key).unwrap();
+                turn(&store, session, "completed", None);
+                assert_eq!(observe(&store), vec![key]);
+                let claim = claimed.then(|| {
+                    let claim = store.topic_publication_claim(key, 100).unwrap().unwrap();
+                    store
+                        .topic_publication_parts(claim.id, std::slice::from_ref(&claim.body))
+                        .unwrap();
+                    claim.id
+                });
+                fail(&store, session, later);
+                match claim {
+                    Some(id) => assert!(!store.topic_publication_reserve(id, 0).unwrap()),
+                    None => assert_eq!(publish(&store, key), None),
+                }
+            }
+        }
+    }
+
+    /// Every failure class a worker or the Gateway can report, with the words
+    /// the notice uses (docs/silence-supervision.md has the same table).
+    #[test]
+    fn each_reason_has_its_words_or_none() {
+        for (words, reasons) in [
+            (
+                Some("la consola de Claude no pudo arrancar"),
+                &["console_unit_start_failed", "console_start_failed"][..],
+            ),
+            (
+                Some("la consola de Claude se cerró mientras trabajaba"),
+                &["console_exited"],
+            ),
+            (
+                Some("la consola de Claude quedó esperando una confirmación"),
+                &[
+                    "console_permission_waiting",
+                    "console_dialog_waiting",
+                    "console_quota_menu",
+                ],
+            ),
+            (
+                Some("la sesión siguió trabajando por su cuenta después del límite de uso"),
+                &[
+                    "console_native_continued_after_quota",
+                    "console_native_active_after_quota",
+                ],
+            ),
+            (
+                Some("se agotó el límite de uso de la cuenta"),
+                &["quota_exhausted", "native_rate_limit"],
+            ),
+            (
+                Some("la consola estaba ocupada con otro trabajo"),
+                &["console_writer_busy", "console_workspace_busy"],
+            ),
+            (
+                Some("la sesión no estaba disponible"),
+                &[
+                    "topic_native_session_unavailable",
+                    "claude_resume_session_missing",
+                ],
+            ),
+            (
+                Some("falló el acceso a la cuenta"),
+                &[
+                    "claude_api_auth_unverified",
+                    "claude_subscription_auth_unverified",
+                    "muse_subscription_credential_required",
+                    "login_missing",
+                ],
+            ),
+            (
+                None,
+                &[
+                    "interrupted",
+                    "uncertain",
+                    "not_submitted",
+                    "subscription_limited",
+                    "unclassified",
+                    "console_turn_deadline",
+                    "console_original_write_unconfirmed",
+                    "console_native_acceptance_unconfirmed",
+                    "console_correction_terminal_unconfirmed",
+                    "console_interrupted_with_corrections",
+                    "console_draft_not_submitted",
+                    "console_workspace_mismatch",
+                    "console_subscription_unverified",
+                    "gateway_submission_not_recorded",
+                    "claude_pinned_subscription_unavailable",
+                    "claude_subscription_pool_unavailable",
+                    "claude_workspace_relocation_conflict",
+                    "claude_goal_control_unavailable",
+                    "native_result_unconfirmed",
+                    "resident_outcome_missing",
+                    "native_failure_receipt_missing",
+                    "preparation_failure_receipt_missing",
+                ],
+            ),
+        ] {
+            for reason in reasons {
+                assert_eq!(
+                    super::super::silence::cause_words(reason, true),
+                    words,
+                    "{reason}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_notice_promises_only_what_the_receipts_say() {
+        let fates = |redelivered, held, uncertain| OriginalFates {
+            redelivered,
+            held,
+            uncertain,
+        };
+        for (fates, es, en) in [
+            (fates(1, 0, 0), "los entrego cuando", "I will deliver them"),
+            (
+                fates(0, 1, 0),
+                "no se reenvían solos",
+                "not resent by themselves",
+            ),
+            (
+                fates(0, 0, 1),
+                "No se sabe si llegó a procesar",
+                "not known whether",
+            ),
+            (fates(1, 0, 1), "no todos se reenvían", "not all of them"),
+            (fates(1, 1, 0), "no todos se reenvían", "not all of them"),
+        ] {
+            let promise =
+                |text: &str| text.contains("los entrego") || text.contains("I will deliver");
+            for (spanish, words) in [(true, es), (false, en)] {
+                let text = notice_text("console_exited", fates, spanish, false);
+                assert!(text.contains(words), "{text}");
+                assert_eq!(promise(&text), fates.held + fates.uncertain == 0, "{text}");
+                assert!(
+                    !text.contains("arrancar") && !text.contains("start)"),
+                    "{text}"
+                );
+            }
+        }
     }
 }

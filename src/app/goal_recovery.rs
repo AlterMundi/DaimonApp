@@ -119,12 +119,21 @@ pub(super) async fn run(app: App) {
             }
             // Repeatedly failing topics raise one incident and tell the human once.
             let alerts = settings.alerts.as_ref();
+            let interaction = app.shared.config.interaction.as_ref();
+            let delivers_since = interaction
+                .map(|cfg| &cfg.original_delivery)
+                .filter(|delivery| delivery.enabled)
+                .and_then(|delivery| {
+                    let since = delivery.backfill_since.as_deref();
+                    app.shared.store.original_delivery_cutoff(since).ok()
+                });
             let voice = crate::store::NoticeVoice {
                 spanish: matches!(
                     app.shared.config.telegram.human_request_language,
                     crate::config::HumanRequestLanguage::Es
                 ),
-                general: app.shared.config.interaction.as_ref().map(|c| c.entry()),
+                general: interaction.map(|cfg| cfg.entry()),
+                delivers_since,
             };
             match app.shared.store.turn_failure_guard_prepare(
                 human,

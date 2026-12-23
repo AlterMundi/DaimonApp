@@ -458,7 +458,8 @@ const REPETITION_NOTICE_SCOPE: &str = r#"(p.kind='repetition_notice' AND t.sessi
       WHERE p.source='repetition:'||r.id AND r.chat_id=s.chat_id AND r.thread_id=s.thread_id))"#;
 
 /// The failure guard's notice while its episode is open, and its all-clear when
-/// that notice was sent and the session has no newer open episode.
+/// that notice was sent and the session's latest finished turn completed. It is
+/// read in the transaction that claims, and again in the one that sends.
 const TURN_FAILURE_SCOPE: &str = r#"(p.kind='turn_failure_notice' AND t.session_id=s.id
     AND ((t.status='failed' AND EXISTS(SELECT 1 FROM turn_failure_incidents f
         WHERE f.incident=p.source AND f.session_id=s.id AND f.human_id=p.human_id
@@ -468,8 +469,9 @@ const TURN_FAILURE_SCOPE: &str = r#"(p.kind='turn_failure_notice' AND t.session_
             AND o.session_id=f.session_id AND o.phase='sent'
           WHERE p.source=f.incident||':resolved' AND f.session_id=s.id
             AND f.human_id=p.human_id AND f.resolved_at IS NOT NULL)
-        AND NOT EXISTS(SELECT 1 FROM turn_failure_incidents n
-          WHERE n.session_id=s.id AND n.resolved_at IS NULL))))"#;
+        AND EXISTS(SELECT 1 FROM turns l WHERE l.status='completed' AND l.id=(
+          SELECT MAX(n.id) FROM turns n WHERE n.session_id=s.id
+            AND n.status IN ('completed','failed'))))))"#;
 
 pub(super) fn claude_quota_notice_on(
     conn: &Connection,

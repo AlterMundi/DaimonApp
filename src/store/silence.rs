@@ -69,6 +69,11 @@ pub(crate) fn cause_words(cause: &str, spanish: bool) -> Option<&'static str> {
             "la consola de Claude quedó esperando una confirmación",
             "the Claude console was waiting for a confirmation",
         )
+    } else if has(&["_after_quota"]) {
+        (
+            "la sesión siguió trabajando por su cuenta después del límite de uso",
+            "the session went on working by itself after the usage limit",
+        )
     } else if has(&[
         "quota",
         "usage limit",
@@ -107,7 +112,12 @@ pub(crate) fn cause_words(cause: &str, spanish: bool) -> Option<&'static str> {
             "falló el acceso a la cuenta",
             "the account could not sign in",
         )
-    } else if has(&["start_failed", "console_exited"]) {
+    } else if has(&["console_exited"]) {
+        (
+            "la consola de Claude se cerró mientras trabajaba",
+            "the Claude console closed while it was working",
+        )
+    } else if has(&["start_failed"]) {
         (
             "la consola de Claude no pudo arrancar",
             "the Claude console could not start",
@@ -1468,6 +1478,7 @@ mod tests {
                 &crate::store::NoticeVoice {
                     spanish: true,
                     general: None,
+                    delivers_since: None,
                 },
             )?;
             Ok(())
