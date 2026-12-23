@@ -25,6 +25,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -44,6 +45,10 @@ import daimon_deploy  # noqa: E402  (same directory)
 
 PORTABLE_HARNESSES = ('claude', 'antigravity', 'muse', 'qwen', 'minimax', 'goose')
 EXIT_SELECTION_FAILED = 70
+# A Gateway that failed its check, or that answers nothing, gets this long to end by itself.
+FAILED_STOP_SECONDS = 15
+# The serving Gateway answers nothing when every ask of this long ends in silence or 'busy'.
+SILENT_SECONDS = 30
 DEFAULT_DROPIN = 'zzzzzzzzzzzzz-daimon-deploy-gateway.conf'
 UNITS = Path.home() / '.config/systemd/user'
 
@@ -66,6 +71,49 @@ def prop(unit, key):
 
 def pid(unit):
     return int(prop(unit, 'MainPID') or 0)
+
+
+def end_main(unit, process):
+    """SIGKILL the main process of a unit and nothing else of its cgroup.
+
+    The pidfd is taken before the unit is asked again, so a reused PID is never hit."""
+    try:
+        handle = os.pidfd_open(process)
+    except ProcessLookupError:
+        return False
+    try:
+        if pid(unit) != process:
+            return False
+        signal.pidfd_send_signal(handle, signal.SIGKILL)
+        return True
+    except ProcessLookupError:
+        return False
+    finally:
+        os.close(handle)
+
+
+def restart(unit, serving=None, timeout=90):
+    """Restart the unit onto its selection.
+
+    'serving' is the PID of a Gateway known to be bad: it has FAILED_STOP_SECONDS
+    to end after SIGTERM, then its main process is killed. Resident workers run in
+    units of their own and are not signalled. Without it the unit's own stop time
+    applies, as in any normal roll. Returns whether the process was killed."""
+    if not serving:
+        service('restart', unit, timeout=timeout)
+        return False
+    deadline = time.monotonic() + timeout
+    service('restart', '--no-block', unit)
+    grace, killed = time.monotonic() + FAILED_STOP_SECONDS, False
+    while pid(unit) in (0, serving) or prop(unit, 'ActiveState') != 'active':
+        now = time.monotonic()
+        if now >= deadline:
+            raise RuntimeError(f'{unit} did not start again within {timeout} s')
+        if not killed and now >= grace:
+            killed = end_main(unit, serving)
+            grace = now + 1  # asked again only if it was not hit
+        time.sleep(.1)
+    return killed
 
 
 def argv(proc):
@@ -657,6 +705,32 @@ def rollout_control(binary, settings, verb, rollout_id, seconds=None, sleep=time
     return accepted
 
 
+def silent(binary, settings, seconds=SILENT_SECONDS, ask=8, sleep=time.sleep):
+    """True when the serving Gateway answers nothing for that long.
+
+    'Busy' counts as silence here: a Gateway whose places are all taken by requests
+    that never end says so to the next ones. Any other reply, an error included,
+    comes from a Gateway that works."""
+    command = [str(binary), '--control', str(settings), 'rollout', 'status', str(uuid.uuid4())]
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=ask)
+            if not result.returncode or not CONTROL_BUSY.search(f'{result.stderr} {result.stdout}'):
+                return False
+        except subprocess.TimeoutExpired:
+            pass
+        if time.monotonic() >= deadline:
+            return True
+        sleep(1.0)
+
+
+@contextmanager
+def no_fence():
+    """For a silent Gateway: it admits nothing, and it cannot arm a fence."""
+    yield None, lambda: None
+
+
 @contextmanager
 def collector_fence(host, binary, settings, writer_pid, adopted=None):
     """Fence only the current writer; no SQLite transaction crosses a restart.
@@ -718,12 +792,16 @@ def roll(next_binary, next_profile, next_sha, fence=None, recover_resident=None)
         raise RuntimeError('The Gateway unit has a pending job or stop hooks')
     for binary, settings in ((current_binary, current_profile), (next_binary, next_profile)):
         subprocess.run([str(binary), '--preflight', str(settings)], check=True, timeout=18)
-    with collector_fence(host, current_binary, current_profile, live, fence) as (rollout_id, ensure_ready):
-        return roll_preflighted(host, (live, current_binary, current_profile),
-                                (next_binary, next_profile, next_sha), rollout_id, ensure_ready, recover_resident)
+    # A deploy armed its fence before this, so its Gateway answered. A rollback
+    # has none, and may be here because the serving Gateway hangs.
+    hung = fence is None and silent(current_binary, current_profile)
+    fenced = no_fence() if hung else collector_fence(host, current_binary, current_profile, live, fence)
+    with fenced as (rollout_id, ensure_ready):
+        return roll_preflighted(host, (live, current_binary, current_profile), (next_binary, next_profile, next_sha),
+                                rollout_id, ensure_ready, recover_resident, hung)
 
 
-def roll_preflighted(host, previous, selected, rollout_id, ensure_ready, recover_resident):
+def roll_preflighted(host, previous, selected, rollout_id, ensure_ready, recover_resident, hung=False):
     live, current_binary, current_profile = previous
     next_binary, next_profile, next_sha = selected
     before = host.selector.read_bytes()
@@ -763,7 +841,7 @@ def roll_preflighted(host, previous, selected, rollout_id, ensure_ready, recover
                 'stopped_max_id': db_read['max_turn_id'],
                 'collectors': carry_unconfirmed_collectors(current_binary, live, initial_native),
                 'resident_before': active, 'resident_adoption_before': previous_adoptions,
-                'portable_fence': rollout_id, 'protected_pids': protected, 'activity_before': activity_before,
+                'portable_fence': rollout_id, 'predecessor_silent': hung, 'protected_pids': protected, 'activity_before': activity_before,
                 'independent_resident_pids': {local: worker[0] for local, worker in workers.items()},
                 'worker_process_before': {local: worker_process_identity(*worker) for local, worker in workers.items()}}
     outcome = next_binary.parent / 'rolling-selection-receipt.json'
@@ -815,7 +893,7 @@ def roll_preflighted(host, previous, selected, rollout_id, ensure_ready, recover
         if pid(host.unit) != live or prop(host.listener, 'ActiveState') != 'active':
             raise RuntimeError('The Gateway changed before the restart')
         ensure_ready()
-        service('restart', host.unit, timeout=90)
+        retained['predecessor_killed'] = restart(host.unit, live if hung else None)
         restarted_at = time.time()
         retained['restart_observed_at'] = restarted_at
         retained['pid'] = verify(next_binary, next_profile, required_adoptions, restarted_at, recover_resident)
@@ -826,12 +904,14 @@ def roll_preflighted(host, previous, selected, rollout_id, ensure_ready, recover
         save('selection-unverified')
         replace(host.selector, successor, before)
         service('daemon-reload')
-        if pid(host.unit) == live:
+        candidate = pid(host.unit)
+        if candidate == live:
             retained['predecessor_pid'] = live
             save('predecessor-retained')
         else:
             service('reset-failed', host.unit)
-            service('restart', host.unit, timeout=90)
+            # The candidate failed: users wait for what served before it.
+            retained['candidate_killed'] = restart(host.unit, candidate)
             restarted_at = time.time()
             retained['restart_observed_at'] = restarted_at
             retained['rollback_pid'] = verify(current_binary, current_profile, previously_adopted, restarted_at)
