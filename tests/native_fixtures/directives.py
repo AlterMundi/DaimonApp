@@ -28,6 +28,7 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # wake=unlisted is not listed either (a scheduled wake-up), and wakes it on time;
         # wake_late is how long it is silent before its first word;
         # with wake_unsaid Claude does not say that it runs then;
+        # wake=deaf goes on when it is interrupted (deaf: the prompt's turn too);
         # wake_anon names no tool, wake_text is what it says.
         # wake=turn: the end of such work opens a turn in Codex too, which does
         # so for no command (its own runner of goals opens such turns).

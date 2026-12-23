@@ -187,10 +187,11 @@ def under_a_stop():
     with nodes(6_000) as (alpha, beta, flag, root):
         does = script(root, 'does', 'reply=I will tell you later')
         start = script(root, 'start', worker(root, 'W'), 'reply=It runs')
-        alpha.say(f'Is it ready? [fixture:consult=Beta,consulted_script={does}]')
-        wait('"later" at Alpha', lambda: settled(told(alpha, 'I will tell you later')), 40)
+        # In this order: a return repeats what the person wrote after the question.
         alpha.say(f'Start it [fixture:script={start}]')
         wait('the worker', lambda: answered(alpha, 'It runs'))
+        alpha.say(f'Is it ready? [fixture:consult=Beta,consulted_script={does}]')
+        wait('"later" at Alpha', lambda: settled(told(alpha, 'I will tell you later')), 40)
         script(root, 'does', 'report=done:Yes, it is', 'reply=Finished')
         for node, comes, what in ((beta, lambda: None, '[core] Reminder'),
                                   (alpha, lambda: end(root, 'W'), 'Your worker «W')):
