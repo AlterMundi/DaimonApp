@@ -22,6 +22,7 @@ mod handover;
 mod module;
 pub mod progress;
 mod queue;
+mod restart;
 pub mod status_line;
 mod topics;
 mod turns;
@@ -48,6 +49,7 @@ use crate::model::{
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
 
+pub use commission::Blocked;
 pub use control::{
     ControllerToken, GoalChange, GoalReport, HumanGoal, NewConversation, human_renew_reason,
 };
@@ -538,6 +540,9 @@ pub struct Core {
     /// Sessions whose worker a Stop ended: the resume starts another (not
     /// stored: a core that opens starts them all).
     pub(crate) ended_by_stop: BTreeSet<SessionId>,
+    /// Sessions whose worker is to be replaced at rest (not stored:
+    /// [`Core::restart_at_rest`]).
+    pub(crate) restarts: BTreeSet<SessionId>,
     /// The number of the last Stop an adapter was asked for (not stored: no
     /// worker outlives the core that asked it).
     pub(crate) halt_order: u64,
@@ -742,6 +747,7 @@ impl Core {
             left: BTreeSet::new(),
             found: BTreeMap::new(),
             ended_by_stop: BTreeSet::new(),
+            restarts: BTreeSet::new(),
             halt_order: 0,
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
@@ -844,6 +850,7 @@ impl Core {
         let left = self.left.clone();
         let found = self.found.clone();
         let ended_by_stop = self.ended_by_stop.clone();
+        let restarts = self.restarts.clone();
         let evidence = self.handover_evidence.clone();
         let requested = self.yield_requested.clone();
         let resume = self.resume.clone();
@@ -878,6 +885,7 @@ impl Core {
             self.left = left;
             self.found = found;
             self.ended_by_stop = ended_by_stop;
+            self.restarts = restarts;
             self.handover_evidence = evidence;
             self.yield_requested = requested;
             self.resume = resume;

@@ -31,6 +31,8 @@ fn main() {
     let mut state_dir = PathBuf::from(".");
     let mut version: Option<String> = None;
     let mut harness = "reference".to_string();
+    let mut options = Vec::new();
+    let mut check = false;
     let mut it = args.iter().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -38,8 +40,10 @@ fn main() {
             "--state-dir" => state_dir = PathBuf::from(it.next().cloned().unwrap_or_default()),
             "--version" => version = it.next().cloned(),
             "--harness" => harness = it.next().cloned().unwrap_or(harness),
-            // For the production adapters; the fixture needs none.
-            "--option" => drop(it.next()),
+            // For the production adapters; the fixture keeps only the model
+            // and the effort, in its records (#1825).
+            "--option" => options.extend(it.next().cloned()),
+            "--check-config" => check = true,
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -50,6 +54,37 @@ fn main() {
         eprintln!("unknown profile");
         std::process::exit(2);
     };
+    if check {
+        // A test's slow adapter, in milliseconds.
+        if let Ok(slow) = std::fs::read_to_string(state_dir.join("slow-check")) {
+            let ms = slow.trim().parse().unwrap_or(0);
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+        // As a production adapter checks a person's choice before the entry
+        // keeps it (#1846): the fixture takes the efforts up to `xhigh`.
+        let effort = options.iter().rev().find_map(|o| o.strip_prefix("effort="));
+        if let Some(e) = effort.filter(|e| !fixture::EFFORTS.contains(e)) {
+            eprintln!("effort {e} is not one of {}", fixture::EFFORTS.join(", "));
+            std::process::exit(2);
+        }
+        // As agy names them: a model that names its effort takes no other.
+        let model = options.iter().rev().find_map(|o| o.strip_prefix("model="));
+        let named = model
+            .and_then(|m| m.rsplit_once('-'))
+            .map(|(_, l)| l)
+            .filter(|l| fixture::EFFORTS.contains(l));
+        if let (Some(level), Some(e)) = (named, effort)
+            && level != e
+        {
+            eprintln!(
+                "model {} names effort {level}, effort is {e}",
+                model.unwrap_or_default()
+            );
+            std::process::exit(2);
+        }
+        println!("{}", serde_json::json!({ "model": model }));
+        return;
+    }
     let version = version
         .or_else(|| {
             std::fs::read_to_string(state_dir.join("harness-version"))
@@ -76,6 +111,7 @@ fn main() {
         }
         let _ = tx.send(None);
     });
-    let mut backend = fixture::Fixture::new(profile, state_dir, version, harness);
+    let mut backend =
+        fixture::Fixture::new(profile, state_dir, version, harness).with_options(options);
     backend.run(&rx);
 }

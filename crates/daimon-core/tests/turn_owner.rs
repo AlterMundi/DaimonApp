@@ -244,3 +244,30 @@ fn the_deadline_of_a_turn_kept_over_a_restart_counts_its_silence_anew() {
     s.advance(2_000);
     assert!(asked(&mut s, &sid), "a silent turn has a deadline");
 }
+
+/// What a person can still be told of the messages nobody knows the outcome
+/// of: theirs alone, and those of the present session alone.
+#[test]
+fn an_uncertain_message_is_unsettled_until_the_session_changes() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let lost = s.say("c1", "exposed");
+    let _ = s.start(&sid);
+    s.exit(&sid);
+    s.boot(&sid);
+    s.exit(&sid);
+    s.boot(&sid);
+    let _ = s.say("c1", "after it");
+    s.serve(&sid, "served");
+    let unsettled = |s: &Sim, who: &daimon_core::model::Author| {
+        let of = s.core.unsettled_messages(&c("c1"), who);
+        of.into_iter().map(|o| o.id).collect::<Vec<_>>()
+    };
+    assert_eq!(unsettled(&s, &human()), [lost]);
+    assert!(unsettled(&s, &daimon_core::model::Author::Core).is_empty());
+    let t = s.t();
+    s.core
+        .select_harness(t, &c("c1"), HarnessName::new("beta"), Some(human()), None)
+        .unwrap();
+    assert!(unsettled(&s, &human()).is_empty());
+}

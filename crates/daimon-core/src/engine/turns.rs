@@ -1738,6 +1738,7 @@ impl Core {
 
     /// The worker of a session is gone. `restart`: start another.
     pub(crate) fn worker_gone(&mut self, sid: &SessionId, restart: bool) {
+        let replaced = self.restarts.remove(sid);
         let link = self.links.remove(sid).unwrap_or_default();
         let Some(session) = self.state.sessions.get(sid).cloned() else {
             return;
@@ -1772,9 +1773,10 @@ impl Core {
         if !restart || session.state == SessionState::Archived || self.stays_ended(sid, &link) {
             return;
         }
-        // A worker that served and went away on its own took its stop hook
-        // with it: the core resumes the goal once the next one opened.
-        if link.opened && link.ending.is_none() {
+        // A worker that served and went away on its own, or was replaced at
+        // rest, took its stop hook with it: the core resumes the goal once
+        // the next one opened.
+        if link.opened && (link.ending.is_none() || replaced) {
             self.arm_resume(&session.conversation);
         }
         let waits = |core: &Self| core.failures.get(sid).is_some_and(|f| f.retry_at.is_some());

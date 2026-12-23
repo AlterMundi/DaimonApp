@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""The person's Telegram commands on the production entry (#1825), through
+daimon-entry and its Telegram relay, with the reference adapter and a fake
+Bot API. The old engine's part (it recognizes the command and journals it
+with `x_control`) is played by `say`.
+
+C1. /model and /effort apply to the next turn: a turn running when they come
+    ends as it would; the next one runs with them in the same native session,
+    and a restart keeps them; /model default goes back to the configured one.
+C2. A choice never cuts background work of the harness nor holds messages for
+    it: they run as before until it ended and its result was told.
+C3. A choice the adapter refuses is refused before it is kept, and the earlier
+    one stays.
+C4. A partial reset is checked with the other choice; `reset all` takes both
+    configured ones back.
+C5. /rename renames the topic through editForumTopic (in the relay's filter,
+    only for this topic and only a name), once, also across a restart.
+C6. One rename at a time; one posted without an answer, across a restart, is
+    told as uncertain once and never posted again.
+C7. /new opens a new native session at rest (the renewal of /renew), names the
+    topic when a name is given, and changes nothing while a turn runs.
+C8. A command this entry does not offer is still answered.
+C9. /pending lists what waits for the person, from the core's records: a
+    blocked commission until it is closed, also across a restart, a Stop, and
+    apart what is not confirmed (a message with no outcome, an answer whose
+    send was lost). It says what it leaves out, changes nothing and answers
+    the paired human alone.
+
+usage: j_entry_commands.py <daimon-test-entry> <daimon-reference-adapter>
+(daimon-entry and daimon-engine-flag are taken from beside them)
+"""
+import json
+import re
+import urllib.error
+import urllib.request
+
+from harness import run
+from j_files import CHAT, THREAD, Rig, wait
+
+
+def command(x, text):
+    """The person types a command the old engine recognized."""
+    name, _, args = text.partition(' ')
+    return x.say(text, control={'command': name, 'args': args.strip()})
+
+
+def replies(x, message):
+    with x.bot.lock:
+        return [m['text'] for m in x.bot.sent
+                if (m.get('reply_parameters') or {}).get('message_id') == message and 'text' in m]
+
+
+def topic(x):
+    return next(c for c in x.observe()['conversations'] if c['id'] == f'{CHAT}:{THREAD}')
+
+
+def received(x, marker):
+    """What the harness received of a message, with the options its worker had."""
+    got = []
+    for f in (x.root / 'entry' / 'adapter').glob('native-*.json'):
+        record = json.loads(f.read_text())
+        got += [(record['id'], h) for h in record['history'] if marker in h['text']]
+    return got
+
+
+def model_and_effort():
+    with Rig() as x:
+        x.say('Before m1')
+        wait('the answer', lambda: x.texts('Before m1'))
+        [(native, before)] = received(x, 'Before m1')
+        assert before.get('options', []) == [], before
+        # Chosen while a turn runs: that turn ends as it would.
+        x.say('Slow m2 [fixture:slow=2500]')
+        wait('running', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+        asked = command(x, '/model m-large')
+        [text] = wait('told', lambda: replies(x, asked))
+        assert text == ('The model is now m-large, once this ends: the turn that runs now. Until then turns run as before. '
+                        'This harness has given no list of its models: nobody checked that name.'), text
+        asked = command(x, '/effort HIGH')
+        [text] = wait('told', lambda: replies(x, asked))
+        assert text.startswith('The effort is now high, once this ends: '), text
+        wait('the slow answer', lambda: x.texts('Slow m2'))
+        slow = [t for t in x.observe()['turns'] if t['state'] == 'finished']
+        assert all(t['result']['result'] == 'completed' for t in slow), slow
+        x.say('After m3')
+        wait('the answer', lambda: x.texts('After m3'))
+        [(again, after)] = received(x, 'After m3')
+        assert again == native, 'not the same native session'
+        assert after['options'] == ['model=m-large', 'effort=high'], after
+        asked = command(x, '/status')
+        [text] = wait('the status', lambda: replies(x, asked))
+        assert 'Model: m-large (chosen)' in text and 'Effort: high (chosen)' in text, text
+        x.restart()
+        x.say('Restarted m4')
+        wait('the answer', lambda: x.texts('Restarted m4'))
+        [(_, restarted)] = received(x, 'Restarted m4')
+        assert restarted['options'] == ['model=m-large', 'effort=high'], restarted
+        asked = command(x, '/effort extreme!')
+        [text] = wait('refused', lambda: replies(x, asked))
+        assert text.startswith('Nothing was changed: refused: the effort is one word'), text
+        command(x, '/model default')
+        command(x, '/effort default')
+        x.say('Default m5')
+        wait('the answer', lambda: x.texts('Default m5'))
+        [(_, default)] = received(x, 'Default m5')
+        assert default.get('options', []) == [], default
+
+
+def rename():
+    with Rig() as x:
+        asked = command(x, '/rename Plan B')
+        wait('told', lambda: replies(x, asked) == ['Topic renamed to "Plan B".'])
+        with x.bot.lock:
+            renames = list(x.bot.renames)
+        assert [(r['chat_id'], r['message_thread_id'], r['name']) for r in renames] == [(CHAT, THREAD, 'Plan B')], renames
+        assert json.loads((x.root / 'entry' / 'settings.json').read_text())['name'] == 'Plan B'
+        x.restart()
+        x.say('After the rename')
+        wait('the answer', lambda: x.texts('After the rename'))
+        assert len(x.bot.renames) == 1, 'renamed again after a restart'
+        asked = command(x, '/rename')
+        [text] = wait('refused', lambda: replies(x, asked))
+        assert text.startswith('Nothing was changed'), text
+
+        def post(body):
+            req = urllib.request.Request(x.relay + '/editForumTopic', data=json.dumps(body).encode(),
+                                         headers={'Content-Type': 'application/json'}, method='POST')
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+
+        refused = [{'chat_id': CHAT, 'message_thread_id': THREAD + 1, 'name': 'Other topic'},
+                   {'chat_id': CHAT - 1, 'message_thread_id': THREAD, 'name': 'Other chat'},
+                   {'chat_id': CHAT, 'message_thread_id': THREAD, 'name': ''},
+                   {'chat_id': CHAT, 'message_thread_id': THREAD, 'name': 'x' * 129},
+                   {'chat_id': CHAT, 'message_thread_id': THREAD, 'name': 'Icon', 'icon_custom_emoji_id': '1'}]
+        assert [post(b) for b in refused] == [403] * len(refused)
+        assert len(x.bot.renames) == 1
+
+
+def new_session():
+    with Rig() as x:
+        x.say('Before new')
+        wait('the answer', lambda: x.texts('Before new'))
+        first = topic(x)['session']
+        x.say('Long [fixture:hold]')
+        wait('running', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+        asked = command(x, '/new Plan N')
+        [text] = wait('refused', lambda: replies(x, asked))
+        assert text.startswith('Not renewed: ') and text.endswith('Nothing was changed.'), text
+        assert topic(x)['session'] == first and not x.bot.renames
+        command(x, '/stop')
+        wait('stopped', lambda: topic(x)['stop_state'] == 'stopped')
+        command(x, '/resume')
+        wait('resumed', lambda: not topic(x)['stopped'])
+        asked = command(x, '/new Plan N')
+        wait('told', lambda: len(replies(x, asked)) == 2)
+        assert [t.split(':')[0] for t in replies(x, asked)] == ['Session renewed', 'Topic renamed to "Plan N".'], replies(x, asked)
+        assert topic(x)['session'] != first
+        assert [r['name'] for r in x.bot.renames] == ['Plan N'], x.bot.renames
+        x.say('After new')
+        wait('the answer', lambda: x.texts('After new'))
+        [(native, _)] = received(x, 'After new')
+        [(old, _)] = received(x, 'Before new')
+        assert native != old, 'the renewed conversation ran in the archived native session'
+
+
+def settings(x):
+    return json.loads((x.root / 'entry' / 'settings.json').read_text()) \
+        if (x.root / 'entry' / 'settings.json').exists() else {}
+
+
+def chosen(x):
+    """What is kept for the harness of the conversation."""
+    return settings(x).get('harnesses', {}).get('reference', {})
+
+
+def ended_tasks(x):
+    got = []
+    for f in (x.root / 'entry' / 'adapter').glob('native-*.json'):
+        got += json.loads(f.read_text()).get('background_ended', [])
+    return got
+
+
+def background():
+    with Rig() as x:
+        x.say('Start b1 [fixture:background=6000]')
+        wait('the answer', lambda: x.texts('Start b1'))
+        [(native, _)] = received(x, 'Start b1')
+        asked = command(x, '/model m-large')
+        [text] = wait('told', lambda: replies(x, asked))
+        assert text.startswith('The model is now m-large, once this ends: background work: fixture task of'), text
+        x.say('Meanwhile b2')
+        wait('the answer', lambda: x.texts('Meanwhile b2'))
+        assert not ended_tasks(x), 'the message waited for the background work'
+        [(same, held)] = received(x, 'Meanwhile b2')
+        assert (same, held.get('options', [])) == (native, []), held
+        wait('the task ended on its worker', lambda: len(ended_tasks(x)) == 1, timeout=20)
+        x.say('After b3')
+        wait('the answer', lambda: x.texts('After b3'))
+        [(again, after)] = received(x, 'After b3')
+        assert (again, after['options']) == (native, ['model=m-large']), after
+        assert len(ended_tasks(x)) == 1
+
+
+def refused_choice():
+    with Rig() as x:
+        command(x, '/effort high')
+        wait('kept', lambda: chosen(x).get('effort') == 'high')
+        asked = command(x, '/effort max')
+        [text] = wait('refused', lambda: replies(x, asked))
+        assert text.startswith('Nothing was changed: refused: the adapter refuses it: effort max is not one of'), text
+        assert chosen(x) == {'effort': 'high'}, settings(x)
+        x.say('After max')
+        wait('the answer', lambda: x.texts('After max'))
+        [(_, after)] = received(x, 'After max')
+        assert after['options'] == ['effort=high'], after
+        asked = command(x, '/effort reset')
+        assert wait('told', lambda: replies(x, asked)) == ['The effort is the configured one again, from the next turn on.']
+        assert chosen(x) == {}
+
+
+def partial_reset():
+    from j_files import ADAPTER
+    import pathlib
+    with Rig(adapter={'program': str(pathlib.Path(ADAPTER).resolve()), 'profile': 'journey',
+                      'args': ['--option', 'model=m-high']}) as x:
+        asked = command(x, '/model m')
+        assert wait('told', lambda: replies(x, asked))[0].startswith('The model is now m,')
+        asked = command(x, '/effort low')
+        assert wait('told', lambda: replies(x, asked))[0].startswith('The effort is now low,')
+        asked = command(x, '/model reset')
+        [text] = wait('refused', lambda: replies(x, asked))
+        assert text.startswith('Nothing was changed: refused: the adapter refuses it: model m-high names effort high, effort is low'), text
+        assert 'send /model reset all to take both configured ones back' in text, text
+        assert chosen(x) == {'model': 'm', 'effort': 'low'}, settings(x)
+        asked = command(x, '/model reset all')
+        assert wait('told', lambda: replies(x, asked)) == [
+            'The model and the effort are the configured ones again, from the next turn on.']
+        assert chosen(x) == {}, settings(x)
+        x.say('After reset all')
+        wait('the answer', lambda: x.texts('After reset all'))
+        [(_, after)] = received(x, 'After reset all')
+        assert 'effort=low' not in after.get('options', []), after
+
+
+def renames():
+    with Rig() as x:
+        x.bot.retry_after = 4
+        x.bot.limit_when = lambda method, body: method == 'editForumTopic'
+        first = command(x, '/rename Plan B')
+        wait('limited', lambda: any(w.get('x_limited') for w in x.bot.writes))
+        second = command(x, '/rename Plan C')
+        [text] = wait('busy', lambda: replies(x, second))
+        assert text == 'Not renamed: the topic is still being renamed to "Plan B". Send /rename again once that is answered.', text
+        assert wait('told', lambda: replies(x, first)) == ['Topic renamed to "Plan B".']
+        with x.bot.lock:
+            assert [r['name'] for r in x.bot.renames] == ['Plan B'], x.bot.renames
+        asked = command(x, '/status')
+        [text] = wait('the status', lambda: replies(x, asked))
+        assert text.startswith('Status of Plan B (new engine)'), text
+        # Posted, never answered, and the entry restarts: uncertain, once.
+        x.bot.release.clear()
+        x.bot.hold_when = lambda body: body.get('name') == 'Plan D'
+        third = command(x, '/rename Plan D')
+        wait('posted', lambda: len(x.bot.renames) == 2)
+        x.restart()
+        x.bot.release.set()
+        [text] = wait('told', lambda: replies(x, third), timeout=30)
+        assert text.startswith('The rename to "Plan D" may or may not have reached Telegram'), text
+        x.say('After the restart')
+        wait('the answer', lambda: x.texts('After the restart'))
+        assert len(x.bot.renames) == 2, 'posted again'
+        assert len(replies(x, third)) == 1
+        assert 'rename' not in settings(x), settings(x)
+        # It had reached Telegram: asked again, it has that name.
+        fourth = command(x, '/rename Plan D')
+        assert wait('told', lambda: replies(x, fourth)) == ['Topic renamed to "Plan D".']
+        assert settings(x)['name'] == 'Plan D', settings(x)
+
+
+def unavailable():
+    with Rig() as x:
+        asked = command(x, '/fork Elsewhere')
+        [text] = wait('answered', lambda: replies(x, asked))
+        assert 'is not available' in text, text
+        assert not topic(x)['stopped']
+
+
+def pending():
+    with Rig() as x:
+        def told():
+            asked = command(x, '/pending')
+            [text] = wait('answered', lambda: replies(x, asked))
+            return text
+        nothing = told()
+        assert nothing.startswith('Waiting for you in Files: 0\n\nNot confirmed: 0\n'), nothing
+        assert 'What the daimon only asks in an answer is not listed' in nothing, nothing
+        # A worker whose work waits for the person.
+        x.say(f'Start it [fixture:worker=Deploy|{x.root}/never]')
+        [work] = wait('the worker', lambda: x.observe()['consultations'])
+        x.say(f'On commission {work["id"]}, which is still open [fixture:report=blocked:the key of the server]')
+        wait('shown once', lambda: x.texts(f'Blocked: commission {work["id"]}'))
+        # A message with no outcome, and an answer whose send was lost.
+        x.say('Lost p1 [fixture:crash_after_accept_once]')
+        wait('uncertain', lambda: any(o['outcome'] == 'uncertain' for o in x.observe()['originals']), 60)
+        x.bot.drop_when = lambda body: 'Dropped p2' in body.get('text', '')
+        x.say('Dropped p2')
+        wait('its answer is uncertain', lambda: any('uncertain' in json.dumps(d['state']) for d in x.observe()['deliveries']), 60)
+        x.bot.drop_when = None
+        turns = len(x.observe()['turns'])
+        for again in range(2):
+            text = told()
+            waits, unconfirmed = text.split('\nNot confirmed: ')
+            assert waits.startswith('Waiting for you in Files: 1\n'), text
+            assert f'- {number(work["id"])}. your worker «Deploy»: the key of the server' in waits, text
+            assert unconfirmed.startswith('2\n') and 'Your message «Lost p1' in unconfirmed, text
+            assert 'Dropped p2' in unconfirmed and 'may not have arrived' in unconfirmed, text
+            if not again:
+                x.restart()
+        assert len(x.observe()['turns']) == turns, 'a model read it'
+        x.say(f'On commission {work["id"]}, which is still open [fixture:report=done:has it]')
+        wait('closed', lambda: x.observe()['consultations'][0]['state']['state'] != 'open')
+        assert told().startswith('Waiting for you in Files: 0\n')
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        wait('stopped', lambda: topic(x)['stop_state'] == 'stopped')
+        assert 'Waiting for you in Files: 1\n- The conversation is stopped: /resume continues it.' in told()
+        asked = command_of(x, 999, '/pending')
+        [text] = wait('refused', lambda: replies(x, asked))
+        assert text.startswith('Only the paired human can ask what waits'), text
+
+
+def number(commission):
+    """The number the person names it by."""
+    return re.search(r'[0-9]+$', commission)[0].lstrip('0')
+
+
+def command_of(x, who, text):
+    return x.say(text, control={'command': text, 'args': ''}, **{'from': {'id': who}})
+
+
+if __name__ == '__main__':
+    run([('C1 /model and /effort apply to the next turn, in the same native session', model_and_effort),
+         ('C2 background work is never cut by a choice, and holds no message', background),
+         ('C3 a choice the adapter refuses is refused before it is kept', refused_choice),
+         ('C4 a partial reset is checked with the other choice; reset all restores both', partial_reset),
+         ('C5 /rename renames the topic once through the relay', rename),
+         ('C6 one rename at a time, and an unanswered one is uncertain', renames),
+         ('C7 /new opens a new native session at rest only, and names the topic', new_session),
+         ('C8 a command not offered is still answered', unavailable),
+         ('C9 /pending lists what waits for the person and what is not confirmed', pending)])

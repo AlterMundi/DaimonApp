@@ -1520,6 +1520,16 @@ impl Store {
         Ok(taken)
     }
 
+    /// Whether this update was taken before, whatever came of it.
+    pub fn update_taken(&self, update_id: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM incoming_updates WHERE update_id=?1)",
+            [update_id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn finish_update_dispatch(&self, update_id: i64, success: bool) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(

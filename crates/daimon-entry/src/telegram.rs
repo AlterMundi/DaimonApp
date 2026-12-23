@@ -60,6 +60,7 @@ use daimon_engine_flag::{BotBudget, ConversationKey, Engine, FlagStore};
 use serde_json::{Value, json};
 
 use crate::http::{self, Sent};
+use crate::settings::{Outcome, Rename, Settings};
 use crate::{Config, Flag, call, now, record};
 
 const TEXT_WAIT: Duration = Duration::from_secs(10);
@@ -317,7 +318,7 @@ fn shown_operation(id: &OriginalId) -> String {
 
 /// The send loop: woken by every core change.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
+pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &Settings) {
     let Some((wake, cursor, owed)) = call(handle, |core, _| {
         (
             core.wake(),
@@ -483,6 +484,17 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 } else {
                     held |= create_topic(handle, config, flag, &t, &mut account, &mut reports);
                 }
+            }
+        }
+        // A rename the person asked for (#1825), with the same send control.
+        if !replies_owed
+            && !held
+            && let Some(r) = settings.get().rename
+        {
+            if account.held().is_some() || !pace.reply() || !account.write(false) {
+                held = true;
+            } else {
+                held |= rename(handle, config, flag, settings, &r, &mut account);
             }
         }
         // Answers that also stand in a progress message, out of it.
@@ -882,6 +894,163 @@ fn create_topic(
         return !assign_owner(handle, config, flag, &posted, reports);
     }
     wait
+}
+
+/// Renames the topic (`editForumTopic`), tells the person how it went,
+/// once, and settles the rename (#1825, #1846). The writer claims that exact
+/// rename before it posts, so a rename that another command replaced, or one
+/// already claimed, is never posted; one claimed and never answered (a
+/// restart in between) is told as uncertain, never posted again and never
+/// taken as done because a name matches. The new name is registered with the
+/// flag store apart from the call, again on later passes until it is; the
+/// rename is settled only then. True when it waits for a later pass.
+fn rename(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    settings: &Settings,
+    r: &Rename,
+    account: &mut Account,
+) -> bool {
+    let r = if r.outcome.is_some() {
+        r.clone()
+    } else if r.posting {
+        match amend(settings, &r.key, |x| x.outcome = Some(Outcome::Uncertain)) {
+            Some(r) => r,
+            None => return true,
+        }
+    } else {
+        let mut claimed = false;
+        let took = settings.update(|c| {
+            if let Some(x) = c
+                .rename
+                .as_mut()
+                .filter(|x| x.key == r.key && !x.posting && x.outcome.is_none())
+            {
+                x.posting = true;
+                claimed = true;
+            }
+        });
+        if took.is_err() || !claimed {
+            return true;
+        }
+        let (chat, thread) = config.conversation.telegram().unwrap_or((0, 0));
+        let body = json!({ "chat_id": chat, "message_thread_id": thread, "name": r.name });
+        let sent = post(
+            config,
+            "editForumTopic",
+            "application/json",
+            body.to_string().as_bytes(),
+            TEXT_WAIT,
+        );
+        limit(account, &sent);
+        let outcome = match sent {
+            Sent::Answered { status: 200, .. } => Outcome::Renamed,
+            // Proven not posted: asked again on a later pass.
+            Sent::Answered { status: 429, .. } | Sent::Refused => {
+                let _ = amend(settings, &r.key, |x| x.posting = false);
+                return true;
+            }
+            Sent::Answered { status, body } if (400..500).contains(&status) => {
+                let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let why = v["description"]
+                    .as_str()
+                    .map_or_else(|| format!("status {status}"), str::to_string);
+                // It has that name already, as after a rename whose answer
+                // was lost: what the person asked is so.
+                if why.contains("TOPIC_NOT_MODIFIED") {
+                    Outcome::Renamed
+                } else {
+                    Outcome::Refused { why }
+                }
+            }
+            _ => Outcome::Uncertain,
+        };
+        let renamed = outcome == Outcome::Renamed;
+        let name = r.name.clone();
+        let kept = settings.update(|c| {
+            if let Some(x) = c.rename.as_mut().filter(|x| x.key == r.key) {
+                x.outcome = Some(outcome);
+                if renamed {
+                    c.name = Some(name);
+                }
+            }
+        });
+        // Not recorded: told as uncertain on the next pass, never posted again.
+        match kept.ok().and_then(|c| c.rename).filter(|x| x.key == r.key) {
+            Some(r) => r,
+            None => return true,
+        }
+    };
+    let renamed = r.outcome == Some(Outcome::Renamed);
+    let mut r = r;
+    if renamed && !r.registered {
+        // The other entries of this engine ask it by its new name (#1778).
+        match flag.with(|s| {
+            s.rename_conversation(&ConversationKey::new(&config.conversation.id), &r.name)
+        }) {
+            Some(Ok(())) => match amend(settings, &r.key, |x| x.registered = true) {
+                Some(next) => r = next,
+                None => return true,
+            },
+            Some(Err(e)) => eprintln!("daimon-entry: the new name is not registered yet: {e}"),
+            None => {}
+        }
+    }
+    if !r.told {
+        let text = match &r.outcome {
+            Some(Outcome::Renamed) => format!("Topic renamed to \"{}\".", r.name),
+            Some(Outcome::Refused { why }) => format!("The topic was not renamed: {why}."),
+            _ => format!(
+                "The rename to \"{}\" may or may not have reached Telegram: look at the topic's name; it is not sent again.",
+                r.name
+            ),
+        };
+        if !tell_renamed(handle, &r, text) {
+            return true;
+        }
+        match amend(settings, &r.key, |x| x.told = true) {
+            Some(next) => r = next,
+            None => return true,
+        }
+    }
+    if renamed && !r.registered {
+        return true;
+    }
+    settings
+        .update(|c| {
+            if c.rename.as_ref().is_some_and(|x| x.key == r.key) {
+                c.rename = None;
+            }
+            c.renamed = Some(r.key.clone());
+        })
+        .is_err()
+}
+
+/// Changes the outstanding rename if it is still this one: what it is
+/// then, `None` when it is not or that could not be written.
+fn amend(settings: &Settings, key: &str, f: impl FnOnce(&mut Rename)) -> Option<Rename> {
+    settings
+        .update(|c| {
+            if let Some(x) = c.rename.as_mut().filter(|x| x.key == key) {
+                f(x);
+            }
+        })
+        .ok()
+        .and_then(|c| c.rename)
+        .filter(|x| x.key == key)
+}
+
+/// Tells the person the rename's outcome, once (under its own key). True
+/// once told.
+fn tell_renamed(handle: &HostHandle, r: &Rename, text: String) -> bool {
+    let key = format!("{}:renamed", r.key);
+    let address = r.reply.clone();
+    let told = call(handle, move |core, now| {
+        core.apply_once(now, &key, |core, now| core.notify(now, address, text))
+            .map(|_| ())
+    });
+    matches!(told, Some(Ok(())))
 }
 
 /// Records a created topic as the new engine's before anyone hears of it.
@@ -1377,9 +1546,11 @@ pub(crate) mod writer_tests {
             let flag = Flag(Mutex::new(flag));
             {
                 let handle = handle.clone();
+                let settings =
+                    crate::settings::Settings::open(&config.dir).unwrap_or_else(|e| panic!("{e}"));
                 std::thread::Builder::new()
                     .name(name.into())
-                    .spawn(move || super::run(&handle, &config, &flag))
+                    .spawn(move || super::run(&handle, &config, &flag, &settings))
                     .unwrap_or_else(|e| panic!("{e}"));
             }
             Self {

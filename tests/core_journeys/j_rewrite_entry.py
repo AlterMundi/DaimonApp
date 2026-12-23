@@ -37,6 +37,20 @@ B. (review of #1922) A long goal: /status fits one Telegram message and says
    Topic goes back to the old engine, is answered in the app and never
    applied; so is one its entry reserved behind an unread audio of a stopped
    Topic.
+D. /model, /effort (/think), /rename and /new in DaimonApp: the next turn runs
+   with what was chosen, in the same native session; a value the adapter does
+   not take is refused with its reason; the Topic's new name is in Telegram and
+   in the app, which selects it by that name; /new opens another native session
+   and keeps the choices. The same four typed in Telegram are answered there.
+   A model the harness does not list is refused, and a check that takes long
+   holds no Stop; what is chosen on a harness is not given to another.
+E. /status, /model, /effort (/think), /rename and /new in DaimonApp for a Topic
+   of the old engine: done as in Telegram, and answered in the app only, once.
+F. /pending in DaimonApp and in Telegram: the commission that waits for the
+   person and what is not confirmed, answered where it was asked; in the app a
+   message written in Telegram is named and not repeated; no model reads it.
+   What the daimon opens for the person is in the same list; they take one off
+   alone from either place, with no turn, and its next turn is told, once.
 W. (DaimonApp, the real dashboard) The person writes to the Topic with eight
    pictures in order, each with the point they marked, and a file: the new
    core gets all of it once and answers in the app, not on Telegram. Without
@@ -1112,8 +1126,7 @@ class App:
 
     def conversation(self, needle):
         """The answers with the text in the app's conversation."""
-        items = self.call('/api/interaction')['items']
-        return [i['preview'] for i in items if i['kind'] == 'integrator_answer' and needle in i.get('preview', '')]
+        return [text for text in self.answers() if needle in text]
 
     def topic_view(self, thread, needle):
         """The messages of the daimon with the text in the Topic's own view,
@@ -1386,6 +1399,11 @@ def every_command_answers(x):
     """C. Every command and control of the app, in any spelling, with and
     without a goal, stopped or not, each sent twice under its id, while
     Telegram refuses everything: one answer in the app each."""
+    # The goal's turn runs until the Stop, however slow the machine is.
+    x.kill()
+    x.config['core']['turn_deadline_ms'] = 600000
+    (x.root / 'entry.json').write_text(json.dumps(x.config))
+    x.start()
     app = App(x)
     x.bot.refuse_when = lambda method, body: 502
     # (state, what is typed for the Topic, how its answer starts)
@@ -1411,7 +1429,7 @@ def every_command_answers(x):
     # the wait. One that works has nothing to resume.
     asked += [('goal waiting', '/GOAL RESUME', 'Goal resumed')]
     asked += [('goal working', t, a) for t, a in [
-        ('/goal edit [fixture:slow=15000] keep that', 'Goal set'), ('/GOAL RESUME', 'Nothing was paused'),
+        ('/goal edit [fixture:hold] keep that', 'Goal set'), ('/GOAL RESUME', 'Nothing was paused'),
         ('/status', 'State: working on its goal'), ('/renew', 'Not renewed: a turn is running'), ('/resume', nothing), ('/STOP', 'Stopp')]]
     asked += [('goal paused by the Stop', t, a) for t, a in [('/goal', 'Goal: paused'), ('/status', 'Status of')]]
 
@@ -1424,7 +1442,7 @@ def every_command_answers(x):
     table, sent = [], []
     for state, text, start in asked:
         if state == 'goal waiting':
-            wait('the goal waits', lambda: goal()['waiting'], 60)
+            wait('the goal waits', lambda: goal().get('waiting'), 60)
         if state == 'goal working' and table[-1][1].startswith('/goal edit'):
             wait('it works', lambda: any(t['continuation'] and t['state'] == 'running' and t['goal_revision'] == goal()['revision']
                                          for t in x.observe()['turns']))
@@ -1450,6 +1468,233 @@ def every_command_answers(x):
               'in_the_app': len(shown()), 'read_by_the_model': sum(x.harness_read(t) for t in ('/RESUME', '/STOP', '/stat'))}
     assert counts == {'asked': len(sent), 'one_answer': len(sent), 'in_the_app': len(sent), 'read_by_the_model': 0}, counts
     report('C every command is answered once in the app in every state', counts)
+
+
+def app_settings(x):
+    """D. /model, /effort, /rename and /new typed in DaimonApp."""
+    app = App(x)
+
+    def told(text, start):
+        ident, topic = str(uuid.uuid4()), app.topic(x.rewrite)
+        assert app.send(text, topic, ident)['phase'] == 'journaled', text
+        return wait(f'{text} is answered in the app', lambda: [t for t in app.answers() if start in t], 60)[-1]
+
+    def run_with(text):
+        x.say(text)
+        wait(f'{text}: its turn ran', lambda: x.harness_read(text) == 1 and all(
+            t['state'] == 'finished' for t in x.observe()['turns']), 60)
+        return next((r['id'], h.get('options', [])) for r in x.native_records() for h in r['history'] if text in h['text'])
+    native, plain = run_with('D before')
+    told('/model m-large', 'The model is now m-large, from the next turn on.')
+    told('/think HIGH', 'The effort is now high, from the next turn on.')
+    told('/effort extreme', 'Nothing was changed: refused: the adapter refuses it')
+    shown = told('/status', 'Model: m-large (chosen)')
+    after = run_with('D after')
+    counts = {'options_before': plain, 'options_after': after[1], 'same_native_session': after[0] == native,
+              'status_says_the_effort': 'Effort: high (chosen)' in shown, 'telegram_posts': len(x.posts('is now'))}
+    assert counts == {'options_before': [], 'options_after': ['model=m-large', 'effort=high'], 'same_native_session': True,
+                      'status_says_the_effort': True, 'telegram_posts': 0}, counts
+    report('D1 /model and /effort typed in the app apply to the next turn', counts)
+
+    names = lambda: [s['title'] for s in app.call('/api/interaction/sessions')['sessions'] if s['audio_key'] == x.rewrite]  # noqa: E731
+    told('/rename PlanB', 'Topic renamed to "PlanB".')
+    wait('the app shows the new name', lambda: names() == ['PlanB'], 60)
+    assert app.send('#PlanB /model')['phase'] == 'journaled'
+    wait('it is selected by its new name', lambda: [t for t in app.answers() if 'The model is m-large.' in t], 60)
+    old = app.refused('#Beta /status')
+    told('/new PlanN', 'Session renewed')
+    wait('the app shows the name given with /new', lambda: names() == ['PlanN'], 60)
+    renewed = run_with('D renewed')
+    counts = {'telegram_renames': [r['name'] for r in x.bot.renames], 'former_name_refused': old.startswith('#Beta'),
+              'new_native_session': renewed[0] != native, 'options_kept': renewed[1],
+              'read_by_the_model': sum(x.harness_read(t) for t in ('/rename', '/new', '/model'))}
+    assert counts == {'telegram_renames': ['PlanB', 'PlanN'], 'former_name_refused': True, 'new_native_session': True,
+                      'options_kept': ['model=m-large', 'effort=high'], 'read_by_the_model': 0}, counts
+    report('D2 /rename and /new typed in the app are seen in Telegram and in the app', counts)
+
+    # D3. The same four typed in Telegram, through the real Gateway.
+    typed = [('/model default', 'The model is the configured one again'), ('/effort low', 'The effort is now low'),
+             ('/rename PlanT', 'Topic renamed to "PlanT".'), ('/new', 'Session renewed')]
+    before = len(app.answers())
+    for text, start in typed:
+        x.say(text)
+        wait(f'{text} is answered in Telegram', lambda: x.posts(start), 60)
+    wait('the app shows the name given in Telegram', lambda: names() == ['PlanT'], 60)
+    last = run_with('D telegram')
+    counts = {'answers': [len(x.posts(start)) for _, start in typed], 'options': last[1], 'new_native_session': last[0] != renewed[0],
+              'answered_in_the_app': len([t for t in app.answers()[before:] if 'PlanT' in t]),
+              'read_by_the_model': sum(x.harness_read(t) for t, _ in typed)}
+    assert counts == {'answers': [1, 1, 1, 1], 'options': ['effort=low'], 'new_native_session': True,
+                      'answered_in_the_app': 0, 'read_by_the_model': 0}, counts
+    report('D3 the same commands typed in Telegram', counts)
+
+
+def number(commission):
+    """The number the person names it by."""
+    return re.search(r'[0-9]+$', commission)[0].lstrip('0')
+
+
+def app_pending(x):
+    """F. /pending typed in DaimonApp, and the same in Telegram."""
+    app = App(x)
+    app.send('/pending', app.topic(x.rewrite))
+    wait('nothing waits', lambda: [t for t in app.answers() if 'Waiting for you in Rewrite: 0' in t], 60)
+    x.say(f'F start [fixture:worker=Deploy|{x.root}/never]')
+    work = wait('the worker', lambda: x.observe()['consultations'])[0]['id']
+    x.say(f'On commission {work}, which is still open [fixture:report=blocked:the key of the server]')
+    line = f'Blocked: commission {work}, your worker «Deploy»: the key of the server'
+    wait('shown once', lambda: x.posts(line))
+    x.say('F lost [fixture:crash_after_accept_once]')
+    wait('uncertain', lambda: any(o['outcome'] == 'uncertain' for o in x.observe()['originals']), 60)
+    wait('the worker is back', lambda: all(t['state'] == 'finished' for t in x.observe()['turns']), 60)
+    line = f'- {number(work)}. your worker «Deploy»: the key of the server'
+    before, turns = len(x.posts('Waiting for you')), len(x.observe()['turns'])
+    app.send('/pending', app.topic(x.rewrite))
+    [told] = wait('the app shows it', lambda: [t for t in app.answers() if 'Waiting for you in Rewrite: 1' in t], 60)
+    posted = len(x.posts('Waiting for you')) - before
+    x.say('/pending')
+    [post] = wait('and Telegram, its own', lambda: x.posts('Waiting for you in Rewrite: 1'), 60)
+    counts = {'names_the_commission': line in told, 'posted_on_telegram': posted,
+              'says_where_not_what': 'A message you sent from Telegram' in told and 'F lost' not in told}
+    assert counts == {'names_the_commission': True, 'posted_on_telegram': 0, 'says_where_not_what': True}, (counts, told)
+    report('F1 /pending typed in the app lists what waits for the person', counts)
+    counts = {'names_the_commission': line in post['text'], 'names_the_message': '«F lost' in post['text'],
+              'turns': len(x.observe()['turns']) - turns, 'read_by_the_model': x.harness_read('/pending')}
+    assert counts == {'names_the_commission': True, 'names_the_message': True, 'turns': 0, 'read_by_the_model': 0}, (counts, post['text'])
+    report('F2 /pending typed in Telegram lists the same there', counts)
+
+    # What the daimon opens for the person: the same list, and the person
+    # takes one off alone from either place.
+    def opened(what):
+        x.say(f'F for them [fixture:person={what}/the site cannot go up]')
+        [post] = wait('shown once', lambda: x.posts(f'«{what}»: the site cannot go up'), 60)
+        wait('the turn ended', lambda: all(t['state'] == 'finished' for t in x.observe()['turns']), 60)
+        return re.search(r'commission (\S+),', post['text'])[1]
+
+    def state(item):
+        [c] = [c for c in x.observe()['consultations'] if c['id'] == item]
+        return c['state']['state'], c['commission']['state']
+
+    pay, name, key = opened('Pay the domain'), opened('Choose a name'), opened('Lend the key')
+    x.kill()  # they are kept: the next start lists them
+    x.start()
+    turns = len(x.observe()['turns'])
+    app.send('/pending', app.topic(x.rewrite))
+    [told] = wait('the app lists the four', lambda: [t for t in app.answers() if 'Waiting for you in Rewrite: 4' in t], 60)
+    app.send(f'/pending done {number(pay)}', app.topic(x.rewrite))
+    taken = f'Taken off your list: {number(pay)}. Pay the domain.'
+    wait('taken off in the app', lambda: [t for t in app.answers() if taken in t], 60)
+    counts = {'listed': f'- {number(pay)}. Pay the domain: the site cannot go up' in told, 'item': state(pay),
+              'posted_on_telegram': len(x.posts(taken)), 'turns': len(x.observe()['turns']) - turns}
+    assert counts == {'listed': True, 'item': ('returned', 'done'), 'posted_on_telegram': 0, 'turns': 0}, (counts, told)
+    report('F3 the person takes off in the app what the daimon opened for them', counts)
+    x.say(f'/pending done {number(name)}')
+    wait('taken off in Telegram', lambda: x.posts(f'Taken off your list: {number(name)}. Choose a name.'), 60)
+    x.say(f'/pending done {number(name)}')
+    wait('nothing left to take', lambda: x.posts(f'Nothing was changed: no {number(name)} waits'), 60)
+    quiet = len(x.observe()['turns']) - turns
+    x.say(f'On commission {key}, which is still open [fixture:report=done:they lent it]')
+    wait('the daimon closed its own', lambda: state(key) == ('returned', 'done'), 60)
+    x.say('F and now')
+    wait('answered', lambda: x.harness_read('F and now'), 60)
+    x.say('/pending')
+    wait('only the worker is left', lambda: len(x.posts('Waiting for you in Rewrite: 1')) == 2, 60)
+    note = 'the person took off their list, as done'
+    counts = {'turns_of_its_own': quiet, 'item': state(name), 'told': x.harness_read(note),
+              'names_both': x.harness_read(f'commission {pay}, «Pay the domain»; commission {name}, «Choose a name»'),
+              'read_by_the_model': x.harness_read('/pending done')}
+    assert counts == {'turns_of_its_own': 0, 'item': ('returned', 'done'), 'told': 1, 'names_both': 1, 'read_by_the_model': 0}, counts
+    report('F4 in Telegram too, and the daimon learns it once with its next turn', counts)
+
+
+def app_choices(x):
+    """D5, D6. What the harness lists, and the harness a choice is for."""
+    app, state = App(x), x.root / 'entry' / 'adapter'
+
+    def told(text, start):
+        assert app.send(text, app.topic(x.rewrite))['phase'] == 'journaled', text
+        return wait(f'{text} is answered in the app', lambda: [t for t in app.answers() if start in t], 60)[-1]
+
+    def options(text, directory=state):
+        x.say(text)
+        def got():
+            records = [json.loads(p.read_text()) for p in directory.glob('native-*.json')]
+            return [h.get('options', []) for r in records for h in r['history'] if text in h['text']]
+        return wait(f'{text} was read', got, 60)[0]
+
+    def switched(harness):
+        wait('at rest', lambda: all(t['state'] == 'finished' for t in x.observe()['turns']), 60)
+        p = subprocess.run([ENTRY, 'switch-harness', str(x.root / 'entry.json'), '--harness', harness, '--reason', 'the test'],
+                           capture_output=True, text=True, timeout=60)
+        assert p.returncode == 0, p.stderr
+        wait(f'on {harness}', lambda: x.observe()['conversations'][0]['harness'] == harness, 60)
+    # The harness lists its models as it starts; a second harness is served.
+    x.kill()
+    (state / 'harness-models').write_text('m-large\nm-small\n')
+    x.config['adapters'] = {'other': {**x.config['adapter'], 'args': ['--state-dir', str(x.root / 'other')]}}
+    (x.root / 'entry.json').write_text(json.dumps(x.config))
+    x.start()
+    told('/model reset all', 'The model and the effort are the configured ones again')
+    assert options('D plain') == []
+    told('/model m-small', 'The model is now m-small, from the next turn on.')
+    assert options('D small') == ['model=m-small']
+    wrong = told('/model m-smal', 'm-smal is not in the list')
+    x.say('/model m-smal')
+    wait('refused in Telegram', lambda: x.posts('m-smal is not in the list'), 60)
+    # A check that takes long holds nothing: the Stop behind it goes first.
+    (state / 'slow-check').write_text('8000')
+    begun = time.monotonic()
+    x.say('/model m-large')
+    x.say('/stop')
+    wait('stopped', lambda: x.observe()['conversations'][0]['stopped'], 60)
+    took = time.monotonic() - begun
+    wait('the choice is not made', lambda: x.posts('a Stop came before it was checked'), 60)
+    (state / 'slow-check').unlink()
+    x.say('/resume')
+    wait('resumed', lambda: not x.observe()['conversations'][0]['stopped'], 60)
+    after = options('D after the refusals')
+    counts = {'refused': 'Nothing was changed: refused: m-smal is not in the list of models of this harness (m-large, m-small)' in wrong,
+              'options': after, 'uncertain': [o['id'] for o in x.observe()['originals'] if o['outcome'] == 'uncertain'],
+              'stop_waited': took > 6}
+    assert counts == {'refused': True, 'options': ['model=m-small'], 'uncertain': [], 'stop_waited': False}, (counts, took)
+    report('D5 a model the harness does not list is refused in the app and in Telegram', counts)
+
+    switched('other')
+    there = options('D on the other', x.root / 'other')
+    told('/model m-else', 'nobody checked that name')
+    chosen = options('D chosen there', x.root / 'other')
+    switched('reference')
+    counts = {'other_before': there, 'other_chosen': chosen, 'back': options('D back')}
+    assert counts == {'other_before': [], 'other_chosen': ['model=m-else'], 'back': ['model=m-small']}, counts
+    report('D6 a choice is for the harness it was made on', counts)
+
+
+def old_topic_commands(x):
+    """E. The commands of a Topic of the old engine selected in DaimonApp."""
+    app = App(x)
+
+    def session():
+        return x.j.row('SELECT model, reasoning_effort, session_title FROM sessions WHERE thread_id=7')[0]
+    typed = [('/model m-old', 'Model set to m-old.'), ('/think high', 'Reasoning effort set to high.'), ('/effort', 'Current reasoning effort: high'),
+             ('/status', 'm-old'), ('/rename Gamma', 'Name: Gamma'), ('/new', 'The next message will start a fresh session in this topic.')]
+    told = []
+    for text, answer in typed:
+        ident, topic = str(uuid.uuid4()), app.topic(x.alpha)
+        for _ in range(2):  # sent again under its id
+            got = app.send(text, topic, ident)
+            assert got['phase'] == 'journaled', (text, got)
+        told.append(wait(f'{text} is answered in the app', lambda: [t for t in app.answers() if answer in t], 60))
+    refused = app.refused('#Gamma /fork x')
+    page, app.binding = app.binding, 'f' * 64
+    stale = app.refused('#Gamma /model stale')
+    app.binding = page
+    time.sleep(2)
+    counts = {'answers_each': [len(t) for t in told], 'kept': session(), 'refused_is_told': refused.startswith('/fork is not available from the app'), 'stale': 'nothing was changed' in stale,
+              'posted_on_telegram': sum(x.j.has(answer, 7) for _, answer in typed),
+              'read_by_the_model': sum(x.old_read(text) for text, _ in typed)}
+    assert counts == {'answers_each': [1] * len(typed), 'kept': ('m-old', 'high', 'Gamma'), 'refused_is_told': True, 'stale': True,
+                      'posted_on_telegram': 0, 'read_by_the_model': 0}, (counts, told)
+    report('E the commands of a Topic of the old engine are answered in the app', counts)
 
 
 def stop_phrases(x):
@@ -1656,9 +1901,20 @@ def main():
         x.close()
     x = Rig(cross_engine=False, app=True)
     try:
+        app_settings(x)
+        app_choices(x)
+        old_topic_commands(x)
         app_files(x)
         # Not before the rows below: the chat's writes of a minute are bounded.
         stop_phrases(x)
+    except BaseException:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
+    x = Rig(cross_engine=False, app=True)
+    try:
+        app_pending(x)
     except BaseException:
         print(x.tail())
         raise

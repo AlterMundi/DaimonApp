@@ -1368,7 +1368,7 @@ impl Core {
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
                     turn: turn.clone(),
-                    conversation: session.conversation,
+                    conversation: session.conversation.clone(),
                 });
                 // A grant reaches the harness at once: so does the block.
                 let continuity = self.continuity_due(sid).map(|(at, block)| {
@@ -1376,7 +1376,17 @@ impl Core {
                     self.continuity_given(sid, at);
                     block
                 });
-                ContinuationDecision::Continue { turn, continuity }
+                // An older adapter would drop it: the next prepared turn says it.
+                let reads = self.link(sid).descriptor;
+                let note = reads
+                    .is_some_and(|d| d.contract.reads_notes())
+                    .then(|| self.taken_off_note(&session.conversation, &turn))
+                    .flatten();
+                ContinuationDecision::Continue {
+                    turn,
+                    continuity,
+                    note,
+                }
             }
             Err(reason) => {
                 if reason == ContinuationRefusal::Braked
@@ -1677,7 +1687,7 @@ impl Core {
         // A turn of the core's own: no original is behind it, and its answer
         // goes to the conversation's home, as a granted continuation's does.
         // The input's ids name the turn; no attempt of an original is stored.
-        let input = TurnInput {
+        let mut input = TurnInput {
             original: OriginalId::new(format!("{turn}-goal")),
             attempt: AttemptId::new(format!("{turn}-goal")),
             author: "core".into(),
@@ -1691,6 +1701,9 @@ impl Core {
                 .unwrap_or_else(|| continuation_prompt(&goal.objective)),
             attachments: Vec::new(),
         };
+        if let Some(note) = self.taken_off_note(conversation, &turn) {
+            input.text.push_str(&note);
+        }
         self.put_turn(Turn {
             id: turn.clone(),
             session: sid.clone(),
@@ -2080,6 +2093,9 @@ impl Core {
                 state,
                 text,
             } => self.report(&conv, live.as_ref(), &commission, state, &text),
+            ControllerOp::ForPerson { what, why } => {
+                self.for_person(&conv, live.as_ref(), &what, &why)
+            }
             // No human original is needed (Nicolás, 2026-12-19, #1778).
             ControllerOp::CreateTopic { name } => {
                 self.request_topic(&conv, named.map(|t| &t.id), call, name)
@@ -2615,6 +2631,42 @@ impl Core {
             .cloned()
             .collect();
         out.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        out
+    }
+
+    /// The messages of a human that the conversation's present session never
+    /// answered for certain, oldest first: their work may have been done, in
+    /// part or not at all, and nothing repeats it. Those of an earlier session
+    /// are its history.
+    #[must_use]
+    pub fn unsettled_messages(&self, conv: &ConversationId, human: &Author) -> Vec<Original> {
+        let session = self
+            .state
+            .conversations
+            .get(conv)
+            .and_then(|c| c.session.as_ref());
+        let of_session = |o: &Original| {
+            let last = o.attempts.last().and_then(|a| self.state.attempts.get(a));
+            let turn = last.and_then(|a| self.state.turns.get(&a.turn));
+            turn.is_some_and(|t| Some(&t.session) == session)
+        };
+        let mut out: Vec<Original> = self
+            .state
+            .originals
+            .values()
+            .filter(|o| &o.conversation == conv && &o.author == human)
+            .filter(|o| {
+                matches!(
+                    o.phase,
+                    Phase::Uncertain { .. }
+                        | Phase::Reconciliation { .. }
+                        | Phase::Unanswered { .. }
+                )
+            })
+            .filter(|o| of_session(o))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| (a.receipts.reception, &a.id).cmp(&(b.receipts.reception, &b.id)));
         out
     }
 

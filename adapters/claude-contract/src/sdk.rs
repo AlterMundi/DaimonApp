@@ -402,6 +402,20 @@ impl Sdk {
         }
         kit.mcp_applied(&offer);
         kit.plugins_applied(&plugins);
+        // Each row has the name it is chosen by and the model it is now.
+        let rows = init["response"]["response"]["models"].as_array();
+        let names = rows
+            .into_iter()
+            .flatten()
+            .flat_map(|row| [&row["value"], &row["resolvedModel"]])
+            .filter_map(|name| name.as_str().map(String::from));
+        let mut models: Vec<String> = Vec::new();
+        for name in names {
+            if name != "default" && !models.contains(&name) {
+                models.push(name);
+            }
+        }
+        kit.report_models(&models);
         self.proc = Some(p);
         self.workspace.clone_from(workspace);
         self.waking = None;

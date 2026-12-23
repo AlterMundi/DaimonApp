@@ -357,7 +357,7 @@ impl Core {
             self.resume.remove(id);
             return;
         }
-        if self.held(&conv.id, &sid) {
+        if self.held(&conv.id, &sid) || self.restart_due(id, &sid) {
             return;
         }
         if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
@@ -673,6 +673,11 @@ impl Core {
         }
         if cut && let Some(last) = inputs.last_mut() {
             last.text.push_str(CUT_BEFORE);
+        }
+        if let Some(last) = inputs.last_mut()
+            && let Some(note) = self.taken_off_note(conv, &turn_id)
+        {
+            last.text.push_str(&note);
         }
         self.put_turn(Turn {
             id: turn_id.clone(),

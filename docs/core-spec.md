@@ -948,7 +948,11 @@ or the adapter's configuration, never from the harness's ambient environment
 `late_text(id, turn?, text)` (1.6), `message(turn, number, text)` and
 `silent(turn)` (1.7, optional), `steer_read(attempt)` and the `unread` flag
 of a steer's answer (1.12, optional, *Words before work* above),
-`compacted(turn?)` (1.13, optional), `halted(order, runs?, background[])` (1.15). A
+`compacted(turn?)` (1.13, optional), `halted(order, runs?, background[])` (1.15). The
+`for_person(what, why)` controller call opens a commission that waits for the
+person, and an allowed continuation may carry a `note` for the end of its
+prompt (1.17); the core does not count one as told to an adapter of an older
+contract, and says it in the next turn it prepares. A
 completed `outcome` may carry `files` (1.9, *Files* above). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another

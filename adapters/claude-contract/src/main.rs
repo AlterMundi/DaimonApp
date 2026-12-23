@@ -243,6 +243,16 @@ impl Backend for Claude {
     fn takes_plugins(&self, _profile: &str) -> bool {
         true
     }
+    /// Claude Code's `--effort` levels (#1846).
+    fn check_options(&self, args: &daimon_adapter_kit::Args) -> Result<(), String> {
+        const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+        match args.option("effort") {
+            Some(e) if !EFFORTS.contains(&e) => {
+                Err(format!("effort {e} is not one of {}", EFFORTS.join(", ")))
+            }
+            _ => Ok(()),
+        }
+    }
     fn new_native_id(&mut self) -> Option<String> {
         Some(new_id())
     }
@@ -320,6 +330,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A person's effort is checked before the entry keeps it (#1846).
+    #[test]
+    fn the_efforts_claude_takes_are_checked() {
+        let with = |effort: &str| daimon_adapter_kit::Args {
+            options: vec![("effort".into(), effort.into())],
+            ..daimon_adapter_kit::Args::default()
+        };
+        let b = Claude::default();
+        for ok in ["low", "medium", "high", "xhigh", "max"] {
+            assert!(b.check_options(&with(ok)).is_ok(), "{ok}");
+        }
+        for refused in ["minimal", "extreme"] {
+            assert!(b.check_options(&with(refused)).is_err(), "{refused}");
+        }
+        assert!(
+            b.check_options(&daimon_adapter_kit::Args::default())
+                .is_ok()
+        );
+    }
 
     fn standing() -> String {
         let base = daimon_core::contract::BaseContext {

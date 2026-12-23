@@ -1513,6 +1513,81 @@ fn a_command_is_the_same_on_telegram_and_in_the_app() {
     assert!(matches!(item(&c, &e), Item::Refused(_)));
 }
 
+/// `/model`, `/effort` (also `/think`), `/rename` and `/new` change the
+/// conversation only for its paired human, whatever surface they come from,
+/// and `/pending` tells what waits for them to them alone;
+/// anyone may see the model. Each is the same command on Telegram, typed in
+/// the app and with this Topic selected there.
+#[test]
+fn only_the_paired_human_changes_model_name_or_session() {
+    type Door<'a> = &'a dyn Fn(Value, &str, &str) -> Item;
+    let c = config();
+    let web = |author: Value, name: &str, args: &str| {
+        let p = json!({"op": "command", "command": name, "args": args, "author": author,
+                       "client_id": "a1", "return": {"surface": "web", "conversation": "100:1", "message": "a1"}});
+        item(&c, &entry(EntryPoint::Web, IngressKind::Control, p))
+    };
+    let typed = |author: Value, name: &str, args: &str| {
+        let p = json!({"text": format!("{name} {args}"), "author": author, "client_id": "a2"});
+        item(&c, &entry(EntryPoint::Web, IngressKind::Human, p))
+    };
+    let telegram = |author: Value, name: &str, args: &str| {
+        let control = json!({"command": name, "args": args});
+        let mut u = recognized_update(&format!("{name} {args}"), control);
+        u["message"]["from"]["id"] = author;
+        item(&c, &entry(EntryPoint::Telegram, IngressKind::Control, u))
+    };
+    let doors: [Door; 3] = [&web, &typed, &telegram];
+    for (n, door) in doors.iter().enumerate() {
+        let is = |name: &str, args: &str| door(json!(100), name, args);
+        assert!(matches!(is("/model", "m-2"),
+            Item::Choose { what: Choose::Model, args, .. } if args == "m-2"));
+        for name in ["/effort", "/think"] {
+            assert!(matches!(
+                is(name, "high"),
+                Item::Choose {
+                    what: Choose::Effort,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(is("/rename", "Plan B"), Item::Rename { name, .. } if name == "Plan B"));
+        assert!(matches!(is("/new", "Plan B"), Item::New { name, .. } if name == "Plan B"));
+        assert!(matches!(is("/new", ""), Item::New { name, .. } if name.is_empty()));
+        assert!(matches!(is("/pending", ""), Item::Pending { .. }));
+        for args in ["done 7", "Done  #7"] {
+            assert!(
+                matches!(is("/pending", args), Item::PendingDone { item, .. } if item == "7"),
+                "door {n} {args}"
+            );
+        }
+        for args in ["done", "7", "done 7 8", "cancel 7"] {
+            assert!(
+                matches!(is("/pending", args), Item::Tell(_, t) if t.starts_with("Nothing was changed.")),
+                "door {n} {args}"
+            );
+        }
+        for (name, args) in [
+            ("/pending", ""),
+            ("/pending", "done 7"),
+            ("/model", "m-2"),
+            ("/think", "high"),
+            ("/rename", "x"),
+            ("/new", ""),
+        ] {
+            let got = door(json!(999), name, args);
+            assert!(
+                matches!(&got, Item::Tell(_, t) if t.starts_with("Only the paired human can")),
+                "door {n} {name}: {got:?}"
+            );
+        }
+        assert!(matches!(
+            door(json!(999), "/model", ""),
+            Item::Choose { .. }
+        ));
+    }
+}
+
 /// #1922 review, 4: what a person typed is echoed shortened, and a request's
 /// post counts Telegram's units, so either fits one message.
 #[test]
