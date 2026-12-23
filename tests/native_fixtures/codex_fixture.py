@@ -341,6 +341,9 @@ class AppServer:
         over = [w for w in self.left if w[0] <= now]
         self.left = [w for w in self.left if w[0] > now]
         for _, agent, d in over:
+            if agent:
+                self.emit({'method': 'turn/completed', 'params': {
+                    'threadId': agent, 'turn': {'id': f'turn-of-{agent}', 'status': 'completed', 'items': []}}})
             if d.get('wake') == 'turn' and not self.own:
                 turn = {'id': str(uuid.uuid4()), 'status': 'inProgress', 'items': []}
                 self.thread['turns'].append(turn)
