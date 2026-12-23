@@ -1,0 +1,109 @@
+{
+ "schema": "dm.opsbridge-acceptance/v1",
+ "name": "Mundo → Command → Bridge → cabina de topic → vuelta",
+ "fixture": {
+  "map_snapshot": "snapshot-nicolas-compaii.json",
+  "kit": "moia-kit.glb (Moia Trek v1 runtime, 59 parts, 1,065,816 bytes)",
+  "pair": "human:guest as Nicolás, daimon CompAII",
+  "rooms": "generated from snapshot topics; cabin under test = t398857 Holodeck"
+ },
+ "steps": [
+  {
+   "id": "world",
+   "action": "load world exterior",
+   "expect": [
+    "ship exterior visible with open hatch",
+    "resident kit loaded once (programs ≤ 12)"
+   ],
+   "measure": [
+    "time to first frame",
+    "time to navigable scene",
+    "bytes"
+   ]
+  },
+  {
+   "id": "command",
+   "action": "walk through hatch to Command",
+   "expect": [
+    "Bridge at exterior scale",
+    "Command chair and Pilot cradle present",
+    "CompAII appendages = active work in snapshot (2 WORKING edges)"
+   ],
+   "measure": [
+    "node transition settle ms",
+    "long tasks"
+   ]
+  },
+  {
+   "id": "bridge",
+   "action": "look at stations and situation table",
+   "expect": [
+    "one station per snapshot project (4)",
+    "every snapshot topic visible on the table (7)",
+    "unknown items shown as unknown with reason"
+   ],
+   "measure": [
+    "coverage = 100% of snapshot topics/projects",
+    "same snapshot → byte-identical scene"
+   ]
+  },
+  {
+   "id": "cabin",
+   "action": "enter t398857 Holodeck cabin via station door",
+   "expect": [
+    "topic room generated from snapshot",
+    "door to repo room AlterMundi/holodeck at 42eb988"
+   ],
+   "measure": [
+    "node transition settle ms"
+   ]
+  },
+  {
+   "id": "return",
+   "action": "return to Bridge, then open teleport (Q)",
+   "expect": [
+    "back at Bridge without reload",
+    "teleport opens from warmed catalog"
+   ],
+   "measure": [
+    "node transition settle ms",
+    "holodeck:teleport:open→ready ms"
+   ]
+  }
+ ],
+ "baseline": {
+  "source": "Bridge measure/BASELINE.md (holodeck 535a202 / 47e1aee, Chromium+SwiftShader, 6-room live fixture)",
+  "node_transition_settle_ms": {
+   "median": 1800,
+   "range": [
+    1212,
+    3664
+   ]
+  },
+  "teleport_open_ready_ms_before": {
+   "p50": 165,
+   "p95": 1375,
+   "max": 1549
+  },
+  "teleport_open_ready_ms_after_pr94": {
+   "p50": 28.5,
+   "p95": 61,
+   "max": 65
+  },
+  "cold_load": {
+   "navigable_ms": [
+    1086,
+    1474
+   ],
+   "bytes_kb": 9200,
+   "programs": 18
+  }
+ },
+ "acceptance": {
+  "node_transition_settle_ms_p95": "< baseline median (1800) and target ≤ 300",
+  "teleport_open_ready_ms_p95": "< 100",
+  "coverage": "100% of snapshot topics and projects",
+  "coherence": "regenerating from same snapshot+kit revisions yields identical scene description",
+  "programs_after_entry": "≤ 12, no new programs on node change"
+ }
+}

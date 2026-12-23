@@ -1,0 +1,250 @@
+{
+ "inputs": {
+  "checkpoints": "project_checkpoint_shadow revision 0 (no links yet)",
+  "graph": "daimon.coordination-graph/v1 page observed 2026-12-03T23:53:52.469573772+00:00 (next_before 625)",
+  "issues": {
+   "AlterMundi/DaimonApp": "open_issues_count 161",
+   "AlterMundi/daimon-memory-kit": "open_issues_count 6",
+   "AlterMundi/holodeck": "open_issues_count 50"
+  },
+  "topics": "gateway controller targets @ 2026-12-03T23:53:52.469573772+00:00"
+ },
+ "observed_at": "2026-12-03T23:53:52.469573772+00:00",
+ "pair": {
+  "daimon": "CompAII",
+  "human": "telegram:160773344 (Nicolás)"
+ },
+ "projects": [
+  {
+   "id": "project:holodeck",
+   "issues": {
+    "open": 50,
+    "source": "github:AlterMundi/holodeck"
+   },
+   "repositories": [
+    {
+     "commit": "42eb988d7a1981606f38030b8a2b7f74f85b6642",
+     "id": "repo:AlterMundi/holodeck",
+     "locator": "git:https://github.com/AlterMundi/holodeck.git"
+    }
+   ],
+   "surfaces": []
+  },
+  {
+   "id": "project:daimonapp",
+   "issues": {
+    "open": 161,
+    "source": "github:AlterMundi/DaimonApp"
+   },
+   "repositories": [
+    {
+     "commit": "75c7848e174e534e77f5aae8e75b8a9f29e67d48",
+     "id": "repo:AlterMundi/DaimonApp",
+     "locator": "git:https://github.com/AlterMundi/DaimonApp.git"
+    }
+   ],
+   "surfaces": []
+  },
+  {
+   "id": "project:daimon-matrix",
+   "issues": {
+    "open": null,
+    "source": "github:AlterMundi/daimon-matrix"
+   },
+   "repositories": [
+    {
+     "commit": "a2e278b7cac60d14753c04b0459129378e9dfac7",
+     "id": "repo:AlterMundi/daimon-matrix",
+     "locator": "git:https://github.com/AlterMundi/daimon-matrix.git"
+    }
+   ],
+   "surfaces": []
+  },
+  {
+   "id": "project:daimon-memory-kit",
+   "issues": {
+    "open": 6,
+    "source": "github:AlterMundi/daimon-memory-kit"
+   },
+   "repositories": [
+    {
+     "commit": "4c90654ecedd682ba186a531ca953796d2f3c3cd",
+     "id": "repo:AlterMundi/daimon-memory-kit",
+     "locator": "git:https://github.com/AlterMundi/daimon-memory-kit.git"
+    }
+   ],
+   "surfaces": []
+  }
+ ],
+ "requests": [
+  {
+   "delivery": "confirmed",
+   "from": "t398857",
+   "id": "aa333ea2-a133-57dd-bfde-4e2218ecbbe4",
+   "state": "TASK_STATE_WORKING",
+   "to": "t464039"
+  },
+  {
+   "delivery": "confirmed",
+   "from": "t464039",
+   "id": "0da52686-87bb-5ca6-a400-14e926f2bf4f",
+   "state": "TASK_STATE_COMPLETED",
+   "to": "t398857"
+  },
+  {
+   "delivery": "confirmed",
+   "from": "t464039",
+   "id": "27a309e6-2abf-51c1-9835-c77d2f7b8c53",
+   "state": "TASK_STATE_COMPLETED",
+   "to": "t409000"
+  },
+  {
+   "delivery": "confirmed",
+   "from": "t464039",
+   "id": "32f80238-e423-5ced-a8b9-d3b696a58e17",
+   "state": "TASK_STATE_COMPLETED",
+   "to": "t398857"
+  },
+  {
+   "delivery": "uncertain",
+   "from": "t464039",
+   "id": "7af6bcfd-52a2-59de-90ef-5ea6a45fbd81",
+   "state": "TASK_STATE_FAILED",
+   "to": "t454017"
+  },
+  {
+   "delivery": "confirmed",
+   "from": "t464039",
+   "id": "d0b24420-1e03-53bd-bd4f-7f43302ac4a4",
+   "state": "TASK_STATE_WORKING",
+   "to": "t444167"
+  },
+  {
+   "delivery": "known_unsent",
+   "from": "t398857",
+   "id": "dd172b75-84d3-53ad-9516-748a3a1db39b",
+   "state": "TASK_STATE_SUBMITTED",
+   "to": "t464039"
+  }
+ ],
+ "schema": "dm.opsbridge-map/v1",
+ "topics": [
+  {
+   "harness": "claude",
+   "human_action": null,
+   "lifecycle": {
+    "at": "2026-12-03T23:53:52.469573772+00:00",
+    "source": "coordination_graph",
+    "state": "active"
+   },
+   "project_link_source": "inferred (no checkpoint)",
+   "projects": [
+    "project:daimonapp",
+    "project:holodeck"
+   ],
+   "selector": "t464039",
+   "title": "Bridge"
+  },
+  {
+   "harness": "codex",
+   "human_action": null,
+   "lifecycle": {
+    "at": "2026-12-03T23:53:52.469573772+00:00",
+    "source": "coordination_graph",
+    "state": "active"
+   },
+   "project_link_source": "inferred (no checkpoint)",
+   "projects": [
+    "project:holodeck"
+   ],
+   "selector": "t398857",
+   "title": "Holodeck"
+  },
+  {
+   "harness": "codex",
+   "human_action": null,
+   "lifecycle": {
+    "at": "2026-12-03T23:53:52.469573772+00:00",
+    "source": "coordination_graph",
+    "state": "active"
+   },
+   "project_link_source": null,
+   "projects": [],
+   "selector": "t409000",
+   "title": "Diseño"
+  },
+  {
+   "harness": "claude",
+   "human_action": null,
+   "lifecycle": {
+    "at": "2026-12-03T23:53:52.469573772+00:00",
+    "source": "coordination_graph",
+    "state": "active"
+   },
+   "project_link_source": "inferred (no checkpoint)",
+   "projects": [
+    "project:daimon-matrix"
+   ],
+   "selector": "t444167",
+   "title": "Refactor"
+  },
+  {
+   "harness": "muse",
+   "human_action": null,
+   "lifecycle": {
+    "at": "2026-12-03T23:53:52.469573772+00:00",
+    "reason": "quota del proveedor (resets 1796601600)",
+    "source": "coordination_graph",
+    "state": "blocked"
+   },
+   "project_link_source": null,
+   "projects": [],
+   "selector": "t454017",
+   "title": "Muse Code"
+  },
+  {
+   "harness": "antigravity",
+   "human_action": null,
+   "lifecycle": {
+    "at": "2026-12-03T23:53:52.469573772+00:00",
+    "source": "none",
+    "state": "unknown"
+   },
+   "project_link_source": null,
+   "projects": [],
+   "selector": "t454085",
+   "title": "Antigravity"
+  },
+  {
+   "harness": "claude",
+   "human_action": null,
+   "lifecycle": {
+    "at": "2026-12-03T23:53:52.469573772+00:00",
+    "source": "none",
+    "state": "unknown"
+   },
+   "project_link_source": null,
+   "projects": [],
+   "selector": "t340675",
+   "title": "dmn.homes"
+  }
+ ],
+ "unknown": [
+  {
+   "reason": "project_checkpoint_shadow has no accepted links for Bridge workspace 01a23933-cdbb-7341-a28c-7897bdf7ed04 (revision 0); topic→project links above are inferred and marked",
+   "what": "project links"
+  },
+  {
+   "reason": "no published A2UI surface catalogue readable from Bridge; Holodeck owns the bridge/project surfaces",
+   "what": "A2UI surfaces"
+  },
+  {
+   "reason": "no session-state read; only graph edges",
+   "what": "lifecycle for t454085, t340675"
+  },
+  {
+   "reason": "not read in this snapshot",
+   "what": "open issues for daimon-matrix"
+  }
+ ]
+}
