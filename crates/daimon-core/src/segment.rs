@@ -37,6 +37,17 @@ fn attached(c: char) -> bool {
     )
 }
 
+/// `text`, or its beginning and `mark` when it takes more than `limit`
+/// UTF-16 code units (the mark apart), cut where a part would end.
+#[must_use]
+pub fn shortened(text: &str, limit: usize, mark: &str) -> String {
+    if text.encode_utf16().count() <= limit {
+        return text.to_owned();
+    }
+    let first = segments(text, limit).into_iter().next().unwrap_or_default();
+    format!("{}{mark}", first.trim_end())
+}
+
 /// Splits `text` into ordered parts of at most `limit` UTF-16 code units
 /// each, whose concatenation is `text` exactly. A part ends after a blank
 /// line, a line break or a space in its second half when there is one, and

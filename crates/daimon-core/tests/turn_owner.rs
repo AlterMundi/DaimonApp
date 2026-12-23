@@ -208,11 +208,7 @@ fn a_session_that_never_opens_again_can_be_left_after_a_stop() {
         let told: Vec<_> = told.collect();
         let of = |what: &str| told.iter().filter(|t| t.contains(what)).count();
         let cut = 1 + usize::from(steer.is_some_and(|id| s.outcome_of(&id) == "uncertain"));
-        assert_eq!(
-            (of("cannot confirm"), of("Stopped. Nothing")),
-            (cut, 1),
-            "{told:?}"
-        );
+        assert_eq!((of("cannot confirm"), of("Stopped")), (cut, 1), "{told:?}");
     }
 }
 

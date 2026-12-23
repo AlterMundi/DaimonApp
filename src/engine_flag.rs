@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use daimon_engine_flag::{
-    Admission, ConversationKey, EffectAdmission, Engine, EventKind, FlagStore, GatewayDelivery,
-    JournalEntry, Obligation, ObligationEvent,
+    Admission, ClosedCommand, CommandAdmission, ConversationKey, EffectAdmission, Engine,
+    EventKind, FlagStore, GatewayDelivery, JournalEntry, Obligation, ObligationEvent,
 };
 pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
@@ -365,6 +365,39 @@ impl EngineFlag {
                 Route::Journaled
             }
         })
+    }
+
+    /// Queues a command of the app for the conversation's entry, when that
+    /// entry takes commands. `None`: no flag, this engine serves everything.
+    pub(crate) fn admit_command(
+        &self,
+        k: SessionKey,
+        dedup: &str,
+        payload: &Value,
+    ) -> Result<Option<CommandAdmission>> {
+        self.with(|s| s.admit_command(&key(k), dedup, payload, now()))
+    }
+
+    /// What was already admitted under `dedup`, in whatever conversation.
+    pub(crate) fn admitted(&self, dedup: &str) -> Result<Option<JournalEntry>> {
+        Ok(self.with(|s| s.admitted(dedup))?.flatten())
+    }
+
+    /// The commands no entry takes any more, to answer in the app.
+    pub(crate) fn closed_commands(&self) -> Result<Vec<ClosedCommand>> {
+        Ok(self.with(|s| s.closed_commands(now()))?.unwrap_or_default())
+    }
+
+    /// A closed command was answered in the app.
+    pub(crate) fn command_answered(&self, seq: u64) -> Result<()> {
+        self.with(|s| s.command_answered(seq))?;
+        Ok(())
+    }
+
+    /// Whether an item this engine reserved from the journal is being applied
+    /// (not a new one from outside).
+    pub(crate) fn applying_one() -> bool {
+        APPLYING.try_with(|_| ()).is_ok()
     }
 
     /// A human stop: in one flag transaction a handover that has not

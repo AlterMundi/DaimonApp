@@ -17,6 +17,7 @@ pub mod continuity;
 mod control;
 mod deadline;
 mod files;
+mod halt;
 mod handover;
 mod module;
 pub mod progress;
@@ -401,9 +402,46 @@ pub(crate) struct Link {
     pub background: Option<Vec<String>>,
     /// The harness's id of each of them, where it gives them.
     pub task_ids: Vec<String>,
+    /// A Stop asked its harness to end every turn (1.15).
+    pub halt: Option<Halt>,
+    /// It is ended by a Stop, for what it ran by itself.
+    pub stays_ended: bool,
     /// The prepared turn that carries a continuity block, and the compaction
     /// it repairs (1.13): given once that turn is committed.
     pub reseed: Option<(TurnId, Timestamp)>,
+}
+
+/// What a harness was asked by a Stop, and what it answered.
+#[derive(Debug, Clone)]
+pub(crate) struct Halt {
+    /// The Stop it was asked for: only its answers count.
+    pub order: u64,
+    pub asked: Listened,
+    /// The work of its own that still runs, as the adapter names it.
+    pub runs: Option<String>,
+    /// The last answer is that no turn runs. The next may be another.
+    pub over: bool,
+    /// The commands in the background, as last told.
+    pub background: Vec<String>,
+    /// All that was told to run in the background since it was asked.
+    pub held: Vec<String>,
+}
+
+impl Halt {
+    pub(crate) fn hold(&mut self, tasks: &[String]) {
+        let new = tasks.iter().filter(|t| !self.held.contains(t)).cloned();
+        self.held.extend(new.collect::<Vec<_>>());
+    }
+}
+
+/// Work that was found after its conversation was told that it stopped.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Found {
+    /// As the adapter named it; none where a new worker did not say what its
+    /// harness runs.
+    pub what: Option<String>,
+    /// The worker was ended for it, and what its background held.
+    pub ended: Option<Vec<String>>,
 }
 
 impl Link {
@@ -457,6 +495,15 @@ pub struct Core {
     /// Sessions whose last turn was lost: it may go on in its harness until
     /// a new worker opened (not stored: see `recover`).
     pub(crate) left: BTreeSet<SessionId>,
+    /// What was found at work after its conversation was told that it stopped,
+    /// until its person is told (not stored).
+    pub(crate) found: BTreeMap<ConversationId, Found>,
+    /// Sessions whose worker a Stop ended: the resume starts another (not
+    /// stored: a core that opens starts them all).
+    pub(crate) ended_by_stop: BTreeSet<SessionId>,
+    /// The number of the last Stop an adapter was asked for (not stored: no
+    /// worker outlives the core that asked it).
+    pub(crate) halt_order: u64,
     /// Writer evidence taken by [`Core::end_writer`] for a handover in
     /// progress (not stored: a restart takes it again).
     pub(crate) handover_evidence: BTreeMap<ConversationId, handover::WriterYield>,
@@ -491,6 +538,9 @@ pub struct Core {
     depth: u32,
     /// Meta values written with the operation's commit.
     meta_writes: Vec<(String, String)>,
+    /// Marks not kept yet, by name: every commit takes them along
+    /// ([`Core::owe_mark`]).
+    pub(crate) owed_marks: BTreeMap<String, String>,
     /// Files kept (or dropped, `None`) with it, by digest.
     pub(crate) file_writes: BTreeMap<String, Option<Vec<u8>>>,
     /// The directories files are read from, held (not stored).
@@ -651,6 +701,9 @@ impl Core {
             links: BTreeMap::new(),
             failures: BTreeMap::new(),
             left: BTreeSet::new(),
+            found: BTreeMap::new(),
+            ended_by_stop: BTreeSet::new(),
+            halt_order: 0,
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
             hook_window: BTreeMap::new(),
@@ -665,6 +718,7 @@ impl Core {
             ticks: 0,
             depth: 0,
             meta_writes: Vec::new(),
+            owed_marks: BTreeMap::new(),
             file_writes: BTreeMap::new(),
             output_root,
             workspaces: BTreeMap::new(),
@@ -748,6 +802,8 @@ impl Core {
         let links = self.links.clone();
         let failures = self.failures.clone();
         let left = self.left.clone();
+        let found = self.found.clone();
+        let ended_by_stop = self.ended_by_stop.clone();
         let evidence = self.handover_evidence.clone();
         let requested = self.yield_requested.clone();
         let resume = self.resume.clone();
@@ -780,6 +836,8 @@ impl Core {
             self.links = links;
             self.failures = failures;
             self.left = left;
+            self.found = found;
+            self.ended_by_stop = ended_by_stop;
             self.handover_evidence = evidence;
             self.yield_requested = requested;
             self.resume = resume;
@@ -850,8 +908,20 @@ impl Core {
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.clone())),
         );
-        self.store
-            .commit(&docs, &self.file_writes, &meta, &self.events)?;
+        // One this operation writes itself is not taken along.
+        let owed: Vec<_> = self
+            .owed_marks
+            .iter()
+            .map(|(name, value)| (control::mark_keys(name), value.as_str()))
+            .filter(|(keys, _)| !self.meta_writes.iter().any(|(k, _)| k == &keys[0]))
+            .collect();
+        let every = owed.len() == self.owed_marks.len();
+        let kept = self
+            .store
+            .commit(&docs, &self.file_writes, &meta, &self.events, &owed)?;
+        if kept && every {
+            self.owed_marks.clear();
+        }
         self.meta_writes.clear();
         self.file_writes.clear();
         self.dirty.clear();

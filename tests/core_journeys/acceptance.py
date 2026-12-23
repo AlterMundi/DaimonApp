@@ -4,6 +4,7 @@ catalog.md, "The gate of a move"). Every use found, every setting on, and each
 row not shown let go by a word of its own. A real one is made by
 scripts/topic_acceptance.py."""
 import atexit
+import hashlib
 import json
 import os
 import subprocess
@@ -22,6 +23,12 @@ def wanted(flag):
     return _wanted[flag]
 
 
+def word(key, row):
+    """A message of the person for this row of this conversation: each move
+    has its own, and the same one when it is made again."""
+    return f'telegram:{1 + int(hashlib.sha256(f"{key} {row}".encode()).hexdigest()[:12], 16)}'
+
+
 def report(flag, key, **change):
     w = wanted(flag)
     surfaces = {f'surface:{s}' for r in w['rows'] for s in r['surfaces']}
@@ -31,7 +38,7 @@ def report(flag, key, **change):
             'catalogue_sha256': w['catalogue_sha256'], 'made_at': int(time.time() * 1000),
             'evidence': dict.fromkeys(surfaces | used, 1),
             'settings': {s: True for r in w['rows'] for s in r['settings']},
-            'words': {r: f'telegram:{n}' for n, r in enumerate(missing, 1)}, **change}
+            'words': {r: word(key, r) for r in missing}, **change}
 
 
 def gated(argv):

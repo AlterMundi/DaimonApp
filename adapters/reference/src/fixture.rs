@@ -350,6 +350,8 @@ pub struct Fixture {
     record_path: Option<PathBuf>,
     lock: Option<File>,
     current: Option<Current>,
+    /// A person's Stop waits for the answer that no turn runs (1.15).
+    halted: Option<u64>,
     timers: Vec<(Instant, Timer)>,
     goal: GoalView,
     /// What the goal's next continuation consults (`goal_consult`, #1778).
@@ -372,6 +374,7 @@ impl Fixture {
             record_path: None,
             lock: None,
             current: None,
+            halted: None,
             timers: Vec::new(),
             goal_consult: None,
             goal: GoalView {
@@ -435,6 +438,15 @@ impl Fixture {
             },
         });
         loop {
+            if self.current.is_none()
+                && let Some(order) = self.halted.take()
+            {
+                Self::emit(&AdapterEvent::Halted {
+                    order,
+                    runs: None,
+                    background: Vec::new(),
+                });
+            }
             let now = Instant::now();
             let wait = self
                 .timers
@@ -508,6 +520,7 @@ impl Fixture {
                 }
             }
             Request::InterruptAtRest { .. } => {}
+            Request::Halt { order, on } => self.halted = on.then_some(order),
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
                 self.goal = goal;

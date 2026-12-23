@@ -139,18 +139,18 @@ fn a_word_lets_go_of_its_row_only_and_never_in_bulk() {
 fn the_catalog_grants_no_move_and_its_messages_none_either() {
     for (what, message) in [("set", 123), ("set, move", 123), ("missing, move", 9)] {
         let c = row(
-            "h-claude-sdk",
+            "a-row",
             &format!(
                 "half | telegram: `a::b` | missing | always | — | 2026-12-22 telegram:{message} {what}"
             ),
         );
-        assert!(refusal(judge(&c, |_| {})).contains("- h-claude-sdk "));
+        assert!(refusal(judge(&c, |_| {})).contains("- a-row "));
         let word = |n: u64| {
             judge(&c, |r| {
-                r["words"] = json!({"h-claude-sdk": format!("telegram:{n}")});
+                r["words"] = json!({"a-row": format!("telegram:{n}")});
             })
         };
-        assert!(refusal(word(message)).contains("already decides h-claude-sdk"));
+        assert!(refusal(word(message)).contains("already decides a-row"));
         assert!(word(message + 1).is_ok());
     }
 }

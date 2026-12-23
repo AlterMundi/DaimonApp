@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -625,13 +626,30 @@ def carry_unconfirmed_collectors(binary, live, native):
 
 # ------------------------------------------------------------------ rollout fence
 
-def rollout_control(binary, settings, verb, rollout_id, seconds=None):
+CONTROL_ATTEMPTS = 5
+# As CANARY_CONTROL_BUSY in daimon_deploy.py: capacity, not a verdict.
+CONTROL_BUSY = re.compile(r'Broken pipe|Connection reset|early eof|unexpected ?end of file|UnexpectedEof|control busy',
+                          re.IGNORECASE)
+
+
+def rollout_control(binary, settings, verb, rollout_id, seconds=None, sleep=time.sleep):
+    """One operation on the rollout fence, asked again while the socket is busy.
+
+    Every operation names its own fence, so asking twice is the same operation."""
     command = [str(binary), '--control', str(settings), 'rollout', verb, str(rollout_id)]
     if seconds is not None:
         command.append(str(int(seconds)))
-    result = subprocess.run(command, capture_output=True, text=True, timeout=8)
-    if result.returncode:
-        raise RuntimeError(f'Gateway rollout {verb} control failed: {result.stderr.strip()[-200:]}')
+    for attempt in range(CONTROL_ATTEMPTS):
+        result = subprocess.run(command, capture_output=True, text=True, timeout=8)
+        if not result.returncode:
+            break
+        said = f'{result.stderr.strip()[-200:]} {result.stdout.strip()[-200:]}'.strip()
+        if attempt and verb == 'cancel' and 'changed or expired' in said:
+            # The attempt whose answer was lost had cancelled it, or it expired.
+            return {'rollout': str(rollout_id), 'armed': False}
+        if attempt + 1 == CONTROL_ATTEMPTS or not CONTROL_BUSY.search(said):
+            raise RuntimeError(f'Gateway rollout {verb} control failed: {said}')
+        sleep(1.0)
     reply = json.loads(result.stdout)
     accepted = reply.get('result')
     if reply.get('ok') is not True or not isinstance(accepted, dict) or accepted.get('rollout') != str(rollout_id):

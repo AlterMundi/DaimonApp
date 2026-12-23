@@ -560,7 +560,13 @@ impl Kit {
     /// The harness could not start again: what it ran with before is not what
     /// runs now. Only what an adapter wrote is removed.
     pub(crate) fn withdraw_reports(&self) {
-        for name in [REPORT, crate::plugins::REPORT, "skills.json"] {
+        for name in [
+            REPORT,
+            crate::plugins::REPORT,
+            "skills.json",
+            "model.json",
+            "seat.json",
+        ] {
             let path = self.args.state_dir.join(name);
             if is_report(&path) {
                 let _ = std::fs::remove_file(path);

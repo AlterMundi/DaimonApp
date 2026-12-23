@@ -187,7 +187,7 @@ impl World {
 
     /// Does the step, where it can happen now.
     fn step(&mut self, step: Step) -> bool {
-        let before = self.asked.then(|| self.notices("Stopped. Nothing"));
+        let before = self.asked.then(|| self.notices("Stopped"));
         if !self.does(step) {
             return false;
         }
@@ -197,7 +197,7 @@ impl World {
         let committed = self.run.as_ref().is_some_and(|r| r.committed);
         let ending = self.up && !self.s.ended.is_empty();
         let runs = committed || self.loose || ending || !self.steers.is_empty();
-        if runs && self.notices("Stopped. Nothing") > before.unwrap_or(0) {
+        if runs && self.notices("Stopped") > before.unwrap_or(0) {
             self.wrong
                 .get_or_insert("said to be stopped while it may run".into());
         }
@@ -222,7 +222,7 @@ impl World {
                 let t = self.s.t();
                 let resumed = self.s.core.resume(t, &c("c1"));
                 // Exactly when it was said to have stopped.
-                let said = self.notices("Stopped. Nothing") == 1;
+                let said = self.notices("Stopped") == 1;
                 if said != resumed.is_ok() {
                     let wrong = format!("resumed: {resumed:?}, told to have stopped: {said}");
                     self.wrong.get_or_insert(wrong);
@@ -511,7 +511,7 @@ impl World {
     fn check(&mut self) -> Result<(), String> {
         self.settle();
         if self.stopped {
-            if self.notices("Stopped. Nothing") != 1 {
+            if self.notices("Stopped") != 1 {
                 return Err("the stop was never confirmed".into());
             }
             self.step(Step::Resume);

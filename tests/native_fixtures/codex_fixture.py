@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, aside, compose, controller, first_work, parse, soak_mark, strip, working
+from directives import Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, working
 
 
 HOOK_KEY, HOOK_HASH = '/<session-flags>/config.toml:pre_tool_use:0:0', 'sha256:fixture'
@@ -72,6 +72,8 @@ class AppServer:
                 self.hook = json.loads(a.split('command=', 1)[1].rsplit(',timeout', 1)[0])
         self.trusted = False
         self.steps = 0
+        self.left = []  # what turns left running: until when, whether a subagent, how
+        self.own = None  # the turn that one of those opened: until when, itself, how
         # Its home also holds an API key, billed per use: only the ChatGPT
         # login and the built-in provider keep a thread off it (#1633).
         self.chatgpt_only = 'forced_login_method="chatgpt"' in argv
@@ -191,7 +193,8 @@ class AppServer:
     # ---- the session --------------------------------------------------
     def run(self):
         while True:
-            msg = self.get(1.0)
+            msg = self.get(0.05 if (self.left or self.own) and not self.deferred else 1.0)
+            self.own_turn()
             if msg is None:
                 continue
             if msg == 'EOF':
@@ -279,15 +282,77 @@ class AppServer:
                 else:
                     self.ok(msg, {'turn': {'id': tid, 'status': 'inProgress', 'items': []}})
                 self.turn(tid, text, late=late)
-            elif self.goal_control(msg):
+            elif self.goal_control(msg) or self.asked_what_runs(msg, method, p):
                 pass
             elif method == 'turn/interrupt':
-                # A turn that already ended (or an automatic one being stopped).
+                # A turn that already ended (or an automatic one being stopped),
+                # or a subagent's, by its own thread and turn.
                 self.ok(msg, {})
+                agent = p.get('threadId')
+                if self.own and p.get('turnId') == self.own[1]['id'] and not self.own[2].get('deaf'):
+                    turn, self.own = self.own[1], None
+                    self.finish(turn, 'interrupted')
+                if p.get('turnId') == f'turn-of-{agent}' and any(w[1] == agent and not w[2].get('deaf') for w in self.left):
+                    self.left = [w for w in self.left if w[1] != agent]
+                    (self.state / 'agent-interrupted').write_text(agent)
+                    self.emit({'method': 'turn/completed', 'params': {
+                        'threadId': agent, 'turn': {'id': p['turnId'], 'status': 'interrupted', 'items': []}}})
             elif method == 'turn/steer':
                 self.fail(msg, 'no active turn')
             else:
                 self.fail(msg, f'unknown method {method}')
+
+    def asked_what_runs(self, msg, method, p):
+        """As codex-cli 0.177.4 answers: a command that a turn left running
+        shows in its thread's background terminals and not in its status; a
+        subagent is a loaded thread of its own. A Codex without these methods:
+        the file `no-lists` in the state directory."""
+        if (self.state / 'no-lists').exists():
+            return False
+        agents = [w[1] for w in self.left if w[1]]
+        if method == 'thread/loaded/list':
+            self.ok(msg, {'data': [self.thread['id'], *agents], 'nextCursor': None})
+        elif method == 'thread/read':
+            works = p['threadId'] in agents or self.own and p['threadId'] == self.thread['id']
+            kind = {'type': 'active', 'activeFlags': []} if works else {'type': 'idle'}
+            self.ok(msg, {'thread': {'id': p['threadId'], 'status': kind}})
+        elif method == 'thread/backgroundTerminals/list':
+            between = self.state / 'starts-between'  # a subagent's turn, after its thread was read
+            if between.exists():
+                between.unlink()
+                self.agent({}, 60)
+            mine = [w for w in self.left if not w[1] and p['threadId'] == self.thread['id']]
+            self.ok(msg, {'data': [{'itemId': 'i', 'processId': '1', 'command': 'sleep 600'} for _ in mine], 'nextCursor': None})
+        else:
+            return False
+        return True
+
+    def agent(self, d, seconds):
+        """A subagent begins to work, on a thread of its own."""
+        agent = f'agent-{uuid.uuid4()}'
+        self.left.append((time.monotonic() + seconds, agent, d))
+        self.emit({'method': 'turn/started', 'params': {
+            'threadId': agent, 'turn': {'id': f'turn-of-{agent}', 'status': 'inProgress', 'items': []}}})
+
+    def own_turn(self):
+        """What was left running ends; with `wake=turn` it opens a turn that
+        nobody submitted, which says its report after `wake_slow`."""
+        now = time.monotonic()
+        over = [w for w in self.left if w[0] <= now]
+        self.left = [w for w in self.left if w[0] > now]
+        for _, agent, d in over:
+            if d.get('wake') == 'turn' and not self.own:
+                turn = {'id': str(uuid.uuid4()), 'status': 'inProgress', 'items': []}
+                self.thread['turns'].append(turn)
+                self.own = (now + float(d.get('wake_slow') or 0) / 1000.0, turn, d)
+                mark(self.state, 'began')
+                self.note('thread/status/changed', {'status': {'type': 'active', 'activeFlags': []}})
+                self.note('turn/started', {'turn': {'id': turn['id'], 'status': 'inProgress', 'items': []}})
+        if self.own and self.own[0] <= now:
+            (_, turn, d), self.own = self.own, None
+            mark(self.state, 'said')
+            self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': d.get('wake_text') or 'Background report', 'phase': 'final_answer'})
+            self.finish(turn, 'completed')
 
     def goal_control(self, msg):
         """thread/goal/set and thread/goal/clear, answered at once (also
@@ -414,6 +479,9 @@ class AppServer:
 
         def start(tools, step):
             tools = [f'{t}-{uuid.uuid4()}' for t in tools]
+            # The hook has its own way to the adapter. A real model thinks for
+            # longer than what Codex said before the call takes to get there.
+            time.sleep(0.2)
             ran = [t for t in tools if allowed(t)]
             for t in ran:
                 self.note('item/started', {'turnId': turn['id'], 'item': {'type': 'commandExecution', 'id': t}})
@@ -522,7 +590,8 @@ class AppServer:
         ends = time.monotonic() + 2 if d.get('steer_silent') or d.get('steer_drop') else float('inf')
         # The runner's own turn lasts long enough for a client's interrupt to
         # land on a loaded machine; one never interrupted still completes.
-        delay = float(d.get('slow') or (2000 if automatic else 40)) / 1000.0
+        step = self.thread.get('tool_steps') if text.startswith('Continue working on the goal: ') else 0
+        delay = float(d.get('slow') or (2000 if automatic else max(40, float(step or 0)))) / 1000.0
         start = time.monotonic()
         soak_mark(self.state, d, 'first_text')
         if not d.get('reply_empty'):
@@ -532,6 +601,12 @@ class AppServer:
         if d.get('aside'):
             self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': aside(d), 'phase': 'commentary'})
         self.first_work(turn, d, text)
+        if d.get('background'):
+            seconds = float(d['background']) / 1000.0
+            if d.get('task_type') == 'local_agent':
+                self.agent(d, seconds)
+            else:
+                self.left.append((time.monotonic() + seconds, None, d))
         if d.get('subagent'):
             self.subagent(turn)
         command = {'type': 'commandExecution', 'id': 'long', 'command': 'sleep', 'status': 'inProgress'}
@@ -597,7 +672,7 @@ class AppServer:
         if d.get('repeat_continuations'):
             self.thread['repeat'] = True
         if d.get('tool_steps'):
-            self.thread['tool_steps'] = True
+            self.thread['tool_steps'] = d['tool_steps']
         if d.get('finish_after'):
             self.thread['finish_after'] = int(d['finish_after'])
         if text.startswith('Continue working on the goal: '):

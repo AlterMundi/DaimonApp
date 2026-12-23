@@ -483,6 +483,9 @@ impl Core {
         if let Some(link) = self.links.get_mut(sid) {
             link.background = Some(tasks.clone());
             link.task_ids = ids.to_vec();
+            if let Some(halt) = link.halt.as_mut() {
+                halt.hold(&tasks);
+            }
         }
         let Some(conversation) = self.state.sessions.get(sid).map(|s| s.conversation.clone())
         else {

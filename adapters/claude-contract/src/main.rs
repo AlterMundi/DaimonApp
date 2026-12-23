@@ -29,7 +29,7 @@ mod transcript;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use daimon_adapter_kit::{Args, Backend, Kit, Offer, OpenReq, Picture, Server, Transport};
+use daimon_adapter_kit::{Args, Backend, Kit, Offer, OpenReq, Picture, Runs, Server, Transport};
 use daimon_core::contract::{BackgroundSupport, Capabilities, InterruptSupport, NativeGoal};
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::RefusalReason;
@@ -49,6 +49,7 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         acceptance_receipt: true,
         work_receipt: true,
         controller_tools: true,
+        halt: true,
         attachments: vec!["image/*".into(), "audio/*".into()],
         // Claude lists its tasks, says how each ended and reopens its own
         // session then.
@@ -300,6 +301,9 @@ impl Backend for Claude {
     }
     fn transcript(&self, _kit: &Kit) -> Option<String> {
         self.0.transcript()
+    }
+    fn runs(&mut self, _kit: &mut Kit) -> Runs {
+        self.0.runs()
     }
     fn shutdown(&mut self, _kit: &mut Kit) {
         self.0.shutdown();

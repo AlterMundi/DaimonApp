@@ -434,6 +434,41 @@
           "type": "object"
         },
         {
+          "description": "Answer to [`Request::Halt`] (1.15), again each time it changes until\nthe halt is over: with `runs`, a turn that the core did not give, or a\nsubagent, is at work and was asked to stop. Without it, every kind of\nwork is known to be over: evidence of the harness now, never an\nassumption, and only for now. An adapter that cannot tell says so in\n`runs`.",
+          "properties": {
+            "background": {
+              "default": [],
+              "description": "Work without a model that goes on in the background (a command):\na Stop does not end it, and a turn that its end opens is told\n(`runs`) and stopped. It ends with the worker.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "event": {
+              "const": "halted",
+              "type": "string"
+            },
+            "order": {
+              "description": "The Stop it answers: one of an earlier Stop says nothing of the\none that holds now.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "runs": {
+              "description": "What still runs, in words for a person.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "event",
+            "order"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The goal was mirrored.",
           "properties": {
             "event": {
@@ -912,6 +947,11 @@
         },
         "external_writer": {
           "description": "Another writer can type into the native session; the adapter reports\nsuch input as an attributed original after the fact.",
+          "type": "boolean"
+        },
+        "halt": {
+          "default": false,
+          "description": "The adapter knows everything its harness runs, also a turn that nobody\ngave it (work in the background woke it, a subagent goes on), stops it\nand says when no turn runs (1.15, [`Request::Halt`]). Without it a\nStop answers only for the turns the core gave, and says so.",
           "type": "boolean"
         },
         "identity_readback": {
@@ -2209,6 +2249,31 @@
           "required": [
             "op",
             "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contract 1.15, where `halt` is declared: a person stopped the\nconversation. Stop whatever turn the harness runs, whoever opened it,\nand let none that it opens by itself go on, until `on` is false.\nAnswered by [`AdapterEvent::Halted`].",
+          "properties": {
+            "on": {
+              "description": "False: the person resumed it.",
+              "type": "boolean"
+            },
+            "op": {
+              "const": "halt",
+              "type": "string"
+            },
+            "order": {
+              "description": "The Stop this is of. Each Stop has another number for as long as\nthe worker lives, and the same one lets go of it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "op",
+            "order",
+            "on"
           ],
           "type": "object"
         },

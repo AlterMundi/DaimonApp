@@ -907,6 +907,8 @@ pub(super) fn recover_on(
                                        WHERE r.session_id=t.session_id AND r.generation=g.generation),0)
                                      AND (t.native_thread_id IS NOT NULL OR t.resident_attempt IS NOT NULL
                                           OR t.status='running')
+                                     AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||t.id
+                                       AND value=json_quote(t.resident_attempt))
                                  )",
                                 [instruction.target_session],
                                 |row| row.get(0),

@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 14,
+    minor: 15,
 };
 
 impl ContractVersion {
@@ -103,6 +103,12 @@ pub struct Capabilities {
     /// [`DURING_TURN`].
     #[serde(default)]
     pub interrupt_at_rest: bool,
+    /// The adapter knows everything its harness runs, also a turn that nobody
+    /// gave it (work in the background woke it, a subagent goes on), stops it
+    /// and says when no turn runs (1.15, [`Request::Halt`]). Without it a
+    /// Stop answers only for the turns the core gave, and says so.
+    #[serde(default)]
+    pub halt: bool,
     /// The adapter reports the harness's own background work (tasks,
     /// subagents) and its end ([`AdapterEvent::Background`], 1.14). Absent:
     /// it does not, and the session is told so when it registers a worker.
@@ -751,6 +757,17 @@ pub enum Request {
         /// Turn.
         turn: TurnId,
     },
+    /// Contract 1.15, where `halt` is declared: a person stopped the
+    /// conversation. Stop whatever turn the harness runs, whoever opened it,
+    /// and let none that it opens by itself go on, until `on` is false.
+    /// Answered by [`AdapterEvent::Halted`].
+    Halt {
+        /// The Stop this is of. Each Stop has another number for as long as
+        /// the worker lives, and the same one lets go of it.
+        order: u64,
+        /// False: the person resumed it.
+        on: bool,
+    },
     /// Mirror the core goal.
     GoalSync {
         /// Goal.
@@ -920,6 +937,25 @@ pub enum AdapterEvent {
     SteerRead {
         /// Attempt.
         attempt: AttemptId,
+    },
+    /// Answer to [`Request::Halt`] (1.15), again each time it changes until
+    /// the halt is over: with `runs`, a turn that the core did not give, or a
+    /// subagent, is at work and was asked to stop. Without it, every kind of
+    /// work is known to be over: evidence of the harness now, never an
+    /// assumption, and only for now. An adapter that cannot tell says so in
+    /// `runs`.
+    Halted {
+        /// The Stop it answers: one of an earlier Stop says nothing of the
+        /// one that holds now.
+        order: u64,
+        /// What still runs, in words for a person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runs: Option<String>,
+        /// Work without a model that goes on in the background (a command):
+        /// a Stop does not end it, and a turn that its end opens is told
+        /// (`runs`) and stopped. It ends with the worker.
+        #[serde(default)]
+        background: Vec<String>,
     },
     /// The goal was mirrored.
     GoalSynced {
