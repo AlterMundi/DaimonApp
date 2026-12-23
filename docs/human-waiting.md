@@ -330,7 +330,7 @@ next stop.
 - A turn opened by a slash command, also a human's `/goal`, owes no first words.
 - Codex and the other harnesses read no marker and refuse no tool yet; Codex steers natively
   through `turn/steer`. The SDK worker keeps its Bash wait guard
-  (`wait-guard.mjs`).
+  (`wait-guard.mjs`) and ends a turn whose goal only waits (`goal-yield.mjs`).
 - A single long non-wait foreground tool (a build) runs until it returns; the
   next boundary is then refused.
 - A model that never writes the closed marked reply keeps its tools refused

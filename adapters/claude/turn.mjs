@@ -7,6 +7,7 @@ import { lstat, open, readdir, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bodyMatches } from './matrix-broker.mjs';
+import { goalYield } from './goal-yield.mjs';
 import { waitGuard } from './wait-guard.mjs';
 import { SESSION_GOAL } from '../session-goal.mjs';
 
@@ -61,14 +62,37 @@ function endRefused(event) {
     && typeof text === 'string' && text.startsWith('Stop hook feedback:');
 }
 
-// One reply out of several complete ones. The worker's declaration is read
-// only at the end of the text, so the latest one closes it.
-const DECLARATION = /\n<daimon-result>[^\n]*<\/daimon-result>$/;
-const visibleAnswer = text => text.trim().replace(DECLARATION, '').trimEnd();
-function joinedAnswers(texts) {
-  const declaration = texts.map(text => text.trim().match(DECLARATION)?.[0]).findLast(Boolean) ?? '';
-  const bodies = texts.map(visibleAnswer);
-  return [...new Set(bodies)].join('\n\n') + declaration;
+// The worker's declaration (`crates/daimon-core/src/declaration/result.rs`)
+// closes a text on its own line, or is a block of its own.
+const DECLARATION = /(?:^|\n)<daimon-result>((?:(?!<daimon-result>)[^])*)<\/daimon-result>\s*$/;
+function separated(text) {
+  const found = DECLARATION.exec(text);
+  if (!found) return { visible: text };
+  let declaration;
+  try {
+    const value = JSON.parse(found[1]);
+    const lists = ['requests', 'covered', 'completed', 'deferred'];
+    if (value.requests && value.covered && Object.entries(value).every(([key, ids]) => lists.includes(key)
+        && Array.isArray(ids) && ids.every(id => typeof id === 'string'))) declaration = found[0].trim();
+  } catch {}
+  return { visible: text.slice(0, found.index), declaration };
+}
+
+// Every text once, in order. The reader takes one declaration, at the end: the
+// latest. Past the bound the middle goes and says so, never the first or last.
+const MAX_JOINED_BYTES = 128 * 1024;
+function joinedAnswers(parts, limit = MAX_JOINED_BYTES) {
+  const texts = [...new Set(parts.map(part => part.visible.trim()).filter(Boolean))];
+  const declaration = parts.findLast(part => part.declaration)?.declaration;
+  let omitted = 0;
+  const join = () => [texts[0], ...(omitted ? [`(Se omitieron ${omitted} respuestas intermedias por tamaño.)`] : []),
+    ...texts.slice(1)].join('\n\n') + (declaration ? '\n' + declaration : '');
+  if (!texts.length) return '';
+  while (texts.length > 2 && Buffer.byteLength(join()) > limit) {
+    texts.splice(1, 1);
+    omitted++;
+  }
+  return join();
 }
 
 const MAX_ACKNOWLEDGEMENT_BYTES = 4000;
@@ -492,46 +516,62 @@ export async function runClaudeTurn({
   // not-yet-met evaluation closes an iteration; its last root reply is a
   // checkpoint the human can read before the goal ends.
   let goalReply;
+  let checkpoint;
   let goalIteration = 0;
   let remainingCheckpoints = 64;
-  // Complete answers after which a goal kept the turn open. A continuation
-  // that only repeats (no tool work, no new words from the person) is no answer.
-  const MAX_KEPT_ANSWERS = 64;
-  let answers = [];
-  let said;
-  let freshAnswer = true;
-  let forPerson = !input.nativeGoalCommand;
-  const heard = new Set();
-  function followAnswer(event) {
-    if (event.type === 'assistant' && event.parent_tool_use_id == null && !event.error && !event.aborted
-        && !event.ambient && Array.isArray(event.message?.content)) {
+  // The turn's own complete texts whose end a goal refused, in order. Claude
+  // reports none of them in its result.
+  let held = [];
+  let said = [];
+  let mine = false;
+  let yielded = false;
+  let exhausted = false;
+  function followAnswer(event, answered) {
+    if (event.parent_tool_use_id != null || event.ambient) return;
+    if (answered.length && event.type !== 'result') {
+      // Claude stamps each request's status frame with the originals it
+      // answers. What follows a stamp of another input is not this turn's.
+      mine = rootOutcome ? answered.some(id => outstanding.has(id)) : answered.includes(input.id);
+      if (!mine) said = [];
+    }
+    if (event.type === 'system' && event.subtype === 'notification' && event.key === 'stop-hook-block-cap') exhausted = true;
+    if (mine && event.type === 'assistant' && !event.error && !event.aborted
+        && event.message?.model !== '<synthetic>' && Array.isArray(event.message?.content)) {
       for (const block of event.message.content) {
-        if (block?.type === 'tool_use') {
-          said = undefined; // Words before a tool call are not the turn's end.
-          freshAnswer = true;
-        } else if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) said = block.text;
+        if (block?.type === 'tool_use') said = []; // Words before a tool call do not end a turn.
+        else if (block?.type === 'text' && typeof block.text === 'string') {
+          said.push({ id: event.message.id, raw: block.text, ...separated(block.text) });
+        }
       }
     }
     if (!endRefused(event)) return;
-    if (said && freshAnswer) {
-      // Keep the first and the newest when a long goal passes the bound.
-      if (answers.length === MAX_KEPT_ANSWERS) answers.splice(1, 1);
-      answers.push({ text: said, forPerson });
-      freshAnswer = forPerson = false;
+    const text = endedText();
+    if (text.visible.trim()) held.push(text);
+    else if (text.declaration && held.length) held.at(-1).declaration = text.declaration;
+    said = [];
+  }
+  // The blocks of one message join as in Claude's own result.
+  function endedText() {
+    let visible = '';
+    let raw = '';
+    for (const [index, block] of said.entries()) {
+      const other = index > 0 && block.id !== said[index - 1].id;
+      visible += (other ? '\n\n' : '') + block.visible;
+      raw = (other ? '' : raw) + block.raw;
     }
-    said = undefined;
+    return { visible, raw, declaration: said.findLast(block => block.declaration)?.declaration };
   }
   function nextAnswers() {
-    answers = [];
-    said = undefined;
-    freshAnswer = forPerson = true;
+    held = [];
+    said = [];
+    yielded = exhausted = false;
   }
-  // The turn ended some other way (error, limit, Stop, lost stream). Its
-  // outcome stays what it is, and the answers already complete go to the topic.
-  async function postKeptAnswers() {
-    if (!onProgress || rootOutcome || !answers.length) return;
-    let rest = visibleAnswer(joinedAnswers(answers.map(answer => answer.text)));
-    for (let iteration = 1; rest && iteration <= MAX_KEPT_ANSWERS; iteration++) {
+  // A turn that did not complete keeps its outcome. The texts it had completed
+  // go to the topic as progress.
+  async function postHeldAnswers() {
+    if (!onProgress || rootOutcome || !held.length) return;
+    let rest = joinedAnswers(held.map(({ visible }) => ({ visible })));
+    for (let iteration = 1; rest; iteration++) {
       const text = utf8Prefix(Buffer.from(rest), MAX_CHECKPOINT_BYTES);
       await onProgress({ kind: 'checkpoint', iteration, text });
       rest = rest.slice(text.length);
@@ -717,7 +757,8 @@ export async function runClaudeTurn({
         ...(profile.maxBudgetUsd === undefined ? {} : { maxBudgetUsd: profile.maxBudgetUsd }),
         settingSources: [],
         // Blocking waits are capped, and a cut wait is never repeated in the same turn.
-        ...(acknowledgement ? {} : { hooks: waitGuard() }),
+        // A goal that only waits ends the turn instead of repeating itself.
+        ...(acknowledgement ? {} : { hooks: goalYield(waitGuard(), () => { yielded = true; }) }),
         settings: {
           autoMemoryEnabled: false, autoDreamEnabled: false,
           ...(acknowledgement ? { disableAllHooks: true } : {}),
@@ -791,8 +832,17 @@ export async function runClaudeTurn({
           && event.capabilities.includes('interrupt_cancel_queued_v1');
       }
       if (!dispatched || event.session_id !== input.sessionId) continue;
-      followAnswer(event);
+      const answered = event.user_message_uuids
+        ?? (event.user_message_uuid ? [event.user_message_uuid] : []);
+      followAnswer(event, answered);
       if (onProgress && !rootOutcome) {
+        // A refused end holds the iteration's text for the reply; the
+        // checkpoint is for a stream that reports the iteration alone.
+        if (endRefused(event)) goalReply = checkpoint = undefined;
+        else if (checkpoint && ['assistant', 'result'].includes(event.type)) {
+          await onProgress(checkpoint);
+          checkpoint = undefined;
+        }
         if (event.type === 'assistant' && event.parent_tool_use_id == null && !event.error
             && !event.ambient && Array.isArray(event.message?.content)) {
           const text = event.message.content
@@ -808,7 +858,7 @@ export async function runClaudeTurn({
           if (goalReply && remainingCheckpoints) {
             remainingCheckpoints--;
             const text = utf8Prefix(Buffer.from(goalReply), MAX_CHECKPOINT_BYTES);
-            await onProgress({ kind: 'checkpoint', iteration: iterations, text });
+            checkpoint = { kind: 'checkpoint', iteration: iterations, text };
           }
           goalReply = undefined;
         }
@@ -842,15 +892,6 @@ export async function runClaudeTurn({
         else if (!event.error) {
           observedWork = true;
           if (event.parent_tool_use_id == null) throttle = undefined;
-        }
-      }
-      const answered = event.user_message_uuids
-        ?? (event.user_message_uuid ? [event.user_message_uuid] : []);
-      for (const id of answered) {
-        // The person spoke during the goal: the next words answer them.
-        if (submitted.has(id) && !heard.has(id)) {
-          heard.add(id);
-          freshAnswer = forPerson = true;
         }
       }
       const rootReply = !rootOutcome && answered.includes(input.id) && event.parent_tool_use_id == null
@@ -906,18 +947,24 @@ export async function runClaudeTurn({
           ? { phase: 'completed', sessionId: input.sessionId, ...accepted }
           : { phase: 'uncertain', sessionId: input.sessionId, reason: 'claude_acknowledgement_unqualified' });
       }
-      const ended = event.subtype === 'success' && event.is_error === false && typeof event.result === 'string';
-      // A goal that blocks the end nine times makes Claude close the turn as an
-      // empty success; one met later reports only its last words. Neither may
-      // cost the person an answer the turn had completed (#1936).
-      let reply = ended ? event.result : '';
-      if (ended && answers.length) {
-        reply = reply.trim()
-          ? joinedAnswers([...answers.filter(answer => answer.forPerson).map(answer => answer.text), reply])
-          : joinedAnswers(answers.map(answer => answer.text));
-      }
-      const successful = ended && reply.trim() && (!rootOutcome || Buffer.byteLength(reply) <= MAX_RESULT_BYTES);
-      const emptySuccess = ended && !reply.trim();
+      // Classify Claude's own end first: held texts never change it, but for the
+      // one empty success that means a goal used up its refusals (#1936).
+      const successful = event.subtype === 'success' && event.is_error === false
+        && typeof event.result === 'string' && event.result.trim()
+        && (!rootOutcome || Buffer.byteLength(event.result) <= MAX_RESULT_BYTES);
+      const emptySuccess = event.subtype === 'success' && event.is_error === false
+        && typeof event.result === 'string' && !event.result.trim();
+      const waited = emptySuccess && held.length > 0 && !throttle && !interruptPending && !interruptSignal?.aborted
+        && answered.some(id => id === input.id || outstanding.has(id))
+        && ((exhausted && event.terminal_reason === 'completed')
+          || (yielded && event.terminal_reason === 'stop_hook_prevented'));
+      const reply = () => {
+        const limit = rootOutcome ? MAX_RESULT_BYTES : undefined;
+        if (waited) return joinedAnswers(held, limit);
+        if (!held.length) return event.result;
+        const last = endedText();
+        return joinedAnswers([...held, last.raw.trim() === event.result.trim() ? last : separated(event.result)], limit);
+      };
       if (!rootOutcome && interruptPending && answered.length === 1 && answered[0] === input.id) {
         let receipt = interruptReceipt;
         const receiptWaitMs = Math.min(750, 2750 - (performance.now() - interruptStartedAt));
@@ -938,9 +985,10 @@ export async function runClaudeTurn({
             && new Set(receipt.cancelled).size === submitted.size
             && receipt.cancelled.every(id => submitted.has(id))) {
           if (successful) {
-            answers = [];
+            const text = reply();
+            held = [];
             return withTurnEvidence({ phase: 'completed', sessionId: input.sessionId,
-              ...await boundedRootReply(reply, profile.outputDirectory), cancelled: receipt.cancelled });
+              ...await boundedRootReply(text, profile.outputDirectory), cancelled: receipt.cancelled });
           }
           if (emptySuccess || (event.is_error === true && event.subtype === 'error_during_execution')) {
             return withTurnEvidence({ phase: 'interrupted', sessionId: input.sessionId, cancelled: receipt.cancelled });
@@ -954,14 +1002,14 @@ export async function runClaudeTurn({
           if (successful) continue;
           if (throttle) return withTurnEvidence(throttled(event.is_error === true, quotaResumeBound));
         }
-        if (!successful) {
+        if (!successful && !waited) {
           if (throttle) return withTurnEvidence(throttled(event.is_error === true, quotaResumeBound));
           const reason = event.subtype === 'error_max_budget_usd' && event.is_error === true
             ? 'claude_budget_exhausted' : 'claude_result_unqualified';
           return withTurnEvidence({ phase: 'uncertain', reason, sessionId: input.sessionId });
         }
         rootOutcome = { phase: 'completed', sessionId: input.sessionId,
-          ...await boundedRootReply(reply, profile.outputDirectory) };
+          ...await boundedRootReply(reply(), profile.outputDirectory) };
         nextAnswers();
         steering?.close();
         if (consumed.length) await steering.result(consumed, null);
@@ -971,11 +1019,11 @@ export async function runClaudeTurn({
           // on this same stream. Keep its receipt separate from the first.
           steerDeadline = setTimeout(() => abortController.abort(), 120_000);
         }
-      } else if (successful && consumed.length) {
-        await steering.result(consumed, reply);
+      } else {
+        if ((successful || waited) && consumed.length) await steering.result(consumed, reply());
         nextAnswers();
       }
-      if (successful) for (const id of consumed) outstanding.delete(id);
+      if (successful || waited) for (const id of consumed) outstanding.delete(id);
       if (!outstanding.size) return withTurnEvidence(rootOutcome);
     }
   } catch (error) {
@@ -986,7 +1034,10 @@ export async function runClaudeTurn({
     if (dispatched && throttle && !rootOutcome) return withTurnEvidence(throttled(false));
     // Provider errors can include secrets and private input. Outcome only.
   } finally {
-    await postKeptAnswers().catch(() => {});
+    try {
+      if (checkpoint) await onProgress(checkpoint);
+      await postHeldAnswers();
+    } catch {}
     clearTimeout(timer);
     clearTimeout(steerDeadline);
     steering?.close();
