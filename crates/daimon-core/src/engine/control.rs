@@ -1628,6 +1628,7 @@ impl Core {
             place,
             surface: None,
             speaker: None,
+            forwarded: None,
             kind: InputKind::Text,
             text: wake
                 .clone()

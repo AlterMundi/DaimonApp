@@ -2588,6 +2588,13 @@
           "description": "Author label for the prompt.",
           "type": "string"
         },
+        "forwarded": {
+          "description": "Who wrote what that person only forwarded, and when (1.15): quoted\ntext and files, not theirs. Absent: they wrote it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "kind": {
           "$ref": "#/$defs/InputKind",
           "description": "Input kind."
