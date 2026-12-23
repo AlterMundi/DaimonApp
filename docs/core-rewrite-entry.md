@@ -184,7 +184,11 @@ human gets one message, in Spanish, generated from the same inventory
 (`daimon_continuity_bridge::closing_message`), imported with the
 conversation as a notice and published by this core in the conversation's
 Telegram thread; its published receipt (`/v1/observe`, delivery
-`d-move-closing-ID`) closes the move. A person's Telegram message the
+`d-move-closing-ID`) closes the move. Over 4,096 characters it goes in parts,
+in order, the next ones under `d-move-closing-ID-p000002` and on. Each starts
+with its number ("2/3") and has its own receipt; a restart sends only the
+missing ones. The move is closed when every one of its `parts` is published,
+or settled as arrived by the operator ("Telegram writes"), not before. A person's Telegram message the
 closing act closed goes first, with its words, as old and not run; then each
 request of a person (or of an unknown author) that did not end with an
 answer: its date in Córdoba time, who by its label, one line of what it was,
@@ -204,12 +208,13 @@ nothing is redone on its own.
 `cargo run -p daimon-continuity-bridge --example census -- BUNDLE.json.gz`
 prints how many of each row an export holds, read only.
 
-No conversation with a goal moves, in any status (Nicolás, 2026-12-22: "No
-mudemos sesiones con objetivos"): the held start refuses to import a bundle
+No conversation with a goal moves; its goal is cleared first (Nicolás,
+2026-12-22: "No mudemos sesiones con objetivos"). The held start refuses to import a bundle
 whose contract does not list its goals, lists a Gateway goal, a native goal
-the adapter read with a status other than none, or a native goal that could
-not be read; whose `gateway_goals` table holds a row; or whose effective
-native session has no native read that says none. "Could not read" is its own
+the adapter read with a status other than none or cleared (Claude's transcript
+keeps the record of a goal `/goal clear` ended; a cleared goal of another
+session does not count), or a native goal that could not be read; whose `gateway_goals` table holds a row; or whose effective
+native session has no native read that says none or cleared. "Could not read" is its own
 state and refuses; it is never written as "no goal". The imported bundle is
 checked again (a kept translation too). The handover stays begun: the
 operator checks the flag first (`daimon-engine-flag STORE handover KEY`) and, if
@@ -1491,7 +1496,19 @@ What a turn starts on purpose to outlive it is for `scripts/process_lease.py`
 The POST is made only after `sending` is durable (`Some(Ok(()))`). Only a
 known-unsent write is owed again (no connection, or a 429); anything else (a
 relay 502 after Telegram accepted, a lost answer, another refusal) leaves the
-delivery uncertain, never re-posted by itself.
+delivery uncertain, never re-posted by itself. So does a cut after `sending`
+is stored and before the POST: nothing tells the two apart, and later
+deliveries go on.
+
+The way out is the operator's (`src/deliveries.rs`, with the
+`control_secret`): `daimon-entry deliveries CONFIG` lists the uncertain ones
+of the conversation (id, revision, part, kind, since, first words); after
+looking at the surface, `--resolve ID --revision REV --as arrived|send-again
+--reason TEXT` settles one. The revision names the uncertain attempt that was
+looked at, and there is no default: a delivery sent again and lost again has
+another, so the same request, late or repeated, is refused (409). Sent again, it takes the ordinary path, so it arrives after what
+followed it, and gets a receipt of its own. Anything not uncertain is
+refused. The journal's `delivery` event keeps who and why.
 
 A transient core failure leaves the item reserved; the conversation's later
 items wait (order kept).

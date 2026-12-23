@@ -387,7 +387,8 @@ fn only_an_acknowledged_reply_is_written() {
     );
     assert_eq!(
         shown(DeliveryState::Uncertain {
-            since: Timestamp(11)
+            since: Timestamp(11),
+            revision: 1
         }),
         0,
         "uncertain"
