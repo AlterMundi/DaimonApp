@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import urllib.request
+from http.client import HTTPException
 
 ENTRY = 'bin/daimon-entry'
 PROPERTIES = ('Id', 'ActiveState', 'SubState', 'MainPID', 'KillMode', 'Restart', 'RestartUSec', 'RestartSteps', 'RestartMaxDelayUSec',
@@ -80,7 +81,7 @@ class Topic:
         try:
             said = self.ask('/v1/release')
             return (said, None) if said['release'] else (None, 'its entry names no release')
-        except (OSError, ValueError, KeyError, TypeError) as e:
+        except (OSError, HTTPException, ValueError, KeyError, TypeError) as e:
             return None, f'its entry does not say which release it runs ({e})'
 
     def outside(self, back):
@@ -293,7 +294,7 @@ def harness(topic):
     try:
         found = topic.ask('/v1/observe')['conversations']
         return ', '.join(sorted({c['harness'] for c in found if c.get('harness')})) or None
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, HTTPException, ValueError, KeyError, TypeError):
         return None
 
 

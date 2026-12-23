@@ -34,9 +34,11 @@ import hashlib
 import json
 import os
 import pathlib
+import socket
 import subprocess
 import signal
 import tempfile
+import threading
 import time
 
 from topics_follow import Topic, run, wait
@@ -416,6 +418,20 @@ def there():
             os.kill(pid, signal.SIGCONT)
         assert 'alpha: one  its entry does not say which release it runs' in said and 'beta-two: one (codex)\n' in said, said
         wait('the entry', lambda: 'alpha: one (reference)' in h.topics('status'))
+        # One that dies as it answers says nothing, and hides no other topic.
+        with socket.create_server(('127.0.0.1', 0)) as half:
+            def answers():
+                with contextlib.suppress(OSError):
+                    while True:
+                        with half.accept()[0] as c:
+                            c.recv(4096)
+                            c.sendall(b'HTTP/1.1 ')
+            threading.Thread(target=answers, daemon=True).start()
+            ready = json.loads((a.root / 'ready.json').read_text())
+            (a.root / 'ready.json').write_text(json.dumps(dict(ready, status='127.0.0.1:%d' % half.getsockname()[1])))
+            said = h.topics('status', code=3)
+            (a.root / 'ready.json').write_text(json.dumps(ready))
+        assert 'alpha: one  its entry does not say which release it runs' in said and 'beta-two: one (codex)\n' in said, said
 
 
 if __name__ == '__main__':
