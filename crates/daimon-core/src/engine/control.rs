@@ -20,8 +20,8 @@ use crate::model::{
     Author, BindingState, ConsultScope, Consultation, ConsultationState, Conversation, Delivery,
     DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold, HoldScope, InputKind,
     InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, Receipts,
-    ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface, Turn,
-    TurnKind, TurnResult, TurnState, WakeClass,
+    RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend, StopRecord, Surface,
+    Turn, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -222,19 +222,7 @@ impl Core {
             // load) waits for that harness's reset no more: it is offered to
             // the new session now, in order (no handover hold is in place:
             // `check_switch`).
-            let retained: Vec<OriginalId> = core
-                .state
-                .originals
-                .values()
-                .filter(|o| {
-                    &o.conversation == conversation
-                        && matches!(o.phase, Phase::RetainedUnsent { .. })
-                })
-                .map(|o| o.id.clone())
-                .collect();
-            for id in retained {
-                core.force_phase(&id, Phase::Queued);
-            }
+            core.offer_retained(conversation, |_| true);
             for id in &send_again {
                 core.force_phase(id, Phase::Queued);
             }
@@ -423,6 +411,24 @@ impl Core {
         })
     }
 
+    /// Offers now, in order, what was refused before work for such a reason
+    /// and waits for its time (no handover hold is in place: every session
+    /// change checks that).
+    fn offer_retained(
+        &mut self,
+        conversation: &ConversationId,
+        reasons: impl Fn(RefusalReason) -> bool,
+    ) {
+        let retained = self.state.originals.values().filter(|o| {
+            &o.conversation == conversation
+                && matches!(o.phase, Phase::RetainedUnsent { reason, .. } if reasons(reason))
+        });
+        let retained: Vec<OriginalId> = retained.map(|o| o.id.clone()).collect();
+        for id in retained {
+            self.force_phase(&id, Phase::Queued);
+        }
+    }
+
     /// The renewal itself, inside an operation: told at the conversation's
     /// home, or once at `reply` (where the human asked for it).
     fn renew_told(
@@ -441,6 +447,9 @@ impl Core {
             .clone()
             .ok_or_else(|| CoreError::NoHarness(conversation.clone()))?;
         let sid = self.open_session(conv, harness, seed);
+        // What the previous session refused is offered to the new one now. A
+        // quota is the harness's, and this is the same one: it waits on.
+        self.offer_retained(conversation, |r| r != RefusalReason::Quota);
         let text = format!(
             "Session renewed: this conversation continues in a new native session on the same harness; the previous one is archived read-only. Reason: {reason}"
         );

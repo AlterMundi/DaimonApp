@@ -18,6 +18,7 @@ use daimon_core::model::{
     ConsultScope, EarlyStop, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend,
     TurnFile, TurnResult, Visibility,
 };
+use daimon_core::process::ProcessId;
 use serde_json::{Value, json};
 
 use crate::args::{self, Args, Mode};
@@ -26,6 +27,7 @@ use crate::journal::{JAttempt, JLate, JTurn, Journal};
 use crate::words::{Asked, Words};
 use crate::{bridge, launch, mcp, render};
 
+mod halt;
 mod leave;
 mod owner;
 
@@ -332,7 +334,7 @@ pub trait Backend {
         true
     }
     /// Whether the harness does nothing that the end of its process would
-    /// cut, beside what the kit sees by itself (contract 1.14,
+    /// cut, beside what the kit sees by itself (contract 1.15,
     /// `close_at_rest`): no turn, also none it opened by itself, and no work
     /// in the background, nor a turn that work is about to open. A backend
     /// that cannot tell says so.
@@ -346,6 +348,16 @@ pub trait Backend {
     /// is ended by [`Backend::shutdown`].
     fn leave(&mut self) -> bool {
         false
+    }
+    /// Everything the harness runs now, whoever started it (contract 1.14,
+    /// `halt`): with no turn, what goes on in the background; else, in words
+    /// for a person, the turn that runs or that it cannot tell.
+    fn runs(&mut self, _kit: &mut Kit) -> Result<Vec<String>, String> {
+        Err("the harness does not say what it runs".into())
+    }
+    /// Stops whatever turn the harness runs by itself.
+    fn halt(&mut self, kit: &mut Kit) {
+        self.interrupt(kit);
     }
     /// Where the harness keeps this native session's transcript, once known.
     /// The kit tells the core after the open and after each turn, when it
@@ -411,8 +423,9 @@ pub struct Kit {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     backlog: VecDeque<Msg>,
-    /// Native processes started and not yet written down (`owner`).
-    started: Vec<u32>,
+    /// Native processes started and not yet written down (`owner`), as they
+    /// were when they started; one that ended is not kept.
+    started: Vec<ProcessId>,
     generation: u64,
     seq: u64,
     /// Harness version.
@@ -495,8 +508,26 @@ impl Kit {
             self.generation,
             tree,
         )
-        .inspect(|p| self.started.push(p.id()))
+        .inspect(|p| {
+            let known = p.process().cloned().map(|p| self.renumbered(p));
+            self.started.retain(ProcessId::runs);
+            self.started.extend(known);
+        })
         .map_err(|e| format!("cannot start {program} in {}: {e}", cwd.display()))
+    }
+
+    /// The number of a harness that ended may be somebody else's by the time
+    /// it is written down. With the test fault `reused-pid=FILE` it is: the
+    /// file has the number of another process, for one start.
+    fn renumbered(&self, mut process: ProcessId) -> ProcessId {
+        if self.args.test_faults
+            && let Some(file) = self.args.option("reused-pid")
+            && let Ok(pid) = std::fs::read_to_string(file)
+            && std::fs::remove_file(file).is_ok()
+        {
+            process.pid = pid.trim().parse().unwrap_or(process.pid);
+        }
+        process
     }
 
     /// Emits a contract event.
@@ -812,6 +843,8 @@ pub(crate) struct Driver<B: Backend> {
     /// woke it), and what it writes there.
     outside: bool,
     outside_draft: String,
+    /// A person stopped the conversation: no turn runs.
+    halt: Option<halt::Halt>,
     /// The turn behind each wake since the last native result outside a turn
     /// (None: not known).
     woken: Vec<Option<TurnId>>,
@@ -820,10 +853,11 @@ pub(crate) struct Driver<B: Backend> {
     result_due: bool,
     /// The harness's background work as the core was last told.
     background: Vec<String>,
-    /// The core asked whether the session is at rest: answered by then.
-    close_by: Option<Instant>,
-    /// It is, and this worker leaves.
-    leaving: Option<leave::Leaving>,
+    /// The core asked whether the session is at rest, for another version.
+    close: Option<leave::Close>,
+    /// When the harness last said something that has not been looked at for
+    /// that question.
+    heard: Option<Instant>,
     /// The harness's process ended, and no other was started.
     gone: bool,
 }
@@ -967,11 +1001,12 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         started_by: HashMap::new(),
         outside: false,
         outside_draft: String::new(),
+        halt: None,
         woken: Vec::new(),
         result_due: false,
         background: Vec::new(),
-        close_by: None,
-        leaving: None,
+        close: None,
+        heard: None,
         gone: false,
     };
     d.run()
@@ -1081,7 +1116,9 @@ impl<B: Backend> Driver<B> {
             }
             let due = self.turn.as_ref().is_some_and(|a| a.due.is_some());
             let wait = if due { 0 } else { 100 };
-            match self.kit.recv(Duration::from_millis(wait)) {
+            let said = self.kit.recv(Duration::from_millis(wait));
+            let quiet = said.is_none();
+            match said {
                 Some(Msg::Request(r)) => self.request(r),
                 Some(Msg::Closed) if self.closing.is_none() => self.on_closed(),
                 Some(Msg::Native { generation, value }) => {
@@ -1105,7 +1142,8 @@ impl<B: Backend> Driver<B> {
             self.rest_due();
             self.answer_tools();
             self.words_due();
-            self.close_due();
+            self.close_due(quiet);
+            self.halt_due();
             if let Some((_, Some(at))) = self.sync_pending
                 && Instant::now() >= at
             {
@@ -1252,17 +1290,20 @@ impl<B: Backend> Driver<B> {
     }
 
     fn request(&mut self, r: Request) {
-        if self.leaving.is_some() {
-            // It accepted to leave, and takes nothing more: a turn that was
-            // on its way was never given, and the core gives it again.
+        if self.leaves() {
+            // It takes nothing more: a turn that was on its way was never
+            // given, and the core gives it again. A person's Stop still
+            // reaches what its harness runs.
             return match r {
                 Request::Controller { call, reply } => self.answered(&call, &reply),
                 Request::Steer { input, .. } => decline(input.attempt),
+                Request::Halt { on } => self.halt = on.then(halt::Halt::default),
                 _ => {}
             };
         }
         match r {
-            Request::CloseAtRest => self.close_asked(),
+            Request::CloseAtRest => self.close = Some(leave::Close::asked()),
+            Request::Leave => self.leave_asked(),
             Request::Open {
                 session,
                 conversation,
@@ -1293,7 +1334,10 @@ impl<B: Backend> Driver<B> {
                 turn,
                 inputs,
                 continuity,
-            } => self.prepare(turn, inputs, continuity.as_deref()),
+            } => {
+                self.close = None;
+                self.prepare(turn, inputs, continuity.as_deref());
+            }
             Request::Commit { turn } => self.commit(&turn),
             Request::Steer { turn, input } => self.steer(&turn, input),
             Request::Interrupt { turn } => {
@@ -1314,6 +1358,7 @@ impl<B: Backend> Driver<B> {
                     self.rest_due();
                 }
             }
+            Request::Halt { on } => self.halt = on.then(halt::Halt::default),
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
                 let now = self.b.goal_sync(&mut self.kit, &goal);
@@ -1710,6 +1755,9 @@ impl<B: Backend> Driver<B> {
         self.dispatch_left();
         let revived = self.b.revive(&mut self.kit);
         self.dispatch_left();
+        if revived.is_err() {
+            self.kit.withdraw_reports();
+        }
         revived?;
         self.b.attach(&mut self.kit, inputs)?;
         let seed = self.seed.clone().filter(|_| !self.journal.taken());
@@ -1904,7 +1952,10 @@ impl<B: Backend> Driver<B> {
             self.busy = true;
             self.sign_at = Instant::now();
         }
-        self.heard();
+        self.heard = Some(Instant::now());
+        if let Some(h) = self.halt.as_mut() {
+            h.heard = true;
+        }
         for e in events {
             self.native(e);
         }
@@ -2114,6 +2165,10 @@ impl<B: Backend> Driver<B> {
                     self.said(&text);
                 }
             }
+            Native::ToolAsk { token, .. } if self.halt.is_some() && !self.in_turn() => {
+                let why = "A person stopped this conversation: call no tool and end your turn.";
+                self.b.answer_tool(&mut self.kit, &token, Some(why));
+            }
             Native::ToolAsk { token, step } => {
                 self.asked.push(Asked {
                     token,
@@ -2267,6 +2322,7 @@ impl<B: Backend> Driver<B> {
                 self.b.kill(&mut self.kit);
                 if let Err(e) = self.b.revive(&mut self.kit) {
                     eprintln!("the continuation has no harness: {e}");
+                    self.kit.withdraw_reports();
                     let end = self.no_account();
                     return self.native(Native::Ended(end));
                 }
@@ -2508,7 +2564,7 @@ impl<B: Backend> Driver<B> {
         }
         // An unconfirmed native goal state grants no continuation.
         let asks = self.closing.is_none()
-            && self.leaving.is_none()
+            && !self.leaves()
             && self.caps.native_goal.is_some()
             && self.active_seen
             && self.sync_pending.is_none();

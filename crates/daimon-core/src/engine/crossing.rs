@@ -1,11 +1,17 @@
 //! Leaving for another version of the core, at rest: one update reaches
 //! every topic and cuts no work. The entry says that another version is
 //! current ([`Core::update_to`]); from then on, at each moment with no turn
-//! of the core's, each session's adapter is asked to end its worker if
-//! nothing would be cut ([`Request::CloseAtRest`]). Rest is what the adapter
-//! declares, for the harness's turns and its work in the background: no
-//! answer, or an adapter that cannot tell, is not rest, and the conversation
-//! goes on as always until the next such moment.
+//! of the core's, each session's adapter is asked whether the end of its
+//! worker would cut anything ([`Request::CloseAtRest`]). Rest is what the
+//! adapter declares, for the harness's turns and its work in the background:
+//! no answer, or an adapter that cannot tell, is not rest, and the
+//! conversation goes on as always until the next such moment.
+//!
+//! Once all are at rest ([`Core::resting`]) the entry sees to it that the
+//! other version can start here, with every worker still up, and then says
+//! [`Core::leave`]. Until each has left, anything that begins withdraws it
+//! all: that turn is ordinary work, and the question is asked again after it.
+//! So a close has two ends, closed or withdrawn, and none that lasts.
 //!
 //! While the question is out nothing is given to that session; what arrives
 //! waits in the store and is served by whoever comes next, a person's first.
@@ -26,7 +32,8 @@ use crate::model::{DeliveryState, GoalStatus, SessionState, TopicCreationState, 
 
 /// No answer in this time is not rest: the conversation goes on.
 const ANSWER: u64 = 30_000;
-/// An adapter that accepted says so again well within this time.
+/// One told to leave has left, or says why not, in this time. Nothing that it
+/// says meanwhile makes it longer.
 const SILENT: u64 = 60_000;
 /// A session that stays is asked again after this, or when a turn ends.
 const AGAIN: u64 = 10_000;
@@ -37,6 +44,11 @@ pub(crate) struct Crossing {
     to: String,
     since: Timestamp,
     asks: BTreeMap<ConversationId, Ask>,
+    /// Counts what the adapters say of their rest: a permission to leave is
+    /// of one moment, and none after it.
+    moment: u64,
+    /// The moment for which the entry said to leave.
+    leaves: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -54,9 +66,11 @@ enum Asked {
     Not,
     /// Waits for the answer, until then.
     Out(Timestamp),
-    /// The adapter accepted and finishes. How long that may take is its
-    /// worker's own (`Link::closing`): it accepted for good.
-    Closing,
+    /// The adapter is at rest, and says so if it no longer is.
+    Rests,
+    /// It was told to leave. How long that may take is its worker's own
+    /// (`Link::closing`).
+    Leaving,
     Closed,
 }
 
@@ -91,12 +105,14 @@ impl Core {
             if let Some(to) = to {
                 match core.crossing.as_mut() {
                     Some(c) if c.to == to => {}
-                    Some(c) => (c.to, c.since) = (to, now),
+                    Some(c) => (c.to, c.since, c.moment) = (to, now, c.moment + 1),
                     None => {
                         core.crossing = Some(Crossing {
                             to,
                             since: now,
                             asks: BTreeMap::new(),
+                            moment: 0,
+                            leaves: None,
                         });
                     }
                 }
@@ -139,10 +155,11 @@ impl Core {
                 Asked::Out(_) => {
                     Some(("the harness is asked whether it is at rest".into(), c.since))
                 }
-                Asked::Closing => Some((
-                    "its worker accepted to end, and finishes what its harness still does".into(),
+                Asked::Rests => Some((
+                    format!("at rest; {} looks whether it can start here", c.to),
                     c.since,
                 )),
+                Asked::Leaving => Some(("at rest, and leaving".into(), c.since)),
                 _ => a.why.clone(),
             })
         };
@@ -155,13 +172,53 @@ impl Core {
         })
     }
 
-    /// Every session has ended at rest for the version that is current now,
+    /// Every session is at rest now, or has none that runs, and nothing is
+    /// with a surface: the moment that [`Core::leave`] can be said of. None
+    /// once it was.
+    pub fn resting(&self) -> Option<u64> {
+        let c = self.crossing.as_ref()?;
+        let rests = |id| {
+            let state = c.asks.get(id).map(|a| &a.state);
+            matches!(state, Some(Asked::Rests | Asked::Closed))
+        };
+        let all = self.state.conversations.keys().all(rests);
+        (all && !self.handing_over() && c.leaves != Some(c.moment)).then_some(c.moment)
+    }
+
+    /// The other version can start here: every worker leaves, if this is still
+    /// the moment that [`Core::resting`] named. False: it is not.
+    pub fn leave(&mut self, now: Timestamp, moment: u64) -> Result<bool, CoreError> {
+        self.run(now, |core| {
+            if core.resting() != Some(moment) {
+                return Ok(false);
+            }
+            let Some(mut crossing) = core.crossing.take() else {
+                return Ok(false);
+            };
+            crossing.leaves = Some(moment);
+            for (id, ask) in &mut crossing.asks {
+                let conv = core.state.conversations.get(id);
+                let sid = conv.and_then(|c| c.session.clone());
+                if let Some(sid) = sid.filter(|_| ask.state == Asked::Rests) {
+                    ask.state = Asked::Leaving;
+                    if let Some(link) = core.links.get_mut(&sid) {
+                        link.closing = Some(now.plus(SILENT));
+                    }
+                    core.send(&sid, Request::Leave);
+                }
+            }
+            core.crossing = Some(crossing);
+            Ok(true)
+        })
+    }
+
+    /// Every session has left at rest for the version that is current now,
     /// and nothing is with a surface: the process may leave. What waits in
     /// the store, a delivery nobody could confirm included, stays there.
     pub fn crossed(&self) -> bool {
         self.crossing.as_ref().is_some_and(|c| {
             let left = |id| c.asks.get(id).is_some_and(|a| a.state == Asked::Closed);
-            self.state.conversations.keys().all(left)
+            c.leaves == Some(c.moment) && self.state.conversations.keys().all(left)
         }) && !self.handing_over()
     }
 
@@ -186,12 +243,12 @@ impl Core {
         let link = conv.and_then(|c| self.links.get(c.session.as_ref()?));
         let closing = link.is_some_and(|l| l.closing.is_some() && l.leaving().is_none());
         match ask.state {
-            Asked::Not | Asked::Out(_) if closing => ask.state = Asked::Closing,
-            Asked::Closing if !closing => ask.state = Asked::Not,
+            Asked::Not | Asked::Out(_) if closing => ask.state = Asked::Leaving,
+            Asked::Leaving if !closing => ask.state = Asked::Not,
             _ => {}
         }
         let holds = match ask.state {
-            Asked::Closed | Asked::Closing => true,
+            Asked::Closed | Asked::Leaving | Asked::Rests => true,
             Asked::Out(until) if now < until => true,
             Asked::Out(_) => {
                 ask.stays("the adapter did not say whether it is at rest".into(), now);
@@ -276,9 +333,9 @@ impl Core {
         Ok(Some(sid))
     }
 
-    /// A worker that accepted to end, and neither ended nor said again that it
-    /// is about to, is ended, with a crossing or without: it takes nothing
-    /// more, so what waits needs another.
+    /// A worker that was told to leave, and neither did nor said why not, is
+    /// ended, with a crossing or without: it takes nothing more, so what waits
+    /// needs another.
     pub(crate) fn closing_tick(&mut self) {
         let now = self.now;
         let late = |l: &Link| l.closing.is_some_and(|by| by <= now) && l.leaving().is_none();
@@ -297,9 +354,12 @@ impl Core {
             else {
                 continue;
             };
-            if let Some(ask) = self.ask(&id).filter(|a| a.state == Asked::Closing) {
+            if let Some(ask) = self.ask(&id).filter(|a| a.state == Asked::Leaving) {
                 ask.stays("the worker did not end".into(), now);
                 ask.next = now.plus(AGAIN);
+                if let Some(c) = self.crossing.as_mut() {
+                    c.moment += 1;
+                }
             }
             self.owe_ingress(&id);
             self.end_worker(&sid);
@@ -310,11 +370,8 @@ impl Core {
     /// is current again): a worker that leaves is given nothing more.
     pub(crate) fn on_close(&mut self, sid: &SessionId, answer: CloseAnswer) {
         let now = self.now;
-        let leaves = !matches!(answer, CloseAnswer::Stays { .. });
-        if let Some(link) = self.links.get_mut(sid) {
-            if leaves {
-                link.closing = Some(now.plus(SILENT));
-            }
+        if let (Some(link), CloseAnswer::Stays { shut, .. }) = (self.links.get_mut(sid), &answer) {
+            (link.closing, link.shut) = (None, *shut);
         }
         let Some(id) = self.state.sessions.get(sid).map(|s| s.conversation.clone()) else {
             return;
@@ -325,13 +382,21 @@ impl Core {
         }
         let Some(ask) = self.ask(&id) else { return };
         match answer {
-            CloseAnswer::Stays { why } => {
+            CloseAnswer::Stays { why, .. } => {
                 ask.stays(why, now);
                 ask.next = now.plus(AGAIN);
                 self.owe_ingress(&id);
             }
-            CloseAnswer::Closing => ask.state = Asked::Closing,
-            CloseAnswer::Closed => ask.state = Asked::Closed,
+            // One that comes too late answers nothing any more.
+            CloseAnswer::Rests if !matches!(ask.state, Asked::Out(_)) => return,
+            CloseAnswer::Rests => ask.state = Asked::Rests,
+            CloseAnswer::Closed => {
+                ask.state = Asked::Closed;
+                return;
+            }
+        }
+        if let Some(c) = self.crossing.as_mut() {
+            c.moment += 1;
         }
     }
 
@@ -352,6 +417,9 @@ impl Core {
         }
         if ask.state != Asked::Not {
             ask.stays("its worker went away".into(), now);
+            if let Some(c) = self.crossing.as_mut() {
+                c.moment += 1;
+            }
             self.owe_ingress(id);
         }
         false

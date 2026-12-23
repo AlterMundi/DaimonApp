@@ -25,6 +25,7 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # wake=silent says nothing, wake=notice only notifies (the next wake
         # reports for both), wake=early notifies before the turn's own result;
         # wake=at_close is never listed and wakes it as its input closes;
+        # wake=unlisted is not listed either (a scheduled wake-up), and wakes it on time;
         # wake_late is how long it is silent before its first word;
         # with wake_unsaid Claude does not say that it runs then;
         # wake_anon names no tool, wake_text is what it says.

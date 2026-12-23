@@ -112,7 +112,15 @@ impl Core {
                 let mut s = session;
                 s.native_session = Some(native_session);
                 s.identity = Some(format!("{kind}:{reported}"));
-                if s.state == SessionState::Opening {
+                // A worker that said why it did not open may wait for that to
+                // end, and open then.
+                if matches!(
+                    s.state,
+                    SessionState::Opening
+                        | SessionState::Fenced {
+                            reason: FenceReason::OpenFailed { .. }
+                        }
+                ) {
                     s.state = SessionState::Open;
                 }
                 let relocating = s.relocating_to.clone();
@@ -248,6 +256,7 @@ impl Core {
                 self.external_original(sid, id, label, text);
             }
             AdapterEvent::Background { tasks } => self.on_background(sid, tasks),
+            AdapterEvent::Halted { runs, background } => self.on_halted(sid, runs, background),
             AdapterEvent::Compacted { .. } => self.on_compacted(sid),
         }
     }
@@ -770,6 +779,13 @@ impl Core {
                 }
                 let reset = *reset;
                 let mut told = Vec::new();
+                // A session that cannot serve may never do so again.
+                let way_out = match reason {
+                    RefusalReason::Unavailable => {
+                        " If this goes on, /renew opens a new session and sends it there at once."
+                    }
+                    RefusalReason::Quota | RefusalReason::Busy => "",
+                };
                 for oid in &not_sent {
                     let retry_at = reset.unwrap_or_else(|| self.now.plus(self.retry_delay(oid)));
                     self.force_phase(
@@ -787,7 +803,7 @@ impl Core {
                                 o.return_address.clone(),
                                 vec![o.id.clone()],
                                 format!(
-                                    "Not started ({}). Your message is kept and is sent again at {}.",
+                                    "Not started ({}). Your message is kept and is sent again at {}.{way_out}",
                                     reason_name(*reason),
                                     people_time(retry_at)
                                 ),
@@ -1954,6 +1970,7 @@ impl Core {
         for sid in unanswered {
             self.end_worker(&sid);
         }
+        self.halts_due();
         self.tell_unended();
         let live: Vec<Turn> = self.live_turns().cloned().collect();
         for t in live {

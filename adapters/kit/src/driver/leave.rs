@@ -1,20 +1,22 @@
-//! Leaving at rest (contract 1.14): the core asks a session with no turn of
-//! its own to end its worker if nothing would be cut. What the kit sees and
-//! what the backend knows must both be quiet; whatever nobody can tell is not
-//! rest. Something that is just ending (the stop hook answered, the journal
-//! being written) is given a moment; work is answered at once, by name.
+//! Leaving at rest (contract 1.15): the core asks a session with no turn of
+//! its own whether the end of its worker would cut anything. What the kit
+//! sees and what the backend knows must both be quiet; whatever nobody can
+//! tell is not rest. Something that is just ending (the stop hook answered,
+//! the journal being written) is given a moment; work is answered at once, by
+//! name. It is looked at once everything the harness said so far is read,
+//! never answered from what was seen before.
 //!
-//! Once it accepted, the worker takes nothing more, closes its harness's
-//! input and goes on reading it: a turn the harness opened by itself in that
-//! very moment ends by itself, and its words are kept.
+//! One that accepted changes nothing: it tells the core at once if something
+//! begins after all, and that turn is a turn like any other. Told to leave, it
+//! looks again, closes its harness's input and goes on reading it. What still
+//! begins in that very moment withdraws it too, and is not cut: the harness
+//! ends that turn, and the worker ends after it.
 
 use super::{AdapterEvent, Backend, Driver, Duration, Instant, Kit};
 use daimon_core::contract::CloseAnswer;
 
 /// What is ending gets this long before the answer is that it stays.
 const SETTLE: Duration = Duration::from_secs(5);
-/// How often the core is told that the worker still leaves.
-const SAY: Duration = Duration::from_secs(5);
 /// A harness that does nothing and did not leave in this time is ended.
 const LEAVE: Duration = Duration::from_secs(12);
 /// How much of a task's description is told.
@@ -30,26 +32,50 @@ pub enum Unrest {
     Ending(String),
 }
 
-/// The worker leaves: when it last heard its harness, and when it last said
-/// so to the core. `waits`: the harness ends by itself.
-pub(super) struct Leaving {
-    heard: Instant,
-    said: Instant,
-    waits: bool,
+impl Unrest {
+    fn words(&self) -> &str {
+        let (Self::Works(why) | Self::Ending(why)) = self;
+        why
+    }
+}
+
+/// Where the core's question stands.
+pub(super) enum Close {
+    /// Answered by then.
+    Asked(Instant),
+    /// It was answered that it is at rest, and nothing began since.
+    Rests,
+    /// It was, and this began: what comes of it is told too, for a person.
+    Began(String),
+    /// It is to leave.
+    Go,
+    /// Its harness has no input any more. Since when it is silent, and
+    /// whether it ends by itself.
+    Leaving { silent: Instant, waits: bool },
+    /// The same, and it is in a turn of its own.
+    Shut { silent: Instant },
+}
+
+impl Close {
+    pub fn asked() -> Self {
+        Self::Asked(Instant::now() + SETTLE)
+    }
 }
 
 impl<B: Backend> Driver<B> {
-    /// The core asks. Answered in the loop, once what came before is read.
-    pub(super) fn close_asked(&mut self) {
-        if self.leaving.is_none() {
-            self.close_by = Some(Instant::now() + SETTLE);
+    pub(super) fn leave_asked(&mut self) {
+        // One that is no longer at rest has said so already.
+        if matches!(self.close, Some(Close::Rests)) {
+            self.close = Some(Close::Go);
         }
     }
 
-    pub(super) fn heard(&mut self) {
-        if let Some(l) = self.leaving.as_mut() {
-            l.heard = Instant::now();
-        }
+    /// It takes nothing more.
+    pub(super) fn leaves(&self) -> bool {
+        matches!(
+            self.close,
+            Some(Close::Go | Close::Leaving { .. } | Close::Shut { .. })
+        )
     }
 
     /// Why ending the worker now would cut or lose something; none at rest.
@@ -95,44 +121,90 @@ impl<B: Backend> Driver<B> {
         Some(Unrest::Ending(ending.into()))
     }
 
-    /// Answers the core's question once it can be told.
-    pub(super) fn close_due(&mut self) {
-        let Some(by) = self.close_by else { return };
-        let why = match self.unrest() {
-            None => {
-                self.close_by = None;
-                self.gone = false;
-                let now = Instant::now();
-                self.leaving = Some(Leaving {
-                    heard: now,
-                    said: now,
-                    waits: self.b.leave(),
-                });
-                return say(CloseAnswer::Closing);
-            }
-            Some(Unrest::Ending(_)) if Instant::now() < by => return,
-            Some(Unrest::Ending(why) | Unrest::Works(why)) => why,
+    /// `quiet`: everything the harness said so far was read.
+    pub(super) fn close_due(&mut self, quiet: bool) {
+        let heard = match &self.close {
+            None => return,
+            Some(_) => self.heard.take(),
         };
-        self.close_by = None;
-        say(CloseAnswer::Stays { why });
+        // While it is only asked, or has only accepted, what is looked at is
+        // new: something was said, or it has to answer.
+        let answers = quiet && matches!(self.close, Some(Close::Asked(_) | Close::Go));
+        if !answers && heard.is_none() && self.calls.is_empty() {
+            return;
+        }
+        if matches!(self.close, Some(Close::Asked(_))) && !quiet {
+            return;
+        }
+        let why = self.unrest();
+        self.close = match (self.close.take(), why) {
+            (Some(Close::Asked(_)), None) => {
+                say(CloseAnswer::Rests);
+                Some(Close::Rests)
+            }
+            (Some(Close::Asked(by)), Some(Unrest::Ending(_))) if Instant::now() < by => {
+                Some(Close::Asked(by))
+            }
+            (Some(Close::Asked(_)), Some(why)) => {
+                stays(&why, false);
+                None
+            }
+            (Some(Close::Rests | Close::Go), Some(why)) => {
+                stays(&why, false);
+                Some(Close::Began(why.words().into()))
+            }
+            (Some(Close::Began(was)), Some(why)) => {
+                if was != why.words() {
+                    stays(&why, false);
+                }
+                Some(Close::Began(why.words().into()))
+            }
+            (Some(Close::Began(_)), None) => None,
+            (Some(Close::Go), None) if quiet => {
+                self.gone = false;
+                Some(Close::Leaving {
+                    silent: Instant::now(),
+                    waits: self.b.leave(),
+                })
+            }
+            (Some(Close::Leaving { .. }), Some(why)) if !self.gone => {
+                stays(&why, true);
+                Some(Close::Shut {
+                    silent: Instant::now(),
+                })
+            }
+            (Some(Close::Leaving { waits, .. }), _) => Some(Close::Leaving {
+                silent: Instant::now(),
+                waits,
+            }),
+            (Some(Close::Shut { .. }), _) => Some(Close::Shut {
+                silent: Instant::now(),
+            }),
+            (same, _) => same,
+        };
     }
 
     /// The exit status, once the harness ended and the journal has it all.
     pub(super) fn left(&mut self) -> Option<i32> {
-        let l = self.leaving.as_mut()?;
-        if l.said.elapsed() >= SAY {
-            l.said = Instant::now();
-            say(CloseAnswer::Closing);
-        }
-        let late = l.heard.elapsed() > LEAVE;
-        let waits = l.waits && !self.gone;
-        if waits && !(late && self.unrest().is_none()) {
+        let (silent, waits, shut) = match self.close {
+            Some(Close::Leaving { silent, waits }) => (silent, waits, false),
+            Some(Close::Shut { silent }) => (silent, true, true),
+            _ => return None,
+        };
+        if waits && !self.gone && (silent.elapsed() < LEAVE || self.unrest().is_some()) {
             return None;
         }
         let status = self.finish_close()?;
-        say(CloseAnswer::Closed);
+        if !shut {
+            say(CloseAnswer::Closed);
+        }
         Some(status)
     }
+}
+
+fn stays(why: &Unrest, shut: bool) {
+    let why = why.words().into();
+    say(CloseAnswer::Stays { why, shut });
 }
 
 fn say(answer: CloseAnswer) {

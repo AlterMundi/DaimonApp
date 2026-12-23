@@ -78,9 +78,9 @@ impl Identity {
         Ok(text)
     }
 
-    /// Whether [`Self::read`] would serve one; nothing is written.
-    pub fn check(&self) -> Result<(), String> {
-        self.served().map(|_| ())
+    /// What [`Self::read`] would serve; nothing is written.
+    pub fn check(&self) -> Result<String, String> {
+        self.served().map(|(text, _)| text)
     }
 
     fn served(&self) -> Result<(String, Option<Fault>), String> {

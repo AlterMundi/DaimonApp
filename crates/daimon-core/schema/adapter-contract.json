@@ -434,7 +434,7 @@
           "type": "object"
         },
         {
-          "description": "Answer to [`Request::CloseAtRest`] (1.14).",
+          "description": "Answer to [`Request::CloseAtRest`] and [`Request::Leave`] (1.15).",
           "properties": {
             "answer": {
               "$ref": "#/$defs/CloseAnswer",
@@ -448,6 +448,34 @@
           "required": [
             "event",
             "answer"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Answer to [`Request::Halt`] (1.14): with `runs`, a turn that the core\ndid not give was asked to stop and still runs, and another answer\nfollows. Without it, no turn runs: evidence of the harness now, never\nan assumption. An adapter that cannot tell says so in `runs`.",
+          "properties": {
+            "background": {
+              "default": [],
+              "description": "Work without a model that goes on in the background (a command):\na Stop does not end it, and its end opens no turn.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "event": {
+              "const": "halted",
+              "type": "string"
+            },
+            "runs": {
+              "description": "What still runs, in words for a person.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "event"
           ],
           "type": "object"
         },
@@ -881,7 +909,7 @@
         },
         "close_at_rest": {
           "default": false,
-          "description": "The adapter can say whether its session is at rest, and leave then\n(1.14): [`Request::CloseAtRest`]. Without it the core never takes the\nsession for one at rest, and an update waits.",
+          "description": "The adapter can say whether its session is at rest, and leave then\n(1.15): [`Request::CloseAtRest`]. Without it the core never takes the\nsession for one at rest, and an update waits.",
           "type": "boolean"
         },
         "controller_tools": {
@@ -890,6 +918,11 @@
         },
         "external_writer": {
           "description": "Another writer can type into the native session; the adapter reports\nsuch input as an attributed original after the fact.",
+          "type": "boolean"
+        },
+        "halt": {
+          "default": false,
+          "description": "The adapter knows everything its harness runs, also a turn that nobody\ngave it (work in the background woke it, a subagent goes on), stops it\nand says when no turn runs (1.14, [`Request::Halt`]). Without it a\nStop answers only for the turns the core gave, and says so.",
           "type": "boolean"
         },
         "identity_readback": {
@@ -978,11 +1011,16 @@
       "type": "object"
     },
     "CloseAnswer": {
-      "description": "What an adapter asked to end at rest answers (1.14).",
+      "description": "What an adapter asked to end at rest answers (1.15). There is no answer\nthat asks for more time: it is at rest, or it stays because of work.",
       "oneOf": [
         {
-          "description": "It is not at rest, or cannot tell: the session goes on as it was.",
+          "description": "It is not at rest, or cannot tell: the session goes on as it was. Also\nsaid of itself by one that had accepted, when something began.",
           "properties": {
+            "shut": {
+              "default": false,
+              "description": "A turn began in the moment it was leaving, and its harness has no\ninput any more: this worker takes nothing more, and ends by itself\nonce that turn is over.",
+              "type": "boolean"
+            },
             "state": {
               "const": "stays",
               "type": "string"
@@ -999,10 +1037,10 @@
           "type": "object"
         },
         {
-          "description": "It is at rest, takes nothing more and leaves once its harness ended.\nSaid again every few seconds until then: what the harness began just\nbefore is finished, not cut.",
+          "description": "It is at rest.",
           "properties": {
             "state": {
-              "const": "closing",
+              "const": "rests",
               "type": "string"
             }
           },
@@ -2134,7 +2172,7 @@
           "type": "object"
         },
         {
-          "description": "Contract 1.14, where `close_at_rest` is declared, with no turn of the\ncore's running: end this worker if nothing would be cut by it, neither\na turn (also one the harness opened by itself) nor work in the\nbackground. Answered by [`AdapterEvent::Close`]. The adapter that\naccepts takes nothing more; one that cannot tell stays.",
+          "description": "Contract 1.15, where `close_at_rest` is declared, with no turn of the\ncore's running: would the end of this worker cut anything now, a turn\n(also one the harness opened by itself) or work in the background?\nAnswered by [`AdapterEvent::Close`]. One that accepts changes nothing\nyet, and says so at once if anything begins after all; one that cannot\ntell stays. Anything the core gives it afterwards ends the question.",
           "properties": {
             "op": {
               "const": "close_at_rest",
@@ -2143,6 +2181,37 @@
           },
           "required": [
             "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contract 1.15, to an adapter that accepted: leave now, if it is still\nat rest. Answered by [`AdapterEvent::Close`] too.",
+          "properties": {
+            "op": {
+              "const": "leave",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contract 1.14, where `halt` is declared: a person stopped the\nconversation. Stop whatever turn the harness runs, whoever opened it,\nand let none that it opens by itself go on, until `on` is false.\nAnswered by [`AdapterEvent::Halted`].",
+          "properties": {
+            "on": {
+              "description": "False: the person resumed it.",
+              "type": "boolean"
+            },
+            "op": {
+              "const": "halt",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "on"
           ],
           "type": "object"
         },

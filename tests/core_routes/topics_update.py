@@ -10,12 +10,14 @@ T1. `update` checks both topics and names the release in `current`; each
 T2. nothing changes when one topic cannot run the release, when a unit would
     not follow it, could cut a turn, would not start again after status 75 or
     has no start limit that ends (also when that changed during the check),
-    when a file of either release is not
-    what it was, or when anything a start reads changed after it was checked,
-    also in its mode only, and also for `rollback`.
-T3. a release that passes the check and does not start is left with one
-    `rollback`, which starts the topics that systemd had given up; so is one
-    whose files are gone, or whose adapter does not start any more.
+    or when a file of either release is not what it was.
+T3. a release whose entry does not even run is left with one `rollback`, which
+    starts the topics that systemd had given up; so is one whose files are
+    gone, or whose adapter does not start any more.
+T6. a topic where the release does not start is started again by its unit on
+    the one before, and `status` says why; the others cross. `update` with the
+    same release has it try again. Where neither starts, its unit is `failed`,
+    `status` says that, and one `update` or `rollback` starts it again.
 T5. an installation with releases of its own, or out of use, is not part of it;
     going back, none of another root is, and one of this root that would not
     start again still refuses it.
@@ -209,6 +211,7 @@ def nothing_changes():
         for words, how in {
                 'Restart=no': {'restart': 'no'},
                 'RestartPreventExitStatus=75': {'RestartPreventExitStatus': '3 75'},
+                'RestartPreventExitStatus=1': {'RestartPreventExitStatus': 1},
                 'SuccessExitStatus=75': {'SuccessExitStatus': 75},
                 'it has no start limit': {'limit': 'StartLimitIntervalSec=0'},
                 'do not fit in StartLimitIntervalSec=10s': {'RestartSec': 5},
@@ -227,32 +230,6 @@ def nothing_changes():
         edited.write_text(text + '\n')
         refused('two', 'one: scripts/server.py is not the file')
         edited.write_text(text)
-        # What a start of alpha reads changes once both releases have checked
-        # it: while beta-two is checked.
-        config, secret, lists = a.root / 'entry.json', a.root / 'secret', h.root / 'mcp.json'
-
-        def late(name, when, spoil):
-            h.release(name, entry=f'#!/bin/sh\nreal={h.releases}/{name}/bin/real-entry\ncase "$1 $2" in "{when}/entry.json") ;; *) exec $real "$@";; esac\n'
-                                  f'$real "$@"; code=$?\n{spoil}\nexit $code\n')
-
-        for n, (spoil, mend) in enumerate([
-                (f'echo >> {config}', lambda: None),
-                (f'chmod 644 {secret}', lambda: secret.chmod(0o600)),
-                (f'cp -p {config} {config}.2; ln -sf {config}.2 {config}', lambda: os.replace(f'{config}.2', config))]):
-            late(f'late{n}', f'check {b.root}', spoil)
-            refused(f'late{n}', 'alpha: ok', 'beta-two: ok', 'a Topic changed while it was checked')
-            mend()
-            said = h.topics('rollback', f'late{n}', code=1)
-            assert 'a Topic changed while it was checked' in said and h.current() == 'one', said
-            mend()
-        # And the last list, after every check.
-        late('last', f'check {b.root}', f'chmod 644 {lists}')
-        said = h.topics('rollback', 'last', code=1)
-        assert 'beta-two: ok' in said and 'a Topic changed while it was checked' in said and h.current() == 'one', said
-        lists.chmod(0o600)
-        late('look', f'sources {a.root}', f'chmod 644 {lists}')
-        refused('look', 'beta-two: ok', 'a Topic changed while it was checked')
-        lists.chmod(0o600)
         assert 'is not a release' in h.topics('update', 'current', code=1)
         assert 'no update to one is on record' in h.topics('rollback', code=1)
         assert h.topics('status') == 'current: one\n  alpha: one (reference)\n  beta-two: one (codex)\n'
@@ -262,7 +239,7 @@ def comes_back():
     with host() as (h, a, b):
         a.say('Hello')
         wait('the answer', lambda: a.texts('Hello'))
-        h.release('bad', entry=f'#!/bin/sh\ncase "$1" in check|sources) ;; *) exit 1;; esac\nexec {h.releases}/bad/bin/real-entry "$@"\n')
+        h.release('bad', entry=f'#!/bin/sh\n[ "$1" = check ] || exit 1\nexec {h.releases}/bad/bin/real-entry "$@"\n')
         h.topics('update', 'bad')
         wait('both to fail', lambda: h.topics('status', code=3).count('not running: failed') == 2, 60)
         a.say('Written meanwhile')
@@ -291,6 +268,71 @@ def comes_back():
             x.crossed('one')
         wait('the answer', lambda: a.texts('Nobody to answer'))
         assert h.topics('status') == 'current: one\n  alpha: one (reference)\n  beta-two: one (codex)\n'
+
+
+def goes_back():
+    with host() as (h, a, b):
+        # It could start, and once it does something of its own start fails:
+        # for whoever has a `spoil` file, that one time.
+        h.release('bad', entry=f'''#!/bin/bash
+serve() {{ exec -a "$0" {h.releases}/bad/bin/real-entry "$@"; }}
+at=$(dirname "$1")
+if [ "$1" != check ]; then echo start >> $at/starts; fi
+if [ -e $at/spoil ]; then
+  rm $at/spoil; chmod 400 $at/ready.json; (serve "$@"); code=$?; chmod 600 $at/ready.json; exit $code
+fi
+serve "$@"
+''')
+        starts = lambda: len((a.root / 'starts').read_text().split())  # noqa: E731
+        a.say('Hello')
+        wait('the answer', lambda: a.texts('Hello'))
+        (a.root / 'spoil').touch()
+        h.topics('update', 'bad')
+        b.crossed('bad')
+        a.held('bad did not start', 'not tried again until')
+        said = h.topics('status', code=3)
+        assert 'alpha: one (reference)  bad did not start: ' in said and 'beta-two: bad (codex)\n' in said, said
+        a.say('Still here')
+        wait('the answer', lambda: a.texts('Still here'))
+        # Its unit may start it at any time: the same, with no other try.
+        before = starts()
+        h.manager.ctl('kill', '--signal=KILL', a.unit_name)
+        wait('its unit', lambda: starts() == before + 1)
+        a.held('bad did not start')
+        assert len(a.texts('did not reach this topic')) == 1
+        h.topics('update', 'bad')
+        a.crossed('bad')
+        assert h.topics('status') == 'current: bad\n  alpha: bad (reference)\n  beta-two: bad (codex)\n'
+        # Now neither: what both need is gone by the time that the next starts.
+        # (All this in less than its start limit's ten seconds is too much.)
+        time.sleep(10)
+        h.topics('rollback')
+        for x in (a, b):
+            x.crossed('one')
+        secret = a.root / 'secret'
+        h.release('worse', entry=f'''#!/bin/bash
+serve() {{ exec -a "$0" {h.releases}/worse/bin/real-entry "$@"; }}
+if [ "$1 $2" = "check {a.root}/entry.json" ] && [ -e {h.root}/armed ]; then
+  {h.releases}/worse/bin/real-entry "$@"; code=$?; mv {secret} {secret}.gone; exit $code
+fi
+serve "$@"
+''')
+        a.say('Slow one [fixture:slow=4000]')
+        wait('the turn', lambda: [t for t in a.observe()['turns'] if not t['result']])
+        h.topics('update', 'worse')
+        (h.root / 'armed').touch()
+        b.crossed('worse')
+        said = wait('its unit to give up', lambda: (lambda s: 'alpha: - ' in s and 'failed' in s and s)(h.topics('status', code=3)), 60)
+        assert "worse did not start: the relay's secret" in said and 'one did not start: ' in said, said
+        wait('the alert', lambda: a.texts('This topic is down'))
+        a.say('Written while it is down')
+        os.rename(f'{secret}.gone', secret)
+        (h.root / 'armed').unlink()
+        assert 'alpha: had failed; started again' in h.topics('update', 'worse')
+        a.crossed('worse')
+        wait('the answer', lambda: a.texts('Written while it is down'))
+        assert len(a.texts('This topic is down')) == 1
+        assert h.topics('status') == 'current: worse\n  alpha: worse (reference)\n  beta-two: worse (codex)\n'
 
 
 def of_others():
@@ -345,8 +387,11 @@ def there():
 
 
 if __name__ == '__main__':
-    run([('T1 one act moves every topic, cuts nothing, and comes back', one_act),
+    ONLY = os.environ.get('UPDATE_ONLY', '')
+    run([c for c in [
+         ('T1 one act moves every topic, cuts nothing, and comes back', one_act),
          ('T2 nothing changes when one topic could not follow', nothing_changes),
-         ('T3 a release that does not start is left with one rollback', comes_back),
+         ('T3 a release that does not run is left with one rollback', comes_back),
+         ('T6 a topic where it does not start goes back by itself, or says that nothing starts', goes_back),
          ('T4 a topic is there only when its entry says so', there),
-         ('T5 an installation of another root is not part of it', of_others)])
+         ('T5 an installation of another root is not part of it', of_others)] if c[0].startswith(ONLY)])

@@ -42,6 +42,7 @@
 
 mod alerts;
 mod body;
+mod crossing;
 mod door;
 mod gateway;
 mod handover;
@@ -50,13 +51,14 @@ mod identity;
 mod ingress;
 mod labels;
 mod ledger;
+mod leftover;
 mod media;
 mod operator;
 mod publication;
 mod release;
 mod role;
 mod rollback;
-mod sources;
+mod start;
 mod stream;
 mod switch;
 mod telegram;
@@ -355,6 +357,8 @@ pub(crate) struct Tunables {
     human_goal_limit: Option<u32>,
 }
 
+type Running = Arc<Mutex<Option<(String, SystemTime)>>>;
+
 struct EntryLauncher {
     /// Every adapter by the harness it serves (`Config::harness_adapters`):
     /// a session runs the adapter of its own harness, so a harness switch
@@ -362,8 +366,8 @@ struct EntryLauncher {
     adapters: BTreeMap<String, AdapterFile>,
     state_dir: PathBuf,
     attachments: PathBuf,
-    /// The harness whose adapter was started last.
-    running: Arc<Mutex<Option<String>>>,
+    /// The harness whose adapter was started last, and when.
+    running: Running,
 }
 
 impl Launcher for EntryLauncher {
@@ -373,7 +377,7 @@ impl Launcher for EntryLauncher {
 
     fn started(&self, harness: &HarnessName) {
         if let Ok(mut running) = self.running.lock() {
-            *running = Some(harness.as_str().to_string());
+            *running = Some((harness.as_str().to_string(), SystemTime::now()));
         }
     }
 }
@@ -396,6 +400,15 @@ fn state_dir(cmd: &Command) -> Option<PathBuf> {
 }
 
 impl EntryLauncher {
+    fn of(config: &Config) -> Result<Self, String> {
+        Ok(Self {
+            adapters: config.harness_adapters()?,
+            state_dir: adapter_state(config),
+            attachments: config.attachments(),
+            running: Arc::default(),
+        })
+    }
+
     fn adapter_command(&self, harness: &HarnessName) -> Option<Command> {
         let adapter = self.adapters.get(harness.as_str())?;
         let mut cmd = Command::new(&adapter.program);
@@ -449,18 +462,6 @@ impl EntryLauncher {
         self.adapters.keys().cloned().collect()
     }
 
-    /// The reports an earlier entry's adapter left in the default directory.
-    fn default_reports(&self) -> Vec<PathBuf> {
-        let mut reports = Vec::new();
-        if self.adapters.values().any(|a| a.mcp_servers.is_some()) {
-            reports.push(self.state_dir.join("mcp-servers.json"));
-        }
-        if self.adapters.values().any(|a| !a.plugins.is_empty()) {
-            reports.push(self.state_dir.join("plugins.json"));
-        }
-        reports
-    }
-
     /// Where each adapter reports what its harness runs with.
     fn reports(&self) -> Reports {
         let of = |(harness, adapter): (&String, &AdapterFile)| {
@@ -475,7 +476,6 @@ impl EntryLauncher {
         Reports {
             adapters: self.adapters.iter().filter_map(of).collect(),
             state: self.state_dir.clone(),
-            since: SystemTime::now(),
             running: self.running.clone(),
         }
     }
@@ -497,37 +497,36 @@ struct Reports {
     adapters: BTreeMap<String, Reporter>,
     /// The default state directory.
     state: PathBuf,
-    /// What was written before is an earlier entry's.
-    since: SystemTime,
-    running: Arc<Mutex<Option<String>>>,
+    running: Running,
 }
 
 impl Reports {
-    /// The adapter started last, and its harness.
-    fn running(&self) -> Option<(String, &Reporter)> {
-        let harness = self.running.lock().ok()?.clone()?;
+    /// The adapter started last, its harness and when it was started.
+    fn running(&self) -> Option<(String, SystemTime, &Reporter)> {
+        let (harness, since) = self.running.lock().ok()?.clone()?;
         let adapter = self.adapters.get(&harness)?;
-        Some((harness, adapter))
+        Some((harness, since, adapter))
     }
 
     /// Its processes that run now; before any, those of the default directory.
     fn processes(&self) -> Vec<serde_json::Value> {
         let running = self.running();
-        daimon_core::lease::alive(running.map_or(&self.state, |(_, a)| &a.state))
+        daimon_core::lease::alive(running.map_or(&self.state, |(.., a)| &a.state))
     }
 
-    /// A report that this entry's adapter wrote, for `harness`.
-    fn read(&self, path: &Path, harness: &str) -> Option<serde_json::Value> {
+    /// A report the adapter of `harness` wrote after it was started: an
+    /// earlier one, also of the same harness, is not of what runs now.
+    fn read(path: &Path, harness: &str, since: SystemTime) -> Option<serde_json::Value> {
         let written = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
         let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-        (written >= self.since && report["harness"] == harness).then_some(report)
+        (written >= since && report["harness"] == harness).then_some(report)
     }
 
     /// Adds to the health what the adapter started last reported.
     fn add(&self, health: &mut serde_json::Value) {
         let running = self.running();
         let expected = |has: fn(&Reporter) -> bool| match &running {
-            Some((_, a)) => has(a),
+            Some((.., a)) => has(a),
             None => self.adapters.values().any(has),
         };
         for (field, file, expected) in [
@@ -538,7 +537,7 @@ impl Reports {
         ] {
             let report = running
                 .as_ref()
-                .and_then(|(harness, a)| self.read(&a.state.join(file), harness));
+                .and_then(|(harness, since, a)| Self::read(&a.state.join(file), harness, *since));
             if let Some(report) = report {
                 health[field] = report;
             } else if expected {
@@ -684,6 +683,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("switch-harness") {
         std::process::exit(switch::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("end-leftover") {
+        std::process::exit(leftover::cli(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("rollback-check") {
         std::process::exit(rollback::cli(&args[1..]));
     }
@@ -691,31 +693,31 @@ fn main() {
         std::process::exit(publication::hold_cli(&args[1..]));
     }
     if args.first().map(String::as_str) == Some("check") {
-        std::process::exit(release::check_cli(&args[1..]));
-    }
-    if args.first().map(String::as_str) == Some("sources") {
-        std::process::exit(sources::cli(&args[1..]));
+        std::process::exit(start::cli(&args[1..]));
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | check <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | rollback-check <config.json> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | check <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
     let path = PathBuf::from(path);
     let release = release::Release::here();
+    let trial = crossing::gate(&path, release.as_ref());
     let config = match release::load(&path, release.as_ref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("bad config: {e}");
+            trial.failed(&format!("bad config: {e}"));
             std::process::exit(2);
         }
     };
-    match run(config, &path, release) {
+    match run(config, &path, release, &trial) {
         Ok(Ended::Done) => {}
         Ok(Ended::Crossed) => std::process::exit(release::CROSSED),
         Err(e) => {
             eprintln!("daimon-entry failed: {e}");
+            trial.failed(&e);
             std::process::exit(1);
         }
     }
@@ -758,14 +760,45 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
     }
 }
 
+/// Opens the core of a topic in its store.
+fn open_core(store: &Path, config: CoreConfig) -> Result<Core, String> {
+    let store = Store::open(store).map_err(|e| e.to_string())?;
+    Core::open(store, config, Timestamp::now()).map_err(|e| e.to_string())
+}
+
+/// The core as this topic is served: its conversation is here, on a harness
+/// that has its adapter.
+fn set_home(
+    core: &mut Core,
+    config: &Config,
+    identity: Option<String>,
+    harnesses: &[String],
+) -> Result<(), String> {
+    // A copy a handover imported runs here once the flag released it (also
+    // after a restart between the release and this point).
+    handover::activate(core, &ConversationId::new(&config.conversation.id))?;
+    if let Some(text) = identity {
+        core.set_standing_identity(text);
+    }
+    // The seed is of the first session alone: a topic that has one starts
+    // without it, whatever became of its file.
+    let bound = bound_harness(core, &config.conversation.id);
+    let seed = if bound.is_none() {
+        seed_text(config)?
+    } else {
+        None
+    };
+    prepare(core, config, seed).map_err(|e| e.to_string())?;
+    bound_harness_served(core, config, harnesses)
+}
+
 /// The served conversation, created once with its seed.
 pub(crate) fn prepare(
     core: &mut Core,
     config: &Config,
     seed: Option<String>,
 ) -> Result<(), CoreError> {
-    let workspace = config.dir.join("workspace");
-    let _ = std::fs::create_dir_all(&workspace);
+    let workspace = workspace(config);
     bind_home(
         core,
         config,
@@ -783,6 +816,10 @@ pub(crate) fn prepare(
             arbiter: false,
         },
     )
+}
+
+fn workspace(config: &Config) -> PathBuf {
+    config.dir.join("workspace")
 }
 
 /// Creates the served conversation and binds its first native session with
@@ -873,26 +910,28 @@ fn writer_lock(
     }
 }
 
+/// Starts the entry and serves. Until `trial` is told that it is ready it
+/// takes no message, starts no worker and resumes no goal: one that fails
+/// before leaves the topic as a restart does.
 fn run(
     mut config: Config,
-    path: &std::path::Path,
+    path: &Path,
     release: Option<release::Release>,
+    trial: &crossing::Trial,
 ) -> Result<Ended, String> {
+    let start::Start {
+        control,
+        standing,
+        publication,
+        lacks,
+        // Refused below, once it is known that this entry is the one.
+        identity: _,
+    } = start::Start::of(path, &config, release.as_ref())?;
+    for lack in lacks {
+        eprintln!("daimon-entry: it serves without this: {lack}");
+    }
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
-    if let Some(file) = &config.relay_secret {
-        media::secret(file)?;
-    }
-    let control = operator::control_secret(&config)?;
-    let standing = config
-        .standing_identity
-        .as_ref()
-        .map(|file| Arc::new(identity::Identity::new(file, &config.dir)));
-    // A role whose duties cannot be read refuses the start.
-    if let Some(role) = &config.role {
-        role.duties()?;
-    }
-    // So does a body orientation or a DMK writer that is not valid.
-    body::check(&config)?;
+    let _ = std::fs::create_dir_all(workspace(&config));
     let key = ConversationKey::new(&config.conversation.id);
     // Opening makes the store when there is none, so it has a path to lock.
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
@@ -901,43 +940,20 @@ fn run(
     // to start. The lock lives beside the flag store both engines share and is
     // held for the life of this process (released by the kernel when it ends).
     let _writer = writer_lock(&config.flag_store, &key)?;
+    let held = start::held(&store, &key)?;
     // The lists are this release's while it runs, whatever `current` names.
     // Written under the lock: a second entry leaves the first one's as they are.
     let follower = match release {
         Some(release) => {
             let dir = config.dir.join("run");
-            let lists = release::lists(&mut config, &release, &dir)?;
+            let lists = release::Lists::copy(&mut config, &release, &dir)?;
             Some(Arc::new(release::Follower::new(
-                release,
-                path,
-                lists,
-                &config.conversation.id,
+                release, path, &config, lists,
             )))
         }
         None => None,
     };
-    let launcher = EntryLauncher {
-        adapters: config.harness_adapters()?,
-        state_dir: adapter_state(&config),
-        attachments: config.attachments(),
-        running: Arc::default(),
-    };
-    launcher.check()?;
-    // One writer: the flag must name this core the owner before it serves,
-    // or a handover must be moving the conversation here (a held start).
-    let owner = store.owner(&key).map_err(|e| e.to_string())?;
-    let moving = store.handover(&key).map_err(|e| e.to_string())?;
-    let held = match (&owner.engine, &moving) {
-        (Engine::New, None) => false,
-        (Engine::New, Some(_)) => return Err(format!("{key} has a handover in progress")),
-        (Engine::Old, Some(h)) if h.to == Engine::New => true,
-        (Engine::Old, _) => {
-            return Err(format!(
-                "the engine flag names {} the owner of {key}; assign it to new, or move it here by R2 (runbook)",
-                owner.engine
-            ));
-        }
-    };
+    let launcher = EntryLauncher::of(&config)?;
     // No valid standing identity refuses the start. Not silent: holding the
     // writer lock, and with the flag naming this engine the owner, its
     // identity episode is opened first (#1848); a blocked duplicate never
@@ -962,9 +978,7 @@ fn run(
     let flag = Arc::new(Flag(Mutex::new(store)));
     ledger::install(flag.clone());
 
-    let core_store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
-    let mut core = Core::open(core_store, core_config(&config), Timestamp::now())
-        .map_err(|e| e.to_string())?;
+    let mut core = open_core(&config.dir.join("core.sqlite"), core_config(&config))?;
     if held {
         let ended = handover::incoming(
             &mut core,
@@ -979,30 +993,38 @@ fn run(
             return Ok(Ended::Done);
         }
     }
-    // A copy a handover imported runs here once the flag released it (also
-    // after a restart between the release and this point).
-    handover::activate(&mut core, &ConversationId::new(&config.conversation.id))?;
+    let harnesses = launcher.harnesses();
+    set_home(&mut core, &config, text, &harnesses)?;
     // The other entries of this engine find it by its name (#1778).
     flag.with(|s| s.register_conversation(&key, &config.conversation.name, now()))
         .ok_or("engine flag store poisoned")?
         .map_err(|e| e.to_string())?;
-    if let Some(text) = text {
-        core.set_standing_identity(text);
-    }
-    // The seed is of the first session alone: a topic that has one starts
-    // without it, whatever became of its file.
-    let bound = bound_harness(&core, &config.conversation.id);
-    let seed = if bound.is_none() {
-        seed_text(&config)?
-    } else {
-        None
+    // Everything that can fail comes before anything that acts.
+    let alerting = match config.alerts.clone() {
+        Some(a) => Some((a, alerts::load(&config)?)),
+        None => None,
     };
-    prepare(&mut core, &config, seed).map_err(|e| e.to_string())?;
-    let harnesses = launcher.harnesses();
-    bound_harness_served(&core, &config, &harnesses)?;
-    for stale in launcher.default_reports() {
-        let _ = std::fs::remove_file(stale);
-    }
+    let writer = match &config.app_stream {
+        Some(app) => Some(stream::Writer::new(
+            &app.store,
+            &config.human,
+            &config.conversation.id,
+        )?),
+        None => None,
+    };
+    let publishing = match publication {
+        Some((cfg, path)) => {
+            let (dir, human, id) = (&config.dir, &config.human, &config.conversation.id);
+            let publisher = publication::Publisher::open(cfg, dir, human, id)?;
+            Some((Arc::new(publisher), door::open(&path)?))
+        }
+        None => None,
+    };
+    let door = config.door.as_deref().map(door::open).transpose()?;
+    let listener = TcpListener::bind(&config.status).map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let mut ready = std::fs::File::create(&config.ready_file)
+        .map_err(|e| format!("{}: {e}", config.ready_file.display()))?;
     let reports = launcher.reports();
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
@@ -1031,8 +1053,7 @@ fn run(
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         std::thread::spawn(move || gateway::run(&handle, &config, &flag));
     }
-    if let Some(a) = config.alerts.clone() {
-        let state = alerts::load(&config)?;
+    if let Some((a, state)) = alerting {
         let (handle, config, flag, identity) = (
             handle.clone(),
             config.clone(),
@@ -1043,8 +1064,7 @@ fn run(
             alerts::run(&handle, &config, &a, &flag, identity.as_ref(), state);
         });
     }
-    if let Some(app) = &config.app_stream {
-        let writer = stream::Writer::new(&app.store, &config.human, &config.conversation.id)?;
+    if let Some(writer) = writer {
         let (handle, home, space) = (
             handle.clone(),
             config.conversation.id.clone(),
@@ -1056,17 +1076,7 @@ fn run(
         let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || identity.watch(&handle, &config));
     }
-    if let Some((cfg, path)) = publication::configured(
-        config.matrix_publication.as_ref(),
-        config.publication_socket.as_ref(),
-    )? {
-        let publisher = Arc::new(publication::Publisher::open(
-            cfg,
-            &config.dir,
-            &config.human,
-            &config.conversation.id,
-        )?);
-        let listener = door::open(&path)?;
+    if let Some((publisher, listener)) = publishing {
         let socket = Arc::new(publication::Socket {
             handle: handle.clone(),
             config: config.clone(),
@@ -1076,13 +1086,10 @@ fn run(
         });
         std::thread::spawn(move || publication::serve(&listener, &socket));
     }
-    if let Some(path) = &config.door {
-        let listener = door::open(path)?;
+    if let Some(listener) = door {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         std::thread::spawn(move || door::serve(&listener, &handle, &config, &flag));
     }
-    let listener = TcpListener::bind(&config.status).map_err(|e| e.to_string())?;
-    let addr = listener.local_addr().map_err(|e| e.to_string())?;
     {
         let handle = handle.clone();
         let home = config.conversation.id.clone();
@@ -1112,12 +1119,12 @@ fn run(
             });
         });
     }
-    let mut ready = std::fs::File::create(&config.ready_file).map_err(|e| e.to_string())?;
     let _ = writeln!(
         ready,
         "{}",
         json!({ "status": addr.to_string(), "pid": std::process::id() })
     );
+    trial.ready();
     if let Some(follower) = &follower {
         let (follower, handle) = (follower.clone(), handle.clone());
         std::thread::spawn(move || follower.run(&handle));
@@ -1343,7 +1350,18 @@ mod tests {
         let plugins = json!({"harness": "other", "plugins": []});
         write(&shared, "plugins.json", plugins, SystemTime::now());
         launcher.started(&HarnessName::new("h"));
+        assert_eq!(
+            health(),
+            json!({"mcp_servers": unknown, "plugins": unknown})
+        );
+        write(&shared, "mcp-servers.json", mine.clone(), SystemTime::now());
         assert_eq!(health(), json!({"mcp_servers": mine, "plugins": unknown}));
+        // The same harness started again, and wrote nothing yet.
+        launcher.started(&HarnessName::new("h"));
+        assert_eq!(
+            health(),
+            json!({"mcp_servers": unknown, "plugins": unknown})
+        );
     }
 
     /// A start whose configuration has no adapter for the harness the

@@ -376,7 +376,6 @@ fn hold_cli_inner(args: &[String]) -> Result<Value, (i32, String)> {
     .map_err(failed)
 }
 
-/// The socket's configuration: both or neither.
 /// What the publications need to be served, read only: the paired human.
 pub(crate) fn check(cfg: &PublicationConfig, human: &str) -> Result<i64, String> {
     let failed = |e: &dyn std::fmt::Display| format!("matrix_publication: {e}");
@@ -387,6 +386,7 @@ pub(crate) fn check(cfg: &PublicationConfig, human: &str) -> Result<i64, String>
         .map_err(|_| failed(&format!("the paired human {human} is not a Telegram id")))
 }
 
+/// The socket's configuration: both or neither.
 pub(crate) fn configured(
     cfg: Option<&PublicationConfig>,
     socket: Option<&PathBuf>,

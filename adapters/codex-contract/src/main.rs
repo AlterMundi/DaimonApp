@@ -95,6 +95,9 @@ struct Codex {
     skills: Value,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Picture>>,
+    /// The turns that run and were not given here, by their thread: a
+    /// subagent's, or a continuation that nobody granted.
+    others: BTreeMap<String, String>,
 }
 
 struct OpenParams {
@@ -391,10 +394,10 @@ impl Codex {
     }
 
     /// What Codex says it runs now, over every thread it has loaded (its
-    /// subagents too): a turn, or a command that a turn left in a background
-    /// terminal, which no longer shows in the thread's status. Asked at this
-    /// moment, never remembered; what it does not answer is not rest.
-    fn runs(&mut self, kit: &mut Kit) -> Result<(), String> {
+    /// subagents too): a turn, or else the commands that turns left in
+    /// background terminals, which do not show in a thread's status. Asked at
+    /// this moment, never remembered; what it does not answer is not known.
+    fn at_work(&mut self, kit: &mut Kit) -> Result<Vec<String>, String> {
         let mut p = self.proc.take().ok_or("app-server not running")?;
         let mut ask = |method: &str, params: Value| {
             kit.rpc(&mut p, method, &params, LOOK)
@@ -408,35 +411,36 @@ impl Codex {
                 let more = page["data"]
                     .as_array()
                     .ok_or("Codex does not list its threads")?;
-                let more = more.iter().filter(|t| **t != self.thread);
-                threads.extend(more.cloned());
+                threads.extend(more.iter().filter(|t| **t != self.thread).cloned());
                 cursor = page["nextCursor"].clone();
                 if cursor.is_null() {
                     break;
                 }
             }
+            let mut left = Vec::new();
             for thread in threads {
                 let read = ask("thread/read", json!({ "threadId": thread }))?;
                 if !matches!(
                     read["thread"]["status"]["type"].as_str(),
                     Some("idle" | "notLoaded" | "systemError")
                 ) {
-                    return Err("a thread of Codex is at work (a subagent)".to_string());
+                    return Err(if thread == self.thread {
+                        "Codex is in a turn it opened by itself".to_string()
+                    } else {
+                        "a subagent of Codex is at work".to_string()
+                    });
                 }
-                let left = ask(
+                let terminals = ask(
                     "thread/backgroundTerminals/list",
                     json!({ "threadId": thread }),
                 )?;
-                let left = left["data"]
+                let terminals = terminals["data"]
                     .as_array()
                     .ok_or("Codex does not list its background terminals")?;
-                if !left.is_empty() {
-                    let names = left.iter().filter_map(|t| t["command"].as_str());
-                    let names: Vec<String> = names.map(|c| c.chars().take(80).collect()).collect();
-                    return Err(format!("in the background: {}", names.join("; ")));
-                }
+                let commands = terminals.iter().map(|t| t["command"].as_str());
+                left.extend(commands.map(|c| c.unwrap_or("a command").chars().take(80).collect()));
             }
-            Ok(())
+            Ok(left)
         })();
         self.proc = Some(p);
         looked
@@ -529,6 +533,14 @@ impl Codex {
             return out;
         }
         let p = &v["params"];
+        if let (Some(t), Some(id)) = (p["threadId"].as_str(), p["turn"]["id"].as_str()) {
+            let given = self.starting || self.turn.as_deref() == Some(id);
+            if method == "turn/started" && (self.another_thread(p) || !given) {
+                self.others.insert(t.into(), id.into());
+            } else if method == "turn/completed" {
+                self.others.remove(t);
+            }
+        }
         if self.another_thread(p) {
             // A subagent's thread (`spawn_agent`, `followup_task`): its
             // messages, drafts, turns and status are told to the parent
@@ -955,6 +967,7 @@ impl Backend for Codex {
             work_receipt: true,
             controller_tools: true,
             close_at_rest: true,
+            halt: true,
             attachments: vec!["image/*".into()],
             ..Capabilities::default()
         })
@@ -1009,8 +1022,13 @@ impl Backend for Codex {
         let ws = self.workspace.clone();
         self.start(kit, &ws)?;
         let req = self.reopen_req();
-        self.resume(kit, &req, &ws.display().to_string(), START)
-            .map_err(|e| e.to_string())
+        let resumed = self.resume(kit, &req, &ws.display().to_string(), START);
+        if resumed.is_err() {
+            // It runs without the thread, and would be taken for the revived
+            // one: the next turn starts another and asks again.
+            self.kill(kit);
+        }
+        resumed.map_err(|e| e.to_string())
     }
 
     fn opens_files(&self) -> bool {
@@ -1062,6 +1080,24 @@ impl Backend for Codex {
                 &json!({ "threadId": self.thread, "turnId": turn }),
                 None,
             );
+        }
+    }
+
+    fn runs(&mut self, kit: &mut Kit) -> Result<Vec<String>, String> {
+        if self.proc.is_none() {
+            return Ok(Vec::new());
+        }
+        if self.turn.is_some() || self.starting {
+            return Err("Codex is in a turn".into());
+        }
+        self.at_work(kit)
+    }
+
+    fn halt(&mut self, kit: &mut Kit) {
+        self.interrupt(kit);
+        for (thread, turn) in self.others.clone() {
+            let turn = json!({ "threadId": thread, "turnId": turn });
+            let _ = self.send("turn/interrupt", &turn, None);
         }
     }
 
@@ -1178,7 +1214,14 @@ impl Backend for Codex {
         if self.turn.is_some() || self.starting {
             return Err(Unrest::Ending("Codex is in a turn".into()));
         }
-        self.runs(kit).map_err(Unrest::Works)
+        match self.at_work(kit) {
+            Ok(left) if left.is_empty() => Ok(()),
+            Ok(left) => Err(Unrest::Works(format!(
+                "in the background: {}",
+                left.join("; ")
+            ))),
+            Err(why) => Err(Unrest::Works(why)),
+        }
     }
 
     fn shutdown(&mut self, _kit: &mut Kit) {

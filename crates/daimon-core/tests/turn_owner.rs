@@ -118,6 +118,38 @@ fn a_stop_reaches_a_worker_that_already_waits() {
     assert_eq!(s.outcome_of(&original), "interrupted");
 }
 
+/// #1893: a worker that said why its session does not open waits for that to
+/// end, and opens it itself; what was written meanwhile is served then.
+#[test]
+fn a_worker_opens_the_session_it_could_not_open_before() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "x");
+    s.exit(&sid);
+    up(&mut s, &sid);
+    let reason = "a process may still write it".to_string();
+    let ended = false;
+    s.event(&sid, AdapterEvent::OpenFailed { reason, ended });
+    let waits = s.say("c1", "Waits");
+    let work = |s: &mut Sim| s.take_request(&sid, |r| matches!(r, Request::Prepare { .. }));
+    assert!(
+        work(&mut s).is_none(),
+        "sent to a session that did not open"
+    );
+    let native_session = format!("native-{sid}");
+    let identity = "b@e".to_string();
+    s.event(
+        &sid,
+        AdapterEvent::Opened {
+            native_session,
+            identity: IdentityCheck::Attestation { identity },
+            recovered: Vec::new(),
+        },
+    );
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "Done");
+    assert_eq!(s.outcome_of(&waits), "settled");
+}
+
 /// A stop is confirmed when nothing of it can run, not when the session opens:
 /// the worker that cannot open it says whether what ran before has ended.
 #[test]
@@ -176,11 +208,7 @@ fn a_session_that_never_opens_again_can_be_left_after_a_stop() {
         let told: Vec<_> = told.collect();
         let of = |what: &str| told.iter().filter(|t| t.contains(what)).count();
         let cut = 1 + usize::from(steer.is_some_and(|id| s.outcome_of(&id) == "uncertain"));
-        assert_eq!(
-            (of("cannot confirm"), of("Stopped. Nothing")),
-            (cut, 1),
-            "{told:?}"
-        );
+        assert_eq!((of("cannot confirm"), of("Stopped")), (cut, 1), "{told:?}");
     }
 }
 

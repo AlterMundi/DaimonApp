@@ -283,8 +283,15 @@ class AppServer:
             elif self.goal_control(msg) or self.asked_what_runs(msg, method, p):
                 pass
             elif method == 'turn/interrupt':
-                # A turn that already ended (or an automatic one being stopped).
+                # A turn that already ended (or an automatic one being stopped),
+                # or a subagent's, by its own thread and turn.
                 self.ok(msg, {})
+                agent = p.get('threadId')
+                if p.get('turnId') == f'turn-of-{agent}' and any(w[1] == agent for w in self.left):
+                    self.left = [w for w in self.left if w[1] != agent]
+                    (self.state / 'agent-interrupted').write_text(agent)
+                    self.emit({'method': 'turn/completed', 'params': {
+                        'threadId': agent, 'turn': {'id': p['turnId'], 'status': 'interrupted', 'items': []}}})
             elif method == 'turn/steer':
                 self.fail(msg, 'no active turn')
             else:
@@ -298,7 +305,7 @@ class AppServer:
         if (self.state / 'no-lists').exists():
             return False
         self.left = [w for w in self.left if w[0] > time.monotonic()]
-        agents = [f'agent-{n}' for n, w in enumerate(self.left) if w[1]]
+        agents = [w[1] for w in self.left if w[1]]
         if method == 'thread/loaded/list':
             self.ok(msg, {'data': [self.thread['id'], *agents], 'nextCursor': None})
         elif method == 'thread/read':
@@ -556,7 +563,11 @@ class AppServer:
             self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': aside(d), 'phase': 'commentary'})
         self.first_work(turn, d, text)
         if d.get('background'):
-            self.left.append((time.monotonic() + float(d['background']) / 1000.0, d.get('task_type') == 'local_agent'))
+            agent = f'agent-{uuid.uuid4()}' if d.get('task_type') == 'local_agent' else None
+            self.left.append((time.monotonic() + float(d['background']) / 1000.0, agent))
+            if agent:
+                self.emit({'method': 'turn/started', 'params': {
+                    'threadId': agent, 'turn': {'id': f'turn-of-{agent}', 'status': 'inProgress', 'items': []}}})
         if d.get('subagent'):
             self.subagent(turn)
         command = {'type': 'commandExecution', 'id': 'long', 'command': 'sleep', 'status': 'inProgress'}

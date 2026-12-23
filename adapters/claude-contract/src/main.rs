@@ -50,6 +50,7 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         work_receipt: true,
         controller_tools: true,
         close_at_rest: true,
+        halt: true,
         attachments: vec!["image/*".into(), "audio/*".into()],
         ..Capabilities::default()
     })
@@ -304,6 +305,9 @@ impl Backend for Claude {
     }
     fn leave(&mut self) -> bool {
         self.0.leave()
+    }
+    fn runs(&mut self, _kit: &mut Kit) -> Result<Vec<String>, String> {
+        self.0.runs()
     }
     fn shutdown(&mut self, _kit: &mut Kit) {
         self.0.shutdown();

@@ -646,7 +646,7 @@ class Sdk(Harness):
                    'tasks': [{'task_id': w[2].get('task_id') or 'task-' + w[1],
                               'task_type': w[2].get('task_type') or 'local_bash', 'description': 'work',
                               **({} if w[2].get('list_anon') else {'tool_use_id': w[1]})}
-                             for w in self.wakes if w[2].get('wake') != 'at_close']})
+                             for w in self.wakes if w[2].get('wake') not in ('at_close', 'unlisted')]})
 
     def notified(self, tool, d):
         named = {} if d.get('wake_anon') else {'tool_use_id': tool}
@@ -662,11 +662,13 @@ class Sdk(Harness):
         self.notified(tool, d)
         if d.get('wake') == 'notice':
             return
-        time.sleep(float(d.get('wake_late') or 0) / 1000.0)
+        if self.nap(d.get('wake_late')):
+            return self.interrupted()
         self.said = '' if d.get('wake') == 'silent' else d.get('wake_text') or 'Background report'
         if self.said:
             self.draft('Reading the result')
-            time.sleep(float(d.get('wake_slow') or 0) / 1000.0)
+            if self.nap(d.get('wake_slow')):
+                return self.interrupted()
             self.answer_part(self.said)
         self.stop_hook(False)
         self.finished()
@@ -682,6 +684,42 @@ class Sdk(Harness):
             self.result(subtype='success', is_error=True, api_error_status=429, result='limit')
         else:
             self.result(subtype='success', is_error=True, api_error_status=529, result='Overloaded')
+
+    def nap(self, ms):
+        """Its own turn works for this long; true once it is interrupted."""
+        ends = time.monotonic() + float(ms or 0) / 1000.0
+        while (left := ends - time.monotonic()) > 0:
+            try:
+                ev = self.events.get(timeout=left)
+            except queue.Empty:
+                break
+            if self.is_interrupt(ev):
+                return True
+            if ev == 'EOF':  # it goes on, and nobody can interrupt it
+                time.sleep(max(0, ends - time.monotonic()))
+                self.events.put(ev)
+                break
+            self.deferred.append(ev)
+        return False
+
+    def agents(self):
+        return [w for w in self.wakes if w[2].get('task_type') == 'local_agent']
+
+    def rests(self):
+        """As 2.1.354: never `idle` while a subagent works in the background."""
+        if not self.agents():
+            self.state_changed('idle')
+
+    def end_agents(self):
+        """An interrupt ends them, also with no turn; a command goes on."""
+        ended = self.agents()
+        self.wakes = [w for w in self.wakes if w not in ended]
+        for _, tool, d in ended:
+            self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session,
+                       'task_id': d.get('task_id') or 'task-' + tool, 'tool_use_id': tool, 'status': 'stopped', 'summary': 'stopped'})
+        if ended:
+            (self.state / 'agent-interrupted').touch()
+            self.tasks()
 
     def interrupted(self):
         self.result(subtype='error_during_execution', is_error=True, errors=['interrupted'])
@@ -744,7 +782,7 @@ class Sdk(Harness):
                 if w[2].get('wake') != 'notice':
                     self.state_changed('running')
                 self.wake(*w[1:])
-                self.state_changed('idle')
+                self.rests()
             ev = self.get(0.05 if self.wakes else 1.0)
             if ev is None:
                 continue
@@ -776,7 +814,9 @@ class Sdk(Harness):
                         time.sleep(float(slow.read_text()))
                     self.respond(ev['request_id'], {'commands': []})
                 elif req.get('subtype') == 'interrupt':
+                    self.end_agents()
                     self.receipt(ev)
+                    self.rests()
                 else:
                     self.respond(ev['request_id'], {})
                 continue
@@ -784,4 +824,4 @@ class Sdk(Harness):
             if text is not None:
                 self.state_changed('running')
                 self.turn(text)
-                self.state_changed('idle')
+                self.rests()

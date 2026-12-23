@@ -218,6 +218,7 @@ impl Core {
     pub(crate) fn pump(&mut self) {
         let ids: Vec<ConversationId> = self.state.conversations.keys().cloned().collect();
         for id in ids {
+            self.halt(&id);
             self.confirm_stop(&id);
             self.pump_conversation(&id);
         }
@@ -231,9 +232,13 @@ impl Core {
         let conv = self.state.conversations.get(id);
         self.live_turn_of(id).is_some()
             || self.checks_out(id)
+            || self.halting(id).is_some()
             || conv.and_then(|c| c.session.as_ref()).is_some_and(|sid| {
                 self.left.contains(sid)
-                    || self.links.get(sid).is_some_and(|l| l.leaving().is_some())
+                    || self
+                        .links
+                        .get(sid)
+                        .is_some_and(|l| l.leaving().is_some() || l.closes())
                     || (!self.link(sid).alone && !self.open_attempts(sid).is_empty())
             })
     }
@@ -259,6 +264,15 @@ impl Core {
             "the current turn was asked to stop and it has not ended".into()
         } else if self.checks_out(id) {
             "a check for its goal's wait is still running".into()
+        } else if let Some((_, halt)) = self.halting(id) {
+            let own = halt.runs.clone();
+            own.unwrap_or(format!(
+                "the {harness} worker has not said yet that no turn runs"
+            ))
+        } else if link.is_some_and(|l| l.shut) {
+            format!("{harness} is in a turn it opened by itself")
+        } else if link.is_some_and(|l| l.closing.is_some()) {
+            format!("the {harness} worker is about to leave")
         } else {
             "the last turn has not said whether it took a message".into()
         }
@@ -282,11 +296,8 @@ impl Core {
             conversation: id.clone(),
             stopped: true,
         });
-        self.notice_home(
-            id,
-            Vec::new(),
-            "Stopped. Nothing more runs in this conversation until you resume it.".into(),
-        );
+        let text = self.stopped_text(id);
+        self.notice_home(id, Vec::new(), text);
     }
 
     /// This running turn declined a steer of it.
@@ -317,7 +328,7 @@ impl Core {
         // on until it is gone, also where nobody asked for a stop (a deadline).
         // So may a steer that has no answer yet.
         let link = self.link(&sid);
-        let busy = link.leaving().is_some() || link.closing.is_some() || link.steers_due.is_some();
+        let busy = link.leaving().is_some() || link.closes() || link.steers_due.is_some();
         if session.state != SessionState::Open || !link.opened || busy {
             return;
         }

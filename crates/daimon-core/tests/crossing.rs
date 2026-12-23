@@ -54,7 +54,27 @@ fn answer(s: &mut Sim, sid: &SessionId, answer: CloseAnswer) {
 }
 
 fn stays(why: &str) -> CloseAnswer {
-    CloseAnswer::Stays { why: why.into() }
+    CloseAnswer::Stays {
+        why: why.into(),
+        shut: false,
+    }
+}
+
+/// Asked, it says that it is at rest: the moment to leave at.
+fn rests(s: &mut Sim, sid: &SessionId) -> u64 {
+    assert!(asked(s, sid));
+    assert_eq!(s.core.resting(), None);
+    answer(s, sid, CloseAnswer::Rests);
+    s.core.resting().unwrap()
+}
+
+/// The entry says to leave; whether the adapter was told.
+fn leave(s: &mut Sim, sid: &SessionId) -> bool {
+    let moment = s.core.resting().unwrap();
+    let t = s.t();
+    assert!(s.core.leave(t, moment).unwrap());
+    s.drain();
+    s.take_request(sid, |r| *r == Request::Leave).is_some()
 }
 
 fn why(s: &Sim) -> String {
@@ -87,8 +107,11 @@ fn it_leaves_only_once_the_adapter_says_it_is_at_rest() {
     assert!(why(&s).starts_with("a turn runs"), "{}", why(&s));
     s.complete(&sid, &turn, "hello");
     assert!(asked(&mut s, &sid));
-    answer(&mut s, &sid, CloseAnswer::Closing);
-    assert!(!s.core.crossed(), "it accepted; it has not ended");
+    answer(&mut s, &sid, CloseAnswer::Rests);
+    assert!(!s.core.crossed(), "it is at rest; nobody said to leave");
+    assert!(why(&s).contains("v2 looks whether it can start"));
+    assert!(leave(&mut s, &sid));
+    assert!(!s.core.crossed(), "it was told; it has not ended");
     // What arrives now waits for the next version.
     let waits = s.say("c1", "are you there?");
     assert!(s.take_prepare(&sid).is_none());
@@ -112,11 +135,13 @@ fn only_a_delivery_on_its_way_keeps_it() {
     s.drain();
     update(&mut s, Some("v2"));
     assert!(asked(&mut s, &sid));
-    answer(&mut s, &sid, CloseAnswer::Closed);
-    assert!(!s.core.crossed());
+    answer(&mut s, &sid, CloseAnswer::Rests);
+    assert_eq!(s.core.resting(), None);
     assert_eq!(why(&s), "a message is being sent");
     let t = s.t();
     s.core.delivery_unacknowledged(t, &delivery).unwrap();
+    assert!(leave(&mut s, &sid));
+    answer(&mut s, &sid, CloseAnswer::Closed);
     assert!(s.core.crossed());
     // Nor one that a person resolved, sent again or dismissed.
     for action in [ResolveAction::SendAgain, ResolveAction::Dismissed] {
@@ -159,7 +184,8 @@ fn no_answer_and_no_capability_are_not_rest() {
 fn a_withdrawn_update_serves_again() {
     let (mut s, sid) = idle();
     update(&mut s, Some("v2"));
-    assert!(asked(&mut s, &sid));
+    rests(&mut s, &sid);
+    assert!(leave(&mut s, &sid));
     answer(&mut s, &sid, CloseAnswer::Closed);
     s.exit(&sid);
     s.say("c1", "hi");
@@ -169,68 +195,153 @@ fn a_withdrawn_update_serves_again() {
     s.boot(&sid);
     s.serve(&sid, "hello");
 
-    // The worker accepts after that: nothing more is given to it.
+    // One that was only asked goes on as it was.
+    update(&mut s, Some("v2"));
+    rests(&mut s, &sid);
+    s.say("c1", "and now?");
+    assert!(s.take_prepare(&sid).is_none());
+    update(&mut s, None);
+    s.serve(&sid, "yes");
+    // An answer that comes after that says nothing.
     update(&mut s, Some("v2"));
     assert!(asked(&mut s, &sid));
     update(&mut s, None);
-    answer(&mut s, &sid, CloseAnswer::Closing);
+    answer(&mut s, &sid, CloseAnswer::Rests);
+    s.say("c1", "still there?");
+    s.serve(&sid, "yes");
+
+    // One that was told to leave is given nothing more, and is replaced.
+    update(&mut s, Some("v2"));
+    rests(&mut s, &sid);
+    assert!(leave(&mut s, &sid));
+    update(&mut s, None);
     s.say("c1", "and now?");
     assert!(s.take_prepare(&sid).is_none());
+    answer(&mut s, &sid, CloseAnswer::Closed);
     s.exit(&sid);
     s.boot(&sid);
     s.serve(&sid, "yes");
 }
 
-/// One that accepted and neither leaves nor says anything is replaced.
+/// A permission is of one moment: whatever begins after it ends it.
 #[test]
-fn a_worker_that_accepted_and_went_silent_is_ended() {
+fn work_that_begins_withdraws_the_close() {
     let (mut s, sid) = idle();
     update(&mut s, Some("v2"));
-    assert!(asked(&mut s, &sid));
-    answer(&mut s, &sid, CloseAnswer::Closing);
-    s.advance(50_000);
-    answer(&mut s, &sid, CloseAnswer::Closing);
-    s.advance(50_000);
-    assert!(s.ended.is_empty(), "it said so again");
-    s.advance(20_000);
-    assert_eq!(s.ended, std::slice::from_ref(&sid));
-    s.exit(&sid);
-    s.boot(&sid);
-    s.advance(20_000);
-    assert!(asked(&mut s, &sid), "the next one is asked");
+    let moment = rests(&mut s, &sid);
+    let waits = s.say("c1", "are you there?");
+    answer(&mut s, &sid, stays("it is in a turn"));
+    assert_eq!(why(&s), "it is in a turn");
+    let t = s.t();
+    assert!(!s.core.leave(t, moment).unwrap());
+    s.drain();
+    assert!(s.take_request(&sid, |r| *r == Request::Leave).is_none());
+    s.serve(&sid, "yes");
+    assert_ne!(s.original(&waits).phase, Phase::Queued);
+    // At rest again: another moment, and another question to the other one.
+    let again = rests(&mut s, &sid);
+    assert_ne!(again, moment);
+    // Nor is what was asked of one version a permission for another.
+    update(&mut s, Some("v3"));
+    assert!(s.core.resting().is_some_and(|m| m != again));
+    let t = s.t();
+    assert!(!s.core.leave(t, again).unwrap());
+    assert!(leave(&mut s, &sid));
+    answer(&mut s, &sid, CloseAnswer::Closed);
+    assert!(s.core.crossed());
 }
 
-/// It accepted for good: that `current` changes meanwhile, before or after
-/// its answer, takes nothing from how long it may stay silent.
+/// A turn that began in the very moment it left is not cut and not hidden:
+/// Stop is not confirmed while it runs, and what waits is served after it,
+/// however long it takes.
 #[test]
-fn an_accepted_close_is_recovered_whatever_is_current() {
-    let closing = || CloseAnswer::Closing;
-    let accepted = [vec![closing()], vec![closing(), CloseAnswer::Closed]];
-    for (answers, before, again) in accepted
-        .iter()
-        .flat_map(|a| [(a, true), (a, false)])
-        .flat_map(|(a, b)| [(a, b, false), (a, b, true)])
-    {
+fn a_turn_that_begins_as_it_leaves_ends_first() {
+    for (stopped, withdrawn) in [(false, false), (true, false), (false, true), (true, true)] {
+        let caps = Capabilities {
+            halt: true,
+            ..leaves()
+        };
+        let mut s = Sim::with(config(), Store::memory().unwrap(), caps);
+        let sid = s.conversation("c1", "alpha");
+        update(&mut s, Some("v2"));
+        rests(&mut s, &sid);
+        assert!(leave(&mut s, &sid));
+        if stopped {
+            // Nobody has said yet that it left, nor that nothing runs.
+            let t = s.t();
+            s.core.stop(t, &c("c1"), &human()).unwrap();
+            s.drain();
+            assert!(!confirmed(&s));
+        }
+        answer(
+            &mut s,
+            &sid,
+            CloseAnswer::Stays {
+                why: "it is in a turn".into(),
+                shut: true,
+            },
+        );
+        assert!(!s.core.crossed());
+        if withdrawn {
+            update(&mut s, None);
+        } else if !stopped {
+            assert!(why(&s).contains("in a turn"), "{}", why(&s));
+        }
+        let waits = s.say("c1", "are you there?");
+        s.started.clear();
+        if stopped {
+            s.advance(1_000);
+            assert!(!confirmed(&s), "it works");
+            s.advance(10_000);
+            assert_eq!(s.ended, std::slice::from_ref(&sid), "a person's Stop");
+            assert!(!confirmed(&s));
+            s.exit(&sid);
+            assert!(confirmed(&s));
+            continue;
+        }
+        s.advance(3_600_000);
+        assert!(s.ended.is_empty(), "nobody cuts it");
+        assert!(s.take_prepare(&sid).is_none());
+        assert_eq!(s.original(&waits).phase, Phase::Queued);
+        s.exit(&sid);
+        s.boot(&sid);
+        if !withdrawn {
+            // The next worker is asked first: served here, or there.
+            assert!(asked(&mut s, &sid));
+            answer(&mut s, &sid, stays("a task runs"));
+        }
+        s.serve(&sid, "yes");
+    }
+}
+
+fn confirmed(s: &Sim) -> bool {
+    let all = s.obs().deliveries;
+    all.iter().any(|d| d.text.starts_with("Stopped"))
+}
+
+/// One that was told to leave, and neither does nor says why not, is
+/// replaced, whatever is current by then. Nothing makes that time longer.
+#[test]
+fn a_worker_that_was_told_to_leave_and_is_silent_is_ended() {
+    for (withdrawn, again) in [(false, false), (true, false), (true, true)] {
         let (mut s, sid) = idle();
         update(&mut s, Some("v2"));
-        assert!(asked(&mut s, &sid));
-        if !before {
-            update(&mut s, None);
-        }
-        for a in answers {
-            answer(&mut s, &sid, a.clone());
-        }
-        if before {
+        rests(&mut s, &sid);
+        assert!(leave(&mut s, &sid));
+        if withdrawn {
             update(&mut s, None);
         }
         if again {
             update(&mut s, Some("v3"));
         }
         let waits = s.say("c1", "are you there?");
-        s.advance(50_000);
+        for _ in 0..11 {
+            s.advance(5_000);
+            answer(&mut s, &sid, CloseAnswer::Rests);
+        }
         assert!(s.ended.is_empty() && s.take_prepare(&sid).is_none());
-        s.advance(20_000);
-        let what = format!("{answers:?} before {before} again {again}");
+        s.advance(10_000);
+        let what = format!("withdrawn {withdrawn} again {again}");
         assert_eq!(s.ended, std::slice::from_ref(&sid), "{what}");
         s.exit(&sid);
         s.boot(&sid);
@@ -253,6 +364,7 @@ fn a_session_that_does_not_open_here_does_not_keep_it() {
         s.exit(&sid);
         s.advance(1_000);
     }
+    assert!(!leave(&mut s, &sid), "it has no worker to tell");
     assert!(s.core.crossed(), "{}", why(&s));
     assert_eq!(s.original(&waits).phase, Phase::Queued);
 }
@@ -266,6 +378,8 @@ enum Adapter {
     Silent,
     /// It dies at the first question; the next worker accepts.
     Dies,
+    /// It accepts, and a turn of its own begins before it is told to leave.
+    Wakes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -564,11 +678,13 @@ impl Run {
             }
             Adapter::Silent => {}
             Adapter::Dies if self.questions == 1 => self.worker_lost(),
-            Adapter::Accepts | Adapter::Dies => {
-                for answer in [CloseAnswer::Closing, CloseAnswer::Closed] {
-                    if !self.harness(AdapterEvent::Close { answer }) {
-                        break;
-                    }
+            Adapter::Accepts | Adapter::Dies | Adapter::Wakes => {
+                let rests = AdapterEvent::Close {
+                    answer: CloseAnswer::Rests,
+                };
+                if self.harness(rests) && self.adapter == Adapter::Wakes && self.questions == 1 {
+                    let answer = stays("it is in a turn");
+                    self.harness(AdapterEvent::Close { answer });
                 }
             }
         }
@@ -601,6 +717,10 @@ impl Run {
             {
                 match request {
                     Request::CloseAtRest => self.question(),
+                    Request::Leave => {
+                        let answer = CloseAnswer::Closed;
+                        self.harness(AdapterEvent::Close { answer });
+                    }
                     Request::Prepare { turn, inputs, .. } => {
                         if !self.harness(AdapterEvent::Prepared { turn: turn.clone() }) {
                             continue;
@@ -636,6 +756,10 @@ impl Run {
                 self.accounted = true;
                 continue;
             }
+            if let Some(moment) = self.s.core.resting() {
+                self.entry(|s, t| s.core.leave(t, moment).map(|_| ()));
+                continue;
+            }
             self.s.now += 1_000;
             self.entry(|s, t| s.core.tick(t));
         }
@@ -662,10 +786,12 @@ impl Run {
         if self.s.take_core_continuation(&self.sid).is_some() {
             self.wrong.push("a second one was started".into());
         }
-        let leaves = matches!(self.adapter, Adapter::Accepts | Adapter::Dies);
+        let leaves = !matches!(self.adapter, Adapter::Refuses | Adapter::Silent);
         if self.restarts > 1 || (!leaves && self.restarts > 0) {
             self.wrong.push(format!("{} restarts", self.restarts));
         }
+        // One that woke goes on here, before it is asked again.
+        let leaves = leaves && self.adapter != Adapter::Wakes;
         if leaves && self.fails.is_none() && self.control == Control::Nothing && self.restarts != 1
         {
             self.wrong.push("it never left".into());
@@ -687,6 +813,7 @@ fn a_continuation_refused_for_the_question_goes_on_exactly_once() {
         Adapter::Refuses,
         Adapter::Silent,
         Adapter::Dies,
+        Adapter::Wakes,
     ] {
         for message in [
             Message::Never,

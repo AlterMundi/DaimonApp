@@ -512,18 +512,18 @@ impl Sdk {
         self.proc.is_none() || (self.background.is_empty() && !self.working)
     }
 
-    /// Whether Claude does nothing that its end would cut (contract 1.14).
+    /// Whether Claude does nothing that its end would cut (contract 1.15).
     /// Its own word decides: `idle` is never said while a turn runs, nor once
     /// a task that ended is about to open one, before any of its words. A
     /// Claude that was given a prompt and does not say it cannot be told to be
-    /// at rest. What it
-    /// lists as work in the background is the kit's to tell. Neither says
-    /// anything of its scheduled wake-ups, nor of a process a tool detached.
+    /// at rest. What it lists as work in the background is the kit's to tell.
+    /// Neither says anything of its scheduled wake-ups, nor of a process a
+    /// tool detached.
     pub fn rest(&self) -> Result<(), Unrest> {
         if self.proc.is_none() {
             return Ok(());
         }
-        if self.woken {
+        if self.woken && self.idles != Some(false) {
             return Err(Unrest::Ending(
                 "a task in the background ended, and its turn may be still to come".into(),
             ));
@@ -551,6 +551,20 @@ impl Sdk {
         };
         p.close_input();
         true
+    }
+
+    /// What Claude runs, by its own word (contract 1.14): `idle` is never said
+    /// while a turn runs, nor once a task that ended opened one.
+    pub fn runs(&self) -> Result<Vec<String>, String> {
+        let turn = match self.idles {
+            Some(idle) => !idle,
+            None => self.working || self.woken,
+        };
+        if turn && self.proc.is_some() {
+            // It is not idle either while a subagent works in the background.
+            return Err("Claude is at work by itself".into());
+        }
+        Ok(self.tasks())
     }
 
     /// A frame about Claude's background tasks: a new list of them, or one

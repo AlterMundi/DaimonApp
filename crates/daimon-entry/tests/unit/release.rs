@@ -69,14 +69,16 @@ fn the_lists_stay_the_releases_own() {
         )
     };
     private(&source, &list("one"));
-    let mut adapter: AdapterFile = serde_json::from_value(json!({
-        "program": "a", "profile": "p", "mcp_servers": source
+    let mut config: Config = serde_json::from_value(json!({
+        "dir": "d", "flag_store": "f", "telegram": "t", "status": "s",
+        "ready_file": "r", "human": "1", "being": "b", "embodiment": "e",
+        "adapter": { "program": "a", "profile": "p", "mcp_servers": source },
+        "conversation": { "id": "1:2", "name": "n", "harness": "h" },
     }))
     .unwrap();
     let to = dir.path().join("run");
-    let harness = "h".to_string();
-    let lists = Lists::copy(&release, &to, std::iter::once((&harness, &mut adapter))).unwrap();
-    let copy = adapter.mcp_servers.unwrap();
+    let lists = Lists::copy(&mut config, &release, &to).unwrap();
+    let copy = config.adapter.mcp_servers.unwrap();
     let read = || std::fs::read_to_string(&copy).unwrap();
     assert!(read().contains("/r1/bin/one"), "{}", read());
     assert_eq!(copy.metadata().unwrap().permissions().mode() & 0o777, 0o600);
@@ -89,34 +91,4 @@ fn the_lists_stay_the_releases_own() {
     private(&source, "{");
     assert!(lists.refresh(&release).is_err());
     assert!(read().contains("/r1/bin/two"));
-}
-
-/// The seed is a dependency only until the first session.
-#[test]
-fn a_missing_seed_is_a_problem_only_before_the_first_session() {
-    let dir = tempfile::tempdir().unwrap();
-    let at = |name: &str| dir.path().join(name);
-    let entry = at("entry.json");
-    std::fs::create_dir_all(at("entry")).unwrap();
-    private(
-        &entry,
-        &json!({
-            "dir": at("entry"), "flag_store": at("flag"), "telegram": "t", "status": "s",
-            "ready_file": at("ready"), "human": "1", "being": "b", "embodiment": "e",
-            "adapter": { "program": "/bin/true", "profile": "p" },
-            "conversation": { "id": "1:2", "name": "n", "harness": "h", "seed_file": at("none") },
-        })
-        .to_string(),
-    );
-    let problems = check(&entry, None);
-    assert!(
-        problems.len() == 1 && problems[0].contains("seed"),
-        "{problems:?}"
-    );
-    let config = load(&entry, None).unwrap();
-    let store = daimon_core::Store::open(&config.dir.join("core.sqlite")).unwrap();
-    let mut core = Core::open(store, crate::core_config(&config), Timestamp::now()).unwrap();
-    crate::prepare(&mut core, &config, None).unwrap();
-    drop(core);
-    assert_eq!(check(&entry, None), Vec::<String>::new());
 }

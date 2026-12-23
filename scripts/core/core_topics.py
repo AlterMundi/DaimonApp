@@ -28,7 +28,8 @@ ENTRY = 'bin/daimon-entry'
 PROPERTIES = ('Id', 'ActiveState', 'SubState', 'MainPID', 'KillMode', 'Restart', 'RestartUSec', 'RestartSteps', 'RestartMaxDelayUSec',
               'RestartPreventExitStatus', 'SuccessExitStatus', 'StartLimitBurst', 'StartLimitIntervalUSec', 'NeedDaemonReload',
               'UnitFileState', 'ExecStart')
-CROSSED = '75'  # the exit status of an entry that leaves for `current`
+# The exit status of an entry that leaves for `current`, and those of one that does not start.
+CROSSED, FAILED = '75', ('1', '2')
 STARTS = 1  # seconds that a start which fails is given to do it
 KEPT = 50  # updates on record
 
@@ -91,6 +92,14 @@ class Topic:
         unused = self.shown['UnitFileState'] in ('disabled', 'masked') and self.shown['ActiveState'] in ('inactive', 'failed')
         return back or unused or (root / 'current').is_symlink()
 
+    def stopped(self):
+        """Why it is down, as its last start wrote it, where nothing is tried any more."""
+        try:
+            record = json.loads((pathlib.Path(json.loads(self.config.read_text())['dir']) / 'crossing.json').read_text())
+            return record['why'] if record['stage'] == 'neither' else None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
     def runs(self):
         """The release its process runs from, and whether it was started through `current`; none with no process."""
         try:
@@ -107,8 +116,10 @@ class Topic:
         if says['Restart'] not in ('on-failure', 'always'):
             found.append(f"Restart={says['Restart']}: nothing starts it again when it leaves")
         for name in ('RestartPreventExitStatus', 'SuccessExitStatus'):
-            if CROSSED in says[name].split():
-                found.append(f'{name}={says[name]}: nothing starts it again when it leaves with {CROSSED}')
+            for status in (CROSSED, *FAILED):
+                if status in says[name].split():
+                    does = 'leaves' if status == CROSSED else 'fails to start'
+                    found.append(f'{name}={says[name]}: nothing starts it again when it {does}, with {status}')
         burst, within = int(says['StartLimitBurst']), seconds(says['StartLimitIntervalUSec'])
         delay = seconds(says['RestartUSec'])
         if int(says['RestartSteps']):
@@ -190,37 +201,31 @@ def damaged(root, release):
     return problems
 
 
-def asked(root, release, verb, topic):
-    """What this release says of this Topic, with one value of all that its start would open (`sources`)."""
+def accepts(root, release, topic):
+    """Why this release cannot start for this Topic: the first phase of its own start, on copies."""
     try:
-        ran = subprocess.run([root / release / ENTRY, verb, topic.config], capture_output=True, text=True,
+        ran = subprocess.run([root / release / ENTRY, 'check', topic.config], capture_output=True, text=True,
                              stdin=subprocess.DEVNULL, timeout=120)
         said = json.loads(ran.stdout)
-        problems = [f'{release}: {p}' for p in said.get('problems') or ['refused, without a reason']]
-        return {'ok': ran.returncode == 0 and said.get('ok') is True, 'sources': str(said['sources']), 'problems': problems}
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        return {'problems': [f'{release} cannot check it (a release from before `daimon-entry check`?)']}
+        if ran.returncode == 0 and said.get('ok') is True:
+            return []
+        return [f'{release}: {p}' for p in said.get('problems') or ['refused, without a reason']]
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+        return [f'{release} cannot check it (a release from before `daimon-entry check`?)']
 
 
 def check(root, release, now):
-    """Raises unless every Topic can go to `release` and, with `now`, come back to that. Returns what each release would
-    read of each Topic, as it accepted it."""
+    """Raises unless every Topic can go to `release` and, with `now`, come back to that."""
     if pathlib.PurePath(release).name != release or (root / release).is_symlink() or not (root / release).is_dir():
         raise Refused(f'{release} is not a release of {root}')
     both = dict.fromkeys((release, now or release))
     problems = [p for r in both for p in damaged(root, r)]
-    checked, found = {}, [] if problems else topics(root, back=now is None, say=True)
-    for t in found:
-        bad = t.unfit(now)
-        if not bad:
-            said = {r: asked(root, r, 'check', t) for r in both}
-            bad = [p for a in said.values() if not a.get('ok') for p in a['problems']]
-            checked[t.name] = {r: a.get('sources') for r, a in said.items()}
+    for t in [] if problems else topics(root, back=now is None, say=True):
+        bad = t.unfit(now) or [p for r in both for p in accepts(root, r, t)]
         print(f"  {t.name}: {'FAILS' if bad else 'ok'}", flush=True)
         problems += [f'{t.name}: {b}' for b in bad]
     if problems:
         raise Refused('\n'.join(['nothing was changed; the check failed:', *problems]))
-    return checked
 
 
 def flip(root, release):
@@ -238,20 +243,17 @@ def records(root):
     return path, json.loads(path.read_text()) if path.exists() else []
 
 
-def same(root, checked, back):
-    """Raises unless every Topic is, right now, what was checked: all that its start would open, by the same value, and
-    its unit as systemd applies it."""
-    found = topics(root, back)
-    problems = [f'{t.name}: {p}' for t in found for p in t.unfit()]
-    now = {} if problems else {t.name: {r: asked(root, r, 'sources', t).get('sources') for r in checked.get(t.name, ())} for t in found}
-    if not problems and now != checked:
-        problems = ['a Topic changed while it was checked; run it again']
+def units(root, back):
+    """Raises unless every unit is still one that would start its Topic again: nothing else can. What the Topic's files
+    are by the time it is at rest, the release it goes to sees to then."""
+    problems = [f'{t.name}: {p}' for t in topics(root, back) for p in t.unfit()]
     if problems:
         raise Refused('\n'.join(['nothing was changed:', *problems]))
 
 
 def update(root, release, back=False):
-    """One change of `current`. `back`: it leaves a release that may be broken, so only the other one is checked."""
+    """One change of `current`. `back`: it leaves a release that may be broken, so only the other one is checked. The same
+    release is named anew: that is what a Topic that did not reach it waits for."""
     with open(root / '.update.lock', 'w') as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         now = current(root)
@@ -261,16 +263,16 @@ def update(root, release, back=False):
                 raise Refused(f'no update to {now} is on record; name the release: rollback REL')
             release = last['from']
         print(f'{now} -> {release}', flush=True)
-        checked = check(root, release, None if back else now)
+        check(root, release, None if back else now)
+        units(root, back)
+        path, kept = records(root)
         if release != now:
-            path, kept = records(root)
             kept.append({'at': datetime.datetime.now(datetime.UTC).isoformat(timespec='seconds'), 'from': now, 'to': release})
-            new = path.with_suffix('.new')
-            new.write_text(json.dumps(kept[-KEPT:], indent=1) + '\n')
-            same(root, checked, back)
-            flip(root, release)
-            os.replace(new, path)
-            print(f'current is {release}; each Topic crosses at rest', flush=True)
+        new = path.with_suffix('.new')
+        new.write_text(json.dumps(kept[-KEPT:], indent=1) + '\n')
+        flip(root, release)
+        os.replace(new, path)
+        print(f'current is {release}; each Topic crosses at rest', flush=True)
         # Nobody runs there, so nothing is cut: one that could not start gets another chance.
         for t in topics(root, back):
             if t.shown['ActiveState'] == 'failed':
@@ -308,6 +310,8 @@ def status(root):
                 print(f"  {t.name}: its MCP server list was edited and is not used: {said['mcp_servers']}")
         else:
             runs = t.runs()[0] or '-'
+            stopped = None if t.pid else t.stopped()
+            why += f'; {stopped}' if stopped else ''
         behind |= not said or runs != now
         on = harness(t) if t.pid else None
         print(f"  {t.name}: {runs}" + (f' ({on})' if on else '') + (f'  {why}' if why else ''))

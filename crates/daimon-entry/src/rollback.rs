@@ -246,40 +246,54 @@ fn snapshot<R>(
     paused: bool,
     read: impl FnOnce(&Path) -> Result<R, String>,
 ) -> Result<R, String> {
-    let failed = |e: rusqlite::Error| format!("{}: {e}", live.display());
     let dir = private_dir()?;
     let copy = dir.join(live.file_name().unwrap_or_default());
     let done = (|| {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let source = Connection::open_with_flags(live, flags).map_err(failed)?;
-        source
-            .busy_timeout(Duration::from_secs(10))
-            .map_err(failed)?;
-        // The read transaction starts here, and every page comes from it.
-        source.execute_batch("BEGIN").map_err(failed)?;
-        let first = "SELECT count(*) FROM sqlite_master";
-        source
-            .query_row(first, [], |r| r.get::<_, i64>(0))
-            .map_err(failed)?;
-        if paused {
-            pause();
-        }
-        let mut target = Connection::open(&copy).map_err(failed)?;
-        {
-            // All of it in one step, from that one transaction.
-            let backup = Backup::new(&source, &mut target).map_err(failed)?;
-            let step = backup.step(-1).map_err(failed)?;
-            if !matches!(step, StepResult::Done) {
-                return Err(format!("{}: not read whole ({step:?})", live.display()));
-            }
-        }
-        source.execute_batch("COMMIT").map_err(failed)?;
+        let target = copied(live, &copy, paused)?;
         has(&target, schema).map_err(|e| format!("{}: {e}", live.display()))?;
         drop(target);
         read(&copy)
     })();
     let _ = std::fs::remove_dir_all(&dir);
     done
+}
+
+/// A copy of a store as it is now, for a start that must not touch it: none
+/// where there is none yet.
+pub(crate) fn copy(live: &Path, to: &Path) -> Result<(), String> {
+    if there(live)? {
+        copied(live, to, false)?;
+    }
+    Ok(())
+}
+
+fn copied(live: &Path, to: &Path, paused: bool) -> Result<Connection, String> {
+    let failed = |e: rusqlite::Error| format!("{}: {e}", live.display());
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let source = Connection::open_with_flags(live, flags).map_err(failed)?;
+    source
+        .busy_timeout(Duration::from_secs(10))
+        .map_err(failed)?;
+    // The read transaction starts here, and every page comes from it.
+    source.execute_batch("BEGIN").map_err(failed)?;
+    let first = "SELECT count(*) FROM sqlite_master";
+    source
+        .query_row(first, [], |r| r.get::<_, i64>(0))
+        .map_err(failed)?;
+    if paused {
+        pause();
+    }
+    let mut target = Connection::open(to).map_err(failed)?;
+    {
+        // All of it in one step, from that one transaction.
+        let backup = Backup::new(&source, &mut target).map_err(failed)?;
+        let step = backup.step(-1).map_err(failed)?;
+        if !matches!(step, StepResult::Done) {
+            return Err(format!("{}: not read whole ({step:?})", live.display()));
+        }
+    }
+    source.execute_batch("COMMIT").map_err(failed)?;
+    Ok(target)
 }
 
 /// Whether a store has these tables with these columns.
@@ -373,12 +387,6 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
         let bound = crate::bound_harness(&core, &config.conversation.id);
         Ok((kept.collect(), applied.collect::<Result<_, _>>()?, bound))
     })
-}
-
-/// The harness the conversation is on, by a copy of its store that this
-/// release opened; none before its first start.
-pub(crate) fn bound_harness(config: &Config) -> Result<Option<String>, String> {
-    core_view(config, &[]).map(|(_, _, bound)| bound)
 }
 
 #[cfg(test)]

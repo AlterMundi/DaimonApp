@@ -17,6 +17,7 @@ mod control;
 mod crossing;
 mod deadline;
 mod files;
+mod halt;
 mod handover;
 mod module;
 mod queue;
@@ -357,9 +358,12 @@ pub(crate) struct Link {
     /// When the core asked the host to end this worker, whose end it has not
     /// observed yet.
     pub ending: Option<Timestamp>,
-    /// It accepted to leave (1.14): it takes nothing more, whatever version is
-    /// current since, and its next sign or its end is due by then.
+    /// It was told to leave (1.15): it takes nothing more, whatever version is
+    /// current since, and its answer or its end is due by then.
     pub closing: Option<Timestamp>,
+    /// A turn of its harness's own began as it left: it takes nothing more,
+    /// and ends by itself once that turn is over.
+    pub shut: bool,
     /// It did not open, and says that all an earlier one ran has ended.
     pub alone: bool,
     /// Its process, once the host tried to end it and could not see that it
@@ -373,15 +377,32 @@ pub(crate) struct Link {
     /// The harness's own background work, as this worker last reported it
     /// (`None`: it never did).
     pub background: Option<Vec<String>>,
+    /// A Stop asked its harness to end every turn (1.14).
+    pub halt: Option<Halt>,
     /// The prepared turn that carries a continuity block, and the compaction
     /// it repairs (1.13): given once that turn is committed.
     pub reseed: Option<(TurnId, Timestamp)>,
+}
+
+/// What a harness was asked by a Stop, and what it answered.
+#[derive(Debug, Clone)]
+pub(crate) struct Halt {
+    pub asked: Timestamp,
+    /// The turn of its own that still runs, as the adapter names it.
+    pub runs: Option<String>,
+    /// No turn runs; this goes on in the background.
+    pub over: Option<Vec<String>>,
 }
 
 impl Link {
     /// Since when its worker is to end, if its end was not observed yet.
     pub(crate) fn leaving(&self) -> Option<Timestamp> {
         self.ending.or(self.unended.map(|(_, at)| at))
+    }
+
+    /// It was told to leave for another version, and has not ended.
+    pub(crate) fn closes(&self) -> bool {
+        self.closing.is_some() || self.shut
     }
 }
 

@@ -521,35 +521,57 @@ def supervisor_killed(w):
     until('something outlived its owner', lambda: not any(map(running, (bridge, claude, tool))), 3)
 
 
-# 9. Leaving at rest (contract 1.14) ------------------------------------------
+# 9. Leaving at rest (contract 1.15) ------------------------------------------
+RESTS = {'state': 'rests'}
+
+
 def asked(w, timeout=12):
-    """The core asks this worker to leave at rest: its answer."""
+    """The core asks this worker whether it is at rest: its answer."""
     w.send({'op': 'close_at_rest'})
     ev = w.wait('close', timeout)
     assert ev, f'no answer: {w.seen[-4:]}'
     return ev['answer']
 
 
-def left(w, timeout=20):
-    """It accepted: it says that it closed, and ends in order with Claude."""
-    while (ev := w.wait('close', timeout)) and ev['answer'] == {'state': 'closing'}:
-        pass
-    assert ev and ev['answer'] == {'state': 'closed'}, w.seen[-4:]
-    assert w.p.wait(10) == 0, w.p.returncode
+def ended(w, timeout=20):
+    """It ends in order, and Claude with it."""
+    assert w.p.wait(timeout) == 0, w.p.returncode
     if (w.state / 'claude.pid').exists():
         gone(w)
+
+
+def left(w):
+    """At rest, it leaves as soon as it is told."""
+    w.send({'op': 'leave'})
+    ev = w.wait('close', 20)
+    assert ev and ev['answer'] == {'state': 'closed'}, w.seen[-4:]
+    ended(w)
+
+
+def withdrawn(w, shut, timeout=20):
+    """It had said that it is at rest, and says that it is not."""
+    ev = w.wait('close', timeout)
+    assert ev and ev['answer']['state'] == 'stays' and ev['answer']['shut'] is shut, w.seen[-4:]
+    return ev['answer']['why']
+
+
+def late(w):
+    return [e['text'] for e in w.seen if e['event'] == 'late_text']
 
 
 def leaves_at_rest(w):
     w.opened()
     assert texts(w.run('t1', 'Hello'))
-    assert asked(w) == {'state': 'closing'}
+    assert asked(w) == RESTS
+    # That it was asked changes nothing.
+    assert texts(w.run('t2', 'And now?'))
+    assert asked(w) == RESTS
     left(w)
 
 
 def leaves_unused(w):
     w.opened()
-    assert asked(w) == {'state': 'closing'}
+    assert asked(w) == RESTS
     left(w)
 
 
@@ -559,8 +581,9 @@ def leaves_after_its_turn(w):
     assert w.wait('accepted', 10), w.seen
     said = asked(w)
     assert said['state'] == 'stays' and 't1' in said['why'], said
+    w.send({'op': 'leave'})  # it did not accept: it does not leave
     assert texts(w.wait('outcome', 10, turn='t1')['result'])
-    assert asked(w) == {'state': 'closing'}
+    assert asked(w) == RESTS
     left(w)
 
 
@@ -577,36 +600,51 @@ def leaves_after_its_background(w):
         assert time.time() < end, answers[-2:]
         answers.append(asked(w))
         time.sleep(0.2)
-    assert answers[0]['state'] == 'stays' or any(e['event'] == 'late_text' for e in w.seen), answers
+    assert late(w), answers
     left(w)
-    names = [e['event'] for e in w.seen]
-    closing = next(i for i, e in enumerate(w.seen) if e['event'] == 'close' and e['answer']['state'] == 'closing')
-    assert 'late_text' in names[:closing], w.seen
 
 
-def woken_as_it_leaves(w):
-    """A turn that Claude opens in the very moment its input closes ends by
-    itself, and its words are kept."""
+def woken_at_rest(w, unlisted='wake=unlisted'):
+    """A turn that Claude opens by itself after it said that it is at rest:
+    it says so at once, and the turn is a turn as always."""
     w.opened()
-    texts(w.run('t1', 'Start it [fixture:background=600000,wake=at_close,wake_slow=3000,wake_text=Kept words]'))
-    assert asked(w) == {'state': 'closing'}
+    texts(w.run('t1', f'Start it [fixture:background=3000,{unlisted},wake_slow=1500,wake_text=Woken words]'))
+    assert asked(w) == RESTS
+    at = time.time()
+    withdrawn(w, False, 6)
+    assert not late(w) and time.time() - at < 4, w.seen[-4:]
+    w.send({'op': 'leave'})  # on its way as it woke
+    until('no words', lambda: w.wait('late_text', 0.1), 6)
+    assert late(w) == ['Woken words'], w.seen
+    assert texts(w.run('t2', 'Still there?'))
+    assert asked(w) == RESTS
     left(w)
-    assert [e['text'] for e in w.seen if e['event'] == 'late_text'] == ['Kept words'], w.seen
 
 
-def woken_late_as_it_leaves(w, more=''):
-    """The same when its first word takes longer than anybody waits for a
-    harness that does nothing."""
+def woken_as_it_leaves(w, how='wake_slow=3000', words='Kept words'):
+    """A turn that Claude opens in the very moment its input closes: the close
+    is withdrawn, that turn ends by itself and its words are kept, however long
+    it is silent before; then the worker ends."""
     w.opened()
-    texts(w.run('t1', 'Start it [fixture:background=600000,wake=at_close,wake_late=16000,wake_text=Late words' + more + ']'))
-    assert asked(w) == {'state': 'closing'}
-    left(w, 30)
-    assert [e['text'] for e in w.seen if e['event'] == 'late_text'] == ['Late words'], w.seen
+    texts(w.run('t1', f'Start it [fixture:background=600000,wake=at_close,{how},wake_text={words}]'))
+    assert asked(w) == RESTS
+    w.send({'op': 'leave'})
+    withdrawn(w, True)
+    ended(w, 30)
+    w.wait('nothing', 0.5)
+    assert late(w) == [words], w.seen
+    assert not any(e['event'] == 'close' and e['answer']['state'] == 'closed' for e in w.seen), w.seen
+
+
+def woken_late_as_it_leaves(w):
+    """Its first word takes longer than anybody waits for a harness that does
+    nothing."""
+    woken_as_it_leaves(w, 'wake_late=16000', 'Late words')
 
 
 def woken_unsaid_as_it_leaves(w):
-    """Nor where Claude told only the task's end, after its `idle`."""
-    woken_late_as_it_leaves(w, ',wake_unsaid=1')
+    """Claude told only the task's end, after its `idle`."""
+    woken_as_it_leaves(w, 'wake_late=16000,wake_unsaid=1', 'Late words')
 
 
 def never_says_idle(w):
@@ -661,6 +699,7 @@ CHECKS = [
     ('9 with no turn yet it leaves', leaves_unused, BOTH, {}),
     ('9 its turn holds it', leaves_after_its_turn, BOTH, {}),
     ('9 its work in the background and the turn that wakes hold it', leaves_after_its_background, BOTH, {}),
+    ('9 a turn of its own after it said that it is at rest withdraws that', woken_at_rest, BOTH, {}),
     ('9 a turn that wakes as it leaves is not cut', woken_as_it_leaves, BOTH, {}),
     ('9 nor one that is silent for long before its first word', woken_late_as_it_leaves, BOTH, {}),
     ('9 nor one that Claude did not say it opened', woken_unsaid_as_it_leaves, BOTH, {}),

@@ -256,6 +256,8 @@ pub struct Fixture {
     record_path: Option<PathBuf>,
     lock: Option<File>,
     current: Option<Current>,
+    /// A person's Stop waits for the answer that no turn runs (1.14).
+    halted: bool,
     timers: Vec<(Instant, Timer)>,
     goal: GoalView,
     /// What the goal's next continuation consults (`goal_consult`, #1778).
@@ -278,6 +280,7 @@ impl Fixture {
             record_path: None,
             lock: None,
             current: None,
+            halted: false,
             timers: Vec::new(),
             goal_consult: None,
             goal: GoalView {
@@ -341,6 +344,12 @@ impl Fixture {
             },
         });
         loop {
+            if self.current.is_none() && std::mem::take(&mut self.halted) {
+                Self::emit(&AdapterEvent::Halted {
+                    runs: None,
+                    background: Vec::new(),
+                });
+            }
             let now = Instant::now();
             let wait = self
                 .timers
@@ -350,10 +359,14 @@ impl Fixture {
                 .unwrap_or(Duration::from_millis(500))
                 .min(Duration::from_millis(500));
             match rx.recv_timeout(wait) {
-                Ok(Some(Request::CloseAtRest)) => {
-                    if self.leaves() {
+                Ok(Some(Request::CloseAtRest)) => self.close(CloseAnswer::Rests),
+                Ok(Some(Request::Leave)) => {
+                    if self.unrest().is_none() {
+                        self.finish_on_close();
+                        self.close(CloseAnswer::Closed);
                         return;
                     }
+                    self.close(CloseAnswer::Closed);
                 }
                 Ok(Some(request)) => self.handle(request),
                 Ok(None) | Err(RecvTimeoutError::Disconnected) => {
@@ -418,7 +431,8 @@ impl Fixture {
                     self.interrupt(&turn);
                 }
             }
-            Request::InterruptAtRest { .. } | Request::CloseAtRest => {}
+            Request::InterruptAtRest { .. } | Request::CloseAtRest | Request::Leave => {}
+            Request::Halt { on } => self.halted = on,
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
                 self.goal = goal;
@@ -1196,25 +1210,25 @@ impl Fixture {
         });
     }
 
-    /// The core asks whether this session is at rest, and it leaves if so
-    /// (contract 1.14): true once everything is written and said.
-    fn leaves(&mut self) -> bool {
-        let runs = self.current.is_some();
+    /// What the end of this session would cut.
+    fn unrest(&self) -> Option<&'static str> {
         let left = |(_, t): &(_, Timer)| matches!(t, Timer::BackgroundOver);
-        let busy = if self.timers.iter().any(left) {
+        if self.current.is_some() {
+            Some("a turn runs")
+        } else if self.timers.iter().any(left) {
             Some("in the background: a fixture build")
         } else {
             (!self.timers.is_empty()).then_some("a turn is ending")
-        };
-        let say = |answer| Self::emit(&AdapterEvent::Close { answer });
-        if let Some(why) = runs.then_some("a turn runs").or(busy) {
-            say(CloseAnswer::Stays { why: why.into() });
-            return false;
         }
-        say(CloseAnswer::Closing);
-        self.finish_on_close();
-        say(CloseAnswer::Closed);
-        true
+    }
+
+    /// Answers the core (contract 1.15): this, at rest; else why it stays.
+    fn close(&self, at_rest: CloseAnswer) {
+        let answer = self.unrest().map_or(at_rest, |why| CloseAnswer::Stays {
+            why: why.into(),
+            shut: false,
+        });
+        Self::emit(&AdapterEvent::Close { answer });
     }
 
     fn hook(&mut self, revision: u64) {
