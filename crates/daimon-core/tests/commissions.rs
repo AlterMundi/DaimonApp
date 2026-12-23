@@ -702,6 +702,54 @@ fn a_stopped_conversation_hears_of_its_worker_after_the_resume() {
     assert!(input.text.contains("«build»"), "{}", input.text);
 }
 
+fn stop(s: &mut Sim, conversation: &str) {
+    let t = s.t();
+    s.core.stop(t, &c(conversation), &human()).unwrap();
+    s.drain();
+}
+
+fn resume(s: &mut Sim, conversation: &str) {
+    let t = s.t();
+    s.core.resume(t, &c(conversation)).unwrap();
+    s.drain();
+}
+
+/// Neither a reminder nor a return opens a turn where a person said Stop:
+/// each waits, once, for the resume.
+#[test]
+fn a_commission_opens_no_turn_in_a_stopped_conversation() {
+    let (mut s, asker, executor, id) = asked();
+    s.serve(&executor, "I will tell you later.");
+    let (turn, _) = next(&mut s, &asker).unwrap();
+    s.complete(&asker, &turn, "Later, they say.");
+    stop(&mut s, "c2");
+    for _ in 0..5 {
+        s.advance(CHECK + 1);
+        assert!(next(&mut s, &executor).is_none(), "a reminder under a Stop");
+    }
+    resume(&mut s, "c2");
+    let (turn, input) = next(&mut s, &executor).expect("the reminder waited");
+    assert!(input.text.contains("[core] Reminder"), "{}", input.text);
+    stop(&mut s, "c1");
+    report(
+        &mut s,
+        &executor,
+        Some(&turn),
+        &id,
+        ReportState::Done,
+        "ready",
+    );
+    s.complete(&executor, &turn, "Yes, ready.");
+    assert!(next(&mut s, &executor).is_none(), "one reminder waited");
+    for _ in 0..5 {
+        s.advance(CHECK + 1);
+        assert!(next(&mut s, &asker).is_none(), "a return under a Stop");
+    }
+    resume(&mut s, "c1");
+    let (_, input) = next(&mut s, &asker).expect("the return waited");
+    assert!(input.text.contains("Yes, ready."), "{}", input.text);
+}
+
 // ---- the harness's own work ----------------------------------------------
 
 fn listing(wakes: bool) -> Capabilities {

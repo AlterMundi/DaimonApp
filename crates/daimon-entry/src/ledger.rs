@@ -1003,12 +1003,25 @@ mod tests {
         let home = sim::c("100:8");
         let asks = |s: &mut sim::Sim, op: &str| {
             let (t, home) = (s.t(), home.clone());
-            let done = crate::ingress::control(&mut s.core, t, &home, op, &sim::human());
+            let done = if op == "resume" {
+                // Told where it was asked, in the app.
+                let app = daimon_core::model::ReturnAddress {
+                    surface: daimon_core::model::Surface::Web,
+                    conversation: "100:1".into(),
+                    message: Some("a1".into()),
+                };
+                crate::ingress::resume_and_tell_goal(&mut s.core, t, &home, &sim::human(), app)
+            } else {
+                crate::ingress::control(&mut s.core, t, &home, op, &sim::human())
+            };
             done.unwrap_or_else(|e| panic!("{op}: {e}"));
             s.drain();
             let view = s.obs();
             let told = view.deliveries.iter();
-            let told = told.filter(|d| d.text.starts_with("Not resumed: the current turn"));
+            let told = told.filter(|d| {
+                d.text.starts_with("Not resumed: the current turn")
+                    && d.destination.surface == daimon_core::model::Surface::Web
+            });
             (told.count(), view.conversations[0].stop_state.clone())
         };
         assert_eq!(asks(&mut s, "stop"), (0, Some("stopping".into())));
@@ -1018,6 +1031,82 @@ mod tests {
         );
         s.outcome(&sid, &turn, ended);
         assert_eq!(asks(&mut s, "resume"), (1, None));
+    }
+
+    /// A Stop whose confirmation is awaited, and a Resume meanwhile (#1901),
+    /// asked on the conversation's own surface or in the app: each is told
+    /// once where it was asked, and "Stopped" only on evidence.
+    #[test]
+    fn a_resume_during_a_stop_is_told_where_it_was_asked() {
+        use crate::ingress::{control, resume_and_tell_goal, stop_answer};
+        use daimon_core::contract::{AdapterEvent, Capabilities};
+        use daimon_core::model::{ReturnAddress, Surface};
+        let caps = Capabilities {
+            halt: true,
+            ..sim::caps()
+        };
+        let halted = |s: &mut sim::Sim, sid: &daimon_core::ids::SessionId, runs: Option<&str>| {
+            let event = AdapterEvent::Halted {
+                order: s.halts.get(sid).copied().unwrap_or_default(),
+                runs: runs.map(Into::into),
+                background: Vec::new(),
+            };
+            s.event(sid, event);
+        };
+        for (in_app, work) in [(false, false), (true, false), (false, true), (true, true)] {
+            let store = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+            let mut s = sim::Sim::with(sim::config(), store, caps.clone());
+            let sid = s.conversation("100:8", "alpha");
+            s.say("100:8", "hello");
+            s.serve(&sid, "hi");
+            let conv = sim::c("100:8");
+            let home = s.core.home_address(&conv).unwrap_or_else(|| panic!());
+            let app = ReturnAddress {
+                surface: Surface::Web,
+                conversation: "100:1".into(),
+                message: Some("a1".into()),
+            };
+            let reply = if in_app { app } else { home };
+            let t = s.t();
+            control(&mut s.core, t, &conv, "stop", &sim::human()).unwrap_or_else(|e| panic!("{e}"));
+            s.drain();
+            let answer = |s: &sim::Sim| stop_answer(&s.core, &conv, false, &reply);
+            // Not confirmed: the app is not told "Stopped".
+            assert_eq!(answer(&s).is_err(), in_app);
+            halted(&mut s, &sid, None);
+            assert_eq!(
+                answer(&s),
+                Ok(in_app.then(|| s.core.stopped_words(&conv))),
+                "the core told it at home"
+            );
+            // A new worker is asked again, or work is seen after "Stopped".
+            if work {
+                halted(&mut s, &sid, Some("a late wake"));
+            } else {
+                s.exit(&sid);
+                s.boot(&sid);
+            }
+            let before = s.obs().deliveries.len();
+            let t = s.t();
+            resume_and_tell_goal(&mut s.core, t, &conv, &sim::human(), reply.clone())
+                .unwrap_or_else(|e| panic!("{e}"));
+            s.drain();
+            let seen = s.obs().deliveries.split_off(before);
+            let told: Vec<_> = seen
+                .iter()
+                .filter(|d| d.destination.surface == reply.surface)
+                .map(|d| d.text.as_str())
+                .collect();
+            let start = if work {
+                "Not resumed: a late wake"
+            } else {
+                "Not resumed yet: "
+            };
+            assert!(told.len() == 1 && told[0].starts_with(start), "{seen:?}");
+            assert!(s.core.stopped(&conv));
+            halted(&mut s, &sid, None);
+            assert_eq!(s.core.stopped(&conv), work, "a kept resume is done");
+        }
     }
 
     /// The history is read again only once the core wrote something, and what
