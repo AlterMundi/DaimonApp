@@ -8,9 +8,10 @@
 mod common;
 
 use common::{Sim, caps, config};
+use daimon_core::CoreError;
 use daimon_core::Store;
 use daimon_core::ids::OriginalId;
-use daimon_core::model::{Delivery, DeliveryKind, DeliveryState, Surface};
+use daimon_core::model::{Author, Delivery, DeliveryKind, DeliveryState, ResolveAction, Surface};
 
 /// A 10,000-unit answer with multi-byte characters and no line breaks in
 /// places: three parts.
@@ -182,4 +183,69 @@ fn a_part_in_flight_at_a_restart_is_uncertain_not_reposted() {
     let pending = pending_ids(&s);
     assert!(!pending.contains(&parts[0].id.0) && !pending.contains(&parts[1].id.0));
     assert_eq!(pending.first(), Some(&parts[2].id.0));
+}
+
+/// The same resolution, late or repeated, never acts on a later attempt of
+/// the same delivery: sent again and lost again it is another one, however it
+/// was lost (its answer, or a cut), also at the same instant, and across a
+/// restart. Someone who looked at the second one can settle it.
+#[test]
+fn a_repeated_resolution_never_settles_a_later_attempt() {
+    for (cut, last) in [
+        (false, ResolveAction::SendAgain),
+        (true, ResolveAction::SendAgain),
+        (false, ResolveAction::Settled),
+        (true, ResolveAction::Settled),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+        let sid = s.conversation("t", "alpha");
+        let ask = s.say("t", "a question");
+        s.serve(&sid, "an answer");
+        let id = answer_parts(&s, &ask)[0].id.clone();
+        // One instant throughout: the clock does not tell the attempts apart.
+        let now = s.t();
+        let lose = |s: &mut Sim| {
+            s.core.delivery_sending(now, &id).unwrap();
+            if !cut {
+                s.core.delivery_unacknowledged(now, &id).unwrap();
+            }
+        };
+        let reopen = |s: Sim| {
+            drop(s);
+            Sim::reopen(&path, config(), caps(), now.0)
+        };
+        let resolve = |s: &mut Sim, attempt: &str, action: ResolveAction| {
+            let by = Author::Module {
+                name: "test".into(),
+            };
+            s.core
+                .resolve_delivery(now, (&id, attempt), action, by, "looked".into())
+        };
+        let state = |s: &Sim| answer_parts(s, &ask)[0].state.clone();
+
+        lose(&mut s);
+        let mut s = reopen(s);
+        let first = state(&s).attempt().unwrap();
+        resolve(&mut s, &first, ResolveAction::SendAgain).unwrap();
+        // While it is owed there is nothing to settle.
+        let owed = resolve(&mut s, &first, ResolveAction::SendAgain);
+        assert!(matches!(owed, Err(CoreError::NotUncertain(_))), "{owed:?}");
+        lose(&mut s);
+        let mut s = reopen(s);
+        let second = state(&s);
+        for repeated in [ResolveAction::SendAgain, ResolveAction::Settled] {
+            for attempt in [first.as_str(), ""] {
+                let r = resolve(&mut s, attempt, repeated);
+                assert!(matches!(r, Err(CoreError::AnotherAttempt(_))), "{r:?}");
+                assert_eq!(state(&s), second, "cut: {cut}");
+            }
+        }
+        assert!(pending_ids(&s).is_empty());
+
+        resolve(&mut s, &second.attempt().unwrap(), last).unwrap();
+        let again = pending_ids(&s).contains(&id.0);
+        assert_eq!(again, last == ResolveAction::SendAgain);
+    }
 }
