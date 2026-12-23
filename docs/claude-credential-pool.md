@@ -949,6 +949,73 @@ call's usage windows for that slot, and moves to a second slot only when the
 first was refused before any work (quota) or is logged out. `pool-call.py call
 <socket> < request.json` sends one request by hand.
 
+## Login swap (renewing a slot's login in place)
+
+`adapters/claude/login-swap.py` renews one enrolled slot's login without
+draining it and without moving any session: only the slot's
+`.credentials.json` changes. The directory, its `.claude.json`, history,
+pins and the pool file stay as they are, so every conversation keeps its
+history and the next request through the slot uses the new login. **It is not
+run on the live pool without the owner's explicit agreement for that case.**
+One slot at a time.
+
+```sh
+python3 -B adapters/claude/login-swap.py stage   "$pool_file" ai002
+python3 -B adapters/claude/login-swap.py login   "$pool_file" ai002   # the person signs in
+python3 -B adapters/claude/login-swap.py promote "$pool_file" ai002 --confirm slot-1
+python3 -B adapters/claude/login-swap.py revert  "$pool_file" ai002 --confirm slot-1   # only if needed
+python3 -B adapters/claude/login-swap.py list    "$pool_file"
+```
+
+`SLOT` is the pool's name for the slot or its directory's name; output names
+the pool's slot name, states, dates and counts only.
+
+- **stage** makes a private staging directory under the pool's state
+  directory and, once someone has signed in there (`login` runs `claude auth
+  login --claudeai` in it; the code comes back through a secure drop as in
+  [Adding a plan](#adding-a-plan)), checks the staged login: first-party, the
+  pool entry's account (compared, never printed) and an end later than the
+  slot's. The slot is untouched.
+- **promote** takes Claude Code's own locks in the slot directory
+  (`.oauth_refresh.lock`, then `.storage-write.lock`; mkdir locks it waits
+  for and never steals), reads the slot's login under them, keeps it, and
+  replaces the file only if it is still exactly that login (read again just
+  before the atomic replace). It then deletes the staging copy, since two
+  holders of one refresh token would spend it, and reports `promoted` only on
+  positive evidence: the slot holds the staged end date, `claude auth status`
+  in the slot is first-party and the same account, and one real answer comes
+  from the slot. `promoted_unverified` (no answer) or `overwritten` (the slot
+  no longer holds the promoted login) are not success. Each step is recorded
+  before the next, so running `promote` again after a cut at any point
+  finishes it; a lock a killed run left is removed only if it is that run's.
+- **revert** drops the stage before a swap. After one, it puts the kept login
+  back under the same locks only while the slot still holds the promoted
+  login (refreshed or not), and refuses a newer login (`newer_login`) or one
+  it cannot tell (`unknown_login`). The kept login can be spent if a running
+  process refreshed it during the swap, so a revert is verified the same way.
+- Every command is bound to the slot, account and directory recorded at
+  `stage` (`slot_changed`, `account_changed`); a new `stage` after a finished
+  swap forgets the earlier kept login.
+
+**Running conversations (observed, Claude Code 2.1.325, 2.1.345, 2.1.346,
+2.1.354).** Measured with the installed binaries against fake Anthropic
+endpoints, in a network namespace with no route out, with fake tokens:
+
+| Case | What the running process does |
+|---|---|
+| The file is replaced; the next request gets a 401 | Reads the file again and retries with the new login, without a refresh |
+| The file is replaced; the held access token comes due | Reads the file again and uses the new login, without a refresh |
+| The file is replaced while the process is refreshing the old login | Its refresh with the old refresh token completes, but it does not write the result over the changed file; it uses the new login |
+| The lock is held (by this tool) when the process needs a refresh | It waits, then reads the file again and uses the new login; it does not steal an ownerless lock (after a wait of some seconds it gives up that refresh with "another Claude Code process is refreshing it") |
+
+So no observed version writes an old login back over a newer one. If one did,
+the slot's end date would fall back: `promote` reports `overwritten`, the
+slot's login-end incident does not resolve, and the exit is a new sign-in
+(`stage`, `login`, `promote`); the staging copy is gone by then on purpose.
+Not observed: the real token endpoint's answers (whether a new sign-in
+revokes the older login's tokens, whether refresh tokens are single-use,
+whether a refresh keeps `refreshTokenExpiresAt`).
+
 ## Inventory (ITACA, 2026-12-05)
 
 Checked with `claude auth status` per directory. Only the login state and
