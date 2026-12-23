@@ -73,7 +73,8 @@ pub(crate) use silence::{
 mod live_context;
 mod live_tasks;
 mod maintenance_writer_hold;
-pub(crate) use late_originals::{LATE_AUTHOR, LATE_CHANNEL, LateHeader, LateWindow};
+pub(crate) use late_originals::{LATE_AUTHOR, LATE_CHANNEL, LateHeader, LateWindow, utc_minute};
+pub(crate) use routed_portable::QuotaContinuation;
 mod original_delivery;
 pub use goal_controls::{GoalAction, GoalPlan};
 pub use goal_delegations::GoalDelegationUpdate;
@@ -1665,20 +1666,15 @@ impl Store {
         )? == 1)
     }
 
-    /// Whether a refused original is bound for one automatic quota continuation.
-    pub(crate) fn quota_continuation_bound(&self, id: &str) -> Result<bool> {
+    /// What becomes of the automatic quota continuation of a refused original.
+    pub(crate) fn quota_continuation(
+        &self,
+        cfg: &crate::interaction::InteractionConfig,
+        id: &str,
+        human: i64,
+    ) -> Result<QuotaContinuation> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn
-            .query_row(
-                "SELECT json_type(doc,'$.quota_recovery.profile')='text'
-                    AND json_type(doc,'$.subscription_limit.resets_at')='integer'
-                 FROM interaction_instructions WHERE id=?1",
-                [id],
-                |row| row.get::<_, Option<bool>>(0),
-            )
-            .optional()?
-            .flatten()
-            .unwrap_or(false))
+        routed_portable::quota_continuation_on(&conn, cfg, id, human, &self.instance_id)
     }
 
     pub fn save_bot_state(&self, key: &str, value: &str) -> Result<()> {
