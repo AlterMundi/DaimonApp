@@ -358,7 +358,8 @@ pub(crate) struct Writer {
     /// Keys found holding something else, told once and never taken as
     /// written.
     conflicts: HashSet<(&'static str, String, &'static str)>,
-    missing_told: bool,
+    /// The session the rows would go under, if it is not there: why.
+    lacks: Option<String>,
 }
 
 /// A stored row as the writer compares it: human, session, text and doc.
@@ -407,8 +408,13 @@ impl Writer {
             conn: None,
             written: HashSet::new(),
             conflicts: HashSet::new(),
-            missing_told: false,
+            lacks: None,
         })
+    }
+
+    /// Whose rows it writes: what every key of them starts with.
+    pub(crate) fn scope(&self) -> &str {
+        &self.scope
     }
 
     /// The key a row is stored under.
@@ -472,25 +478,40 @@ impl Writer {
         let failed = |e: rusqlite::Error| e.to_string();
         let conn = self.conn()?;
         let tx = conn.transaction().map_err(failed)?;
-        let session: Option<i64> = tx
+        // The paired human's own first; else whose it is, to say so.
+        let found: Option<(i64, i64, bool)> = tx
             .query_row(
-                "SELECT s.id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
-                 WHERE s.chat_id=?1 AND s.thread_id IS ?2 AND s.creator_user_id=?3 AND u.allowed=1
-                 ORDER BY s.id LIMIT 1",
+                "SELECT s.id, s.creator_user_id, ifnull(u.allowed,0)=1
+                 FROM sessions s LEFT JOIN users u ON u.tg_user_id=s.creator_user_id
+                 WHERE s.chat_id=?1 AND s.thread_id IS ?2
+                 ORDER BY s.creator_user_id=?3 DESC, s.id LIMIT 1",
                 params![chat, thread, human],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(failed)?;
-        let Some(session) = session else {
-            drop(tx);
-            if !self.missing_told {
-                eprintln!(
-                    "daimon-entry: app_stream: the Gateway store has no session of this conversation bound to the paired human; the stream waits"
-                );
-                self.missing_told = true;
+        let session = match found {
+            Some((id, owner, true)) if owner == human => Ok(id),
+            Some((_, owner, _)) if owner == human => Err(format!(
+                "waits: the Gateway does not allow {human}, the paired human, any more"
+            )),
+            Some((_, owner, _)) => Err(format!(
+                "waits: the session of this conversation in the Gateway belongs to {owner}, and the paired human here is {human}; its owner is never changed from here"
+            )),
+            None => Err(format!(
+                "waits: the Gateway has no session of this conversation yet; the first message of {human} there makes it"
+            )),
+        };
+        let session = match session {
+            Ok(id) => id,
+            Err(why) => {
+                drop(tx);
+                if self.lacks.as_ref() != Some(&why) {
+                    eprintln!("daimon-entry: app_stream {why}");
+                }
+                self.lacks = Some(why);
+                return Ok(None);
             }
-            return Ok(None);
         };
         let mut done = Written::default();
         let (mut known, mut conflicting) = (Vec::new(), Vec::new());
@@ -543,6 +564,7 @@ impl Writer {
             }
         }
         tx.commit().map_err(failed)?;
+        self.lacks = None;
         self.written.extend(known);
         for (id, key) in conflicting {
             eprintln!(
@@ -600,9 +622,13 @@ pub(crate) fn run(
             None => return,
             Some(None) => {}
             Some(Some((at, rows))) => match writer.write(&rows) {
-                Ok(Some(_)) => after = Some(at),
-                Ok(None) => {}
+                Ok(Some(_)) => {
+                    after = Some(at);
+                    switch.waits(None);
+                }
+                Ok(None) => switch.waits(writer.lacks.clone()),
                 Err(e) => {
+                    switch.waits(Some(format!("the last rows are not written yet: {e}")));
                     eprintln!(
                         "daimon-entry: app_stream {}: {e}; written again later",
                         writer.path.display()

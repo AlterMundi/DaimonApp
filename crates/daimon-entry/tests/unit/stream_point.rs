@@ -3,6 +3,8 @@ use daimon_core::model::{Delivery, ResolveAction};
 use daimon_core::{CoreConfig, Store};
 use std::path::Path;
 
+const OF: &str = "100/-1001:8/";
+
 fn ok<T, E: std::fmt::Debug>(r: Result<T, E>) -> T {
     r.unwrap_or_else(|e| panic!("{e:?}"))
 }
@@ -94,7 +96,11 @@ fn what_was_open_is_told_with_its_whole_answer() {
     let old = part(3, 2, 1, published());
     let sent = part(6, 5, 4, published());
     let waits = part(7, 5, 4, DeliveryState::Pending);
-    let point = Point::after(7, &observed(&[old.clone(), sent.clone(), waits.clone()]));
+    let point = Point::after(
+        OF,
+        7,
+        &observed(&[old.clone(), sent.clone(), waits.clone()]),
+    );
     assert_eq!(
         (point.first, &point.open),
         (8, &ids(&[&sent.id.0, &waits.id.0]))
@@ -116,13 +122,13 @@ fn what_was_open_is_told_with_its_whole_answer() {
 fn the_point_is_decided_once_and_by_no_clock() {
     let dir = ok(tempfile::tempdir());
     let mut first = core(dir.path(), 7, 5000);
-    let switch = Switch::open(&mut first, Timestamp(5000));
+    let switch = Switch::open(&mut first, Timestamp(5000), OF);
     let point = switch.settle(&mut first, Timestamp(5000), Ok(ids(&[])));
     assert_eq!(point.as_ref().map(|p| p.first), Some(8));
     assert_eq!(switch.health(), json!({"ok": true, "first": 8}));
     drop(first);
     let mut later = core(dir.path(), 30, 1);
-    let switch = Switch::open(&mut later, Timestamp(1));
+    let switch = Switch::open(&mut later, Timestamp(1), OF);
     // The app has rows by now, and that is no reason to doubt it.
     let told = Ok(ids(&["o-e0000000009"]));
     assert_eq!(switch.settle(&mut later, Timestamp(1), told), point);
@@ -139,7 +145,7 @@ fn a_point_not_written_yet_holds_the_stream_and_loses_nothing() {
         "CREATE TRIGGER no BEFORE INSERT ON meta WHEN NEW.key='mark:app-stream'
          BEGIN SELECT RAISE(ABORT,'no room'); END",
     );
-    let switch = Switch::open(&mut core, Timestamp(1));
+    let switch = Switch::open(&mut core, Timestamp(1), OF);
     assert!(why(&switch).contains("not written yet"));
     assert_eq!(switch.settle(&mut core, Timestamp(2), Ok(ids(&[]))), None);
     assert!(why(&switch).contains("not written yet"));
@@ -156,13 +162,13 @@ fn a_point_not_written_yet_holds_the_stream_and_loses_nothing() {
 fn the_app_away_at_first_moves_nothing() {
     let dir = ok(tempfile::tempdir());
     let mut first = core(dir.path(), 7, 1);
-    let switch = Switch::open(&mut first, Timestamp(1));
+    let switch = Switch::open(&mut first, Timestamp(1), OF);
     let away = Err("no such file".to_string());
     assert_eq!(switch.settle(&mut first, Timestamp(1), away), None);
     assert!(why(&switch).contains("no such file"));
     drop(first);
     let mut later = core(dir.path(), 30, 2);
-    let switch = Switch::open(&mut later, Timestamp(2));
+    let switch = Switch::open(&mut later, Timestamp(2), OF);
     let point = switch.settle(&mut later, Timestamp(2), Ok(ids(&[])));
     assert_eq!(point.map(|p| p.first), Some(8));
 }
@@ -175,7 +181,7 @@ fn a_lost_record_is_refused_until_an_operator_decides() {
     let told = ids(&["o-e0000000012", "t-e0000000013"]);
     for _ in 0..2 {
         let mut core = core(dir.path(), 30, 1);
-        let switch = Switch::open(&mut core, Timestamp(1));
+        let switch = Switch::open(&mut core, Timestamp(1), OF);
         for _ in 0..2 {
             let point = switch.settle(&mut core, Timestamp(1), Ok(told.clone()));
             assert_eq!(point, None);
@@ -183,7 +189,7 @@ fn a_lost_record_is_refused_until_an_operator_decides() {
         assert!(why(&switch).contains("is lost"));
     }
     let mut core = core(dir.path(), 30, 1);
-    let switch = Switch::open(&mut core, Timestamp(1));
+    let switch = Switch::open(&mut core, Timestamp(1), OF);
     let mut again = |told, here| switch.again(&mut core, Timestamp(1), told, here, "why".into());
     // Nothing to go on from, or rows this core never made.
     assert_eq!(again(ids(&[]), false).map_err(|e| e.0), Err(409));
@@ -198,7 +204,7 @@ fn a_lost_record_is_refused_until_an_operator_decides() {
     );
     drop(core);
     let mut core = self::core(dir.path(), 31, 1);
-    let next = Switch::open(&mut core, Timestamp(1));
+    let next = Switch::open(&mut core, Timestamp(1), OF);
     assert_eq!(
         next.settle(&mut core, Timestamp(1), Ok(told.clone())),
         point
@@ -213,7 +219,7 @@ fn a_lost_record_is_refused_until_an_operator_decides() {
 /// "from the beginning".
 #[test]
 fn a_record_that_is_not_valid_is_refused() {
-    let whole = json!({"first": 8, "open": [], "confirmed": true});
+    let whole = json!({"of": OF, "first": 8, "open": [], "confirmed": true});
     let with = |key: &str, value: Value| {
         let mut record = whole.clone();
         record[key] = value;
@@ -223,7 +229,8 @@ fn a_record_that_is_not_valid_is_refused() {
         "{".into(),
         "{}".into(),
         r#"{"from":0}"#.into(),
-        r#"{"first":8,"open":[]}"#.into(),
+        r#"{"of":"100/-1001:8/","first":8,"open":[]}"#.into(),
+        r#"{"first":8,"open":[],"confirmed":true}"#.into(),
         with("first", json!(0)),
         with("first", json!(-1)),
         with("first", json!(32)),
@@ -234,7 +241,7 @@ fn a_record_that_is_not_valid_is_refused() {
         let dir = ok(tempfile::tempdir());
         let mut core = core(dir.path(), 30, 1);
         ok(core.set_mark(Timestamp(1), MARK, record.clone()));
-        let switch = Switch::open(&mut core, Timestamp(1));
+        let switch = Switch::open(&mut core, Timestamp(1), OF);
         let point = switch.settle(&mut core, Timestamp(1), Ok(ids(&[])));
         assert_eq!(point, None, "{record}");
         assert!(why(&switch).contains("not valid"), "{record}");
@@ -272,4 +279,69 @@ fn starting_it_again_is_asked_whole() {
     let config = "config.json".to_string();
     assert_eq!(cli(&[]), 2);
     assert_eq!(cli(&[config, "--again".into(), "here".into()]), 2);
+}
+
+/// The point of another conversation (a directory used again, or copied) is
+/// not this one's, however whole it is; the operator's way out makes it so.
+#[test]
+fn the_point_of_another_conversation_is_refused() {
+    let dir = ok(tempfile::tempdir());
+    let mut first = core(dir.path(), 7, 1);
+    let switch = Switch::open(&mut first, Timestamp(1), OF);
+    let point = switch.settle(&mut first, Timestamp(1), Ok(ids(&[])));
+    assert_eq!(point.map(|p| p.confirmed), Some(true));
+    drop(first);
+    for other in ["100/-1001:9/", "200/-1001:8/"] {
+        let mut core = core(dir.path(), 30, 1);
+        let switch = Switch::open(&mut core, Timestamp(1), other);
+        assert!(why(&switch).contains("of another conversation: 100/-1001:8/"));
+        assert_eq!(
+            switch.settle(&mut core, Timestamp(1), Ok(ids(&[]))),
+            None,
+            "{other}"
+        );
+    }
+    let mut core = core(dir.path(), 30, 1);
+    let other = "100/-1001:9/";
+    let switch = Switch::open(&mut core, Timestamp(1), other);
+    let again = switch.again(&mut core, Timestamp(1), ids(&[]), true, "reused".into());
+    assert_eq!(again, Ok(31));
+    let kept = Switch::open(&mut core, Timestamp(1), other);
+    assert_eq!(kept.health(), json!({"ok": true, "first": 31}));
+}
+
+/// The record that is not read is neither replaced nor taken for a first
+/// activation: once it is read, it is the one there was.
+#[test]
+fn a_record_not_read_is_waited_for() {
+    let dir = ok(tempfile::tempdir());
+    let mut first = core(dir.path(), 7, 1);
+    let switch = Switch::open(&mut first, Timestamp(1), OF);
+    let point = switch.settle(&mut first, Timestamp(1), Ok(ids(&[])));
+    drop(first);
+    let mut core = core(dir.path(), 30, 1);
+    let blob = "UPDATE meta SET value=CAST(value AS BLOB) WHERE key='mark:app-stream'";
+    sql(dir.path(), blob);
+    let switch = Switch::open(&mut core, Timestamp(1), OF);
+    assert!(why(&switch).contains("is not read"));
+    let told = || Ok(ids(&["o-e0000000009"]));
+    assert_eq!(switch.settle(&mut core, Timestamp(1), told()), None);
+    assert!(why(&switch).contains("is not read"));
+    let text = "UPDATE meta SET value=CAST(value AS TEXT) WHERE key='mark:app-stream'";
+    sql(dir.path(), text);
+    assert_eq!(switch.settle(&mut core, Timestamp(1), told()), point);
+    assert_eq!(switch.health(), json!({"ok": true, "first": 8}));
+}
+
+/// What the app's side lacks is said, and only while it does.
+#[test]
+fn health_says_what_the_rows_wait_for() {
+    let dir = ok(tempfile::tempdir());
+    let mut core = core(dir.path(), 7, 1);
+    let switch = Switch::open(&mut core, Timestamp(1), OF);
+    switch.settle(&mut core, Timestamp(1), Ok(ids(&[])));
+    switch.waits(Some("waits: no session".into()));
+    assert!(why(&switch).contains("no session"));
+    switch.waits(None);
+    assert_eq!(switch.health()["ok"], true);
 }

@@ -62,6 +62,13 @@ S16. the app's store is away at the switch, across a restart: the start does
      not move.
 S17. the record is lost, or says 0: no row goes out, at no restart, until an
      operator goes on from the last row, and the past is never told.
+S18. as S15, and the entry dies with the answer out: the next start, which
+     can write, still tells it (the start went with the work it covers).
+S19. a topic on a copy of another one's directory, first without the stream:
+     the other's start is refused, /v1/health says whose it is, and an
+     operator starts it from here.
+S20. the topic's session belongs to someone else: /v1/health says whom, and
+     the owner is not changed.
 
 usage: j_app_stream.py <daimon-entry> <daimon-reference-adapter> <telecodex (release)>
 (daimon-engine-flag is taken from beside daimon-entry)
@@ -543,13 +550,13 @@ def switch_on(g, x, start=True):
         x.restart()
 
 
-def late_rig():
+def late_rig(**more):
     """The entry with no stream yet, and an operator's secret."""
     def secret(root):
         (root / 'control').write_text('k' * 48)
         (root / 'control').chmod(0o600)
         return str(root / 'control')
-    return Rig(control_secret=secret)
+    return Rig(control_secret=secret, **more)
 
 
 def operator(x, command, *more):
@@ -635,6 +642,66 @@ def point_not_written():
         assert health(x)['app_stream']['ok'], health(x)
 
 
+def point_across_a_restart():
+    """Review of 7cb095f8, 1: the answer is out and its receipt kept while
+    the start was not written; the entry dies, and the next one can write."""
+    with Gateway() as g, late_rig() as x:
+        answer_to(x, 'Before the switch', 'Antes')
+        core_sql(x, """CREATE TRIGGER no_mark BEFORE INSERT ON meta WHEN NEW.key='mark:app-stream'
+                       BEGIN SELECT RAISE(ABORT,'no room'); END""")
+        switch_on(g, x)
+        answer_to(x, 'While it is not written', 'Mientras')
+        assert not g.mine() and not health(x)['app_stream']['ok'], (kinds(g.mine()), health(x))
+        x.entry.kill()
+        x.entry.wait(10)
+        core_sql(x, 'DROP TRIGGER no_mark')
+        x.start()
+        events = g.until('what was answered before the restart', done(1))
+        assert said(events) == ['While it is not written'], kinds(events)
+        assert health(x)['app_stream']['ok'], health(x)
+
+
+def another_topics():
+    """Review of 7cb095f8, 2: topic 9 on a copy of topic 8's directory."""
+    with Gateway() as g, late_rig() as x, late_rig(thread=THREAD + 1) as y:
+        other = g.topics[g.other]
+        answer_to(x, 'Eight before', 'Ocho')
+        switch_on(g, x)
+        answer_to(x, 'Eight after', 'Ocho despues')
+        g.until('topic 8 in the stream', done(1))
+        for r in (x, y):
+            r.entry.kill()
+            r.entry.wait(10)
+        shutil.rmtree(y.root / 'entry')
+        shutil.copytree(x.root / 'entry', y.root / 'entry')
+        y.start()
+        answer_to(y, 'Nine without the app', 'Nueve')
+        switch_on(g, y)
+        answer_to(y, 'Nine refused', 'Nueve otra vez')
+        time.sleep(3)
+        assert not g.mine(other), kinds(g.mine(other))
+        state = health(y)
+        assert state['ok'] and 'of another conversation' in state['app_stream']['writes_nothing'], state
+        code, out = operator(y, 'app-stream', '--again', 'here', '--reason', 'a directory used again')
+        assert code == 0, out
+        answer_to(y, 'Nine from here', 'Nueve desde aqui')
+        wait('what comes from here', lambda: done(1)(g.mine(other)))
+        assert said(g.mine(other)) == ['Nine from here'], kinds(g.mine(other))
+        assert said(g.mine()) == ['Eight after'], kinds(g.mine())
+
+
+def another_owner():
+    """Follow-up of #1932: the topic's session was made by someone else."""
+    with Gateway(creator=300) as g, rig(g) as x:
+        answer_to(x, 'Whose session is it', 'De otro')
+        what = wait('what it waits for', lambda: health(x)['app_stream'].get('writes_nothing'))
+        assert 'belongs to 300' in what and 'human here is 100' in what, what
+        assert health(x)['ok'] and not g.rows(), (health(x), g.rows())
+        with closing(sqlite3.connect(g.db)) as db:
+            owner = db.execute('SELECT creator_user_id FROM sessions WHERE id=?', (g.moved,)).fetchone()
+        assert owner == (300,), owner
+
+
 def app_away():
     with Gateway() as g, late_rig() as x:
         answer_to(x, 'Before the switch', 'Antes')
@@ -702,4 +769,7 @@ if __name__ == '__main__':
          ('S14 a part uncertain at the switch, settled after it, comes with its question', uncertain_part),
          ('S15 the start not written: nothing goes out, the topic serves, nothing is lost', point_not_written),
          ('S16 the app away at the switch: the start stays where it was', app_away),
-         ('S17 the record lost or not valid: refused and told, an operator goes on from the last row', lost_record)])
+         ('S17 the record lost or not valid: refused and told, an operator goes on from the last row', lost_record),
+         ('S18 answered while the start was not written, then a restart: it reaches the app', point_across_a_restart),
+         ("S19 another topic's start in a copied directory: refused and told, nothing of before", another_topics),
+         ("S20 a session of another owner: nothing written, said in health, its owner kept", another_owner)])

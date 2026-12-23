@@ -955,10 +955,13 @@ fn run(config: Config) -> Result<(), String> {
     bound_harness_served(&core, &config, &harnesses)?;
     let reports = launcher.reports();
     // Before anything is served: what is answered from here on is told.
-    let app = config
-        .app_stream
-        .as_ref()
-        .map(|_| Arc::new(stream_point::Switch::open(&mut core, Timestamp::now())));
+    let app = if config.app_stream.is_some() {
+        let (writer, now) = (app_writer(&config)?, Timestamp::now());
+        let switch = stream_point::Switch::open(&mut core, now, writer.scope());
+        Some(Arc::new(switch))
+    } else {
+        None
+    };
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
     let config = Arc::new(config);

@@ -107,6 +107,12 @@ pub fn human_renew_reason(reason: &str) -> String {
     }
 }
 
+/// The keys of a mark: its own, and the one it is kept under when the store
+/// refuses that row ([`Core::owe_mark`]).
+pub(super) fn mark_keys(name: &str) -> [String; 2] {
+    [format!("mark:{name}"), format!("mark-owed:{name}")]
+}
+
 impl Core {
     /// Creates a conversation. It serves nothing until a harness is
     /// selected: there is no default harness (F9).
@@ -2643,15 +2649,31 @@ impl Core {
     /// store and changed by nothing else; an earlier release ignores and
     /// keeps it.
     pub fn mark(&self, name: &str) -> Result<Option<String>, CoreError> {
-        self.store.meta(&format!("mark:{name}"))
+        let [key, second] = mark_keys(name);
+        match self.store.meta(&key)? {
+            None => self.store.meta(&second),
+            found => Ok(found),
+        }
     }
 
-    /// Writes it, in one commit.
+    /// Writes it, in one commit; nothing is owed of it then.
     pub fn set_mark(&mut self, now: Timestamp, name: &str, value: String) -> Result<(), CoreError> {
+        let [key, _] = mark_keys(name);
         self.run(now, |core| {
-            core.meta_writes.push((format!("mark:{name}"), value));
+            core.meta_writes.push((key, value));
             Ok(())
-        })
+        })?;
+        self.owed_marks.remove(name);
+        Ok(())
+    }
+
+    /// A first value that could not be written alone goes with the next
+    /// commit, in its transaction, so nothing this core does from here on is
+    /// kept without it. It never replaces one that is there. A store that
+    /// refuses the record alone gets it under a second key, and refusing
+    /// both fails no commit: it is owed to the next one.
+    pub fn owe_mark(&mut self, name: &str, value: String) {
+        self.owed_marks.insert(name.to_string(), value);
     }
 
     /// The number of the newest id this core gave: later ones are greater,

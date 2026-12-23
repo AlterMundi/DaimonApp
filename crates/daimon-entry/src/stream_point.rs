@@ -17,8 +17,13 @@
 //!   conversation. If it has, the record was lost; a record that is not whole
 //!   is lost too. Then nothing is written, `/v1/health` says why, and the
 //!   conversation serves. It is never read as "from the beginning".
-//! - A point that cannot be written yet is kept as decided and tried again;
-//!   no row goes out before it is.
+//! - A point that cannot be written, or looked for, is tried again, and no
+//!   row goes out before it is there. The conversation serves meanwhile, so
+//!   what the core commits from then on takes the point along in the same
+//!   transaction (`Core::owe_mark`): a restart finds it with the work that
+//!   was closed after it, never a later one in its place.
+//! - **It names its conversation**, as the app's keys do: the point of
+//!   another one (a directory used again, or copied) is refused.
 //! - **The way out** is the operator's, on the status port with the
 //!   `control_secret`: `POST /v1/app-stream` `{}` says how it stands;
 //!   `{again, reason}` starts it again, `again` `after_last` (what is newer
@@ -48,6 +53,8 @@ const PATH: &str = "/v1/app-stream";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Point {
+    /// Whose stream: the scope of its keys in the app (`HUMAN/CHAT:THREAD/`).
+    pub of: String,
     /// The first number told; never 0.
     pub first: u64,
     /// The ids of what was open.
@@ -60,9 +67,15 @@ pub(crate) struct Point {
 }
 
 impl Point {
-    fn read(raw: &str, sequence: u64) -> Result<Self, String> {
+    fn read(raw: &str, of: &str, sequence: u64) -> Result<Self, String> {
         let lost = |e: String| format!("the record of where the stream starts is not valid: {e}");
         let point: Self = serde_json::from_str(raw).map_err(|e| lost(e.to_string()))?;
+        if point.of != of {
+            return Err(format!(
+                "the record of where the stream starts is of another conversation: {}, and this is {of}",
+                point.of
+            ));
+        }
         if point.first == 0 || point.first > sequence + 1 {
             return Err(lost(format!(
                 "{} is no point of this conversation",
@@ -73,7 +86,7 @@ impl Point {
     }
 
     /// From the next id on, with what is open in this observation.
-    pub(crate) fn after(sequence: u64, obs: &Observation) -> Self {
+    pub(crate) fn after(of: &str, sequence: u64, obs: &Observation) -> Self {
         let waits = |s: &DeliveryState| {
             matches!(
                 s,
@@ -99,6 +112,7 @@ impl Point {
             )
         });
         Self {
+            of: of.to_string(),
             first: sequence + 1,
             open: originals
                 .map(|o| o.id.0.clone())
@@ -125,6 +139,13 @@ impl Point {
         core.set_mark(now, MARK, raw)
             .map_err(|e| format!("where the stream starts is not written yet: {e}"))
     }
+
+    /// Taken along by what the core commits from here on.
+    fn owe(&self, core: &mut Core) -> Result<(), String> {
+        let raw = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        core.owe_mark(MARK, raw);
+        Ok(())
+    }
 }
 
 /// The ids the app has rows of, of this conversation.
@@ -143,46 +164,71 @@ struct Standing {
     saved: bool,
     /// Why nothing is written, if nothing is.
     why: Option<String>,
+    /// The record was not read: whether there is one is not known.
+    unread: bool,
+    /// What the app's side lacks for the rows to go in.
+    waits: Option<String>,
+}
+
+impl Standing {
+    fn at(point: Option<Point>, saved: bool, why: Option<String>) -> Self {
+        Self {
+            point: point.map(Arc::new),
+            saved,
+            why,
+            unread: false,
+            waits: None,
+        }
+    }
+
+    /// By the record the core holds.
+    fn kept(raw: &str, of: &str, core: &Core) -> Self {
+        match Point::read(raw, of, core.sequence()) {
+            Err(e) => Self::at(None, false, Some(e)),
+            Ok(point) => Self::at(Some(point), true, None),
+        }
+    }
+}
+
+fn unread(e: impl std::fmt::Display) -> String {
+    format!("the record of where the stream starts is not read: {e}")
 }
 
 /// Decides whether the stream may be written, and from where.
 #[derive(Debug)]
-pub(crate) struct Switch(Mutex<Standing>);
+pub(crate) struct Switch {
+    /// Whose stream ([`Point::of`]).
+    of: String,
+    standing: Mutex<Standing>,
+}
 
 impl Switch {
     /// At the start, before anything is served: the point kept, or this one.
-    pub(crate) fn open(core: &mut Core, now: Timestamp) -> Self {
-        let lost = |why| Standing {
-            point: None,
-            saved: false,
-            why: Some(why),
+    pub(crate) fn open(core: &mut Core, now: Timestamp, of: &str) -> Self {
+        let found = core.mark(MARK);
+        let standing = if let Ok(Some(raw)) = &found {
+            Standing::kept(raw, of, core)
+        } else {
+            let point = Point::after(of, core.sequence(), &core.observe());
+            let failed = match &found {
+                // There may be one: this one never replaces it.
+                Err(e) => Some(unread(e)),
+                Ok(_) => point.save(core, now).err(),
+            };
+            let owed = failed.as_ref().map(|_| point.owe(core));
+            let why = owed.and_then(Result::err).or_else(|| failed.clone());
+            let mut standing = Standing::at(Some(point), failed.is_none(), why);
+            standing.unread = found.is_err();
+            standing
         };
-        Self(Mutex::new(match core.mark(MARK) {
-            Err(e) => lost(format!(
-                "the record of where the stream starts is not read: {e}"
-            )),
-            Ok(Some(raw)) => match Point::read(&raw, core.sequence()) {
-                Err(e) => lost(e),
-                Ok(point) => Standing {
-                    point: Some(Arc::new(point)),
-                    saved: true,
-                    why: None,
-                },
-            },
-            Ok(None) => {
-                let point = Point::after(core.sequence(), &core.observe());
-                let failed = point.save(core, now).err();
-                Standing {
-                    point: Some(Arc::new(point)),
-                    saved: failed.is_none(),
-                    why: failed,
-                }
-            }
-        }))
+        Self {
+            of: of.to_string(),
+            standing: Mutex::new(standing),
+        }
     }
 
     fn standing(&self) -> MutexGuard<'_, Standing> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.standing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The point to write from, once it is kept and the app's side agrees.
@@ -215,6 +261,16 @@ impl Switch {
 
     pub(crate) fn settle(&self, core: &mut Core, at: Timestamp, told: Told) -> Option<Arc<Point>> {
         let mut now = self.standing();
+        if now.unread {
+            match core.mark(MARK) {
+                Err(e) => {
+                    now.why = Some(unread(e));
+                    return None;
+                }
+                Ok(Some(raw)) => *now = Standing::kept(&raw, &self.of, core),
+                Ok(None) => now.unread = false,
+            }
+        }
         let point = now.point.clone()?;
         let mut decided = Point::clone(&point);
         let refused = if point.confirmed {
@@ -246,11 +302,16 @@ impl Switch {
         now.point.clone().filter(|_| now.why.is_none())
     }
 
+    /// How the last write went: `None`, or what it waits for.
+    pub(crate) fn waits(&self, what: Option<String>) {
+        self.standing().waits = what;
+    }
+
     /// What `/v1/health` says of it.
     pub(crate) fn health(&self) -> Value {
         let now = self.standing();
         let unasked = "the app has not been asked yet";
-        match (&now.why, &now.point) {
+        match (now.why.as_ref().or(now.waits.as_ref()), &now.point) {
             (Some(why), _) => json!({ "ok": false, "writes_nothing": why }),
             (None, Some(point)) if point.confirmed => json!({ "ok": true, "first": point.first }),
             (None, _) => json!({ "ok": false, "writes_nothing": unasked }),
@@ -269,7 +330,7 @@ impl Switch {
     ) -> Result<u64, (u16, String)> {
         let sequence = core.sequence();
         let obs = core.observe();
-        let mut point = Point::after(sequence, &obs);
+        let mut point = Point::after(&self.of, sequence, &obs);
         if !here {
             let last = told.iter().filter_map(|id| number(id)).max();
             let last = last.ok_or((
@@ -297,11 +358,7 @@ impl Switch {
         (point.confirmed, point.again) = (true, Some(reason));
         point.save(core, at).map_err(|e| (503, e))?;
         let first = point.first;
-        *self.standing() = Standing {
-            point: Some(Arc::new(point)),
-            saved: true,
-            why: None,
-        };
+        *self.standing() = Standing::at(Some(point), true, None);
         Ok(first)
     }
 }

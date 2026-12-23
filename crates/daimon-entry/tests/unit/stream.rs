@@ -128,6 +128,8 @@ fn without_a_session_of_the_key_nothing_is_written_until_there_is_one() {
     let mut w = ok(Writer::new(&path, "100", "-1001:8"));
     let rows = vec![row("original", "o-e0000000001", 10)];
     assert_eq!(ok(w.write(&rows)), None);
+    let lacks = w.lacks.clone().unwrap_or_default();
+    assert!(lacks.contains("no session"), "{lacks}");
     let conn = ok(Connection::open(&path));
     ok(conn.execute(
         "INSERT INTO sessions(id,chat_id,thread_id,creator_user_id) VALUES(9,-1001,8,100)",
@@ -230,9 +232,16 @@ fn only_the_paired_humans_allowed_binding_gets_rows() {
     let rows = vec![row("original", "o-e0000000001", 10)];
     let mut w = ok(Writer::new(&path, "100", "-1001:8"));
     assert_eq!(ok(w.write(&rows)), None, "another human's session");
+    // Said, and its owner left as it is (review of #1932).
+    let lacks = w.lacks.clone().unwrap_or_default();
+    assert!(
+        lacks.contains("belongs to 300") && lacks.contains("human here is 100"),
+        "{lacks}"
+    );
     let mut refused = ok(Writer::new(&path, "200", "-1001:7"));
     ok(conn.execute("UPDATE sessions SET creator_user_id=200 WHERE id=3", []));
     assert_eq!(ok(refused.write(&rows)), None, "a human not allowed");
+    assert!(refused.lacks.is_some_and(|l| l.contains("not allow 200")));
     assert!(keys(&path).is_empty());
     ok(conn.execute(
         "INSERT INTO sessions(id,chat_id,thread_id,creator_user_id) VALUES(9,-1001,8,100)",
