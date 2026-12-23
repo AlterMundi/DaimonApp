@@ -12,12 +12,13 @@ use super::{Core, DeliveryId, Timestamp};
 use crate::error::CoreError;
 use crate::ids::{OriginalId, TurnId};
 use crate::model::{
-    Delivery, DeliveryState, ProgressText, ReturnAddress, Surface, TurnResult, TurnState,
+    Delivery, DeliveryState, ProgressText, ReturnAddress, Surface, Turn, TurnResult, TurnState,
 };
 
-/// How long the newest text of a running turn waits before it is shown as
-/// progress: a turn that ends within it answers with that text.
-const MAY_BE_LAST_MS: u64 = 2_000;
+/// How long a text of a running turn waits before it is shown as progress: a
+/// turn that ends within it answers with its last text, and those that come
+/// together are one write.
+const PROGRESS_WAITS_MS: u64 = 2_000;
 
 /// One write of a progress message: these texts, together.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,15 +74,22 @@ fn joined(texts: &[&Delivery]) -> String {
 }
 
 impl Core {
-    /// Whether this may still prove to be the turn's answer: its newest text,
-    /// just completed.
+    /// Whether this progress text is not due yet.
     #[must_use]
-    pub fn may_be_last(&self, d: &Delivery, now: Timestamp) -> bool {
+    pub fn progress_waits(&self, d: &Delivery, now: Timestamp) -> bool {
         stands(d)
-            && now.0.saturating_sub(d.created_at.0) < MAY_BE_LAST_MS
+            && now.0.saturating_sub(d.created_at.0) < PROGRESS_WAITS_MS
             && (d.turn.as_ref())
                 .and_then(|t| self.state.turns.get(t))
-                .is_some_and(|t| t.is_live() && d.said.is_some_and(|n| n + 1 == t.messages))
+                .is_some_and(Turn::is_live)
+    }
+
+    /// Whether it may still prove to be the turn's answer too: its newest text.
+    fn may_be_last(&self, d: &Delivery, now: Timestamp) -> bool {
+        self.progress_waits(d, now)
+            && (d.turn.as_ref())
+                .and_then(|t| self.state.turns.get(t))
+                .is_some_and(|t| d.said.is_some_and(|n| n + 1 == t.messages))
     }
 
     /// The progress texts of this one's turn at its place, in order.
@@ -99,7 +107,7 @@ impl Core {
     }
 
     /// The write that shows this pending progress text, with those that
-    /// follow it and are due too: added to the turn's message where they fit,
+    /// follow it, save one that may be the answer: added to the turn's message where they fit,
     /// otherwise in a new one.
     #[must_use]
     pub fn progress_write(&self, id: &DeliveryId, now: Timestamp) -> Option<ProgressWrite> {

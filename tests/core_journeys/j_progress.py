@@ -10,7 +10,8 @@ P2.  a turn with one text has no progress message; an answer that was shown
 P3.  past the limit of a message the texts go on in a new one.
 P4.  a message sent during the turn is answered in a message of its own, and
      the progress message goes on where it was.
-P5.  the entry is killed in the middle of the turn: the same message goes on.
+P5.  the entry is killed in the middle of the turn, and of an edit: the same
+     message goes on.
 P6.  a rate limit is waited for, and the text is added once.
 P7.  the answer to an edit is lost: it is made again.
 P8.  a person deletes the message: one new message with everything so far.
@@ -25,13 +26,17 @@ usage: j_progress.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
 """
 import json
+import sys
 import time
 import urllib.error
 import urllib.request
 
 import j_files
 from harness import run
-from j_files import CHAT, wait
+from j_files import CHAT, RELAY, wait
+
+sys.path.insert(0, str(RELAY.parent))
+from telegram_relay import sent_before  # noqa: E402
 
 
 class Rig(j_files.Rig):
@@ -62,9 +67,11 @@ def quiet(x, ends=1):
     """Every turn ended and nothing is owed, nor to be taken out."""
     def done():
         o = x.observe()
+        state = {d['id']: d['state']['state'] for d in o['deliveries']}
         return (len([t for t in o['turns'] if t['state'] == 'finished']) >= ends
                 and all(d['state']['state'] not in ('pending', 'sending') for d in o['deliveries'])
-                and all((d.get('progress') or {}).get('place') != 'moved' or d['state']['state'] == 'resolved' for d in o['deliveries']))
+                and not any((d.get('progress') or {}).get('place') == 'moved' and state.get(d['progress']['to']) == 'published'
+                            for d in o['deliveries']))
     wait('the turn and its writes', done, 40)
     time.sleep(0.5)
 
@@ -120,7 +127,7 @@ def one_text():
         x.say('Two [fixture:texts=First.+Last.,every=100,linger=3500]')
         quiet(x, 3)
         assert shown(x)[2:] == ['First.', 'Last.'] and loud(x)[2:] == ['Last.'], shown(x)
-        got = [(w['x_method'], w['text']) for w in writes(x)][4:]
+        got = [(w['x_method'], w.get('text')) for w in writes(x)][4:]
         assert got[-2:] == [('sendMessage', 'Last.'), ('editMessageText', 'First.')], got
         assert got[-3][1] == 'First.\n\nLast.', got
 
@@ -133,7 +140,7 @@ def past_the_limit():
         assert got[0] == 'A' + 'x' * 2999 and got[1].startswith('B' + 'x' * 1999 + '\n\nC.'), [t[:9] for t in got]
         assert got[-1] == 'E.' and loud(x) == ['E.'], [t[:9] for t in got]
         assert ''.join(got).replace('\n', '').count('x') == 2999 + 1999 + 4999, [len(t) for t in got]
-        assert len(got) == 4 and all(len(t) <= 4096 for t in got), [len(t) for t in got]
+        assert len(got) == 5 and all(len(t) <= 4096 for t in got), [len(t) for t in got]
 
 
 def meanwhile():
@@ -158,6 +165,13 @@ def killed_in_the_middle():
         quiet(x)
         assert shown(x) == ['One.\n\nTwo.\n\nThree.', 'Built.'], shown(x)
         assert loud(x) == ['Built.'], loud(x)
+    with Rig() as x:
+        # In the middle of an edit too: Telegram has it, and nobody here knows.
+        killing(x, 'editMessageText', 'Two.')
+        x.say('Go [fixture:texts=One.+Two.+Three.+Built.,every=2500,linger=100]')
+        died(x)
+        quiet(x)
+        assert shown(x) == ['One.\n\nTwo.\n\nThree.', 'Built.'], shown(x)
 
 
 def limited():
@@ -184,17 +198,15 @@ def lost_edit():
 
 def lost_edit_of_the_answer():
     with Rig() as x:
+        # The edit arrives, its answer is lost, and those made again fail.
         x.bot.drop_when = lambda body: body.get('x_method') == 'editMessageText'
-        # Two edits with no answer that tells: the turn ends before the third.
         x.bot.refuse_when = lambda method, body: 502 if method == 'editMessageText' and x.bot.edits else None
-        x.say('Go [fixture:texts=One.+Built.,every=100,linger=100]')
-        quiet(x)
         x.say('Go [fixture:texts=Two.+Done.,every=2500,linger=2800]')
         told(x, 'Two.', 'Done.')
         wait('the answer, though the edit waits', lambda: 'Done.' in shown(x))
         x.bot.refuse_when = None
-        quiet(x, 2)
-        assert shown(x) == ['One.', 'Built.', 'Two.', 'Done.'], shown(x)
+        quiet(x)
+        assert shown(x) == ['Two.', 'Done.'], shown(x)
 
 
 def deleted():
@@ -223,11 +235,9 @@ def killed_at_the_first_message():
         x.say('Go [fixture:texts=One.+Two.+Three.+Built.,every=2500,linger=100]')
         died(x)
         quiet(x)
-        got = [t for t in shown(x) if 'One.' in t or 'Two.' in t or 'Three.' in t or 'Built.' in t]
-        assert ''.join(got).count('One.') == 1, shown(x)
-        assert [''.join(got).count(t) for t in ('Two.', 'Three.', 'Built.')] == [1, 1, 1], shown(x)
-        assert 'Built.' in loud(x), loud(x)
-        return shown(x)
+        # Nobody can ask Telegram for the id: the first text stays alone, and
+        # what follows begins another message.
+        assert shown(x) == ['One.', 'Two.\n\nThree.', 'Built.'] and loud(x) == ['Built.'], shown(x)
 
 
 def killed_around_the_answer():
@@ -270,6 +280,8 @@ def relay_filter():
         x.say('Hello [fixture:reply=Mine.]')
         wait('the answer', lambda: shown(x) == ['Mine.'])
         mine = x.bot.sent[0]['message_id']
+        # What it knows after a restart of its own.
+        assert sent_before(str(x.relay_log), x.key) == {mine} and not sent_before(str(x.relay_log), f'{CHAT}:9')
         x.bot.sent.append({'message_id': 5, 'chat_id': CHAT, 'text': 'Of another topic'})
         here = {'chat_id': CHAT, 'message_id': mine}
         got = {'its own': post('editMessageText', **here, text='Changed.'),

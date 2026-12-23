@@ -69,7 +69,7 @@ impl Chat {
     fn pass(&mut self, s: &mut Sim) {
         let now = s.t();
         for d in s.core.pending_deliveries(Surface::Telegram) {
-            if s.core.may_be_last(&d, now) {
+            if s.core.progress_waits(&d, now) {
                 continue;
             }
             if d.progress.is_none() {

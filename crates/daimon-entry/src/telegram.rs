@@ -349,9 +349,9 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             None => return,
         }
         // A text that may still prove to be the answer waits for that.
-        let (newest, pending): (Vec<_>, Vec<_>) = call(handle, |core, now| {
+        let (early, pending): (Vec<_>, Vec<_>) = call(handle, |core, now| {
             (core.pending_deliveries(Surface::Telegram).into_iter())
-                .partition(|d| core.may_be_last(d, now))
+                .partition(|d| core.progress_waits(d, now))
         })
         .unwrap_or_default();
         let mut held = false;
@@ -520,7 +520,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 );
             }
         }
-        let timeout = if held || !newest.is_empty() {
+        let timeout = if held || !early.is_empty() {
             Duration::from_millis(100)
         } else if edits.wait() {
             Duration::from_secs(1)
