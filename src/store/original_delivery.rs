@@ -139,6 +139,72 @@ fn delivery_stopped_on(conn: &Connection, id: &str) -> Result<bool> {
     )?)
 }
 
+/// The only writer of an instruction's failure record. It decides from the
+/// receipts of the row as it is now; the record already there for the same
+/// turn is never lowered.
+///
+/// A rejected input counts as never exposed only when no resident attempt
+/// could have written it and no receipt, native turn, fence or correction of
+/// its turn speaks of exposure, whatever the worker said.
+pub(super) fn record_failure_on(
+    conn: &Connection,
+    id: &str,
+    human: i64,
+    stage: &str,
+    cause: Option<&str>,
+    detail: &str,
+) -> Result<Option<Value>> {
+    type Row = (String, bool, Option<i64>, bool, Option<String>);
+    let row: Option<Row> = conn
+        .query_row(
+            "SELECT i.phase,coalesce(json_extract(i.doc,'$.native_input_accepted'),0),
+                    json_extract(i.doc,'$.local_turn'),
+                    json_extract(i.doc,'$.native_turn') IS NULL
+                      AND coalesce(json_extract(i.doc,'$.native_claude_resume_fenced'),0)=0
+                      AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.id=json_extract(i.doc,'$.local_turn')
+                                     AND t.resident_attempt IS NOT NULL)
+                      AND NOT EXISTS(SELECT 1 FROM native_input_receipts n WHERE n.update_id=s.update_id)
+                      AND NOT EXISTS(SELECT 1 FROM interaction_instructions steer
+                                     WHERE steer.session_id=i.session_id AND steer.id<>i.id
+                                       AND json_extract(steer.doc,'$.local_turn')=json_extract(i.doc,'$.local_turn')),
+                    json_extract(i.doc,'$.gateway_failure')
+             FROM interaction_instructions i
+             JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2 WHERE i.id=?1",
+            params![id, human],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((phase, accepted, local, never_exposed, settled)) = row else {
+        return Ok(None);
+    };
+    let settled: Option<Value> = settled.map(|raw| serde_json::from_str(&raw)).transpose()?;
+    let record = crate::interaction::delivery_failure::record(
+        stage,
+        cause,
+        detail,
+        &crate::interaction::delivery_failure::Exposure {
+            phase: serde_json::from_value(Value::String(phase))?,
+            accepted,
+            never_exposed,
+            settled: settled.as_ref(),
+        },
+        local,
+    );
+    conn.execute(
+        "UPDATE interaction_instructions SET doc=json_set(doc,'$.gateway_failure',json(?2)) WHERE id=?1",
+        params![id, record.to_string()],
+    )?;
+    Ok(Some(record))
+}
+
 fn retirement_result(id: &str, receipt: &Value) -> Value {
     json!({
         "instruction": id,
@@ -593,35 +659,14 @@ impl Store {
         stage: &str,
         detail: &str,
     ) -> Result<Option<Value>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let row: Option<(String, bool, Option<i64>)> = conn
-            .query_row(
-                "SELECT i.phase,coalesce(json_extract(i.doc,'$.native_input_accepted'),0),
-                        json_extract(i.doc,'$.local_turn')
-                 FROM interaction_instructions i
-                 JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2 WHERE i.id=?1",
-                params![id, human],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let Some((phase, accepted, local)) = row else {
-            return Ok(None);
-        };
-        let phase: crate::interaction::TransportPhase =
-            serde_json::from_value(Value::String(phase))?;
-        let record = crate::interaction::delivery_failure::record(
+        record_failure_on(
+            &self.conn.lock().expect("store mutex poisoned"),
+            id,
+            human,
             stage,
             crate::interaction::delivery_failure::classify(detail),
             detail,
-            phase,
-            accepted,
-            local,
-        );
-        conn.execute(
-            "UPDATE interaction_instructions SET doc=json_set(doc,'$.gateway_failure',json(?2)) WHERE id=?1",
-            params![id, record.to_string()],
-        )?;
-        Ok(Some(record))
+        )
     }
 
     /// Reception, incorporation and publication receipts of one original.
@@ -1240,42 +1285,59 @@ mod tests {
                     None,
                     None,
                 )?;
-                let status = store.original_delivery_status(&input.id, 100)?;
-                assert_eq!(status["incorporation"]["phase"], phase, "{case}");
-                assert_eq!(status["failure"]["certainty"], certainty, "{case}");
-                assert_eq!(status["failure"]["local_turn"], local, "{case}");
-                assert_eq!(status["next_action"], action, "{case}");
-                // The notice written from this record. Whoever may have been
-                // heard is never asked to send the message again.
-                let told = |spanish: bool| {
-                    crate::interaction::delivery_failure::human_text(
-                        spanish,
-                        "Design",
-                        status["failure"]["certainty"].as_str().unwrap(),
-                        status["failure"]["cause"].as_str(),
-                        true,
-                    )
-                };
-                let (es, en) = (told(true), told(false));
-                let again = action == "human_sends_it_again";
-                assert_eq!(es.contains("que lo envíes de nuevo"), again, "{case}: {es}");
-                assert_eq!(en.contains("Please send it again"), again, "{case}: {en}");
-                let exposed = matches!(certainty, "possibly_submitted" | "accepted");
-                assert_eq!(
-                    es.contains("no llegó a la sesión"),
-                    !exposed,
-                    "{case}: {es}"
-                );
-                assert_eq!(
-                    es.contains("No lo reenvío para no duplicar"),
-                    exposed,
-                    "{case}: {es}"
-                );
-                assert_eq!(
-                    en.contains("not resent, to avoid duplicate"),
-                    exposed,
-                    "{case}: {en}"
-                );
+                for later in [false, true] {
+                    let case = format!("{case} later={later}");
+                    // A later failure of the same turn (a read after the commit)
+                    // is recorded over the worker's: it knows nothing new.
+                    let returned = later.then(|| {
+                        store.original_delivery_record_failure(
+                            &input.id,
+                            100,
+                            "dispatch",
+                            "disk I/O error",
+                        )
+                    });
+                    let status = store.original_delivery_status(&input.id, 100)?;
+                    if let Some(returned) = returned {
+                        assert_eq!(returned?.unwrap(), status["failure"], "{case}");
+                        assert_eq!(status["failure"]["stage"], "dispatch", "{case}");
+                    }
+                    assert_eq!(status["incorporation"]["phase"], phase, "{case}");
+                    assert_eq!(status["failure"]["certainty"], certainty, "{case}");
+                    assert_eq!(status["failure"]["local_turn"], local, "{case}");
+                    assert_eq!(status["next_action"], action, "{case}");
+                    // The notice written from this record. Whoever may have been
+                    // heard is never asked to send the message again.
+                    let told = |spanish: bool| {
+                        crate::interaction::delivery_failure::human_text(
+                            spanish,
+                            "Design",
+                            status["failure"]["certainty"].as_str().unwrap(),
+                            status["failure"]["cause"].as_str(),
+                            true,
+                        )
+                    };
+                    let (es, en) = (told(true), told(false));
+                    let again = action == "human_sends_it_again";
+                    assert_eq!(es.contains("que lo envíes de nuevo"), again, "{case}: {es}");
+                    assert_eq!(en.contains("Please send it again"), again, "{case}: {en}");
+                    let exposed = matches!(certainty, "possibly_submitted" | "accepted");
+                    assert_eq!(
+                        es.contains("no llegó a la sesión"),
+                        !exposed,
+                        "{case}: {es}"
+                    );
+                    assert_eq!(
+                        es.contains("No lo reenvío para no duplicar"),
+                        exposed,
+                        "{case}: {es}"
+                    );
+                    assert_eq!(
+                        en.contains("not resent, to avoid duplicate"),
+                        exposed,
+                        "{case}: {en}"
+                    );
+                }
                 let due = store.original_delivery_candidates(100, &cutoff, None, 16)?;
                 assert_eq!(
                     due.iter().any(|c| c.id == input.id),

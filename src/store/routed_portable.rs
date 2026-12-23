@@ -136,27 +136,6 @@ fn retain_unsubmitted_claude_on(tx: &Connection, id: &str, local: i64) -> Result
     Ok(true)
 }
 
-/// A rejected original that no resident attempt could have written, and
-/// nothing else says it reached the session: only then may the human be asked
-/// to send it again. Any other one may have arrived, whatever the worker said.
-fn never_exposed_on(tx: &Connection, id: &str, local: i64) -> Result<bool> {
-    Ok(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM interaction_instructions root
-            JOIN interaction_sources source ON source.id=root.input_id
-            JOIN turns t ON t.id=?2
-            WHERE root.id=?1 AND root.phase='rejected' AND t.resident_attempt IS NULL
-              AND json_extract(root.doc,'$.native_turn') IS NULL
-              AND coalesce(json_extract(root.doc,'$.native_input_accepted'),0)=0
-              AND coalesce(json_extract(root.doc,'$.native_claude_resume_fenced'),0)=0
-              AND NOT EXISTS(SELECT 1 FROM native_input_receipts n WHERE n.update_id=source.update_id)
-              AND NOT EXISTS(SELECT 1 FROM interaction_instructions steer
-                             WHERE steer.session_id=root.session_id AND steer.id<>root.id
-                               AND json_extract(steer.doc,'$.local_turn')=t.id))",
-        params![id, local],
-        |row| row.get(0),
-    )?)
-}
-
 pub(super) fn telegram_original_epoch(
     conn: &Connection,
     source: &SourceInput,
@@ -5587,35 +5566,24 @@ impl Store {
                 _ if current.native_input_accepted => "native_turn",
                 _ => "native_submission",
             };
-            let record = crate::interaction::delivery_failure::record(
+            super::original_delivery::record_failure_on(
+                &tx,
+                &input.id,
+                input.human_id,
                 stage,
                 failure["cause"].as_str(),
                 failure["detail"].as_str().unwrap_or_default(),
-                current.phase,
-                current.native_input_accepted,
-                Some(local),
-            );
-            tx.execute(
-                "UPDATE interaction_instructions SET doc=json_set(doc,'$.gateway_failure',json(?2)) WHERE id=?1",
-                params![input.id, record.to_string()],
             )?;
         } else if proven_unsubmitted(outcome) {
             // The worker ended before it wrote the original: the human is told
             // so, and what follows from the phase it is in now.
-            let mut record = crate::interaction::delivery_failure::record(
+            super::original_delivery::record_failure_on(
+                &tx,
+                &input.id,
+                input.human_id,
                 "native_submission",
                 None,
                 outcome["reason"].as_str().unwrap_or_default(),
-                settled.phase,
-                settled.native_input_accepted,
-                Some(local),
-            );
-            if settled.phase == Phase::Rejected && !never_exposed_on(&tx, &input.id, local)? {
-                record["certainty"] = json!("possibly_submitted");
-            }
-            tx.execute(
-                "UPDATE interaction_instructions SET doc=json_set(doc,'$.gateway_failure',json(?2)) WHERE id=?1",
-                params![input.id, record.to_string()],
             )?;
         }
         if current.phase == Phase::Queued {

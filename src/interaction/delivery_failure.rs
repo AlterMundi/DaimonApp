@@ -54,17 +54,42 @@ pub(crate) fn classify(detail: &str) -> Option<&'static str> {
     })
 }
 
-/// How sure Gateway is about the original's native exposure at the failure.
-pub(crate) fn certainty(phase: TransportPhase, accepted: bool) -> &'static str {
-    match phase {
-        _ if accepted => "accepted",
+/// What a failure record is decided from. Every writer hands over this, never
+/// a certainty of its own.
+pub(crate) struct Exposure<'a> {
+    pub phase: TransportPhase,
+    /// The native session accepted the input.
+    pub accepted: bool,
+    /// Nothing says that a rejected input reached the session, and no resident
+    /// attempt could have written it.
+    pub never_exposed: bool,
+    /// The record the input already holds.
+    pub settled: Option<&'a Value>,
+}
+
+/// How sure Gateway is about the native exposure of one turn at its failure:
+/// the only decision there is. What this turn's record already says is never
+/// lowered by a later failure that knows less.
+pub(crate) fn certainty(exposure: &Exposure<'_>, local_turn: Option<i64>) -> &'static str {
+    let now = match exposure.phase {
+        _ if exposure.accepted => "accepted",
         TransportPhase::Queued | TransportPhase::RetainedUnsent => "not_submitted",
         TransportPhase::Accepted => "accepted",
-        TransportPhase::Rejected => "refused_before_work",
+        TransportPhase::Rejected if exposure.never_exposed => "refused_before_work",
         TransportPhase::Cancelled => "cancelled",
-        TransportPhase::Submitting | TransportPhase::Steering | TransportPhase::Uncertain => {
-            "possibly_submitted"
-        }
+        TransportPhase::Rejected
+        | TransportPhase::Submitting
+        | TransportPhase::Steering
+        | TransportPhase::Uncertain => "possibly_submitted",
+    };
+    let settled = exposure
+        .settled
+        .filter(|record| local_turn.is_some() && record["local_turn"].as_i64() == local_turn)
+        .and_then(|record| record["certainty"].as_str());
+    match (settled, now) {
+        (Some("accepted"), _) => "accepted",
+        (Some("possibly_submitted"), now) if now != "accepted" => "possibly_submitted",
+        _ => now,
     }
 }
 
@@ -74,14 +99,13 @@ pub(crate) fn record(
     stage: &str,
     cause: Option<&str>,
     detail: &str,
-    phase: TransportPhase,
-    accepted: bool,
+    exposure: &Exposure<'_>,
     local_turn: Option<i64>,
 ) -> Value {
     json!({
         "stage": stage,
         "cause": cause,
-        "certainty": certainty(phase, accepted),
+        "certainty": certainty(exposure, local_turn),
         "local_turn": local_turn,
         "detail": detail.chars().take(DETAIL_LIMIT).collect::<String>(),
         "at": chrono::Utc::now().to_rfc3339(),
@@ -217,10 +241,52 @@ mod tests {
     #[test]
     fn certainty_follows_the_native_exposure_receipt() {
         use TransportPhase as P;
-        assert_eq!(certainty(P::Queued, false), "not_submitted");
-        assert_eq!(certainty(P::Submitting, false), "possibly_submitted");
-        assert_eq!(certainty(P::Submitting, true), "accepted");
-        assert_eq!(certainty(P::Uncertain, true), "accepted");
+        let decide = |phase, accepted, never_exposed, settled: Option<(&str, i64)>| {
+            let settled = settled.map(|(c, turn)| json!({"certainty": c, "local_turn": turn}));
+            let exposure = Exposure {
+                phase,
+                accepted,
+                never_exposed,
+                settled: settled.as_ref(),
+            };
+            certainty(&exposure, Some(5))
+        };
+        assert_eq!(decide(P::Queued, false, false, None), "not_submitted");
+        assert_eq!(
+            decide(P::Submitting, false, false, None),
+            "possibly_submitted"
+        );
+        assert_eq!(decide(P::Submitting, true, false, None), "accepted");
+        assert_eq!(decide(P::Uncertain, true, false, None), "accepted");
+        assert_eq!(
+            decide(P::Rejected, false, true, None),
+            "refused_before_work"
+        );
+        assert_eq!(
+            decide(P::Rejected, false, false, None),
+            "possibly_submitted"
+        );
+        // What the same turn already says stays or rises, never falls; an
+        // earlier turn's record decides nothing about a new one.
+        for phase in [
+            P::Queued,
+            P::RetainedUnsent,
+            P::Rejected,
+            P::Cancelled,
+            P::Uncertain,
+        ] {
+            for settled in ["possibly_submitted", "accepted"] {
+                assert_eq!(decide(phase, false, true, Some((settled, 5))), settled);
+            }
+            assert_eq!(
+                decide(phase, false, true, Some(("accepted", 4))),
+                decide(phase, false, true, None)
+            );
+        }
+        assert_eq!(
+            decide(P::Uncertain, true, false, Some(("possibly_submitted", 5))),
+            "accepted"
+        );
         assert_eq!(
             next_action("retained_unsent", false, None, false, "not_started"),
             "gateway_redelivers_automatically"

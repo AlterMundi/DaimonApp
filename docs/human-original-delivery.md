@@ -143,7 +143,10 @@ collapses into a null outcome and a generic bubble. Gateway retains
 `$.gateway_failure` with the failed stage (`preparation`,
 `native_submission`, `native_turn` or `dispatch`), a coarse cause when it
 knows one, and its certainty about native exposure read from the receipts in
-the same transaction (`not_submitted`, `possibly_submitted`, `accepted`).
+the same transaction (`not_submitted`, `possibly_submitted`, `accepted`, and
+`refused_before_work` or `cancelled` when it ended without exposure). One
+decision serves every writer of that record, and a later failure of the same
+turn never lowers what it already says.
 The human gets one plain notice per original and certainty that says what
 happened and what Gateway does next; the raw error stays local.
 
