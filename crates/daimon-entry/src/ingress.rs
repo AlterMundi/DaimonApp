@@ -28,7 +28,7 @@ use crate::commands::{self, Choose};
 use crate::door::SessionRequest;
 use crate::media::{self, Brought, Media};
 use crate::settings::Settings;
-use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, status};
+use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, pending, status};
 
 /// What one journal item asks of the core.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +84,9 @@ pub(crate) enum Item {
     /// `/status`: the conversation's state, answered once at `reply`, where it
     /// was asked. It changes nothing, so it needs no sender.
     Status { reply: ReturnAddress },
+    /// The paired human's `/pending`: what waits for them here (pending.rs),
+    /// answered once at `reply`. It changes nothing.
+    Pending { reply: ReturnAddress },
     /// A notice to this address, once; nothing else changes.
     Tell(ReturnAddress, String),
     /// The person's interruption of the turn that ran when they asked (at
@@ -485,6 +488,16 @@ fn apply(
                 .map(|_| ())
             })
         }
+        Item::Pending { reply } => {
+            let (config, known) = (config.clone(), known.clone());
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |core, now| {
+                    let text = pending::text(core, &config, &known.settings.get(), &reply);
+                    core.notify(now, reply, text)
+                })
+                .map(|_| ())
+            })
+        }
         Item::Resume { author, reply } => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| {
                 resume_and_tell_goal(core, now, &conv, &author, reply)
@@ -838,6 +851,10 @@ fn command(
         ("/renew", args) => renew(config, args, author, reply),
         ("/goal", args) => goal_command(config, args, author, reply),
         ("/status", "") => Item::Status { reply },
+        ("/pending", "") => match paired(config, author, &reply, "ask what waits for them here") {
+            Ok(_) => Item::Pending { reply },
+            Err(refused) => *refused,
+        },
         ("/model", args) => choose_command(config, Choose::Model, args, author, reply),
         ("/effort" | "/think", args) => choose_command(config, Choose::Effort, args, author, reply),
         ("/rename", name) => match paired(config, author, &reply, "rename this Topic") {

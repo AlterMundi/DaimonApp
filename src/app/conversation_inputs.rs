@@ -1179,7 +1179,13 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             && (selected.is_some()
                 || matches!(
                     name.as_str(),
-                    "/status" | "/model" | "/effort" | "/think" | "/rename" | "/new"
+                    "/status"
+                        | "/pending"
+                        | "/model"
+                        | "/effort"
+                        | "/think"
+                        | "/rename"
+                        | "/new"
                 ))
     });
     let queued = match queued {

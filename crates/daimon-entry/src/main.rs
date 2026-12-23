@@ -57,6 +57,7 @@ mod ledger;
 mod leftover;
 mod media;
 mod operator;
+mod pending;
 mod publication;
 mod role;
 mod rollback;

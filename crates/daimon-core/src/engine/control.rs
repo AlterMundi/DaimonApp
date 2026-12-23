@@ -2581,6 +2581,42 @@ impl Core {
         out
     }
 
+    /// The messages of a human that the conversation's present session never
+    /// answered for certain, oldest first: their work may have been done, in
+    /// part or not at all, and nothing repeats it. Those of an earlier session
+    /// are its history.
+    #[must_use]
+    pub fn unsettled_messages(&self, conv: &ConversationId, human: &Author) -> Vec<Original> {
+        let session = self
+            .state
+            .conversations
+            .get(conv)
+            .and_then(|c| c.session.as_ref());
+        let of_session = |o: &Original| {
+            let last = o.attempts.last().and_then(|a| self.state.attempts.get(a));
+            let turn = last.and_then(|a| self.state.turns.get(&a.turn));
+            turn.is_some_and(|t| Some(&t.session) == session)
+        };
+        let mut out: Vec<Original> = self
+            .state
+            .originals
+            .values()
+            .filter(|o| &o.conversation == conv && &o.author == human)
+            .filter(|o| {
+                matches!(
+                    o.phase,
+                    Phase::Uncertain { .. }
+                        | Phase::Reconciliation { .. }
+                        | Phase::Unanswered { .. }
+                )
+            })
+            .filter(|o| of_session(o))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| (a.receipts.reception, &a.id).cmp(&(b.receipts.reception, &b.id)));
+        out
+    }
+
     /// Someone settles an uncertain delivery: journaled with who and why.
     /// Sent again, it is owed as any other: the same path, a new receipt.
     /// `attempt` is the one that was looked at ([`DeliveryState::attempt`]):

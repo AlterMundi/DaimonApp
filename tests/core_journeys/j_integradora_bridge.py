@@ -373,9 +373,12 @@ def app_command(x):
     body = {**body, 'id': str(uuid.uuid4()), 'text': '/model'}
     assert j.read('input', 'submit', json.dumps(body))['result']['phase'] == 'journaled'
     wait('the model is told in the app', lambda: shown("The model is the harness's default."), 60)
+    body = {**body, 'id': str(uuid.uuid4()), 'text': '/pending'}
+    assert j.read('input', 'submit', json.dumps(body))['result']['phase'] == 'journaled'
+    wait('what waits is told in the app', lambda: shown('Waiting for you in Integradora: '), 60)
     time.sleep(2)
     counts = {'shown_in_app': len(shown()), 'says_harness_and_state': 'Harness: reference' in shown()[0] and 'State: ' in shown()[0],
-              'telegram_posts': len(x.posts(asked)), 'harness_read': x.harness_read('/status') + x.harness_read('/model'),
+              'telegram_posts': len(x.posts(asked)), 'harness_read': sum(x.harness_read(t) for t in ('/status', '/model', '/pending')),
               'old_native_turns': x.native_starts() - x.old_starts}
     assert counts == {'shown_in_app': 1, 'says_harness_and_state': True, 'telegram_posts': 0, 'harness_read': 0,
                       'old_native_turns': 0}, (counts, shown())

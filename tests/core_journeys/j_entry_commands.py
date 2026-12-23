@@ -20,6 +20,11 @@ C6. One rename at a time; one posted without an answer, across a restart, is
 C7. /new opens a new native session at rest (the renewal of /renew), names the
     topic when a name is given, and changes nothing while a turn runs.
 C8. A command this entry does not offer is still answered.
+C9. /pending lists what waits for the person, from the core's records: a
+    blocked commission until it is closed, also across a restart, a Stop, and
+    apart what is not confirmed (a message with no outcome, an answer whose
+    send was lost). It says what it leaves out, changes nothing and answers
+    the paired human alone.
 
 usage: j_entry_commands.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -278,6 +283,53 @@ def unavailable():
         assert not topic(x)['stopped']
 
 
+def pending():
+    with Rig() as x:
+        def told():
+            asked = command(x, '/pending')
+            [text] = wait('answered', lambda: replies(x, asked))
+            return text
+        nothing = told()
+        assert nothing.startswith('Waiting for you in Files: 0\n\nNot confirmed: 0\n'), nothing
+        assert 'What the daimon asks you in its answers is not listed' in nothing, nothing
+        # A worker whose work waits for the person.
+        x.say(f'Start it [fixture:worker=Deploy|{x.root}/never]')
+        [work] = wait('the worker', lambda: x.observe()['consultations'])
+        x.say(f'On commission {work["id"]}, which is still open [fixture:report=blocked:the key of the server]')
+        wait('shown once', lambda: x.texts(f'Blocked: commission {work["id"]}'))
+        # A message with no outcome, and an answer whose send was lost.
+        x.say('Lost p1 [fixture:crash_after_accept_once]')
+        wait('uncertain', lambda: any(o['outcome'] == 'uncertain' for o in x.observe()['originals']), 60)
+        x.bot.drop_when = lambda body: 'Dropped p2' in body.get('text', '')
+        x.say('Dropped p2')
+        wait('its answer is uncertain', lambda: any('uncertain' in json.dumps(d['state']) for d in x.observe()['deliveries']), 60)
+        x.bot.drop_when = None
+        turns = len(x.observe()['turns'])
+        for again in range(2):
+            text = told()
+            waits, unconfirmed = text.split('\nNot confirmed: ')
+            assert waits.startswith('Waiting for you in Files: 1\n'), text
+            assert f'Blocked: commission {work["id"]}, your worker «Deploy»: the key of the server' in waits, text
+            assert unconfirmed.startswith('2\n') and 'Your message «Lost p1' in unconfirmed, text
+            assert 'Dropped p2' in unconfirmed and 'may not have arrived' in unconfirmed, text
+            if not again:
+                x.restart()
+        assert len(x.observe()['turns']) == turns, 'a model read it'
+        x.say(f'On commission {work["id"]}, which is still open [fixture:report=done:has it]')
+        wait('closed', lambda: x.observe()['consultations'][0]['state']['state'] != 'open')
+        assert told().startswith('Waiting for you in Files: 0\n')
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        wait('stopped', lambda: topic(x)['stop_state'] == 'stopped')
+        assert 'Waiting for you in Files: 1\n- The conversation is stopped: /resume continues it.' in told()
+        asked = command_of(x, 999, '/pending')
+        [text] = wait('refused', lambda: replies(x, asked))
+        assert text.startswith('Only the paired human can ask what waits'), text
+
+
+def command_of(x, who, text):
+    return x.say(text, control={'command': text, 'args': ''}, **{'from': {'id': who}})
+
+
 if __name__ == '__main__':
     run([('C1 /model and /effort apply to the next turn, in the same native session', model_and_effort),
          ('C2 background work is never cut by a choice, and holds no message', background),
@@ -286,4 +338,5 @@ if __name__ == '__main__':
          ('C5 /rename renames the topic once through the relay', rename),
          ('C6 one rename at a time, and an unanswered one is uncertain', renames),
          ('C7 /new opens a new native session at rest only, and names the topic', new_session),
-         ('C8 a command not offered is still answered', unavailable)])
+         ('C8 a command not offered is still answered', unavailable),
+         ('C9 /pending lists what waits for the person and what is not confirmed', pending)])

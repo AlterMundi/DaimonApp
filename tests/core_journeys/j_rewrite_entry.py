@@ -44,6 +44,9 @@ D. /model, /effort (/think), /rename and /new in DaimonApp: the next turn runs
    and keeps the choices. The same four typed in Telegram are answered there.
 E. /status, /model, /effort (/think), /rename and /new in DaimonApp for a Topic
    of the old engine: done as in Telegram, and answered in the app only, once.
+F. /pending in DaimonApp and in Telegram: the commission that waits for the
+   person and what is not confirmed, answered where it was asked; in the app a
+   message written in Telegram is named and not repeated; no model reads it.
 3. a second entry for the same key refuses to start; another topic owned by
    the new engine keeps its items untaken.
 4. a send whose answer is lost after Telegram took it: one message at the
@@ -1408,6 +1411,35 @@ def app_settings(x):
     report('D3 the same commands typed in Telegram', counts)
 
 
+def app_pending(x):
+    """F. /pending typed in DaimonApp, and the same in Telegram."""
+    app = App(x)
+    app.send('/pending', app.topic(x.rewrite))
+    wait('nothing waits', lambda: [t for t in app.answers() if 'Waiting for you in Rewrite: 0' in t], 60)
+    x.say(f'F start [fixture:worker=Deploy|{x.root}/never]')
+    work = wait('the worker', lambda: x.observe()['consultations'])[0]['id']
+    x.say(f'On commission {work}, which is still open [fixture:report=blocked:the key of the server]')
+    line = f'Blocked: commission {work}, your worker «Deploy»: the key of the server'
+    wait('shown once', lambda: x.posts(line))
+    x.say('F lost [fixture:crash_after_accept_once]')
+    wait('uncertain', lambda: any(o['outcome'] == 'uncertain' for o in x.observe()['originals']), 60)
+    wait('the worker is back', lambda: all(t['state'] == 'finished' for t in x.observe()['turns']), 60)
+    before, turns = len(x.posts('Waiting for you')), len(x.observe()['turns'])
+    app.send('/pending', app.topic(x.rewrite))
+    [told] = wait('the app shows it', lambda: [t for t in app.answers() if 'Waiting for you in Rewrite: 1' in t], 60)
+    posted = len(x.posts('Waiting for you')) - before
+    x.say('/pending')
+    [post] = wait('and Telegram, its own', lambda: x.posts('Waiting for you in Rewrite: 1'), 60)
+    counts = {'names_the_commission': line in told, 'posted_on_telegram': posted,
+              'says_where_not_what': 'A message you sent from Telegram' in told and 'F lost' not in told}
+    assert counts == {'names_the_commission': True, 'posted_on_telegram': 0, 'says_where_not_what': True}, (counts, told)
+    report('F1 /pending typed in the app lists what waits for the person', counts)
+    counts = {'names_the_commission': line in post['text'], 'names_the_message': '«F lost' in post['text'],
+              'turns': len(x.observe()['turns']) - turns, 'read_by_the_model': x.harness_read('/pending')}
+    assert counts == {'names_the_commission': True, 'names_the_message': True, 'turns': 0, 'read_by_the_model': 0}, (counts, post['text'])
+    report('F2 /pending typed in Telegram lists the same there', counts)
+
+
 def old_topic_commands(x):
     """E. The commands of a Topic of the old engine selected in DaimonApp."""
     app = App(x)
@@ -1481,6 +1513,14 @@ def main():
     try:
         app_settings(x)
         old_topic_commands(x)
+    except BaseException:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
+    x = Rig(cross_engine=False, app=True)
+    try:
+        app_pending(x)
     except BaseException:
         print(x.tail())
         raise

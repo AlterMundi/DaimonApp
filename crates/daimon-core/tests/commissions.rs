@@ -287,6 +287,15 @@ fn a_worker_that_never_ends_is_blocked_and_shown() {
     assert_eq!(at, [1, 3, 7, 15], "each check comes twice as late");
     assert_eq!(stand(&s, &id), (CommissionState::Blocked, true));
     assert_eq!(shown(&s, &format!("Blocked: commission {id}")), 1);
+    // The person can read them again for as long as they stay blocked.
+    let waits = s.core.blocked_commissions(&c("c1"));
+    assert_eq!(waits.len(), 2, "{waits:?}");
+    assert!(
+        waits
+            .iter()
+            .any(|w| w.contains(&id) && w.contains("checked 4 times and not finished")),
+        "{waits:?}"
+    );
     // The exits: its end, or its owner's word.
     look(&mut s, &[("/w/late", "0")]);
     s.advance(3_700_000);
@@ -305,6 +314,7 @@ fn a_worker_that_never_ends_is_blocked_and_shown() {
     s.complete(&sid, &turn, "closed");
     assert_eq!(stand(&s, &id), (CommissionState::Declined, false));
     assert_eq!(stand(&s, &other), (CommissionState::Done, false));
+    assert!(s.core.blocked_commissions(&c("c1")).is_empty());
 }
 
 /// A goal waits for a message only; the end of a worker is one.
@@ -597,6 +607,9 @@ fn only_done_and_declined_close() {
         s.complete(&asker, &turn, "noted");
         let n = usize::from(state == ReportState::Blocked);
         assert_eq!(shown(&s, "Blocked: commission"), n, "{state:?}");
+        let waits = s.core.blocked_commissions(&c("c1"));
+        assert_eq!(waits.len(), n, "{waits:?}");
+        assert!(waits.iter().all(|w| w.contains("because")), "{waits:?}");
         let no = report(&mut s, &executor, None, "c-none", state, "x");
         let refused = ControllerReply::Refused {
             reason: ControllerRefusal::NoCommission,

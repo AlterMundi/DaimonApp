@@ -359,7 +359,12 @@ impl Core {
     /// Shows a blocked commission to the human, at its owner's home.
     /// What two conversations agreed to keep between them is not repeated.
     fn show(&mut self, c: &Consultation, why: &str) {
-        let text = if c.visibility == Visibility::Private {
+        let text = Self::blocked_text(c, why);
+        self.notice_home(&c.from, c.original.iter().cloned().collect(), text);
+    }
+
+    fn blocked_text(c: &Consultation, why: &str) -> String {
+        if c.visibility == Visibility::Private {
             format!(
                 "Blocked: commission {}, asked to {}. What was said is private between the two conversations; this one was told why.",
                 c.id, c.to
@@ -371,8 +376,40 @@ impl Core {
                 Self::named(c),
                 clip(why, 1_000)
             )
+        }
+    }
+
+    /// The commissions of a conversation that are blocked now, oldest first,
+    /// each as it was shown to the human.
+    #[must_use]
+    pub fn blocked_commissions(&self, conv: &ConversationId) -> Vec<String> {
+        let mut blocked: Vec<&Consultation> = self
+            .state
+            .consultations
+            .values()
+            .filter(|c| &c.from == conv && c.state == ConsultationState::Open)
+            .filter(|c| c.stand() == CommissionState::Blocked)
+            .collect();
+        blocked.sort_by(|a, b| (a.opened_at, &a.id).cmp(&(b.opened_at, &b.id)));
+        let text = |c: &Consultation| Self::blocked_text(c, &self.why_blocked(c));
+        blocked.into_iter().map(text).collect()
+    }
+
+    /// Why it is blocked: what the last report says, else that its checks ran
+    /// out, else what whoever serves it answered.
+    fn why_blocked(&self, c: &Consultation) -> String {
+        let Some(m) = &c.commission else {
+            return String::new();
         };
-        self.notice_home(&c.from, c.original.iter().cloned().collect(), text);
+        let reported = m.reports.last();
+        if let Some(r) = reported.filter(|r| r.state == ReportState::Blocked) {
+            return r.text.clone();
+        }
+        let given = m.returns.last().and_then(|r| self.state.originals.get(r));
+        match given {
+            Some(answer) if m.checks < self.config.commission_checks => answer.text.clone(),
+            _ => format!("checked {} times and not finished", m.checks),
+        }
     }
 
     /// An earlier check's message that nobody read yet.
