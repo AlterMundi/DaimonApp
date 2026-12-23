@@ -1666,6 +1666,16 @@ impl SubscriptionLimit {
         self.message_for("Claude Code")
     }
 
+    /// For a message Claude refused before any work. It is in the session's own
+    /// history, so Gateway never sends its text again: it tries to continue it
+    /// once after the reset, and the next message finds it there (#1921).
+    pub(crate) fn refusal_message(&self) -> String {
+        format!(
+            "{} If no answer follows the reset, write here again: the session already has your message.",
+            self.message()
+        )
+    }
+
     pub(crate) fn message_for(&self, harness: &str) -> String {
         let window = match self.window.as_deref() {
             Some("five_hour") => "5-hour usage limit",

@@ -286,7 +286,7 @@ def verify_quota_resume_and_lean_start(binary):
         journey.wait(lambda: journey.has(notice, 7), seconds=10)
         notices = [m["text"] for m, _ in journey.messages if notice in m["text"]]
         assert len(notices) == 1, notices
-        assert "I will continue it automatically then" in notices[0], notices[0]
+        assert "I will try to continue it automatically once there is quota again" in notices[0], notices[0]
         assert time.strftime("%H:%M UTC", time.gmtime(reset)) in notices[0], notices[0]
         assert len(inputs()) == 3
 
