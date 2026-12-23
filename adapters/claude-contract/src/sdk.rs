@@ -811,6 +811,15 @@ impl Sdk {
             "control_response" => out.extend(self.stopped(&v["response"])),
             "user" if v["isReplay"] == true && v["parent_tool_use_id"].is_null() => {
                 out.extend(woken_by(&transcript::text(&v["message"]["content"])));
+                // What Claude did before it read the prompt served something
+                // else, for example work its last process left (#1921).
+                if v["uuid"] == self.prompt.as_str()
+                    && !self.reached
+                    && self.steers.is_empty()
+                    && self.answered.is_empty()
+                {
+                    self.unserved = true;
+                }
                 out.extend(v["uuid"].as_str().and_then(|id| self.settled(id, true)));
             }
             "system" if v["subtype"] == "init" => {

@@ -665,6 +665,20 @@ class Sdk(Harness):
         self.stop_hook(False)
         self.finished()
 
+    def left_over(self):
+        """A resumed Claude first tells itself of a command its last process
+        left (`leftover` in the seat): no model is asked, and the result of it
+        is empty and names no message (seen with 2.1.346, #1921)."""
+        left = pathlib.Path(self.seat or '/nonexistent') / 'leftover'
+        if not left.exists():
+            return
+        left.unlink()
+        self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session, 'task_id': 'left',
+                   'status': 'stopped', 'summary': "didn't finish before the previous session ended"})
+        self.emit({'type': 'system', 'subtype': 'init', 'session_id': self.session,
+                   'capabilities': ['interrupt_receipt_v1', 'interrupt_cancel_queued_v1']})
+        self.emit({'type': 'result', 'session_id': self.session, 'subtype': 'success', 'is_error': False, 'result': ''})
+
     def refused(self, kind, worked):
         if kind == 'quota':
             # In whole seconds, as Claude sends it. With + 1 it could be a few
@@ -767,4 +781,5 @@ class Sdk(Harness):
                 continue
             text = self.is_steer(ev)
             if text is not None:
+                self.left_over()
                 self.turn(text)
