@@ -1175,6 +1175,9 @@ jobs:
       - name: A Stop reaches the turns that nobody gave, on the routes that serve topics
         if: matrix.part == 'stop-pool'
         run: python3 -B tests/core_routes/stop_own_turn.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
+      - name: The end of a subagent's command goes to that subagent (#1951)
+        if: matrix.part == 'stop-pool'
+        run: python3 -B tests/core_routes/subagent_command.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
       - name: The Claude account pool, the old engine's own broker under both engines (#1628)
         if: matrix.part == 'stop-pool'
         run: |
