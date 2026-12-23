@@ -189,7 +189,8 @@ struct Restore {
     parts: Option<Vec<String>>,
 }
 
-const RESTORE_PARTS: usize = 4;
+/// Enough for a whole guide with a dossier (#1784).
+const RESTORE_PARTS: usize = 12;
 const RESTORE_PART: usize = 9_500;
 
 /// The text in parts of at most [`RESTORE_PART`] bytes, cut at line ends.

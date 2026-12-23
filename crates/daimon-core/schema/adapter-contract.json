@@ -1491,6 +1491,116 @@
           "type": "object"
         },
         {
+          "description": "Read what is known of a project (1.17, #1784), or write the notes of\nwhoever rules on it.",
+          "properties": {
+            "notes": {
+              "description": "The notes, whole: they replace those there are.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "of": {
+              "description": "Read the one this other keeps of it, by name.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "dossier",
+              "type": "string"
+            },
+            "project": {
+              "description": "The project, by id or alias. Absent: the one worked for.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "revision": {
+              "description": "The revision of the notes these replace (0: there were none).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "What was asked and ruled about each project (1.17, #1784), from the\ncore's own record.",
+          "properties": {
+            "op": {
+              "const": "project_index",
+              "type": "string"
+            },
+            "project": {
+              "description": "Only this one, in more detail.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Pass what the turn serves to the project's own conversation (1.17,\n#1784): the person's words as they wrote them and as theirs, or,\nwhere no person wrote, this conversation's own.",
+          "properties": {
+            "note": {
+              "description": "Words of the conversation's own beside them.",
+              "type": "string"
+            },
+            "op": {
+              "const": "project_tell",
+              "type": "string"
+            },
+            "project": {
+              "description": "The project, by id or alias.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Say where a project is worked (1.17, #1784).",
+          "properties": {
+            "op": {
+              "const": "project_place",
+              "type": "string"
+            },
+            "place": {
+              "$ref": "#/$defs/PlaceKind",
+              "description": "Where."
+            },
+            "project": {
+              "description": "The project, by id or alias. Absent: every one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "op",
+            "place"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Create a topic on this conversation's surface, owned by this core from\nits first moment (#1778). No human original is needed; the result\ncomes back to the conversation as an input.",
           "properties": {
             "name": {
@@ -1646,6 +1756,24 @@
           "required": [
             "reply",
             "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Refused, in words that say what to do instead (1.17). Nothing was\ndone.",
+          "properties": {
+            "reply": {
+              "const": "not_done",
+              "type": "string"
+            },
+            "why": {
+              "description": "Why.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reply",
+            "why"
           ],
           "type": "object"
         },
@@ -2030,6 +2158,26 @@
         "identifiers"
       ],
       "type": "object"
+    },
+    "PlaceKind": {
+      "description": "Where a project is worked (1.17, #1784).",
+      "oneOf": [
+        {
+          "const": "here",
+          "description": "In the main conversation: what waits in the project's own comes back.",
+          "type": "string"
+        },
+        {
+          "const": "own",
+          "description": "In a conversation of its own.",
+          "type": "string"
+        },
+        {
+          "const": "renew",
+          "description": "In its own, with a new native session.",
+          "type": "string"
+        }
+      ]
     },
     "ProbeResult": {
       "description": "Result of `probe`.",

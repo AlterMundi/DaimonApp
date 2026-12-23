@@ -19,8 +19,11 @@ use crate::model::{
 /// Everything observable about the core's state.
 #[derive(Debug, Clone, Serialize)]
 pub struct Observation {
-    /// Conversations.
+    /// Conversations. Those a conversation keeps for its projects are in
+    /// `projects`: nobody addresses them.
     pub conversations: Vec<ConversationView>,
+    /// The projects worked here, each where it stands (#1784).
+    pub projects: Vec<crate::engine::ProjectView>,
     /// Originals with their outcomes.
     pub originals: Vec<OriginalView>,
     /// Turns.
@@ -625,6 +628,7 @@ impl Core {
         let conversations = s
             .conversations
             .values()
+            .filter(|c| c.parent.is_none())
             .map(|c| {
                 let session = c.session.as_ref().and_then(|id| s.sessions.get(id));
                 ConversationView {
@@ -752,6 +756,7 @@ impl Core {
             .collect();
         Observation {
             conversations,
+            projects: self.projects(),
             originals,
             turns,
             deliveries: s.deliveries.values().cloned().collect(),

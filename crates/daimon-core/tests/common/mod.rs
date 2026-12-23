@@ -243,6 +243,10 @@ impl Sim {
             .into_iter()
             .find(|c| c.session.as_ref() == Some(sid))
             .and_then(|c| c.harness)
+            .or_else(|| {
+                let started = self.started.iter().rev().find(|(s, _)| s == sid);
+                started.map(|(_, h)| h.0.clone())
+            })
             .unwrap_or_default();
         self.event(
             sid,

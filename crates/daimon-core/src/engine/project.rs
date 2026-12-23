@@ -365,7 +365,8 @@ impl Core {
 
     /// The project as a harness that compacted is given it: its revision now,
     /// what changed since the turn began, and the guide's short form.
-    fn restored_project(a: &Again, look: &Look) -> ProjectContext {
+    /// `whole`: with the guide itself, not only what points at it.
+    fn restored_project(a: &Again, look: &Look, whole: bool) -> ProjectContext {
         let (guide, unverified) = (look.guide.as_ref(), look.unverified.as_deref());
         let mut status = stands(guide, unverified);
         if let Some((g, had)) = guide
@@ -386,13 +387,15 @@ impl Core {
             revision: guide.map(|g| g.revision.clone()),
             brief: short(&a.project, guide, unverified, &status),
             status,
-            guide: None,
+            guide: guide.filter(|_| whole).map(|g| g.text.clone()),
         }
     }
 
     fn restore_looked(&mut self, sid: &SessionId, look: &Look) {
         if let Some(a) = self.looks.again.remove(sid) {
-            let project = Box::new(Self::restored_project(&a, look));
+            let conv = self.state.sessions.get(sid).map(|s| &s.conversation);
+            let whole = conv.is_some_and(|c| self.state.is_child(c));
+            let project = Box::new(Self::restored_project(&a, look, whole));
             self.restore(sid, a.request, Some(project));
         }
     }

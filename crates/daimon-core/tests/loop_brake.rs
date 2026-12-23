@@ -635,7 +635,7 @@ fn a_chain_of_consultations_ends_at_its_bound() {
                         assert_eq!(reason, ControllerRefusal::ConsultationChainTooLong);
                         refused += 1;
                     }
-                    other @ ControllerReply::UnknownProject { .. } => panic!("{other:?}"),
+                    other => panic!("{other:?}"),
                 }
             }
             s.complete(&sids[i], &turn, "answered");

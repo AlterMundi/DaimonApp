@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 16,
+    minor: 17,
 };
 
 impl ContractVersion {
@@ -562,6 +562,47 @@ pub enum ControllerOp {
         #[serde(default)]
         text: String,
     },
+    /// Read what is known of a project (1.17, #1784), or write the notes of
+    /// whoever rules on it.
+    Dossier {
+        /// The project, by id or alias. Absent: the one worked for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        /// Read the one this other keeps of it, by name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<String>,
+        /// The notes, whole: they replace those there are.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notes: Option<String>,
+        /// The revision of the notes these replace (0: there were none).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+    },
+    /// What was asked and ruled about each project (1.17, #1784), from the
+    /// core's own record.
+    ProjectIndex {
+        /// Only this one, in more detail.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// Pass what the turn serves to the project's own conversation (1.17,
+    /// #1784): the person's words as they wrote them and as theirs, or,
+    /// where no person wrote, this conversation's own.
+    ProjectTell {
+        /// The project, by id or alias.
+        project: String,
+        /// Words of the conversation's own beside them.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        note: String,
+    },
+    /// Say where a project is worked (1.17, #1784).
+    ProjectPlace {
+        /// The project, by id or alias. Absent: every one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        /// Where.
+        place: PlaceKind,
+    },
     /// Create a topic on this conversation's surface, owned by this core from
     /// its first moment (#1778). No human original is needed; the result
     /// comes back to the conversation as an input.
@@ -569,6 +610,21 @@ pub enum ControllerOp {
         /// The topic's name.
         name: String,
     },
+}
+
+/// Every project, where one is named.
+pub(crate) const HERE_ALL: &str = "*";
+
+/// Where a project is worked (1.17, #1784).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceKind {
+    /// In the main conversation: what waits in the project's own comes back.
+    Here,
+    /// In a conversation of its own.
+    Own,
+    /// In its own, with a new native session.
+    Renew,
 }
 
 /// What wakes a goal parked by `goal_wait`, relative to the call; the core
@@ -630,6 +686,12 @@ pub enum ControllerReply {
     Refused {
         /// Why.
         reason: ControllerRefusal,
+    },
+    /// Refused, in words that say what to do instead (1.17). Nothing was
+    /// done.
+    NotDone {
+        /// Why.
+        why: String,
     },
     /// Refused: the project it names is not one of the owner's list (1.15,
     /// #1914). Nothing was done.

@@ -242,6 +242,14 @@ impl Core {
         covers: Vec<OriginalId>,
         text: String,
     ) {
+        // A person's words passed on to a project's conversation were
+        // written elsewhere: what becomes of them is told there.
+        if address.surface == Surface::Internal
+            && let Some(child) = conversation.filter(|c| self.state.is_child(c))
+        {
+            self.notice_home(&child.clone(), Vec::new(), text);
+            return;
+        }
         let id = crate::ids::DeliveryId::new(self.next_id("d"));
         let internal = address.surface == Surface::Internal;
         let audience = covers

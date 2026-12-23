@@ -270,7 +270,9 @@ impl Core {
         } else {
             "No answer yet. Unless a Stop withdrew it, it is still asked; a later answer comes as a session result."
         };
-        let author = Author::Conversation { id: c.to.clone() };
+        let author = Author::Conversation {
+            id: self.asked_as(&c),
+        };
         let rid = self.queue_message(&c, text.into(), author, WakeClass::Evidence, None);
         c.state = ConsultationState::Expired { original: rid };
         let consultation = c.id.clone();
@@ -284,7 +286,7 @@ impl Core {
         let (id, next) = (&c.id, short_time(c.deadline));
         let head = format!(
             "[core] Check {checks} of {of} of commission {id}, {}",
-            Self::named(c)
+            self.named(c)
         );
         let ways = format!(
             "It is checked again at {next}. If it no longer matters, or you have what you need, call report with commission {id}, state done or declined."
@@ -324,12 +326,23 @@ impl Core {
         }
     }
 
+    /// Who a commission was asked to, as its owner knows them: a project's
+    /// conversation is known to its own parent only.
+    fn asked_as(&self, c: &Consultation) -> ConversationId {
+        let at = self.address_of(&c.to);
+        if at == c.from { c.to.clone() } else { at }
+    }
+
     /// How a commission is named to its owner.
-    fn named(c: &Consultation) -> String {
+    fn named(&self, c: &Consultation) -> String {
         match (&c.commission, c.wait()) {
             (Some(Commission { label: Some(l), .. }), _) => format!("your worker «{l}»"),
             (_, Some(w)) => format!("your wait «{}»", clip(&w.reason, LABEL_MAX)),
-            _ => format!("asked to {} («{}»)", c.to, clip(&c.question, 80)),
+            _ => format!(
+                "asked to {} («{}»)",
+                self.asked_as(c),
+                clip(&c.question, 80)
+            ),
         }
     }
 
@@ -337,7 +350,7 @@ impl Core {
     /// human once. Nothing more is checked; whatever still comes reopens it.
     fn checks_ran_out(&mut self, c: &Consultation) {
         let (id, checks) = (&c.id, c.commission.as_ref().map_or(0, |m| m.checks));
-        let named = Self::named(c);
+        let named = self.named(c);
         let rest = c.wait().map_or_else(
             || format!("{} An answer that still comes reopens it. You can consult it again,", self.last_word(c)),
             |w| {
@@ -367,10 +380,11 @@ impl Core {
         let text = if c.visibility == Visibility::Private {
             format!(
                 "Blocked: commission {}, asked to {}. What was said is private between the two conversations; this one was told why.",
-                c.id, c.to
+                c.id,
+                self.asked_as(c)
             )
         } else {
-            format!("Blocked: commission {}, {}: {}", c.id, Self::named(c), why)
+            format!("Blocked: commission {}, {}: {}", c.id, self.named(c), why)
         };
         self.notice_home(&c.from, c.original.iter().cloned().collect(), text);
     }
@@ -582,7 +596,9 @@ impl Core {
         if !since.is_empty() {
             text = format!("{text}{CORRECTIONS}{}", since.join(" "));
         }
-        let author = Author::Conversation { id: c.to.clone() };
+        let author = Author::Conversation {
+            id: self.asked_as(c),
+        };
         let (id, dedup) = match key {
             Some(ReturnKey::Given(id)) => (id, None),
             Some(ReturnKey::Event(event)) => (OriginalId::new(self.next_id("o")), Some(event)),
@@ -1193,10 +1209,11 @@ impl Core {
 
     /// The original that keeps the commission of a request of another entry.
     fn owed(&self, conversation: &ConversationId, id: &str) -> Option<OriginalId> {
+        let at = self.family(conversation);
         self.state
             .originals
             .values()
-            .filter(|o| &o.conversation == conversation && !is_reminder(o))
+            .filter(|o| at.contains(&o.conversation) && !is_reminder(o))
             .find(|o| {
                 outside_request(o) == Some(id)
                     || (outside_request(o).is_some()
@@ -1279,12 +1296,13 @@ impl Core {
     /// a check date.
     #[must_use]
     pub fn commissions_owed(&self, conversation: &ConversationId) -> Vec<String> {
+        let at = self.family(conversation);
         self.state
             .idx
             .owed
             .iter()
             .filter_map(|oid| self.state.originals.get(oid))
-            .filter(|o| &o.conversation == conversation)
+            .filter(|o| at.contains(&o.conversation))
             .filter_map(|o| outside_request(o).map(str::to_owned))
             .collect()
     }
@@ -1383,10 +1401,12 @@ impl Core {
             if serving.contains(&served) {
                 return Some(served);
             }
-            if c.from == conv.id {
+            // Whoever is asked answers for the conversations of its projects.
+            let mine = |id: &ConversationId| *id == conv.id || self.address_of(id) == conv.id;
+            if mine(&c.from) {
                 return Some(Side::Asked(c.id.clone()));
             }
-            return (c.to == conv.id).then_some(served);
+            return mine(&c.to).then_some(served);
         }
         self.owed(&conv.id, id).map(Side::Owed)
     }
@@ -1404,6 +1424,7 @@ impl Core {
         };
         let mut m = c.commission.take().unwrap_or_default();
         let (with, line, state) = (report.turn.is_some(), report.line(), report.state);
+        let request = c.request.clone();
         let by = Provenance::of(Born::Apart {
             project: c.project.as_ref().map(|p| p.id.as_str()),
             why: REPORTED_APART,
@@ -1412,6 +1433,7 @@ impl Core {
         c.commission = Some(m);
         self.put_consultation(c);
         if !with {
+            self.dossier_apart(&request, &line, state.into());
             self.give_result(cid, &by.tells(&line), state.into(), None);
         }
         report_note(&cid.0, state, with)
@@ -1427,7 +1449,7 @@ impl Core {
         if m.state.closes() {
             return closed_note(id);
         }
-        let (with, state) = (report.turn.is_some(), report.state);
+        let (with, state, line) = (report.turn.is_some(), report.state, report.line());
         m.reports.push(report);
         if !with {
             m.state = state.into();
@@ -1437,6 +1459,7 @@ impl Core {
         o.commission = Some(m);
         self.put_original(o);
         if !with {
+            self.dossier_apart(oid, &line, state.into());
             self.commission_moved(&conversation, id, state.into());
         }
         report_note(id, state, with)
@@ -1549,7 +1572,7 @@ impl Core {
         if !feeds {
             return;
         }
-        if let Some(mut c) = self.state.conversations.get(conversation).cloned() {
+        if let Some(mut c) = self.counted(conversation) {
             c.automatic.continuations += 1;
             self.put_conversation(c);
         }

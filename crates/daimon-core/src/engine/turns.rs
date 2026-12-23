@@ -869,6 +869,7 @@ impl Core {
             }
         }
         self.commissions_after(&turn, result);
+        self.dossier_after(&turn, result);
         let link = self.link(&turn.session);
         if !link.opened || link.leaving().is_some() {
             return;
@@ -1555,11 +1556,16 @@ impl Core {
         }
     }
 
-    fn start_worker(&mut self, sid: &SessionId) {
+    pub(crate) fn start_worker(&mut self, sid: &SessionId) {
         if let Some(s) = self.state.sessions.get(sid)
             && s.state != SessionState::Archived
         {
             let harness = s.harness.clone();
+            // That one is on its way is known, since these start when they
+            // are needed.
+            if self.state.is_child(&s.conversation) {
+                self.links.entry(sid.clone()).or_default();
+            }
             self.effect(Effect::Start {
                 session: sid.clone(),
                 harness,
@@ -1616,7 +1622,7 @@ impl Core {
                 f.retry_at = None;
             }
         }
-        if !waits(self) {
+        if !waits(self) && !self.child_done(&session.conversation) {
             self.start_worker(sid);
         }
     }

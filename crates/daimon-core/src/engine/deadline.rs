@@ -535,7 +535,7 @@ impl Core {
         d.late.is_some()
             && d.conversation
                 .as_ref()
-                .and_then(|id| self.state.conversations.get(id))
+                .and_then(|id| self.state.conversations.get(&self.address_of(id)))
                 .is_some_and(|c| c.stop.is_some() || c.automatic.paused.is_some())
     }
 }

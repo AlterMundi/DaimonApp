@@ -1884,6 +1884,9 @@ pub struct Session {
     /// oldest first (1.16, #1914).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restorations: Vec<Restoration>,
+    /// The revision of its project's notes this native session has (#1784).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<u64>,
 }
 
 /// The receipt of what a session was given back after a compaction: it is
@@ -2008,6 +2011,18 @@ pub struct Conversation {
     /// The project it works for unless an original names another (#1914).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The conversation this one works a project for (#1784): it has its own
+    /// history and answers in that one's name. It is never addressed itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ConversationId>,
+    /// Projects this conversation works itself, though it could have a
+    /// conversation for each: `*` is all of them. Absent in what an earlier
+    /// release wrote, so each has its own again once this one is back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub here: Vec<String>,
+    /// Its native session is to be renewed once it is at rest, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renew: Option<String>,
 }
 
 /// A text a native session wrote outside any turn, kept until the request

@@ -12,11 +12,13 @@
 //! reloads from the store and drops the pending effects.
 
 mod brake;
+mod children;
 mod commission;
 pub mod continuity;
 mod control;
 mod deadline;
 mod door;
+mod dossier;
 mod files;
 mod handover;
 mod module;
@@ -33,6 +35,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{AdapterConfig, Capabilities, Descriptor, ProbeResult, Request};
+use crate::dossier::{Dossier, DossierEntry};
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventKind};
 use crate::files::Root;
@@ -47,6 +50,7 @@ use crate::model::{
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
 
+pub use children::ProjectView;
 pub use control::{
     ControllerToken, GoalChange, GoalReport, HumanGoal, NewConversation, human_renew_reason,
 };
@@ -160,6 +164,12 @@ pub struct CoreConfig {
     /// The owner's files that direct this conversation, given back after a
     /// compaction.
     pub direction: Option<std::sync::Arc<dyn crate::direction::Direction>>,
+    /// Each project a conversation is asked about has a conversation of its
+    /// own (#1784): this many of them, the asked one among them, work at
+    /// once. None: the asked conversation works them all itself.
+    pub project_conversations: Option<usize>,
+    /// Where the dossiers others keep of a project are read.
+    pub dossiers: Option<std::sync::Arc<dyn crate::dossier::Dossiers>>,
 }
 
 impl Default for CoreConfig {
@@ -194,6 +204,8 @@ impl Default for CoreConfig {
             ingress_gate: false,
             projects: None,
             direction: None,
+            project_conversations: None,
+            dossiers: None,
         }
     }
 }
@@ -286,6 +298,11 @@ pub(crate) struct State {
     pub topics: BTreeMap<TopicCreationId, TopicCreation>,
     pub bindings: BTreeMap<String, BindingState>,
     pub conformance: BTreeMap<String, ConformanceRecord>,
+    /// What is known of each project worked here (#1784), by the id of the
+    /// conversation that works it.
+    pub dossiers: BTreeMap<ConversationId, Dossier>,
+    /// What was asked, said and ruled there, by id.
+    pub dossier_entries: BTreeMap<String, DossierEntry>,
     /// Module records (#1823), by `module@conversation`.
     pub modules: BTreeMap<String, ModuleRecord>,
     pub counter: u64,
@@ -550,6 +567,30 @@ fn decode<T: DeserializeOwned>(store: &Store, kind: &str) -> Result<Vec<T>, Core
         .collect()
 }
 
+/// Where a project's conversation (#1784) is stored: apart from the others,
+/// under kinds an earlier release does not read. It serves its conversation
+/// as before, and finds nothing half known; this one finds them all again.
+const APART: [(&str, &str); 7] = [
+    ("conversation", "project_conversation"),
+    ("session", "project_session"),
+    ("original", "project_original"),
+    ("attempt", "project_attempt"),
+    ("turn", "project_turn"),
+    ("delivery", "project_delivery"),
+    ("consultation", "project_consultation"),
+];
+
+/// The documents of a kind, those kept apart first: what an earlier release
+/// wrote since stands over them.
+fn both<T: DeserializeOwned>(store: &Store, kind: &str) -> Result<Vec<T>, CoreError> {
+    let mut all = Vec::new();
+    if let Some((_, apart)) = APART.iter().find(|(k, _)| *k == kind) {
+        all = decode(store, apart)?;
+    }
+    all.extend(decode(store, kind)?);
+    Ok(all)
+}
+
 #[derive(Serialize, Deserialize)]
 struct Keyed<T> {
     key: String,
@@ -559,13 +600,13 @@ struct Keyed<T> {
 impl State {
     fn load(store: &Store) -> Result<Self, CoreError> {
         let mut state = State::default();
-        for c in decode::<Conversation>(store, "conversation")? {
+        for c in both::<Conversation>(store, "conversation")? {
             state.conversations.insert(c.id.clone(), c);
         }
-        for s in decode::<Session>(store, "session")? {
+        for s in both::<Session>(store, "session")? {
             state.sessions.insert(s.id.clone(), s);
         }
-        for o in decode::<Original>(store, "original")? {
+        for o in both::<Original>(store, "original")? {
             if let Some(key) = &o.dedup {
                 state
                     .dedup
@@ -574,18 +615,18 @@ impl State {
             state.idx.original(&o, true);
             state.originals.insert(o.id.clone(), o);
         }
-        for a in decode::<Attempt>(store, "attempt")? {
+        for a in both::<Attempt>(store, "attempt")? {
             state.attempts.insert(a.id.clone(), a);
         }
-        for t in decode::<Turn>(store, "turn")? {
+        for t in both::<Turn>(store, "turn")? {
             state.idx.turn(&t, true);
             state.turns.insert(t.id.clone(), t);
         }
-        for d in decode::<Delivery>(store, "delivery")? {
+        for d in both::<Delivery>(store, "delivery")? {
             state.idx.delivery(&d, true);
             state.deliveries.insert(d.id.clone(), d);
         }
-        for c in decode::<Consultation>(store, "consultation")? {
+        for c in both::<Consultation>(store, "consultation")? {
             state.idx.consultation(&c, true);
             state.consultations.insert(c.id.clone(), c);
         }
@@ -604,6 +645,12 @@ impl State {
         for r in decode::<Keyed<ConformanceRecord>>(store, "conformance")? {
             state.conformance.insert(r.key, r.value);
         }
+        for d in decode::<Dossier>(store, "dossier")? {
+            state.dossiers.insert(d.id.clone(), d);
+        }
+        for e in decode::<DossierEntry>(store, "dossier_entry")? {
+            state.dossier_entries.insert(e.id.clone(), e);
+        }
         for m in decode::<ModuleRecord>(store, "module")? {
             state
                 .modules
@@ -614,6 +661,49 @@ impl State {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         Ok(state)
+    }
+
+    /// Whether a conversation is one of a project's, which has a parent.
+    pub(crate) fn is_child(&self, id: &ConversationId) -> bool {
+        self.conversations
+            .get(id)
+            .is_some_and(|c| c.parent.is_some())
+    }
+
+    /// Whether a document belongs to a project's conversation.
+    fn apart(&self, kind: &str, id: &str) -> bool {
+        let turn = |t: &TurnId| {
+            self.turns
+                .get(t)
+                .is_some_and(|t| self.is_child(&t.conversation))
+        };
+        match kind {
+            "conversation" => self.is_child(&ConversationId::new(id)),
+            "session" => self
+                .sessions
+                .get(&SessionId::new(id))
+                .is_some_and(|s| self.is_child(&s.conversation)),
+            "original" => self
+                .originals
+                .get(&OriginalId::new(id))
+                .is_some_and(|o| self.is_child(&o.conversation)),
+            "attempt" => self
+                .attempts
+                .get(&AttemptId::new(id))
+                .is_some_and(|a| turn(&a.turn)),
+            "turn" => turn(&TurnId::new(id)),
+            // One that leaves is seen by whoever sends it, whatever release.
+            "delivery" => self.deliveries.get(&DeliveryId::new(id)).is_some_and(|d| {
+                d.destination.surface == crate::model::Surface::Internal
+                    && (d.turn.as_ref().is_some_and(turn)
+                        || d.conversation.as_ref().is_some_and(|c| self.is_child(c)))
+            }),
+            "consultation" => self
+                .consultations
+                .get(&ConsultationId::new(id))
+                .is_some_and(|c| self.is_child(&c.from)),
+            _ => false,
+        }
     }
 
     fn body(&self, kind: &str, id: &str) -> Result<Option<String>, serde_json::Error> {
@@ -632,6 +722,8 @@ impl State {
             "hold" => enc(self.holds.get(&HoldId::new(id))),
             "topic" => enc(self.topics.get(&TopicCreationId::new(id))),
             "module" => enc(self.modules.get(id)),
+            "dossier" => enc(self.dossiers.get(&ConversationId::new(id))),
+            "dossier_entry" => enc(self.dossier_entries.get(id)),
             "binding" => enc(self
                 .bindings
                 .get(id)
@@ -858,9 +950,27 @@ impl Core {
         }
         self.drop_files()?;
         let mut docs = Vec::with_capacity(self.dirty.len());
+        let split = self
+            .state
+            .conversations
+            .values()
+            .any(|c| c.parent.is_some());
         for (kind, id) in &self.dirty {
+            let mut at = *kind;
+            let kept = APART.iter().find(|(k, _)| split && k == kind);
+            if let Some((_, apart)) = kept {
+                // It is in one place: what moved leaves the other.
+                let here = self.state.apart(kind, id);
+                let other = if here { *kind } else { *apart };
+                at = if here { *apart } else { *kind };
+                docs.push(DocWrite {
+                    kind: other,
+                    id: id.clone(),
+                    body: None,
+                });
+            }
             docs.push(DocWrite {
-                kind,
+                kind: at,
                 id: id.clone(),
                 body: self.state.body(kind, id)?,
             });
@@ -937,6 +1047,12 @@ impl Core {
         }
         if let Some(old) = self.state.originals.remove(&v.id) {
             self.state.idx.original(&old, false);
+            if old.conversation != v.conversation
+                && let Some(key) = &old.dedup
+            {
+                let key = (old.conversation.clone(), key.clone());
+                self.state.dedup.remove(&key);
+            }
         }
         self.state.idx.original(&v, true);
         self.state.originals.insert(v.id.clone(), v);
@@ -988,6 +1104,14 @@ impl Core {
     pub(crate) fn put_module(&mut self, id: String, v: ModuleRecord) {
         self.dirty.insert(("module", id.clone()));
         self.state.modules.insert(id, v);
+    }
+    pub(crate) fn put_dossier(&mut self, v: Dossier) {
+        self.dirty.insert(("dossier", v.id.0.clone()));
+        self.state.dossiers.insert(v.id.clone(), v);
+    }
+    pub(crate) fn put_dossier_entry(&mut self, v: DossierEntry) {
+        self.dirty.insert(("dossier_entry", v.id.clone()));
+        self.state.dossier_entries.insert(v.id.clone(), v);
     }
     pub(crate) fn drop_hold(&mut self, id: &HoldId) {
         self.dirty.insert(("hold", id.0.clone()));
