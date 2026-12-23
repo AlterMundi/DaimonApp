@@ -12,7 +12,7 @@ use daimon_adapter_kit::{
 };
 use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
-use daimon_core::model::Spend;
+use daimon_core::model::{PoolHold, Spend};
 use serde_json::{Value, json};
 
 use crate::pool::{Cut, Pool, Refusal, Session, Taken};
@@ -581,6 +581,11 @@ impl Sdk {
     /// Claude runs on another seat, in the same native session, for a prompt
     /// that the one before refused. False when nothing told the pool that this
     /// one is out. A continuation goes where the session has a seat now.
+    /// The pool's brake, when it was what refused the last seat (#1911).
+    pub fn pool_hold(&self) -> Option<PoolHold> {
+        self.refusal.and(self.pool.as_ref()?.hold)
+    }
+
     pub fn elsewhere(&mut self, kit: &mut Kit) -> Result<bool, String> {
         let moved = self.sit(kit, false)?;
         self.revive_here(kit)?;

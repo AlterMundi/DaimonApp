@@ -637,11 +637,21 @@ file's `breaker` object.
   turn's subagents) gets that account while it serves, and is held when it
   does not. A new message buys another.
 - **Held** answers `claude_pool_depleted_held` with `exhausted`,
-  `depletedAccounts`, `resetsAt` (the earliest return) and `proof`
-  (`none` or `spent`), journaled `depleted_held` per session. The seat
-  proxy answers it with a 429 in words. The old Gateway retains the input
-  and tells the Topic once per hold; the core retains it as a quota refusal
-  until `resetsAt`.
+  `depletedAccounts`, `resetsAt` and `proof` (`none` or `spent`), journaled
+  `depleted_held` per session. `resetsAt` is the earliest the caller can go
+  on: when so few accounts are out that the brake lifts, or when its own
+  account returns, if sooner (never the later date of the account it was
+  on). The seat proxy answers it with a 429 in words. The old Gateway
+  retains the input and tells the Topic once per hold. In the core, `seat.py`
+  adds `held` (the count) and the adapter reports it as the outcome's
+  `pool_hold` (contract 1.15): the core tells the conversation once per hold
+  (the brake, the count, the earliest time, and that a message continues
+  it), retains the work, and asks the pool again every ten minutes until
+  that date, so a pass takes effect; a turn the pool refuses starts no
+  Claude process. Any completed turn of the conversation offers its quota
+  refusals again once (a person's message, whose turn bought an account,
+  releases the held work after it), and a plain account-quota wait is
+  released the same way.
 - **Exits.** When an account's quota returns the count drops and the next
   request passes, with nobody acting and no model waiting. A person's
   message buys one account. The owner's pass, `account-pool.py pass POOL KEY

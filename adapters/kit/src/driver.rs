@@ -15,8 +15,8 @@ use daimon_core::contract::{
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
-    ConsultScope, EarlyStop, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend,
-    TurnFile, TurnResult, Visibility,
+    ConsultScope, EarlyStop, GoalStatus, InterruptCause, PoolHold, RefusalReason, ResultPart,
+    Spend, TurnFile, TurnResult, Visibility,
 };
 use daimon_core::process::ProcessId;
 use serde_json::{Value, json};
@@ -304,6 +304,11 @@ pub trait Backend {
     /// that is known.
     fn refusal(&self) -> (RefusalReason, Option<u64>) {
         (RefusalReason::Unavailable, None)
+    }
+    /// Whether that refusal was a pool of accounts' brake rather than the
+    /// account's own quota (#1911): the core tells the conversation why.
+    fn pool_hold(&self) -> Option<PoolHold> {
+        None
     }
     /// Takes the files of the next prompt, before anything is promised about
     /// it: an error refuses the turn before work.
@@ -1095,7 +1100,7 @@ fn core_away() -> Value {
 }
 
 /// Refuses a turn that the harness never got; `reset` in milliseconds.
-fn refuse(turn: TurnId, reason: RefusalReason, reset: Option<u64>) {
+fn refuse(turn: TurnId, reason: RefusalReason, reset: Option<u64>, pool_hold: Option<PoolHold>) {
     Kit::emit(&AdapterEvent::Outcome {
         turn,
         result: TurnResult::RefusedBeforeWork {
@@ -1104,7 +1109,7 @@ fn refuse(turn: TurnId, reason: RefusalReason, reset: Option<u64>) {
         },
         ran_tool: None,
         stopped_early: None,
-        pool_hold: None,
+        pool_hold: pool_hold.filter(|_| reason == RefusalReason::Quota),
     });
 }
 
@@ -1670,7 +1675,7 @@ impl<B: Backend> Driver<B> {
     fn prepare(&mut self, turn: TurnId, mut inputs: Vec<TurnInput>, continuity: Option<&str>) {
         if self.jpath.is_none() {
             // The session never opened: nothing is accepted here.
-            return refuse(turn, RefusalReason::Unavailable, None);
+            return refuse(turn, RefusalReason::Unavailable, None, None);
         }
         if self.kit.args.test_faults
             && let Some(tag) = directive(&inputs, "crash_before_commit_once")
@@ -1692,7 +1697,7 @@ impl<B: Backend> Driver<B> {
             Err(e) => {
                 eprintln!("native unavailable: {e}");
                 let (reason, reset) = self.b.refusal();
-                return refuse(turn, reason, reset);
+                return refuse(turn, reason, reset, self.b.pool_hold());
             }
         };
         let mut a = Active::new(turn.clone(), false);
@@ -1724,7 +1729,7 @@ impl<B: Backend> Driver<B> {
             // Nothing reaches the harness without its journal entry.
             self.turn = None;
             self.journal.turns.pop();
-            return refuse(turn, RefusalReason::Unavailable, None);
+            return refuse(turn, RefusalReason::Unavailable, None, None);
         }
         Kit::emit(&AdapterEvent::Prepared { turn });
     }
@@ -2580,12 +2585,19 @@ impl<B: Backend> Driver<B> {
         self.journal.busy = None;
         self.save();
         if !silent {
+            let quota = matches!(
+                result,
+                TurnResult::RefusedBeforeWork {
+                    reason: RefusalReason::Quota,
+                    ..
+                }
+            );
             Kit::emit(&AdapterEvent::Outcome {
                 turn: a.id.clone(),
                 result,
                 ran_tool: Some(a.worked),
                 stopped_early,
-                pool_hold: None,
+                pool_hold: self.b.pool_hold().filter(|_| quota),
             });
         }
         told.iter().for_each(emit_late);

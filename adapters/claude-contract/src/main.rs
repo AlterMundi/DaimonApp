@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use daimon_adapter_kit::{Args, Backend, Kit, Offer, OpenReq, Picture, Server, Transport};
 use daimon_core::contract::{BackgroundSupport, Capabilities, InterruptSupport, NativeGoal};
 use daimon_core::ids::{AttemptId, ConversationId};
-use daimon_core::model::RefusalReason;
+use daimon_core::model::{PoolHold, RefusalReason};
 use serde_json::json;
 
 /// Capabilities per profile.
@@ -256,6 +256,9 @@ impl Backend for Claude {
     }
     fn refusal(&self) -> (RefusalReason, Option<u64>) {
         self.0.refusal.unwrap_or((RefusalReason::Unavailable, None))
+    }
+    fn pool_hold(&self) -> Option<PoolHold> {
+        self.0.pool_hold()
     }
     fn opens_files(&self) -> bool {
         true

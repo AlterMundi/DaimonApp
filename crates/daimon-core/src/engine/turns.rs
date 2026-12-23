@@ -17,8 +17,8 @@ use crate::ids::{
 use crate::model::{
     AttemptState, AttemptVia, Audience, CommissionState, ConsultationState, Delivery, DeliveryKind,
     DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InterruptCause, InterruptReason,
-    ObligationState, Original, Phase, RefusalReason, ResultPart, ReturnAddress, SessionState,
-    Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
+    ObligationState, Original, Phase, PoolHold, RefusalReason, ResultPart, ReturnAddress,
+    SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 
 /// What a return appends to the consulted answer: the human's corrections
@@ -194,7 +194,7 @@ impl Core {
                 result,
                 ran_tool,
                 stopped_early,
-                pool_hold: _,
+                pool_hold,
             } => {
                 if self
                     .state
@@ -207,7 +207,7 @@ impl Core {
                     self.stopped_early(&turn, stopped_early);
                     let refused = matches!(result, TurnResult::RefusedBeforeWork { .. });
                     self.continuity_refused(sid, &turn, refused);
-                    self.finish(&turn, result);
+                    self.finish_held(&turn, result, pool_hold);
                 }
             }
             AdapterEvent::LateText { id, turn, text } => {
@@ -636,7 +636,14 @@ impl Core {
     /// Refusals are counted from its attempts (each one's turn ended
     /// `refused_before_work`), so the schedule survives a restart.
     fn retry_delay(&self, oid: &OriginalId) -> u64 {
-        let refusals = self.state.originals.get(oid).map_or(0, |o| {
+        let refusals = self.refusals(oid);
+        self.backoff(u32::try_from(refusals).unwrap_or(u32::MAX))
+    }
+
+    /// How many times the harness refused an original before any work, this
+    /// turn's refusal included once it is written.
+    fn refusals(&self, oid: &OriginalId) -> usize {
+        self.state.originals.get(oid).map_or(0, |o| {
             o.attempts
                 .iter()
                 .filter_map(|a| self.state.attempts.get(a))
@@ -653,8 +660,7 @@ impl Core {
                         })
                 })
                 .count()
-        });
-        self.backoff(u32::try_from(refusals).unwrap_or(u32::MAX))
+        })
     }
 
     /// The wait after so many failures in a row.
@@ -667,8 +673,19 @@ impl Core {
 
     /// Writes a turn's one result and settles what it covers. A turn that
     /// already has a result keeps it: an outcome is written once.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn finish(&mut self, tid: &TurnId, result: TurnResult) {
+        self.finish_held(tid, result, None);
+    }
+
+    /// [`Self::finish`], told whether a pool of accounts' brake held a
+    /// refusal before work (#1911).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn finish_held(
+        &mut self,
+        tid: &TurnId,
+        result: TurnResult,
+        pool_hold: Option<PoolHold>,
+    ) {
         let Some(mut turn) = self.state.turns.get(tid).cloned() else {
             return;
         };
@@ -774,6 +791,13 @@ impl Core {
                         self.force_phase(oid, Phase::Queued);
                     }
                 }
+                // A completed turn proves the harness serves now: what it
+                // refused before any work for quota is offered again, once
+                // for this turn, in order (#1911). It asks for its account
+                // as any turn does; refused again, it waits again, untold.
+                if self.handover_holds(&turn.conversation).is_empty() {
+                    self.offer_retained(&turn.conversation, |r| r == RefusalReason::Quota);
+                }
             }
             TurnResult::RefusedBeforeWork { reason, reset } => {
                 // Taken by the harness, whatever the refusal says.
@@ -789,8 +813,37 @@ impl Core {
                     }
                     RefusalReason::Quota | RefusalReason::Busy => "",
                 };
+                let brake = pool_hold.filter(|_| *reason == RefusalReason::Quota);
+                // One notice for each time the brake begins to hold the
+                // conversation, not for each retry: none when what it refused
+                // was refused before, or when other work of it already waits.
+                let begins = brake.is_some()
+                    && !not_sent.iter().any(|o| self.refusals(o) > 1)
+                    && !self.state.idx.retained.iter().any(|id| {
+                        self.state.originals.get(id).is_some_and(|o| {
+                            o.conversation == turn.conversation
+                                && matches!(
+                                    o.phase,
+                                    Phase::RetainedUnsent {
+                                        reason: RefusalReason::Quota,
+                                        ..
+                                    }
+                                )
+                        })
+                    });
+                if let (Some(hold), true) = (brake, begins) {
+                    let text = pool_hold_notice(hold, reset);
+                    self.notice_home(&turn.conversation, not_sent.clone(), text);
+                }
                 for oid in &not_sent {
-                    let retry_at = reset.unwrap_or_else(|| self.now.plus(self.retry_delay(oid)));
+                    let retry_at = match (brake, reset) {
+                        // The pool is asked again every few minutes until its
+                        // date: an operator's pass lets the work through then.
+                        // A turn the pool refuses starts no harness process.
+                        (Some(_), Some(at)) => at.min(self.now.plus(POOL_HOLD_RECHECK_MS)),
+                        (Some(_), None) => self.now.plus(POOL_HOLD_RECHECK_MS),
+                        (None, _) => reset.unwrap_or_else(|| self.now.plus(self.retry_delay(oid))),
+                    };
                     self.force_phase(
                         oid,
                         Phase::RetainedUnsent {
@@ -799,7 +852,10 @@ impl Core {
                         },
                     );
                     if let Ok(o) = self.original(oid) {
-                        if o.author.is_human() && !told.contains(&o.return_address.conversation) {
+                        if brake.is_none()
+                            && o.author.is_human()
+                            && !told.contains(&o.return_address.conversation)
+                        {
                             told.push(o.return_address.conversation.clone());
                             self.notice(
                                 Some(&o.conversation),
@@ -2036,6 +2092,27 @@ fn people_time(t: Timestamp) -> String {
     let year = era * 400 + yoe + u64::from(month <= 2);
     let (hour, minute) = (minutes / 60 % 24, minutes % 60);
     format!("{hour:02}:{minute:02} on {year}-{month:02}-{day:02} (UTC-3)")
+}
+
+/// How often the core asks a pool of accounts again while its brake holds a
+/// conversation (#1911).
+const POOL_HOLD_RECHECK_MS: u64 = 10 * 60 * 1000;
+
+/// What the conversation is told once when a pool's brake holds it.
+fn pool_hold_notice(hold: PoolHold, reset: Option<Timestamp>) -> String {
+    let when = reset.map_or_else(
+        || "When the first account returns is not known.".to_string(),
+        |at| {
+            format!(
+                "Automatic work goes on by itself around {}.",
+                people_time(at)
+            )
+        },
+    );
+    format!(
+        "Paused by the account pool: {} of its accounts are out of quota (it holds from {}), so only a turn answering a person's message gets another account. {when} A message from you here gets one account now, and the paused work continues after it.",
+        hold.exhausted, hold.threshold
+    )
 }
 
 fn reason_name(r: crate::model::RefusalReason) -> &'static str {
