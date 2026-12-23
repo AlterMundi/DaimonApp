@@ -483,6 +483,9 @@ pub struct Core {
     depth: u32,
     /// Meta values written with the operation's commit.
     meta_writes: Vec<(String, String)>,
+    /// Marks not kept yet, by name: every commit takes them along
+    /// ([`Core::owe_mark`]).
+    pub(crate) owed_marks: BTreeMap<String, String>,
     /// Files kept (or dropped, `None`) with it, by digest.
     pub(crate) file_writes: BTreeMap<String, Option<Vec<u8>>>,
     /// The directories files are read from, held (not stored).
@@ -657,6 +660,7 @@ impl Core {
             ticks: 0,
             depth: 0,
             meta_writes: Vec::new(),
+            owed_marks: BTreeMap::new(),
             file_writes: BTreeMap::new(),
             output_root,
             workspaces: BTreeMap::new(),
@@ -842,8 +846,20 @@ impl Core {
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.clone())),
         );
-        self.store
-            .commit(&docs, &self.file_writes, &meta, &self.events)?;
+        // One this operation writes itself is not taken along.
+        let owed: Vec<_> = self
+            .owed_marks
+            .iter()
+            .map(|(name, value)| (control::mark_keys(name), value.as_str()))
+            .filter(|(keys, _)| !self.meta_writes.iter().any(|(k, _)| k == &keys[0]))
+            .collect();
+        let every = owed.len() == self.owed_marks.len();
+        let kept = self
+            .store
+            .commit(&docs, &self.file_writes, &meta, &self.events, &owed)?;
+        if kept && every {
+            self.owed_marks.clear();
+        }
         self.meta_writes.clear();
         self.file_writes.clear();
         self.dirty.clear();
