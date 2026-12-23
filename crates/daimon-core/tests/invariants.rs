@@ -1464,8 +1464,7 @@ fn a_resume_before_the_stop_is_confirmed_is_refused() {
     };
     refused(&mut s, "the alpha worker was told to end and it has not");
     // The host tried, and could not see all of it end.
-    let t = s.t();
-    s.core.on_adapter_unended(t, &sid, 4242);
+    s.core.on_adapter_unended(&sid, 4242);
     refused(&mut s, "worker process 4242 (alpha)");
     s.advance(5_000);
     refused(&mut s, "worker process 4242 (alpha)");
@@ -1492,8 +1491,7 @@ fn a_resume_before_the_stop_is_confirmed_is_refused() {
 fn a_stop_waits_for_what_a_lost_worker_left() {
     let mut s = Sim::new();
     let sid = s.conversation("c1", "alpha");
-    let t = s.t();
-    s.core.on_adapter_unended(t, &sid, 4242);
+    s.core.on_adapter_unended(&sid, 4242);
     s.say("c1", "work");
     assert!(
         s.take_prepare(&sid).is_none(),
