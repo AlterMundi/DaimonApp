@@ -1873,6 +1873,111 @@ mod mapping {
         assert_eq!(instruction("cancelled", journaled, mine).0, "absent");
     }
 
+    /// A person's message the old engine kept unsent (`h`) and packed into a
+    /// late packet (`p`), whose instruction is at `phase` with `turn`; the
+    /// packet's row lists `listed`.
+    fn packed(phase: &str, turn: Option<i64>, listed: &str) -> Value {
+        let mut b = base();
+        let mut doc = told(100, 100, None);
+        doc["late_context"] = json!({"packet": "lp", "instruction": "p",
+            "state": "delivered_as_late_context"});
+        telegram_source(&mut b, "s1", 100, 100, None);
+        push(
+            &mut b,
+            "interaction_instructions",
+            json!(["h", "s1", 1, 1, "retained_unsent", doc.to_string(), "i"]),
+        );
+        push(
+            &mut b,
+            "interaction_instructions",
+            json!([
+                "p",
+                "s2",
+                1,
+                2,
+                phase,
+                json!({"text": "[late packet]", "local_turn": turn}).to_string(),
+                "i"
+            ]),
+        );
+        b["tables"]["late_original_packets"] = json!({"columns": ["id", "human_id", "session_id",
+            "instruction", "originals", "mode", "created_at"],
+            "rows": [["lp", 100, 1, "p", json!([listed]).to_string(), "m", "t"]]});
+        stamp(&mut b);
+        b
+    }
+
+    /// The old engine leaves an original it packed `retained_unsent` for
+    /// good: what became of it is what became of its packet, by the recorded
+    /// link and the packet's own proof. Answered only with a completed turn;
+    /// pending, with the packet, while the packet is.
+    #[test]
+    fn a_packed_original_has_the_outcome_of_its_late_packet() {
+        for (packet, turn, listed, want, open) in [
+            ("accepted", Some(1), "h", "answered", vec![]),
+            // Taken, with no proof of an answer: never said to be answered.
+            ("accepted", Some(2), "h", "uncertain", vec![]),
+            ("accepted", None, "h", "uncertain", vec![]),
+            ("uncertain", None, "h", "uncertain", vec![]),
+            ("submitting", None, "h", "uncertain", vec![]),
+            ("rejected", None, "h", "interrupted", vec![]),
+            ("cancelled", None, "h", "interrupted", vec![]),
+            ("queued", None, "h", "retained_unsent", vec!["h", "p"]),
+            (
+                "retained_unsent",
+                None,
+                "h",
+                "retained_unsent",
+                vec!["h", "p"],
+            ),
+            // An answered packet that does not list it proves nothing.
+            ("accepted", Some(1), "x", "retained_unsent", vec!["h"]),
+        ] {
+            let mut b = packed(packet, turn, listed);
+            let case = format!("packet {packet} turn {turn:?} listing {listed}");
+            assert_eq!(phase(&mut b, "o-instr-h"), want, "{case}");
+            let pending: Vec<Value> = daimon_continuity_bridge::pending(&b)
+                .into_iter()
+                .map(|p| p["key"].clone())
+                .collect();
+            assert_eq!(json!(pending), json!(open), "{case}");
+        }
+        let c = daimon_continuity_bridge::closing_message(&packed("accepted", Some(1), "h"));
+        assert!(!c.text.contains("please"), "answered: {}", c.text);
+        let c = daimon_continuity_bridge::closing_message(&packed("accepted", Some(2), "h"));
+        assert!(
+            c.text.contains("vos: please — no sé si se hizo."),
+            "{}",
+            c.text
+        );
+    }
+
+    /// Closed by its late packet and untouched in the new core: a move back
+    /// leaves the old store's row as it was, so another move finds the same
+    /// proof.
+    #[test]
+    fn a_packed_original_goes_back_as_it_was() {
+        for (packet, turn) in [
+            ("accepted", Some(1)),
+            ("accepted", Some(2)),
+            ("rejected", None),
+        ] {
+            let b = packed(packet, turn, "h");
+            let core = old_to_core(&b, &target()).unwrap();
+            let back = core_to_old(&core, &b, "@1797085806").unwrap();
+            let outcomes = &back.bundle["instruction_outcomes"];
+            assert!(
+                !outcomes
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|o| o["id"] == "h"),
+                "packet {packet} turn {turn:?}: {outcomes:?}"
+            );
+            assert!(!back.carry_instructions.contains(&json!("h")));
+        }
+    }
+
     /// Accepted with no proof of its answer: uncertain in the new core,
     /// never replayed there; untouched there, a move back leaves the old
     /// store's row as it was (no outcome, nothing run again).
