@@ -1475,6 +1475,7 @@ fn delivery_state(phase: &str, message: Option<String>) -> DeliveryState {
         // Possibly sent: it stays uncertain, never sent again automatically.
         _ => DeliveryState::Uncertain {
             since: Timestamp(0),
+            revision: 0,
         },
     }
 }

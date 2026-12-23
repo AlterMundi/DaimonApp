@@ -7,13 +7,18 @@
 //! so it is never sent again by itself. Someone looks at the surface and says:
 //!
 //! - `POST /v1/deliveries` `{}`: the uncertain ones of the served
-//!   conversation, oldest first (id, part, kind, since when, first words).
-//! - `POST /v1/deliveries` `{resolve, as, reason}`: settles one, `as`
-//!   `arrived` or `send_again`. `send_again` makes it owed: it goes out by the
-//!   normal path, pacing and receipt included. Journaled with who and why.
-//!   Refused for anything not uncertain. Only the delivery changes.
-//! - `daimon-entry deliveries <config.json> [--resolve ID --as
-//!   arrived|send-again --reason TEXT]`: the same, to the running entry.
+//!   conversation, oldest first (id, revision, part, kind, since when, first
+//!   words).
+//! - `POST /v1/deliveries` `{resolve, revision, as, reason}`: settles one, `as`
+//!   `arrived` or `send_again`; `revision` is the attempt that was looked at.
+//!   `send_again` makes it owed: it goes out by the normal path,
+//!   pacing and receipt included. Journaled with who and why. Refused
+//!   for anything not uncertain, and for another attempt than the one named
+//!   (sent again and lost again): the same request, late or repeated, acts at
+//!   most once. Only the delivery changes.
+//! - `daimon-entry deliveries <config.json> [--resolve ID
+//!   --revision REV --as arrived|send-again --reason TEXT]`: the same, to the
+//!   running entry.
 
 use daimon_core::Core;
 use daimon_core::host::HostHandle;
@@ -51,7 +56,13 @@ pub(crate) fn serve(
     };
     let conv = ConversationId::new(conversation);
     let got = call(handle, move |core, now| {
-        let Some(Resolution { id, action, reason }) = asked else {
+        let Some(Resolution {
+            id,
+            revision,
+            action,
+            reason,
+        }) = asked
+        else {
             return Ok(json!({ "uncertain": listed(core, &conv) }));
         };
         if !core.uncertain_deliveries(&conv).iter().any(|d| d.id == id) {
@@ -60,9 +71,9 @@ pub(crate) fn serve(
                 format!("{id} is not an uncertain delivery of this conversation: nothing changed"),
             ));
         }
-        core.resolve_delivery(now, &id, action, operator(), reason)
-            .map(|()| json!({ "resolved": id, "as": action }))
-            .map_err(|e| (409, e.to_string()))
+        core.resolve_delivery(now, (&id, &revision), action, operator(), reason)
+            .map(|()| json!({ "resolved": id, "revision": revision, "as": action }))
+            .map_err(|e| (if e.unrecorded() { 503 } else { 409 }, e.to_string()))
     });
     Some(match got {
         Some(Ok(v)) => (200, v.to_string()),
@@ -74,12 +85,13 @@ pub(crate) fn serve(
 fn listed(core: &Core, conv: &ConversationId) -> Vec<Value> {
     let one = |d: Delivery| {
         let since = match &d.state {
-            DeliveryState::Uncertain { since } => Some(*since),
+            DeliveryState::Uncertain { since, .. } => Some(*since),
             _ => None,
         };
         let words: String = d.text.chars().take(80).collect();
         json!({
             "id": d.id,
+            "revision": d.state.attempt(),
             "part": format!("{}/{}", d.part + 1, d.parts),
             "kind": d.kind,
             "surface": d.destination.surface,
@@ -97,12 +109,13 @@ fn listed(core: &Core, conv: &ConversationId) -> Vec<Value> {
 
 struct Resolution {
     id: DeliveryId,
+    revision: String,
     action: ResolveAction,
     reason: String,
 }
 
-/// The request: `{}` lists (`None`); `resolve`, `as` and `reason` together
-/// settle one. Anything else is refused before the core is asked.
+/// The request: `{}` lists (`None`); `resolve`, `revision`, `as` and `reason`
+/// together settle one. Anything else is refused before the core is asked.
 fn request(body: &[u8]) -> Result<Option<Resolution>, String> {
     let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(body) else {
         return Err("the body is not a JSON object".into());
@@ -112,7 +125,7 @@ fn request(body: &[u8]) -> Result<Option<Resolution>, String> {
     }
     if let Some(key) = body
         .keys()
-        .find(|k| !["resolve", "as", "reason"].contains(&k.as_str()))
+        .find(|k| !["resolve", "revision", "as", "reason"].contains(&k.as_str()))
     {
         return Err(format!("{key} is not a field of this request"));
     }
@@ -130,6 +143,7 @@ fn request(body: &[u8]) -> Result<Option<Resolution>, String> {
     };
     Ok(Some(Resolution {
         id: DeliveryId::new(field("resolve")?),
+        revision: field("revision")?.to_string(),
         action,
         reason: field("reason")?.to_string(),
     }))
@@ -156,7 +170,7 @@ fn invocation(args: &[String]) -> Result<(&String, Value), (i32, String)> {
     let usage = || {
         (
             2,
-            "usage: daimon-entry deliveries <config.json> [--resolve ID --as arrived|send-again --reason TEXT]"
+            "usage: daimon-entry deliveries <config.json> [--resolve ID --revision REV --as arrived|send-again --reason TEXT]"
                 .to_string(),
         )
     };
@@ -165,12 +179,17 @@ fn invocation(args: &[String]) -> Result<(&String, Value), (i32, String)> {
     let mut rest = rest.iter();
     while let Some(flag) = rest.next() {
         let value = rest.next().ok_or_else(usage)?;
-        match flag.as_str() {
-            "--resolve" => body["resolve"] = json!(value),
-            "--as" => body["as"] = json!(value.replace('-', "_")),
-            "--reason" => body["reason"] = json!(value),
+        let (name, value) = match flag.as_str() {
+            "--resolve" => ("resolve", value.clone()),
+            "--revision" => ("revision", value.clone()),
+            "--as" => ("as", value.replace('-', "_")),
+            "--reason" => ("reason", value.clone()),
             _ => return Err(usage()),
+        };
+        if body.get(name).is_some() {
+            return Err(usage());
         }
+        body[name] = json!(value);
     }
     request(body.to_string().as_bytes()).map_err(|e| (2, e))?;
     Ok((path, body))

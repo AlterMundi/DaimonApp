@@ -903,9 +903,16 @@ mod tests {
             let uncertain = core.uncertain_deliveries(&conv);
             assert_eq!(uncertain.len(), 1);
             assert_eq!(uncertain[0].id, parts[0].id);
+            let attempt = uncertain[0].state.attempt().unwrap_or_default();
             let mut settle = |id: &DeliveryId| {
                 let by = crate::operator::operator();
-                core.resolve_delivery(Timestamp::now(), id, action, by, "looked".into())
+                core.resolve_delivery(
+                    Timestamp::now(),
+                    (id, &attempt),
+                    action,
+                    by,
+                    "looked".into(),
+                )
             };
             assert!(settle(&parts[1].id).is_err(), "a pending one was settled");
             ok(settle(&parts[0].id));

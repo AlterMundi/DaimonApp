@@ -2559,18 +2559,24 @@ impl Core {
 
     /// Someone settles an uncertain delivery: journaled with who and why.
     /// Sent again, it is owed as any other: the same path, a new receipt.
+    /// `attempt` is the one that was looked at ([`DeliveryState::attempt`]):
+    /// a request that comes late or twice never settles a later one.
     pub fn resolve_delivery(
         &mut self,
         now: Timestamp,
-        id: &DeliveryId,
+        (id, attempt): (&DeliveryId, &str),
         action: ResolveAction,
         by: Author,
         reason: String,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut d = delivery(core, id)?;
-            if !matches!(d.state, DeliveryState::Uncertain { .. }) {
-                return Err(CoreError::NotUncertain(id.0.clone()));
+            match d.state.attempt() {
+                None => return Err(CoreError::NotUncertain(id.0.clone())),
+                Some(current) if current != attempt => {
+                    return Err(CoreError::AnotherAttempt(id.clone()));
+                }
+                Some(_) => {}
             }
             let again = action == ResolveAction::SendAgain;
             if again && !core.sendable(&d) {
@@ -2716,14 +2722,24 @@ impl Core {
         id: &DeliveryId,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
-            core.delivery_transition(now, id, |d, now| match d.state {
-                DeliveryState::Sending { .. } => Some(DeliveryState::Uncertain { since: now }),
+            let lost = core.uncertain_attempt();
+            core.delivery_transition(now, id, |d, _| match d.state {
+                DeliveryState::Sending { .. } => Some(lost),
                 _ => None,
             })?;
             let d = delivery(core, id)?;
             core.file_unconfirmed(&d);
             Ok(())
         })
+    }
+
+    /// A new uncertain attempt, numbered in the commit that writes it.
+    pub(crate) fn uncertain_attempt(&mut self) -> DeliveryState {
+        self.state.counter += 1;
+        DeliveryState::Uncertain {
+            since: self.now,
+            revision: self.state.counter,
+        }
     }
 
     fn delivery_transition(

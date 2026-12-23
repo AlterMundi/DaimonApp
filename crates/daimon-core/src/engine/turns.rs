@@ -1789,7 +1789,7 @@ impl Core {
             .cloned()
             .collect();
         for mut d in sending {
-            d.state = DeliveryState::Uncertain { since: self.now };
+            d.state = self.uncertain_attempt();
             let id = d.id.clone();
             self.put_delivery(d.clone());
             self.emit(EventKind::Delivery {

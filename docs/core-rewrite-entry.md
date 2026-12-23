@@ -1502,9 +1502,11 @@ deliveries go on.
 
 The way out is the operator's (`src/deliveries.rs`, with the
 `control_secret`): `daimon-entry deliveries CONFIG` lists the uncertain ones
-of the conversation (id, part, kind, since, first words); after looking at
-the surface, `--resolve ID --as arrived|send-again --reason TEXT` settles
-one. Sent again, it takes the ordinary path, so it arrives after what
+of the conversation (id, revision, part, kind, since, first words); after
+looking at the surface, `--resolve ID --revision REV --as arrived|send-again
+--reason TEXT` settles one. The revision names the uncertain attempt that was
+looked at, and there is no default: a delivery sent again and lost again has
+another, so the same request, late or repeated, is refused (409). Sent again, it takes the ordinary path, so it arrives after what
 followed it, and gets a receipt of its own. Anything not uncertain is
 refused. The journal's `delivery` event keeps who and why.
 

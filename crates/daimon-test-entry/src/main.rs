@@ -12,14 +12,14 @@
 //! - `POST /v1/conversations/{id}/messages` `{text, client_id, kind?, quoted?, audience?}`
 //! - `GET /v1/conversations/{id}/messages`: the published web answers
 //! - `POST /v1/conversations/{id}/control` `{op: stop|resume|pause_goal|resume_goal|set_goal|relocate|select_harness|renew_session, objective?, workspace?, harness?, reason?, seed?}`
-//! - `POST /v1/resolve` `{original?|delivery?, action: settled|send_again|dismissed}`
+//! - `POST /v1/resolve` `{original?|delivery? with revision, action: settled|send_again|dismissed}`
 //! - `POST /v1/attention` `{conversation, kind: heartbeat|alert|inbox|mailbox, key, text}`: an attention return
 //! - `POST /v1/controller` `{conversation, op}`: a controller call outside any turn
 //! - `GET /v1/observe`: the engine-neutral observation view
 //! - `GET /v1/stats`: counters of the core's work (observation views built, store writes)
 //!
 //! Telegram commands: `/stop`, `/resume`, `/pause`, `/goal OBJECTIVE`,
-//! `/resolve ID settled|again|dismiss`.
+//! `/resolve ID settled|again|dismiss` (a delivery: `ID@REVISION`).
 
 #![forbid(unsafe_code)]
 
@@ -663,10 +663,11 @@ fn web(
         ("POST", ["v1", "resolve"]) => {
             let original = body["original"].as_str().map(OriginalId::new);
             let delivery = body["delivery"].as_str().map(DeliveryId::new);
-            let target = original
-                .as_ref()
-                .map(|o| o.0.clone())
-                .or_else(|| delivery.as_ref().map(|d| d.0.clone()));
+            let target = original.as_ref().map(|o| o.0.clone()).or_else(|| {
+                // Of a delivery, the attempt that was looked at.
+                let revision = body["revision"].as_str().unwrap_or_default();
+                delivery.as_ref().map(|d| format!("{}@{revision}", d.0))
+            });
             let Some(target) = target else {
                 return bad("original or delivery required");
             };
@@ -1128,7 +1129,9 @@ pub(crate) fn telegram_command_core(
                 let by = Author::Module {
                     name: "test-entry".into(),
                 };
-                core.resolve_delivery(now, &DeliveryId::new(target), action, by, arg.clone())
+                let (id, attempt) = target.split_once('@').unwrap_or((target, ""));
+                let id = DeliveryId::new(id);
+                core.resolve_delivery(now, (&id, attempt), action, by, arg.clone())
             } else {
                 core.resolve(now, &OriginalId::new(target), action)
             }

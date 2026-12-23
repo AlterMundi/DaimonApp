@@ -602,18 +602,32 @@ def settled_by_the_operator(x, lost):
         x.bot.refuse_when = None
     first = uncertain(lost)
     reason = ['--reason', 'journey: looked at the receiver']
-    assert deliveries('--resolve', first['id'], '--as', 'arrived', *reason)[0] == 0
+    settle = lambda d, how: deliveries('--resolve', d['id'], '--revision', d['revision'], '--as', how, *reason)
+    assert settle(first, 'arrived')[0] == 0
     before = len(x.posts(gone))
-    assert deliveries('--resolve', second['id'], '--as', 'send-again', *reason)[0] == 0
+    # Sent again, Telegram takes it and its answer is lost: another attempt,
+    # so the same request, repeated also after a restart, sends nothing.
+    x.bot.drop_when = lambda body: gone in body.get('text', '')
+    assert settle(second, 'send-again')[0] == 0
+    third = wait('sent again, its answer is lost', lambda: (d := uncertain(gone)) and d['revision'] != second['revision'] and d)
+    stale = [settle(second, how)[0] for how in ('send-again', 'arrived')]
+    x.kill()
+    x.start()
+    stale += [settle(second, how)[0] for how in ('send-again', 'arrived')]
+    time.sleep(2)
+    lost_again = {'stale_refused': stale == [1] * 4, 'posts': len(x.posts(gone)), 'same_attempt': uncertain(gone)['revision'] == third['revision']}
+    assert lost_again == {'stale_refused': True, 'posts': 1, 'same_attempt': True}, lost_again
+    # Who looks again may still have it sent: here the person deleted it.
+    assert settle(third, 'send-again')[0] == 0
     again = lambda: next(d for d in x.observe()['deliveries'] if d['id'] == second['id'])
     wait('the one sent again is published', lambda: 'published' in json.dumps(again()['state']))
-    twice, _ = deliveries('--resolve', second['id'], '--as', 'send-again', *reason)
+    twice, _ = settle(third, 'send-again')
     x.kill()
     x.start()
     time.sleep(2)
     counts = {'before': before, 'posts_sent_again': len(x.posts(gone)), 'posts_arrived': len(x.posts(lost)),
               'published_one_refused': twice == 1, 'left': deliveries()[1]['uncertain']}
-    assert counts == {'before': 0, 'posts_sent_again': 1, 'posts_arrived': 1, 'published_one_refused': True, 'left': []}, counts
+    assert counts == {'before': 0, 'posts_sent_again': 2, 'posts_arrived': 1, 'published_one_refused': True, 'left': []}, counts
     report('4b the operator settles both ways', counts)
 
 

@@ -131,9 +131,32 @@ fn the_operator_settles_uncertain_deliveries_through_the_running_entry() {
     assert!(words.contains(&(json!("first words"), json!("1/1"))));
     assert!(listed["uncertain"][0]["since"].is_u64(), "{listed}");
 
-    let settle = |id: &DeliveryId, how: &str| {
-        let more = ["--resolve", &id.0, "--as", how, "--reason", "I looked"];
+    let revision = |id: &DeliveryId| {
+        let listed = ok(run(&config_file, &[]));
+        let all = listed["uncertain"].as_array().cloned().unwrap_or_default();
+        let one = all.iter().find(|d| d["id"] == id.0);
+        one.and_then(|d| d["revision"].as_str())
+            .unwrap_or_else(|| panic!("{id}: {listed}"))
+            .to_string()
+    };
+    let settle_at = |id: &DeliveryId, revision: &str, how: &str| {
+        let more = [
+            "--resolve",
+            &id.0,
+            "--revision",
+            revision,
+            "--as",
+            how,
+            "--reason",
+            "I looked",
+        ];
         run(&config_file, &more)
+    };
+    let (at_first, at_second) = (revision(&first), revision(&second));
+    assert_ne!(at_first, at_second);
+    let settle = |id: &DeliveryId, how: &str| {
+        let at = if *id == second { &at_second } else { &at_first };
+        settle_at(id, at, how)
     };
     // What is only owed, or not of here, is refused.
     for id in [&third, &DeliveryId::new("d-none")] {
@@ -169,6 +192,23 @@ fn the_operator_settles_uncertain_deliveries_through_the_running_entry() {
     let who =
         |id: &DeliveryId, state: &str| (id.clone(), state.into(), operator(), "I looked".into());
     assert_eq!(journal, [who(&first, "resolved"), who(&second, "pending")]);
+
+    // Sent again and lost again: the same requests, repeated, are refused;
+    // the attempt that was looked at now can be settled.
+    let id = second.clone();
+    call(&handle, move |core, now| {
+        ok(core.delivery_sending(now, &id));
+        ok(core.delivery_unacknowledged(now, &id));
+    });
+    let now_at = revision(&second);
+    assert_ne!(now_at, at_second);
+    for how in ["send-again", "arrived"] {
+        let stale = settle(&second, how).unwrap_err();
+        assert!(stale.1.contains("409"), "{stale:?}");
+        assert_eq!(revision(&second), now_at);
+    }
+    ok(settle_at(&second, &now_at, "arrived"));
+    assert_eq!(ok(run(&config_file, &[])), json!({ "uncertain": [] }));
     stop.store(true, Ordering::Relaxed);
     let _ = call(&handle, |_, _| ());
     let _ = host.join();
@@ -180,12 +220,25 @@ fn a_resolution_is_whole_or_refused_before_the_core_is_asked() {
     for body in [
         r#"{"resolve": "d-1"}"#,
         r#"{"resolve": "d-1", "as": "arrived"}"#,
-        r#"{"resolve": "d-1", "as": "arrived", "reason": " "}"#,
-        r#"{"resolve": "d-1", "as": "dismissed", "reason": "r"}"#,
-        r#"{"resolve": 7, "as": "arrived", "reason": "r"}"#,
+        r#"{"resolve": "d-1", "as": "arrived", "reason": "r"}"#,
+        r#"{"resolve": "d-1", "revision": 5, "as": "arrived", "reason": "r"}"#,
+        r#"{"resolve": "d-1", "revision": "5-1", "as": "arrived", "reason": " "}"#,
+        r#"{"resolve": "d-1", "revision": "5-1", "as": "dismissed", "reason": "r"}"#,
+        r#"{"resolve": 7, "revision": "5-1", "as": "arrived", "reason": "r"}"#,
         r#"{"all": true}"#,
         "[]",
     ] {
         assert!(request(body.as_bytes()).is_err(), "{body}");
+    }
+    // The command has no default revision, and takes no option twice.
+    let whole = "c.json --resolve d-1 --revision 5-1 --as arrived --reason r";
+    let args = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+    assert!(invocation(&args(whole)).is_ok());
+    for line in [
+        whole.replace(" --revision 5-1", ""),
+        format!("{whole} --resolve d-2"),
+    ] {
+        let refused = invocation(&args(&line)).unwrap_err();
+        assert_eq!(refused.0, 2, "{line}");
     }
 }
