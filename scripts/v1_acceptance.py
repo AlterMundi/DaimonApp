@@ -361,6 +361,20 @@ def compare(base_text, text):
     return errors
 
 
+def claims(base_text, text):
+    """What a reviewer has to read: whether a scenario shows its row is a
+    judgement this script cannot make."""
+    was = {r.id: r for r in rows(base_text)[0]}
+    out = []
+    for r in rows(text)[0]:
+        old = was.get(r.id)
+        if r.v1 and r.shown and not (old and old.shown):
+            out.append(f'review: {r.id} is shown now, by ' + '; '.join(c for named in r.production.values() for _, c in named))
+        if r.decision not in EMPTY and not (old and old.decision == r.decision):
+            out.append(f'review: {r.id} cites a decision: {r.decision}')
+    return out
+
+
 def load(paths):
     ran = {}
     for p in paths:
@@ -440,7 +454,10 @@ def main():
     text = CATALOG.read_text()
     errors, counts, v1 = check(ran, not_run, text)
     if base:
-        errors += compare(git('show', f'{base}:{CATALOG.relative_to(ROOT)}'), text)
+        before = git('show', f'{base}:{CATALOG.relative_to(ROOT)}')
+        errors += compare(before, text)
+        for line in claims(before, text):
+            print(line)
     for e in errors:
         print(e)
     if '--summary' in args:

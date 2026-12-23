@@ -181,6 +181,11 @@ class Base(unittest.TestCase):
         got = gate.compare(shown(S1), row(production=f'telegram: `{S1}`<br>web: missing'))
         self.assertTrue(any('was shown' in e for e in got))
 
+    def test_a_reviewer_is_told_what_a_change_claims(self):
+        self.assertEqual(gate.claims(shown(S1), shown(S1)), [])
+        self.assertIn('typing while it works', gate.claims(row(), shown(S1))[0])
+        self.assertIn('telegram:7', gate.claims(row(), row(decision=SAID + 'move'))[0])
+
     def test_a_surface_a_use_or_a_setting_does_not_go(self):
         two = 'telegram: missing<br>web: missing'
         self.loses(row(production=two), lambda **k: row(**k), 'surface')
