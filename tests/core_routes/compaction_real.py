@@ -4,7 +4,8 @@ installed Claude Code and Codex, and a stand-in model on a local port, so that
 nothing is billed and no account is used. The model fills its context with one
 tool call; the harness compacts by itself; what the core gives back has to be,
 whole, in the first request the model gets after that. Then the same for a
-subagent, which has to get its project. Run it when a harness changes version.
+subagent, which has to get its project, and for a commissioned conversation
+of the production entry, which has to get what directs it at that moment. Run it when a harness changes version.
 
   python3 -B tests/core_routes/compaction_real.py TARGET_DIR \\
       [--claude EXECUTABLE --agent-sdk sdk.mjs] [--codex EXECUTABLE]
@@ -23,6 +24,9 @@ import threading
 import time
 
 from routes import BRIDGE
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+import harness as _  # noqa: E402,F401  (it runs this file again, in a scope of its own)
 
 LOST = '\n'.join(f'- human:1 wrote: line {n} of what was lost' for n in range(330))
 PROJECT = {'id': 'alpha', 'revision': 'r2', 'status': 'Guide at revision r2, which its origin has now.',
@@ -82,6 +86,7 @@ class Model(http.server.BaseHTTPRequestHandler):
             tool = 'agent'
         elif not summary and not done and ('GO_WORK' in text or 'SUB_WORK' in text):
             tool, used = 'shell', FULL
+            self.server.fills()
         elif '/responses' in self.path and not summary and self.server.split and 'GO_WORK' not in text and 'SUMMARY_HERE' in text and steps < 6:
             tool = 'shell'  # a subagent of Codex reads it one step later
         elif 'GO_WORK' in text and self.server.split:
@@ -133,7 +138,7 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 def adapter(o, harness, model, root, port):
-    """Our adapter over the real harness and the stand-in."""
+    """Our adapter over the real harness and the stand-in: program, arguments."""
     home = root / 'home'
     home.mkdir()
     env = {'HOME': home, 'PATH': os.environ['PATH']}
@@ -154,22 +159,73 @@ def adapter(o, harness, model, root, port):
             f'base_url = "http://127.0.0.1:{port}/v1"\nwire_api = "responses"\nrequires_openai_auth = false\n'
             '[features]\nmulti_agent = true\n')
         args = ['daimon-codex-adapter', '--profile', 'app-server', '--native', sys.executable,
-            '--native-arg', str(between), '--native-arg', 'app-server',
+                '--native-arg', str(between), '--native-arg', 'app-server',
                 '--version-arg', str(between), '--version-arg', '--version']
     for name, value in env.items():
         args += ['--env', f'{name}={value}']
-    program = str(pathlib.Path(o.target) / args[0])
-    return subprocess.Popen([program, '--harness', harness, '--state-dir', str(root / 'state'), *args[1:]],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(root / 'err', 'w'), text=True)
+    return str(pathlib.Path(o.target).resolve() / args[0]), args[1:]
+
+
+def journey(o, harness, model):
+    """The production entry whole, over the real harness: another conversation
+    asks for work about a project, the role and the guide change while the turn
+    runs, and what they are now is in the first request after the compaction."""
+    sys.argv[1:] = [f'{o.target}/daimon-test-entry', f'{o.target}/daimon-reference-adapter']
+    from project_checks import CRITERION, entries, wait
+    from j_direct import Node, answers
+
+    with tempfile.TemporaryDirectory(prefix='core-journey-', dir=o.scratch) as tmp:
+        root = pathlib.Path(tmp)
+        role, plan = root / 'ROLE.md', root / 'PLAN.md'
+        role.write_text('Integrate, first version.')
+        plan.write_text('Step two')
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model)
+        server.asked, server.split = [], False
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with entries(('Alpha', 'codex')) as (project, alpha):
+            def fills():
+                role.write_text('Integrate, second version.')
+                project.write({'NORTE.md': '# Map\n\nAnother way.\n'})
+            server.fills = fills
+            program, args = adapter(o, harness, model, root, server.server_port)
+            profile = args[args.index('--profile') + 1]
+            del args[args.index('--profile'):][:2]
+            real = type('Real', (Node,), {
+                'harness': harness, 'adapter': {'program': program, 'profile': profile, 'args': args},
+                'more': {'projects_registry': str(project.list), 'direction': {'role': str(role), 'resume': [str(plan)]}}})
+            beta = real(root / 'beta', alpha.bot, alpha.flag_path, 20, 'Beta')
+            try:
+                alpha.say('GO_WORK please ' + 'word ' * 4000 + '[fixture:consult=Beta,about=alpha-net]')
+                [back] = wait('the answer', lambda: answers(alpha, 'Beta') or answers(alpha, beta.key), 90)
+                assert 'finished' in back['text'], back['text']
+                [receipt] = beta.observe()['conversations'][0]['restorations']
+            except AssertionError as e:
+                raise AssertionError(f'{e} {(beta.root / "entry.log").read_text()[-1500:]}') from e
+            finally:
+                beta.close()
+                server.shutdown()
+            head = project.head()
+        before = [a['text'] for a in server.asked if not a['summary'] and 'SUMMARY_HERE' not in a['text']]
+        after = [a['text'] for a in server.asked if not a['summary'] and 'SUMMARY_HERE' in a['text']]
+        assert CRITERION in before[0], before[0][-3000:]
+        # Codex keeps the prompt through its compaction, so the old text too: what is given back comes after it.
+        assert after[0].rfind('first version') < after[0].rfind('second version'), after[0][-3000:]
+        for says in ('Integrate, second version.', str(plan), 'This turn works on', f'Guide at revision {head}'):
+            assert says in after[0], (says, after[0][-3000:])
+        assert receipt['route'] == 'at_once' and receipt['project']['revision'] == head, receipt
+        return f'the entry gave {receipt["bytes"]} bytes of now back, in the first request after the compaction'
 
 
 def run(o, harness, model, split):
     root = pathlib.Path(tempfile.mkdtemp(prefix='core-compaction-', dir=o.scratch))
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model)
-    server.asked, server.split = [], split
+    server.asked, server.split, server.fills = [], split, lambda: None
     threading.Thread(target=server.serve_forever, daemon=True).start()
     (root / 'ws').mkdir()
-    p, events, seen = adapter(o, harness, model, root, server.server_port), queue.Queue(), []
+    program, args = adapter(o, harness, model, root, server.server_port)
+    p = subprocess.Popen([program, '--harness', harness, '--state-dir', str(root / 'state'), *args], text=True,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(root / 'err', 'w'))
+    events, seen = queue.Queue(), []
     threading.Thread(target=lambda: [events.put(json.loads(x)) for x in p.stdout], daemon=True).start()
 
     def send(op, **more):
@@ -235,12 +291,12 @@ def main():
     o, failed = a.parse_args(), False
     routes = [('claude', 'claude-sonnet-5-5'), ('claude', 'pin:claude-sonnet-4-5'), ('codex', '')]
     for harness, model in [r for r in routes if getattr(o, r[0])]:
-        for split in (False, True):
+        for split in (False, True, None):
             try:
-                print('PASS', harness, model, run(o, harness, model, split), flush=True)
+                print('PASS', harness, model, journey(o, harness, model) if split is None else run(o, harness, model, split), flush=True)
             except Exception as e:  # noqa: BLE001
                 failed = True
-                print('FAIL', harness, model, 'subagent' if split else 'main', type(e).__name__, e, flush=True)
+                print('FAIL', harness, model, {None: 'entry', True: 'subagent', False: 'main'}[split], type(e).__name__, e, flush=True)
     sys.exit(failed)
 
 
