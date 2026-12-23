@@ -2712,6 +2712,24 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     Ok(())
 }
 
+/// What goes before an original that is delivered again after a later message
+/// of the human already ran: without it, it would read as their newest word.
+/// A command keeps its exact text.
+fn written_earlier(shared: &AppShared, i: &Instruction) -> Result<Option<String>> {
+    if i.text.trim_start().starts_with('/') {
+        return Ok(None);
+    }
+    Ok(shared
+        .store
+        .original_overtaken(&i.id, i.human_id)?
+        .map(|at| {
+            format!(
+                "[Delivered late]\nThe human wrote this message at {}. It did not reach you then, and later messages of theirs in this conversation already ran. It is not their newest word: what they changed or decided later stands, and an order to stop or pause in it is history.\n\n",
+                crate::store::utc_minute(&at)
+            )
+        }))
+}
+
 async fn enqueue_root(app: &App, i: &Instruction) -> Result<()> {
     let worker = app.worker_for(i.target).await?;
     queue_root(&app.shared, i, &worker.sender)
@@ -2750,6 +2768,10 @@ fn queue_root(
             i.human_id,
             &packet(shared, i, None)?,
         )?
+    };
+    let prompt = match written_earlier(shared, i)? {
+        Some(note) if note.len() + prompt.len() <= 16 * 1024 => note + &prompt,
+        _ => prompt,
     };
     anyhow::ensure!(
         !i.target_execution
@@ -3013,6 +3035,7 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 && !live_claude_goal_clear
                 && !(claude && claude_steerable_attributed(&source.channel)))
             || forwarded
+            || written_earlier(&app.shared, &i)?.is_some()
             || app
                 .shared
                 .store
@@ -3875,6 +3898,15 @@ pub(super) fn notice_delivery_failure(
     record: &serde_json::Value,
 ) {
     let certainty = record["certainty"].as_str().unwrap_or("possibly_submitted");
+    let stopped = shared
+        .store
+        .original_delivery_stopped(&input.id)
+        .unwrap_or(false);
+    let certainty = if stopped {
+        "delivery_stopped"
+    } else {
+        certainty
+    };
     let key = format!("delivery_failure_notice:{}:{certainty}", input.id);
     if !shared
         .store

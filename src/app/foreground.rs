@@ -5250,10 +5250,15 @@ fn notice_routed_outcome(
             {
                 // Claude keeps its own subscription notice.
                 None | Some(Harness::Claude) => {
+                    let refused = instruction.phase == crate::interaction::TransportPhase::Rejected;
                     super::routing::notice(
                         app.shared.clone(),
                         input.origin.clone(),
-                        limit.message(),
+                        if refused {
+                            limit.refusal_message()
+                        } else {
+                            limit.message()
+                        },
                     );
                 }
                 // Every other provider names itself in the human's language.
@@ -5304,6 +5309,15 @@ fn notice_routed_outcome(
             && record["local_turn"] == local
         {
             // Gateway's own failure: say what happened and what happens next.
+            super::routing::notice_delivery_failure(app.shared.clone(), &instruction, &record);
+        } else if instruction.local_turn == Some(local)
+            && store.original_delivery_stopped(&input.id)?
+            && store
+                .interaction_author(&input.id, input.human_id)?
+                .is_some_and(|author| author["kind"] == crate::store::LATE_AUTHOR)
+            && let Some(record) = store.original_delivery_failure(&input.id, input.human_id)?
+        {
+            // The packet that carried the human's late messages is held too.
             super::routing::notice_delivery_failure(app.shared.clone(), &instruction, &record);
         }
     }

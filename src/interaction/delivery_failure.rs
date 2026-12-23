@@ -157,6 +157,19 @@ pub(crate) fn human_text(
         ("not_submitted", false) => format!(
             "#{topic}: your message is saved and did not reach the session{cause}. Automatic delivery is disabled; the owner control can retry it."
         ),
+        ("delivery_stopped", true) => format!(
+            "#{topic}: tu mensaje quedó guardado, pero después de varios intentos seguidos la sesión no pudo recibirlo y Gateway dejó de probar. Cuando la sesión vuelva a tomar un mensaje, Gateway entrega también este, con la hora en que lo escribiste."
+        ),
+        ("delivery_stopped", false) => format!(
+            "#{topic}: your message is saved, but after several attempts in a row the session could not take it, and Gateway stopped trying. Once the session takes a message again, Gateway delivers this one too, with the time you wrote it."
+        ),
+        // Proven unsent, but no path delivers it again: only the person can.
+        ("refused_before_work", true) => format!(
+            "#{topic}: tu mensaje quedó guardado, pero no llegó a la sesión{cause} y no se entrega solo. Hace falta que lo envíes de nuevo."
+        ),
+        ("refused_before_work", false) => format!(
+            "#{topic}: your message is saved, but it did not reach the session{cause} and is not delivered by itself. Please send it again."
+        ),
         ("accepted", true) => format!(
             "#{topic}: la sesión recibió tu mensaje, pero Gateway perdió el seguimiento del turno{cause}. No lo reenvío para no duplicar efectos; si la sesión dejó una respuesta, la recupero y la publico acá."
         ),

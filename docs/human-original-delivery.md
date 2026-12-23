@@ -49,6 +49,22 @@ for the operator command. Each attempt writes a receipt and schedules the next
 one after 15 s, doubling to 10 minutes. It keeps retrying.
 Notices are sent once per original, not on every attempt.
 
+**A worker that ends before the write.** A Claude worker checks its
+configuration again after Gateway committed the original. When it ends there
+(`gateway_submission_not_recorded`), or its console draft never reached Enter
+(`console_draft_not_submitted`), it proves that it wrote nothing: the original
+becomes `retained_unsent` like one refused before the commit, and the same loop
+redelivers it in the same session. With any sign of exposure (a native
+acceptance or receipt, a correction taken along, a quota refusal) it is not.
+After six such refusals in a row, with no completed turn of the session in
+between, the loop and the late packets stop trying and the human is told; the
+next turn that completes there starts them again. An original delivered after a
+later message of the human already ran says when it was written.
+
+A quota refusal before any work is another case: Claude already holds the
+message in the session's history. Gateway does not send its text again; it
+tries to continue it once after the reset, and the notice says so.
+
 **Restoring a retired Claude writer.** An older original whose outcome is
 uncertain fences the native session. A later original is not submitted while
 another writer may still be writing to that session. Before requeueing, Gateway

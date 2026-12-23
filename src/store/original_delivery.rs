@@ -72,6 +72,17 @@ fn schedule_on(conn: &Connection, key: &str, outcome: &str) -> Result<Value> {
     Ok(receipt)
 }
 
+/// Over an instruction `i`: its workers ended before writing it six times,
+/// with no completed turn of its session since. The automatic delivery stops,
+/// and the human is told; a turn that completes shows that the session takes
+/// messages again, and starts the count anew.
+pub(super) const DELIVERY_STOPPED: &str = "(SELECT count(*) FROM turns refused
+    JOIN turn_failure_reasons why ON why.turn_id=refused.id
+      AND why.reason IN ('gateway_submission_not_recorded','console_draft_not_submitted')
+    JOIN bot_state root ON root.key='execution_root:'||refused.id AND root.value=json_quote(i.id)
+    WHERE refused.session_id=i.session_id AND refused.id>coalesce((SELECT max(done.id) FROM turns done
+      WHERE done.session_id=i.session_id AND done.status='completed'),0))>=6";
+
 pub(crate) fn retry_delay(attempts: i64) -> i64 {
     let exponent = attempts.saturating_sub(1).clamp(0, 16) as u32;
     FIRST_DELAY_SECONDS
@@ -94,7 +105,7 @@ pub(crate) const OWNER_RETIRED_UNSENT: &str = "owner_retired_unsent";
 
 /// Instruction fields that are bindings or Gateway bookkeeping, never
 /// evidence that the native session saw the original.
-const RETIRE_NEUTRAL_FIELDS: &[&str] = &["native_thread"];
+const RETIRE_NEUTRAL_FIELDS: &[&str] = &["native_thread", "console_unreleased_attempt"];
 
 /// Any native or console receipt on the original blocks retirement.
 fn exposure_evidence(instruction: &Value) -> Option<String> {
@@ -115,6 +126,17 @@ fn exposure_evidence(instruction: &Value) -> Option<String> {
         None | Some("not_submitted") => None,
         Some(other) => Some(format!("gateway_failure.certainty={other}")),
     }
+}
+
+fn delivery_stopped_on(conn: &Connection, id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM interaction_instructions i
+             WHERE i.id=?1 AND i.phase='retained_unsent' AND {DELIVERY_STOPPED})"
+        ),
+        [id],
+        |row| row.get(0),
+    )?)
 }
 
 fn retirement_result(id: &str, receipt: &Value) -> Value {
@@ -305,6 +327,7 @@ impl Store {
                    AND c.last_failure_at>CAST(strftime('%s','now') AS INTEGER)-({probe}))
                AND NOT EXISTS(SELECT 1 FROM native_input_receipts r WHERE r.update_id=s.update_id)
                AND (b.value IS NULL OR julianday(json_extract(b.value,'$.next_at'))<=julianday(?3))
+               AND NOT ({DELIVERY_STOPPED})
                -- An armed rollout fence deferred this original; the successor's
                -- rollout requeue delivers it. Requeueing now would admit new work
                -- into the Gateway replacement window the fence protects.
@@ -517,6 +540,35 @@ impl Store {
         schedule_on(&conn, &format!("{REATTACH_PREFIX}{id}"), outcome)
     }
 
+    /// The automatic delivery of this unsent input stopped (`DELIVERY_STOPPED`).
+    pub(crate) fn original_delivery_stopped(&self, id: &str) -> Result<bool> {
+        delivery_stopped_on(&self.conn.lock().expect("store mutex poisoned"), id)
+    }
+
+    /// When the human wrote an original that is delivered again after a later
+    /// message of theirs already ran in the same session; None for any other.
+    pub(crate) fn original_overtaken(&self, id: &str, human: i64) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT s.created_at FROM interaction_instructions i
+                 JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+                 WHERE i.id=?1 AND (s.channel LIKE 'telegram:%' OR s.channel='conversation')
+                   AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=s.id)
+                   AND EXISTS(SELECT 1 FROM turns t JOIN bot_state root
+                       ON root.key='execution_root:'||t.id AND root.value=json_quote(i.id)
+                     WHERE t.session_id=i.session_id AND t.status='failed')
+                   AND EXISTS(SELECT 1 FROM interaction_instructions later
+                     JOIN interaction_sources x ON x.id=later.input_id
+                     WHERE later.session_id=i.session_id AND later.sequence>i.sequence
+                       AND later.phase IN ('submitting','steering','accepted','uncertain')
+                       AND (x.channel LIKE 'telegram:%' OR x.channel='conversation'))",
+                params![id, human],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Gateway's retained account of the last failure of this original.
     pub(crate) fn original_delivery_failure(&self, id: &str, human: i64) -> Result<Option<Value>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -614,6 +666,8 @@ impl Store {
             && !(channel.starts_with("telegram:") || channel == "conversation")
         {
             "retained_without_automatic_delivery"
+        } else if next == "gateway_redelivers_automatically" && delivery_stopped_on(&conn, id)? {
+            "waits_until_the_session_takes_another_message"
         } else {
             next
         };
@@ -1034,6 +1088,218 @@ mod tests {
             store.original_delivery_status(&before.id, 100)?["next_action"],
             "retained_without_automatic_delivery"
         );
+        Ok(())
+    }
+
+    /// A worker that ended after the commit and before the write (#1921): the
+    /// original is unsent, is redelivered in the session it had, and starts
+    /// again. Where something speaks of exposure it never is.
+    #[test]
+    fn a_committed_original_its_worker_never_wrote_is_delivered_again() -> Result<()> {
+        for reason in [
+            "gateway_submission_not_recorded",
+            "console_draft_not_submitted",
+        ] {
+            for (earlier, exposure, resident, phase) in [
+                (true, "", true, "retained_unsent"),
+                (false, "", true, "retained_unsent"), // the first turn of its session
+                (true, "receipt", true, "rejected"),
+                (true, "accepted", true, "uncertain"),
+                (true, "", false, "rejected"), // no attempt to name: the person sends it again
+            ] {
+                let case = format!("{reason} {earlier} {exposure:?} {resident}");
+                let (_file, store, key, session) = fixture_store()?;
+                let cutoff = store.original_delivery_cutoff(None)?;
+                let run = |id: &str, local: i64, resident: bool, accepted: bool| -> Result<()> {
+                    let conn = store.conn.lock().unwrap();
+                    conn.execute(
+                        "UPDATE turns SET native_thread_id='native-1',execution_native_scope='scope',resident_attempt=?2 WHERE id=?1",
+                        params![local, resident.then(|| format!("attempt-{local}"))],
+                    )?;
+                    conn.execute(
+                        "UPDATE interaction_instructions SET phase='submitting',
+                           doc=json_set(doc,'$.phase','submitting','$.native_input_accepted',json(?2),'$.native_thread','native-1')
+                         WHERE id=?1",
+                        params![id, if accepted { "true" } else { "false" }],
+                    )?;
+                    Ok(())
+                };
+                if earlier {
+                    let (first, local) = routed_original(&store, key, session, 61)?;
+                    run(&first.id, local, true, true)?;
+                    let conn = store.conn.lock().unwrap();
+                    conn.execute(
+                        "UPDATE turns SET status='completed',completed_at=?2 WHERE id=?1",
+                        params![local, now_string()],
+                    )?;
+                    conn.execute("UPDATE sessions SET busy=0 WHERE id=?1", [session])?;
+                    conn.execute(
+                        "UPDATE interaction_instructions SET phase='accepted',
+                           doc=json_set(doc,'$.phase','accepted','$.native_turn','n-1') WHERE id=?1",
+                        [&first.id],
+                    )?;
+                }
+                let (input, local) = routed_original(&store, key, session, 62)?;
+                run(&input.id, local, resident, exposure == "accepted")?;
+                if exposure == "receipt" {
+                    store.conn.lock().unwrap().execute(
+                        "INSERT INTO native_input_receipts(update_id,native_thread,native_turn,observed_at) VALUES(62,'native-1','n-2',?1)",
+                        [now_string()],
+                    )?;
+                }
+                let input = store.interaction_instruction(&input.id, 100)?.unwrap();
+                store.finish_routed_portable(
+                    &input,
+                    local,
+                    &json!({"phase":"not_submitted","reason":reason,"sessionId":"native-1"}),
+                    None,
+                    None,
+                )?;
+                let status = store.original_delivery_status(&input.id, 100)?;
+                assert_eq!(status["incorporation"]["phase"], phase, "{case}");
+                let certainty = match phase {
+                    "retained_unsent" => "not_submitted",
+                    "rejected" => "refused_before_work",
+                    _ => "accepted",
+                };
+                assert_eq!(status["failure"]["certainty"], certainty, "{case}");
+                assert_eq!(status["failure"]["local_turn"], local, "{case}");
+                let due = store.original_delivery_candidates(100, &cutoff, None, 16)?;
+                assert_eq!(
+                    due.iter().any(|c| c.id == input.id),
+                    phase == "retained_unsent",
+                    "{case}"
+                );
+                assert_eq!(
+                    store.interaction_recover_telegram_owner(&input.id, 100)?,
+                    phase == "retained_unsent",
+                    "{case}"
+                );
+                if phase == "retained_unsent" {
+                    assert_eq!(status["next_action"], "gateway_redelivers_automatically");
+                    let again = store.interaction_instruction(&input.id, 100)?.unwrap();
+                    assert_eq!(again.phase, TransportPhase::Queued);
+                    assert_eq!(
+                        again.recovered_claude_session.as_deref(),
+                        earlier.then_some("native-1"),
+                        "{case}"
+                    );
+                    let request = TurnRequest {
+                        session_key: key,
+                        from_user_id: 100,
+                        prompt: again.text.clone(),
+                        runtime_instructions: None,
+                        attachments: vec![],
+                        review_mode: None,
+                        override_search_mode: None,
+                    };
+                    let (next, _) = store.begin_routed_portable(&again, &request)?.unwrap();
+                    assert!(next > local, "{case}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The refusal repeats: after six in a row no path tries again, live or
+    /// late, and the status says so. A turn that completes frees it, and the
+    /// original then says when it was written, as a later message ran before it.
+    #[test]
+    fn repeated_refusals_end_and_a_later_message_brings_the_original_back() -> Result<()> {
+        let (_file, store, key, session) = fixture_store()?;
+        let cutoff = store.original_delivery_cutoff(None)?;
+        let write = |id: &str, local: i64, accepted: bool| -> Result<()> {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE turns SET native_thread_id='native-1',execution_native_scope='scope',resident_attempt=?2 WHERE id=?1",
+                params![local, format!("attempt-{local}")],
+            )?;
+            conn.execute(
+                "UPDATE interaction_instructions SET phase='submitting',
+                   doc=json_set(doc,'$.phase','submitting','$.native_input_accepted',json(?2),'$.native_thread','native-1')
+                 WHERE id=?1",
+                params![id, if accepted { "true" } else { "false" }],
+            )?;
+            Ok(())
+        };
+        let candidate = |id: &str| -> Result<bool> {
+            Ok(store
+                .original_delivery_candidates(100, &cutoff, None, 16)?
+                .iter()
+                .any(|c| c.id == id))
+        };
+        let later = "2100-01-01T00:00:00+00:00";
+        let window = super::super::LateWindow {
+            since: None,
+            before: later,
+        };
+        let (first, mut local) = routed_original(&store, key, session, 71)?;
+        for attempt in 1..=6 {
+            write(&first.id, local, false)?;
+            let input = store.interaction_instruction(&first.id, 100)?.unwrap();
+            store.finish_routed_portable(
+                &input,
+                local,
+                &json!({"phase":"not_submitted","reason":"gateway_submission_not_recorded"}),
+                None,
+                None,
+            )?;
+            let stopped = attempt == 6;
+            assert_eq!(
+                store.original_delivery_stopped(&first.id)?,
+                stopped,
+                "{attempt}"
+            );
+            assert_eq!(candidate(&first.id)?, !stopped, "{attempt}");
+            assert_eq!(
+                store.late_original_sessions(100, window)?.is_empty(),
+                stopped,
+                "{attempt}"
+            );
+            assert_eq!(store.original_overtaken(&first.id, 100)?, None);
+            if !stopped {
+                assert!(store.interaction_recover_telegram_owner(&first.id, 100)?);
+                let again = store.interaction_instruction(&first.id, 100)?.unwrap();
+                let request = TurnRequest {
+                    session_key: key,
+                    from_user_id: 100,
+                    prompt: again.text.clone(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                };
+                local = store.begin_routed_portable(&again, &request)?.unwrap().0;
+            }
+        }
+        let status = store.original_delivery_status(&first.id, 100)?;
+        assert_eq!(
+            status["next_action"],
+            "waits_until_the_session_takes_another_message"
+        );
+
+        let (second, local) = routed_original(&store, key, session, 72)?;
+        assert_eq!(store.original_overtaken(&second.id, 100)?, None);
+        write(&second.id, local, true)?;
+        assert!(store.original_overtaken(&first.id, 100)?.is_some());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE turns SET status='completed',completed_at=?2 WHERE id=?1",
+                params![local, now_string()],
+            )?;
+            conn.execute(
+                "UPDATE interaction_instructions SET phase='accepted',
+                   doc=json_set(doc,'$.phase','accepted','$.native_turn','n-1') WHERE id=?1",
+                [&second.id],
+            )?;
+            conn.execute("UPDATE sessions SET busy=0 WHERE id=?1", [session])?;
+        }
+        assert!(!store.original_delivery_stopped(&first.id)?);
+        assert!(candidate(&first.id)?);
+        assert_eq!(store.late_original_sessions(100, window)?.len(), 1);
+        assert_eq!(store.original_overtaken(&second.id, 100)?, None);
+        assert!(store.interaction_recover_telegram_owner(&first.id, 100)?);
         Ok(())
     }
 

@@ -90,6 +90,52 @@ pub(super) fn claude_rejected_before_work(turn: &str) -> String {
     )
 }
 
+/// The worker's own word that it wrote nothing of a committed original: it
+/// ended before the write, or its draft never reached Enter.
+fn proven_unsubmitted(outcome: &Value) -> bool {
+    outcome["phase"] == "not_submitted"
+        && matches!(
+            outcome["reason"].as_str(),
+            Some("gateway_submission_not_recorded" | "console_draft_not_submitted")
+        )
+}
+
+/// A committed original that its Claude worker never wrote is as unsent as one
+/// refused before the commit: it is retained for the ordinary redelivery,
+/// instead of staying `rejected`, which nothing reads again (#1921). Its turn
+/// is marked as never released, so the session goes on from the one before.
+/// Anything that speaks of exposure, a quota refusal or a correction taken
+/// along leaves it as it is.
+fn retain_unsubmitted_claude_on(tx: &Connection, id: &str, local: i64) -> Result<bool> {
+    let rejected = claude_rejected_before_work("t");
+    let attempt: Option<String> = tx
+        .query_row(
+            &format!(
+                "SELECT t.resident_attempt FROM turns t
+                 WHERE t.id=?1 AND t.execution_harness='claude' AND t.resident_attempt IS NOT NULL
+                   AND EXISTS(SELECT 1 FROM bot_state WHERE key='execution_root:'||t.id AND value=json_quote(?2))
+                   AND {rejected}"
+            ),
+            params![local, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(attempt) = attempt else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE interaction_instructions SET phase='retained_unsent',
+           doc=json_set(doc,'$.phase','retained_unsent','$.console_unreleased_attempt',?2,'$.native_thread',NULL)
+         WHERE id=?1 AND phase='rejected'",
+        params![id, attempt],
+    )?;
+    tx.execute(
+        "INSERT INTO bot_state(key,value) VALUES(?1,json_quote(?2))",
+        params![format!("claude_console_unreleased:{local}"), attempt],
+    )?;
+    Ok(true)
+}
+
 pub(super) fn telegram_original_epoch(
     conn: &Connection,
     source: &SourceInput,
@@ -5382,6 +5428,9 @@ impl Store {
             if phase == Phase::Rejected {
                 super::model_activation::refund_on(&tx, local)?;
             }
+            if phase == Phase::Rejected && limit.is_none() && proven_unsubmitted(outcome) {
+                retain_unsubmitted_claude_on(&tx, &input.id, local)?;
+            }
             if phase == Phase::Uncertain
                 && outcome["phase"] == "uncertain"
                 && outcome["reason"] == "native_tool_declined_without_reply"
@@ -5523,6 +5572,21 @@ impl Store {
                 failure["detail"].as_str().unwrap_or_default(),
                 current.phase,
                 current.native_input_accepted,
+                Some(local),
+            );
+            tx.execute(
+                "UPDATE interaction_instructions SET doc=json_set(doc,'$.gateway_failure',json(?2)) WHERE id=?1",
+                params![input.id, record.to_string()],
+            )?;
+        } else if proven_unsubmitted(outcome) {
+            // The worker ended before it wrote the original: the human is told
+            // so, and what follows from the phase it is in now.
+            let record = crate::interaction::delivery_failure::record(
+                "native_submission",
+                None,
+                outcome["reason"].as_str().unwrap_or_default(),
+                settled.phase,
+                settled.native_input_accepted,
                 Some(local),
             );
             tx.execute(
