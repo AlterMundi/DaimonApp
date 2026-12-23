@@ -126,12 +126,16 @@ class Status(unittest.TestCase):
         for said in ('yes', '2026-12-23 they said so class', '2026-12-23 telegram:7', '2026-12-23 telegram:7 all',
                      '2026-12-23 https://github.com/a/b/issues/1 class'):
             self.assertTrue(errors(row(decision=said), None), said)
-        for said in ('telegram:07', 'telegram:0', 'telegram:٧', 'telegram:+7', 'https://github.com/a/b/issues/1#issuecomment-02'):
+        for said in ('telegram:7#1', 'telegram:5/7', 'telegram:5/7#0', 'telegram:07', 'telegram:0', 'telegram:٧', 'telegram:+7',
+                     'https://github.com/a/b/issues/1#issuecomment-02'):
             self.assertTrue(errors(row(decision=f'2026-12-23 {said} set'), None), said)
         self.assertEqual(errors(row(decision='2026-12-23 https://github.com/a/b/issues/1#issuecomment-2 class, set'), None), [])
         one = '\n'.join(row(rid=r, decision=f'2026-12-23 https://github.com/a/b/{kind}/1#issuecomment-2 set')
                         for r, kind in (('r1', 'issues'), ('r2', 'pull')))
         self.assertTrue(any('one word decides one row' in e for e in errors(one, None)))
+        for a, b, fine in (('5/7#1', '5/7#2', True), ('5/7#1', '6/7#1', False), ('7', '5/7#1', False), ('5/7#1', '7', False)):
+            two = '\n'.join(row(rid=r, decision=f'2026-12-23 telegram:{c} set') for r, c in (('r1', a), ('r2', b)))
+            self.assertEqual(not any('one word decides one row' in e for e in errors(two, None)), fine, (a, b))
         bulk = '\n'.join(row(rid=r, decision=SAID + 'set') for r in ('r1', 'r2'))
         self.assertTrue(any('one word decides one row' in e for e in errors(bulk, None)))
 

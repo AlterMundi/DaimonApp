@@ -15,7 +15,10 @@ This script only gathers what the binary cannot know, read only:
   that the entry's list lacks, `mcp_servers` is not set, and the server is named;
 - that the release's commit passed its whole acceptance run on master;
 - the person's words: `--word ROW=MESSAGE_ID`, one message for one row. The
-  message has to be in the store and written by the entry's human.
+  message has to be in the store and written by the entry's human. Several rows
+  asked in one numbered message take `--word ROW=QUESTION_ID/ANSWER_ID#N`: the
+  question's item N ends in `(ROW)`, and the answer, sent after it, has one item
+  N. `--answers DIR/core.sqlite` reads both from a conversation of the new core.
 
 The binary decides, with the catalog it was built from; this prints its
 decision, which says which rows are missing and how to clear each.
@@ -322,25 +325,78 @@ def is_set(name, entry, db, human, chat, topic, missing=()):
     return bool(value)
 
 
-def words(given, db, human, chat):
-    """{row: citation}, each a message the person wrote."""
-    out = {}
-    for item in given:
-        row, _, message = item.partition('=')
-        if not re.fullmatch('[1-9][0-9]*', message) or row in out:
-            raise ValueError(f'--word {item}: want ROW=MESSAGE_ID, one per row, the number as Telegram gives it')
-        if f'telegram:{message}' in out.values():
-            raise ValueError(f'--word {item}: that message already lets go of another row')
-        out[row] = f'telegram:{message}'
-    if out:
-        written = {m.get('message_id') for _, m, _ in messages(db, human, chat)}
-        for row, citation in out.items():
-            if int(citation.split(':')[1]) not in written:
-                raise ValueError(f'--word {row}: message {citation.split(":")[1]} is not one the person wrote here')
-    return out
+def core_texts(path, human, chat):
+    """What the person wrote on Telegram in the chat, and what the daimon sent
+    there, as the database of a conversation of the new core keeps it."""
+    theirs, ours = {}, {}
+    with contextlib.closing(sqlite3.connect(f'{pathlib.Path(path).resolve().as_uri()}?mode=ro', uri=True, timeout=5)) as db:
+        for kind, body in db.execute("SELECT kind, body FROM docs WHERE kind IN ('original', 'delivery')"):
+            doc = json.loads(body)
+            if kind == 'original':
+                if doc['surface'] != 'telegram' or doc['author'] != {'kind': 'human', 'id': str(human)}:
+                    continue
+                to, message, out = doc['return_address'], doc['return_address'].get('message'), theirs
+            else:
+                to, message, out = doc['destination'], doc['state'].get('message'), ours
+            if to['surface'] == 'telegram' and to['conversation'].split(':')[0] == str(chat) and str(message).isdecimal():
+                out[int(message)] = doc['text']
+    return theirs, ours
 
 
-def make(key, entry, store, gateway, wanted, record, given=(), now=None, replaces=None, sessions=(), consoles=CONSOLES):
+def item(text, number):
+    """The item of this number in a message, with the lines under it. None if
+    it has none, more than one or an empty one."""
+    found, here = [], False
+    for line in text.splitlines():
+        if m := re.match(r'\s*([0-9]+)\s*[.):-](?![0-9])\s*(.*)', line):
+            here = m[1] == str(number)
+            if here:
+                found.append([m[2].strip()])
+        elif here and line.strip():
+            found[-1].append(line.strip())
+    return ' '.join(found[0]).strip() or None if len(found) == 1 and found[0][0] else None
+
+
+def words(given, db, human, chat, answers=()):
+    """({row: citation}, {row: its question and answer}), each a message the
+    person wrote, or the numbered answer to a question that names the row:
+    what a number means was fixed before it was answered."""
+    out, told = {}, {}
+    for word in given:
+        row, _, cited = word.partition('=')
+        if not re.fullmatch('[1-9][0-9]*(/[1-9][0-9]*#[1-9][0-9]*)?', cited) or row in out:
+            raise ValueError(f'--word {word}: want ROW=MESSAGE_ID or ROW=QUESTION_ID/ANSWER_ID#N, one per row, the numbers as Telegram gives them')
+        if v1_acceptance.spent(v1_acceptance.citation(f'telegram:{cited}'), map(v1_acceptance.citation, out.values())):
+            raise ValueError(f'--word {word}: that message, or that number of it, already lets go of another row')
+        out[row] = f'telegram:{cited}'
+    if not out:
+        return out, told
+    theirs = {m.get('message_id'): m.get('text') or m.get('caption') or '' for _, m, _ in messages(db, human, chat)}
+    ours = dict(db.execute('SELECT message_id, text FROM handoff_messages WHERE chat_id = ?', (chat,)).fetchall()) \
+        if any('#' in c for c in out.values()) else {}
+    for path in answers:
+        wrote, sent = core_texts(path, human, chat)
+        theirs, ours = theirs | wrote, ours | sent
+    for row, citation in out.items():
+        question, _, answer = citation.removeprefix('telegram:').rpartition('/')
+        answer, _, number = answer.partition('#')
+        if int(answer) not in theirs:
+            raise ValueError(f'--word {row}: message {answer} is not one the person wrote here')
+        if not number:
+            continue
+        # A chat's messages are numbered in the order they were sent.
+        if int(question) not in ours or int(question) >= int(answer):
+            raise ValueError(f'--word {row}: message {question} is not one the daimon sent here before {answer}')
+        asked, said = item(ours[int(question)], number), item(theirs[int(answer)], number)
+        if not asked or not asked.endswith(f'({row})'):
+            raise ValueError(f'--word {row}: the item {number} of the question {question} is not one that ends with ({row})')
+        if not said:
+            raise ValueError(f'--word {row}: message {answer} has no single item {number} with an answer')
+        told[row] = {'question': f'{number}. {asked}', 'answer': f'{number}. {said}'}
+    return out, told
+
+
+def make(key, entry, store, gateway, wanted, record, given=(), now=None, replaces=None, sessions=(), consoles=CONSOLES, answers=()):
     if entry['conversation']['id'] != key:
         raise ValueError(f'the entry configuration serves {entry["conversation"]["id"]}, not {key}')
     if not re.fullmatch(r'-?[1-9][0-9]*:(0|[1-9][0-9]*)', key):
@@ -373,6 +429,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
                 seen_there[n] = seen_there.get(n, 0) + calls
         had |= {n for n, calls in seen_there.items() if calls and n != 'daimon'}
         missing = lost(had, listed(entry))
+        let_go, told = words(given, db, human, chat, answers)
         found.append({t: sum(t[4:] in n or n.startswith(UNKNOWN) for n in had) for t in servers})
         return {
             'schema': wanted['schema'], 'conversation': key, 'commit': wanted['commit'],
@@ -381,7 +438,8 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             'measured': [f'{c}:{t}' for c, t in measured], 'evidence': {t: max(f.get(t, 0) for f in found) for t in sorted(terms)},
             'settings': {s: is_set(s, entry, db, human, chat, topic, missing)
                          for s in sorted({s for r in wanted['rows'] for s in r['settings']})},
-            'words': words(given, db, human, chat),
+            'words': let_go,
+            'answers': told,
             'mcp_servers': {'old': sorted(had), 'new': sorted(listed(entry)), 'lost': missing,
                             'sessions_not_read': sorted(what for _, what in unread),
                             'offered_unused': lost({n for n, calls in seen_there.items() if not calls} - had, listed(entry))},
@@ -407,7 +465,11 @@ def main():
     for name in ('--entry', '--flag', '--store', '--gateway', '--out'):
         p.add_argument(name, required=True)
     p.add_argument('--replaces', metavar='KEY', help='the conversation a fresh topic takes over: its use counts too')
-    p.add_argument('--word', action='append', default=[], metavar='ROW=MESSAGE_ID')
+    p.add_argument('--word', action='append', default=[], metavar='ROW=MESSAGE_ID',
+                   help='a message the person wrote for that row, or ROW=QUESTION_ID/ANSWER_ID#N: the item N of their answer'
+                        ' to the item N, ending in (ROW), of a message the daimon sent before')
+    p.add_argument('--answers', action='append', default=[], metavar='CORE_SQLITE',
+                   help='the database of a conversation of the new core where those messages are (its DIR/core.sqlite)')
     p.add_argument('--session', action='extend', nargs='+', default=[], metavar='TRANSCRIPT',
                    help="the native Claude sessions of the topic, all of them, each with its copy in every account: a server"
                         " that one used counts too. With one not given, mcp_servers is not set")
@@ -419,7 +481,7 @@ def main():
         v1_acceptance.stamped(pathlib.Path(a.flag).parent, wanted['commit'])
         record = v1_acceptance.read_record(a.record, wanted['commit']) if a.record else v1_acceptance.release(wanted['commit'])
         report = make(a.key, json.loads(pathlib.Path(a.entry).read_text()), a.store, a.gateway, wanted, record, a.word,
-                      replaces=a.replaces, sessions=a.session, consoles=a.consoles)
+                      replaces=a.replaces, sessions=a.session, consoles=a.consoles, answers=a.answers)
         if not any(n for e, n in report['evidence'].items() if not e.startswith(('command:', 'harness:', 'surface:'))):
             print(f'{" and ".join(report["measured"])}: no use in the store. If it takes over another conversation, name that one with --replaces', file=sys.stderr)
         servers = report['mcp_servers']
@@ -433,7 +495,13 @@ def main():
             print(f'not read, of another harness (its servers are not compared): {", ".join(other)}', file=sys.stderr)
         if servers['offered_unused']:
             print(f'its session was also offered, and never used: {", ".join(servers["offered_unused"])}', file=sys.stderr)
-        pathlib.Path(a.out).write_text(json.dumps(report, indent=1) + '\n')
+        for row, pair in report['answers'].items():
+            print(f'{row}\n  {pair["question"]}\n  {pair["answer"]}', file=sys.stderr)
+        out = pathlib.Path(a.out)
+        out.touch(0o600)
+        if report['answers']:
+            out.chmod(0o600)  # It holds the person's answers.
+        out.write_text(json.dumps(report, indent=1) + '\n')
         code, verdict = flag(a.flag, a.key, pathlib.Path(a.out).resolve())
     except (ValueError, KeyError, OSError, sqlite3.Error, subprocess.SubprocessError) as e:
         sys.exit(f'no report: {e}')

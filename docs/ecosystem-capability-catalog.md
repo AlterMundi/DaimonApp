@@ -48,7 +48,7 @@ receipts; this file keeps the scenario, the owner and the class.
 - **set** (v1 rows): what an entry's configuration needs for the row to work
   there. Merged code that no entry turns on is not a live capability.
 - **decision**: a person's word about this row, as `YYYY-MM-DD CITATION WHAT`.
-  CITATION is `telegram:MESSAGE_ID` or the link of a GitHub comment, never the
+  CITATION is `telegram:MESSAGE_ID`, a numbered answer (below) or the link of a GitHub comment, never the
   person's words. WHAT names what the catalog may lose by it: `class`, `missing`,
   `scenario`, `open`, `surface`, `used`, `set` (the losses below). One citation
   decides one row. The word to move a conversation without a row is not written
@@ -115,7 +115,19 @@ used its words: the flag store's history refuses them, under the lock that
 changes the owner, for another row or another conversation of that chat. The same
 conversation may move again with its own; a refused or aborted move uses none,
 and `acceptance`, which reads no store, cannot tell. There is no other way to move
-without a row. With `--replaces KEY`, a fresh topic is held to what
+without a row.
+
+Several rows may be asked in one numbered message. Each answer is one word, cited
+as `telegram:QUESTION_ID/ANSWER_ID#N` (`--word ROW=QUESTION_ID/ANSWER_ID#N`): what a
+number means is fixed before it is answered. The script checks in the store that
+the daimon sent the question before the answer, that its item N ends in `(ROW)`,
+and that the answer has exactly one item N (`N.`, `N)`, `N-` or `N:` at the start of
+a line) with text; the report shows both together, and whoever reads it judges
+whether the answer lets go. A whole message and one of its numbers are never two
+words. `--answers DIR/core.sqlite` reads both messages from a conversation of the
+new core. In a `decision` cell the check of the catalog sees only the form.
+
+With `--replaces KEY`, a fresh topic is held to what
 it uses itself and to what the one it takes over uses, each with its own harness;
 a harness the report cannot tell counts as any. `begin KEY
 old`, `abort`, `stop` and `recover` never ask for a report.

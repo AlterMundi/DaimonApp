@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """What the acceptance report of a conversation counts, and what it refuses."""
+import contextlib
 import json
 import pathlib
 import sqlite3
@@ -31,6 +32,7 @@ CREATE TABLE interaction_creations(entry_chat INTEGER, entry_topic INTEGER, doc 
 CREATE TABLE new_topic_harness(session_id INTEGER, harness TEXT);
 CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, execution_harness TEXT, native_thread_id TEXT);
 CREATE TABLE interaction_workflows(entry_chat INTEGER, entry_topic INTEGER);
+CREATE TABLE handoff_messages(chat_id INTEGER, thread_id INTEGER, message_id INTEGER, turn_id INTEGER, text TEXT);
 CREATE TABLE team_tasks(chat_id INTEGER, owner_topic INTEGER, created_by_topic INTEGER);
 INSERT INTO sessions VALUES(1, 100, 8, 100), (2, 100, 9, 100);
 '''
@@ -267,6 +269,37 @@ class Report(unittest.TestCase):
                       [f'r=0{mine}'], [f'r=+{mine}'], ['r=١'], [f'r={mine}', f's={mine}'], [f'r={mine}', f's=0{mine}']):
             with self.assertRaises(ValueError):
                 self.make(given)
+
+    ASKED = 'Each number decides one row.\n1. No drafts? (a)\n2. No icon\n   for now? (b)\n3. Which? (c) or not\n4. Same? (d)'
+    ANSWERED = 'ok\n1. yes\n2) yes, but\n  only this one\n4. yes\n4. no\n5.\n3.5 hours'
+
+    def test_a_numbered_answer_is_a_word_for_the_row_its_question_named(self):
+        """In the old store, and in the database of a conversation of the new core."""
+        core = self.dir / 'core.sqlite'
+        with contextlib.closing(sqlite3.connect(core)) as db, db:
+            db.execute('CREATE TABLE docs(kind TEXT, id TEXT, body TEXT)')
+            place = {'surface': 'telegram', 'conversation': '100:9'}
+            for n, (author, text) in {51: (None, self.ASKED), 52: ('100', self.ANSWERED), 53: ('7', self.ANSWERED), 54: (None, self.ASKED)}.items():
+                kind, doc = ('original', {'surface': 'telegram', 'author': {'kind': 'human', 'id': author},
+                                          'return_address': {**place, 'message': str(n)}}) if author else (
+                    'delivery', {'destination': {**place, 'message': None}, 'state': {'state': 'published', 'message': str(n)}})
+                db.execute('INSERT INTO docs VALUES(?, ?, ?)', (kind, str(n), json.dumps({**doc, 'text': text})))
+        self.n = 20
+        self.db.execute('INSERT INTO handoff_messages VALUES(100, 9, 20, 1, ?)', (self.ASKED,))
+        old = self.say(topic=9, text=self.ANSWERED)
+        self.db.execute('INSERT INTO handoff_messages VALUES(100, 9, 22, 1, ?)', (self.ASKED,))
+        for q, a, late, more in ((20, old, 22, {}), (51, 52, 54, {'answers': [core]})):
+            r = self.make([f'a={q}/{a}#1', f'b={q}/{a}#2'], **more)
+            self.assertEqual(r['words'], {'a': f'telegram:{q}/{a}#1', 'b': f'telegram:{q}/{a}#2'})
+            self.assertEqual(r['answers']['b'], {'question': '2. No icon for now? (b)', 'answer': '2. yes, but only this one'})
+            for given in ([f'b={q}/{a}#1'], [f'c={q}/{a}#3'], [f'd={q}/{a}#4'], [f'a={late}/{a}#1'], [f'a={a}/{a}#1'], [f'a={q}/{q}#1'],
+                          [f'a={q}/{a}#1', f'b={a}'], [f'b={a}', f'a={q}/{a}#1'], [f'a={q}/{a}#9'], [f'a={a}#1'], [f'a={q}/{a}']):
+                with self.assertRaises(ValueError, msg=given):
+                    self.make(given, **more)
+        self.assertEqual(self.make(['x=52'], answers=[core])['answers'], {})
+        for given in (['a=51/52#1'], ['a=51/53#1']):
+            with self.assertRaises(ValueError):
+                self.make(given, answers=[core] if '53' in given[0] else [])
 
     def test_a_report_is_of_its_entry_its_commit_and_its_run(self):
         for change in (lambda: self.entry['conversation'].update(id='100:9'), lambda: self.record.update(commit='b' * 40),

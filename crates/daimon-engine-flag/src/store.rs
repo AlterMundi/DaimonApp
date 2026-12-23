@@ -226,8 +226,10 @@ fn spent(
         };
         for (row, citation) in used.as_object().into_iter().flatten() {
             if let Some((now_for, _)) = words.iter().find(|(r, c)| {
-                *c == citation
-                    && (*r != row || canonical_key(&moved).as_deref() != Some(key.as_str()))
+                crate::acceptance::same_word(
+                    c.as_str().unwrap_or_default(),
+                    citation.as_str().unwrap_or_default(),
+                ) && (*r != row || canonical_key(&moved).as_deref() != Some(key.as_str()))
             }) {
                 return Ok(Some(format!(
                     "{}, given as the word for {now_for}, already let go of {row} when {moved} moved: a word is for one conversation and one row, so ask for a message of its own",
