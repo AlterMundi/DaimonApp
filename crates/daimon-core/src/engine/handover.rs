@@ -801,7 +801,7 @@ impl Core {
                 for id in extra.iter().filter(|_| c.from == conv) {
                     if !core.state.originals.contains_key(id) {
                         let text = core.return_text(&c, id);
-                        let told = carried(&c, id).tells(&text);
+                        let told = carried(&c, id, &text).tells(&text);
                         core.queue_return(&c, &told, Some(ReturnKey::Given(id.clone())));
                     }
                 }
@@ -867,7 +867,7 @@ impl Core {
             };
             let last = theirs.last_return() == Some(id);
             let text = self.return_text(theirs, id);
-            let told = carried(theirs, id).tells(&text);
+            let told = carried(theirs, id, &text).tells(&text);
             let key = Some(ReturnKey::Given(id.clone()));
             if c.state != ConsultationState::Open {
                 self.keep_evidence(c, &told, key);
@@ -1343,8 +1343,9 @@ impl Core {
 
 /// The provenance of a return that comes along in a handover, as the package
 /// of whoever gave it (`c`) carries it.
-fn carried(c: &Consultation, id: &OriginalId) -> Provenance {
+fn carried(c: &Consultation, id: &OriginalId, text: &str) -> Provenance {
     Provenance::of(Born::Carried {
         mark: c.commission.as_ref().and_then(|m| m.marks.get(id)),
+        text,
     })
 }

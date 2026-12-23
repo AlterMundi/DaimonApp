@@ -1036,9 +1036,14 @@ lost:
 
 ### The project of the work (contract 1.18, #1914)
 
-A turn can be for a project (ADR 0012): the one its request or commission
-names, else its conversation's current one. A batch never mixes two, and a
-steer enters a running turn only when both have the same one, or both none.
+A turn can be for a project (ADR 0012): the one its request names, else its
+conversation's current one. A turn that reads what came back (a consultation's
+return, a worker's end) belongs to the work that asked: its project, and the
+revision that work had, are fixed when the request leaves
+(`Consultation.asked_for`), and neither who answers nor what it was done for
+changes them. A batch never mixes two, and a steer enters a running turn only
+when both have the same one, or both none, and what came back only when it was
+asked at the revision that turn has.
 
 - The host asks the configured source (`CoreConfig.projects`) for the guide:
   before the turn (`Effect::Look`) and when its result comes back. A result
@@ -1072,6 +1077,12 @@ steer enters a running turn only when both have the same one, or both none.
   destination, when it is not current. Deliveries are made in one module
   (`engine/door.rs`), which needs the provenance and whether the work ends
   there, and alone decides that notice.
+- A guide that the turn was not given is never `current` in its record. A turn
+  that goes on with work that left at a revision the guide has changed since
+  says so with the files (`TurnProject.began`), and the person is told, though
+  that turn was given the new guide.
+- Where the work's words are cut to be shown, the line goes whole and before
+  them. One longer than a message of its surface goes in parts, as any notice.
 - A result is delivered once, as the harness wrote it. The core never gives it
   back to be done again: whoever asked reads the line and decides (ADR 0012).
   A turn whose harness compacted says that too.
@@ -1079,9 +1090,9 @@ steer enters a running turn only when both have the same one, or both none.
   are read) is `UNVERIFIED`, never current.
 - An arbiter asked without a project says that none was named, also when it
   answered by the guide of the one it works for.
-- Work that comes back (a consultation's return, a worker's end) keeps the
-  revision it was done at; the turn that receives it is told when that is no
-  longer the guide's.
+- Work that comes back (a consultation's return, a worker's end) keeps its own
+  project and the revision it was done at. The turn that receives it is told of
+  that project apart, and when that revision is no longer the guide's.
 
 Between entries the first line of a request names its project
 (`[project: ID]`): every engine carries a request's text. An entry that does not

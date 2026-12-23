@@ -235,16 +235,28 @@ impl Core {
         if to.address.surface == Surface::Internal {
             return;
         }
+        // Told in parts where it is longer than a message: its first is known.
         let told = self.state.deliveries.values().any(|d| {
             d.turn.as_ref() == turn
                 && d.late.as_deref() == late.map(|l| l.id)
-                && d.text == warning
+                && d.kind == DeliveryKind::Notice
+                && d.part == 0
+                && !d.text.is_empty()
+                && warning.starts_with(&d.text)
                 && (d.destination.surface, &d.destination.conversation)
                     == (to.address.surface, &to.address.conversation)
                 && &d.audience == to.audience
         });
-        if !told {
-            let id = self.system_notice(turn, to, warning.to_string());
+        if told {
+            return;
+        }
+        let (address, covers) = (to.address.clone(), to.covers.to_vec());
+        for id in self.notice(None, address, covers, warning.to_string()) {
+            if let Some(mut d) = self.state.deliveries.get(&id).cloned() {
+                d.turn = turn.cloned();
+                d.audience = to.audience.clone();
+                self.put_delivery(d);
+            }
             if let Some(late) = late {
                 self.mark_late(&id, late);
             }
@@ -264,15 +276,18 @@ impl Core {
         address: ReturnAddress,
         covers: Vec<OriginalId>,
         text: String,
-    ) {
+    ) -> Vec<DeliveryId> {
         let texts = match address.surface.text_limit() {
             Some(limit) => crate::segment::segments(&text, limit),
             None => vec![text],
         };
         let parts = u32::try_from(texts.len()).unwrap_or(u32::MAX);
-        for (part, text) in (0..).zip(texts) {
-            self.notice_part(conversation, &address, &covers, text, (part, parts));
-        }
+        (0..)
+            .zip(texts)
+            .map(|(part, text)| {
+                self.notice_part(conversation, &address, &covers, text, (part, parts))
+            })
+            .collect()
     }
 
     fn notice_part(
@@ -282,7 +297,7 @@ impl Core {
         covers: &[OriginalId],
         text: String,
         (part, parts): (u32, u32),
-    ) {
+    ) -> DeliveryId {
         let id = crate::ids::DeliveryId::new(self.next_id("d"));
         let internal = address.surface == Surface::Internal;
         let audience = covers
@@ -317,11 +332,12 @@ impl Core {
             progress: None,
         });
         self.emit(EventKind::Delivery {
-            delivery: id,
+            delivery: id.clone(),
             state: "pending".into(),
             by: None,
             reason: None,
         });
+        id
     }
 
     /// Makes a delivery of a turn. Deliveries are made only in this module: what

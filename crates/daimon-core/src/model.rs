@@ -580,6 +580,21 @@ pub struct TurnProject {
     /// How it stood at the return.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_return: Option<ProjectState>,
+    /// The turn goes on with work that left at other revisions, and the guide
+    /// changed since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub began: Vec<Began>,
+}
+
+/// The revision some work left at, when the guide changed before the turn
+/// that goes on with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Began {
+    /// The revision it left at.
+    pub revision: String,
+    /// The files that changed since. Absent: it cannot be compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<String>>,
 }
 
 /// The wake class of an original (#1823, heartbeat design §9.3, §10.1).
@@ -1392,6 +1407,12 @@ pub struct Consultation {
     /// at goes with the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<ProjectMark>,
+    /// The project of the work that asked, at the revision that work had: what
+    /// comes back is read by a turn of this one, whatever it was asked about
+    /// and whoever answers. Written when the request leaves and never changed.
+    /// Absent: that work had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_for: Option<ProjectMark>,
 }
 
 impl Consultation {

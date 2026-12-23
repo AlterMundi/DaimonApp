@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::project::Work;
 use super::{ConformanceRecord, Core, Effect, Resume, binding_key, conformance_key};
 use crate::contract::{
     ContinuationDecision, ContinuationRefusal, ControllerOp, ControllerRefusal, ControllerReply,
@@ -19,10 +20,9 @@ use crate::ids::{
 use crate::model::{
     Author, BindingState, ConsultScope, Consultation, ConsultationState, Conversation, Delivery,
     DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold, HoldScope, InputKind,
-    InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, ProjectMark,
-    ProgressText,
-    Receipts, RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend,
-    StopRecord, Surface, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
+    InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, ProgressText,
+    ProjectMark, Receipts, RefusalReason, ResolveAction, ReturnAddress, Session, SessionState,
+    Spend, StopRecord, Surface, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -462,7 +462,9 @@ impl Core {
             "Session renewed: this conversation continues in a new native session on the same harness; the previous one is archived read-only. Reason: {reason}"
         );
         match reply {
-            Some(address) => self.notice(Some(conversation), address, Vec::new(), text),
+            Some(address) => {
+                self.notice(Some(conversation), address, Vec::new(), text);
+            }
             None => {
                 self.notice_home(conversation, Vec::new(), text);
             }
@@ -1319,8 +1321,8 @@ impl Core {
                 let turn = TurnId::new(self.next_id("t"));
                 let named = self.conversation(&session.conversation);
                 let named = named.ok().and_then(|c| c.project);
-                let (of, project) =
-                    self.project_for_turn(sid, &session.conversation, named.as_deref(), true, &[]);
+                let work = Work::of(named);
+                let (of, project) = self.project_for_turn(sid, &session.conversation, &work);
                 self.put_turn(Turn {
                     id: turn.clone(),
                     session: sid.clone(),
@@ -1649,10 +1651,11 @@ impl Core {
             return;
         }
         let named = self.conversation(conversation).ok().and_then(|c| c.project);
-        if !self.guide_ready(conversation, named.as_deref(), &[]) {
+        let work = Work::of(named);
+        if !self.guide_ready(conversation, &work) {
             return;
         }
-        let (of, project) = self.project_for_turn(sid, conversation, named.as_deref(), true, &[]);
+        let (of, project) = self.project_for_turn(sid, conversation, &work);
         let turn = TurnId::new(self.next_id("t"));
         let place = self.home_address(conversation).map(|home| {
             format!(
@@ -2307,6 +2310,7 @@ impl Core {
             stopped_early: None,
             commission: None,
             project,
+            asked_for: self.work_of(&conv.id),
         });
         if let Some(h) = original {
             if let Some(mut o) = self.state.originals.get(&h).cloned() {

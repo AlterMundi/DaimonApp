@@ -46,11 +46,11 @@ const UNTOLD: &str = "the harness no longer lists it, and did not say how it end
 const REPORT_MAX: usize = 16 * 1024;
 /// How much of a question a reminder repeats.
 const QUOTED: usize = 300;
-/// The key of a reminder to an executor, before the commission's id.
 /// What is shown to the human of a blocked commission's words, in characters.
 const SHOWN: usize = 1_000;
 /// Why a report no turn carries has no revision.
 const REPORTED_APART: &str = "it was reported apart from the turn that worked on it";
+/// The key of a reminder to an executor, before the commission's id.
 const REMINDER: &str = "reminder:";
 
 /// A commission as one of its sides names it.
@@ -758,16 +758,12 @@ impl Core {
     /// its end says whether that changed meanwhile.
     fn work_for(&mut self, cid: &ConsultationId, conv: &Conversation, project: Option<String>) {
         let Some(id) = project else { return };
-        let session = conv.session.as_ref();
-        let live = session.and_then(|s| self.live_turn(s));
+        let live = conv.session.as_ref().and_then(|s| self.live_turn(s));
         let revision = live
             .and_then(|t| t.project)
             .filter(|p| p.id == id)
             .and_then(|p| p.revision)
-            .or_else(|| {
-                let s = self.state.sessions.get(session?)?;
-                s.projects.iter().find(|p| p.id == id)?.revision.clone()
-            });
+            .or_else(|| self.revision_had(conv, &id));
         if let Some(mut c) = self.state.consultations.get(cid).cloned() {
             c.project = Some(ProjectMark { id, revision });
             self.put_consultation(c);
@@ -834,6 +830,7 @@ impl Core {
                 ..Commission::default()
             }),
             project: None,
+            asked_for: self.work_of(conversation),
         });
         self.emit(EventKind::ConsultationOpened {
             consultation: cid.clone(),
@@ -1507,7 +1504,7 @@ impl Core {
                         project: c.project.as_ref().map(|p| p.id.as_str()),
                         why: REPORTED_APART,
                     });
-                    self.show(&c, by.tells(text).text());
+                    self.show(&c, &by.tells(text).shortened(|t| clip(t, SHOWN)));
                 }
                 format!(
                     "Commission {cid} is blocked and was shown to the human. An answer or the end of the work reopens it; report closes it."

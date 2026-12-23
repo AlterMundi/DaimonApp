@@ -1667,6 +1667,7 @@ fn carry_more(
             stopped_early: None,
             commission: None,
             project: None,
+            asked_for: None,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),

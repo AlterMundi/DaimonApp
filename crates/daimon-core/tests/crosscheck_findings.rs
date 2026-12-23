@@ -716,7 +716,11 @@ fn answered_across_engines(
         .receive_consultation_return(
             t,
             &cid,
-            &Provenance::of(Born::Carried { mark: None }).tells(&text),
+            &Provenance::of(Born::Carried {
+                mark: None,
+                text: &text,
+            })
+            .tells(&text),
             answer,
             None,
             daimon_core::model::CommissionState::Done,

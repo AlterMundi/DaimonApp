@@ -1170,9 +1170,11 @@ mod tests {
 
     impl daimon_core::project::Projects for Alpha {
         fn known(&self) -> Result<Vec<daimon_core::project::KnownProject>, String> {
-            let id = "alpha".to_string();
-            let aliases = Vec::new();
-            Ok(vec![daimon_core::project::KnownProject { id, aliases }])
+            let one = |id: &str| daimon_core::project::KnownProject {
+                id: id.into(),
+                aliases: Vec::new(),
+            };
+            Ok(vec![one("alpha"), one("beta")])
         }
 
         fn look(&self, _: &str, since: &[String]) -> daimon_core::project::Look {
@@ -1346,20 +1348,22 @@ mod tests {
 
     /// Review of #1924: the first blocked return of another entry is cut
     /// where a person reads it; what is said of its guide is whole there,
-    /// once, and the asker has it all.
+    /// once and before what was cut, whatever project was asked about, and
+    /// the asker has it all.
     #[test]
     fn a_blocked_return_of_another_entry_is_cut_and_its_warning_is_not() {
         let config = || daimon_core::CoreConfig {
             projects: Some(Arc::new(Alpha(std::sync::Mutex::new((0, false))))),
             ..sim::config()
         };
-        for says in [
-            "[Project alpha, guide at revision alpha-0: NOT CURRENT: the guide changed to revision alpha-1 (NORTE.md).]",
-            "[Project alpha, guide at revision alpha-0: UNVERIFIED at its return: its origin is away.]",
-        ] {
+        let changed = "[Project alpha, guide at revision alpha-0: NOT CURRENT: the guide changed to revision alpha-1 (NORTE.md).]";
+        let away = "[Project alpha, guide at revision alpha-0: UNVERIFIED at its return: its origin is away.]";
+        for (says, asked) in [changed, away]
+            .into_iter()
+            .flat_map(|says| [Some("alpha"), None, Some("beta")].map(|asked| (says, asked)))
+        {
             let store = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
-            let (mut one, cid) =
-                asking_for(store, "Alpha", config(), Some("alpha"), Visibility::Shared);
+            let (mut one, cid) = asking_for(store, "Alpha", config(), asked, Visibility::Shared);
             let work = "w".repeat(1_100);
             let mut given = answer(&cid, 1, EventKind::Progress, "");
             given.body = json!({"text": format!("{work}\n\n{says}"), "report": {"state": "blocked"},
@@ -1369,7 +1373,14 @@ mod tests {
             let id = id.unwrap_or_else(|e| panic!("{e}"));
             let view = one.obs();
             let back = view.originals.iter().find(|o| o.id.0 == id);
-            assert_eq!(back.map(|o| &o.text), Some(&format!("{work}\n\n{says}")));
+            // Done for another project than was asked: both are said.
+            let other = asked == Some("beta");
+            let own =
+                "\n\n[Project beta: UNVERIFIED: whoever did it did not say at which revision.]";
+            let whole = format!("{says}{}", if other { own } else { "" });
+            assert_eq!(back.map(|o| &o.text), Some(&format!("{work}\n\n{whole}")));
+            let of = back.and_then(|o| o.project.clone()).map(|p| p.id);
+            assert_eq!(of.as_deref(), asked.or(Some("alpha")));
             let shown: Vec<_> = view
                 .deliveries
                 .iter()
@@ -1378,8 +1389,9 @@ mod tests {
             assert_eq!(shown.len(), 1);
             let text = &shown[0].text;
             assert!(!text.contains(&work) && text.contains("www…"), "{text}");
-            assert!(text.ends_with(says), "{text}");
-            assert_eq!(text.matches("[Project").count(), 1, "{text}");
+            assert!(text.find(&whole) < text.find("www"), "{asked:?}: {text}");
+            assert!(text.contains(&whole), "{asked:?}: {text}");
+            assert_eq!(text.matches(says).count(), 1, "{text}");
         }
     }
 
