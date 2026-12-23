@@ -281,20 +281,61 @@ fn a_new_worker_has_to_confirm_the_stop_too() {
     }
 }
 
-/// Whoever asked for the resume that was refused is told when it can be.
+/// A person's resume that meets a new worker which was not heard yet waits for
+/// it and is done, once and with nothing said, also where it does not answer;
+/// another Stop withdraws it.
+#[test]
+fn a_resume_waits_for_the_new_worker() {
+    for (says, stops) in [(true, false), (false, false), (true, true)] {
+        let (mut s, sid) = idle(halts());
+        stop(&mut s);
+        halted(&mut s, &sid, None, &[]);
+        s.exit(&sid);
+        s.boot(&sid);
+        let before = told(&s);
+        let t = s.t();
+        s.core.resume_or_tell(t, &c("c1"), human()).unwrap();
+        s.drain();
+        s.say("c1", "Go on");
+        assert!(s.take_prepare(&sid).is_none() && told(&s) == before);
+        if stops {
+            stop(&mut s);
+        }
+        if says {
+            halted(&mut s, &sid, None, &[]);
+        } else {
+            s.advance(config().interrupt_grace_ms + 1);
+            assert!(s.take_prepare(&sid).is_none());
+            s.exit(&sid);
+            s.boot(&sid);
+        }
+        if stops {
+            assert!(s.take_prepare(&sid).is_none() && told(&s).len() > before.len());
+            resume(&mut s).unwrap();
+        }
+        s.serve(&sid, "done");
+    }
+}
+
+/// Whoever asked for a resume that work held up is told when it can be.
 #[test]
 fn a_refused_resume_is_told_when_it_stopped() {
     let (mut s, sid) = idle(halts());
     stop(&mut s);
     halted(&mut s, &sid, None, &[]);
-    s.exit(&sid);
-    s.boot(&sid);
+    halted(&mut s, &sid, Some("a late wake"), &[]);
     let t = s.t();
     s.core.resume_or_tell(t, &c("c1"), human()).unwrap();
     s.drain();
+    assert!(
+        s.obs()
+            .deliveries
+            .iter()
+            .any(|d| d.text.starts_with("Not resumed: a late wake"))
+    );
+    let before = told(&s).len();
     halted(&mut s, &sid, None, &[]);
-    let stopped = told(&s).iter().filter(|t| t.starts_with("Stopped")).count();
-    assert_eq!(stopped, 2);
+    assert!(told(&s).len() == before + 1 && resume(&mut s).is_ok());
 }
 
 #[test]

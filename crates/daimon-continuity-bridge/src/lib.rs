@@ -721,6 +721,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             by: human_author(s.get("human")),
             at,
             said: false,
+            resume: None,
             paused_goal: None,
         }
     });

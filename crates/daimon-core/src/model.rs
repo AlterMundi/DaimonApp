@@ -1757,6 +1757,10 @@ pub struct StopRecord {
     /// is told when it is confirmed again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub said: bool,
+    /// Its human resumed it while a new worker was asked again: done once
+    /// that one confirms, and withdrawn by another Stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Author>,
     /// The goal revision this Stop paused (it was active when the Stop came):
     /// the conversation's Resume resumes that goal too, unless it changed
     /// since. A goal paused apart from the Stop stays paused.
