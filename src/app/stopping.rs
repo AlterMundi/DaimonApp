@@ -147,6 +147,17 @@ fn owner_socket_conversation(args: &str) -> Option<SessionKey> {
     Some(SessionKey { chat_id, thread_id })
 }
 
+/// Its own function, so that the profile is not a local of `command`, whose
+/// poll frame every owner command pays for.
+fn delivery_status(app: &App, human: i64, id: &str) -> Result<Value> {
+    let store = &app.shared.store;
+    let cfg = match &app.shared.config.interaction {
+        Some(base) => Some(store.interaction_profile(base)?),
+        None => None,
+    };
+    store.original_delivery_status(id, human, cfg.as_ref())
+}
+
 pub(super) async fn command(
     app: &App,
     human: i64,
@@ -771,12 +782,7 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("input delivery ") {
         let id = Uuid::parse_str(selected)?.to_string();
         anyhow::ensure!(id == selected, "Expected an exact retained instruction ID");
-        let store = &app.shared.store;
-        let cfg = match &app.shared.config.interaction {
-            Some(base) => Some(store.interaction_profile(base)?),
-            None => None,
-        };
-        return store.original_delivery_status(&id, human, cfg.as_ref());
+        return delivery_status(app, human, &id);
     }
     #[cfg(target_os = "linux")]
     if let Some(selected) = args.strip_prefix("input reconcile-claude-console-goal ") {
