@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, UsageWindow,
-    Waited, bridge,
+    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, Waited,
+    bridge,
 };
 use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -1090,10 +1090,8 @@ impl Sdk {
                 let i = &v["rate_limit_info"];
                 self.limited = i["status"] == "rejected";
                 self.limit_reset = i["resetsAt"].as_u64().map(|s| s * 1000);
-                let window = i["rateLimitType"].as_str().and_then(pool::minutes);
-                let used = i["utilization"].as_f64().map(|u| u * 100.0);
-                let told = UsageWindow::now(window, used, i["resetsAt"].as_u64());
-                out.extend(told.map(|w| Native::Usage(vec![w])));
+                let told = pool::told(i);
+                out.extend((!told.is_empty()).then_some(Native::Usage(told)));
                 if let Some(pool) = self.pool.as_mut()
                     && pool.read(i)
                 {

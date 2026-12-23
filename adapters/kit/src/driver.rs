@@ -432,8 +432,8 @@ pub trait Backend {
 pub struct UsageWindow {
     /// How long it is: 300 (five hours), 10080 (a week).
     pub minutes: u64,
-    /// How much of it is used, in percent.
-    pub used_percent: f64,
+    /// How much of it is used, in percent; None where it did not say.
+    pub used_percent: Option<f64>,
     /// When it starts again, in seconds.
     pub resets_at: u64,
     /// When this was told, in seconds.
@@ -441,19 +441,38 @@ pub struct UsageWindow {
 }
 
 impl UsageWindow {
-    /// A reading told now; None where it does not say how much, of what or
-    /// until when.
+    /// A reading told now; None where it does not say of what or until when.
     #[must_use]
     pub fn now(minutes: Option<u64>, used: Option<f64>, resets_at: Option<u64>) -> Option<Self> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         Some(Self {
             minutes: minutes?,
-            used_percent: used.filter(|u| *u >= 0.0)?,
+            used_percent: used.filter(|u| *u >= 0.0),
             resets_at: resets_at?,
             seen_at: now.map_or(0, |d| d.as_secs()),
         })
     }
 }
+
+/// Takes new readings, each in place of the earlier one of its window, unless
+/// only the earlier one says how much of it is used, up to the same reset.
+fn newer(usage: &mut Vec<UsageWindow>, told: Vec<UsageWindow>) {
+    for w in told {
+        let says_more = |u: &UsageWindow| {
+            u.minutes == w.minutes && u.resets_at == w.resets_at && u.used_percent.is_some()
+        };
+        if w.used_percent.is_none() && usage.iter().any(says_more) {
+            continue;
+        }
+        usage.retain(|u| u.minutes != w.minutes);
+        usage.push(w);
+    }
+    usage.sort_by_key(|u| u.minutes);
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/usage.rs"]
+mod usage_tests;
 
 /// The runtime the backend works with.
 pub struct Kit {
@@ -505,16 +524,12 @@ impl Kit {
         self.report("model.json", &json!({ "model": model, "effort": effort }));
     }
 
-    /// New readings of the account's windows, each in place of its earlier one.
+    /// New readings of the account's windows.
     pub fn used(&mut self, windows: Vec<UsageWindow>) {
         if windows.is_empty() {
             return;
         }
-        for w in windows {
-            self.usage.retain(|u| u.minutes != w.minutes);
-            self.usage.push(w);
-        }
-        self.usage.sort_by_key(|u| u.minutes);
+        newer(&mut self.usage, windows);
         self.report("usage.json", &json!({ "windows": self.usage }));
     }
 
