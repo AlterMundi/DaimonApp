@@ -12,7 +12,7 @@ U3. Alpha answers and the ledger does not take the answer; the Gateway is
    killed and starts again: the answer returns, once.
 U4. A name no topic has: the refusal comes at once, with names it can use.
 U5. Alpha's turn ends with no answer: #Rewrite is told so, with what to do.
-U6. The answer comes after the consultation's deadline: read once.
+U6. The answer comes after the consultation's check date: it returns, once.
 U7. A request behind a message of the human keeps its paired source.
 U8. The ledger refuses only final answers, past the grace of a request that
    ended: nothing says there is none; a restart later it returns, once.
@@ -59,9 +59,12 @@ def ask(x, marker, to='Alpha'):
 
 
 def told(x, marker):
-    """What came back for the consultation, once it returned."""
-    [c] = wait('the consultation returned', lambda: door.returned(x, marker), 90)
-    return [o['text'] for o in x.originals(lambda o: o['id'] == c['state']['original'])][0]
+    """The Gateway's word that came back for the consultation, once it did."""
+    [c] = wait('the consultation returned', lambda: [
+        c for said in ('[Gateway] The request got no answer.', door.REFUSED)
+        for c in door.returned(x, marker, said)], 90)
+    last = ((c.get('commission') or {}).get('returns') or [c['state'].get('original')])[-1]
+    return [o['text'] for o in x.originals(lambda o: o['id'] == last)][0]
 
 
 def stop_gateway(x):
@@ -134,7 +137,7 @@ def restored(x, m, answer):
     x.j.start()
     wait('#Rewrite read the answer', lambda: x.harness_read(answer), 60)
     time.sleep(5)  # more passes of the recovery, and none repeats it
-    return {'read': x.harness_read(answer), 'returned': len(door.returned(x, m)),
+    return {'read': x.harness_read(answer), 'returned': len(door.returned(x, m, answer)),
             'corrects_a_notice': any('corrects the earlier notice' in o['text']
                                      for o in x.originals(lambda o: answer in o['text']))}
 
@@ -167,6 +170,8 @@ def noticed_first(x, row, m, ask_it, answers, answer, taken):
                     json.dumps({'text': '[Gateway] The request got no answer. Its turn was cut.', 'parts': [],
                                 'notice': True}), int(time.time() * 1000)))
     assert 'got no answer' in told(x, m)
+    [now] = [v for v in x.observe()['consultations'] if v['id'] == c['id']]
+    assert now['state']['state'] == 'open' and now['commission']['state'] == 'answered', now
     door.trigger(x.store, 'unanswered', FINALS)
     answers(c)
     answered_in_the_old_store(x, c)
@@ -379,13 +384,13 @@ def lost(x):
 def late(x):
     m = f'unattended-late-{time.time_ns()}'
     c = ask(x, m)
-    door.alpha_answers(x, c['id'], m, f'Alpha answers {m}', meanwhile=lambda: door.expired(x, m))
+    door.alpha_answers(x, c['id'], m, f'Alpha answers {m}', meanwhile=lambda: door.checked(x, c))
     wait('#Rewrite read the late answer', lambda: x.harness_read(f'Alpha answers {m}'), 60)
     time.sleep(2)
     counts = {'requests_in_alpha': x.old_read(m), 'read': x.harness_read(f'Alpha answers {m}'),
               'returned': len(door.returned(x, m))}
-    assert counts == {'requests_in_alpha': 1, 'read': 1, 'returned': 0}, counts
-    report('U6 the answer comes after the deadline: read once, late', counts)
+    assert counts == {'requests_in_alpha': 1, 'read': 1, 'returned': 1}, counts
+    report('U6 the answer comes after the check date: it returns, read once', counts)
 
 
 def portable(x, route):
@@ -404,7 +409,8 @@ def portable(x, route):
     wait('#Rewrite read the answer', lambda: x.harness_read(f'The answer is A{m}'), 60)
     time.sleep(2)
     counts = {'requests_in_alpha': len(given(m)), 'obligations': [s for _, s in door.obligations(x, c['id'])],
-              'returned': len(door.returned(x, m)), 'read': x.harness_read(f'The answer is A{m}'),
+              'returned': len(door.returned(x, m, f'The answer is A{m}')),
+              'read': x.harness_read(f'The answer is A{m}'),
               **authorship(x, given(m)[0])}
     assert counts == {'requests_in_alpha': 1, 'obligations': ['returned'], 'returned': 1, 'read': 1, **NOBODY}, counts
     report(f'P1 {route}: a goal turn asks, one request, its own; one answer', counts)

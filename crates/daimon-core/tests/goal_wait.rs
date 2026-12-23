@@ -73,9 +73,28 @@ fn ask(s: &mut Sim, sid: &SessionId) -> Result<TurnId, ContinuationRefusal> {
     }
 }
 
+/// The goal of [`with_goal`], as it was set, at work and waiting for nothing.
+fn same_goal(s: &Sim) {
+    let goals = s.obs().goals;
+    let [g] = &goals[..] else {
+        panic!("not one goal: {goals:?}");
+    };
+    let is = (g.objective.as_str(), g.revision, g.status);
+    assert_eq!(is, ("ship it", 1, GoalStatus::Active));
+    assert!(g.waiting.is_none(), "{g:?}");
+}
+
 fn background(s: &mut Sim, sid: &SessionId, tasks: &[&str]) {
     let tasks = tasks.iter().map(|t| (*t).to_string()).collect();
-    s.event(sid, AdapterEvent::Background { tasks });
+    s.event(
+        sid,
+        AdapterEvent::Background {
+            tasks,
+            ids: Vec::new(),
+            ended: Vec::new(),
+            told: Vec::new(),
+        },
+    );
 }
 
 fn wait(s: &mut Sim, on: WaitCondition, deadline_ms: Option<u64>) -> ControllerReply {
@@ -180,13 +199,30 @@ fn background_work_parks_the_goal_and_its_end_wakes_it() {
     assert_eq!(waiting(&s), None);
     let turn = ask(&mut s, &sid).expect("the woken turn's request goes on");
     s.complete(&sid, &turn, "merged");
-    // That continuation took the place of the core's fallback.
+    // That continuation took the place of the core's own. The harness did not
+    // say that it told the model of either task: the core does, once each.
+    s.advance(200_000);
+    let mut read = Vec::new();
+    while read.len() < 2 {
+        let (turn, inputs) = s.start(&sid);
+        read.extend(inputs.into_iter().map(|i| i.text));
+        s.complete(&sid, &turn, "read");
+        s.advance(1);
+    }
+    assert_eq!(read.len(), 2, "{read:?}");
+    for task in ["Review the PR (local_agent)", "Run the tests (local_bash)"] {
+        let named = format!("Your worker «{task}»");
+        let told = read.iter().filter(|t| t.contains(&named)).count();
+        assert_eq!(told, 1, "each task's own end, once: {read:?}");
+    }
+    same_goal(&s);
     s.advance(200_000);
     assert!(s.take_prepare(&sid).is_none());
 }
 
 /// If nothing reopens the turn after the background work ended, the core
-/// continues the goal itself once the grace is over.
+/// tells the end itself once the grace is over, and the goal goes on with that
+/// one turn.
 #[test]
 fn the_core_continues_when_no_notification_reopens_the_turn() {
     let (mut s, sid) = with_goal();
@@ -196,13 +232,13 @@ fn the_core_continues_when_no_notification_reopens_the_turn() {
     s.advance(60_000);
     assert!(s.take_prepare(&sid).is_none(), "the harness has its grace");
     s.advance(61_000);
-    let (_, input) = woken(&mut s, &sid).expect("the core continues");
-    assert!(
-        input.text.contains("no background work left"),
-        "{}",
-        input.text
-    );
-    assert!(input.text.contains("Continue working on the goal: ship it"));
+    let (turn, inputs) = s.start(&sid);
+    assert!(inputs[0].text.contains("«build»"), "{inputs:?}");
+    s.complete(&sid, &turn, "it is built");
+    s.advance(200_000);
+    assert!(s.take_prepare(&sid).is_none(), "one turn, not two");
+    same_goal(&s);
+    assert!(ask(&mut s, &sid).is_ok(), "the goal goes on");
 }
 
 /// Any inbound item wakes a waiting goal: its own turn comes first.
@@ -608,9 +644,9 @@ fn a_waiting_goal_stays_waiting_after_a_restart() {
 }
 
 /// Background work ends with the worker that ran it: after a restart nothing
-/// would report its end, so the wait becomes a timed re-check.
+/// would report its end, so the core tells it, and the goal goes on.
 #[test]
-fn a_background_wait_becomes_a_timed_recheck_after_a_restart() {
+fn a_background_wait_ends_with_the_worker_that_ran_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("core.db");
     let (mut s, sid) = with_goal_in(Store::open(&path).unwrap(), caps());
@@ -619,11 +655,14 @@ fn a_background_wait_becomes_a_timed_recheck_after_a_restart() {
     let mut s = restart(s, &path, &sid);
     assert!(waiting(&s).unwrap().contains("background"));
     s.advance(1_000);
-    let w = s.obs().goals[0].waiting.clone().expect("still waiting");
-    assert!(matches!(w.on, WakeOn::Time { .. }), "{w:?}");
-    assert!(w.reason.contains("ended with the worker"), "{}", w.reason);
-    s.advance(BACKOFF);
-    assert!(woken(&mut s, &sid).is_some(), "checked again");
+    assert_eq!(waiting(&s), None);
+    let (_, input) = woken(&mut s, &sid).expect("told at once");
+    assert!(
+        input.text.contains("«agent»") && input.text.contains("is gone"),
+        "{}",
+        input.text
+    );
+    same_goal(&s);
 }
 
 // ---- review round 3 (#1798): the wake is durable and bound to its revision ----

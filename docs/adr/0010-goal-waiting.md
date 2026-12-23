@@ -90,7 +90,14 @@ model wakes the model only when the awaited condition holds.
    progress in words), so by itself it never slows a goal: text-only steps
    that say something new go on as before, up to the brake's idle bound. At the brake's idle
    bound the brake decides, as before. `wait_backoff_ms: 0` turns it off.
-8. **Observable.** The observation view shows each conversation's
+8. **One wait** (2026-12-22, [ADR 0011](0011-commissions.md)). A wait may
+   have several conditions, any or all of them, each remembered when it held;
+   and a conversation without an active goal waits by the same record, kept
+   on a commission of its own. There is one checker and one clock for both.
+   Point 6's "at most one condition" and "needs an active goal" are replaced
+   by this. Codex now reports its subagents (contract 1.14), which reopen no
+   thread by themselves: they park no goal, and the core tells their end.
+9. **Observable.** The observation view shows each conversation's
    `goal_waiting` line (`goal waiting: <reason>, wakes on <condition> ... or
    any message`), and `GoalView.waiting` carries it to the harness and to
    `goal_get`.

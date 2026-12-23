@@ -4,6 +4,8 @@
 //! These are plain data. The rules that change them live in
 //! [`crate::engine`]; this module only says what each object is.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -479,6 +481,11 @@ pub struct Original {
     /// The surface's envelope, from ingress (crosscheck 7f).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope: Option<SurfaceEnvelope>,
+    /// A request of a conversation of another entry: where its commission
+    /// stands here, once a turn served it. The consultation is the asking
+    /// entry's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commission: Option<Commission>,
 }
 
 /// The wake class of an original (#1823, heartbeat design §9.3, §10.1).
@@ -1202,6 +1209,185 @@ pub struct Consultation {
     /// return says so after the authored `answer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_early: Option<EarlyStop>,
+    /// Where it stands as a commission. Absent: asked, with no word yet (or
+    /// one an earlier release closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commission: Option<Commission>,
+}
+
+impl Consultation {
+    /// The last result its owner was given, closed or not.
+    pub fn last_return(&self) -> Option<&OriginalId> {
+        match &self.state {
+            ConsultationState::Returned { original } | ConsultationState::Expired { original } => {
+                Some(original)
+            }
+            ConsultationState::Open => self.commission.as_ref()?.returns.last(),
+        }
+    }
+
+    /// Where it stands.
+    pub fn stand(&self) -> CommissionState {
+        match (&self.commission, &self.state) {
+            (Some(m), _) => m.state,
+            (None, ConsultationState::Returned { .. }) => CommissionState::Done,
+            (None, _) => CommissionState::Asked,
+        }
+    }
+
+    /// The external work or the condition it waits for, when nobody was
+    /// asked: a commission of the conversation to a worker of its own.
+    pub fn wait(&self) -> Option<&Wait> {
+        self.commission.as_ref()?.wait.as_ref()
+    }
+}
+
+/// Work handed over and not forgotten: what a consultation records beyond its
+/// question and answer. The consultation is the record of whoever asked; a
+/// request of another entry, whose consultation lives there, keeps the
+/// executor's side on its original ([`Original::commission`]).
+///
+/// Only `done` and `declined` close it. An answer without a report is given
+/// to whoever asked and leaves it open.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Commission {
+    /// Where it stands.
+    pub state: CommissionState,
+    /// The name of a worker of the conversation's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// What marks the end of external work (a file, a unit, a task of the
+    /// harness), or what the conversation waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<Wait>,
+    /// The harness's id of its task, when this is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// The commission the worker was registered for: its end is told with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serves: Option<String>,
+    /// What was reported, oldest first; never dropped, since each one is an
+    /// event for whoever asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<Report>,
+    /// The results given to whoever asked, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returns: Vec<OriginalId>,
+    /// What they said, on the copy whoever served it takes along in a
+    /// handover: the originals belong to whoever asked, who may be elsewhere.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub texts: BTreeMap<OriginalId, String>,
+    /// The checks made since it was asked. Never set back: the limit holds
+    /// over its whole life.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub checks: u32,
+    /// When the last of them came due, for whoever asked: a reminder sent from
+    /// outside the core belongs to that date and to no later moment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<Timestamp>,
+    /// The next check, on an original (a consultation's is its `deadline`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_at: Option<Timestamp>,
+    /// A task of the harness ended: how, and when its owner is told unless
+    /// the harness does it first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<TaskEnd>,
+}
+
+/// Where a commission stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum CommissionState {
+    /// Asked (or started); no word yet.
+    #[default]
+    Asked,
+    /// An answer came without a report: given, not closed.
+    Answered,
+    /// Reported to go on.
+    Progress,
+    /// It needs something or someone, or its checks ran out.
+    Blocked,
+    /// Finished. Closes it.
+    Done,
+    /// It will not be done. Closes it.
+    Declined,
+}
+
+impl CommissionState {
+    /// Only these close a commission.
+    pub fn closes(self) -> bool {
+        matches!(self, Self::Done | Self::Declined)
+    }
+
+    /// Its stored name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Asked => "asked",
+            Self::Answered => "answered",
+            Self::Progress => "progress",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+            Self::Declined => "declined",
+        }
+    }
+}
+
+/// What the `report` tool says of a commission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportState {
+    /// It goes on.
+    Progress,
+    /// Finished and checked.
+    Done,
+    /// It needs something or someone.
+    Blocked,
+    /// It will not be done.
+    Declined,
+}
+
+impl From<ReportState> for CommissionState {
+    fn from(state: ReportState) -> Self {
+        match state {
+            ReportState::Progress => Self::Progress,
+            ReportState::Done => Self::Done,
+            ReportState::Blocked => Self::Blocked,
+            ReportState::Declined => Self::Declined,
+        }
+    }
+}
+
+/// One report on a commission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Report {
+    /// What it says.
+    pub state: ReportState,
+    /// In words.
+    pub text: String,
+    /// When.
+    pub at: Timestamp,
+    /// The turn that serves the commission, when it was made there: it goes
+    /// with that turn's answer, as one result. Absent: it went by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+}
+
+impl Report {
+    /// As whoever asked reads it.
+    pub fn line(&self) -> String {
+        let state = CommissionState::from(self.state).as_str();
+        let sep = if self.text.is_empty() { "" } else { " " };
+        format!("[report: {state}]{sep}{}", self.text)
+    }
+}
+
+/// How a task of the harness ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskEnd {
+    /// The evidence.
+    pub evidence: String,
+    /// When its owner is told, unless the harness did.
+    pub due: Timestamp,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1305,13 +1491,29 @@ pub struct GoalWake {
     pub eligible: bool,
 }
 
-/// Why and until when a goal waits ([`Goal::waiting`]).
+/// A wait: why, on what and until when. The one record of every wait, a
+/// goal's ([`Goal::waiting`]) and one of the conversation itself, which needs
+/// no goal ([`Commission::wait`]), read by the one checker of `engine::wait`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct GoalWait {
+pub struct Wait {
     /// Why, as shown to the human.
     pub reason: String,
-    /// What wakes it, besides any inbound item.
+    /// What wakes it, besides any inbound item (a goal's).
     pub on: WakeOn,
+    /// The other conditions, when it waits on several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<WakeOn>,
+    /// With several conditions: all of them, not the first one that holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+    /// The conditions that held already, by their place, with the evidence:
+    /// one that held once is not asked again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub met: Vec<(usize, String)>,
+    /// A file that was there before the wait began counts too: it marks the
+    /// end of a worker, which may come before its registration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub existing: bool,
     /// It wakes then anyway, whatever the condition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<Timestamp>,
@@ -1323,6 +1525,9 @@ pub struct GoalWait {
     /// Since when.
     pub since: Timestamp,
 }
+
+/// A goal's wait, as it was named first.
+pub type GoalWait = Wait;
 
 /// Who parked a goal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1393,7 +1598,18 @@ impl WakeOn {
     }
 }
 
-impl GoalWait {
+impl Wait {
+    /// Its conditions, each with its place.
+    pub fn conditions(&self) -> impl Iterator<Item = (usize, &WakeOn)> {
+        std::iter::once(&self.on).chain(&self.also).enumerate()
+    }
+
+    /// Its conditions, as shown to the human.
+    pub fn awaited(&self) -> String {
+        let each: Vec<String> = self.conditions().map(|(_, on)| on.describe()).collect();
+        each.join(if self.all { " and " } else { " or " })
+    }
+
     /// The line shown to the human: `goal waiting: <reason>, wakes on
     /// <condition>`.
     pub fn describe(&self) -> String {
@@ -1404,13 +1620,13 @@ impl GoalWait {
         format!(
             "goal waiting: {}, wakes on {}{deadline} or any message",
             self.reason,
-            self.on.describe()
+            self.awaited()
         )
     }
 }
 
 /// A time to the second, UTC (`2026-12-20T10:00:00Z`).
-fn short_time(t: Timestamp) -> String {
+pub(crate) fn short_time(t: Timestamp) -> String {
     let full = t.rfc3339();
     full.get(..19).map_or(full.clone(), |s| format!("{s}Z"))
 }

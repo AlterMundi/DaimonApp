@@ -569,6 +569,37 @@ impl FlagStore {
         Ok(ids)
     }
 
+    /// The requester closed a consultation by its own word: what it asked for
+    /// it under this key is open no more. An obligation is `returned` and a
+    /// request nobody took is withdrawn. The caller knows the request the key
+    /// holds is its own. Returns how many changed.
+    pub fn close_asked(
+        &mut self,
+        requester: &ConversationKey,
+        key: &str,
+        now: u64,
+    ) -> Result<usize, FlagError> {
+        let tx = self.tx()?;
+        let who = requester.as_str();
+        let ids: Vec<String> = tx
+            .prepare(
+                "UPDATE obligations SET state = 'returned' WHERE requester = ?1 AND state = 'open'
+                 AND json_extract(author, '$.consultation') = ?2 RETURNING id",
+            )?
+            .query_map(params![who, key], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for id in &ids {
+            log_step(&tx, id, None, "closed", now)?;
+        }
+        let pending = tx.execute(
+            "UPDATE requests SET state = 'withdrawn' WHERE requester = ?1 AND state = 'pending'
+             AND consultation = ?2",
+            params![who, key],
+        )?;
+        tx.commit()?;
+        Ok(ids.len() + pending)
+    }
+
     /// Obligations in one state (`open`, `returned`, `withdrawn`).
     pub fn obligations_in(&self, state: &str) -> Result<Vec<Obligation>, FlagError> {
         self.obligations_where("state = ?1", state)
