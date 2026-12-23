@@ -112,7 +112,15 @@ impl Core {
                 let mut s = session;
                 s.native_session = Some(native_session);
                 s.identity = Some(format!("{kind}:{reported}"));
-                if s.state == SessionState::Opening {
+                // A worker that said why it did not open may wait for that to
+                // end, and open then.
+                if matches!(
+                    s.state,
+                    SessionState::Opening
+                        | SessionState::Fenced {
+                            reason: FenceReason::OpenFailed { .. }
+                        }
+                ) {
                     s.state = SessionState::Open;
                 }
                 let relocating = s.relocating_to.clone();

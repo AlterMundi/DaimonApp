@@ -491,6 +491,54 @@ def j14(route):
         e.close()
 
 
+# ---- J14: a session that may have another writer waits, with a way out ------
+def j14_leftover(route):
+    """#1893: the record of a dead worker names a process that still runs (a
+    `sleep`), and nothing proves it is of this state directory. It is left alone, no session opens beside it,
+    the human is told once, and the message goes once it is ended by name."""
+    e, other = Production(route), subprocess.Popen(['sleep', '300'])
+    try:
+        first = e.say('First')
+        e.wait('the first answer', lambda: e.outcome(first) == 'settled')
+        [path] = (e.root / 'entry' / 'adapter').glob('adapter-*.owner')
+        record = json.loads(path.read_text())
+        start = pathlib.Path(f'/proc/{other.pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
+        native = {**record['natives'][0], 'pid': other.pid, 'start': int(start)}
+        path.write_text(json.dumps({**record, 'natives': [native], 'place': {'path': '/elsewhere', 'device': 1, 'inode': 1}}))
+        e.kill_worker()
+
+        def notices():
+            return [m['text'] for m in list(e.bot.sent) if 'does not open' in m['text']]
+
+        def health():
+            with urllib.request.urlopen(e.status + '/v1/health', timeout=10) as r:
+                return [p for p in json.loads(r.read())['processes'] if 'left' in p]
+
+        def end(start):
+            entry = [str(pathlib.Path(TARGET) / 'daimon-entry'), 'end-leftover', str(e.root / 'entry.json')]
+            return subprocess.run([*entry, '--session', record['session'], '--pid', str(native['pid']), '--start', str(start)],
+                                  capture_output=True, text=True, timeout=30)
+        time.sleep(4)
+        waits = e.say('Waits')
+        e.wait('the notice', notices)
+        assert f'process {native["pid"]} (start {native["start"]})' in notices()[0], notices()
+        [shown] = health()
+        assert (shown['pid'], shown['start'], shown['session']) == (native['pid'], native['start'], record['session']), shown
+        wrong = end(native['start'] + 1)
+        assert wrong.returncode == 1 and other.poll() is None, wrong
+        assert e.outcome(waits) != 'settled' and received(e, 'Waits') == 0, e.outcome(waits)
+        done = end(native['start'])
+        assert done.returncode == 0 and json.loads(done.stdout)['ended']['pid'] == native['pid'], done
+        # Long before the core's next try.
+        e.wait('it served', lambda: e.outcome(waits) == 'settled', timeout=20)
+        assert received(e, 'Waits') == 1 and len(notices()) == 1 and not health(), (notices(), health())
+        assert other.wait(1) == -signal.SIGKILL, other.poll()
+    finally:
+        other.kill()
+        other.wait()
+        e.close()
+
+
 # ---- J15: the adapter reaches its services from what the contract gives -----
 def j15(route):
     e = entry(route)
@@ -873,6 +921,7 @@ def main():
                   (f'J9 {r}', lambda r=r: j9(r)), (f'J10 {r}', lambda r=r: j10(r)),
                   (f'J11 {r}', lambda r=r: j11(r)), (f'J12 {r}', lambda r=r: j12(r)),
                   (f'J13 {r}', lambda r=r: j13(r)), (f'J14 {r}', lambda r=r: j14(r)),
+                  (f'J14 {r}: a session that may have another writer waits, with a way out', lambda r=r: j14_leftover(r)),
                   (f'J15 {r}', lambda r=r: j15(r)), (f'J16 {r}', lambda r=r: j16(r)),
                   (f'J18 {r}', lambda r=r: j18(r))]
     only = os.environ.get('CORE_JOURNEY_CASE')

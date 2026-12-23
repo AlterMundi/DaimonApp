@@ -1170,6 +1170,61 @@ def k11():
             shutil.rmtree(root, ignore_errors=True)
 
 
+def k11_list():
+    """An owner's list where the report would be is neither removed nor
+    written over (#1893)."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k11-list-'))
+    try:
+        cmd = entry_config(root, [])
+        config = json.loads(pathlib.Path(cmd[1]).read_text())
+        mine = root / 'entry' / 'adapter' / 'mcp-servers.json'
+        mine.parent.mkdir(parents=True)
+        pathlib.Path(config['adapter']['mcp_servers']).rename(mine)
+        config['adapter']['mcp_servers'] = str(mine)
+        pathlib.Path(cmd[1]).write_text(json.dumps(config))
+        said = mine.read_bytes()
+        health = entry_health(root, cmd, 'skills')
+        assert mine.exists() and mine.read_bytes() == said, 'the owner lost the list'
+        assert health['ok'] and health['mcp_servers'] == 'not reported by the adapter', health
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k11_again():
+    """A harness that cannot start again does not leave the reports of the one
+    before as if it ran."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k11-again-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    reports = [state / 'mcp-servers.json', state / 'skills.json']
+    w = Worker('codex', str(state), 'codex', ['--mcp-servers', owner_list(root, [])])
+    try:
+        w.send(open_req(str(ws)))
+        native = w.wait('opened', 30)['native_session']
+        runs(w, 't1')
+        assert all(r.exists() for r in reports)
+        native_killed(state)
+        (state / 'writer-held').write_text('99')
+        # A turn may still go to the process that was killed, before its end is seen.
+        for tid in ('t2', 't3', 't4'):
+            for r in turn(tid, 'Again'):
+                w.send(r)
+            out = w.wait('outcome', 30)
+            if out and out['result']['result'] == 'refused_before_work':
+                break
+        assert out and out['result']['result'] == 'refused_before_work', out
+        assert not [r.name for r in reports if r.exists()], 'reports of a harness that is gone'
+        (state / 'writer-held').write_text('0')
+        w.close()
+        w = Worker('codex', str(state), 'codex', ['--mcp-servers', owner_list(root, [])])
+        w.send(open_req(str(ws), native))
+        assert w.wait('opened', 30), 'did not open again'
+        assert all(r.exists() for r in reports)
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def runs(w, tid, text='Hello'):
     for r in turn(tid, text):
         w.send(r)
@@ -1744,6 +1799,119 @@ def k22():
         assert not ends(state)
     for route in ('acp-antigravity', 'claude-agent-sdk'):
         left_turn(route, 'Work [fixture:slow=8000,soak=unknown]', unknown)
+
+
+def said_of(state):
+    """The record of the one session of a state directory."""
+    [path] = pathlib.Path(state).glob('adapter-*.owner')
+    return path, json.loads(path.read_text())
+
+
+def k22_copy():
+    """#1893: on a copy of a state directory, wherever it is and however it was
+    made, a worker neither ends what the record of the original names nor
+    opens the session beside it: it says so, and opens once that is gone."""
+    def body(a, following, state, where, linked):
+        tree, state = below(a.p.pid), pathlib.Path(state)
+        copy, original = state.with_name('copy'), state
+        if where == 'in its place':
+            original, copy = state.with_name('moved'), state
+            state.rename(original)
+        shutil.copytree(original, copy, ignore=lambda d, names: [n for n in names if n.endswith('.sock')],
+                        copy_function=os.link if linked else shutil.copy2)
+        native = json.loads(next(copy.glob('adapter-*.json')).read_text())['native']
+        a.p.send_signal(signal.SIGSTOP)
+        b = Worker('claude-agent-sdk', str(copy), 'h')
+        try:
+            b.send({**open_req(str(state.with_name('ws')), native), 'recovering': ['t1']})
+            b.send({'op': 'interrupt', 'turn': 't1'})
+            seen = []
+            why = b.wait('open_failed', 10, seen)
+            assert why and f'process {a.p.pid} (start {started_at(a.p.pid)})' in why['reason'], (why, a.p.pid)
+            assert len(why['reason']) <= 200, 'the notice would cut it'
+            assert b.wait('opened', 8, seen) is None, 'opened beside the original'
+            assert [m.get('event') for m in seen].count('open_failed') == 1, seen
+            assert a.p.poll() is None and left(tree) == [pid for pid, _ in tree], 'the original was touched'
+            a.p.kill()
+            a.p.wait()
+            for pid in left(tree):
+                os.kill(int(pid), signal.SIGKILL)
+            assert b.wait('opened', 10), 'did not open once the original was gone'
+        finally:
+            b.close()
+    for where in ('elsewhere', 'in its place'):
+        for linked in (False, True):
+            left_turn('claude-agent-sdk', 'Work [fixture:slow=60000,soak=copied]',
+                      lambda *given, w=where, l=linked: body(*given, w, l))
+
+
+def k22_earlier():
+    """#1893: the record of an earlier release does not say where it was
+    written. The harness shows it, by its log in this directory: it is ended.
+    One that shows nothing goes on alone, and the session opens after it."""
+    def body(a, following, state, shows):
+        tree = below(a.p.pid)
+        path, record = said_of(state)
+        del record['place']
+        if not shows:
+            other = subprocess.Popen(['sleep', '6'])
+            record['natives'] = [{**record['natives'][0], 'pid': other.pid, 'start': int(started_at(other.pid))}]
+        a.p.kill()
+        a.p.wait()
+        path.write_text(json.dumps(record))
+        started = time.time()
+        b = following(['t1'])
+        if shows:
+            assert b.wait('opened', 10), 'did not open'
+            assert not left(tree), f'opened beside the harness of an earlier release: {left(tree)}'
+            time.sleep(5)
+            assert not ends(state), 'the turn of a dead worker went on'
+            return
+        seen = []
+        assert b.wait('opened', 15, seen), 'did not open by itself'
+        assert time.time() - started > 5 and other.wait(1) == 0, f'opened beside it, or ended it: {other.poll()}'
+        assert [m.get('event') for m in seen].count('open_failed') == 1, seen
+    for shows in (True, False):
+        left_turn('claude-agent-sdk', 'Work [fixture:slow=5000,soak=earlier,deaf]', lambda *given, s=shows: body(*given, s))
+
+
+def reused(state):
+    """The next harness that starts will have the number of another process by
+    the time it is written down. That process, and the arguments for it."""
+    file = pathlib.Path(state).with_name('reused-pid')
+    other = subprocess.Popen(['sleep', '300'])
+    file.write_text(str(other.pid))
+    return other, file, ['--test-faults', '--option', f'reused-pid={file}']
+
+
+def k22_reused():
+    """A harness is known from its start: who has its number by the time it is
+    written down never enters the record, and is not ended for it."""
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-antigravity', 'acp-muse'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k22-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        other, file, extra = reused(state)
+        w = Worker(route, state, 'h', extra)
+        try:
+            w.send(open_req(str(ws)))
+            native = w.wait('opened', 30)['native_session']
+            runs(w, 't1', 'One')
+            assert not file.exists(), f'{route}: no harness started'
+            _, record = said_of(state)
+            assert record['worker']['pid'] == w.p.pid, record
+            assert other.pid not in [p['pid'] for p in record['natives']], f'{route}: somebody else is recorded'
+            w.p.kill()
+            w.p.wait()
+            w = Worker(route, state, 'h')
+            w.send(open_req(str(ws), native))
+            assert w.wait('opened', 30), f'{route}: did not open again'
+            assert other.poll() is None, f'{route}: ended somebody else'
+        finally:
+            w.close()
+            other.kill()
+            other.wait()
+            shutil.rmtree(root, ignore_errors=True)
 
 
 def k23():
@@ -4295,6 +4463,8 @@ def main():
                      ('K9 every other profile refuses a list', k9_refused),
                      ('K10 a malformed MCP server list refuses the start', k10),
                      ('K11 the entry\'s health names the MCP servers left out', k11),
+                     ('K11 an owner\'s list at the place of a report is left alone', k11_list),
+                     ('K11 a harness that cannot start again takes its reports back', k11_again),
                      ('K12 with an owner\'s list Codex starts no MCP server of its own', k12),
                      ('K12c the same server in Codex\'s configuration and the owner\'s list runs once', k12c),
                      ('K12b what Codex leaves out of the owner\'s list is not told to the body', k12b),
@@ -4307,6 +4477,9 @@ def main():
                      ('K20 a thread its last app-server still holds is waited for', k20),
                      ('K21 a frozen owner is ended before its session opens again, a live one never', k21),
                      ('K22 nothing a dead worker or core left works beside the next worker', k22),
+                     ('K22 a copy of a state directory waits for the processes of the original', k22_copy),
+                     ('K22 the record of an earlier release: a proven harness is ended, another is waited for', k22_earlier),
+                     ('K22 a harness whose number is somebody else\'s by the time it is recorded', k22_reused),
                      ('K23 a Codex approval request is declined', k23),
                      ('K98 only a Codex session\'s own thread speaks, never its subagent\'s', k98),
                      ('K24 a turn whose core died is refused no tool and asked for no words', k24),

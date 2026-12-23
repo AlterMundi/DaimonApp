@@ -11,7 +11,7 @@
 
 use std::fs::{File, TryLockError};
 
-use daimon_core::lease::Lease;
+use daimon_core::lease::{Lease, Place};
 use daimon_core::process::ProcessId;
 
 use super::{
@@ -27,7 +27,8 @@ const STOP_WAIT: Duration = Duration::from_secs(4);
 const ASK: Duration = Duration::from_millis(500);
 /// An owner that answers nothing for this long after a stop is ended.
 const UNANSWERED: Duration = Duration::from_secs(2);
-/// What an owner that answers has beyond its own wait, to leave in order.
+/// What an owner that answers has beyond its own wait, to leave in order; and
+/// how long whoever stands in the way of a session has before that is said.
 const LEAVE: Duration = Duration::from_secs(3);
 /// A turn that shows nothing for this long, with no core asking for it, is
 /// stopped: no deadline but this one applies to it (the core's default).
@@ -53,6 +54,19 @@ impl Lock {
     }
 }
 
+/// Why a session does not open beside a process, short enough for a notice.
+fn in_the_way(p: &ProcessId, proven: bool) -> String {
+    let why = if proven {
+        "has not ended"
+    } else {
+        "is not proven to be mine to end"
+    };
+    format!(
+        "process {} (start {}) may still write it and {why}; it opens when that ends, or once `daimon-entry end-leftover` ends it",
+        p.pid, p.start
+    )
+}
+
 impl<B: Backend> Driver<B> {
     /// Takes the lock of a native session, after its owner left it. False
     /// when the core left first.
@@ -75,19 +89,44 @@ impl<B: Backend> Driver<B> {
         let mut answered: Option<Instant> = None;
         let mut unsaved = false;
         let mut kept = VecDeque::new();
+        // Of the state directory, before it can be moved or replaced.
+        let place = Place::of(&state)?;
+        let started = Instant::now();
+        let mut said = false;
         let taken = loop {
+            // Who may still write this session, and is not followed or ended.
+            let blocked;
             match file.try_lock() {
                 // The owner is gone; a harness it left running is not a
-                // writer anyone can follow.
+                // writer anyone can follow. It ends, or it is waited for.
                 Ok(()) => {
                     let left = Lease::read(&path)?.unwrap_or_default();
-                    if left.natives.iter().all(|p| p.terminate(END)) {
+                    let runs = left.settle(&state).into_iter().next();
+                    blocked = runs.map(|p| in_the_way(p, left.proves(&state, p)));
+                    if blocked.is_none() {
                         break true;
                     }
+                    // The lock file may be linked from the directory this one
+                    // was copied from, whose next worker needs it.
+                    file.unlock()?;
                 }
                 Err(TryLockError::WouldBlock) => {
-                    // One that cannot be asked is waited for.
-                    let owner = Lease::read(&path).ok().flatten().unwrap_or_default();
+                    // One that cannot be asked is waited for, and so is one
+                    // that is not proven to be of this directory with this
+                    // very lock: it is not asked, stopped or ended.
+                    let lock = path.with_extension("lock");
+                    let mut owner = Lease::default();
+                    blocked = match Lease::read(&path).map(Option::unwrap_or_default) {
+                        Ok(named) if named.holds(&state, &lock) => {
+                            owner = named;
+                            None
+                        }
+                        Ok(other) => Some(other.running().next().map_or_else(
+                            || "a process its record does not name has its lock".into(),
+                            |p| in_the_way(p, other.proves(&state, p)),
+                        )),
+                        Err(e) => Some(e.to_string()),
+                    };
                     let left = Journal::load(&Journal::path(&state, native)).ok().flatten();
                     let left = left.and_then(|j| j.busy);
                     if awaited.is_none() && (left.is_some() || unsaved) {
@@ -116,6 +155,11 @@ impl<B: Backend> Driver<B> {
                 }
                 Err(TryLockError::Error(e)) => return Err(e),
             }
+            // Said once; the session opens here as soon as nobody is in the way.
+            if let Some(why) = blocked.filter(|_| !said && started.elapsed() > LEAVE) {
+                said = true;
+                self.open_failed(why);
+            }
             if let Some(turn) = awaited {
                 self.alive(Some(turn));
             }
@@ -141,9 +185,10 @@ impl<B: Backend> Driver<B> {
                 _file: file,
                 path,
                 record: Lease {
-                    worker: ProcessId::of(std::process::id())?,
+                    worker: ProcessId::own()?,
                     session: Some(req.session.clone()),
                     conversation: Some(req.conversation.clone()),
+                    place: Some(place),
                     ..Lease::default()
                 },
                 stale: true,
@@ -166,15 +211,13 @@ impl<B: Backend> Driver<B> {
     /// Writes down the harness processes started since the last time; done
     /// with the journal, so before anything is sent to them.
     pub(super) fn record_natives(&mut self) -> std::io::Result<()> {
+        self.kit.started.retain(ProcessId::runs);
         let new = !self.kit.started.is_empty();
         let Some(lock) = self.lock.as_mut().filter(|l| new || l.stale) else {
             return Ok(());
         };
-        let started = self.kit.started.iter().map(|pid| ProcessId::of(*pid));
-        let started = started.collect::<std::io::Result<Vec<_>>>()?;
-        self.kit.started.clear();
         lock.record.natives.retain(ProcessId::runs);
-        lock.record.natives.extend(started.into_iter().flatten());
+        lock.record.natives.append(&mut self.kit.started);
         lock.write()
     }
 
