@@ -522,7 +522,6 @@ const BOT_STATE: &[(&str, Writer)] = &[
     ("stalled_queue_seen", Writer::Instruction),
     ("original_delivery", Writer::Instruction),
     ("delivery_failure_notice", Writer::Instruction),
-    ("quota_continuation_told", Writer::Instruction),
     ("goal_intent", Writer::ChatThread),
     ("session_title_owner", Writer::ChatThread),
     ("topic_catalog", Writer::ChatThread),

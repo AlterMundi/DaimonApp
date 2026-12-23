@@ -102,13 +102,6 @@ pub(super) async fn run(app: App) {
         {
             tracing::warn!("Antigravity quota continuation remains pending; no original replayed");
         }
-        // After this pass's probes and claims, never between the two.
-        if let Some(cfg) = app.shared.config.interaction.as_ref()
-            && let Err(error) =
-                super::routing::notice_ended_quota_continuations(&app.shared, cfg.human_id)
-        {
-            tracing::warn!(%error, "Ended quota continuations not told yet; the next pass retries");
-        }
         if codex_enabled && tick(&app, settings.batch_size).await.is_err() {
             tracing::warn!(
                 "Shared goal recovery observation remains pending; no uncertain work replayed"

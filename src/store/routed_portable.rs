@@ -243,21 +243,20 @@ const QUOTA_ARMED: &str = "t.session_id=i.session_id AND t.status='failed'
 const QUOTA_PROBES_LEFT: &str = "coalesce(json_extract(i.doc,'$.quota_recovery.probes'),0)
     <(CASE t.execution_harness WHEN 'claude' THEN 4 ELSE 24 END)";
 
-/// What the automatic continuation of a quota refusal will do.
+/// The last probe can still claim the continuation: its answer is accepted for
+/// 30 s, so until then the last one of all leaves it pending.
+const QUOTA_PROBE_OPEN: &str = "coalesce(json_extract(i.doc,'$.quota_recovery.last_probe'),0)
+    >=CAST(strftime('%s','now') AS INTEGER)-30";
+
+/// What the automatic continuation of a quota refusal does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QuotaContinuation {
-    /// This input was never bound for one.
+    /// Nothing continues this input.
     None,
-    /// It starts by itself once there is quota again.
-    Armed,
-    /// It was claimed and is on its way or running.
-    Running,
+    /// It starts by itself once there is quota again, or is on its way.
+    Pending,
     /// Its turn was accepted.
     Done,
-    /// It will not happen, or it ended without being accepted.
-    Ended,
-    /// A later message of the human took its place.
-    Superseded,
 }
 
 /// Whether the continuation of `prior` can still be claimed: armed, selected
@@ -306,42 +305,34 @@ pub(super) fn quota_continuation_on(
     let Some(prior) = super::interaction::instruction_on(conn, id, human)? else {
         return Ok(QuotaContinuation::None);
     };
-    let (bound, claim): (bool, Option<String>) = conn.query_row(
-        "SELECT coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
-                         json_extract(i.doc,'$.quota_recovery.arm.profile')) IS NOT NULL,
-                (SELECT next.phase FROM interaction_instructions next
+    let claim: Option<String> = conn.query_row(
+        "SELECT (SELECT next.phase FROM interaction_instructions next
                  WHERE next.id=json_extract(i.doc,'$.quota_recovery.claim'))
          FROM interaction_instructions i WHERE i.id=?1",
         [id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| row.get(0),
     )?;
-    if !bound {
-        return Ok(QuotaContinuation::None);
-    }
     match claim.as_deref() {
-        Some("queued" | "submitting" | "steering") => return Ok(QuotaContinuation::Running),
+        Some("queued" | "submitting" | "steering") => return Ok(QuotaContinuation::Pending),
         Some("accepted") => return Ok(QuotaContinuation::Done),
         _ => {}
     }
-    if quota_continuation_armed_on(conn, cfg, &prior, writer)?
+    let pending = quota_continuation_armed_on(conn, cfg, &prior, writer)?
         && conn.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM interaction_instructions i
                  JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
                  WHERE i.id=?1 AND (json_extract(i.doc,'$.subscription_limit.resets_at')>?2
                    OR (json_extract(i.doc,'$.subscription_limit.resets_at')>=?2-86400
-                       AND {QUOTA_PROBES_LEFT})))"
+                       AND ({QUOTA_PROBES_LEFT} OR {QUOTA_PROBE_OPEN}))))"
             ),
             params![id, Utc::now().timestamp()],
-            |row| row.get(0),
-        )?
-    {
-        return Ok(QuotaContinuation::Armed);
-    }
-    Ok(if newer_quota_original_on(conn, id)? {
-        QuotaContinuation::Superseded
+            |row| row.get::<_, bool>(0),
+        )?;
+    Ok(if pending {
+        QuotaContinuation::Pending
     } else {
-        QuotaContinuation::Ended
+        QuotaContinuation::None
     })
 }
 
@@ -768,20 +759,20 @@ impl Store {
             return Ok(None);
         }
         let eligible = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM interaction_instructions i JOIN turns t ON t.id=?2
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM interaction_instructions i JOIN turns t ON t.id=?2
              JOIN sessions s ON s.id=i.session_id
              WHERE i.id=?1 AND t.native_thread_id=?3 AND s.busy=0
-               AND (?7 OR (coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
-                   json_extract(i.doc,'$.quota_recovery.arm.profile'))=?4
-                   AND json_extract(i.doc,'$.quota_recovery.last_probe')>=?6-30))
-               AND json_extract(i.doc,'$.subscription_limit.resets_at')=?5)",
+               AND (?6 OR (coalesce(json_extract(i.doc,'$.quota_recovery.profile'),
+                   json_extract(i.doc,'$.quota_recovery.arm.profile'))=?4 AND {QUOTA_PROBE_OPEN}))
+               AND json_extract(i.doc,'$.subscription_limit.resets_at')=?5)"
+            ),
             params![
                 id,
                 prior.local_turn,
                 native,
                 profile,
                 reset,
-                Utc::now().timestamp(),
                 authorization.is_some()
             ],
             |r| r.get::<_, bool>(0),
@@ -987,21 +978,14 @@ impl Store {
         }
         let now = Utc::now().timestamp();
         let eligible = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM interaction_instructions i JOIN turns t ON t.id=?2
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM interaction_instructions i JOIN turns t ON t.id=?2
              JOIN sessions s ON s.id=i.session_id
-             WHERE i.id=?1 AND t.execution_harness=?7 AND t.native_thread_id=?3 AND s.busy=0
-               AND json_extract(i.doc,'$.quota_recovery.profile')=?4
-               AND json_extract(i.doc,'$.quota_recovery.last_probe')>=?6-30
-               AND json_extract(i.doc,'$.subscription_limit.resets_at')=?5)",
-            params![
-                id,
-                prior.local_turn,
-                native,
-                profile,
-                reset,
-                now,
-                harness.name()
-            ],
+             WHERE i.id=?1 AND t.execution_harness=?6 AND t.native_thread_id=?3 AND s.busy=0
+               AND json_extract(i.doc,'$.quota_recovery.profile')=?4 AND {QUOTA_PROBE_OPEN}
+               AND json_extract(i.doc,'$.subscription_limit.resets_at')=?5)"
+            ),
+            params![id, prior.local_turn, native, profile, reset, harness.name()],
             |r| r.get::<_, bool>(0),
         )?;
         if !eligible || !(now - 86400..=now).contains(&reset) {
@@ -6902,16 +6886,22 @@ mod tests {
             let kind = notice_kind(&action, "possibly_submitted");
             (
                 action,
-                human_text(true, "Design", kind, None),
-                human_text(false, "Design", kind, None),
+                human_text(true, "Design", kind, None, Some(observed_reset)),
+                human_text(false, "Design", kind, None, Some(observed_reset)),
             )
         };
         let continues = |cfg: &InteractionConfig| {
             let (action, es, en) = outlook(cfg);
             assert_eq!(action, "continues_after_quota_reset");
-            assert!(es.contains("sigue con la tarea por su cuenta"), "{es}");
-            assert!(es.contains("No hace falta que lo envíes de nuevo"), "{es}");
-            assert!(en.contains("continues the task by itself"), "{en}");
+            assert!(es.contains("quedó programada para seguir"), "{es}");
+            assert!(en.contains("scheduled to go on by itself"), "{en}");
+            // The way out is part of it, an hour after the reset.
+            let at = chrono::DateTime::from_timestamp(observed_reset + 3600, 0).unwrap();
+            let at = crate::limits::people_time(at)
+                .format("%d/%m %H:%M")
+                .to_string();
+            assert!(es.contains(&format!("Si el {at}")) && es.contains("escribí acá de nuevo"));
+            assert!(en.contains(&at) && en.contains("write here again"), "{en}");
             assert!(!es.contains("No lo reenvío") && !en.contains("not resent"));
         };
         let stays = |cfg: &InteractionConfig| {
@@ -6942,14 +6932,38 @@ mod tests {
                 .unwrap();
         };
         let past = Utc::now().timestamp() - 1;
-        set(past, 4);
-        stays(&cfg);
-        assert!(
+        let probed = |ago: i64| {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,
+                     '$.quota_recovery.last_probe',?2) WHERE id=?1",
+                    params![input.id, Utc::now().timestamp() - ago],
+                )
+                .unwrap();
+        };
+        let due = || {
             store
                 .due_claude_quota_original(key, 100, "selected-profile")
                 .unwrap()
+        };
+        set(past, 3);
+        assert!(due().is_some());
+        // The fourth and last one is out: its answer can still claim.
+        continues(&cfg);
+        // It found no quota: nothing claims, and none is left.
+        probed(31);
+        stays(&cfg);
+        assert!(
+            store
+                .claim_claude_quota_original(&cfg, key, &input.id, "selected-profile", past)
+                .unwrap()
                 .is_none()
         );
+        probed(301);
+        assert!(due().is_none());
         set(observed_reset, 0);
         // A later message of the human takes its place.
         let mut later = raw.clone();
@@ -6967,7 +6981,7 @@ mod tests {
         stays(&cfg);
         assert_eq!(
             store.quota_continuation(&cfg, &input.id, 100).unwrap(),
-            QuotaContinuation::Superseded
+            QuotaContinuation::None
         );
         store
             .conn
@@ -7091,7 +7105,7 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE interaction_instructions SET doc=json_set(doc,
-            '$.subscription_limit.resets_at',?2) WHERE id=?1",
+            '$.subscription_limit.resets_at',?2,'$.quota_recovery.probes',3) WHERE id=?1",
                 params![input.id, reset],
             )
             .unwrap();
@@ -7595,7 +7609,7 @@ mod tests {
         );
         assert_eq!(
             store.quota_continuation(&cfg, &input.id, 100).unwrap(),
-            QuotaContinuation::Armed
+            QuotaContinuation::Pending
         );
         // Nothing is due before the reset, nor for another harness or profile.
         let due = |profile: &str, harness: Harness| {

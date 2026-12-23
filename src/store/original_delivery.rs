@@ -758,9 +758,7 @@ impl Store {
                 };
                 let certainty = instruction["gateway_failure"]["certainty"].as_str();
                 match continuation {
-                    QuotaContinuation::Armed | QuotaContinuation::Running => {
-                        "continues_after_quota_reset"
-                    }
+                    QuotaContinuation::Pending => "continues_after_quota_reset",
                     QuotaContinuation::Done => "continued_after_quota_reset",
                     _ if next != "held_until_provider_capacity" => next,
                     // The action the notice of a rejected input names.
@@ -1373,6 +1371,7 @@ mod tests {
                                 status["failure"]["certainty"].as_str().unwrap(),
                             ),
                             status["failure"]["cause"].as_str(),
+                            None,
                         )
                     };
                     let (es, en) = (told(true), told(false));

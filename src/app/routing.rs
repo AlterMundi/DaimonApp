@@ -3915,47 +3915,6 @@ pub(super) fn notice_delivery_failure(
         status["next_action"].as_str().unwrap_or_default(),
         certainty,
     );
-    notice_original_outcome(shared, input, kind, record["cause"].as_str());
-}
-
-/// A continuation whose human was told that it goes on by itself, and that
-/// will not: said once in the same place. A later message of theirs already
-/// took its place, and an accepted one answers for itself.
-pub(super) fn notice_ended_quota_continuations(shared: &Arc<AppShared>, human: i64) -> Result<()> {
-    use crate::store::QuotaContinuation as Q;
-    let store = &shared.store;
-    let told = store.quota_continuations_told()?;
-    let Some(base) = shared
-        .config
-        .interaction
-        .as_ref()
-        .filter(|_| !told.is_empty())
-    else {
-        return Ok(());
-    };
-    let cfg = store.interaction_profile(base)?;
-    for id in told {
-        let state = store.quota_continuation(&cfg, &id, human)?;
-        if matches!(state, Q::Armed | Q::Running) {
-            continue;
-        }
-        if matches!(state, Q::Ended | Q::None)
-            && let Some(input) = store.interaction_instruction(&id, human)?
-        {
-            notice_original_outcome(shared.clone(), &input, "quota_continuation_ended", None);
-        }
-        store.take_bot_state(&format!("quota_continuation_told:{id}"))?;
-    }
-    Ok(())
-}
-
-/// One notice per original and kind.
-fn notice_original_outcome(
-    shared: Arc<AppShared>,
-    input: &Instruction,
-    kind: &str,
-    cause: Option<&str>,
-) {
     let key = format!("delivery_failure_notice:{}:{kind}", input.id);
     if !shared
         .store
@@ -3972,15 +3931,12 @@ fn notice_original_outcome(
         spanish,
         &label(&shared, input.target),
         kind,
-        cause,
+        record["cause"].as_str(),
+        input
+            .subscription_limit
+            .as_ref()
+            .and_then(|limit| limit.resets_at),
     );
-    if kind == "quota_continues"
-        && let Err(error) = shared
-            .store
-            .save_bot_state(&format!("quota_continuation_told:{}", input.id), "true")
-    {
-        tracing::warn!(%error, instruction = input.id, "The end of this quota continuation would not be told");
-    }
     notice_when(
         shared,
         input.origin.clone(),

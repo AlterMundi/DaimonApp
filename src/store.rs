@@ -1677,19 +1677,6 @@ impl Store {
         routed_portable::quota_continuation_on(&conn, cfg, id, human, &self.instance_id)
     }
 
-    /// The originals whose human was told that Gateway continues them by
-    /// itself once there is quota again.
-    pub(crate) fn quota_continuations_told(&self) -> Result<Vec<String>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut told = conn.prepare(
-            "SELECT substr(key,length('quota_continuation_told:')+1) FROM bot_state
-             WHERE key>='quota_continuation_told:' AND key<'quota_continuation_told;'",
-        )?;
-        Ok(told
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
-    }
-
     pub fn save_bot_state(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(

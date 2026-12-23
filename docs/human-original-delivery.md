@@ -150,10 +150,9 @@ turn never lowers what it already says.
 The human gets one plain notice per original and kind that says what
 happened and what Gateway does next; the raw error stays local. The kind comes
 from the `next_action` of `input delivery`, so the notice promises only what
-will happen. A quota refusal whose continuation is armed says that the task
-goes on by itself, from the same fact the claim reads. When that continuation is
-withdrawn, or ends without being accepted, the human is told once in the same
-place, unless a later message of theirs took its place.
+will happen. A quota refusal whose continuation is armed says that the task is
+scheduled to go on by itself, from the same fact the claim reads. Nothing tells
+the human later that it did not: the notice itself says from when to write again.
 
 | Last reliable evidence | Automatic action |
 |---|---|
