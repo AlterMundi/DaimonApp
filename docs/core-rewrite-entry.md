@@ -1822,7 +1822,13 @@ somebody closes it.
   model first: the core stays silent only where the notification Claude gave
   the model names that task and the native turn that read it completed. Any
   other turn or text is no evidence, and the core tells the end after the
-  grace. Codex reports its subagents' turns, with their status and thread; it
+  grace. What a subagent left running is told to that subagent, by
+  Claude, while it works or waits for it (`parent_task_id` and
+  `waiting_task_ids` in Claude's list): the core then stays silent, and the
+  conversation hears of the subagent's own end (#1951). A subagent that failed
+  or was stopped hears nothing, and Claude tells nobody else, so the core does.
+  One that waits stays listed until it ends for good. A task is called by its
+  description or by the first line of its command, cut short. Codex reports its subagents' turns, with their status and thread; it
   has no exit code for them, and a replaced app-server leaves none behind. The ACP and Antigravity adapters report nothing: the
   answer of `register_worker` says so, and a file mark works there.
 - **Between entries.** A report travels in the obligation ledger as an event

@@ -1020,7 +1020,8 @@ pub enum AdapterEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ended: Vec<TaskEnded>,
         /// The ids of those whose end the harness itself told the model, in a
-        /// native turn that then completed (1.14). The core tells the others.
+        /// native turn that then completed (1.14), or tells the subagent that
+        /// started the task. The core tells the others.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         told: Vec<String>,
     },

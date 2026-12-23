@@ -384,6 +384,45 @@ fn a_word_serves_the_same_move_again_and_no_attempt_uses_it() {
     ));
 }
 
+/// One word, two spellings of the topics it is given for: neither the flip of
+/// a handover kept under another spelling, nor a topic whose neighbour used it
+/// under one, uses it again.
+#[test]
+fn a_used_word_is_used_under_any_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let mut s = FlagStore::open(&path).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let word = letting_go(&[("tg-poll-ingress", "telegram:1")]);
+    // Begun while the word was free, and kept under another spelling.
+    let id = ready(&mut s, "100:9", Engine::New, Some(&word));
+    for table in ["handovers", "history"] {
+        db.execute_batch(&format!("UPDATE {table} SET conversation = '+100:9'"))
+            .unwrap();
+    }
+    s.assign_with(&ConversationKey::new(KEY), Engine::New, || 8, Some(&word))
+        .unwrap();
+    assert!(matches!(s.flip(&id, || 9), Err(FlagError::Unaccepted(..))));
+    let owner = s.owner(&ConversationKey::new("+100:9")).unwrap();
+    assert_eq!(owner.engine, Engine::Old);
+    s.abort(&id, "no", 9).unwrap();
+
+    db.execute_batch("UPDATE history SET conversation = '+100:8' WHERE conversation = '100:8'")
+        .unwrap();
+    used_up(s.begin_with(
+        &ConversationKey::new("100:9"),
+        Engine::New,
+        10,
+        9,
+        Some(&word),
+    ));
+    assert!(
+        s.handover(&ConversationKey::new("100:9"))
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// Another spelling of a topic's key is no other topic: none of the three
 /// commands moves one, with a word or without, and its way back stays open.
 #[test]
