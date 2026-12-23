@@ -74,6 +74,7 @@ impl Core {
                 goal: None,
                 consultation: None,
                 topic: Some(existing.id.clone()),
+                note: None,
             };
         }
         let id = TopicCreationId::new(self.next_id("tc"));
@@ -104,6 +105,7 @@ impl Core {
             goal: None,
             consultation: None,
             topic: Some(id),
+            note: None,
         }
     }
 
@@ -457,6 +459,7 @@ impl Core {
             wake: crate::model::WakeClass::Evidence,
             dedup: None,
             envelope: None,
+            commission: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: oid,

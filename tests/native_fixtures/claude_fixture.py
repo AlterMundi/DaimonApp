@@ -649,6 +649,11 @@ class Sdk(Harness):
         self.notified(tool, d)
         if d.get('wake') == 'notice':
             return
+        # Its prompt is the notification, by the task's id and its tool call's.
+        named = '' if d.get('wake_anon') else f'<tool-use-id>{tool}</tool-use-id>'
+        self.call_hook('UserPromptSubmit', {'hook_event_name': 'UserPromptSubmit', 'prompt':
+                       f'<task-notification>\n<task-id>{d.get("task_id") or "task-" + tool}</task-id>\n{named}\n'
+                       '<status>completed</status>\n<summary>done</summary>\n</task-notification>'})
         self.said = '' if d.get('wake') == 'silent' else d.get('wake_text') or 'Background report'
         if self.said:
             self.draft('Reading the result')

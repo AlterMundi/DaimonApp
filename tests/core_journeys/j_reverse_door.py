@@ -35,7 +35,7 @@ N1. Delta, a conversation born on the new core (it never had a session in
    session"; Ratios: 0 topics match "Wiggle Stash").
 L1. Late: the request is held across the deadline (restarts on both sides
    of the notice); it goes once the Gateway admits again, and the answer is
-   read as a session result.
+   the consultation's return: past the check date it stayed open (ADR 0011).
 S1. A request held before the Gateway admits it, then a Stop, the deadline
    and the release: the stopped work never starts, also after /resume; a
    fresh request after /resume is answered (review r2, first reproduction).
@@ -45,7 +45,7 @@ S2. The ledger refuses the obligation after the Gateway admitted it, then a
    (review r2, second reproduction).
 L3. A Stop after the notice: the answer of the running helper is kept and
    never read, across /resume and a restart; a fresh request is answered.
-E. A refusal held past the deadline is one late result (review r3).
+E. A refusal held past the deadline is one result (review r3).
 C1-C3, K, A (review r3): only a committed consultation is published (the
    core cannot commit it: nothing reaches the ledger or Alpha); committed and
    published after a restart; a Stop before publication holds across a
@@ -131,6 +131,16 @@ def stopped(x, on):
         v['stopped'] for v in x.observe()['conversations'] if v['id'] == x.rewrite))
 
 
+def checked(x, c):
+    """The check date of a consultation nobody stopped: whoever asked is told,
+    and it stays open for the answer (ADR 0011)."""
+    first = wait('the asker was told at the check date', lambda: x.originals(
+        lambda o: o.get('dedup') == f'check:{c["id"]}:1'), 30)
+    [now] = [v for v in x.observe()['consultations'] if v['id'] == c['id']]
+    assert now['state']['state'] == 'open', now
+    return len(first)
+
+
 def expired(x, marker):
     return wait('the consultation expired', lambda: [
         c for c in consultations(x, marker) if 'expired' in json.dumps(c['state'])], 30)
@@ -187,8 +197,34 @@ def alpha_answers(x, cid, marker, text, meanwhile=lambda: None, requester=None):
     x.j.broadcast(thread, 'turn/completed', {'turn': {'id': turn, 'status': 'completed'}})
 
 
-def returned(x, marker):
-    return [c for c in consultations(x, marker) if 'returned' in json.dumps(c['state'])]
+def came_back(x, c, originals, said, receipt=True):
+    """The answer `said` came back for a consultation: its last return is an
+    original of the asker (`originals`) with those words, the ledger's receipt
+    names it, and it is an answer: a progress report or a block is not. A
+    plain answer leaves the commission open until a report closes it (ADR
+    0011). `receipt`: False for what the entry refused by itself."""
+    m = c.get('commission') or {}
+    last = (m.get('returns') or [c['state'].get('original')])[-1]
+    if not last or m.get('state', 'done') not in ('answered', 'done', 'declined'):
+        return False
+    if not any(o['id'] == last and said in o['text'] for o in originals):
+        return False
+    with sqlite3.connect(x.store, timeout=20) as db:
+        # Each core numbers its own originals: the receipt is the asker's.
+        named = db.execute('SELECT 1 FROM obligation_events e JOIN obligations o ON o.id = e.obligation'
+                           ' WHERE e.receipt = ?1 AND o.requester = ?2'
+                           ' UNION ALL SELECT 1 FROM requests WHERE receipt = ?1 AND requester = ?2',
+                           (last, c['from'])).fetchall()
+    return len(named) == (1 if receipt else 0)
+
+
+def returned(x, marker, said=None, receipt=True):
+    said = said or f'Alpha answers {marker}'
+    return [c for c in consultations(x, marker) if came_back(x, c, x.originals(), said, receipt)]
+
+
+REFUSED = 'The Gateway refused the request to '
+NOT_ASKED = 'Not asked: another request holds '
 
 
 def shown(x, marker):
@@ -275,7 +311,7 @@ def refused(x):
         c = ask(x, m, to=to)
         wait('#Rewrite read the refusal', lambda: x.harness_read(f'The Gateway refused the request to {to}'), 40)
         time.sleep(3)
-        counts[to] = {'returned': len(returned(x, m)), 'obligations': len(obligations(x, c['id'])),
+        counts[to] = {'returned': len(returned(x, m, REFUSED + to)), 'obligations': len(obligations(x, c['id'])),
                       'request': requests(x, c['id'])}
     once = {'returned': 1, 'obligations': 0, 'request': ['closed']}
     assert counts == {'Nobody': once, 'Beta': once}, counts
@@ -294,7 +330,7 @@ def refused(x):
     c = ask(x, m, to='Gamma')
     wait('#Rewrite read the refusal', lambda: x.harness_read('The Gateway refused the request to Gamma'), 40)
     time.sleep(3)
-    counts = {'returned': len(returned(x, m)), 'request': requests(x, c['id']), 'old_requests': old_requests(x, c['id']),
+    counts = {'returned': len(returned(x, m, REFUSED + 'Gamma')), 'request': requests(x, c['id']), 'old_requests': old_requests(x, c['id']),
               'no_session': x.harness_read('That topic has no session here yet')}
     assert counts == {'returned': 1, 'request': ['closed'], 'old_requests': [], 'no_session': 1}, counts
     report('G a configured topic with no session: refused, never pending', counts)
@@ -317,7 +353,8 @@ def portable(x):
     wait('#Rewrite read the answer', lambda: x.harness_read('Alpha read the return.') > before, 60)
     time.sleep(2)
     counts = {'requests_in_alpha': sum(m in line for line in log.read_text().splitlines()),
-              'read': x.harness_read('Alpha read the return.') - before, 'returned': len(returned(x, m)),
+              'read': x.harness_read('Alpha read the return.') - before,
+              'returned': len(returned(x, m, 'Alpha read the return.')),
               'obligations': len(obligations(x, c['id']))}
     assert counts == {'requests_in_alpha': 1, 'read': 1, 'returned': 1, 'obligations': 1}, counts
     report('R6 #Rewrite asks a portable topic: one request, one answer', counts)
@@ -359,14 +396,16 @@ def moved(x):
         x.j.admit(f'{m} [fixture:consult=Beta]', topic=7)
         wait('#Rewrite got the request', lambda: x.originals(lambda o: m in o['text']), 60)
         [original] = x.originals(lambda o: m in o['text'])
+        def answered(c):  # the reference harness answers with what it read
+            return came_back(x, c, observe()['originals'], m)
         wait('the answer returned to Alpha', lambda: [c for c in observe()['consultations']
-                                                     if m in c['question'] and 'returned' in json.dumps(c['state'])], 60)
+                                                     if m in c['question'] and answered(c)], 60)
         time.sleep(2)
         [c] = [c for c in observe()['consultations'] if m in c['question']]
         author = original['author']
         counts = {'author': (author['kind'], author['id']), 'parent': bool(author.get('parent')),
                   'originals_in_rewrite': len(x.originals(lambda o: m in o['text'])),
-                  'obligations': len(obligations(x, c['id'], x.alpha)), 'returned': 'returned' in json.dumps(c['state']),
+                  'obligations': len(obligations(x, c['id'], x.alpha)), 'returned': answered(c),
                   'private_question_posted': [p[:60] for p in shown(x, m) if not p.startswith(m)]}
         assert counts == {'author': ('session', x.alpha), 'parent': True, 'originals_in_rewrite': 1,
                           'obligations': 1, 'returned': True, 'private_question_posted': []}, counts
@@ -410,12 +449,13 @@ def born_new(x):
         while_held = {'request': delta_requests(c['id']), 'delta_sessions': sessions_of(12)}
         trigger(old_store, 'unanchored')
         alpha_answers(x, c['id'], m, f'Alpha answers {m}', requester=delta)
-        wait('the answer returned to Delta', lambda: [
-            d for d in delta_asked(m) if 'returned' in json.dumps(d['state'])], 60)
+        def answered(d):
+            return came_back(x, d, observe()['originals'], f'Alpha answers {m}')
+        wait('the answer returned to Delta', lambda: [d for d in delta_asked(m) if answered(d)], 60)
         time.sleep(2)
         [c] = delta_asked(m)
         counts = {'while_held': while_held, 'requests_in_alpha': x.old_read(m), 'request': delta_requests(c['id']),
-                  'obligations': len(obligations(x, c['id'], delta)), 'returned': 'returned' in json.dumps(c['state']),
+                  'obligations': len(obligations(x, c['id'], delta)), 'returned': answered(c),
                   'delta_sessions': sessions_of(12), 'private_question_posted': len(shown(x, m))}
         assert counts == {'while_held': {'request': ['pending'], 'delta_sessions': []}, 'requests_in_alpha': 1,
                           'request': ['taken'], 'obligations': 1, 'returned': True, 'delta_sessions': [(None, 1)],
@@ -461,7 +501,8 @@ def offline(x):
         fresh = f'reverse-offline-fresh-{time.time_ns()}'
         x.j.admit(f'{fresh} [fixture:consult=Beta]', topic=7)
         wait('the fresh answer returned to Alpha', lambda: [c for c in observe()['consultations']
-                                                           if fresh in c['question'] and 'returned' in json.dumps(c['state'])], 60)
+                                                           if fresh in c['question']
+                                                           and came_back(x, c, observe()['originals'], fresh)], 60)
         counts = {'read': read, 'fresh_read': len(x.originals(lambda o: fresh in o['text']))}
         down(proc)
         assert counts == {'read': 0, 'fresh_read': 1}, counts
@@ -477,7 +518,7 @@ def late(x):
     c = ask(x, m)
     x.kill()
     x.start()
-    expired(x, m)
+    told = checked(x, c)
     x.kill()
     x.start()
     time.sleep(3)
@@ -485,10 +526,10 @@ def late(x):
     alpha_answers(x, c['id'], m, f'Alpha answers {m}')
     wait('#Rewrite read the late answer', lambda: x.harness_read(f'Alpha answers {m}'), 60)
     time.sleep(2)
-    counts = {'still_asked': ['still asked' in t for t in notice(x, m)],
+    counts = {'told': told,
               'requests_in_alpha': x.old_read(m), 'read': x.harness_read(f'Alpha answers {m}'),
               'returned': len(returned(x, m))}
-    assert counts == {'still_asked': [True], 'requests_in_alpha': 1, 'read': 1, 'returned': 0}, counts
+    assert counts == {'told': 1, 'requests_in_alpha': 1, 'read': 1, 'returned': 1}, counts
     report('L1 late, restarts before and after the notice: sent once admitted, read once', counts)
 
     # S1. Held before admission, then a Stop, the deadline and the release.
@@ -545,7 +586,7 @@ def late(x):
     c = ask(x, m)
 
     def stop_after_notice():
-        expired(x, m)
+        checked(x, c)
         stopped(x, True)
         wait('the request is withdrawn', lambda: [s for _, s in obligations(x, c['id'])] == ['withdrawn'])
     alpha_answers(x, c['id'], m, f'Alpha answers {m}', meanwhile=stop_after_notice)
@@ -555,27 +596,26 @@ def late(x):
     x.kill()
     x.start()
     time.sleep(3)
-    counts = {'still_asked': ['still asked' in t for t in notice(x, m)],
-              'read': x.harness_read(f'Alpha answers {m}')}
+    counts = {'read': x.harness_read(f'Alpha answers {m}')}
     counts['fresh_read'] = answered_after_resume(x)
-    assert counts == {'still_asked': [True], 'read': 0, 'fresh_read': 1}, counts
+    assert counts == {'read': 0, 'fresh_read': 1}, counts
     report('L3 a Stop after the notice: the answer is kept, never read; a fresh one is answered', counts)
 
-    # E. A refusal that comes after the deadline: one late result.
+    # E. A refusal that comes after the deadline: one result.
     trigger(x.store, 'unrefused', "BEFORE UPDATE ON requests WHEN NEW.state = 'refused'")
     m = f'reverse-late-refusal-{time.time_ns()}'
     c = ask(x, m, to='Nobody')
-    expired(x, m)
+    told = checked(x, c)
     trigger(x.store, 'unrefused')
     wait('the refusal is closed', lambda: requests(x, c['id']) == ['closed'], 30)
     x.kill()
     x.start()
     time.sleep(3)
-    counts = {'still_asked': ['still asked' in t for t in notice(x, m)],
+    counts = {'told': told,
               'late_refusals': len(x.originals(lambda o: o.get('dedup') == f'refused:{c["id"]}')),
-              'returned': len(returned(x, m))}
-    assert counts == {'still_asked': [True], 'late_refusals': 1, 'returned': 0}, counts
-    report('E a refusal after the deadline: one late result', counts)
+              'returned': len(returned(x, m, REFUSED + 'Nobody'))}
+    assert counts == {'told': 1, 'late_refusals': 1, 'returned': 1}, counts
+    report('E a refusal after the deadline: one result', counts)
 
 
 def ledger_rows(x, needle):
@@ -663,7 +703,7 @@ def commits(x):
                    (x.rewrite, c['id'], json.dumps({'selector': 'Beta', 'text': 'planted', 'parent': None,
                                                      'private': True})))
     trigger(x.store, 'unpublished')
-    wait('the consultation is refused', lambda: returned(x, m), 30)
+    wait('the consultation is refused', lambda: returned(x, m, NOT_ASKED, False), 30)
     time.sleep(3)
     with sqlite3.connect(x.store) as db:
         [(body,)] = db.execute('SELECT body FROM requests WHERE consultation = ? AND requester = ?',
@@ -677,7 +717,8 @@ def commits(x):
     trigger(x.store, 'unclosed', "BEFORE UPDATE ON requests WHEN NEW.state = 'closed'")
     m = f'reverse-unclosed-{time.time_ns()}'
     c = ask(x, m, to='Nobody')
-    wait('#Rewrite read the refusal', lambda: returned(x, m), 40)
+    # Read, with no receipt yet: that is what is lost.
+    wait('#Rewrite read the refusal', lambda: returned(x, m, REFUSED + 'Nobody', False), 40)
     time.sleep(3)
     x.kill()
     x.start()
@@ -689,7 +730,8 @@ def commits(x):
         [(receipt,)] = db.execute('SELECT receipt FROM requests WHERE consultation = ? AND requester = ?',
                                   (c['id'], x.rewrite)).fetchall()
     [con] = consultations(x, m)
-    counts = {'receipt_is_the_return': receipt == con['state']['original'], 'returned': len(returned(x, m)),
+    counts = {'receipt_is_the_return': receipt == con['state']['original'],
+              'returned': len(returned(x, m, REFUSED + 'Nobody')),
               'refusals': len(x.originals(lambda o: o.get('dedup') == f'refused:{c["id"]}'))}
     assert counts == {'receipt_is_the_return': True, 'returned': 1, 'refusals': 1}, counts
     report('A a lost closing of the refusal: delivered again, one return, closed against it', counts)
@@ -752,7 +794,7 @@ def commits(x):
     c = ask(x, m)
     plant(x, c['id'], 'refused', 'Beta')
     trigger(x.store, 'unpublished')
-    wait('the consultation is refused', lambda: returned(x, m), 30)
+    wait('the consultation is refused', lambda: returned(x, m, NOT_ASKED, False), 30)
     time.sleep(3)
     counts = {'told': x.harness_read(f'another request holds {c["id"]}'), 'request': requests(x, c['id']),
               'their_refusal': x.harness_read('The Gateway refused the request to Beta: planted')}
@@ -771,7 +813,7 @@ def commits(x):
     wait('the answer is kept, not read', lambda: [
         e for e in x.events(x.rewrite) if other in json.dumps(e['body']) and e['receipt'] == 'suppressed:another request'])
     trigger(core, 'untold')
-    wait('the consultation is refused', lambda: returned(x, m), 30)
+    wait('the consultation is refused', lambda: returned(x, m, NOT_ASKED, False), 30)
     time.sleep(3)
     [con] = consultations(x, m)
     [back] = x.originals(lambda o: o['id'] == con['state']['original'])

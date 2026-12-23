@@ -175,6 +175,7 @@ impl Core {
             declined_by: Vec::new(),
             dedup: incoming.dedup,
             envelope: incoming.envelope,
+            commission: None,
         };
         self.put_original(original);
         self.emit(EventKind::OriginalReceived {
@@ -634,6 +635,9 @@ impl Core {
             if o.author.is_human() && rested.iter().any(|(from, to)| *from <= at && at <= *to) {
                 input.text = during_turn(&input.text);
             }
+            if let Some(note) = self.commission_note(&o) {
+                input.text.push_str(&note);
+            }
             inputs.push(input);
             o.attempts.push(aid);
             self.put_original(o);
@@ -804,6 +808,9 @@ impl Core {
             });
             let mut input = Self::input_for(&o, &aid);
             input.speaker = self.speaker(&o);
+            if let Some(note) = self.commission_note(&o) {
+                input.text.push_str(&note);
+            }
             o.attempts.push(aid);
             let oid = o.id.clone();
             self.put_original(o);
