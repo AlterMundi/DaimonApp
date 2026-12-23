@@ -21,6 +21,8 @@ from codex_fixture import ask_server
 from directives import Mcp, Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, working
 
 CONT = 'Continue working on the goal: '
+# A command given without a description: Claude Code describes it by all of it.
+SCRIPT = 'set -e\nmake all\necho "the end of the script"'
 
 
 def opts(argv):
@@ -386,6 +388,7 @@ class Sdk(Harness):
         (self.state / 'claude-env.json').write_text(json.dumps(dict(os.environ)))
         (self.state / 'claude.pid').write_text(str(os.getpid()))
         self.wakes = []
+        self.waiting = {}
         self.end_first = False
         self.early = None
         self.use_servers(self.use_plugins())
@@ -626,6 +629,9 @@ class Sdk(Harness):
             self.early = (tool, d)
         else:
             self.wakes.append((time.monotonic() + float(d['background']) / 1000.0, tool, d))
+            if d.get('sub_command'):
+                self.wakes.append((time.monotonic() + float(d['sub_command']) / 1000.0, f'sub-{tool}', {
+                    'owner': 'task-' + tool, 'description': SCRIPT}))
             self.tasks()
 
     def compacted(self):
@@ -646,22 +652,51 @@ class Sdk(Harness):
         """What runs in the background now, as Claude Code lists it."""
         self.emit({'type': 'system', 'subtype': 'background_tasks_changed', 'session_id': self.session,
                    'tasks': [{'task_id': w[2].get('task_id') or 'task-' + w[1],
-                              'task_type': w[2].get('task_type') or 'local_bash', 'description': 'work',
+                              'task_type': w[2].get('task_type') or 'local_bash',
+                              'description': w[2].get('description') or 'work',
+                              **({'parent_task_id': w[2]['owner']} if w[2].get('owner') else {}),
                               **({} if w[2].get('list_anon') else {'tool_use_id': w[1]})}
-                             for w in self.wakes if w[2].get('wake') != 'at_close']})
+                             for w in self.wakes if w[2].get('wake') != 'at_close'],
+                   **({'waiting_task_ids': list(self.waiting)} if self.waiting else {})})
 
-    def notified(self, tool, d):
+    def owned(self, tool, d, status='completed'):
+        """The end of a command a subagent started (`sub_command`), as 2.1.354
+        with SDK 0.3.332 says it (#1951): the frames name the subagent, the
+        session does not wake, and nobody hears of it when the subagent failed or
+        was stopped. One that ended its turn first waits (`waiting_task_ids`), and
+        goes on a few milliseconds after a list that names nothing."""
+        self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session, 'task_id': 'task-' + tool,
+                   'owned_by_subagent': True, 'tool_use_id': tool, 'status': status,
+                   'summary': f'Background command "{SCRIPT}" completed (exit code 0)' if status == 'completed' else SCRIPT,
+                   'output_file': f'/tmp/fixture-tasks/{tool}.output'})
+        mark(self.state, 'command-over')
+        self.tasks()
+        if agent := self.waiting.pop(d['owner'], None):
+            time.sleep(0.01)
+            self.wakes.append((time.monotonic() + 1, *agent))
+            self.tasks()
+
+    def agent_ends(self, tool, d):
+        """A subagent ends its turn, or fails, and its command goes on."""
+        fails = bool(d.get('sub_fails'))
+        if not fails:
+            self.waiting['task-' + tool] = (tool, d)
+        self.notified(tool, d, 'failed' if fails else 'completed')
+        self.tasks()
+
+    def notified(self, tool, d, status='completed'):
         named = {} if d.get('wake_anon') else {'tool_use_id': tool}
         self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session,
-                   'task_id': d.get('task_id') or 'task-' + tool, **named, 'status': 'completed',
+                   'task_id': d.get('task_id') or 'task-' + tool, **named, 'status': status,
                    'summary': 'done', 'output_file': f'/tmp/fixture-tasks/{tool}.output'})
         if self.seat:  # what a check reads: this completion was sent (flushed)
             with open(pathlib.Path(self.seat) / 'notified', 'a') as marker:
                 marker.write((d.get('task_id') or 'task-' + tool) + '\n')
 
-    def wake(self, tool, d):
+    def wake(self, tool, d, notified=False):
         """Its end wakes the session: a native turn nobody submitted."""
-        self.notified(tool, d)
+        if not notified:
+            self.notified(tool, d)
         if d.get('wake') == 'notice':
             return
         deaf = d.get('deaf') or d.get('wake') == 'deaf'
@@ -748,6 +783,11 @@ class Sdk(Harness):
         for _, tool, d in ended:
             self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session,
                        'task_id': d.get('task_id') or 'task-' + tool, 'tool_use_id': tool, 'status': 'stopped', 'summary': 'stopped'})
+        theirs = {'task-' + w[1] for w in ended} | set(self.waiting)
+        self.waiting = {}
+        for w in [w for w in self.wakes if w[2].get('owner') in theirs]:
+            self.wakes.remove(w)
+            self.owned(*w[1:], status='stopped')
         if ended:
             (self.state / 'agent-interrupted').touch()
             self.tasks()
@@ -809,10 +849,16 @@ class Sdk(Harness):
             due = [w for w in self.wakes if w[0] <= time.monotonic()]
             for w in due:
                 self.wakes.remove(w)
-                self.tasks()
+                if w[2].get('owner'):
+                    self.owned(*w[1:])
+                    continue
+                if left := any(c[2].get('owner') == 'task-' + w[1] for c in self.wakes):
+                    self.agent_ends(*w[1:])
+                else:
+                    self.tasks()
                 if w[2].get('wake') != 'notice':
                     self.state_changed('running')
-                self.wake(*w[1:])
+                self.wake(*w[1:], notified=left)
                 self.rests()
             ev = self.get(0.05 if self.wakes else 1.0)
             if ev is None:

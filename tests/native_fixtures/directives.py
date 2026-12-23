@@ -40,6 +40,9 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # processes); list_anon: its list names no tool, only its
         # notification does.
         'task_type', 'task_id', 'list_anon',
+        # sub_command: that subagent left a command of its own, for MS (#1951);
+        # sub_fails: it fails as it ends, instead of waiting for it.
+        'sub_command', 'sub_fails',
         # #1687: how the model starts to work (see `first_work`), in a turn
         # or after the steer that carries it.
         # work_after is how long it thinks before that.
