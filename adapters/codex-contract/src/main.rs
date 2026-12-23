@@ -513,6 +513,7 @@ impl Codex {
             status: p["turn"]["status"].as_str().map(String::from),
             exit_code: None,
             path: s.path.clone(),
+            untold: false,
         };
         Some(Native::TaskEnded {
             ended,

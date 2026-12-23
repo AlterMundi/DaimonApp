@@ -673,7 +673,8 @@ class Sdk(Harness):
         self.tasks()
         if agent := self.waiting.pop(d['owner'], None):
             time.sleep(0.01)
-            self.wakes.append((time.monotonic() + 1, *agent))
+            tool, d = agent
+            self.wakes.append((time.monotonic() + 1, tool, {**d, 'resumed': True}))
             self.tasks()
 
     def agent_ends(self, tool, d):
@@ -702,7 +703,8 @@ class Sdk(Harness):
         deaf = d.get('deaf') or d.get('wake') == 'deaf'
         mark(self.state, 'began')
         # Its prompt is the notification, by the task's id and its tool call's.
-        named = '' if d.get('wake_anon') else f'<tool-use-id>{tool}</tool-use-id>'
+        # Without the call where Claude resumed it by itself (#1961).
+        named = '' if d.get('wake_anon') or d.get('resumed') else f'<tool-use-id>{tool}</tool-use-id>'
         self.call_hook('UserPromptSubmit', {'hook_event_name': 'UserPromptSubmit', 'prompt':
                        f'<task-notification>\n<task-id>{d.get("task_id") or "task-" + tool}</task-id>\n{named}\n'
                        '<status>completed</status>\n<summary>done</summary>\n</task-notification>'})

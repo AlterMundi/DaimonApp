@@ -1826,11 +1826,15 @@ somebody closes it.
   Claude, while it works or waits for it (`parent_task_id` and
   `waiting_task_ids` in Claude's list): the core then stays silent, and the
   conversation hears of the subagent's own end (#1951). A subagent that failed
-  or was stopped hears nothing, and Claude tells nobody else, so the core does.
+  or was stopped hears nothing, and Claude tells nobody else, so the core does,
+  at once.
   One that waits stays listed until it ends for good. A task is called by its
-  description or by the first line of its command, cut short. Codex reports its subagents' turns, with their status and thread; it
-  has no exit code for them, and a replaced app-server leaves none behind. The ACP and Antigravity adapters report nothing: the
-  answer of `register_worker` says so, and a file mark works there.
+  description or by the first line of its command, cut short.
+
+  Codex reports its subagents' turns, with their status and thread; it has no
+  exit code for them, and a replaced app-server leaves none behind. The ACP and
+  Antigravity adapters report nothing: the answer of `register_worker` says so,
+  and a file mark works there.
 - **Between entries.** A report travels in the obligation ledger as an event
   of a kind both engines know (`completed` for done and declined, `progress`
   for progress and blocked) with `report.state` in its body. A conversation of
