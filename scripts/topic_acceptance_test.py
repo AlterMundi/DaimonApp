@@ -58,10 +58,11 @@ class Report(unittest.TestCase):
         self.gateway.write_text(f'[codex]\n[interaction.claude_foreground]\nworker_command=["n", "--profile", "{self.owner}"]\n')
         self.owner.write_text(json.dumps({'sharedDmk': {'a': 1}}))
 
-    def say(self, topic=8, who=100, forwarded=None, **message):
+    def say(self, topic=8, who=100, forwarded=None, direct=None, **message):
         self.n += 1
         message = {'message_id': self.n, 'chat': {'id': 100}, 'from': {'id': who}, 'message_thread_id': topic, **message}
-        self.db.execute('INSERT INTO incoming_updates VALUES(?, ?, ?, NULL)', (self.n, json.dumps({'message': message}), forwarded))
+        self.db.execute('INSERT INTO incoming_updates VALUES(?, ?, ?, NULL)', (self.n, json.dumps(
+            {'message': message, 'direct_human_text': not forwarded if direct is None else direct}), forwarded))
         return self.n
 
     def make(self, words=(), **more):
@@ -269,43 +270,120 @@ class Report(unittest.TestCase):
                       [f'r=0{mine}'], [f'r=+{mine}'], ['r=١'], [f'r={mine}', f's={mine}'], [f'r={mine}', f's=0{mine}']):
             with self.assertRaises(ValueError):
                 self.make(given)
+        for passed_on in (self.say(text='x', forwarded='{}'), self.say(text='x', direct=False)):
+            with self.assertRaisesRegex(ValueError, 'a forward'):
+                self.make([f'cmd-status={passed_on}'])
 
     ASKED = 'Each number decides one row.\n1. No drafts? (a)\n2. No icon\n   for now? (b)\n3. Which? (c) or not\n4. Same? (d)'
-    ANSWERED = 'ok\n1 yes\n2) yes, but\n  only this one\n4. yes\n4. no\n5.\n3.5 hours'
+    ANSWERED = '1 yes\n2) yes, but only this one\n4.\n'
 
     def test_the_mark_of_an_item(self):
-        for text, bare, want in (('1 sí', True, 'sí'), ('1 sí', False, None), ('1 - sí', True, 'sí'), ('1. sí', True, 'sí'),
-                                 ('1 sí\n2 no', True, 'sí'), ('1. sí\n1 no', True, None), ('1 sí\n1) no', True, None), ('1\nsí', True, None),
-                                 ('1 sí\n1', True, None), ('1.5 no', True, None), ('10 no', True, None), ('1°', True, None)):
-            self.assertEqual(report.item(text, 1, bare), want, (text, bare))
+        for line, bare, want in (('1 sí', True, ('1', 'sí')), ('1 sí', False, None), ('1 - sí', True, ('1', 'sí')), ('1. sí', False, ('1', 'sí')),
+                                 (' 12) no', False, ('12', 'no')), ('1', True, ('1', '')), ('1.5 no', True, None), ('12:30 no', True, None),
+                                 ('1°', True, None), ('sí', True, None)):
+            self.assertEqual(report.numbered(line, bare), want, (line, bare))
 
-    def test_a_numbered_answer_is_a_word_for_the_row_its_question_named(self):
-        """In the old store, and in the database of a conversation of the new core."""
-        core = self.dir / 'core.sqlite'
-        with contextlib.closing(sqlite3.connect(core)) as db, db:
+    def test_what_a_numbered_message_answers(self):
+        read = lambda text: report.replies(text, self.ASKED)  # noqa: E731
+        self.assertEqual(read('1. yes\n\n2 no'), {'1': 'yes', '2': 'no'})
+        # The question pasted back is not an answer, in lines of its own or not.
+        self.assertEqual(read(self.ASKED + '\n1. yes'), {'1': 'yes'})
+        self.assertEqual(read('1. No drafts? (a) yes\n2. No icon for now? (b)'), {'1': 'yes', '2': ''})
+        # What is outside the numbers may take back what they say.
+        for text, why in (('1. yes\n2. yes\nSorry: 1 is a no', 'outside'), ('Draft, do not act on this yet:\n1. yes', 'outside'),
+                          ('1. yes\n  only this one', 'outside'), ('1. yes\n2. yes\n1. no', 'the number 1 twice'), ('1 yes\n1)', 'twice')):
+            with self.assertRaisesRegex(ValueError, why, msg=text):
+                read(text)
+
+    def core(self, *messages):
+        """The database of a conversation of the new core, with (id, text) of
+        the daimon and (id, text, raw update) of the person."""
+        path = self.dir / 'core.sqlite'
+        path.unlink(missing_ok=True)
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
             db.execute('CREATE TABLE docs(kind TEXT, id TEXT, body TEXT)')
             place = {'surface': 'telegram', 'conversation': '100:9'}
-            for n, (author, text) in {51: (None, self.ASKED), 52: ('100', self.ANSWERED), 53: ('7', self.ANSWERED), 54: (None, self.ASKED)}.items():
-                kind, doc = ('original', {'surface': 'telegram', 'author': {'kind': 'human', 'id': author},
-                                          'return_address': {**place, 'message': str(n)}}) if author else (
+            for n, text, *raw in messages:
+                kind, doc = ('original', {'surface': 'telegram', 'author': {'kind': 'human', 'id': raw[1] if raw[1:] else '100'},
+                                          'return_address': {**place, 'message': str(n)}, 'envelope': {'raw': raw[0]}}) if raw else (
                     'delivery', {'destination': {**place, 'message': None}, 'state': {'state': 'published', 'message': str(n)}})
                 db.execute('INSERT INTO docs VALUES(?, ?, ?)', (kind, str(n), json.dumps({**doc, 'text': text})))
-        self.n = 20
-        self.db.execute('INSERT INTO handoff_messages VALUES(100, 9, 20, 1, ?)', (self.ASKED,))
-        old = self.say(topic=9, text=self.ANSWERED)
-        self.db.execute('INSERT INTO handoff_messages VALUES(100, 9, 22, 1, ?)', (self.ASKED,))
-        for q, a, late, more in ((20, old, 22, {}), (51, 52, 54, {'answers': [core]})):
-            r = self.make([f'a={q}/{a}#1', f'b={q}/{a}#2'], **more)
-            self.assertEqual(r['words'], {'a': f'telegram:{q}/{a}#1', 'b': f'telegram:{q}/{a}#2'})
-            self.assertEqual(r['answers']['b'], {'question': '2. No icon for now? (b)', 'answer': '2. yes, but only this one'})
-            for given in ([f'b={q}/{a}#1'], [f'c={q}/{a}#3'], [f'd={q}/{a}#4'], [f'a={late}/{a}#1'], [f'a={a}/{a}#1'], [f'a={q}/{q}#1'],
-                          [f'a={q}/{a}#1', f'b={a}'], [f'b={a}', f'a={q}/{a}#1'], [f'a={q}/{a}#9'], [f'a={a}#1'], [f'a={q}/{a}']):
-                with self.assertRaises(ValueError, msg=given):
-                    self.make(given, **more)
-        self.assertEqual(self.make(['x=52'], answers=[core])['answers'], {})
-        for given in (['a=51/52#1'], ['a=51/53#1']):
+        return path
+
+    def both(self, answer, *sent, reply=None, direct=True, topic=9):
+        """`make` over the same exchange in the old store, and in a database of
+        the new core: the daimon sent `sent`, (id, text), and the person `answer`."""
+        reply = {'reply_to_message': reply} if reply else {}
+        self.db.execute('DELETE FROM handoff_messages')
+        self.db.execute('DELETE FROM incoming_updates')
+        for n, text, *at in sent:
+            self.db.execute('INSERT INTO handoff_messages VALUES(100, ?, ?, 1, ?)', (*(at or [9]), n, text))
+        self.n = answer[0] - 1
+        self.say(topic=topic, text=answer[1], direct=direct, **reply)
+        yield self.make
+        self.db.execute('DELETE FROM handoff_messages')
+        self.db.execute('DELETE FROM incoming_updates')
+        if all(len(m) == 2 for m in sent):
+            path = self.core(*sent, (*answer, {'message': reply, 'direct_human_text': direct}))
+            yield lambda given: self.make(given, answers=[path])
+
+    def test_a_numbered_answer_is_a_word_for_the_row_its_question_named(self):
+        for n, make in enumerate(self.both((21, self.ANSWERED), (20, self.ASKED), (22, self.ASKED))):
+            r = make(['a=20/21#1', 'b=20/21#2'])
+            self.assertEqual(r['words'], {'a': 'telegram:20/21#1', 'b': 'telegram:20/21#2'})
+            self.assertEqual(r['answers']['b'], {'form': 'Each number decides one row.', 'question': '2. No icon for now? (b)',
+                                                 'answer': '2. yes, but only this one', 'message': self.ANSWERED})
+            for given in (['b=20/21#1'], ['c=20/21#3'], ['d=20/21#4'], ['a=22/21#1'], ['a=21/21#1'], ['a=20/20#1'], ['a=20/21#1', 'b=21'],
+                          ['b=21', 'a=20/21#1'], ['a=20/21#9'], ['a=21#1'], ['a=20/21']):
+                with self.assertRaises(ValueError, msg=(n, given)):
+                    make(given)
+            self.assertEqual(make(['x=21'])['answers'], {})
+        path = self.core((20, self.ASKED), (21, self.ANSWERED, {'direct_human_text': True}, '7'), (23, self.ANSWERED, {'direct_human_text': True}))
+        for given, answers in ((['a=20/21#1'], [path]), (['a=20/23#1'], [])):
             with self.assertRaises(ValueError):
-                self.make(given, answers=[core] if '53' in given[0] else [])
+                self.make(given, answers=answers)
+
+    def test_an_answer_is_to_the_question_it_replies_to(self):
+        other = 'Each number decides one row.\n1. Shall I keep the harvest? (c)'
+        two, first = ((20, self.ASKED), (22, other)), {'message_id': 3}
+        for reply, right, wrong in ((None, 'c=22/23#1', 'a=20/23#1'), (first, 'c=22/23#1', 'a=20/23#1'),
+                                    ({'message_id': 22, 'text': other}, 'c=22/23#1', 'a=20/23#1'),
+                                    ({'message_id': 20, 'text': self.ASKED}, 'a=20/23#1', 'c=22/23#1')):
+            for make in self.both((23, '1. yes'), *two, reply=reply):
+                self.assertEqual(list(make([right])['words']), [right[0]])
+                with self.assertRaisesRegex(ValueError, 'message 23 answers 2[02], not 2[02]', msg=reply):
+                    make([wrong])
+        # A list the daimon sent between counts, whatever it was for; one that
+        # has no numbers does not, nor one of another topic.
+        for between, ok in ((('1. Done\n2. Tested',), False), (('Done.',), True), (('1. Done', 8), True)):
+            for make in self.both((23, '1. yes'), (20, self.ASKED), (22, *between)):
+                with contextlib.nullcontext() if ok else self.assertRaisesRegex(ValueError, 'answers 22'):
+                    make(['a=20/23#1'])
+        # A reply to something else, with or without words, is to no question here.
+        for reply in ({'message_id': 21, 'text': 'my own'}, {'message_id': 21}):
+            for make in self.both((23, '1. yes'), (20, self.ASKED), reply=reply):
+                with self.assertRaisesRegex(ValueError, 'answers 21, not 20'):
+                    make(['a=20/23#1'])
+
+    def test_a_forwarded_answer_is_not_the_persons(self):
+        for make in self.both((21, '1. yes'), (20, self.ASKED), direct=False):
+            for given in ('a=20/21#1', 'a=21'):
+                with self.assertRaisesRegex(ValueError, 'a forward'):
+                    make([given])
+
+    def test_text_outside_the_numbers_refuses_the_whole_answer(self):
+        for text in ('1. yes\n2. yes\nSorry: 1 is a no', '1. yes\n2. yes\n2. no'):
+            for make in self.both((21, text), (20, self.ASKED)):
+                with self.assertRaisesRegex(ValueError, 'ask the person again'):
+                    make(['a=20/21#1'])
+
+    def test_the_question_says_that_each_number_decides_one_row(self):
+        items = '1. No drafts? (a)'
+        for first, ok in (('Each number decides one row.', True), ('Tres cosas. Cada número decide una sola cosa. Así: «1. sí».', True),
+                          ('Cada nu\u0301mero decide una fila.', True), ('Three things:', False), ('Three things:\nEach number decides one row.', False)):
+            for make in self.both((21, '1. yes'), (20, f'{first}\n{items}')):
+                with contextlib.nullcontext() if ok else self.assertRaisesRegex(ValueError, 'the first line of the question 20'):
+                    make(['a=20/21#1'])
 
     def test_a_report_is_of_its_entry_its_commit_and_its_run(self):
         for change in (lambda: self.entry['conversation'].update(id='100:9'), lambda: self.record.update(commit='b' * 40),
