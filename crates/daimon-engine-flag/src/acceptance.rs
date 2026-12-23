@@ -123,6 +123,9 @@ pub struct Accepted {
     pub report_sha256: String,
     /// The rows let go by a person's word, with its citation.
     pub words: BTreeMap<String, String>,
+    /// Until when the report speaks for the conversation: the owner does not
+    /// change after it.
+    pub until: u64,
 }
 
 const HOW: &str = "Clear a row by a production scenario that shows it (its catalog row, then a new release), \
@@ -175,10 +178,27 @@ fn lacks(row: &Row, report: &Report) -> Result<Vec<String>, String> {
     Ok(why)
 }
 
+/// Whether it cites a message, in the one way to write it: a leading zero
+/// would make two citations of one message.
 fn telegram(citation: &str) -> bool {
-    citation
-        .strip_prefix("telegram:")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    citation.strip_prefix("telegram:").is_some_and(|n| {
+        !n.starts_with('0') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// The messages the catalog's own decisions cite, with their row: each has
+/// decided already.
+fn decided(catalog: &str) -> BTreeMap<&str, &str> {
+    catalog
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix("| ")?.strip_suffix(" |")?;
+            let mut cells = line.split(" | ").map(str::trim);
+            let id = cells.next()?;
+            let citation = cells.last()?.split(' ').nth(1)?;
+            telegram(citation).then_some((citation, id))
+        })
+        .collect()
 }
 
 fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result<Accepted, String> {
@@ -213,7 +233,7 @@ fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result
         return Err(format!("the report is not of the last 24 hours; {again}"));
     }
     let rows = rows(catalog);
-    let mut cited = BTreeSet::new();
+    let (decided, mut cited) = (decided(catalog), BTreeSet::new());
     for (id, citation) in &report.words {
         if !rows.iter().any(|r| r.id == *id) {
             return Err(format!("the word for {id} names no row of the v1 list"));
@@ -221,6 +241,11 @@ fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result
         if !telegram(citation) {
             return Err(format!(
                 "the word for {id} cites no message of the person ({citation})"
+            ));
+        }
+        if let Some(row) = decided.get(citation.as_str()).filter(|row| *row != id) {
+            return Err(format!(
+                "{citation}, given as the word for {id}, already decides {row} in the catalog: one word lets go of one row"
             ));
         }
         if !cited.insert(citation) {
@@ -266,6 +291,7 @@ fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result
             commit: built.to_string(),
             report_sha256: catalogue_sha256(text),
             words,
+            until: report.made_at.saturating_add(VALID_MS),
         });
     }
     Err(format!(

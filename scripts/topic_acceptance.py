@@ -68,6 +68,7 @@ MEASURES = {
     'agreements': 'SELECT count(*) FROM team_tasks WHERE chat_id = :chat AND (owner_topic = :topic OR created_by_topic = :topic)',
     'files:out': f"SELECT count(*) FROM topic_publications WHERE session_id IN {S} AND kind = 'artifact'",
 }
+COMMANDS = v1_acceptance.ROOT / 'src' / 'commands.rs'
 KINDS = ('kind:media', 'kind:forward', 'kind:voice', 'kind:quote')
 HARNESSES = ('harness:claude', 'harness:codex', 'harness:antigravity', 'harness:muse')
 
@@ -84,6 +85,30 @@ def open_store(path):
     return db
 
 
+def aliases(source=None):
+    """{name: the names of the same command}, from the Gateway's own table:
+    the arms of `parse_command` (`"/topic" | "/new-topic" => ...`)."""
+    source = COMMANDS.read_text() if source is None else source
+    body = re.search(r'^pub fn parse_command\(.*?^}', source, re.M | re.S)
+    arms = re.findall(r'^\s*("/[^=\n]*?)(?: if [^=\n]*)? => ', body[0], re.M) if body else []
+    out = {}
+    for arm in arms:
+        names = {n.lower() for n in re.findall(r'"/([^"]+)"', arm)}
+        for n in names:
+            out[n] = out.get(n, frozenset()) | names
+    if len(out) < 20:
+        raise ValueError(f'{COMMANDS} has no command table this can read')
+    return out
+
+
+def command_of(text):
+    """The command a text gives, read as `normalize_command` (src/telegram.rs)
+    does. One that names another bot counts too: too much use, never too
+    little."""
+    word = (text.split(maxsplit=1) or [''])[0]
+    return word.lstrip('/').split('@')[0].lower() if word.startswith('/') else ''
+
+
 def messages(db, human, chat):
     """(topic, message, forwarded) of what the person sent in the chat."""
     # The engine keeps a forward's origin beside the message, not in it.
@@ -96,13 +121,13 @@ def messages(db, human, chat):
 
 def seen(db, human, chat, topic):
     """The evidence of the messages: kinds in this topic, commands in any."""
-    n = dict.fromkeys((*KINDS, 'goal'), 0)
+    n, same = dict.fromkeys((*KINDS, 'goal'), 0), aliases()
     answers = []
     for thread, m, forwarded in messages(db, human, chat):
-        if command := re.match(r'/([a-zA-Z_]+)', m.get('text') or m.get('caption') or ''):
-            key = f'command:{command[1].lower()}'
-            n[key] = n.get(key, 0) + 1
-            n['goal'] += key == 'command:goal' and thread == topic
+        if command := command_of(m.get('text') or m.get('caption') or ''):
+            for name in same.get(command, {command}):
+                n[f'command:{name}'] = n.get(f'command:{name}', 0) + 1
+            n['goal'] += command == 'goal' and thread == topic
         if thread != topic:
             continue
         answered = m.get('reply_to_message') or {}
@@ -157,8 +182,10 @@ def words(given, db, human, chat):
     out = {}
     for item in given:
         row, _, message = item.partition('=')
-        if not message.isdigit() or row in out:
-            raise ValueError(f'--word {item}: want ROW=MESSAGE_ID, one per row')
+        if not re.fullmatch('[1-9][0-9]*', message) or row in out:
+            raise ValueError(f'--word {item}: want ROW=MESSAGE_ID, one per row, the number as Telegram gives it')
+        if f'telegram:{message}' in out.values():
+            raise ValueError(f'--word {item}: that message already lets go of another row')
         out[row] = f'telegram:{message}'
     if out:
         written = {m.get('message_id') for _, m, _ in messages(db, human, chat)}
@@ -175,17 +202,20 @@ def make(key, entry, store, wanted, record, given=(), now=None, replaces=None):
         raise ValueError(f'this binary is of {wanted["commit"]}, no commit: build the release from a clean checkout')
     if record['commit'] != wanted['commit'] or record['catalogue_sha256'] != wanted['catalogue_sha256']:
         raise ValueError(f'the acceptance run is of {record["commit"]}, and this release is {wanted["commit"]}, or their catalogs differ')
-    chat, topic = map(int, (replaces or key).split(':'))
+    # A topic that takes over another keeps what it uses itself: both count.
+    measured = [tuple(map(int, k.split(':'))) for k in dict.fromkeys((key, replaces or key))]
+    chat, topic = measured[0]
     human = int(entry['human'])
     terms = {part for r in wanted['rows'] for u in r['used'] for part in u.split('+')} - {'always', 'none'}
     terms |= {f'surface:{s}' for r in wanted['rows'] for s in r['surfaces'] if s not in ('telegram', 'daimon', 'owner')}
     with contextlib.closing(open_store(store)) as db:
+        found = [evidence(db, terms, entry, human, *place) for place in measured]
         return {
             'schema': wanted['schema'], 'conversation': key, 'commit': wanted['commit'],
             'catalogue_sha256': wanted['catalogue_sha256'], 'accepted_commit': record['commit'],
             'made_at': int(time.time() * 1000) if now is None else now,
-            'measured': replaces or key, 'evidence': evidence(db, terms, entry, human, chat, topic),
-            'settings': {s: is_set(s, entry, db, human, *map(int, key.split(':')))
+            'measured': [f'{c}:{t}' for c, t in measured], 'evidence': {t: max(f[t] for f in found) for t in sorted(terms)},
+            'settings': {s: is_set(s, entry, db, human, chat, topic)
                          for s in sorted({s for r in wanted['rows'] for s in r['settings']})},
             'words': words(given, db, human, chat),
         }
@@ -209,7 +239,7 @@ def main():
     p.add_argument('key')
     for name in ('--entry', '--flag', '--store', '--out'):
         p.add_argument(name, required=True)
-    p.add_argument('--replaces', metavar='KEY', help='the conversation a fresh topic takes over: its use is the one measured')
+    p.add_argument('--replaces', metavar='KEY', help='the conversation a fresh topic takes over: its use counts too')
     p.add_argument('--word', action='append', default=[], metavar='ROW=MESSAGE_ID')
     p.add_argument('--record', help='the acceptance record, when it is already here (else fetched with gh)')
     a = p.parse_args()
@@ -219,7 +249,7 @@ def main():
         record = v1_acceptance.read_record(a.record, wanted['commit']) if a.record else v1_acceptance.release(wanted['commit'])
         report = make(a.key, json.loads(pathlib.Path(a.entry).read_text()), a.store, wanted, record, a.word, replaces=a.replaces)
         if not any(n for e, n in report['evidence'].items() if not e.startswith(('command:', 'harness:', 'surface:'))):
-            print(f'{report["measured"]} has no use in the store: if it takes over another conversation, name that one with --replaces', file=sys.stderr)
+            print(f'{" and ".join(report["measured"])}: no use in the store. If it takes over another conversation, name that one with --replaces', file=sys.stderr)
         pathlib.Path(a.out).write_text(json.dumps(report, indent=1) + '\n')
         code, verdict = flag(a.flag, a.key, pathlib.Path(a.out).resolve())
     except (ValueError, KeyError, OSError, sqlite3.Error, subprocess.SubprocessError) as e:

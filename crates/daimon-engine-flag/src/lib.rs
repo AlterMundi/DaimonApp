@@ -192,6 +192,10 @@ pub enum FlagError {
         /// Where the handover is.
         at: Step,
     },
+    /// Its acceptance report does not speak for the conversation any more:
+    /// the owner did not change.
+    #[error("handover {0} does not flip: {1}")]
+    Unaccepted(String, String),
     /// The conditional write found owner, revision or position changed.
     #[error("conversation {0}: owner, revision or journal position changed; nothing was written")]
     Conflict(ConversationKey),

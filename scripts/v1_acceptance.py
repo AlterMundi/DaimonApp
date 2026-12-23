@@ -10,10 +10,11 @@ A row is `shown` only when every surface has its production scenario and
 nothing is open. A scenario on the test entry, an adapter or a library is
 kept in its own column and never counts as shown.
 
-The case is the name its runner gives it when it passes, or a part of it; for
-a Rust test, its function's name. In a suite that names its cases per route
-(ROUTED), a case that names a route is that route's; one that names none, as
-`J11 `, must pass on every route the suite requires, unless SKIPS says why not.
+The case is the whole name its runner gives it when it passes, never a part of
+it; for a Rust test, its function's name. In a suite that names its cases per
+route (ROUTED), a case that names a route is that route's. A test scenario may
+name none, as `J11` for `J11 codex`: it must pass on every route the suite
+requires, unless SKIPS says why not.
 
   python3 -B scripts/v1_acceptance.py [--summary] [--base-ref REF]
       the catalog alone: every table line well formed, every named file
@@ -30,6 +31,7 @@ a Rust test, its function's name. In a suite that names its cases per route
       the whole run passed: no record, no release. With --bin, the core's
       binaries in DIR must have been built from that commit, unchanged.
 """
+import ast
 import hashlib
 import json
 import pathlib
@@ -76,10 +78,13 @@ SURFACES = ('telegram', 'web', 'miniapp', 'voice', 'daimon', 'owner', 'matrix')
 # away. The rest are measured by scripts/topic_acceptance.py.
 USED = re.compile(r'(always|none|[a-z]+(:[a-z_]+)?(\+[a-z]+(:[a-z_]+)?)*)')
 SETTING = re.compile(r'[a-z_]+([.:][a-z_-]+)?')
+STATEMENT = re.compile(r'Given \S.*\bthen \S.*')
 # A human decision about one row: its date, where it is written, and what it
-# allows. One citation decides one row; a word given in bulk decides none.
-DECISION = re.compile(r'\d{4}-\d\d-\d\d '
-                      r'(telegram:\d+|https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+#(?:issuecomment-|discussion_r)\d+)'
+# allows. One citation decides one row; a word given in bulk decides none. A
+# message has one way to be written, with no leading zero (as acceptance.rs).
+DECISION = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2} '
+                      r'(telegram:[1-9][0-9]*|https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull)/[1-9][0-9]*'
+                      r'#(?:issuecomment-|discussion_r)[1-9][0-9]*)'
                       r' ((?:class|missing|scenario|open|surface|used|set|move)(?:, (?:class|missing|scenario|open|surface|used|set|move))*)')
 RECORD = 'daimon-acceptance-record/1'
 
@@ -165,18 +170,68 @@ def routes_of(case, known):
     return {w.rstrip(':') for w in case.split()} & known
 
 
-def missing(ran, path, case, known):
+def literals(path, source):
+    """The names a suite can give its cases: its whole string literals, those
+    with a part filled in as patterns; its functions, for Rust and unittest; the
+    `name: "..."` of the conformance suite."""
+    if path.endswith('.rs'):
+        return set(re.findall(r'\bname: "([^"]+)"' if suite(path) == 'conformance' else r'\bfn (\w+)', source)), []
+    whole, patterns = set(), []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            whole.add(node.value)
+        elif isinstance(node, ast.FunctionDef):
+            whole.add(node.name)
+        elif isinstance(node, ast.JoinedStr):
+            fixed = [v.value if isinstance(v, ast.Constant) else None for v in node.values]
+            if len(''.join(f or '' for f in fixed).strip()) > 1:
+                patterns.append(re.compile(''.join('(.+)' if f is None else re.escape(f) for f in fixed)))
+    return whole, patterns
+
+
+def written(path, case, names):
+    """Whether a suite gives a case this whole name (`J11` for a family of a
+    routed one). `names` caches each suite's literals."""
+    if path not in names:
+        p = ROOT / path
+        names[path] = literals(path, p.read_text()) if p.is_file() else (set(), [])
+    whole, patterns = names[path]
+    if not identifies(case):
+        return False
+    if suite(path) in ROUTED:
+        if any(p.pattern.startswith(re.escape(case) + r'\ ') for p in patterns):
+            return True
+        # These print the route before the name.
+        route, _, rest = case.partition(' ')
+        if suite(path) != 'journeys' and any(route in routes for routes in ROUTED.values()):
+            case = rest
+
+    def filled(p):
+        """What fills a part is a word, or a name written in the suite."""
+        m = p.fullmatch(case)
+        return m and all(g in whole or re.fullmatch(r'[\w-]+', g) for g in m.groups())
+    return case in whole or any(filled(p) for p in patterns)
+
+
+def identifies(case):
+    """A name somebody can look up: written whole, and with a word in it."""
+    return case == case.strip() and re.search(r'\w\w', case) is not None
+
+
+def missing(ran, path, case, known, whole=False):
     """What of a named case did not pass: [''] for the case, or the routes it
-    did not pass on; [] when it passed."""
+    did not pass on; [] when it passed. `whole`: no family of cases counts."""
     s, got = suite(path), ran.get(suite(path), ())
+    if not identifies(case):
+        return ['']
     if s == 'cargo':
         return [] if any(c.rsplit('::', 1)[-1] == case for c in got) else ['']
+    if whole or s not in ROUTED or routes_of(case, known):
+        return [] if case in got else ['']
 
     def match(c):
-        # A conformance record is `route case`: the case is matched whole.
-        return c.split(' ', 1)[-1] == case if s == 'conformance' else case in c
-    if s not in ROUTED or routes_of(case, known):
-        return [] if any(match(c) for c in got) else ['']
+        # journeys.py gives `J11 route` for the family J11, the others `route case`.
+        return c.startswith(case + ' ') if s == 'journeys' else c.split(' ', 1)[-1] == case
     skipped = SKIPS.get((s, case), {})
     return [r for r in ROUTED[s] if r not in skipped
             and not any(match(c) and r in routes_of(c, known) for c in got)]
@@ -229,7 +284,7 @@ def check(ran=None, not_run=(), text=None):
     table, errors = rows(CATALOG.read_text() if text is None else text)
     sys.path.insert(0, str(ROOT / 'tests' / 'core_routes'))
     from routes import ROUTES  # noqa: E402 - the routes the suites run
-    known, seen, files, cited = set(ROUTES), set(), {}, {}
+    known, seen, files, names, cited = set(ROUTES), set(), {}, {}, {}
     for r in table:
         def fail(what, r=r):
             errors.append(f'{CATALOG.name}:{r.line}: {r.id}: {what}')
@@ -246,27 +301,29 @@ def check(ran=None, not_run=(), text=None):
             if not p.is_file():
                 fail(f'{path} does not exist')
                 continue
-            source = files.setdefault(path, p.read_text())
-            # journeys.py names its cases per route (f'J11 {r}'): this run's names are checked with --ran.
-            written = case.strip() in source or case.strip().replace("'", "\\'") in source
-            if not written and suite(path) != 'journeys':
-                fail(f'{case!r} not written in {path}')
-            for route in missing(ran, path, case, known) if ran is not None and suite(path) not in not_run else ():
+            if not written(path, case, names):
+                fail(f'{case!r} is not the whole name of a case of {path}')
+            whole = any((path, case) in named for named in r.production.values())
+            if whole and suite(path) in ROUTED and not routes_of(case, known):
+                fail(f'{case!r} of {path} names no route: a production scenario is one case')
+            for route in missing(ran, path, case, known, whole) if ran is not None and suite(path) not in not_run else ():
                 fail(f'{case!r} of {path} did not pass{f" on {route}" if route else ""} in this run')
         if r.decision not in EMPTY:
             m = DECISION.fullmatch(r.decision)
             if not m:
                 fail(f'decision {r.decision!r}: want `YYYY-MM-DD CITATION WHAT`, CITATION telegram:MESSAGE or a GitHub comment link, '
                      'WHAT of class, missing, scenario, open, surface, used, set, move')
-            elif m[1] in cited:
-                fail(f'its citation already decides {cited[m[1]]}: one word decides one row')
+            elif (said := citation(m[1])) in cited:
+                fail(f'its citation already decides {cited[said]}: one word decides one row')
             else:
-                cited[m[1]] = r.id
+                cited[said] = r.id
         if not r.v1:
             continue
         if r.legacy:
             fail(f'a v1 row needs its {WIDTH} cells')
             continue
+        if not STATEMENT.fullmatch(r.scenario):
+            fail('its scenario does not say `Given ..., when ..., then ...`')
         for part in r.malformed:
             fail(f'production cell {part!r}: want `SURFACE: missing` or one `path::case` per SURFACE line, SURFACE of {", ".join(SURFACES)}')
         if not r.production and not r.malformed:
@@ -289,6 +346,12 @@ def check(ran=None, not_run=(), text=None):
     return errors, counts, v1
 
 
+def citation(text):
+    """What a citation cites, however its link is written: one message, or one
+    comment (its number is GitHub's own, the same under issues and pull)."""
+    return text if text.startswith('telegram:') else text.rsplit('#', 1)[1]
+
+
 def parts(cell):
     return [] if cell in EMPTY else [p for p in cell.split('; ') if p.strip()]
 
@@ -298,15 +361,17 @@ def compare(base_text, text):
     decision of a person, new in this change, in the row that loses."""
     before, errors = rows(base_text)
     errors = [f'base: {e}' for e in errors]
-    now, sources = {r.id: r for r in rows(text)[0]}, {}
+    now, names = {r.id: r for r in rows(text)[0]}, {}
     old = {r.id: r for r in before}
     # A base from before the gate has no status: today's state is frozen here.
     frozen = any(r.v1 and r.legacy for r in before)
 
-    def written(path, case):
-        if path not in sources:
-            sources[path] = (ROOT / path).read_text() if (ROOT / path).is_file() else ''
-        return case.strip() in sources[path] or case.strip().replace("'", "\\'") in sources[path]
+    def lost(before, after):
+        """The scenarios that left a cell, and the one of them that its suite
+        still runs. Before the gate a case could be named by a part of it."""
+        gone = [(p, c) for p, c in before if (p, c) not in after
+                and not (frozen and any(p == q and c.strip() in d for q, d in after))]
+        return gone, next((c for p, c in gone if written(p, c.strip(), names)), None)
     for rid in sorted(set(old) | set(now)):
         was, new = old.get(rid), now.get(rid)
         fresh = new is not None and (was is None or new.decision != was.decision)
@@ -334,11 +399,10 @@ def compare(base_text, text):
             continue
         # A scenario leaves only when its case was renamed or removed in the
         # suite and another takes its place.
-        gone = [x for x in was.refs() if x not in new.refs()]
+        gone, kept = lost(was.refs(), new.refs())
         added = [x for x in new.refs() if x not in was.refs()]
-        kept = [x for x in gone if written(*x)]
         if kept:
-            loses('scenario', f'it no longer names {kept[0][1]!r}, which its suite still runs')
+            loses('scenario', f'it no longer names {kept!r}, which its suite still runs')
         elif len(gone) > len(added):
             loses('scenario', f'it lost the scenario {gone[0][1]!r} and names no other in its place')
         if frozen:
@@ -346,6 +410,10 @@ def compare(base_text, text):
         for s, named in was.production.items():
             if s not in new.production:
                 loses('surface', f'it no longer names the surface {s}')
+                continue
+            _, kept = lost(named, new.production[s])
+            if kept:
+                loses('scenario', f'it no longer names {kept!r} on {s}, which its suite still runs')
             elif len(new.production[s]) < len(named):
                 loses('scenario', f'it has fewer production scenarios on {s}')
         if len(parts(new.open)) > len(parts(was.open)):
@@ -362,11 +430,33 @@ def compare(base_text, text):
     return errors
 
 
+def says(r):
+    """The cells of a row that say what it asks and what shows it."""
+    out = {'statement': [r.scenario], 'owner': [r.owner], 'class': [r.cls], 'basis': [r.basis], 'gate': [r.gate],
+           'test scenarios': [f'{p}::{c}' for p, c in r.tests], 'open': parts(r.open), 'used': r.used, 'set': r.settings}
+    for s, named in r.production.items():
+        out[f'production on {s}'] = [f'{p}::{c}' for p, c in named] or ['missing']
+    return out
+
+
 def claims(base_text, text):
     """What a reviewer has to read: whether a scenario shows its row is a
-    judgement this script cannot make."""
+    judgement this script cannot make. Every change of what a row asks or of
+    its evidence is printed, also when it stays shown."""
     was = {r.id: r for r in rows(base_text)[0]}
     out = []
+    for r in rows(text)[0]:
+        if (old := was.get(r.id)) is None:
+            continue
+        before, after = says(old), says(r)
+        for cell in dict.fromkeys([*before, *after]):
+            # A row from before the gate had none of the later cells.
+            if old.legacy and (cell in ('used', 'set') or cell.startswith('production')):
+                continue
+            a, b = before.get(cell, []), after.get(cell, [])
+            if a != b:
+                out.append(f'review: {r.id}{" (shown)" if r.v1 and r.shown else ""} changes its {cell}: '
+                           + '; '.join([f'- {x}' for x in a if x not in b] + [f'+ {x}' for x in b if x not in a] or ['order']))
     for r in rows(text)[0]:
         old = was.get(r.id)
         if r.v1 and r.shown and not (old and old.shown):

@@ -461,19 +461,22 @@ class Production:
 
 
 def j2_killed(route):
-    e = Production(route)
+    e, resident = Production(route), None
     try:
         for what, how in (('In a tool', 'work_first=speak,tool_ms=6000'), ('Thinking', 'slow=6000')):
             lost = e.say(f'{what} [fixture:{how}]')
             e.wait('the turn at work', lambda: received(e, what) and (
                 'slow' in how or any(f'Understood: {what}' in m['text'] for m in e.bot.sent)))
             time.sleep(0.5)
+            # One worker for the turns of the session, not one each.
+            assert resident in (None, e.worker()), 'another worker for the next turn'
             following = e.kill_worker(unread=f'After: {what}' if what == 'Thinking' else None) or e.say(f'After: {what}')
             e.wait('the next message served', lambda: e.outcome(following) == 'settled')
             # It is settled in the core before it is sent.
             e.wait('its answer shown', lambda: any(f'After: {what}' in m['text'] for m in list(e.bot.sent)))
             assert (received(e, what), received(e, f'After: {what}')) == (2, 1), 'sent again'
             told = sum('cannot confirm' in m['text'] for m in e.bot.sent)
+            resident = e.worker()
             assert (e.outcome(lost), told) == ('uncertain', 1), (e.outcome(lost), told)
             with e.bot.lock:
                 assert not any('esolve' in m['text'] for m in e.bot.sent), e.bot.sent

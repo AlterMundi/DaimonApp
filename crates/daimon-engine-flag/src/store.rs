@@ -139,6 +139,31 @@ fn handover_by_id(conn: &Connection, id: &str) -> Result<Option<Handover>, FlagE
     Ok(handovers(conn, "id = ?1", &id)?.pop())
 }
 
+/// The acceptance a handover began under, as its history keeps it.
+fn acceptance_in(conn: &Connection, h: &Handover) -> Result<Value, FlagError> {
+    let events = conn
+        .prepare("SELECT event FROM history WHERE conversation = ?1 ORDER BY seq")?
+        .query_map(params![h.conversation.as_str()], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for e in &events {
+        let mut e: Value = serde_json::from_str(e)?;
+        if e["event"] == "begun" && e["handover"] == h.id.as_str() {
+            return Ok(e["acceptance"].take());
+        }
+    }
+    Ok(Value::Null)
+}
+
+/// Why this acceptance does not speak for its conversation any more.
+fn over(accepted: &Value, now: u64) -> Option<String> {
+    match accepted["until"].as_u64() {
+        _ if accepted.is_null() => None,
+        Some(until) if now <= until => None,
+        Some(_) => Some("its acceptance report is over 24 hours old".into()),
+        None => Some("its acceptance report does not say until when it holds".into()),
+    }
+}
+
 fn put_handover(tx: &Transaction<'_>, h: &Handover) -> Result<(), FlagError> {
     tx.execute(
         "INSERT INTO handovers(id, conversation, from_engine, to_engine, expected_revision, step, position, bundle, writer, lease_until, started_at)
@@ -488,23 +513,20 @@ impl FlagStore {
 
     /// Why a handover into the new core must not go on to its flip: it did
     /// not begin under an acceptance report of this release (an earlier
-    /// `daimon-engine-flag` began it, say). `None` when it did, and for any
-    /// other handover.
-    pub fn unaccepted(&self, id: &str) -> Result<Option<String>, FlagError> {
+    /// `daimon-engine-flag` began it, say), or the report is over. `None` when
+    /// it may, and for any other handover. Never asked of one whose owner has
+    /// changed: that one only goes on.
+    pub fn unaccepted(&self, id: &str, now: u64) -> Result<Option<String>, FlagError> {
         let Some(h) = handover_by_id(&self.conn, id)? else {
             return Ok(None);
         };
-        if h.to != Engine::New {
+        if h.to != Engine::New || h.step == Step::Flipped {
             return Ok(None);
         }
-        let at = self.history(&h.conversation)?.into_iter().find_map(|e| {
-            (e["event"] == "begun" && e["handover"] == h.id.as_str())
-                .then(|| e["acceptance"]["commit"].as_str().map(str::to_string))
-                .flatten()
-        });
+        let given = acceptance_in(&self.conn, &h)?;
         let here = crate::acceptance::commit();
-        Ok(match at {
-            Some(c) if c == here => None,
+        Ok(match given["commit"].as_str() {
+            Some(c) if c == here => over(&given, now),
             Some(c) => Some(format!(
                 "it began under an acceptance report of {c}, and this release is {here}"
             )),
@@ -1219,6 +1241,13 @@ impl FlagStore {
             });
         }
         let key = h.conversation.clone();
+        // In the transaction that changes the owner: a report that ended
+        // since the last look moves nothing.
+        if h.to == Engine::New
+            && let Some(why) = over(&acceptance_in(&tx, &h)?, now)
+        {
+            return Err(FlagError::Unaccepted(id.into(), why));
+        }
         let position = cursor_in(&tx, &key, h.from)?;
         if h.position != Some(position) {
             return Err(FlagError::Conflict(key));

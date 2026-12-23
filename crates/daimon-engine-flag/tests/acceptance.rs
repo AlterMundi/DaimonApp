@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use daimon_engine_flag::acceptance::Accepted;
-use daimon_engine_flag::{ConversationKey, Engine, FlagStore, WriterEvidence};
+use daimon_engine_flag::{ConversationKey, Engine, FlagError, FlagStore, WriterEvidence};
 use serde_json::{Value, json};
 
 const KEY: &str = "100:8";
@@ -38,7 +38,7 @@ fn report(dir: &Path, words: bool) -> String {
             settings[s.as_str().unwrap()] = json!(true);
         }
         if words {
-            said[row["id"].as_str().unwrap()] = json!(format!("telegram:{n}"));
+            said[row["id"].as_str().unwrap()] = json!(format!("telegram:{}", n + 1));
         }
     }
     let now = std::time::SystemTime::now()
@@ -124,6 +124,7 @@ fn a_handover_begun_some_other_way_does_not_flip_and_can_be_aborted() {
             commit: commit.into(),
             report_sha256: String::new(),
             words: std::collections::BTreeMap::new(),
+            until: u64::MAX,
         });
         let id = {
             let mut s = FlagStore::open(&path).unwrap();
@@ -150,4 +151,57 @@ fn a_handover_begun_some_other_way_does_not_flip_and_can_be_aborted() {
         assert!(cli(&[store, "abort", &id, "no"]).0);
         assert_eq!(cli(&[store, "owner", KEY]).1["engine"], "old");
     }
+}
+
+/// Judged when it begins and again when the owner changes; once it changed,
+/// the end of the report holds nothing.
+#[test]
+fn a_report_that_ended_meanwhile_does_not_flip_and_never_holds_a_flipped_one() {
+    let accepted = Accepted {
+        commit: daimon_engine_flag::acceptance::commit().into(),
+        report_sha256: String::new(),
+        words: std::collections::BTreeMap::new(),
+        until: 100,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = FlagStore::open(&dir.path().join("flag.sqlite")).unwrap();
+    let far = u64::MAX / 4;
+    let mut verified = |key: &ConversationKey| {
+        let h = s
+            .begin_with(key, Engine::New, 1, far, Some(&accepted))
+            .unwrap();
+        s.at_rest(&h.id, 2).unwrap();
+        s.writer_yielded(&h.id, Some(WriterEvidence::NotDeclared), 3)
+            .unwrap();
+        s.exported(&h.id, "d", 4).unwrap();
+        s.positioned(&h.id, 5).unwrap();
+        s.imported(&h.id, 6).unwrap();
+        s.verified(&h.id, true, 7).unwrap();
+        h.id
+    };
+    let (late, good) = (ConversationKey::new("1:1"), ConversationKey::new("1:2"));
+    let cut = ConversationKey::new("1:3");
+    let (a, b, c) = (verified(&late), verified(&good), verified(&cut));
+    assert!(s.unaccepted(&a, 100).unwrap().is_none());
+    assert!(s.unaccepted(&a, 101).unwrap().unwrap().contains("24 hours"));
+    assert!(matches!(s.flip(&a, 101), Err(FlagError::Unaccepted(..))));
+    assert_eq!(s.owner(&late).unwrap().engine, Engine::Old);
+    s.abort(&a, "over", 102).unwrap();
+
+    s.flip(&b, 100).unwrap();
+    assert!(s.unaccepted(&b, far).unwrap().is_none());
+    s.flip(&c, 100).unwrap();
+    s.release(&b, 501).unwrap();
+    // A driver that starts again releases what flipped, so nothing is left
+    // for a release of its own.
+    let left: Vec<_> = s.recover(502).unwrap().into_iter().map(|h| h.id).collect();
+    assert_eq!(left, std::slice::from_ref(&c));
+    assert!(matches!(s.release(&c, 503), Err(FlagError::NoHandover(_))));
+    for key in [&good, &cut] {
+        assert_eq!(s.owner(key).unwrap().engine, Engine::New);
+        assert!(s.handover(key).unwrap().is_none());
+    }
+    // And the way back asks for none.
+    let back = s.begin(&good, Engine::Old, 600, far).unwrap();
+    assert!(s.unaccepted(&back.id, far).unwrap().is_none());
 }

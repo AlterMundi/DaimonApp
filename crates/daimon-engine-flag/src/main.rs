@@ -98,9 +98,9 @@ fn judged(args: &[String]) -> Result<Value, String> {
 /// The flip. A handover into the new core that did not begin under a report
 /// of this release does not flip; it can still be aborted.
 fn flip(store: &mut FlagStore, id: &str, t: u64) -> Result<Value, String> {
-    match store.unaccepted(id).map_err(|e| e.to_string())? {
+    match store.unaccepted(id, t).map_err(|e| e.to_string())? {
         Some(why) => Err(format!(
-            "handover {id} does not flip: {why}; abort it and begin again with this release"
+            "handover {id} does not flip: {why}; abort it and begin again, with a new report of this release"
         )),
         None => value(store.flip(id, t)),
     }

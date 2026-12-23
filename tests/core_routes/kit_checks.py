@@ -3642,6 +3642,7 @@ def k54_entry():
         for _ in range(2):  # one notice, also after a restart
             served(lambda health, view: 'over the limit' in health['standing_identity'] and open_now(view)
                    and len(told(view)) == 1)
+            assert own(given()) == 'I am Kit.', 'not the last valid revision'
         file.write_text('I am Kit again.')
         served(lambda health, view: health['standing_identity'] == 'valid' and len(told(view)) == 2
                and own(given()) == 'I am Kit again.')

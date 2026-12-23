@@ -28,6 +28,10 @@ A7. (#1848) with no valid standing identity the entry still refuses to
     start, and the identity incident is opened before it does, also to the
     configured general; refused twice, it opens one; the next start that
     serves resolves it.
+A11. an identity that stops being valid while a valid revision is kept: the
+    entry goes on, also through a start (what its harness is given is K54's),
+    opens one incident, tells the general and the person once; valid again, it
+    is resolved and both are told.
 A8. (#1848 r2) a second entry for the same conversation, blocked by the
     writer lock, with no valid identity, reports nothing and leaves the
     serving producer's state alone.
@@ -155,13 +159,29 @@ def general_on_the_new_core():
 
 
 def loop_brake():
-    with Rig(alerts=alerts_config(general=None),
-             core={'automatic_limit': 3, 'human_goal_limit': 3, 'wait_backoff_ms': 0}) as x:
-        x.say('Start [fixture:goal=Polish the draft,repeat_continuations]')
-        braked = wait('braked', lambda: [o for o in published(x) if o['phase'] == 'loop_brake'], 60)
-        assert braked[0]['revision'] == 1, braked
-        x.say('Enough, the draft is done [fixture:goal_clear]')
-        wait('resolved', lambda: any(o['phase'] == 'loop_brake' and o['revision'] == 2 for o in published(x)), 60)
+    # The same answer again and again, and nothing at all.
+    for start in (lambda x: x.say('Start [fixture:goal=Polish the draft,repeat_continuations]'),
+                  lambda x: x.say('/goal', {'command': '/goal', 'args': 'Say nothing [fixture:reply_empty]'})):
+        with Rig(alerts=alerts_config(general=None),
+                 core={'automatic_limit': 3, 'human_goal_limit': 3, 'wait_backoff_ms': 0}) as x:
+            braked_and_lifted(x, start)
+
+
+def braked_and_lifted(x, start):
+    start(x)
+    braked = wait('braked', lambda: [o for o in published(x) if o['phase'] == 'loop_brake'], 60)
+    assert braked[0]['revision'] == 1, braked
+
+    def seen():
+        now = x.observe()
+        [goal] = now['goals']
+        return goal['status'], bool(goal.get('braked')), sum(1 for t in now['turns'] if t['continuation'])
+    paused = seen()
+    assert paused[:2] == ('active', True) and paused[2] >= 1, paused
+    time.sleep(3)
+    assert seen() == paused, 'it went on'
+    x.say('Enough, the draft is done [fixture:goal_clear]')
+    wait('resolved', lambda: any(o['phase'] == 'loop_brake' and o['revision'] == 2 for o in published(x)), 60)
 
 
 def braked_goal(x):
@@ -269,6 +289,32 @@ def identity_refusal():
              lambda: any(t['dedup'].endswith(f'{opened["incident_id"]}:resolved') for t in journal(x, GENERAL)), 30)
 
 
+def identity_kept():
+    with Rig(alerts=alerts_config(), standing_identity=standing) as x:
+        x.flag('assign', GENERAL, 'old')
+        x.say('Hello')
+        wait('the answer', lambda: x.texts('Hello'))
+        (x.root / 'identity.md').write_text('You are another being.\n')
+        (x.root / 'identity.md').chmod(0o666)
+
+        def stages():
+            return [o['revision'] for o in published(x) if o['phase'] == 'identity']
+        wait('the incident', stages, 60)
+        for n in range(2):
+            x.restart()
+            x.say(f'Still {n}')
+            wait('the answer', lambda n=n: x.texts(f'Still {n}'))
+        [incident] = {o['incident_id'] for o in published(x) if o['phase'] == 'identity'}
+
+        def general():
+            return [t['dedup'].rsplit(':', 1)[1] for t in journal(x, GENERAL) if incident in t['dedup']]
+        assert (set(stages()), general(), len(x.texts('file is not valid'))) == ({1}, ['open'], 1), (stages(), general(), x.bot.sent)
+        (x.root / 'identity.md').chmod(0o600)
+        wait('resolved', lambda: 2 in stages(), 60)
+        wait('the general hears it ended', lambda: general() == ['open', 'resolved'], 30)
+        wait('the person is told', lambda: x.texts('valid again'), 30)
+
+
 def blocked_duplicate():
     with Rig(alerts=alerts_config(), standing_identity=standing) as x:
         x.flag('assign', GENERAL, 'old')
@@ -324,5 +370,6 @@ if __name__ == '__main__':
          ('A5 the receiving general keeps an alert once and its goal stays braked', receiving_general),
          ('A6 a crash after an acceptance replays the same content, one incident', crash_after_acceptance),
          ('A7 a start refused for the identity opens its incident first, and tells the general', identity_refusal),
+         ('A11 an identity no longer valid: it goes on, all are told once, and once when valid', identity_kept),
          ('A8 a duplicate blocked by the writer lock leaves the producer alone', blocked_duplicate),
          ('A9 an incident keeps its general across a configuration change', destination_kept)])

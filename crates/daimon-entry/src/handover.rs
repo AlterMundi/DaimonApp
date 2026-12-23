@@ -518,7 +518,7 @@ pub(crate) fn incoming(
         // on: whoever began it with another release aborts here, and the old
         // engine keeps the conversation.
         if h.step != Step::Flipped {
-            match flag.with(|s| s.unaccepted(&h.id)) {
+            match flag.with(|s| s.unaccepted(&h.id, now())) {
                 Some(Ok(None)) => {}
                 Some(Ok(Some(why))) => {
                     let reason = format!("not accepted: {why}");
@@ -639,6 +639,7 @@ mod tests {
             commit: daimon_engine_flag::acceptance::commit().into(),
             report_sha256: String::new(),
             words: std::collections::BTreeMap::new(),
+            until: u64::MAX,
         }
     }
 
@@ -1094,6 +1095,14 @@ mod tests {
                 "other",
                 Some(daimon_engine_flag::acceptance::Accepted {
                     commit: "another".into(),
+                    ..accepted()
+                }),
+            ),
+            // Valid when it began, and over since.
+            (
+                "over",
+                Some(daimon_engine_flag::acceptance::Accepted {
+                    until: now() - 1,
                     ..accepted()
                 }),
             ),

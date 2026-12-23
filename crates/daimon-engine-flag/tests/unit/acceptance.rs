@@ -107,6 +107,26 @@ fn a_word_lets_go_of_its_row_only_and_never_in_bulk() {
     assert!(refusal(judge(&c, nobody)).contains("cites no message"));
     let other = |r: &mut Value| r["words"] = json!({"all": "telegram:7"});
     assert!(refusal(judge(&c, other)).contains("names no row"));
+    // One message has one way to be written, and what it decided it decided.
+    for other in [
+        "telegram:07",
+        "telegram:0",
+        "telegram:",
+        "telegram:+7",
+        "telegram:٧",
+    ] {
+        let twice = |r: &mut Value| r["words"] = json!({"x": "telegram:7", "y": other});
+        assert!(
+            refusal(judge(&c, twice)).contains("cites no message"),
+            "{other}"
+        );
+    }
+    let listed = catalog(&[
+        &c,
+        "| z | s | o | drop | P | core | — | — | — | — | — | — | 2026-12-23 telegram:7 class |",
+    ]);
+    let again = |r: &mut Value| r["words"] = json!({"x": "telegram:7", "y": "telegram:8"});
+    assert!(refusal(judge(&listed, again)).contains("already decides z"));
     let both = judge(&c, |r| {
         r["words"] = json!({"x": "telegram:7", "y": "telegram:8"});
     });
@@ -156,6 +176,8 @@ fn a_report_speaks_for_its_topic_its_commit_its_catalog_and_its_day() {
         assert!(judge(&c, |r| r[field] = value).is_err(), "{field}");
     }
     assert!(judged(&c, "c1", "1:2", "", NOW).is_err());
+    let until = judge(&c, |r| r["made_at"] = json!(NOW - 5)).map(|a| a.until);
+    assert_eq!(until, Ok(NOW - 5 + VALID_MS));
 }
 
 #[test]

@@ -21,6 +21,10 @@ TEST = 'tests/core_journeys/j01_originals.py::J1 every original kept, answered o
 SAID = '2026-12-23 telegram:7 '
 
 
+def own(route):
+    return f'J2 {route}: the production entry goes on after its worker is killed'
+
+
 def row(ref=None, rid='r1', cls='keep', gate='core', still='—', production='telegram: missing', status=None,
         used='always', settings='—', decision='—'):
     """A v1 row; `ref` is a test scenario."""
@@ -42,17 +46,17 @@ def errors(text, ran):
 class Routes(unittest.TestCase):
     def test_a_family_needs_every_required_route_not_another_one(self):
         ran = {'journeys': {'J11 acp-goose'}}
-        got = errors(row(f'{J}::J11 '), ran)
+        got = errors(row(f'{J}::J11'), ran)
         self.assertEqual(sorted(e.rsplit(' on ', 1)[1] for e in got),
                          sorted(f'{r} in this run' for r in gate.V1_ROUTES))
         ran['journeys'] |= {f'J11 {r}' for r in gate.V1_ROUTES}
-        self.assertEqual(errors(row(f'{J}::J11 '), ran), [])
+        self.assertEqual(errors(row(f'{J}::J11'), ran), [])
 
     def test_a_named_route_is_that_route_only(self):
-        ran = {'journeys': {'J2 acp-antigravity: goes on'}}
-        self.assertTrue(errors(row(f'{J}::J2 acp-muse: goes on'), ran))
-        ran['journeys'].add('J2 acp-muse: goes on')
-        self.assertEqual(errors(row(f'{J}::J2 acp-muse: goes on'), ran), [])
+        ran = {'journeys': {own('acp-antigravity')}}
+        self.assertTrue(errors(shown(f"{J}::{own('acp-muse')}"), ran))
+        ran['journeys'].add(own('acp-muse'))
+        self.assertEqual(errors(shown(f"{J}::{own('acp-muse')}"), ran), [])
 
     def test_a_skip_is_only_the_one_written_down(self):
         case = 'goal_continues_while_progressing'
@@ -73,11 +77,11 @@ class Routes(unittest.TestCase):
 
 class Table(unittest.TestCase):
     def test_an_indented_row_is_reported_not_skipped(self):
-        table, errs = gate.rows(' ' + row(f'{J}::J11 '))
+        table, errs = gate.rows(' ' + row(f'{J}::J11'))
         self.assertEqual((table, len(errs)), ([], 1))
 
     def test_a_row_without_its_space_is_reported(self):
-        table, errs = gate.rows(row(f'{J}::J11 ').replace('| r1', '|r1', 1))
+        table, errs = gate.rows(row(f'{J}::J11').replace('| r1', '|r1', 1))
         self.assertEqual((table, len(errs)), ([], 1))
 
     def test_the_catalog_is_well_formed(self):
@@ -93,11 +97,11 @@ class Status(unittest.TestCase):
         self.assertTrue(errors(shown(S1, status='missing'), None))
 
     def test_a_test_scenario_is_refused_as_a_production_one_and_the_other_way(self):
-        for ref in (TEST, f'{J}::J11 ', f'{CONF}::two_phase_submit', 'tests/core_routes/kit_checks.py::K72 Claude runs'):
+        for ref in (TEST, f'{J}::J11', f'{CONF}::two_phase_submit', 'tests/core_routes/kit_checks.py::K72 Claude runs'):
             self.assertTrue(any('does not run on the production entry' in e for e in errors(shown(ref), None)), ref)
         self.assertTrue(any('name it in the production cell' in e for e in errors(row(S1), None)))
         for ref in (f'{J}::J2 codex: the production entry goes on after its worker is killed',
-                    'tests/core_routes/kit_checks.py::K84 a file an answer names arrives in the topic'):
+                    'tests/core_routes/kit_checks.py::K84 a file an answer names arrives in the topic, a stopped one is told'):
             self.assertEqual(errors(shown(ref), None), [], ref)
 
     def test_one_surface_without_its_scenario_leaves_the_row_missing(self):
@@ -122,9 +126,35 @@ class Status(unittest.TestCase):
         for said in ('yes', '2026-12-23 they said so class', '2026-12-23 telegram:7', '2026-12-23 telegram:7 all',
                      '2026-12-23 https://github.com/a/b/issues/1 class'):
             self.assertTrue(errors(row(decision=said), None), said)
+        for said in ('telegram:07', 'telegram:0', 'telegram:٧', 'telegram:+7', 'https://github.com/a/b/issues/1#issuecomment-02'):
+            self.assertTrue(errors(row(decision=f'2026-12-23 {said} move'), None), said)
         self.assertEqual(errors(row(decision='2026-12-23 https://github.com/a/b/issues/1#issuecomment-2 class, move'), None), [])
+        one = '\n'.join(row(rid=r, decision=f'2026-12-23 https://github.com/a/b/{kind}/1#issuecomment-2 move')
+                        for r, kind in (('r1', 'issues'), ('r2', 'pull')))
+        self.assertTrue(any('one word decides one row' in e for e in errors(one, None)))
         bulk = '\n'.join(row(rid=r, decision=SAID + 'move') for r in ('r1', 'r2'))
         self.assertTrue(any('one word decides one row' in e for e in errors(bulk, None)))
+
+
+    def test_a_case_is_named_whole(self):
+        path, name = S1.split('::')
+        passed = {'j_reactions': {name, 'R4 a 429 holds every write; the answer goes first'}}
+        for case in (' ', '  ', '-', 'R', 'R1', 'R1 received', name + ' ', ' ' + name, 'R1 another name'):
+            ref = f'{path}::{case}'
+            self.assertTrue(errors(shown(ref), None) and errors(shown(ref), passed), repr(case))
+            self.assertTrue(errors(row(ref), passed), repr(case))
+        self.assertEqual(errors(shown(S1), passed), [])
+        # A literal of the suite that is no case of it does not pass either.
+        for case in ('answered', 'daimon-entry'):
+            self.assertTrue(errors(shown(f'{path}::{case}'), passed), case)
+
+    def test_a_production_scenario_is_one_case_not_a_family(self):
+        ran = {'journeys': {f'J2 {r}' for r in gate.V1_ROUTES}}
+        self.assertTrue(any('names no route' in e for e in errors(shown(f'{J}::J2'), ran)))
+
+    def test_a_row_says_given_when_then(self):
+        for said in ('', '—', 'z', 'Given x, when y'):
+            self.assertTrue(any('does not say' in e for e in errors(shown(S1).replace('Given x, when y, then z', said), None)), said)
 
 
 class Base(unittest.TestCase):
@@ -165,7 +195,10 @@ class Base(unittest.TestCase):
         self.loses(row(TEST), lambda **k: row(**k), 'scenario')
         self.loses(shown(S1, S2), lambda **k: shown(S1, **k), 'scenario')
         # Another one in its place does not excuse it while its suite runs it.
-        self.loses(row(TEST), lambda **k: row(f'{J}::J11 ', **k), 'scenario')
+        self.loses(row(TEST), lambda **k: row(f'{J}::J11', **k), 'scenario')
+        # Nor does the same case under another surface.
+        web = f'telegram: `{S1}`<br>web: `{S2}`'
+        self.loses(row(production=web), lambda **k: row(production=f'telegram: `{S2}`<br>web: `{S1}`', **k), 'scenario')
         # A renamed case does.
         renamed = TEST.replace('every original kept', 'an earlier name')
         self.assertEqual(gate.compare(row(renamed), row(TEST)), [])
@@ -184,6 +217,14 @@ class Base(unittest.TestCase):
     def test_a_reviewer_is_told_what_a_change_claims(self):
         self.assertEqual(gate.claims(shown(S1), shown(S1)), [])
         self.assertIn('typing while it works', gate.claims(row(), shown(S1))[0])
+        # Also from shown to shown, for whatever the row says or rests on.
+        head = shown(S1)
+        for change, cell in ((head.replace('then z', 'then nothing much'), 'statement'), (head.replace('| owner |', '| nobody |'), 'owner'),
+                             (shown(S2), 'production on telegram'), (shown(S1, surface='web'), 'production on web'),
+                             (shown(S1, ref=TEST), 'test scenarios'), (shown(S1, used='none'), 'used'),
+                             (shown(S1, settings='alerts'), 'set'), (shown(S1, S2), 'production on telegram')):
+            for a, b in ((head, change), (change, head)):
+                self.assertTrue(any(f'(shown) changes its {cell}' in c for c in gate.claims(a, b)), cell)
         self.assertIn('telegram:7', gate.claims(row(), row(decision=SAID + 'move'))[0])
 
     def test_a_surface_a_use_or_a_setting_does_not_go(self):

@@ -95,7 +95,24 @@ class Report(unittest.TestCase):
         self.db.execute('INSERT INTO interaction_creations VALUES(100, 9)')
         self.assertEqual(self.make()['evidence']['creation'], 0)
         got = self.make(replaces='100:9')
-        self.assertEqual((got['evidence']['creation'], got['measured'], got['conversation']), (1, '100:9', '100:8'))
+        self.assertEqual((got['evidence']['creation'], got['measured'], got['conversation']), (1, ['100:8', '100:9'], '100:8'))
+        # What the topic uses itself is not hidden by the one it replaces.
+        self.say(voice={'file_id': 'x'})
+        self.assertEqual([self.make(**m)['evidence']['kind:voice'] for m in ({}, {'replaces': '100:9'}, {'replaces': '100:8'})], [1, 1, 1])
+
+    def test_a_command_counts_under_every_name_the_gateway_gives_it(self):
+        same = report.aliases()
+        for names in (('topic', 'new-topic', 'new_topic'), ('think', 'effort')):
+            self.assertTrue(set(names) <= same[names[0]], names)
+        for n, said in enumerate(('/topic x', '/new-topic x', '/new_topic', '/New_Topic@some_bot x', '  /topic x'), 1):
+            self.say(topic=9, text=said)
+            self.assertEqual(self.make()['evidence']['command:new_topic'], n, said)
+        self.say(caption='/think high', photo=[{}])
+        self.assertEqual(self.make()['evidence']['command:effort'], 1)
+        self.say(text='a /think in the middle')
+        self.assertEqual(self.make()['evidence']['command:effort'], 1)
+        with self.assertRaises(ValueError):
+            report.aliases('fn other() {}')
 
     def test_the_settings_are_the_entrys(self):
         off = self.make()['settings']
@@ -112,7 +129,8 @@ class Report(unittest.TestCase):
     def test_a_word_is_a_message_the_person_wrote(self):
         mine, theirs = self.say(topic=9, text='x'), self.say(who=7, text='x')
         self.assertEqual(self.make([f'cmd-status={mine}'])['words'], {'cmd-status': f'telegram:{mine}'})
-        for given in ([f'cmd-status={theirs}'], ['cmd-status=999'], ['cmd-status=yes'], [f'r={mine}', f'r={mine}']):
+        for given in ([f'cmd-status={theirs}'], ['cmd-status=999'], ['cmd-status=yes'], [f'r={mine}', f'r={mine}'],
+                      [f'r=0{mine}'], [f'r=+{mine}'], ['r=١'], [f'r={mine}', f's={mine}'], [f'r={mine}', f's=0{mine}']):
             with self.assertRaises(ValueError):
                 self.make(given)
 
