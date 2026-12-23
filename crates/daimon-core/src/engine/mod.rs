@@ -60,6 +60,7 @@ pub use module::{
     ModuleRefusal, ModuleSet,
 };
 pub use queue::{Incoming, Received};
+pub use turns::people_time;
 pub use wait::{Watch, look};
 
 /// Tunables of the core. Every bound of F12 is here.

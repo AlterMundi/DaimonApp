@@ -2577,6 +2577,10 @@
         "task": {
           "description": "The task, as it was described among the pending ones.",
           "type": "string"
+        },
+        "untold": {
+          "description": "The harness told nobody and will not (1.16): the subagent that started\nit was gone. The core does not wait for the harness to tell it.",
+          "type": "boolean"
         }
       },
       "required": [

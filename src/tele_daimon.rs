@@ -206,6 +206,10 @@ pub(crate) async fn identify(
     }
 }
 
+/// The pause before asking Telegram again after a failed `getUpdates` or an
+/// update the Gateway did not admit.
+const POLL_RETRY: Duration = Duration::from_secs(3);
+
 pub(crate) async fn poll<NoticeFuture: Future<Output = ()> + Send>(
     client: &TelegramClient,
     commands: &[BotCommand],
@@ -244,7 +248,9 @@ pub(crate) async fn poll<NoticeFuture: Future<Output = ()> + Send>(
             result = client.get_updates(offset, timeout_seconds) => {
                 let delay = match result {
                     Ok(updates) => {
+                        let mut refused = false;
                         for update in updates {
+                            let id = update.update_id;
                             match gateway.accept(update).await {
                                 Ok(next) => offset = next,
                                 // The owner restarted or shed this connection.
@@ -254,10 +260,24 @@ pub(crate) async fn poll<NoticeFuture: Future<Output = ()> + Send>(
                                     tracing::warn!("{error:#}");
                                     break;
                                 }
-                                Err(error) => return Err(error),
+                                // Not kept (a full disk, a store fault): the
+                                // cursor stays before it, so Telegram hands it
+                                // again. Ending here would leave the Gateway
+                                // alive and deaf (#1943).
+                                Err(error) => {
+                                    tracing::error!(
+                                        "Telegram update {id} was not admitted; asking for it again in {}s: {error:#}",
+                                        POLL_RETRY.as_secs()
+                                    );
+                                    refused = true;
+                                    break;
+                                }
                             }
                         }
-                        continue;
+                        if !refused {
+                            continue;
+                        }
+                        POLL_RETRY
                     }
                     Err(error) => {
                         let telegram = error.downcast_ref::<TelegramError>();
@@ -270,7 +290,7 @@ pub(crate) async fn poll<NoticeFuture: Future<Output = ()> + Send>(
                             Duration::from_secs(retry_after)
                         } else {
                             tracing::error!("getUpdates failed: {error:#}");
-                            Duration::from_secs(3)
+                            POLL_RETRY
                         }
                     }
                 };
@@ -1115,33 +1135,32 @@ mod owner_restart_tests {
         server.await.unwrap();
     }
 
-    /// Polling continues from the owner's retained offset after an admission
-    /// the owner could not complete, instead of ending the process.
-    #[tokio::test]
-    async fn polling_resumes_from_the_owner_offset_after_an_unavailable_admission() {
-        struct Gateway {
-            accepted: Vec<i64>,
-            stop: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Refuses its first admission with `refusal`, then admits and stops.
+    struct RefusesOnce {
+        refusal: Option<anyhow::Error>,
+        accepted: Vec<i64>,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl GatewayIngress for RefusesOnce {
+        async fn next_offset(&self) -> Result<Option<i64>> {
+            Ok(Some(41))
         }
-        impl GatewayIngress for Gateway {
-            async fn next_offset(&self) -> Result<Option<i64>> {
-                Ok(Some(41))
+        async fn accept(&mut self, update: Update) -> Result<Option<i64>> {
+            self.accepted.push(update.update_id);
+            if let Some(refusal) = self.refusal.take() {
+                return Err(refusal);
             }
-            async fn before_poll(&self, _offset: Option<i64>) -> Result<Option<i64>> {
-                Ok(Some(41))
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
             }
-            async fn accept(&mut self, update: Update) -> Result<Option<i64>> {
-                self.accepted.push(update.update_id);
-                if self.accepted.len() == 1 {
-                    return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
-                        .context(OwnerUnavailable);
-                }
-                if let Some(stop) = self.stop.take() {
-                    let _ = stop.send(());
-                }
-                Ok(Some(42))
-            }
+            Ok(Some(42))
         }
+    }
+
+    /// The update is handed twice, both times asked from the retained offset.
+    /// Returns the time between the refusal and the end.
+    async fn asked_again_after(refusal: anyhow::Error) -> Duration {
         let (api, server) = crate::telegram::tests::serve_api(vec![
             (200, json!({"ok":true,"result":true})),
             (200, json!({"ok":true,"result":[{"update_id":41}]})),
@@ -1149,10 +1168,12 @@ mod owner_restart_tests {
         ]);
         let client = TelegramClient::new("synthetic-token".into(), api);
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let mut gateway = Gateway {
+        let mut gateway = RefusesOnce {
+            refusal: Some(refusal),
             accepted: Vec::new(),
             stop: Some(stop),
         };
+        let started = std::time::Instant::now();
         poll(
             &client,
             &[],
@@ -1171,6 +1192,24 @@ mod owner_restart_tests {
             assert!(request.0.contains("/getUpdates "));
             assert_eq!(request.1["offset"], json!(41));
         }
+        started.elapsed()
+    }
+
+    /// Polling continues from the owner's retained offset after an admission
+    /// the owner could not complete, instead of ending the process.
+    #[tokio::test]
+    async fn polling_resumes_from_the_owner_offset_after_an_unavailable_admission() {
+        let shed = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+            .context(OwnerUnavailable);
+        asked_again_after(shed).await;
+    }
+
+    /// An update that could not be kept is asked for again, after a pause:
+    /// polling neither ends nor spins (#1943).
+    #[tokio::test]
+    async fn polling_asks_again_after_a_pause_for_an_update_that_was_refused() {
+        let took = asked_again_after(anyhow::anyhow!("the store takes nothing")).await;
+        assert!(took >= POLL_RETRY, "{took:?}");
     }
 }
 
