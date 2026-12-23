@@ -1095,11 +1095,17 @@ impl Fixture {
         vec![TurnFile {
             path: path.display().to_string(),
             name: name.clone(),
-            media_type: if name.contains(".png") {
-                "image/png".into()
-            } else {
-                "application/octet-stream".into()
-            },
+            media_type: match name.rsplit_once('.').map_or("", |(_, end)| end) {
+                "png" => "image/png",
+                "webp" => "image/webp",
+                "mp4" => "video/mp4",
+                "mov" => "video/quicktime",
+                "mp3" => "audio/mpeg",
+                "m4a" => "audio/mp4",
+                "wav" => "audio/wav",
+                _ => "application/octet-stream",
+            }
+            .into(),
             bytes,
             digest: daimon_core::files::digest(body),
             audience: None,

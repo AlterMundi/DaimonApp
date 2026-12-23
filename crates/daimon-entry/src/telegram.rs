@@ -291,7 +291,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
         cursor,
         ..Shown::default()
     };
-    // Pictures refused as photos, owed again as documents.
+    // Pictures, videos and sounds refused as such, owed again as documents.
     let mut as_document: BTreeSet<DeliveryId> = BTreeSet::new();
     let mut reports: PendingReports<Known> = PendingReports::new();
     let mut seen = wake.seen();
@@ -330,12 +330,12 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             let sent = if let Some(file) = &d.file {
                 let document = as_document.contains(&d.id);
                 let Some(sent) = send_file(handle, config, &d, file, document) else {
-                    // Refused as a photo, which proves it unpublished: owed
+                    // Refused as what it is, which proves it unpublished: owed
                     // again, first, as a document; that POST asks the
                     // pacing and the bot's budget like any other (review of
                     // #1777, round 2).
                     // Held until recorded (review of #1777, round 4): a
-                    // failed record is retried alone, the photo is not
+                    // failed record is retried alone, the file is not
                     // posted again for it.
                     as_document.insert(d.id.clone());
                     reports.hold(Known::Unsent(d.id.clone()));
@@ -734,10 +734,25 @@ fn address(d: &Delivery) -> Value {
     body
 }
 
-/// One POST of a file. A picture goes as a photo. Telegram refuses some
-/// (their shape, or what it cannot decode) with a 400, which proves nothing
-/// was published: `None`, and the caller sends it again as a `document`,
-/// a POST of its own under the pacing and the budget.
+/// How a file is shown in the chat: a picture, a video and a sound open and
+/// play there (`src/tele_daimon.rs`' `file_field`); any other is a document.
+fn shown_as(file: &TurnFile) -> Option<(&'static str, &'static str)> {
+    let (group, _) = file.media_type.split_once('/')?;
+    match (group, file.media_type.as_str()) {
+        (_, "image/png" | "image/jpeg" | "image/webp") if file.bytes <= MAX_PHOTO => {
+            Some(("sendPhoto", "photo"))
+        }
+        ("video", _) => Some(("sendVideo", "video")),
+        ("audio", _) => Some(("sendAudio", "audio")),
+        _ => None,
+    }
+}
+
+/// One POST of a file, shown as what it is. Telegram refuses some (their
+/// shape, or what it cannot decode) with a 400, and a relay of an earlier
+/// release a method it does not know with a 403, which prove nothing was
+/// published: `None`, and the caller sends it again as a `document`, a POST
+/// of its own under the pacing and the budget.
 fn send_file(
     handle: &HostHandle,
     config: &Config,
@@ -754,10 +769,15 @@ fn send_file(
         let (kind, body) = form(&address(d), field, file, &bytes);
         post(config, method, &kind, &body, FILE_WAIT)
     };
-    let photo = matches!(file.media_type.as_str(), "image/png" | "image/jpeg");
-    if photo && file.bytes <= MAX_PHOTO && !document {
-        let sent = upload("sendPhoto", "photo");
-        if matches!(sent, Sent::Answered { status: 400, .. }) {
+    if let Some((method, field)) = shown_as(file).filter(|_| !document) {
+        let sent = upload(method, field);
+        if matches!(
+            sent,
+            Sent::Answered {
+                status: 400 | 403,
+                ..
+            }
+        ) {
             return None;
         }
         return Some(sent);
