@@ -786,7 +786,7 @@ pub struct Turn {
     /// What its result says of its project, as it stood when it came back:
     /// written once, so every reader of the result is told the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project_line: Option<String>,
+    pub project_line: Option<crate::provenance::Statement>,
 }
 
 /// The moments a turn's time is measured from, on the listened clock.
@@ -1316,8 +1316,9 @@ pub struct Consultation {
     /// one an earlier release closed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commission: Option<Commission>,
-    /// The project it is about (#1914), and the revision its result was
-    /// worked at, where this core knows it.
+    /// The project it is about (#1914). With a revision, it is external work
+    /// of the conversation's own, begun at that one; what a result was worked
+    /// at goes with the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<ProjectMark>,
 }
@@ -1384,6 +1385,10 @@ pub struct Commission {
     /// handover: the originals belong to whoever asked, who may be elsewhere.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub texts: BTreeMap<OriginalId, String>,
+    /// The project and revision each of them was given with (#1914), carried
+    /// the same way.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub marks: BTreeMap<OriginalId, ProjectMark>,
     /// The checks made since it was asked. Never set back: the limit holds
     /// over its whole life.
     #[serde(default, skip_serializing_if = "is_zero")]

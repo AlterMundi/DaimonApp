@@ -15,6 +15,7 @@ use daimon_core::model::{
     CommissionState, ConsultScope, ConsultationState, GoalStatus, Phase, RefusalReason,
     ReportState, Visibility,
 };
+use daimon_core::provenance::{Born, Provenance, Told};
 use daimon_core::{CoreConfig, CoreError, Store};
 
 fn spaced(space: &str) -> CoreConfig {
@@ -215,7 +216,7 @@ fn import_refuses_an_id_that_belongs_to_another_conversation() {
             .receive_consultation_return(
                 t,
                 &daimon_core::ids::ConsultationId::new("none"),
-                "r".into(),
+                &carried("r", None),
                 None,
                 None,
                 daimon_core::model::CommissionState::Done,
@@ -460,13 +461,18 @@ fn held(s: &Sim) -> (usize, usize) {
     (of("The first half is ready."), of("The second half runs."))
 }
 
+/// A text as it comes from the other engine.
+fn carried(text: &str, mark: Option<&daimon_core::model::ProjectMark>) -> Told {
+    Provenance::of(Born::Carried { mark }).tells(text)
+}
+
 fn journal_brings(s: &mut Sim, r: &daimon_core::engine::OutboundReturn) {
     let t = s.t();
     s.core
         .receive_consultation_return(
             t,
             &r.consultation,
-            r.text.clone(),
+            &carried(&r.text, r.project.as_ref()),
             r.answer.clone(),
             Some(ReturnKey::Given(r.original.clone())),
             r.state,

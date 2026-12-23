@@ -11,15 +11,17 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::Core;
+use super::door::{Late, Stage, To};
 use super::queue::admission;
-use super::turns::{authorized, surface_texts};
+use super::turns::authorized;
 use crate::contract::{AdapterEvent, SteerAck};
-use crate::ids::{ConversationId, DeliveryId, Listened, OriginalId, SessionId, Timestamp, TurnId};
+use crate::ids::{ConversationId, Listened, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Audience, Author, ConsultationState, Delivery, DeliveryKind, EarlyStop, InterruptReason,
-    KeptText, ObligationState, Phase, ResultPart, ReturnAddress, Session, Surface, TimeOver, Turn,
-    TurnClock, TurnState,
+    Audience, Author, ConsultationState, Delivery, EarlyStop, InterruptReason, KeptText,
+    ObligationState, Phase, ResultPart, ReturnAddress, Session, Surface, TimeOver, Turn, TurnClock,
+    TurnState,
 };
+use crate::provenance::{Born, Provenance};
 
 /// A place to tell something: the destination and its audience, and the
 /// original it is for where each has its own.
@@ -225,7 +227,14 @@ impl Core {
             match request {
                 Some(cid) => {
                     let (state, lines) = self.said_of(&cid, oid, turn, parts);
-                    self.consultation_return(&cid, parts, Some(stopped.clone()), state, &lines);
+                    self.consultation_return(
+                        &cid,
+                        turn,
+                        parts,
+                        Some(stopped.clone()),
+                        state,
+                        &lines,
+                    );
                 }
                 None => own.push(oid.clone()),
             }
@@ -263,35 +272,30 @@ impl Core {
         };
         for ((_, _, audience, _), (address, covers)) in answers {
             // Still consulting: the return brings the answer.
-            let kind = if covers.iter().any(|o| self.consulting(o)) {
-                DeliveryKind::Progress
+            let stage = if covers.iter().any(|o| self.consulting(o)) {
+                Stage::Interim
             } else {
-                DeliveryKind::Answer
+                Stage::Final
             };
-            let published = self.deliver_parts(
-                Some(&turn.id),
-                &covers,
-                &address,
-                &audience,
-                kind,
-                &written(&audience),
-            );
+            let to = To {
+                address: &address,
+                audience: &audience,
+                covers: &covers,
+            };
+            let by = Provenance::of(Born::Turn(turn));
+            let published = self.deliver_parts(&by, stage, &to, &written(&audience));
             for oid in covers.iter().filter(|_| published) {
                 self.publication_receipt(oid);
             }
         }
         for ((_, _, audience, _), (address, covers)) in notices {
             let wrote = !written(&audience).is_empty();
-            self.create_delivery(
-                Some(turn.id.clone()),
-                covers,
-                address,
-                audience,
-                0,
-                1,
-                DeliveryKind::Notice,
-                stopped.notice(wrote),
-            );
+            let to = To {
+                address: &address,
+                audience: &audience,
+                covers: &covers,
+            };
+            self.system_notice(Some(&turn.id), &to, stopped.notice(wrote));
         }
     }
 
@@ -326,14 +330,13 @@ impl Core {
             audience: None,
         };
         for ((_, _, audience, _), (address, covers)) in groups {
-            self.deliver_parts(
-                Some(&turn.id),
-                &covers,
-                &address,
-                &audience,
-                DeliveryKind::Progress,
-                &[&part],
-            );
+            let to = To {
+                address: &address,
+                audience: &audience,
+                covers: &covers,
+            };
+            let by = Provenance::of(Born::Turn(turn));
+            self.deliver_parts(&by, Stage::Interim, &to, &[&part]);
         }
     }
 
@@ -383,29 +386,26 @@ impl Core {
         let Some((address, audience)) = to else {
             return;
         };
-        let texts = surface_texts(address.surface, text);
-        let n = u32::try_from(texts.len()).unwrap_or(u32::MAX);
-        for (i, text) in (0..n).zip(texts) {
-            let delivery = self.create_delivery(
-                turn.cloned(),
-                Vec::new(),
-                address.clone(),
-                audience.clone(),
-                i,
-                n,
-                DeliveryKind::Answer,
-                text,
-            );
-            self.mark_late(&delivery, conversation, id.to_string());
-        }
-    }
-
-    fn mark_late(&mut self, delivery: &DeliveryId, conversation: &ConversationId, late: String) {
-        if let Some(mut d) = self.state.deliveries.get(delivery).cloned() {
-            d.conversation = Some(conversation.clone());
-            d.late = Some(late);
-            self.put_delivery(d);
-        }
+        // Whatever turn it is about, none wrote it.
+        let about = turn
+            .and_then(|t| self.state.turns.get(t)?.project.as_ref())
+            .map(|p| p.id.clone())
+            .or_else(|| self.state.conversations.get(conversation)?.project.clone());
+        let by = Provenance::of(Born::Apart {
+            project: about.as_deref(),
+            why: "it was written outside any turn",
+        });
+        let to = To {
+            address: &address,
+            audience: &audience,
+            covers: &[],
+        };
+        let late = Late {
+            conversation,
+            id,
+            turn,
+        };
+        self.deliver_late(&by, &to, &late, text);
     }
 
     /// Tells the conversation's human, once per conversation, that a text
@@ -423,17 +423,22 @@ impl Core {
         let Some((address, audience)) = self.kept_told_at(conversation) else {
             return;
         };
-        let delivery = self.create_delivery(
+        let to = To {
+            address: &address,
+            audience: &audience,
+            covers: &[],
+        };
+        let delivery = self.system_notice(
             None,
-            Vec::new(),
-            address,
-            audience,
-            0,
-            1,
-            DeliveryKind::Notice,
+            &to,
             "[A background report was kept and not sent: I cannot tell for certain which request it belongs to. Read it in `kept_texts` of this conversation, at GET /v1/observe of the daimon's entry. Later ones are added there without another notice.]".into(),
         );
-        self.mark_late(&delivery, conversation, late);
+        let late = Late {
+            conversation,
+            id: &late,
+            turn: None,
+        };
+        self.mark_late(&delivery, &late);
     }
 
     /// Where that notice is safe. With something private here the report may

@@ -1,0 +1,285 @@
+//! The one place where what leaves for a person is made (#1914).
+//!
+//! Work (a text, a file) needs its [`Provenance`] and says whether it is the
+//! end of it ([`Stage`]); the core's own words are a notice
+//! ([`Core::system_notice`]). Where a finished piece of work is not known to
+//! be current with its project, its person is told so here, once, and nowhere
+//! else: no caller decides it, and none can deliver without saying what the
+//! decision needs.
+
+use super::Core;
+use super::turns::surface_texts;
+use crate::events::EventKind;
+use crate::ids::{ConversationId, DeliveryId, OriginalId, TurnId};
+use crate::model::{
+    Audience, Delivery, DeliveryKind, DeliveryState, ResultPart, ReturnAddress, Surface, TurnFile,
+};
+use crate::provenance::Provenance;
+
+/// Whether what is given ends the work it comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// It is the work's result.
+    Final,
+    /// The work goes on: its result comes later.
+    Interim,
+}
+
+impl Stage {
+    fn kind(self) -> DeliveryKind {
+        match self {
+            Self::Final => DeliveryKind::Answer,
+            Self::Interim => DeliveryKind::Progress,
+        }
+    }
+}
+
+/// To whom, and what it answers.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct To<'a> {
+    pub address: &'a ReturnAddress,
+    pub audience: &'a Audience,
+    pub covers: &'a [OriginalId],
+}
+
+/// A text a native session wrote outside any turn.
+pub(crate) struct Late<'a> {
+    pub conversation: &'a ConversationId,
+    /// Its stable id: what is known by it is given once.
+    pub id: &'a str,
+    /// The turn whose work it may be about.
+    pub turn: Option<&'a TurnId>,
+}
+
+impl Core {
+    /// The deliveries of one answer to one destination: its visible parts in
+    /// order, each split within the surface's length limit
+    /// ([`crate::segment`]) and numbered across the whole answer, every one
+    /// with the same destination, audience and coverage. They are written
+    /// with the result, before anything is posted: each part gets its own
+    /// receipt, and the originals they cover are settled only once every
+    /// part is published (`publication_receipt`). A part delivered while the
+    /// turn ran takes its place in the answer and is not sent again (#1687);
+    /// true when one did: the whole answer may be published already, which the
+    /// caller settles when every delivery of it exists.
+    pub(crate) fn deliver_parts(
+        &mut self,
+        by: &Provenance,
+        stage: Stage,
+        to: &To<'_>,
+        parts: &[&ResultPart],
+    ) -> bool {
+        let To {
+            address: destination,
+            audience,
+            covers,
+        } = *to;
+        let (turn, kind) = (by.turn(), stage.kind());
+        let mut said = turn.map_or_else(Vec::new, |t| self.said(t, destination, audience));
+        let pieces: Vec<(String, Option<Delivery>)> = parts
+            .iter()
+            .flat_map(|p| {
+                let texts = surface_texts(destination.surface, &p.text);
+                let sent = said
+                    .iter()
+                    .position(|m| m.iter().map(|d| &d.text).eq(&texts))
+                    .map_or_else(Vec::new, |i| said.remove(i));
+                let sent = sent.into_iter().map(Some).chain(std::iter::repeat(None));
+                texts.into_iter().zip(sent).collect::<Vec<_>>()
+            })
+            .collect();
+        let n = u32::try_from(pieces.len()).unwrap_or(u32::MAX);
+        let mut taken = false;
+        for (i, (text, sent)) in (0..n).zip(pieces) {
+            match sent {
+                Some(mut d) if stage == Stage::Final => {
+                    d.kind = kind;
+                    d.covers = covers.to_vec();
+                    (d.part, d.parts) = (i, n);
+                    self.put_delivery(d);
+                    taken = true;
+                }
+                Some(_) => {}
+                None => {
+                    self.create(turn, to, (i, n), kind, text);
+                }
+            }
+        }
+        // The harness's status follows the authored parts as a notice of its
+        // own, so no reader of the answer takes it for the worker's text.
+        let stopped = turn.and_then(|t| self.state.turns.get(t)?.stopped_early.clone());
+        // A turn stopped at its deadline tells each original (`tell_deadline`).
+        if let Some(stopped) = stopped.filter(|s| n > 0 && !s.deadline) {
+            self.system_notice(turn, to, stopped.notice(true));
+        }
+        if n > 0 {
+            self.warn(by, turn, stage, to, None);
+        }
+        taken
+    }
+
+    /// The files of a result for one destination.
+    pub(crate) fn deliver_all(
+        &mut self,
+        by: &Provenance,
+        stage: Stage,
+        to: &To<'_>,
+        files: Vec<TurnFile>,
+    ) {
+        if files.is_empty() {
+            return;
+        }
+        for file in files {
+            let name = file.name.clone();
+            let id = self.create(by.turn(), to, (0, 1), DeliveryKind::File, name);
+            if let Some(mut d) = self.state.deliveries.get(&id).cloned() {
+                d.file = Some(file);
+                self.put_delivery(d);
+            }
+        }
+        self.warn(by, by.turn(), stage, to, None);
+    }
+
+    /// A message the harness completed while its turn goes on.
+    pub(crate) fn deliver_message(
+        &mut self,
+        by: &Provenance,
+        to: &To<'_>,
+        number: u32,
+        texts: Vec<String>,
+    ) {
+        let n = u32::try_from(texts.len()).unwrap_or(u32::MAX);
+        for (i, text) in (0..n).zip(texts) {
+            let id = self.create(by.turn(), to, (i, n), Stage::Interim.kind(), text);
+            if let Some(mut d) = self.state.deliveries.get(&id).cloned() {
+                d.said = Some(number);
+                self.put_delivery(d);
+            }
+        }
+    }
+
+    /// A text no turn wrote, by its stable id.
+    pub(crate) fn deliver_late(
+        &mut self,
+        by: &Provenance,
+        to: &To<'_>,
+        late: &Late<'_>,
+        text: &str,
+    ) {
+        let texts = surface_texts(to.address.surface, text);
+        let n = u32::try_from(texts.len()).unwrap_or(u32::MAX);
+        for (i, text) in (0..n).zip(texts) {
+            let id = self.create(late.turn, to, (i, n), Stage::Final.kind(), text);
+            self.mark_late(&id, late);
+        }
+        self.warn(by, late.turn, Stage::Final, to, Some(late));
+    }
+
+    /// The core's own words about the work of a turn, or of none.
+    pub(crate) fn system_notice(
+        &mut self,
+        turn: Option<&TurnId>,
+        to: &To<'_>,
+        text: String,
+    ) -> DeliveryId {
+        self.create(turn, to, (0, 1), DeliveryKind::Notice, text)
+    }
+
+    pub(crate) fn mark_late(&mut self, delivery: &DeliveryId, late: &Late<'_>) {
+        if let Some(mut d) = self.state.deliveries.get(delivery).cloned() {
+            d.conversation = Some(late.conversation.clone());
+            d.late = Some(late.id.to_string());
+            self.put_delivery(d);
+        }
+    }
+
+    /// Tells a person, once for each piece of work and destination, that a
+    /// result is not known to be current with its project.
+    fn warn(
+        &mut self,
+        by: &Provenance,
+        turn: Option<&TurnId>,
+        stage: Stage,
+        to: &To<'_>,
+        late: Option<&Late<'_>>,
+    ) {
+        let Some(warning) = by.warning().filter(|_| stage == Stage::Final) else {
+            return;
+        };
+        if to.address.surface == Surface::Internal {
+            return;
+        }
+        let told = self.state.deliveries.values().any(|d| {
+            d.turn.as_ref() == turn
+                && d.late.as_deref() == late.map(|l| l.id)
+                && d.text == warning
+                && (d.destination.surface, &d.destination.conversation)
+                    == (to.address.surface, &to.address.conversation)
+                && &d.audience == to.audience
+        });
+        if !told {
+            let id = self.system_notice(turn, to, warning.to_string());
+            if let Some(late) = late {
+                self.mark_late(&id, late);
+            }
+        }
+    }
+
+    /// Makes a delivery. Only here: everything that leaves goes through the
+    /// functions of this module.
+    fn create(
+        &mut self,
+        turn: Option<&TurnId>,
+        to: &To<'_>,
+        (part, parts): (u32, u32),
+        kind: DeliveryKind,
+        text: String,
+    ) -> DeliveryId {
+        let destination = to.address.clone();
+        let id = DeliveryId::new(self.next_id("d"));
+        let internal = destination.surface == Surface::Internal;
+        // A `<daimon-result>` declaration is evidence for the requesting
+        // side (an internal return keeps it); it never reaches a person.
+        let text = if internal {
+            text
+        } else {
+            crate::declaration::strip(&text)
+        };
+        self.put_delivery(Delivery {
+            id: id.clone(),
+            conversation: None,
+            turn: turn.cloned(),
+            covers: to.covers.to_vec(),
+            destination,
+            audience: to.audience.clone(),
+            part,
+            parts,
+            kind,
+            text,
+            file: None,
+            state: if internal {
+                DeliveryState::Published {
+                    message: None,
+                    at: self.now,
+                }
+            } else {
+                DeliveryState::Pending
+            },
+            created_at: self.now,
+            late: None,
+            said: None,
+        });
+        self.emit(EventKind::Delivery {
+            delivery: id.clone(),
+            state: if internal { "published" } else { "pending" }.into(),
+            by: None,
+            reason: None,
+        });
+        if internal && kind == DeliveryKind::Answer {
+            for oid in to.covers {
+                self.publication_receipt(oid);
+            }
+        }
+        id
+    }
+}

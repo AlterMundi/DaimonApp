@@ -18,6 +18,7 @@ use daimon_core::model::{
     Audience, Author, ConsultScope, ConsultationState, DeliveryKind, DeliveryState, InputKind,
     ReturnAddress, Surface, Visibility,
 };
+use daimon_core::provenance::{Born, Provenance};
 use daimon_core::{CoreConfig, CoreError, Store};
 
 fn spaced(space: &str) -> CoreConfig {
@@ -715,7 +716,7 @@ fn answered_across_engines(
         .receive_consultation_return(
             t,
             &cid,
-            text,
+            &Provenance::of(Born::Carried { mark: None }).tells(&text),
             answer,
             None,
             daimon_core::model::CommissionState::Done,

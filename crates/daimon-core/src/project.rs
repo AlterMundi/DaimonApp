@@ -127,13 +127,6 @@ pub fn asked_about(text: &str) -> Option<&str> {
     Some(name.strip_suffix(']')?.trim()).filter(|n| !n.is_empty())
 }
 
-/// What a report given apart from the turn that did the work says of its
-/// project: no turn has a revision to tell.
-#[must_use]
-pub fn reported_apart(project: &str) -> String {
-    format!("[Project {project}: UNVERIFIED: reported apart from the turn that worked on it.]")
-}
-
 impl std::fmt::Display for Unknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let known = if self.known.is_empty() {

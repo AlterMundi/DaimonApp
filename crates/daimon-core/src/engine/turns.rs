@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use super::control::ResumeEnd;
+use super::door::{Stage, To};
 use super::{Core, Effect, conformance_key};
 use crate::contract::{
     AdapterEvent, CONTRACT_VERSION, InterruptSupport, RecoveredTurn, Request, SteerAck,
@@ -12,8 +13,7 @@ use crate::contract::{
 use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{
-    AttemptId, ConsultationId, ConversationId, DeliveryId, Listened, OriginalId, SessionId,
-    Timestamp, TurnId,
+    AttemptId, ConsultationId, ConversationId, Listened, OriginalId, SessionId, Timestamp, TurnId,
 };
 use crate::model::{
     AttemptState, AttemptVia, Audience, CommissionState, ConsultationState, Delivery, DeliveryKind,
@@ -21,6 +21,7 @@ use crate::model::{
     ObligationState, Original, Phase, RefusalReason, ResultPart, ReturnAddress, SessionState,
     Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
+use crate::provenance::{Born, Provenance, Statement};
 
 /// What a return appends to the consulted answer: the human's corrections
 /// since the question, as context.
@@ -709,7 +710,7 @@ impl Core {
                 .insert(turn.conversation.clone(), self.listened);
         }
         // Also of a turn that was cut: what it reported goes out by itself.
-        turn.project_line = self.project_says(&turn);
+        turn.project_line = self.project_says(&turn).map(Statement::new);
         self.put_turn(turn.clone());
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
@@ -1080,11 +1081,9 @@ impl Core {
                 // The question and a reminder of it have one answer.
                 if !given.contains(&cid) {
                     let parts = self.naming_files(turn, parts, files);
-                    let (state, mut lines) = self.said_of(&cid, &o.id, turn, &parts);
-                    lines.extend(turn.project_line.clone());
-                    self.worked_at(&cid, turn);
+                    let (state, lines) = self.said_of(&cid, &o.id, turn, &parts);
                     let stopped = turn.stopped_early.clone();
-                    self.consultation_return(&cid, &parts, stopped, state, &lines);
+                    self.consultation_return(&cid, turn, &parts, stopped, state, &lines);
                     given.push(cid);
                 }
                 self.answered(oid, &turn.id);
@@ -1110,7 +1109,12 @@ impl Core {
             if !awaiting && !self.has_for(turn, parts, files, &o) {
                 // Nothing in this result may be shown to this original's
                 // audience: its obligation stays open and visible.
-                self.deliver_files(turn, files, &[], &o.return_address, &o.audience);
+                let to = To {
+                    address: &o.return_address,
+                    audience: &o.audience,
+                    covers: &[],
+                };
+                self.deliver_files(turn, files, Stage::Interim, &to);
                 self.unanswered(&o, &turn.id);
                 if target != *oid {
                     if let Ok(h) = self.original(&target) {
@@ -1189,111 +1193,31 @@ impl Core {
                 .iter()
                 .filter(|p| authorized(p, &audience))
                 .collect();
-            let to = ReturnAddress {
+            let address = ReturnAddress {
                 surface,
                 conversation: conversation.clone(),
                 message,
             };
-            let published = self.deliver_parts(
-                Some(&turn.id),
-                &covers,
-                &to,
-                &audience,
-                if progress {
-                    DeliveryKind::Progress
-                } else {
-                    DeliveryKind::Answer
-                },
-                &visible,
-            );
+            let stage = if progress {
+                Stage::Interim
+            } else {
+                Stage::Final
+            };
+            let to = To {
+                address: &address,
+                audience: &audience,
+                covers: &covers,
+            };
+            let by = Provenance::of(Born::Turn(turn));
+            let published = self.deliver_parts(&by, stage, &to, &visible);
             // A file sent with an interim text answers nothing yet.
             let covers = if progress { &[] } else { &covers[..] };
-            self.deliver_files(turn, files, covers, &to, &audience);
+            self.deliver_files(turn, files, stage, &To { covers, ..to });
             for oid in covers.iter().filter(|_| published) {
                 self.publication_receipt(oid);
             }
         }
         self.tell_unaddressed(turn, files);
-    }
-
-    /// The deliveries of one answer to one destination: its visible parts in
-    /// order, each split within the surface's length limit
-    /// ([`crate::segment`]) and numbered across the whole answer, every one
-    /// with the same destination, audience and coverage. They are written
-    /// with the result, before anything is posted: each part gets its own
-    /// receipt, and the originals they cover are settled only once every
-    /// part is published (`publication_receipt`). A part delivered while the
-    /// turn ran takes its place in the answer and is not sent again (#1687);
-    /// true when one did: the whole answer may be published already, which the
-    /// caller settles when every delivery of it exists.
-    pub(crate) fn deliver_parts(
-        &mut self,
-        turn: Option<&TurnId>,
-        covers: &[OriginalId],
-        destination: &ReturnAddress,
-        audience: &Audience,
-        kind: DeliveryKind,
-        parts: &[&ResultPart],
-    ) -> bool {
-        let mut said = turn.map_or_else(Vec::new, |t| self.said(t, destination, audience));
-        let pieces: Vec<(String, Option<Delivery>)> = parts
-            .iter()
-            .flat_map(|p| {
-                let texts = surface_texts(destination.surface, &p.text);
-                let sent = said
-                    .iter()
-                    .position(|m| m.iter().map(|d| &d.text).eq(&texts))
-                    .map_or_else(Vec::new, |i| said.remove(i));
-                let sent = sent.into_iter().map(Some).chain(std::iter::repeat(None));
-                texts.into_iter().zip(sent).collect::<Vec<_>>()
-            })
-            .collect();
-        let n = u32::try_from(pieces.len()).unwrap_or(u32::MAX);
-        let mut taken = false;
-        for (i, (text, sent)) in (0..n).zip(pieces) {
-            match sent {
-                Some(mut d) if kind == DeliveryKind::Answer => {
-                    d.kind = kind;
-                    d.covers = covers.to_vec();
-                    (d.part, d.parts) = (i, n);
-                    self.put_delivery(d);
-                    taken = true;
-                }
-                Some(_) => {}
-                None => {
-                    self.create_delivery(
-                        turn.cloned(),
-                        covers.to_vec(),
-                        destination.clone(),
-                        audience.clone(),
-                        i,
-                        n,
-                        kind,
-                        text,
-                    );
-                }
-            }
-        }
-        // The harness's status follows the authored parts as a notice of its
-        // own, so no reader of the answer takes it for the worker's text.
-        let stopped = turn.and_then(|t| self.state.turns.get(t)?.stopped_early.clone());
-        // A turn stopped at its deadline tells each original (`tell_deadline`).
-        if let Some(stopped) = stopped.filter(|s| n > 0 && !s.deadline) {
-            self.create_delivery(
-                turn.cloned(),
-                covers.to_vec(),
-                destination.clone(),
-                audience.clone(),
-                0,
-                1,
-                DeliveryKind::Notice,
-                stopped.notice(true),
-            );
-        }
-        if let Some(turn) = turn.filter(|_| n > 0 && kind == DeliveryKind::Answer) {
-            self.warn_project(turn, covers, destination, audience);
-        }
-        taken
     }
 
     /// Keeps the harness's early stop with the live turn it was reported
@@ -1328,7 +1252,12 @@ impl Core {
         // The same audience decision as a normal finish: with no part
         // authorized for this original, its obligation stays open.
         if !self.has_for(&whole, parts, files, &o) {
-            self.deliver_files(&whole, files, &[], &o.return_address, &o.audience);
+            let to = To {
+                address: &o.return_address,
+                audience: &o.audience,
+                covers: &[],
+            };
+            self.deliver_files(&whole, files, Stage::Interim, &to);
             self.unanswered(&o, turn);
             return;
         }
@@ -1352,17 +1281,14 @@ impl Core {
                 .iter()
                 .filter(|p| authorized(p, &o.audience))
                 .collect();
-            let published = self.deliver_parts(
-                Some(turn),
-                std::slice::from_ref(oid),
-                &o.return_address,
-                &o.audience,
-                DeliveryKind::Answer,
-                &visible,
-            );
-            let covers = std::slice::from_ref(oid);
-            let (to, audience) = (&o.return_address, &o.audience);
-            self.deliver_files(&whole, files, covers, to, audience);
+            let to = To {
+                address: &o.return_address,
+                audience: &o.audience,
+                covers: std::slice::from_ref(oid),
+            };
+            let by = Provenance::of(Born::Turn(&whole));
+            let published = self.deliver_parts(&by, Stage::Final, &to, &visible);
+            self.deliver_files(&whole, files, Stage::Final, &to);
             if published {
                 self.publication_receipt(oid);
             }
@@ -1386,65 +1312,6 @@ impl Core {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn create_delivery(
-        &mut self,
-        turn: Option<TurnId>,
-        covers: Vec<OriginalId>,
-        destination: ReturnAddress,
-        audience: Audience,
-        part: u32,
-        parts: u32,
-        kind: DeliveryKind,
-        text: String,
-    ) -> DeliveryId {
-        let id = DeliveryId::new(self.next_id("d"));
-        let internal = destination.surface == Surface::Internal;
-        // A `<daimon-result>` declaration is evidence for the requesting
-        // side (an internal return keeps it); it never reaches a person.
-        let text = if internal {
-            text
-        } else {
-            crate::declaration::strip(&text)
-        };
-        self.put_delivery(Delivery {
-            id: id.clone(),
-            conversation: None,
-            turn,
-            covers: covers.clone(),
-            destination,
-            audience,
-            part,
-            parts,
-            kind,
-            text,
-            file: None,
-            state: if internal {
-                DeliveryState::Published {
-                    message: None,
-                    at: self.now,
-                }
-            } else {
-                DeliveryState::Pending
-            },
-            created_at: self.now,
-            late: None,
-            said: None,
-        });
-        self.emit(EventKind::Delivery {
-            delivery: id.clone(),
-            state: if internal { "published" } else { "pending" }.into(),
-            by: None,
-            reason: None,
-        });
-        if internal && kind == DeliveryKind::Answer {
-            for oid in covers {
-                self.publication_receipt(&oid);
-            }
-        }
-        id
-    }
-
     /// The consulted side answered: its result becomes a return original of
     /// the owner, referring to the human original (never a copy of its
     /// obligation), and closes the consultation where it says so
@@ -1452,6 +1319,7 @@ impl Core {
     pub(crate) fn consultation_return(
         &mut self,
         cid: &ConsultationId,
+        turn: &Turn,
         parts: &[ResultPart],
         stopped: Option<EarlyStop>,
         state: CommissionState,
@@ -1468,7 +1336,8 @@ impl Core {
         c.stopped_early = stopped;
         c.result = parts.to_vec();
         self.put_consultation(c);
-        self.give_result(cid, returned, state, None);
+        let told = Provenance::of(Born::Turn(turn)).tells(&returned);
+        self.give_result(cid, &told, state, None);
     }
 
     /// What a result says to whoever asked.

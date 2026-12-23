@@ -317,9 +317,8 @@ pub struct TurnView {
     /// The project it was worked for, and how its guide stood (#1914).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<Box<TurnProject>>,
-    /// What its result says of that, once written.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project_line: Option<String>,
+    /// Where its result comes from, as whoever receives it is told.
+    pub provenance: crate::provenance::Provenance,
     /// When it started.
     pub started_at: Timestamp,
     /// When it finished, once it did.
@@ -696,7 +695,7 @@ impl Core {
                 stopped_early: t.stopped_early.clone(),
                 rest_requested: t.rest_requested.is_some(),
                 project: t.project.clone(),
-                project_line: t.project_line.clone(),
+                provenance: crate::provenance::Provenance::of(crate::provenance::Born::Turn(t)),
                 started_at: t.started_at,
                 finished_at: match &t.state {
                     TurnState::Finished { at, .. } => Some(*at),

@@ -16,6 +16,7 @@ mod commission;
 pub mod continuity;
 mod control;
 mod deadline;
+mod door;
 mod files;
 mod handover;
 mod module;

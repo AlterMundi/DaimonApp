@@ -30,6 +30,7 @@ use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, OriginalId, Timestamp};
 use daimon_core::model::{Audience, Author, CommissionState, InputKind, ReturnAddress, Surface};
 use daimon_core::observe::Observation;
+use daimon_core::provenance::{Born, Provenance};
 use daimon_engine_flag::{Admission, ConversationKey, Engine, FlagStore, JournalEntry};
 pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
@@ -353,8 +354,13 @@ pub(crate) fn apply_return(
         let key = body["original"]
             .as_str()
             .map(|o| ReturnKey::Given(OriginalId::new(o)));
+        let mark = serde_json::from_value(body["project"].clone()).ok();
+        let told = Provenance::of(Born::Carried {
+            mark: mark.as_ref(),
+        })
+        .tells(&text);
         return call(handle, move |core, now| {
-            core.receive_consultation_return(now, &cid, text, answer, key, state)
+            core.receive_consultation_return(now, &cid, &told, answer, key, state)
         })
         .unwrap_or_else(|| Err(CoreError::Rejected("host gone".into())))
         .map(|r| r.map(|o| o.0));
@@ -875,7 +881,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             if forwarded.contains(&dedup) {
                 continue;
             }
-            let payload = json!({ "consultation": r.consultation, "text": r.text, "answer": r.answer, "state": r.state, "original": r.original, "dedup": dedup });
+            let payload = json!({ "consultation": r.consultation, "text": r.text, "project": r.project, "answer": r.answer, "state": r.state, "original": r.original, "dedup": dedup });
             match flag.try_admit(
                 r.conversation.as_str(),
                 EntryPoint::SessionRequest,

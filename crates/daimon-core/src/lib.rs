@@ -36,6 +36,7 @@ pub mod model;
 pub mod observe;
 pub mod process;
 pub mod project;
+pub mod provenance;
 pub mod report;
 pub mod segment;
 pub mod store;

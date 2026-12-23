@@ -5,6 +5,7 @@
 //! is told to them once, by the system.
 
 use super::Core;
+use super::door::To;
 use super::turns::{authorized, surface_texts};
 use crate::contract::SteerAck;
 use crate::ids::{AttemptId, OriginalId, SessionId, TurnId};
@@ -12,6 +13,7 @@ use crate::model::{
     AttemptState, Audience, Delivery, DeliveryKind, Original, Phase, ResultPart, ReturnAddress,
     Surface, Turn, TurnState,
 };
+use crate::provenance::{Born, Provenance};
 
 /// The notice for a correction the turn's answer was written before.
 const NOT_READ: &str = "[System: the answer was written before your message was read, so it has no answer. The conversation goes on: ask again if you still need it.]";
@@ -254,6 +256,10 @@ impl Core {
         if known(self) {
             return;
         }
+        let Some(by) = self.state.turns.get(tid) else {
+            return;
+        };
+        let by = Provenance::of(Born::Turn(by));
         for (mut to, audience, covers) in listeners {
             // It replies to the first of them that no words answered yet (a
             // notice of the system is no answer).
@@ -265,23 +271,12 @@ impl Core {
             if texts.iter().all(|t| t.trim().is_empty()) {
                 continue;
             }
-            let n = u32::try_from(texts.len()).unwrap_or(u32::MAX);
-            for (i, text) in (0..n).zip(texts) {
-                let id = self.create_delivery(
-                    Some(tid.clone()),
-                    covers.clone(),
-                    to.clone(),
-                    audience.clone(),
-                    i,
-                    n,
-                    DeliveryKind::Progress,
-                    text,
-                );
-                if let Some(mut d) = self.state.deliveries.get(&id).cloned() {
-                    d.said = Some(number);
-                    self.put_delivery(d);
-                }
-            }
+            let to = To {
+                address: &to,
+                audience: &audience,
+                covers: &covers,
+            };
+            self.deliver_message(&by, &to, number, texts);
         }
         // It is no draft any more.
         if let Some(mut t) = self.state.turns.get(tid).cloned() {
@@ -302,16 +297,12 @@ impl Core {
                 continue;
             };
             to.message.clone_from(&o.return_address.message);
-            self.create_delivery(
-                Some(tid.clone()),
-                covers,
-                to,
-                audience,
-                0,
-                1,
-                DeliveryKind::Notice,
-                NO_WORDS.into(),
-            );
+            let to = To {
+                address: &to,
+                audience: &audience,
+                covers: &covers,
+            };
+            self.system_notice(Some(tid), &to, NO_WORDS.into());
         }
     }
 }

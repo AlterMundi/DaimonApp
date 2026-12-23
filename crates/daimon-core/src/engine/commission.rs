@@ -32,6 +32,7 @@ use crate::model::{
     ProjectMark, Receipts, Report, ReportState, ResultPart, ReturnAddress, Surface, TaskEnd, Turn,
     TurnKind, TurnResult, Visibility, Wait, WaitBy, WakeClass, WakeOn, short_time,
 };
+use crate::provenance::{Born, Provenance, Told};
 
 /// The longest a check is put off.
 const CHECK_MAX: u64 = 24 * 60 * 60 * 1000;
@@ -44,6 +45,8 @@ const REPORT_MAX: usize = 16 * 1024;
 /// How much of a question a reminder repeats.
 const QUOTED: usize = 300;
 /// The key of a reminder to an executor, before the commission's id.
+/// Why a report no turn carries has no revision.
+const REPORTED_APART: &str = "it was reported apart from the turn that worked on it";
 const REMINDER: &str = "reminder:";
 
 /// A commission as one of its sides names it.
@@ -494,7 +497,7 @@ impl Core {
     pub(crate) fn give_result(
         &mut self,
         cid: &ConsultationId,
-        text: String,
+        told: &Told,
         state: CommissionState,
         key: Option<ReturnKey>,
     ) -> Option<OriginalId> {
@@ -509,8 +512,7 @@ impl Core {
             CommissionState::Answered if c.scope == ConsultScope::Arbiter => CommissionState::Done,
             other => other,
         };
-        let why = text.clone();
-        let rid = self.queue_return(&c, text, key);
+        let rid = self.queue_return(&c, told, key);
         let mut c = self.state.consultations.get(cid).cloned()?;
         let mut m = c.commission.take().unwrap_or_default();
         // Shown once: both sides' checks may run out.
@@ -531,7 +533,7 @@ impl Core {
                 consultation: cid.clone(),
             });
         } else if state == CommissionState::Blocked && !shown {
-            self.show(&c, &why);
+            self.show(&c, told.text());
         }
         Some(rid)
     }
@@ -549,9 +551,10 @@ impl Core {
     pub(crate) fn queue_return(
         &mut self,
         c: &Consultation,
-        mut text: String,
+        told: &Told,
         key: Option<ReturnKey>,
     ) -> OriginalId {
+        let mut text = told.text().to_string();
         let before = c.last_return().and_then(|r| self.state.originals.get(r));
         let first = before.is_none();
         let from = before.map_or(c.opened_at, |r| r.receipts.reception);
@@ -588,7 +591,8 @@ impl Core {
             Some(ReturnKey::Event(event)) => (OriginalId::new(self.next_id("o")), Some(event)),
             None => (OriginalId::new(self.next_id("o")), None),
         };
-        let rid = self.queue_as(id, c, text, author, WakeClass::Evidence, dedup);
+        let project = told.project().cloned();
+        let rid = self.queue_as(id, c, text, author, (WakeClass::Evidence, project), dedup);
         if first {
             self.returned(&c.from, &rid);
         } else {
@@ -610,7 +614,7 @@ impl Core {
         dedup: Option<String>,
     ) -> OriginalId {
         let id = OriginalId::new(self.next_id("o"));
-        self.queue_as(id, c, text, author, wake, dedup)
+        self.queue_as(id, c, text, author, (wake, c.project.clone()), dedup)
     }
 
     fn queue_as(
@@ -619,7 +623,7 @@ impl Core {
         c: &Consultation,
         text: String,
         author: Author,
-        wake: WakeClass,
+        (wake, project): (WakeClass, Option<ProjectMark>),
         dedup: Option<String>,
     ) -> OriginalId {
         let human = c
@@ -661,7 +665,7 @@ impl Core {
             dedup,
             envelope: None,
             commission: None,
-            project: c.project.clone(),
+            project,
         });
         self.emit(EventKind::OriginalReceived {
             original: rid.clone(),
@@ -1167,18 +1171,6 @@ impl Core {
         said(reports, &turn.id, &texts, &[&request.0, &cid.0], &cid.0)
     }
 
-    /// The revision a consultation's result was worked at.
-    pub(crate) fn worked_at(&mut self, cid: &ConsultationId, turn: &Turn) {
-        let Some(p) = &turn.project else { return };
-        if let Some(mut c) = self.state.consultations.get(cid).cloned()
-            && let Some(m) = c.project.as_mut()
-            && m.id == p.id
-        {
-            m.revision.clone_from(&p.revision);
-            self.put_consultation(c);
-        }
-    }
-
     /// The commissions whose requests a turn answers.
     fn serving(&self, turn: &Turn) -> Vec<Side> {
         let mut out = Vec::new();
@@ -1238,11 +1230,10 @@ impl Core {
                 // Answered with the turn's result (`answer`); a report of a
                 // turn that was cut goes by itself.
                 Side::Served(cid) if !completed => {
-                    let (state, mut lines) = self.said_of(&cid, &OriginalId::new(""), turn, &[]);
+                    let (state, lines) = self.said_of(&cid, &OriginalId::new(""), turn, &[]);
                     if !lines.is_empty() {
-                        lines.extend(turn.project_line.clone());
-                        self.worked_at(&cid, turn);
-                        self.give_result(&cid, lines.join("\n\n"), state, None);
+                        let by = Provenance::of(Born::Turn(turn));
+                        self.give_result(&cid, &by.tells(&lines.join("\n\n")), state, None);
                     }
                 }
                 Side::Served(_) | Side::Asked(_) => {}
@@ -1415,15 +1406,16 @@ impl Core {
             return closed_note(&cid.0);
         };
         let mut m = c.commission.take().unwrap_or_default();
-        let (with, mut line, state) = (report.turn.is_some(), report.line(), report.state);
-        if let Some(p) = &c.project {
-            line = format!("{line}\n\n{}", crate::project::reported_apart(&p.id));
-        }
+        let (with, line, state) = (report.turn.is_some(), report.line(), report.state);
+        let by = Provenance::of(Born::Apart {
+            project: c.project.as_ref().map(|p| p.id.as_str()),
+            why: REPORTED_APART,
+        });
         m.reports.push(report);
         c.commission = Some(m);
         self.put_consultation(c);
         if !with {
-            self.give_result(cid, line, state.into(), None);
+            self.give_result(cid, &by.tells(&line), state.into(), None);
         }
         report_note(&cid.0, state, with)
     }

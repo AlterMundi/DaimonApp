@@ -32,6 +32,7 @@ use daimon_core::model::{
     ProjectMark, Report, ReportState, ReturnAddress, Surface, Visibility,
 };
 use daimon_core::observe::{LogicalAnswer, Observation, OriginalView};
+use daimon_core::provenance::{Born, Provenance};
 use daimon_core::{Core, CoreError};
 use daimon_engine_flag::{
     ConversationKey, Engine, EventKind, FlagError, Obligation, ObligationEvent, Request,
@@ -507,7 +508,10 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
                 format!("unresolvable:{}", c.id),
             );
             let of = Some((&c.id, CommissionState::Declined));
-            all &= receive(core, now, told, of, None, None).is_ok();
+            let by = Provenance::of(Born::Word {
+                about: c.project.as_ref(),
+            });
+            all &= receive(core, now, (&by, told), of, None, None).is_ok();
             continue;
         }
         let held = match direct {
@@ -593,7 +597,10 @@ fn admitted(
     let text = format!("Not asked: another request holds {} in the ledger.", c.id);
     let told = internal(home, "session_request", text, format!("conflict:{}", c.id));
     let of = Some((&c.id, CommissionState::Declined));
-    receive(core, now, told, of, None, None).is_ok()
+    let by = Provenance::of(Born::Word {
+        about: c.project.as_ref(),
+    });
+    receive(core, now, (&by, told), of, None, None).is_ok()
 }
 
 /// `f` under a direct admission of the conversation: behind every item of
@@ -633,7 +640,11 @@ fn refusals(core: &mut Core, now: Timestamp, home: &str, flag: &Flag) {
         };
         let dedup = format!("refused:{}", r.consultation);
         let told = internal(home, "session_request", text, dedup);
-        if let Ok(receipt) = receive(core, now, told, Some((&cid, state)), None, None) {
+        let about = project_of(&view, &cid);
+        let by = Provenance::of(Born::Word {
+            about: about.as_ref(),
+        });
+        if let Ok(receipt) = receive(core, now, (&by, told), Some((&cid, state)), None, None) {
             let _ = flag.with(|s| s.settle_request(&r, false, &receipt));
         }
     }
@@ -698,6 +709,9 @@ pub(crate) fn disposition(
     Some((kind, body.trim().to_string()))
 }
 
+/// An event to write: its kind, its id's suffix and its body.
+type Event = (EventKind, String, Value);
+
 /// The event one logical answer is: its kind, its id's suffix and its body.
 /// The disposition is read from the authored text alone, unless its turn
 /// reported (`reports`, that turn's): then the last report is the
@@ -712,7 +726,7 @@ fn event(
     obligation: &str,
     instruction: &str,
     original: &str,
-) -> Option<(EventKind, String, Value)> {
+) -> Option<Event> {
     let declared = disposition(&answer.text(), obligation, instruction, original);
     let named = declared.as_ref().map(|(kind, _)| *kind);
     let (kind, body) = match reports.last() {
@@ -747,39 +761,31 @@ fn event(
     Some((kind, format!("{named}:{}", answer.result), value))
 }
 
-/// The event of an answer with the project it was worked for (#1914): the
-/// line that says at which revision and whether it is current, and the mark
-/// its receiver compares. Under the same id: an earlier release gives
-/// nothing twice.
-fn about(
-    view: &Observation,
-    result: &str,
-    (kind, id, mut value): (EventKind, String, Value),
-) -> (EventKind, String, Value) {
-    if let Some(turn) = view.turns.iter().find(|t| t.id.0 == result) {
-        if let Some(line) = &turn.project_line {
-            let text = value["text"].as_str().unwrap_or_default().trim_end();
-            value["text"] = json!(format!("{text}\n\n{line}"));
-        }
-        if let Some(p) = &turn.project {
-            value["project"] = json!({"id": p.id, "revision": p.revision});
-        }
+/// The event of a piece of work, with its provenance (#1914): what its text
+/// says of its project, and the mark its receiver compares. Every event goes
+/// through here. Under the same id: an earlier release gives nothing twice.
+fn told(by: &Provenance, (kind, id, mut value): Event) -> Event {
+    let told = by.tells(value["text"].as_str().unwrap_or_default());
+    value["text"] = json!(told.text());
+    if let Some(p) = told.project() {
+        value["project"] = json!({"id": p.id, "revision": p.revision});
     }
     (kind, id, value)
 }
 
-/// The same of a report no turn that served the request made.
-fn reported_apart(
-    project: Option<&ProjectMark>,
-    (kind, id, mut value): (EventKind, String, Value),
-) -> (EventKind, String, Value) {
-    if let Some(p) = project {
-        let text = value["text"].as_str().unwrap_or_default().trim_end();
-        let line = daimon_core::project::reported_apart(&p.id);
-        value["text"] = json!(format!("{text}\n\n{line}"));
-        value["project"] = json!({"id": p.id, "revision": null});
-    }
-    (kind, id, value)
+/// The provenance of what `turn` gave for a request, or of what was given
+/// apart from any.
+fn provenance(view: &Observation, request: &OriginalView, turn: Option<&str>) -> Provenance {
+    turn.and_then(|id| view.turns.iter().find(|t| t.id.0 == id))
+        .map_or_else(
+            || {
+                Provenance::of(Born::Apart {
+                    project: request.project.as_ref().map(|p| p.id.as_str()),
+                    why: "it was reported apart from the turn that worked on it",
+                })
+            },
+            |t| t.provenance.clone(),
+        )
 }
 
 /// The ledger's kind of a report. A commission that is over is `completed`
@@ -838,7 +844,7 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
             epoch: String::new(),
         };
         let reports = original.commission.as_ref().map_or(&[][..], |m| &m.reports);
-        let mut events: Vec<(EventKind, String, Value)> = Vec::new();
+        let mut events: Vec<Event> = Vec::new();
         let mut carried: Vec<String> = Vec::new();
         // Its own answers, then those to the core's reminders of it.
         for o in view
@@ -856,7 +862,8 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
                     .collect();
                 let id = original.id.as_str();
                 let said = event(&answer, &of, obligation, instruction, id);
-                events.extend(said.map(|e| about(view, &answer.result, e)));
+                let by = provenance(view, original, Some(&answer.result));
+                events.extend(said.map(|e| told(&by, e)));
                 carried.push(answer.result);
             }
         }
@@ -869,10 +876,8 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
                 let body = json!({"text": r.line(), "report": {"state": r.state},
                     "history": format!("core:{}", original.id)});
                 let event = (reported(r.state), format!("report:{n}"), body);
-                events.push(match &r.turn {
-                    Some(turn) => about(view, &turn.0, event),
-                    None => reported_apart(original.project.as_ref(), event),
-                });
+                let turn = r.turn.as_ref().map(|t| t.0.as_str());
+                events.push(told(&provenance(view, original, turn), event));
             }
         }
         for (kind, suffix, body) in events {
@@ -981,16 +986,25 @@ fn receive_event(
         .map(|key| ConsultationId::new(asked_as(key).0));
     // That a request waits is told, and is no return of the commission.
     let of = cid.as_ref().filter(|_| !waits(e)).map(|cid| (cid, state));
-    if let Some((cid, _)) = of
-        && why.is_none()
-        && let Ok(worked) = serde_json::from_value(e.body["project"].clone())
-    {
-        core.consultation_worked_at(now, cid, &worked)?;
-    }
+    let asked = cid
+        .as_ref()
+        .and_then(|cid| project_of(&core.observe(), cid));
+    let by = Provenance::of(Born::Received {
+        asked: asked.as_ref().map(|p| p.id.as_str()),
+        said: serde_json::from_value(e.body["project"].clone())
+            .ok()
+            .as_ref(),
+    });
     let name = format!("session_result from {}", e.obligation.executor);
     let dedup = format!("event:{}", e.event_id);
     let incoming = internal(e.obligation.requester.as_str(), &name, text.clone(), dedup);
-    receive(core, now, incoming, of, Some(text), why)
+    receive(core, now, (&by, incoming), of, Some(text), why)
+}
+
+/// The project a consultation is about.
+fn project_of(view: &Observation, cid: &ConsultationId) -> Option<ProjectMark> {
+    let mut all = view.consultations.iter();
+    all.find(|c| &c.id == cid)?.project.clone()
 }
 
 /// What an event says of its commission: its report, else the disposition of
@@ -1013,7 +1027,7 @@ fn said(e: &ObligationEvent) -> CommissionState {
 fn receive(
     core: &mut Core,
     now: Timestamp,
-    incoming: Incoming,
+    (by, mut incoming): (&Provenance, Incoming),
     of: Option<(&ConsultationId, CommissionState)>,
     answer: Option<String>,
     suppressed: Option<&str>,
@@ -1029,6 +1043,8 @@ fn receive(
     if let Some(why) = suppressed {
         return Ok(format!("suppressed:{why}"));
     }
+    let told = by.tells(&incoming.text);
+    incoming.text = told.text().to_string();
     let open = |(cid, _): &(&ConsultationId, CommissionState)| {
         view.consultations
             .iter()
@@ -1038,7 +1054,7 @@ fn receive(
         && let Some(rid) = core.receive_consultation_return(
             now,
             cid,
-            incoming.text.clone(),
+            &told,
             answer,
             incoming.dedup.clone().map(ReturnKey::Event),
             state,
@@ -2283,7 +2299,7 @@ mod tests {
         let receipt = receive(
             &mut late.core,
             t,
-            again,
+            (&Provenance::of(Born::Word { about: None }), again),
             Some((&cid, CommissionState::Declined)),
             None,
             None,
