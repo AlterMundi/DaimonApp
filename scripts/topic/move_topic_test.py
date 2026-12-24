@@ -224,6 +224,52 @@ class Which(unittest.TestCase):
         self.moves.leave()
         self.assertEqual(self.host.given, [], 'who repairs would not be woken')
 
+    def sleeps(self, **last):
+        """The old engine is off, and the person wrote in these."""
+        self.moves.off = True
+        self.moves.held = {f'100:{t[1:]}': {'since': n, 'seq': n, 'at': n, 'dedup': f'tg:{n}'} for t, n in last.items()}
+
+    def test_where_somebody_waits_is_measured_first_and_one_ready_waits_for_no_other_measure(self):
+        self.sleeps(t60=5)
+        self.moves.leave()
+        self.assertEqual((self.measured, self.host.given), (['100:60'], ['100:60']))
+        self.moves.leave()
+        self.assertEqual((self.measured, self.host.given), (['100:60'], ['100:60']), 'its leave is not taken to measure the rest')
+        self.assertEqual(self.host.posted, [])
+
+    def test_one_that_sleeps_and_does_not_open_says_why_once_for_each_message(self):
+        self.verdict('100:60', moves=False, why='its acceptance report did not pass: ...', seq=5)
+        self.verdict('100:61', moves=False, why='GOAL: x', seq=1)
+        self.moves.measure = lambda key, _: self.verdict(key, moves=False, why='its acceptance report did not pass: ...', seq=self.moves.held[key]['seq'])
+        self.sleeps(t60=5, t62=6)
+        for _ in range(3):
+            self.moves.leave()
+        self.assertEqual([('uses something' in p, 'by hand' in p) for p in self.host.posted], [(True, False), (False, True)])
+        self.assertEqual(len({d for d, _ in self.host.woken}), 2)
+        self.sleeps(t60=7, t62=6)
+        for _ in range(3):
+            self.moves.leave()
+        self.assertEqual(len(self.host.posted), 3, 'measured again at the next message, and said')
+        self.assertEqual(len({d for d, _ in self.host.woken}), 2, 'whoever repairs is woken once for the same')
+        self.host.classes = [{'class': 'class:a', 'went': (time.time() + 1) * 1000}]
+        self.verdict('100:60', moves=False, why='x', seq=7)
+        self.assertFalse(self.moves.classes and self.moves.fresh('100:60', self.moves.verdict('100:60')))
+
+    def test_one_that_slept_and_failed_is_tried_again_so_many_times_and_at_a_message_or_class_go(self):
+        self.verdict('100:60')
+        ago = lambda seconds, **more: self.record(60, state='aborted', scenario=None, slept=True, seq=5, ended=time.time() - seconds, **more)  # noqa: E731
+        self.sleeps(t60=5)
+        for seconds, tries, now in ((10, 1, False), (301, 1, True), (301, 2, False), (1801, 2, True), (80000, 3, False)):
+            ago(seconds, tries=tries)
+            self.assertEqual(self.moves.again('100:60'), now, (seconds, tries))
+        self.moves.classes = [{'class': 'class:a', 'went': (time.time() - 100) * 1000}]
+        self.assertTrue(self.moves.again('100:60'), 'somebody let its class go on since')
+        self.moves.classes = []
+        self.sleeps(t60=6)
+        self.assertTrue(self.moves.again('100:60'), 'another message')
+        self.moves.held = {}
+        self.assertTrue(self.moves.again('100:60'), 'nobody waits: its next message tries')
+
     def claude(self, goal, code=0):
         root = self.at / 'claude/project'
         root.mkdir(parents=True, exist_ok=True)

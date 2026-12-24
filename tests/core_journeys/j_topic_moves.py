@@ -44,6 +44,19 @@ V13. the switch goes off with one half way: its goal, what was closed and its
 V14. a message that comes while a voice is still being written down moves
     nothing; the Stop of the app ends a move like one written in the Topic.
 
+With the old engine switched off (`old_engine_off`), where nobody else would answer:
+V15. one that sleeps opens at its person's message, and not at a rename; three
+    messages while it waits have one answer, of the new core; it is told once
+    that it is being opened, and the old engine starts no turn.
+V16. its move fails: the message stays in the journal and the Topic as it was; the
+    person reads it, whoever repairs has a turn; it is tried again by itself, at
+    the next message and with class-go, and then there is one answer.
+V17. one that the gate refuses, and one moved by hand: each says why, once, and
+    keeps the message; repaired, it opens and answers. A request of another
+    conversation opens none: whoever asked is told that it sleeps.
+V18. a Stop before it opens leaves it asleep until the next message; one that
+    never had a turn opens too.
+
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
 import concurrent.futures
@@ -627,7 +640,151 @@ def v14():
         report('V14 none moves while a voice is written down, and the Stop of the app ends a move', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14}
+def sleeps(x):
+    """The old engine is switched off: its Topics sleep."""
+    x.j.stop()
+    text = x.j.config.read_text()
+    assert text.count('cross_engine = true\n') == 1
+    x.j.config.write_text(text.replace('cross_engine = true\n', 'cross_engine = true\nold_engine_off = true\n'))
+    x.j.start()
+    x.j.wait_control_socket(x.j.socket)
+    with x.j.lock:
+        return len(x.j.rpc)
+
+
+def turns(x, since):
+    """The turns that the old engine started since."""
+    with x.j.lock:
+        return sum(r.get('method') in ('turn/start', 'turn/startBoundedIfIdle', 'turn/steer', 'review/start') for r in x.j.rpc[since:])
+
+
+def gateway(x, thread, words):
+    """What the old engine's Gateway said there."""
+    return [m['text'] for m, _ in list(x.j.messages) if m.get('message_thread_id') == thread and words in m.get('text', '')]
+
+
+def untaken(x, thread):
+    return [d for d, in sql_read(x.store, f"SELECT dedup FROM journal WHERE conversation='{x.chat}:{thread}' AND taken_by IS NULL")]
+
+
+def v15():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        h.configure(moves=h.moves)
+        since = sleeps(x)
+        for what in ({'forum_topic_edited': {'name': 'Garden of trees'}}, {'forum_topic_edited': {'icon_custom_emoji_id': '5'}}):
+            x.j.admit(None, topic=60, message_fields=what)
+        movable(x, h, 60)
+        time.sleep(4)
+        by_a_rename = events(x, 60)
+        for text in ('Which word? [fixture:reply=the word is tamarind]', 'And why that one?', 'Thank you'):
+            x.j.admit(text, topic=60)
+        r = ended(h, 60, 'moved')
+        wait('the answer', lambda: posts(x, 60, 'the word is tamarind'), 150)
+        wait('its scenario', lambda: move_of(h, 60)['scenario'] == 'passed', 60)
+        time.sleep(8)
+        said = posts(x, 60)
+        counts = {'by_a_rename': by_a_rename, 'opening': len(gateway(x, 60, 'I am opening it')), 'answers': sum('the word is tamarind' in t for t in said), 'posts': len(said),
+                  'history': 'tamarind' in (json.loads(next((h.state / 'daimon-t60/core/adapter').glob('native-*.json')).read_text()).get('seed') or ''),
+                  'old_turns': turns(x, since), 'waits': untaken(x, 60), 'alerts': h.told(), 'tries': r['tries']}
+        assert counts == {'by_a_rename': [], 'opening': 1, 'answers': 1, 'posts': 1, 'history': True, 'old_turns': 0, 'waits': [], 'alerts': [], 'tries': 1}, (counts, said)
+        report('V15 with the old engine off, one that sleeps opens at its message: three while it waits have one answer', counts)
+
+
+def v16():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        relay = h.releases / 'core-one/scripts/telegram_relay.py'
+        whole = relay.read_text()
+        relay.unlink()
+        relay.write_text('raise SystemExit(1)\n')
+        h.configure(moves={**h.moves, 'retries': [4, 86400]})
+        since = sleeps(x)
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+        shut = lambda: posts(x, 60, 'I could not open this Topic')  # noqa: E731
+        wait('it is told', shut, 200)
+        first = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'kept': len(untaken(x, 60)), 'again': 'I try again by myself' in shut()[0], 'units': sorted(p.name for p in h.units.glob('daimon-t60*')),
+                 'memory': [json.loads(p.read_text()) for p in (h.profile, h.sueno)] == [json.loads(t) for t in h.kept]}
+        assert first == {'owner': 'old', 'kept': 1, 'again': True, 'units': [], 'memory': True}, first
+        wait('it is tried again by itself', lambda: events(x, 60).count('aborted') == 2, 200)
+        wait('and told', lambda: len(shut()) == 2, 30)
+        time.sleep(25)
+        alone_ = events(x, 60).count('begun')
+        x.j.admit('And now?', topic=60)
+        wait('his next message tries again', lambda: events(x, 60).count('aborted') == 3, 200)
+        wait('and it is told', lambda: len(shut()) == 3, 30)
+        ended(h, 60, 'aborted')
+        kept = len(untaken(x, 60))
+        relay.unlink()
+        relay.write_text(whole)
+        cli(x.store, 'class-go', move_of(h, 60)['class'])
+        wait('it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 200)
+        wait('its scenario', lambda: move_of(h, 60)['scenario'] in ('passed', 'failed'), 90)
+        time.sleep(5)
+        counts = {'by_itself': alone_, 'kept': kept, 'answers': len(posts(x, 60, 'the word is tamarind')), 'told': len(shut()), 'woken': x.harness_read('does not open on the new core'),
+                  'scenario': move_of(h, 60)['scenario'], 'old_turns': turns(x, since), 'waits': untaken(x, 60), 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine']}
+        assert counts == {'by_itself': 2, 'kept': 2, 'answers': 1, 'told': 3, 'woken': counts['woken'], 'scenario': 'passed', 'old_turns': 0, 'waits': [], 'owner': 'new'} and counts['woken'] >= 1, counts
+        report('V16 with the old engine off, a move that fails keeps the message: told, somebody is woken, tried again, one answer', counts)
+
+
+def v17():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        topic(x, 61, 'Orchard')
+        h.configure(moves={**h.moves, 'models': {}, 'stay': [f'{x.chat}:61']})
+        since = sleeps(x)
+        # What a conversation asks does not open it; whoever asks is told that it sleeps.
+        x.j.admit('Ask the garden [fixture:consult=Garden]', topic=int(x.rewrite.split(':')[1]))
+        slept = lambda: [e for e in sql_read(x.store, "SELECT body FROM obligation_events WHERE kind='progress'") if 'That topic sleeps' in str(e)]  # noqa: E731
+        wait('whoever asked is told', slept, 120)
+        time.sleep(3)
+        asked = events(x, 60)
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+        x.j.admit('And here?', topic=61)
+        shut = lambda t: posts(x, t, 'I could not open this Topic')  # noqa: E731
+        wait('both are told', lambda: shut(60) and shut(61), 200)
+        time.sleep(15)
+        refused = {'why': ['is not prepared' in shut(60)[0], 'moved by hand' in shut(61)[0]], 'told': [len(shut(60)), len(shut(61))], 'begun': events(x, 60) + events(x, 61),
+                   'kept': [len(untaken(x, 60)) >= 1, len(untaken(x, 61))]}
+        assert refused == {'why': [True, True], 'told': [1, 1], 'begun': [], 'kept': [True, 1]}, refused
+        wait('somebody is woken', lambda: x.harness_read('does not open on the new core') == 2, 60)
+        h.configure(moves={**h.moves, 'stay': [f'{x.chat}:61']})
+        wait('repaired, it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 200)
+        wait('and has what was asked', lambda: posts(x, 60, 'Request from') or slept() and x.harness_read('Asked before this conversation moved'), 120)
+        time.sleep(5)
+        counts = {'asked': asked, 'sleeps_told': len(slept()), **refused, 'answers': len(posts(x, 60, 'the word is tamarind')), 'old_turns': turns(x, since), 'told_after': len(shut(60))}
+        assert (counts['asked'], counts['sleeps_told'], counts['answers'], counts['old_turns'], counts['told_after']) == ([], 1, 1, 0, 1), counts
+        report('V17 with the old engine off, one that the gate refuses says why and keeps the message, and a request opens none', counts)
+
+
+def v18():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        # One that never had a turn: no native session, and none will come.
+        x.j.admit(None, topic=62, message_fields={'forum_topic_created': {'name': 'Meadow', 'icon_color': 7322096}})
+        wait('it is known', lambda: x.j.row('SELECT 1 FROM sessions WHERE thread_id=62'), 30)
+        since = sleeps(x)
+        h.configure(moves=h.moves)
+        wait('the mover looks', lambda: sql_read(x.store, "SELECT 1 FROM meta WHERE key='mover_looked_at'"), 60)
+        x.j.admit('Do not answer this [fixture:reply=a stopped answer]', topic=60)
+        wait('it is told that it opens', lambda: gateway(x, 60, 'I am opening it'), 30)
+        x.j.admit('/stop', topic=60)
+        wait('the Stop is told', lambda: gateway(x, 60, 'I do not open this Topic'), 60)
+        movable(x, h, 60, 62)
+        time.sleep(6)
+        by_the_stop = events(x, 60)[-1:]
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+        wait('the answer', lambda: posts(x, 60, 'the word is tamarind'), 200)
+        wait('its scenario', lambda: move_of(h, 60)['scenario'] == 'passed', 60)
+        x.j.admit('Hello [fixture:reply=the meadow is here]', topic=62)
+        wait('the one with no turn answers', lambda: posts(x, 62, 'the meadow is here'), 200)
+        counts = {'after_stop': by_the_stop, 'stopped_answered': len(posts(x, 60, 'a stopped answer')), 'answers': len(posts(x, 60, 'the word is tamarind')),
+                  'meadow': len(posts(x, 62, 'the meadow is here')), 'old_turns': turns(x, since)}
+        assert counts['after_stop'] in ([], ['aborted']) and counts == {**counts, 'stopped_answered': 0, 'answers': 1, 'meadow': 1, 'old_turns': 0}, counts
+        report('V18 with the old engine off, a Stop keeps one asleep until the next message, and one that never had a turn opens', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18}
 
 
 def alone(name):

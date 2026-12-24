@@ -636,7 +636,7 @@ jobs:
     needs: [scope, text-build]
     if: needs.scope.outputs.text == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       TELECODEX_TEST_WAIT_SCALE: "6"
     steps:

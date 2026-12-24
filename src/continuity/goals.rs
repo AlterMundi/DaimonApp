@@ -26,6 +26,7 @@ fn config(args: &Args) -> Result<crate::config::Config> {
 }
 
 /// `{gateway: its whole row | null, native: {harness, session} | null,
+/// selected: the harness chosen for it, when it never ran a turn | null,
 /// reads: {SESSION: {goal}}, unread: why | null}`. `reads` is what `export
 /// --native-goals` takes. It holds the objectives: for the seed, never a log.
 pub(super) fn read(args: &Args) -> Result<Value> {
@@ -63,6 +64,7 @@ pub(super) fn read(args: &Args) -> Result<Value> {
     }
     Ok(json!({"gateway": gateway, "reads": reads, "unread": unread,
         "native": session.map(|s| json!({"harness": effective["harness"], "session": s})),
+        "selected": bundle["contract"]["native"]["recorded"]["selection_harness"],
         "sessions": claude_sessions(&conn, c.session)?}))
 }
 

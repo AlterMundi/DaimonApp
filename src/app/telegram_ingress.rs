@@ -306,6 +306,11 @@ pub(super) async fn engine_flag_pass(app: &App) {
         if let Err(error) = know_born_topics(app) {
             tracing::warn!("Topics of the new engine not known yet: {error:#}");
         }
+        if app.shared.engine_flag.old_engine_off()
+            && let Err(error) = open_asleep(app)
+        {
+            tracing::warn!("The topics that sleep wait: {error:#}");
+        }
         super::session_requests::of_new_engine(app).await;
         super::session_requests::answer_new_engine(app);
         if let Err(error) = app
@@ -365,6 +370,7 @@ pub(super) async fn engine_flag_pass(app: &App) {
                 continue;
             }
             let seq = item.seq;
+            let mut again = None;
             // True when the effect is durable here, or the item is refused
             // for good; a transient failure leaves it reserved and
             // unconfirmed, applied again on the next pass.
@@ -587,6 +593,29 @@ pub(super) async fn engine_flag_pass(app: &App) {
                         }
                     }
                 }
+                // What the person wrote in the app to this topic, journaled
+                // while this engine was switched off or a move of it was under
+                // way: its own again.
+                EntryPoint::SessionRequest
+                    if item.payload["instruction"].is_string()
+                        && item.payload["obligation"].is_null() =>
+                {
+                    let id = item.payload["instruction"].as_str().unwrap_or_default();
+                    match app.shared.store.interaction_back_from_journal(id) {
+                        Ok(back) => {
+                            let human = item.payload["author"].as_i64();
+                            again = human.filter(|_| back).map(|h| (id.to_owned(), h));
+                            true
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Journaled instruction not taken back yet: {error:#}"
+                            );
+                            false
+                        }
+                    }
+                }
                 // Instructions, this engine's own returns and alerts stay
                 // retained in its store, which retries them.
                 _ => true,
@@ -597,6 +626,11 @@ pub(super) async fn engine_flag_pass(app: &App) {
             }
             if let Err(error) = app.shared.engine_flag.ack(seq) {
                 tracing::warn!(seq, "Engine flag journal item not confirmed: {error:#}");
+            }
+            if let Some((id, human)) = again
+                && let Err(error) = Box::pin(routing::dispatch(app, &id, human)).await
+            {
+                tracing::warn!(seq, "What came back from the journal waits: {error:#}");
             }
         }
     }
@@ -660,7 +694,14 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
     } else {
         IngressKind::Control
     };
-    if kind == IngressKind::Human && says_something(update) && moves(app, key, update)? {
+    // Switched off, it is journaled first, and moves its topic from there
+    // (`open_asleep`): the same way whatever it came by, and again after a
+    // move that failed.
+    if kind == IngressKind::Human
+        && !flag.old_engine_off()
+        && says_something(update)
+        && moves(app, key, update)?
+    {
         tracing::info!(
             chat = key.chat_id,
             thread = key.thread_id,
@@ -691,7 +732,11 @@ async fn say_asleep(app: &App, update: &Update) {
     {
         return;
     }
-    let text = super::new_core::asleep_text(app);
+    let stop =
+        stops(app, update) || typed_text(update).is_some_and(crate::stop_phrase::is_stop_order);
+    let Some(text) = super::new_core::asleep_text(app, key, from.id, stop) else {
+        return;
+    };
     if let Err(error) = app
         .send_plain_status(message.chat.id, message.message_thread_id, text)
         .await
@@ -717,6 +762,32 @@ fn moves(app: &App, key: SessionKey, update: &Update) -> Result<bool> {
     shared
         .engine_flag
         .moves_by_message(key, || shared.store.topic_at_rest(key, cfg.human_id))
+}
+
+/// With this engine switched off: begins the move of each topic where the
+/// paired human wrote, when whoever moves them gave it leave and nothing of it
+/// runs here. What they wrote waits in the journal, and stays there if the move
+/// fails.
+fn open_asleep(app: &App) -> Result<()> {
+    let shared = &app.shared;
+    let Some(cfg) = shared.config.interaction.as_ref() else {
+        return Ok(());
+    };
+    for held in shared.engine_flag.held(cfg.human_id)? {
+        let key = conversation_key(held.conversation.as_str());
+        let Some(key) = key.filter(|k| k.chat_id == cfg.chat_id && k.thread_id > 0) else {
+            continue;
+        };
+        let at_rest = || shared.store.topic_at_rest(key, cfg.human_id);
+        if shared.engine_flag.moves_by_message(key, at_rest)? {
+            tracing::info!(
+                chat = key.chat_id,
+                thread = key.thread_id,
+                "This topic slept, and opens on the new core by what the person wrote"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A topic born on the new engine has no session here, and DaimonApp and the

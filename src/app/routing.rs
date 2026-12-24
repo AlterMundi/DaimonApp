@@ -2712,7 +2712,14 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // receipt kept), so no queue recovery admits it again; a crash before
     // that admits it again under the same key, which the flag and the core
     // refuse.
-    if request.is_none() && app.shared.engine_flag.foreign(i.target)? {
+    // The same while its topic moves, and with this engine switched off: the new
+    // core is to answer it. If this one has it in the end, it takes it back from
+    // the journal (`interaction_back_from_journal`).
+    let flag = &app.shared.engine_flag;
+    let asleep = flag.asleep(i.target)?;
+    if request.is_none()
+        && (asleep || flag.foreign(i.target)? || flag.handover_in_progress(i.target)?)
+    {
         let source = app.shared.store.interaction_source(&i.id, human)?;
         if source.channel == "conversation" && source.origin.message_id.is_none() {
             let entry = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
@@ -2742,6 +2749,9 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
                 app.shared
                     .store
                     .interaction_journaled_for_new_core(&i.id, human, &dedup)?;
+                if asleep {
+                    super::new_core::say_asleep(app, i.target, &source.event_id, Some(entry));
+                }
                 return Ok(());
             }
         }
@@ -2782,6 +2792,12 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
             return Ok(());
         }
     }
+    // What a conversation asks of a topic that sleeps does not wake it: it
+    // stays queued here, whoever asked is told (`answer_new_engine`), and it is
+    // handed to the topic once the person opened it.
+    if asleep && request.is_some() {
+        return Ok(());
+    }
     // The text travels with the item: the new engine serves it from the
     // journal (M5 finding: without it the new engine received an empty
     // original).
@@ -2818,13 +2834,6 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // never held by a handler that is gone.
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     if route == crate::engine_flag::Route::Journaled {
-        if request.is_none() {
-            let source = app.shared.store.interaction_source(&i.id, human)?;
-            if source.channel == "conversation" && source.origin.message_id.is_none() {
-                let at = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
-                super::new_core::say_asleep(app, i.target, &source.event_id, Some(at));
-            }
-        }
         return Ok(());
     }
     // Test hook (journeys, review r11): fail right after the admission.

@@ -696,14 +696,15 @@ fn a_class_is_what_its_topics_use() {
         .unwrap();
     flag.accept(&moving.id, &second, now()).unwrap();
     assert_eq!(flag.unaccepted(&moving.id, now()).unwrap(), None);
-    flag.class_stop(&id, Some("its scenario failed")).unwrap();
+    flag.class_stop(&id, Some("its scenario failed"), 5)
+        .unwrap();
     let why = flag.unaccepted(&moving.id, now()).unwrap().unwrap();
     assert!(why.contains("its scenario failed"), "{why}");
     assert!(flag.accept(&moving.id, &second, now()).is_err());
     assert!(!flag.common_topic_accepted(now()).unwrap());
     let why = flag.class_accepted(shown(more.clone()), now()).unwrap_err();
     assert!(why.to_string().contains("its scenario failed"), "{why}");
-    flag.class_stop(&id, None).unwrap();
+    flag.class_stop(&id, None, 5).unwrap();
     assert!(flag.class_accepted(more, now()).is_ok());
     assert_eq!(flag.unaccepted(&moving.id, now()).unwrap(), None);
 }

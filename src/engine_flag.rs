@@ -258,7 +258,10 @@ impl EngineFlag {
     pub(crate) fn name_store(&self, path: &std::path::Path) -> Result<()> {
         let on = self.waits_for_new_topics();
         // What this Gateway runs with, for the gate and the entries' health.
-        self.with(|s| s.new_topic_door(on))?;
+        self.with(|s| {
+            s.new_topic_door(on)
+                .and_then(|()| s.old_engine_off(self.off))
+        })?;
         if on {
             let path = std::fs::canonicalize(path)?;
             self.with(|s| s.name_old_store(&path))?;
@@ -530,9 +533,9 @@ impl EngineFlag {
     /// Begins the move of a topic by the message that just came, when it may
     /// move (`daimon-engine-flag may-move`, which only
     /// `scripts/topic/open_topic.py` with its `moves` set gives) and `at_rest`
-    /// says so of this engine. The caller then admits the message as always.
-    /// Never with this engine switched off: a move that fails gives the message
-    /// back to it, and it would answer nothing.
+    /// says so of this engine. The caller then admits the message as always;
+    /// with this engine switched off it waits in the journal already
+    /// (`held`), and stays there when the move fails.
     /// Never while a topic is not opted in: its handlers would not hold it.
     pub(crate) fn moves_by_message(
         &self,
@@ -540,11 +543,10 @@ impl EngineFlag {
         at_rest: impl FnOnce() -> Result<bool>,
     ) -> Result<bool> {
         let id = key(k);
-        let opted = self.topics.contains("*") || self.topics.contains(id.as_str());
+        let opted = self.off || self.topics.contains("*") || self.topics.contains(id.as_str());
         let applying = APPLYING.try_with(|_| ()).is_ok();
         if !opted
             || applying
-            || self.off
             || !self.waits_for_new_topics()
             || !self.with(|s| s.moves_now(&id, now()))?.unwrap_or(false)
             || !at_rest()?
@@ -555,6 +557,22 @@ impl EngineFlag {
             .with(|s| s.begin_by_message(&id, now(), MOVE_LEASE_MS))?
             .flatten();
         Ok(begun.is_some())
+    }
+
+    /// What this person said to conversations of this engine, switched off,
+    /// that nobody has taken yet.
+    pub(crate) fn held(&self, human: i64) -> Result<Vec<daimon_engine_flag::Held>> {
+        if !self.off {
+            return Ok(Vec::new());
+        }
+        Ok(self.with(|s| s.held(human))?.unwrap_or_default())
+    }
+
+    /// Whether somebody opens on the new engine the topics of this one that is
+    /// switched off, when a person writes in them.
+    pub(crate) fn opens_asleep(&self) -> Result<bool> {
+        let looks = |s: &mut FlagStore| Ok(s.opener_works(now())? && s.mover_looks(now())?);
+        Ok(self.off && self.waits_for_new_topics() && self.with(looks)?.unwrap_or(false))
     }
 
     /// Queues a command of the app for the conversation's entry, when that
@@ -1387,7 +1405,7 @@ mod tests {
         assert!(!moves(&open(&[], Some(&door)), true), "not opted in");
         assert!(!moves(&open(&["*"], None), true), "it would have no door");
         let off = with(&["*"], Some(&door), true);
-        assert!(!moves(&off, true), "nobody to answer if the move fails");
+        assert!(!moves(&off, false), "something of it still runs here");
         assert!(!moves(&f, false), "not at rest");
         let applied = applying(K, async { moves(&f, true) });
         assert!(!applied.await, "it was journaled");

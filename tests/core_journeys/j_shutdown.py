@@ -17,7 +17,7 @@ M. while it stays off, Alpha moves to the new core by the handover: what
    the new core with no history) is refused for a Topic with waiting items.
 B. on again: what still waited runs on the old engine once, in order, and a
    message sent then stays behind it. Nothing of Alpha runs here.
-R. the same with nobody moved: off, three messages, on: all three reach
+R. the same with nobody moved: off, three messages and one from the app, on: all reach
    Alpha's native session once and in order (reversible).
 
 C. daimon-deploy's own canary, off: its target is a conversation of the new
@@ -230,6 +230,10 @@ def reversible():
         for text in texts:
             x.j.admit(text, topic=7)
         wait('told', lambda: told(x, 7) == 3)
+        # And one from the app, by its name: its own again when it is on.
+        app(x, '#Alpha KEPT-APP')
+        texts.append('KEPT-APP')
+        wait('told in the app', lambda: app_told(x) == 1)
         assert len(natives(x)) == start
         x.j.allow_native_launch = True
         switch(x, False)
