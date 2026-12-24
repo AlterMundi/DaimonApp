@@ -12,7 +12,7 @@ use crate::ids::{ConsultationId, ConversationId, OriginalId, Timestamp};
 use crate::model::{
     AttemptState, AttemptVia, Author, ConsultScope, Conversation, Goal, GoalStatus,
     ON_ANOTHERS_WORDS, Original, PEER_MESSAGES, PersonAsked, Phase, Report, ReportState,
-    ReturnAddress, Turn, TurnState, Visibility, WordsOf,
+    ReturnAddress, Turn, TurnKind, TurnState, Visibility, WordsOf,
 };
 
 use super::Core;
@@ -188,17 +188,29 @@ impl Core {
     }
 
     /// The paired person, where `turn` answers a message of theirs to the
-    /// general conversation (`CoreConfig::general`): their own words are among
-    /// its inputs, not what comes of an earlier request of theirs, and nobody
-    /// else's are ([`Self::acts_for`]).
+    /// general conversation (`CoreConfig::general`) and nothing else: a turn
+    /// is worth the least of its inputs, from the moment each enters. So not a
+    /// goal's turn, nor one with another conversation's answer or a module's
+    /// batch in it or on its way to it, whichever came first, and not after
+    /// somebody else's words ([`Self::acts_for`]).
     fn person_asked(&self, conv: &Conversation, turn: Option<&Turn>) -> Option<PersonAsked> {
         let turn = turn.filter(|_| self.config.general)?;
         if self.acts_for(&conv.id, Some(turn)).is_some() {
             return None;
         }
-        let o = (turn.originals.iter().rev())
-            .filter_map(|o| self.state.originals.get(o))
-            .find(|o| self.human_authority(o))?;
+        // A steer nobody said was read may have been.
+        let on_the_way = (self.state.attempts.values())
+            .filter(|a| a.turn == turn.id && a.via == AttemptVia::Steer)
+            .filter(|a| a.state != AttemptState::NotSent)
+            .map(|a| &a.original);
+        let theirs =
+            |o: &OriginalId| (self.state.originals.get(o)).is_some_and(|o| self.human_authority(o));
+        if !matches!(turn.kind, TurnKind::Originals)
+            || !turn.originals.iter().chain(on_the_way).all(theirs)
+        {
+            return None;
+        }
+        let o = self.state.originals.get(turn.originals.last()?)?;
         let client = o.envelope.as_ref().and_then(|e| e.client.as_ref());
         Some(PersonAsked {
             name: self.speaker(o).and_then(|s| s.name),
@@ -457,7 +469,7 @@ impl Core {
         let person = person.filter(|_| theirs && *change == TopicGoalChange::Resume);
         if theirs && person.is_none() {
             return no(
-                "a person paused that goal; only they lift it: they ask the daimon's general conversation to resume it, in a message of their own, or in that topic they write /goal resume, or /goal with a new objective.",
+                "a person paused that goal; only they lift it: they ask the daimon's general conversation to resume it, in a message that it reads in a turn of its own (one read together with another conversation's answer, or in a goal's turn, does not count: tell them, and they ask again), or in that topic they write /goal resume, or /goal with a new objective.",
             );
         }
         let open = matches!(status, Some(GoalStatus::Active | GoalStatus::Paused));

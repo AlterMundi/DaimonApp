@@ -698,3 +698,80 @@ fn only_the_general_says_that_the_person_asked() {
         assert_eq!(asked.person_asked.is_some(), general, "{asked:?}");
     }
 }
+
+/// A turn is worth the least of its inputs: another conversation's answer in
+/// it, or the goal's own work, and the general does not say that the person
+/// asked, whichever came first and also before the harness said it read the
+/// second. Two messages of theirs are still theirs.
+#[test]
+fn a_turn_the_general_shares_is_not_the_person_asking() {
+    let asked = |s: &mut Sim, sid: &SessionId, turn: &TurnId| {
+        let reply = ask(s, sid, turn, TopicGoalChange::Resume);
+        let ControllerReply::Ok {
+            consultation: Some(cid),
+            ..
+        } = reply
+        else {
+            panic!("{reply:?}");
+        };
+        let obs = s.obs();
+        let c = obs.consultations.iter().find(|x| x.id == cid).unwrap();
+        c.person_asked.is_some()
+    };
+    let general = || {
+        let config = CoreConfig {
+            outside_consult: true,
+            general: true,
+            ..config()
+        };
+        let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+        let sid = s.conversation("c1", "alpha");
+        let c8 = s.conversation("c8", "beta");
+        let t = s.t();
+        s.core.set_reachable(t, &c("c1"), vec![c("c8")]).unwrap();
+        s.drain();
+        (s, sid, c8)
+    };
+    for ack in [true, false] {
+        // The answer joins their turn.
+        let (mut s, sid, c8) = general();
+        s.say("c1", "how does it go?");
+        let (turn, _) = s.start(&sid);
+        consult(&mut s, &sid, &turn, "c8");
+        assert!(
+            asked(&mut s, &sid, &turn),
+            "their own turn, before the answer"
+        );
+        s.serve(&c8, "resume it");
+        steered(&mut s, &sid, ack);
+        assert!(!asked(&mut s, &sid, &turn), "an answer joined, read: {ack}");
+        // Their message joins the answer's turn.
+        let (mut s, sid, c8) = general();
+        s.say("c1", "how does it go?");
+        let (turn, _) = s.start(&sid);
+        consult(&mut s, &sid, &turn, "c8");
+        s.complete(&sid, &turn, "asked");
+        s.serve(&c8, "resume it");
+        let (turn, _) = s.start(&sid);
+        s.say("c1", "thanks");
+        steered(&mut s, &sid, ack);
+        assert!(!asked(&mut s, &sid, &turn), "joined an answer, read: {ack}");
+        // Two of theirs.
+        let (mut s, sid, _) = general();
+        s.say("c1", "look at it");
+        let (turn, _) = s.start(&sid);
+        s.say("c1", "let it go on");
+        steered(&mut s, &sid, ack);
+        assert!(asked(&mut s, &sid, &turn), "two of theirs, read: {ack}");
+        // Their message joins the goal's work.
+        let (mut s, sid, _) = general();
+        person(&mut s, HumanGoal::Set("tidy".into()));
+        let turn = s.take_core_continuation(&sid).unwrap();
+        s.say("c1", "let it go on");
+        steered(&mut s, &sid, ack);
+        assert!(
+            !asked(&mut s, &sid, &turn),
+            "in the goal's turn, read: {ack}"
+        );
+    }
+}

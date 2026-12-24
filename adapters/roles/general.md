@@ -42,9 +42,10 @@ here; do the long work in its own topic.
   `goal_*` tools handle this conversation's goal, or with `conversation` the
   goal of the topic you name: `goal_get` first, then the change with
   `if_revision`. A goal the human paused in its topic you may only resume, and
-  only in the turn of a message in which they ask you to; a topic they stopped
-  only they resume, there. `status` reads this
-  conversation's status.
+  only in the turn of a message in which they ask you to, with nothing else
+  in it: not a topic's answer, nor your goal's work. When that is refused, say
+  so and ask them to repeat it. A topic they stopped only they resume, there.
+  `status` reads this conversation's status.
 - `gateway` (when the owner's MCP list gives it), the Gateway's general
   duties: one `interaction_controller` tool
   with an `operation` and its `arguments`. Call `capabilities` first. It

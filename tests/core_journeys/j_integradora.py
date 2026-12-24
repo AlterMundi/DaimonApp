@@ -17,7 +17,8 @@ U. a goal the person paused in its own topic goes on when they ask the
    general for it themselves, from Telegram or the app, and the topic is told
    who asked and through where. On anything else (a heartbeat, what was said
    in a voice dialogue, a workflow's result, what comes back of an earlier
-   request, another conversation, another person) it stays as they left it,
+   request, another conversation, another person, or their message read in
+   one turn with an answer or with the goal's work) it stays as they left it,
    and so does a topic they stopped.
 P. by the person's standing grant it reads and changes another topic's goal by
    itself, only at the revision it read; without the grant, or on somebody
@@ -221,11 +222,55 @@ def the_persons_pause():
         alpha.say(f"Ask it [fixture:consult=Gamma,consulted_script={script(root, 'h', 'reply=The count is done')}]")
         assert 'a person paused that goal' in back(alpha, 2)
         stays(before, 'a return')
-        wait('at rest', lambda: all(t['result'] for t in alpha.observe()['turns']), 30)
+
+        # A turn is worth the least of its inputs: their message read together with
+        # something else is not their asking, whichever came first.
+        def still(n, why):
+            text = back(alpha, n)
+            assert 'a person paused that goal' in text and 'in a turn of its own' in text, (why, text)
+            stays(before, why)
+            wait('at rest', lambda: at_ease(alpha), 40)
+
+        def at_ease(node):
+            view = node.observe()
+            return all(t['result'] for t in view['turns']) and all(o['outcome'] in ('settled', 'answered') for o in view['originals'])
+
+        def together(*texts):
+            def one():
+                view = alpha.observe()
+                ids = {next((o['id'] for o in view['originals'] if t in o['text']), None) for t in texts}
+                return any(ids <= set(t['originals']) for t in view['turns'])
+            wait(f'one turn reads {texts}', one, 30)
+        acts, given = '[fixture:topic_goal=Beta/resume,acts]', alpha.root / 'entry' / 'adapter' / 'directives.json'
+        wait('at rest', lambda: at_ease(alpha), 30)
+        given.write_text(json.dumps({'The second count': acts}))
+        alpha.say(f"Ask it twice [fixture:slow=5000,consult=Gamma,consulted_script={script(root, 'i', 'reply=The second count')}]")
+        still(3, 'an answer that joined their turn')
+        together('Ask it twice', 'The second count')
+        given.write_text(json.dumps({'The third count': '[fixture:slow=5000]'}))
+        alpha.say(f"Ask it again [fixture:consult=Gamma,consulted_script={script(root, 'j', 'reply=The third count')}]")
+        wait("the answer's turn", lambda: any(not t['result'] and any(
+            'The third count' in o['text'] and o['id'] in t['originals'] for o in alpha.observe()['originals'])
+            for t in alpha.observe()['turns']), 30)
+        alpha.say(f'Thanks, go on {acts}')
+        still(4, "their message in an answer's turn")
+        together('The third count', 'Thanks, go on')
+        command(alpha, '/goal Tidy the shelves [fixture:slow=4000]')
+        wait('a turn of the goal', lambda: any(t['continuation'] and t['state'] == 'running' for t in alpha.observe()['turns']), 30)
+        alpha.say(f'And water the plants {acts}')
+        text = back(alpha, 5)
+        assert 'in a turn of its own' in text, text
+        stays(before, "their message in a goal's turn")
+        view = alpha.observe()
+        [said] = [o['id'] for o in view['originals'] if 'water the plants' in o['text']]
+        assert [t['continuation'] for t in view['turns'] if said in t['originals']] == [True], 'not in the turn of the goal'
+        command(alpha, '/goal clear')
+        wait('the goal is over', lambda: goal(alpha).get('status') not in ('active', 'paused'), 30)
+        wait('at rest', lambda: at_ease(alpha), 40)
         # They ask for it themselves: from Telegram, then from the app.
         alpha.say(f'Let Beta go on {resume}')
         wait('it goes on', lambda: goal(beta)['status'] == 'active', 30)
-        assert 'The goal was resumed' in back(alpha, 3)
+        assert 'The goal was resumed' in back(alpha, 6)
         assert goal(beta)['updated_by']['id'] == alpha.key, goal(beta)
         wait('the topic is told', lambda: len(shown(
             beta, '#Alpha resumed the goal of this conversation, asked by your paired human, through Telegram')) == 1)
@@ -237,14 +282,14 @@ def the_persons_pause():
             'return': {'surface': 'web', 'conversation': alpha.key, 'message': 'u1'}}))
         wait('it goes on again', lambda: goal(beta)['status'] == 'active', 30)
         wait('the topic is told', lambda: len(shown(beta, 'asked by your paired human, through DaimonApp')) == 1)
-        back(alpha, 4)
+        back(alpha, 7)
         # A Stop is not a pause.
         paused()
         command(beta, '/stop')
         wait('stopped', lambda: beta.observe()['conversations'][0]['stop_state'] == 'stopped', 30)
         before = goal(beta)
         alpha.say(f'And now let Beta go on {resume}')
-        assert 'a person stopped that conversation' in back(alpha, 5)
+        assert 'a person stopped that conversation' in back(alpha, 8)
         time.sleep(2)
         assert goal(beta) == before and len(shown(beta, 'resumed the goal')) == 2, goal(beta)
 
