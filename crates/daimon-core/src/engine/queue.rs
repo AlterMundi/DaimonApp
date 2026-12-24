@@ -625,6 +625,9 @@ impl Core {
                 }
             )),
             surface: matches!(o.author, Author::Human { .. }).then_some(o.surface),
+            client: (o.envelope.as_ref())
+                .filter(|_| matches!(o.author, Author::Human { .. }))
+                .and_then(|e| e.client.clone().map(Box::new)),
             speaker: None,
             forwarded: o.forwarded().map(str::to_owned),
             kind: o.kind.clone(),
@@ -721,10 +724,7 @@ impl Core {
         });
         // After a native compaction the turn begins with what the harness
         // lost, from the record (1.13, #1802).
-        let continuity = self.continuity_due(sid).map(|(at, block)| {
-            self.links.entry(sid.clone()).or_default().reseed = Some((turn_id.clone(), at));
-            block
-        });
+        let continuity = self.continuity_with(sid, &turn_id, true);
         self.send(
             sid,
             Request::Prepare {

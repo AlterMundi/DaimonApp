@@ -92,6 +92,10 @@ def upload(content_type, body):
     return out
 
 
+# The icons this Telegram gives topics, and the custom emoji of each.
+ICONS = {'🚀': '1111', '❤️': '2222'}
+
+
 class FakeBot:
     """A fake Telegram Bot API: getUpdates, sendMessage, sendPhoto,
     sendVideo, sendAudio, sendDocument, editMessageText, deleteMessage,
@@ -110,6 +114,7 @@ class FakeBot:
         self.reactions = []
         self.topics = []          # topics created (createForumTopic)
         self.renames = []         # topics renamed (editForumTopic)
+        self.icons = []           # icons of topics changed (editForumTopic)
         self.next_thread = 500
         self.actions = []         # chat actions ("typing")
         self.writes = []          # every write attempt, answered or refused
@@ -117,6 +122,7 @@ class FakeBot:
         self.refuse_when = None   # predicate (method, body) -> status: refuse every time
         self.retry_after = 2
         self.drop_when = None     # predicate: publish, then close without answering
+        self.slow_when = None     # predicate -> seconds: publish, then answer that much later
         self.hold_when = None     # predicate: publish, then wait for release before closing
         self.release = threading.Event()
         self.hold_reaction_when = None  # predicate: take one reaction, and answer it only after release
@@ -153,7 +159,7 @@ class FakeBot:
                 method = self.path.rsplit('/', 1)[-1]
                 if method in ('sendMessage', *UPLOADS, 'sendMessageDraft', 'setMessageReaction',
                               'editMessageText', 'deleteMessage',
-                              'sendChatAction', 'createForumTopic', 'editForumTopic'):
+                              'sendChatAction', 'createForumTopic', 'editForumTopic', 'getForumTopicIconStickers'):
                     with bot.lock:
                         limited = bool(bot.limit_when and bot.limit_when(method, body))
                         if limited:
@@ -187,6 +193,7 @@ class FakeBot:
                         record = dict(body, message_id=message_id, x_method=method, t=time.monotonic())
                         bot.sent.append(record)
                         drop = bool(bot.drop_when and bot.drop_when(body))
+                        slow = bot.slow_when(body) if bot.slow_when else None
                         hold = bool(bot.hold_when and bot.hold_when(body))
                         if drop:
                             bot.drop_when = None
@@ -205,6 +212,7 @@ class FakeBot:
                         except OSError:
                             pass
                         return
+                    time.sleep(slow or 0)
                     return self.reply({'ok': True, 'result': {'message_id': message_id}})
                 if method in ('editMessageText', 'deleteMessage'):
                     with bot.lock:
@@ -255,6 +263,15 @@ class FakeBot:
                         return
                     return self.reply({'ok': True, 'result': {'message_thread_id': thread, 'name': body.get('name'),
                                                               'icon_color': 7322096}})
+                if method == 'getForumTopicIconStickers':
+                    return self.reply({'ok': True, 'result': [{'emoji': e, 'custom_emoji_id': i} for e, i in ICONS.items()]})
+                if method == 'editForumTopic' and 'name' not in body:
+                    with bot.lock:
+                        same = [r['icon_custom_emoji_id'] for r in bot.icons][-1:]
+                        bot.icons.append(dict(body, t=time.monotonic()))
+                    if same == [body['icon_custom_emoji_id']]:
+                        return self.reply({'ok': False, 'error_code': 400, 'description': 'Bad Request: TOPIC_NOT_MODIFIED'}, 400)
+                    return self.reply({'ok': True, 'result': True})
                 if method == 'editForumTopic':
                     with bot.lock:
                         same = [r['name'] for r in bot.renames if r['message_thread_id'] == body['message_thread_id']][-1:]

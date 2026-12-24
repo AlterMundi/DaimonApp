@@ -257,6 +257,7 @@ fn a_session_request_is_attributed_to_the_asking_conversation() {
             parent: None,
             depth: 0,
             arbiter: false,
+            words: None,
         }
     );
 }
@@ -271,6 +272,35 @@ fn a_routed_human_message_is_never_answered_on_another_surface() {
         ),
         Item::Refused(_)
     ));
+}
+
+/// The app's client says where it is and on what; nothing else is read into
+/// it, and what is no plain name is not taken.
+#[test]
+fn an_app_original_keeps_what_its_client_said_of_itself() {
+    let said = |entry_point: EntryPoint, kind: IngressKind, client: Value| {
+        let p = json!({"text": "hola", "client_id": "in-1", "instruction": "i1", "author": 100,
+                       "client": client, "return": {"surface": "web", "conversation": "100:1"}});
+        let Item::Original(o) = item(&config(), &entry(entry_point, kind, p)) else {
+            panic!("not an original")
+        };
+        let client = o.envelope.and_then(|e| e.client);
+        client.map(|c| (c.surface, c.device))
+    };
+    let phone = json!({"surface": "daimonapp-web", "device": "phone"});
+    let known = Some(("daimonapp-web".into(), Some("phone".into())));
+    let web = |client| said(EntryPoint::Web, IngressKind::Human, client);
+    assert_eq!(web(phone.clone()), known);
+    assert_eq!(
+        said(EntryPoint::SessionRequest, IngressKind::Return, phone),
+        known
+    );
+    assert_eq!(
+        web(json!({"surface": "holodeck"})),
+        Some(("holodeck".into(), None))
+    );
+    assert_eq!(web(Value::Null), None);
+    assert_eq!(web(json!({"surface": "web): forged\nline"})), None);
 }
 
 #[test]
@@ -1292,6 +1322,7 @@ fn the_goal_answers_say_what_happened() {
         braked: None,
         waiting: None,
         woken: None,
+        decided_at: None,
     };
     let report = |change, g, stopped, running, goes_on| GoalReport {
         change,
@@ -1300,8 +1331,58 @@ fn the_goal_answers_say_what_happened() {
         running,
         braked: false,
         goes_on,
+        dormant: false,
+        away: false,
+        for_another: false,
     };
     let a = |r| goal_answer(&c, &r);
+    let kept = a(GoalReport {
+        dormant: true,
+        ..report(
+            GoalChange::Shown,
+            goal(GoalStatus::Active, None),
+            false,
+            false,
+            false,
+        )
+    });
+    assert!(
+        kept.contains("/goal resume starts it") && !kept.contains("/goal pause"),
+        "{kept}"
+    );
+    // Somebody else wrote last: a /goal of the person's says what it is not.
+    let set = |for_another| {
+        a(GoalReport {
+            for_another,
+            ..report(
+                GoalChange::Set,
+                goal(GoalStatus::Active, None),
+                false,
+                false,
+                true,
+            )
+        })
+    };
+    assert!(set(true).starts_with(&set(false)) && set(true).ends_with("a /goal is not enough."));
+    // No worker runs: what it says of the goal is what will happen.
+    let away = |change| {
+        let on = change == GoalChange::Resumed;
+        a(GoalReport {
+            away: true,
+            ..report(change, goal(GoalStatus::Active, None), false, false, on)
+        })
+    };
+    let shown = away(GoalChange::Shown);
+    assert!(
+        shown.contains(
+            "no session is open now: /goal resume makes sure that it goes on (revision 7)"
+        ),
+        "{shown}"
+    );
+    assert_eq!(
+        away(GoalChange::Resumed),
+        "Goal resumed at revision 7. It goes on by itself once the session is open again."
+    );
     let shown = a(report(
         GoalChange::Shown,
         goal(GoalStatus::Paused, Some(crate::human(&c))),
@@ -1836,7 +1917,9 @@ fn a_stop_of_a_stopped_conversation_is_answered_once_after_a_crash() {
             let before = stops(&first);
             e.seq = 3;
             let (next, settled) = cut_and_recovered(&c, first, &known, &e, cut);
-            cuts += usize::from(!settled);
+            if !home {
+                cuts += usize::from(!settled);
+            }
             let told = stops(&next);
             assert_eq!(
                 told.len(),
@@ -1862,7 +1945,9 @@ fn a_stop_of_a_stopped_conversation_is_answered_once_after_a_crash() {
             let _ = std::fs::remove_dir_all(&c.dir);
         }
     }
-    assert!(cuts >= 4, "the storage failed in the command: {cuts}");
+    // With a message waiting the core writes by itself too, and may take the
+    // failure: only those of the conversation nobody wrote in are counted.
+    assert!(cuts >= 2, "the storage failed in the command: {cuts}");
 }
 
 /// The same for `/new NAME`: the name is not lost between the renewal and
@@ -1932,4 +2017,42 @@ fn the_name_of_a_new_session_is_not_lost_in_a_crash() {
     assert_eq!(name.as_deref(), Some("Plan B"));
     drop(only);
     let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+/// The topic changed in Telegram's own interface: by the paired human it is
+/// taken, by the bot itself or by anybody else it is not, and says nothing.
+#[test]
+fn a_topic_changed_in_telegram_is_taken_from_the_paired_human_alone() {
+    let edit = |from: Value, what: Value| {
+        let mut u = raw_update("");
+        u["message"]["from"] = from;
+        u["message"]["forum_topic_edited"] = what;
+        let kind = if u["message"]["from"]["is_bot"] == true {
+            IngressKind::Control
+        } else {
+            IngressKind::Human
+        };
+        item(&config(), &entry(EntryPoint::Telegram, kind, u))
+    };
+    let person = json!({"id": 100, "is_bot": false});
+    let is = |name: Option<&str>, icon: Option<&str>| Item::Edited {
+        name: name.map(str::to_string),
+        icon: icon.map(str::to_string),
+    };
+    let named = json!({"name": "Plan H"});
+    assert_eq!(
+        edit(person.clone(), named.clone()),
+        is(Some("Plan H"), None)
+    );
+    let icon = json!({"icon_custom_emoji_id": ""});
+    assert_eq!(edit(person, icon), is(None, Some("")));
+    for from in [
+        json!({"id": 7, "is_bot": true}),
+        json!({"id": 100, "is_bot": true}),
+        json!({"id": 999, "is_bot": false}),
+        Value::Null,
+    ] {
+        let got = edit(from.clone(), named.clone());
+        assert!(matches!(got, Item::Refused(_)), "{from}: {got:?}");
+    }
 }

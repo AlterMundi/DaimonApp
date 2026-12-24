@@ -2,6 +2,7 @@
 """What the acceptance report of a conversation counts, and what it refuses."""
 import contextlib
 import json
+import os
 import pathlib
 import shutil
 import sqlite3
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import topic_acceptance as report  # noqa: E402
@@ -59,6 +61,13 @@ class Report(unittest.TestCase):
         self.gateway, self.owner = self.dir / 'gateway.toml', self.dir / 'owner.json'
         self.gateway.write_text(f'[codex]\n[interaction.claude_foreground]\nworker_command=["n", "--profile", "{self.owner}"]\n')
         self.owner.write_text(json.dumps({'sharedDmk': {'a': 1}}))
+        # Codex's own configuration is never the one of who runs this.
+        codex = self.dir / 'codex'
+        codex.mkdir()
+        (codex / 'config.toml').write_text('')
+        home = unittest.mock.patch.dict(os.environ, CODEX_HOME=str(codex))
+        home.start()
+        self.addCleanup(home.stop)
 
     def say(self, topic=8, who=100, forwarded=None, direct=None, **message):
         self.n += 1

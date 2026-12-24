@@ -17,6 +17,19 @@ pub fn strip(text: &str) -> String {
     split(text).0.to_string()
 }
 
+/// The same while it is being written: nor one that is not closed yet.
+pub fn draft(text: &str) -> String {
+    use result::{CLOSE, OPEN};
+    let mut text = split(text).0;
+    if let Some(at) = text.rfind(OPEN).filter(|at| !text[*at..].contains(CLOSE)) {
+        text = &text[..at];
+    }
+    if let Some(at) = text.rfind('<').filter(|at| OPEN.starts_with(&text[*at..])) {
+        text = &text[..at];
+    }
+    text.to_string()
+}
+
 /// The native receiver's resolution for one instruction answered by the
 /// texts given ([`disposition`]): settled when one of them is a declared
 /// completion of one of its `requests` that covers it (by one of `names`
@@ -37,4 +50,19 @@ pub fn request_of(author: &str) -> Option<&str> {
         .strip_prefix("session_request ")?
         .split_once(" from ")?;
     Some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::draft;
+
+    #[test]
+    fn a_draft_shows_no_declaration_half_written() {
+        let whole = "Done.\n<daimon-result>{\"requests\":[]}</daimon-result>";
+        for end in "Done.\n<".len()..=whole.len() {
+            assert_eq!(draft(&whole[..end]).trim_end(), "Done.", "{end}");
+        }
+        assert_eq!(draft("if a < b"), "if a < b");
+        assert_eq!(draft("a <b> c"), "a <b> c");
+    }
 }

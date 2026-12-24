@@ -39,7 +39,14 @@ pub(crate) struct Chosen {
     /// The topic's name since the last rename Telegram took.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// A rename owed to Telegram.
+    /// That name, changed in Telegram's own interface, is still to be told to
+    /// the other entries and the app.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub register: bool,
+    /// The topic's icon since the last change known here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<Icon>,
+    /// A rename, or a change of icon, owed to Telegram.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rename: Option<Rename>,
     /// The journal item of the last rename that was settled: the same item
@@ -51,13 +58,28 @@ pub(crate) struct Chosen {
     pub restart: bool,
 }
 
-/// One rename the person asked for.
+/// A topic's icon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Icon {
+    /// Its custom emoji in Telegram; empty: the default icon.
+    pub id: String,
+    /// The emoji it shows; none until it was looked up, empty when it is not
+    /// one of Telegram's icons for topics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
+}
+
+/// One rename, or change of icon, the person asked for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Rename {
     /// The journal item that asked it.
     pub key: String,
-    /// The new name.
+    /// The new name; empty for an icon.
     pub name: String,
+    /// The icon asked for, as typed: an emoji, `default`, or nothing to see
+    /// which there are. None: it is a rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Where it was asked, and so answered.
     pub reply: ReturnAddress,
     /// The writer claimed it and the Bot API call was (perhaps) made: never
@@ -83,11 +105,22 @@ impl Rename {
         Self {
             key,
             name,
+            icon: None,
             reply,
             posting: false,
             outcome: None,
             told: false,
             registered: false,
+        }
+    }
+
+    /// The same for a change of icon.
+    pub fn icon(key: String, icon: String, reply: ReturnAddress) -> Self {
+        Self {
+            icon: Some(icon),
+            // Nobody else is told of an icon.
+            registered: true,
+            ..Self::new(key, String::new(), reply)
         }
     }
 }

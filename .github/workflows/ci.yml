@@ -622,11 +622,11 @@ jobs:
           command -v pstree >/dev/null || sudo apt-get install -y psmisc
           set -o pipefail
           python3 -B tests/core_journeys/j_topic_open.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_topic_open
-      # The same release of DMK as in core-routes (kit).
+      # The same commit of DMK as in core-routes (kit).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: AlterMundi/daimon-memory-kit
-          ref: a7b40d54200557eaaf742187581c0ef05c744cc8
+          ref: 8f1ae7c1c1d3db2c0adfa53bf65335d2510ba3dd
           path: daimon-memory-kit
       - name: A conversation that moved enters the harvest from its first day (#1828)
         run: |
@@ -1130,6 +1130,10 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" run_all
+      - name: What directs a conversation comes back after a compaction, through the production entry, Claude and Codex (#1914)
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/direction_checks.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" direction_checks
       - name: Conformance suite on every production adapter route (A.4, R4, M3 gate)
         run: |
           set -o pipefail
@@ -1200,12 +1204,12 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/kit_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" kit_checks
-      # DMK's own sleep, never a copy of it: a release of theirs (v3.21.0), moved here by hand.
+      # DMK's own sleep, never a copy of it: a commit of their main (release v3.23.0 follows), moved here by hand.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         if: matrix.part == 'kit'
         with:
           repository: AlterMundi/daimon-memory-kit
-          ref: a7b40d54200557eaaf742187581c0ef05c744cc8
+          ref: 8f1ae7c1c1d3db2c0adfa53bf65335d2510ba3dd
           path: daimon-memory-kit
       - name: What a conversation of the new core lived reaches the daimon's memory (#1828)
         if: matrix.part == 'kit'

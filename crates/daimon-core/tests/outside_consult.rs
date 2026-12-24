@@ -175,6 +175,7 @@ fn a_turn_that_serves_another_sessions_request_asks_outside() {
         parent: None,
         depth: 0,
         arbiter: false,
+        words: None,
     };
     s.request_from("c1", "and you?", author);
     let (turn, _) = s.start(&sid);
@@ -226,6 +227,7 @@ fn a_session_request_keeps_its_chain_depth_and_arbiter_scope() {
             parent: None,
             depth,
             arbiter,
+            words: None,
         };
         s.request_from("c1", "and you?", author);
         let (turn, _) = s.start(&sid);

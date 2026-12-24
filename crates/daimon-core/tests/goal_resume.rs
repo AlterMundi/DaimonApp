@@ -13,6 +13,7 @@ use daimon_core::contract::{
     AdapterEvent, Capabilities, ContinuationDecision, ContinuationRefusal, ControllerOp,
     ControllerReply, Request, TurnInput, continuation_prompt,
 };
+use daimon_core::engine::{GoalChange, HumanGoal};
 use daimon_core::events::EventKind;
 use daimon_core::ids::Timestamp;
 use daimon_core::ids::{RequestId, SessionId, TurnId};
@@ -386,18 +387,235 @@ fn a_goal_is_resumed_after_its_worker_died() {
     assert!(continuation(&s, &turn));
 }
 
-/// A harness with no native goal runs no goal loop: the core starts none.
+/// A harness with no native goal: no stop hook ever asks (the ACP family,
+/// which takes no steer either).
+fn hookless() -> Capabilities {
+    Capabilities {
+        native_goal: None,
+        steer: false,
+        ..caps()
+    }
+}
+
+/// A goal a human set there; its first step was served.
+fn first_step(path: &Path) -> (Sim, SessionId) {
+    let mut s = Sim::with(limited(), Store::open(path).unwrap(), hookless());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "write".into(), human())
+        .unwrap();
+    s.drain();
+    (s, sid)
+}
+
+/// The core takes the goal's next step after each completed turn, one per
+/// turn, until the goal is done.
 #[test]
-fn a_harness_without_a_native_goal_is_not_resumed() {
+fn a_harness_without_a_native_goal_gets_one_continuation_per_completed_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, sid) = first_step(&dir.path().join("core.db"));
+    for n in 1..LIMIT as usize {
+        s.advance(30_000);
+        let (turn, inputs) = s.start(&sid);
+        assert_eq!(inputs[0].text, continuation_prompt("write"));
+        s.advance(5_000);
+        assert!(s.take_prepare(&sid).is_none(), "a second one beside it");
+        assert_eq!(resumes(&s), n);
+        s.complete(&sid, &turn, &format!("step {n}"));
+    }
+    // A person's message takes the place of the next step, and it follows.
+    let (turn, _) = s.start(&sid);
+    s.say("c1", "and this");
+    s.complete(&sid, &turn, "step");
+    let (turn, inputs) = s.start(&sid);
+    assert_eq!(inputs[0].text, "and this");
+    s.complete(&sid, &turn, "done that");
+    let (turn, _) = s.start(&sid);
+    assert!(continuation(&s, &turn));
+    // The session ends its goal in this turn: nothing follows.
+    let token = s.core.controller_token(&c("c1")).unwrap();
+    let t = s.t();
+    s.core
+        .controller(t, &token, ControllerOp::GoalClear)
+        .unwrap();
+    s.drain();
+    s.complete(&sid, &turn, "all of it");
+    s.advance(600_000);
+    assert!(s.take_prepare(&sid).is_none());
+}
+
+#[test]
+fn a_harness_without_a_native_goal_is_resumed_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = first_step(&path);
+    let mut s = restart_with(s, &path, &sid, hookless());
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "step");
+    assert!(resumed(&mut s, &sid).is_some());
+}
+
+/// The goal as an earlier release kept it, which never ran it there.
+fn kept_by_an_earlier_release(path: &Path) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE docs SET body = json_remove(body, '$.decided_at') WHERE kind = 'goal'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+/// A new release starts no old goal by itself where nothing ran it: not as
+/// it opens nor after a person's turn, only once it is set or resumed.
+#[test]
+fn an_old_goal_nobody_ran_starts_only_when_somebody_resumes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = first_step(&path);
+    kept_by_an_earlier_release(&path);
+    let mut s = restart_with(s, &path, &sid, hookless());
+    s.advance(600_000);
+    assert!(resumed(&mut s, &sid).is_none(), "as it opened");
+    s.say("c1", "hello");
+    s.serve(&sid, "hello");
+    s.advance(600_000);
+    assert!(resumed(&mut s, &sid).is_none(), "after a person's turn");
+    let t = s.t();
+    let shown = s
+        .core
+        .human_goal(t, &c("c1"), HumanGoal::Show, human())
+        .unwrap();
+    assert!(shown.dormant && !shown.goes_on);
+    let t = s.t();
+    let done = s
+        .core
+        .human_goal(t, &c("c1"), HumanGoal::Resume, human())
+        .unwrap();
+    assert!(done.goes_on && !done.dormant, "{done:?}");
+    s.drain();
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "step");
+    assert!(resumed(&mut s, &sid).is_some(), "and it goes on");
+}
+
+/// With no worker to tell whether it was going on, a person's resume is taken
+/// all the same, and has its effect once one is back, on either harness.
+#[test]
+fn an_old_goal_resumed_with_no_worker_goes_on_once_one_is_back() {
+    for caps in [hookless(), caps()] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let (s, sid) = first_step(&path);
+        kept_by_an_earlier_release(&path);
+        let now = s.now + 10;
+        drop(s);
+        let mut s = Sim::reopen(&path, limited(), caps, now);
+        let mut goal = |op| {
+            let t = s.t();
+            s.core.human_goal(t, &c("c1"), op, human()).unwrap()
+        };
+        let shown = goal(HumanGoal::Show);
+        assert!(shown.away && !shown.dormant, "{shown:?}");
+        let done = goal(HumanGoal::Resume);
+        assert_eq!(done.change, GoalChange::Resumed);
+        assert!(done.away && done.goes_on, "{done:?}");
+        // Asked again it is only told so.
+        assert_eq!(goal(HumanGoal::Resume).change, GoalChange::NotPaused);
+        s.boot(&sid);
+        s.advance(600_000);
+        let (turn, _) = s.start(&sid);
+        assert!(continuation(&s, &turn), "it goes on with the worker back");
+    }
+}
+
+/// Where the harness asks for the next step, an old goal goes on as it did.
+#[test]
+fn an_old_goal_goes_on_where_a_stop_hook_ran_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("core.db");
     let (s, sid) = with_goal(&path);
-    let bare = Capabilities {
-        native_goal: None,
-        ..caps()
+    kept_by_an_earlier_release(&path);
+    let mut s = restart(s, &path, &sid);
+    assert!(resumed(&mut s, &sid).is_some());
+}
+
+/// The loop there meets the same limits as a stop hook's.
+#[test]
+fn the_loop_brake_ends_the_core_s_own_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (mut s, sid) = first_step(&path);
+    for n in 0..LIMIT {
+        s.advance(30_000);
+        let (turn, _) = s.start(&sid);
+        s.complete(&sid, &turn, &format!("step {n}"));
+    }
+    s.advance(600_000);
+    assert!(resumed(&mut s, &sid).is_none(), "braked");
+    let paused = |s: &Sim| {
+        let told = s.obs().deliveries;
+        told.iter()
+            .filter(|d| d.text.starts_with("Paused: "))
+            .count()
     };
-    let mut s = restart_with(s, &path, &sid, bare);
-    assert!(resumed(&mut s, &sid).is_none());
+    assert_eq!(paused(&s), 1, "told once");
+    let mut s = restart_with(s, &path, &sid, hookless());
+    assert!(resumed(&mut s, &sid).is_none(), "nor after a restart");
+    assert_eq!(paused(&s), 1);
+}
+
+#[test]
+fn a_pause_and_a_stop_end_the_core_s_own_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, sid) = first_step(&dir.path().join("core.db"));
+    let (turn, _) = s.start(&sid);
+    let t = s.t();
+    s.core.pause_goal(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    s.complete(&sid, &turn, "step");
+    s.advance(600_000);
+    assert!(resumed(&mut s, &sid).is_none(), "paused");
+    let t = s.t();
+    s.core.resume_goal(t, &c("c1"), human()).unwrap();
+    s.drain();
+    let (turn, _) = s.start(&sid);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    // It ended by itself before the interrupt reached it.
+    s.complete(&sid, &turn, "step");
+    s.advance(600_000);
+    assert!(resumed(&mut s, &sid).is_none(), "stopped");
+}
+
+/// Only a completed turn is followed: a quota waits for its reset, and what
+/// ended with no known outcome waits for a person.
+#[test]
+fn a_turn_that_did_not_complete_is_not_followed_by_the_goal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, sid) = first_step(&dir.path().join("core.db"));
+    let (turn, _) = s.start(&sid);
+    let reset = Timestamp(s.now + 600_000);
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::RefusedBeforeWork {
+            reason: RefusalReason::Quota,
+            reset: Some(reset),
+        },
+    );
+    s.advance(500_000);
+    assert!(resumed(&mut s, &sid).is_none(), "before the reset");
+    s.advance(110_000);
+    let (turn, _) = s.start(&sid);
+    s.outcome(&sid, &turn, TurnResult::Uncertain);
+    s.advance(600_000);
+    assert!(resumed(&mut s, &sid).is_none(), "how it ended is not known");
 }
 
 /// Prepared and committed: the resume turn runs.

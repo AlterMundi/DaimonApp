@@ -92,6 +92,7 @@ fn conv(session: &str, session_state: &str) -> ConversationView {
         goal_waiting: None,
         kept_texts: Vec::new(),
         compacted: None,
+        restorations: Vec::new(),
     }
 }
 
@@ -129,6 +130,7 @@ fn goal(session: &str, revision: u64, braked: bool) -> Goal {
         }),
         waiting: None,
         woken: None,
+        decided_at: None,
     }
 }
 

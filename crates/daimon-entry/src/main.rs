@@ -47,6 +47,7 @@ mod alerts;
 mod body;
 mod commands;
 mod deliveries;
+mod direction;
 mod door;
 mod gateway;
 mod handover;
@@ -62,6 +63,7 @@ mod pending;
 mod publication;
 mod role;
 mod rollback;
+mod sessions;
 mod settings;
 mod status;
 mod stream;
@@ -219,6 +221,12 @@ pub(crate) struct Config {
     /// this conversation asks no other.
     #[serde(default)]
     pub ask_outside: bool,
+    /// This conversation may change the goal of others without the person's
+    /// message behind each change, as every one of theirs could with the old
+    /// engine (their standing grant of `owned_sessions`). `false` takes it
+    /// from this one: only the person's decision.
+    #[serde(default)]
+    pub coordinates: Option<bool>,
     /// The file with the secret of the operator's controls on the status
     /// port (only the entry's user can read it). None: no control is served.
     #[serde(default)]
@@ -252,6 +260,11 @@ pub(crate) struct Config {
     /// None: the app does not show this conversation's turns.
     #[serde(default)]
     pub app_stream: Option<stream::AppStream>,
+    /// The files that direct this conversation (#1914, direction.rs): given
+    /// back each time its harness compacts. None: the goal and the
+    /// record alone are.
+    #[serde(default)]
+    pub direction: Option<direction::Files>,
 }
 
 impl Config {
@@ -802,6 +815,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("renew") {
         std::process::exit(operator::cli(&args[1..]));
     }
+    if let Some(name @ ("sessions" | "bind" | "cd")) = args.first().map(String::as_str) {
+        std::process::exit(sessions::cli(name, &args[1..]));
+    }
     if args.first().map(String::as_str) == Some("switch-harness") {
         std::process::exit(switch::cli(&args[1..]));
     }
@@ -862,6 +878,11 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             .consultation_deadline_ms
             .unwrap_or(d.consultation_deadline_ms),
         outside_consult: config.ask_outside,
+        coordinates: config.coordinates.unwrap_or(d.coordinates),
+        direction: config
+            .direction
+            .clone()
+            .map(|d| Arc::new(d) as Arc<dyn daimon_core::direction::Direction>),
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
             base_context: Some(body::base_context(config)),
@@ -1202,6 +1223,7 @@ fn run(mut config: Config) -> Result<(), String> {
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
                 operator::serve(&handle, &home, control.as_deref(), req)
+                    .or_else(|| sessions::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| deliveries::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| {
                         let told = || app_writer(&config)?.told();
@@ -1285,6 +1307,8 @@ fn status(
                 }),
                 None => json!({ "safe": false, "error": "the core did not answer" }),
             };
+            // What each compaction lost and was given back (#1914).
+            h["compactions"] = json!(call(handle, |core, _| core.compactions()));
             (200, h.to_string())
         }
         ("GET", "/v1/observe") => {

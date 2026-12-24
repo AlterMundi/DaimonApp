@@ -113,6 +113,18 @@ impl Core {
         all
     }
 
+    /// The message of this text's turn that shows only what was being written
+    /// ([`super::status_line`]): the text goes there.
+    fn only_writing(&self, d: &Delivery) -> Option<&String> {
+        let turn = d.turn.as_ref()?;
+        let t = self.state.turns.get(turn)?;
+        let at = t.status_line.as_ref()?.message.as_ref()?;
+        let place = self.asked_at(t, d.destination.surface)?;
+        (place.conversation == d.destination.conversation
+            && !self.of_turn(turn).any(|x| message(x) == Some(at)))
+        .then_some(at)
+    }
+
     /// What this message holds of the turn's texts, in order.
     pub(super) fn in_message(&self, d: &Delivery, at: &String) -> Vec<&Delivery> {
         let mut all = self.beside(d);
@@ -132,13 +144,9 @@ impl Core {
         let all = self.beside(d);
         let limit = d.destination.surface.text_limit().unwrap_or(usize::MAX);
         let fits = |texts: &[&Delivery]| joined(texts).encode_utf16().count() <= limit;
-        let mut to = message(
-            all.iter()
-                .rev()
-                .find(|x| message(x).is_some())
-                .unwrap_or(&d),
-        )
-        .filter(|_| d.progress != Some(ProgressText::Opens));
+        let mut to = (all.iter().rev().find_map(|x| message(x)))
+            .or_else(|| self.only_writing(d))
+            .filter(|_| d.progress != Some(ProgressText::Opens));
         let mut texts: Vec<&Delivery> = (all.iter().copied())
             .filter(|x| to.is_some() && message(x) == to)
             .collect();

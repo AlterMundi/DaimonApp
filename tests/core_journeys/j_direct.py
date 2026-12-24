@@ -47,6 +47,9 @@ class Node:
     """One production entry and its relay, on a shared flag store."""
 
     core = {}  # the entry's `core` settings, for a journey that changes them
+    own = {}  # by name, settings of one entry
+    more = {}  # other settings of the entry
+    harness, adapter = 'reference', {'program': str(pathlib.Path(ADAPTER).resolve()), 'profile': 'journey', 'args': []}
 
     def __init__(self, root, bot, flag, thread, name):
         self.root, self.bot, self.flag_path = root, bot, flag
@@ -73,13 +76,13 @@ class Node:
         flag_cli(flag, 'assign', self.key, 'new')
         (root / 'entry.json').write_text(json.dumps({
             'dir': str(root / 'entry'),
-            'adapter': {'program': str(pathlib.Path(ADAPTER).resolve()), 'profile': 'journey', 'args': []},
-            'conversation': {'id': self.key, 'name': name, 'harness': 'reference'},
+            'adapter': self.adapter,
+            'conversation': {'id': self.key, 'name': name, 'harness': self.harness},
             'flag_store': str(flag), 'telegram': relay, 'telegram_pacing_ms': 0,
             'relay_secret': str(root / 'secret'), 'ask_outside': True,
             'status': '127.0.0.1:0', 'ready_file': str(root / 'ready.json'),
             'human': '100', 'being': 'test-being', 'embodiment': 'test-body',
-            **({'core': self.core} if self.core else {})}))
+            **({'core': self.core} if self.core else {}), **self.more, **self.own.get(name, {})}))
         self.start()
 
     def start(self):
@@ -97,11 +100,11 @@ class Node:
         self.entry.wait(10)
         self.start()
 
-    def say(self, text, control=None):
+    def say(self, text, control=None, person=100):
         self.n += 1
         update = {'update_id': self.thread * 1000 + self.n, 'message': {
             'message_id': self.thread * 1000 + self.n, 'chat': {'id': CHAT}, 'message_thread_id': self.thread,
-            'from': {'id': 100}, 'text': text}}
+            'from': {'id': person}, 'text': text}}
         if control:
             update['x_control'] = control
         flag_cli(self.flag_path, 'admit', self.key, 'old', 'telegram', 'human',

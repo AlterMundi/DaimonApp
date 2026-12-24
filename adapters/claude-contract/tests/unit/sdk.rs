@@ -1,11 +1,11 @@
 use serde_json::json;
 
 use super::{
-    LABEL, OVER, Sdk, Task, background_tasks, echoes, entry, keep_cut, label, notification,
-    settle_frame, settle_kept, woken_by,
+    LABEL, OVER, Restore, Sdk, Task, background_tasks, echoes, entry, in_parts, keep_cut, label,
+    notification, settle_frame, settle_kept, woken_by,
 };
 use crate::pool::Cut;
-use daimon_adapter_kit::Native;
+use daimon_adapter_kit::{Handed, Native};
 
 fn cut(why: &str) -> Cut {
     Cut {
@@ -728,4 +728,38 @@ fn the_recorded_limits_tell_how_much_of_each_window_is_used() {
     let mut bare = sample["rejected_alone"].clone();
     bare["rate_limit_info"]["status"] = json!("allowed");
     assert_eq!(read(&bare), [(300, None, 1_796_518_200)]);
+}
+
+/// The longest block of the core fits in the hooks, whatever its lines: whole
+/// ones where they fit so, and cut ones where that would waste too much. One
+/// that fits in no way is told.
+#[test]
+fn the_longest_block_fits_in_the_hooks() {
+    let framed = daimon_core::engine::continuity::BLOCK_MAX + 200;
+    for line in [2, 80, 4_800, 6_000, 9_400, 9_600, 80_000] {
+        let text = format!("{}\n", "y".repeat(line - 1)).repeat(framed / line + 1);
+        let text = &text[..framed];
+        let parts = in_parts(text).unwrap_or_else(|| panic!("lines of {line}"));
+        let said: String = parts
+            .iter()
+            .map(|p| p.split_once('\n').unwrap().1)
+            .collect();
+        assert!(
+            said == text && parts.iter().all(|p| p.len() < 9_800),
+            "{line}"
+        );
+    }
+    let lines = format!("{}\n", "y".repeat(5_999)).repeat(3);
+    let parts = in_parts(&lines).unwrap();
+    assert!(parts.len() == 3 && parts.iter().all(|p| p.ends_with('\n')));
+    assert_eq!(in_parts(&"y".repeat(80_000)), None);
+    let mut s = Sdk {
+        restore: Some(Restore {
+            token: "t".into(),
+            ..Restore::default()
+        }),
+        ..Sdk::default()
+    };
+    let told = s.answer_restore("t", Some(&"y".repeat(80_000)));
+    assert!(matches!(told, Handed::Nothing(why) if why.contains("too long")));
 }

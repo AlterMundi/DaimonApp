@@ -75,7 +75,7 @@ def program(target, route):
 
 def entry_adapter(target, route):
     """The test entry's adapter entry for a route."""
-    return {'program': program(target, route), 'profile': ROUTES[route][1], 'args': adapter_args(route)}
+    return {'program': program(target, route), 'profile': ALL_ROUTES[route][1], 'args': adapter_args(route, target=target)}
 
 
 if __name__ == '__main__':

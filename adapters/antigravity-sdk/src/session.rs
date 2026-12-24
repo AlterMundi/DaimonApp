@@ -797,6 +797,14 @@ impl Session {
             return vec![Native::Busy]; // a subagent works
         }
         let mut out = Vec::new();
+        if s.get("compaction").is_some() && source == "SOURCE_SYSTEM" {
+            // localharness replaces what came before with a summary.
+            out.push(Native::Busy);
+            if state == "STATE_DONE" && self.users.insert(format!("compaction-{key}")) {
+                out.push(Native::Compacted);
+            }
+            return out;
+        }
         match source.as_str() {
             "SOURCE_USER" if state == "STATE_DONE" && self.users.insert(key.clone()) => {
                 if self.prompt.is_some() && !self.echoed {

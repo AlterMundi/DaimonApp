@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
-    ControllerOp, ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn,
-    Request, SteerAck, TaskEnded, TurnInput, WaitCondition,
+    ControllerOp, ControllerReply, Descriptor, GoalView, HoldCondition, IdentityCheck, ProbeResult,
+    RecoveredTurn, Request, SteerAck, TaskEnded, TopicGoalChange, TurnInput, WaitCondition,
 };
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
@@ -43,6 +43,18 @@ const SAVE_AGAIN_MAX: Duration = Duration::from_secs(5);
 /// (`--option alive-every-ms`): well below any turn deadline.
 const ALIVE_EVERY: Duration = Duration::from_secs(30);
 
+/// How much of what a compaction lost the harness was handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handed {
+    /// Nothing, and nothing will be: why, in words.
+    Nothing(&'static str),
+    /// Not all yet, or not known: the last of it is told by
+    /// [`Native::RestoreTaken`] or [`Msg::Taken`].
+    Underway,
+    /// All of it.
+    All,
+}
+
 /// A message to the adapter loop.
 pub enum Msg {
     /// A contract request from the core.
@@ -61,6 +73,9 @@ pub enum Msg {
         /// Its generation.
         generation: u64,
     },
+    /// The hook helper gave the harness what a compaction lost, under this
+    /// token.
+    Taken(String),
     /// A helper's request on the bridge socket.
     Bridge {
         /// The request.
@@ -230,6 +245,15 @@ pub enum Native {
     /// The harness compacted its context by itself (1.13, #1802): earlier
     /// messages are now its own summary.
     Compacted,
+    /// It compacted, told by [`Native::Compacted`], and waits before its
+    /// model goes on for what that lost; answer with
+    /// [`Backend::answer_restore`].
+    RestoreAsk(String),
+    /// All of that answer was handed to the harness.
+    RestoreTaken(String),
+    /// It compacted, and does not wait although it could: why, in words. The
+    /// next prompt carries what that lost.
+    NotRestored(&'static str),
     /// How much of the account's usage windows is used, as the harness hears
     /// it from its provider (an entry's `/status`).
     Usage(Vec<UsageWindow>),
@@ -431,6 +455,11 @@ pub trait Backend {
     /// Answers a tool call the harness holds ([`Native::ToolAsk`]): refused
     /// with this reason, or allowed.
     fn answer_tool(&mut self, _kit: &mut Kit, _token: &str, _refuse: Option<&str>) {}
+    /// Answers a harness that compacted and waits ([`Native::RestoreAsk`]):
+    /// with this text, or with nothing.
+    fn answer_restore(&mut self, _kit: &mut Kit, _token: &str, _text: Option<&str>) -> Handed {
+        Handed::Nothing("this harness does not wait for it")
+    }
     /// Moves the session to another workspace; `Ok` once it serves there.
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String>;
     /// Ends the native process (orderly).
@@ -948,6 +977,12 @@ pub(crate) struct Driver<B: Backend> {
     pub(crate) asked: Vec<Asked>,
     calls: HashMap<RequestId, Sender<Value>>,
     hook: Option<(String, RequestId, u64)>,
+    /// A harness that waits after a compaction, the core's request for it,
+    /// and when it is let go without an answer.
+    restoring: Option<(String, RequestId, Instant)>,
+    /// What it was answered, until all of it was handed over: the token, the
+    /// request and the bytes.
+    taking: Option<(String, RequestId, u64)>,
     /// A stop hook whose question to the core waits (test faults only).
     asking: Option<(String, Instant)>,
     pub(crate) closing: Option<Instant>,
@@ -983,6 +1018,21 @@ pub(crate) struct Driver<B: Backend> {
     background: Vec<BackgroundTask>,
     /// The ended tasks the model read of in the native turn that runs.
     told: Vec<String>,
+}
+
+/// How long a harness that compacted is held for what the core gives back:
+/// less than the harness's own bound on a hook ([`RESTORE_HOOK_S`]).
+const RESTORE_WAIT: Duration = Duration::from_secs(30);
+/// The time a harness is told to give that hook, in seconds.
+pub const RESTORE_HOOK_S: u64 = 60;
+
+const STOPPED: &str = "the turn was stopped before it was given";
+
+/// What a compaction lost was not given before the model went on.
+fn not_restored(why: &str) {
+    eprintln!("not given back after a compaction, so the next prompt carries it: {why}");
+    let why = why.to_owned();
+    Kit::emit(&AdapterEvent::NotRestored { why });
 }
 
 /// Runs an adapter (or one of its helpers) with this backend; returns the
@@ -1130,6 +1180,8 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         },
         goal_told: None,
         compacted: false,
+        restoring: None,
+        taking: None,
         rev_seen: 0,
         active_seen: false,
         sync_pending: None,
@@ -1224,6 +1276,92 @@ fn goal_wait(args: &Value) -> Result<ControllerOp, String> {
     })
 }
 
+/// When a hold expires where the caller did not say: the longest there is.
+const HOLD_LONGEST_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// The `consult` tool's arguments as a controller call.
+fn consult(args: &Value) -> Result<ControllerOp, String> {
+    let s = |k: &str| args[k].as_str().unwrap_or_default().to_string();
+    let (to, question) = (ConversationId::new(s("to")), s("question"));
+    let scope = if s("scope") == "arbiter" {
+        ConsultScope::Arbiter
+    } else {
+        ConsultScope::Conversation
+    };
+    let visibility = if s("visibility") == "shared" {
+        Visibility::Shared
+    } else {
+        Visibility::Private
+    };
+    let hold = &args["hold"];
+    if hold.is_null() {
+        return Ok(ControllerOp::Consult {
+            to,
+            question,
+            scope,
+            visibility,
+        });
+    }
+    // Said, never sent at once as if there were no hold.
+    let known = [
+        "seconds",
+        "unit",
+        "units",
+        "user_unit",
+        "file",
+        "files",
+        "after",
+        "after_any",
+        "expires_seconds",
+    ];
+    let unknown = (hold.as_object())
+        .ok_or("hold is an object: its conditions and expires_seconds")?
+        .keys()
+        .find(|k| !known.contains(&k.as_str()));
+    if let Some(k) = unknown {
+        return Err(format!("hold has no {k}: nothing was asked"));
+    }
+    let on = match conditions(hold)? {
+        WaitCondition::Message => Vec::new(),
+        WaitCondition::Any { of } | WaitCondition::All { of } => of,
+        one => vec![one],
+    };
+    let mut when: Vec<HoldCondition> = on
+        .into_iter()
+        .filter_map(|on| match on {
+            WaitCondition::Time { after_ms } => Some(HoldCondition::Time { after_ms }),
+            WaitCondition::Unit { unit, user } => Some(HoldCondition::Unit { unit, user }),
+            WaitCondition::File { path } => Some(HoldCondition::File { path }),
+            _ => None,
+        })
+        .collect();
+    let any = hold["after_any"].as_bool().unwrap_or(false);
+    let after = match &hold["after"] {
+        Value::Null => Vec::new(),
+        Value::String(one) => vec![one.clone()],
+        many => serde_json::from_value(many.clone())
+            .map_err(|_| "hold.after is a commission id or a list of them")?,
+    };
+    when.extend(
+        after
+            .into_iter()
+            .map(|commission| HoldCondition::Commission { commission, any }),
+    );
+    if when.is_empty() {
+        return Err("say what it waits for: hold.seconds, unit, file or after".into());
+    }
+    // Every hold expires, also where the caller did not say when.
+    let until_ms = millis(hold, "expires_seconds").unwrap_or(HOLD_LONGEST_MS);
+    Ok(ControllerOp::HeldConsult {
+        to,
+        question,
+        scope,
+        visibility,
+        when,
+        until_ms,
+    })
+}
+
 /// The `register_worker` tool's arguments as a controller call.
 fn register_worker(args: &Value) -> Result<ControllerOp, String> {
     let on = conditions(args)?;
@@ -1238,6 +1376,25 @@ fn register_worker(args: &Value) -> Result<ControllerOp, String> {
         on,
         check_ms: millis(args, "check_seconds"),
         every_ms: millis(args, "every_seconds"),
+    })
+}
+
+/// A goal tool that names another conversation, as a controller call; `None`
+/// when it is about this conversation's own goal.
+fn topic_goal(tool: &str, args: &Value) -> Option<ControllerOp> {
+    let to = args["conversation"].as_str().filter(|to| !to.is_empty())?;
+    let change = match tool {
+        "goal_set" => TopicGoalChange::Set {
+            objective: args["objective"].as_str().unwrap_or_default().into(),
+        },
+        "goal_pause" => TopicGoalChange::Pause,
+        "goal_resume" => TopicGoalChange::Resume,
+        "goal_clear" => TopicGoalChange::Clear,
+        _ => return None,
+    };
+    Some(ControllerOp::TopicGoal {
+        to: ConversationId::new(to),
+        change,
     })
 }
 
@@ -1348,6 +1505,7 @@ impl<B: Backend> Driver<B> {
                     self.natives(events);
                 }
                 Some(Msg::Bridge { request, reply }) => self.bridge(&request, reply),
+                Some(Msg::Taken(token)) => self.restore_taken(&token),
                 Some(Msg::Closed) => {}
                 None => self.give(),
             }
@@ -1369,6 +1527,10 @@ impl<B: Backend> Driver<B> {
                 if self.b.goal_sync(&mut self.kit, &goal) {
                     self.goal_confirmed();
                 }
+            }
+            if let Some((token, _, _)) = self.restoring.take_if(|r| Instant::now() >= r.2) {
+                self.b.answer_restore(&mut self.kit, &token, None);
+                not_restored("the core did not answer in time");
             }
             self.flush_progress(false);
             self.alive(None);
@@ -1554,6 +1716,10 @@ impl<B: Backend> Driver<B> {
                 inputs,
                 continuity,
             } => self.prepare(turn, inputs, continuity.as_deref()),
+            Request::Restore {
+                request,
+                continuity,
+            } => self.restore(request, continuity.as_deref()),
             Request::Commit { turn } => self.commit(&turn),
             Request::Steer { turn, input } => self.steer(&turn, input),
             Request::Interrupt { turn } => {
@@ -1563,6 +1729,7 @@ impl<B: Backend> Driver<B> {
                     .is_some_and(|a| a.id == turn && a.committed)
                 {
                     self.stop_turn();
+                    self.restore_let_go(STOPPED);
                 } else {
                     self.settle_unopened(turn);
                 }
@@ -1574,7 +1741,12 @@ impl<B: Backend> Driver<B> {
                     self.rest_due();
                 }
             }
-            Request::Halt { order, on } => self.halt = on.then(|| halt::Halt::new(order)),
+            Request::Halt { order, on } => {
+                self.halt = on.then(|| halt::Halt::new(order));
+                if on {
+                    self.restore_let_go(STOPPED);
+                }
+            }
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
                 let now = self.b.goal_sync(&mut self.kit, &goal);
@@ -1916,6 +2088,52 @@ impl<B: Backend> Driver<B> {
             return refuse(turn, RefusalReason::Unavailable, None);
         }
         Kit::emit(&AdapterEvent::Prepared { turn });
+    }
+
+    /// Whoever waits after a compaction waits no more: a Stop does not wait
+    /// for what the next prompt carries anyway.
+    fn restore_let_go(&mut self, why: &'static str) {
+        let taking = self.taking.take().is_some();
+        let waits = self.restoring.take();
+        if let Some((token, ..)) = &waits {
+            self.b.answer_restore(&mut self.kit, token, None);
+        }
+        if taking || waits.is_some() {
+            not_restored(why);
+        }
+    }
+
+    /// The harness has all of what it was given back.
+    fn restore_taken(&mut self, token: &str) {
+        if let Some((_, request, bytes)) = self.taking.take_if(|(t, ..)| t == token) {
+            Kit::emit(&AdapterEvent::Restored { request, bytes });
+        }
+    }
+
+    fn restore_until(&self) -> Instant {
+        let wait = self.kit.args.option("restore-wait-ms");
+        let wait = wait.and_then(|v| v.parse().ok());
+        Instant::now() + wait.map_or(RESTORE_WAIT, Duration::from_millis)
+    }
+
+    /// What a compaction lost, given to the harness that waits for it.
+    fn restore(&mut self, request: RequestId, continuity: Option<&str>) {
+        let Some((token, ..)) = self.restoring.take_if(|(_, r, _)| *r == request) else {
+            return;
+        };
+        let text = continuity.map(render::compacted);
+        let given = text.as_deref().map(str::trim_end);
+        // The goal is not taken as told by it: the next continuation gives it
+        // in full once more.
+        let handed = self.b.answer_restore(&mut self.kit, &token, given);
+        match (given, handed) {
+            (Some(_), Handed::Nothing(why)) => not_restored(why),
+            (Some(given), _) => self.taking = Some((token.clone(), request, given.len() as u64)),
+            (None, _) => {}
+        }
+        if handed == Handed::All {
+            self.restore_taken(&token);
+        }
     }
 
     fn commit(&mut self, turn: &TurnId) {
@@ -2441,6 +2659,9 @@ impl<B: Backend> Driver<B> {
                 }
             }
             Native::Ended(end) => {
+                // A turn that ends leaves its hooks: what comes now would be
+                // read by nobody.
+                self.restore_let_go("the turn ended before it was given");
                 // A turn that was cut may not have taken what it read: the
                 // core tells it then.
                 let told = std::mem::take(&mut self.told);
@@ -2467,6 +2688,7 @@ impl<B: Backend> Driver<B> {
                 self.woken.clear();
                 self.told.clear();
                 self.result_due = false;
+                self.restore_let_go("the harness ended before it was given");
             }
             // An answer for another revision than the current goal's says
             // nothing about it: the current one stays pending.
@@ -2481,6 +2703,18 @@ impl<B: Backend> Driver<B> {
                 let turn = self.turn.as_ref().map(|a| a.id.clone());
                 Kit::emit(&AdapterEvent::Compacted { turn });
             }
+            Native::RestoreAsk(token) => {
+                let request = RequestId::new(self.kit.next_id("restore"));
+                let until = self.restore_until();
+                self.taking = None;
+                let before = self.restoring.replace((token, request.clone(), until));
+                if let Some((token, _, _)) = before {
+                    self.b.answer_restore(&mut self.kit, &token, None);
+                }
+                Kit::emit(&AdapterEvent::RestoreRequest { request });
+            }
+            Native::RestoreTaken(token) => self.restore_taken(&token),
+            Native::NotRestored(why) => not_restored(why),
             Native::Usage(windows) => self.kit.used(windows),
             Native::Context { used, window } => {
                 let report = json!({ "used": used, "window": window });
@@ -2970,47 +3204,41 @@ impl<B: Backend> Driver<B> {
     fn tool(&mut self, request: &Value, reply: Sender<Value>) {
         let args = &request["args"];
         let s = |k: &str| args[k].as_str().unwrap_or_default().to_string();
-        let op = match request["tool"].as_str().unwrap_or_default() {
-            "status" => {
-                let _ = reply.send(json!({ "ok": true, "text": "reachable" }));
-                return;
-            }
-            "goal_get" => ControllerOp::GoalGet,
-            "goal_set" => ControllerOp::GoalSet {
-                objective: s("objective"),
-            },
-            "goal_clear" => ControllerOp::GoalClear,
-            "goal_pause" => ControllerOp::GoalPause,
-            "goal_resume" => ControllerOp::GoalResume,
-            name @ ("goal_wait" | "register_worker" | "report") => match match name {
-                "goal_wait" => goal_wait(args),
-                "register_worker" => register_worker(args),
-                _ => report(args),
-            } {
-                Ok(op) => op,
-                Err(why) => {
-                    let _ = reply.send(json!({ "ok": false, "text": why }));
+        let tool = request["tool"].as_str().unwrap_or_default();
+        let op = if let Some(op) = topic_goal(tool, args) {
+            op
+        } else {
+            match tool {
+                "status" => {
+                    let _ = reply.send(json!({ "ok": true, "text": "reachable" }));
                     return;
                 }
-            },
-            "create_topic" => ControllerOp::CreateTopic { name: s("name") },
-            "consult" => ControllerOp::Consult {
-                to: ConversationId::new(s("to")),
-                question: s("question"),
-                scope: if s("scope") == "arbiter" {
-                    ConsultScope::Arbiter
-                } else {
-                    ConsultScope::Conversation
+                "goal_get" => ControllerOp::GoalGet,
+                "goal_set" => ControllerOp::GoalSet {
+                    objective: s("objective"),
                 },
-                visibility: if s("visibility") == "shared" {
-                    Visibility::Shared
-                } else {
-                    Visibility::Private
+                "goal_clear" => ControllerOp::GoalClear,
+                "goal_pause" => ControllerOp::GoalPause,
+                "goal_resume" => ControllerOp::GoalResume,
+                name @ ("goal_wait" | "register_worker" | "report" | "consult") => match match name
+                {
+                    "goal_wait" => goal_wait(args),
+                    "register_worker" => register_worker(args),
+                    "consult" => consult(args),
+                    _ => report(args),
+                } {
+                    Ok(op) => op,
+                    Err(why) => {
+                        let _ = reply.send(json!({ "ok": false, "text": why }));
+                        return;
+                    }
                 },
-            },
-            other => {
-                let _ = reply.send(json!({ "ok": false, "text": format!("unknown tool {other}") }));
-                return;
+                "create_topic" => ControllerOp::CreateTopic { name: s("name") },
+                other => {
+                    let _ =
+                        reply.send(json!({ "ok": false, "text": format!("unknown tool {other}") }));
+                    return;
+                }
             }
         };
         if !self.caps.controller_tools {
@@ -3057,6 +3285,9 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
             "The human stopped this conversation (or the loop brake is spent for calls made while no turn runs): nothing runs until the human sends /resume, or until the next message or result; goal_resume lifts a braked goal from any turn."
         }
         R::ConsultationChainTooLong => "Answer this question yourself, without forwarding it.",
+        R::NoAuthority => {
+            "You can tell them: \"I did not change that goal, because this conversation is not acting on my paired human's words alone; their next message here, in a turn with nobody else's, clears it.\""
+        }
         R::InvalidArguments => "Fix the arguments and call again.",
         R::NoGoal => {
             "There is no active goal: goal_set sets one (goal_resume resumes a paused one). Without a goal, goal_wait needs a condition or deadline_seconds."
@@ -3072,10 +3303,88 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
 
 #[cfg(test)]
 mod tests {
-    use daimon_core::contract::{ControllerOp, WaitCondition};
+    use daimon_core::contract::{ControllerOp, HoldCondition, TopicGoalChange, WaitCondition};
+    use daimon_core::ids::ConversationId;
     use serde_json::json;
 
-    use super::{goal_wait, register_worker, report};
+    use super::{HOLD_LONGEST_MS, consult, goal_wait, register_worker, report, topic_goal};
+
+    #[test]
+    fn a_goal_tool_is_anothers_only_when_it_names_it() {
+        let to = json!({ "conversation": "Beta", "objective": "ship" });
+        let is = |change| {
+            Some(ControllerOp::TopicGoal {
+                to: ConversationId::new("Beta"),
+                change,
+            })
+        };
+        let set = TopicGoalChange::Set {
+            objective: "ship".into(),
+        };
+        assert_eq!(topic_goal("goal_set", &to), is(set));
+        assert_eq!(topic_goal("goal_pause", &to), is(TopicGoalChange::Pause));
+        assert_eq!(topic_goal("goal_resume", &to), is(TopicGoalChange::Resume));
+        assert_eq!(topic_goal("goal_clear", &to), is(TopicGoalChange::Clear));
+        for own in [
+            json!({ "objective": "ship" }),
+            json!({ "conversation": "" }),
+        ] {
+            assert_eq!(topic_goal("goal_set", &own), None);
+        }
+        assert_eq!(topic_goal("goal_wait", &to), None);
+    }
+
+    /// One sentence the model can pass on, with what clears it.
+    #[test]
+    fn a_goal_refused_for_somebody_elses_words_says_what_clears_it() {
+        let said = super::way_out(daimon_core::contract::ControllerRefusal::NoAuthority);
+        assert!(said.contains("I did not change that goal"), "{said}");
+        assert!(said.contains("next message here") && said.contains("clears it"));
+        assert_eq!(said.matches('.').count(), 1, "{said}");
+    }
+
+    #[test]
+    fn a_hold_is_read_whole_or_refused_and_never_sent_at_once() {
+        let ask = |hold: serde_json::Value| {
+            consult(&json!({ "to": "Beta", "question": "go", "hold": hold }))
+        };
+        let Ok(ControllerOp::HeldConsult { when, until_ms, .. }) = ask(
+            json!({ "seconds": 60, "file": "/w/end", "after": ["c1", "c2"], "expires_seconds": 90 }),
+        ) else {
+            panic!("not held")
+        };
+        let after = |commission: &str| HoldCondition::Commission {
+            commission: commission.into(),
+            any: false,
+        };
+        assert_eq!(
+            when,
+            [
+                HoldCondition::Time { after_ms: 60_000 },
+                HoldCondition::File {
+                    path: "/w/end".into()
+                },
+                after("c1"),
+                after("c2"),
+            ]
+        );
+        assert_eq!(until_ms, 90_000);
+        let Ok(ControllerOp::HeldConsult { until_ms, .. }) = ask(json!({ "file": "/w/end" }))
+        else {
+            panic!("not held")
+        };
+        assert_eq!(until_ms, HOLD_LONGEST_MS);
+        for bad in [
+            json!({ "expires_seconds": 90 }),
+            json!({ "capacity": "target", "expires_seconds": 90 }),
+            json!({ "after": 3, "expires_seconds": 90 }),
+            json!("later"),
+        ] {
+            assert!(ask(bad.clone()).is_err(), "{bad}");
+        }
+        let now = consult(&json!({ "to": "Beta", "question": "go" }));
+        assert!(matches!(now, Ok(ControllerOp::Consult { .. })), "{now:?}");
+    }
 
     #[test]
     fn goal_wait_takes_conditions_and_no_command() {

@@ -34,7 +34,7 @@ mod ua;
 use std::sync::Arc;
 
 use daimon_adapter_kit::{Backend, Kit, Native, OpenReq, Picture};
-use daimon_core::contract::{Capabilities, InterruptSupport, NativeGoal};
+use daimon_core::contract::{Capabilities, CompactionSupport, InterruptSupport, NativeGoal};
 use daimon_core::ids::AttemptId;
 use daimon_core::model::RefusalReason;
 use serde_json::{Value, json};
@@ -54,6 +54,7 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         work_receipt: true,
         controller_tools: true,
         attachments: vec!["image/png".into(), "image/jpeg".into(), "image/webp".into()],
+        compaction: Some(CompactionSupport { at_once: false }),
         ..Capabilities::default()
     })
 }

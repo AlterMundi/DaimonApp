@@ -46,7 +46,7 @@ impl Core {
     /// returns of consultations asked is not told before the turn ends. A
     /// steer counts from the moment its model read it, where the adapter
     /// tells that (#1795): before, the turn's words were written without it.
-    fn listeners(&self, turn: &Turn) -> Vec<(ReturnAddress, Audience, Vec<OriginalId>)> {
+    pub(super) fn listeners(&self, turn: &Turn) -> Vec<(ReturnAddress, Audience, Vec<OriginalId>)> {
         let mut out: Vec<(ReturnAddress, Audience, Vec<OriginalId>)> = Vec::new();
         for o in turn
             .originals

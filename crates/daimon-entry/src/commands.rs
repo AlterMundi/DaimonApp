@@ -15,6 +15,11 @@
 //!   Telegram writer (telegram.rs), which tells the person how it went, where
 //!   they asked. One rename at a time: another one asked before the first is
 //!   settled is refused as busy (#1846).
+//! - `/icon EMOJI`, `/icon default`: the topic's icon, the same way. The emoji
+//!   is one of those Telegram gives topics; `/icon` alone lists them.
+//!
+//! A name or an icon a person changes in Telegram's own interface comes as
+//! `forum_topic_edited` ([`edited`]) and is taken as it is.
 
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -23,7 +28,7 @@ use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_core::model::ReturnAddress;
 use daimon_core::{Core, CoreError};
 
-use crate::settings::{Choice, Chosen, Rename, Settings};
+use crate::settings::{Choice, Chosen, Icon, Rename, Settings};
 use crate::{Config, EntryLauncher, Reports};
 
 /// What a person chooses for the next turns.
@@ -357,24 +362,75 @@ pub(crate) fn rename(
             "Nothing was changed: /rename takes the new name, of 1 to {MAX_NAME} characters."
         )));
     }
+    let busy = owe(settings, Rename::new(key.into(), name.to_string(), reply))?;
+    Ok(
+        busy.map(|other| {
+            format!("Not renamed: {other}. Send /rename again once that is answered.")
+        }),
+    )
+}
+
+/// `/icon`: owed to Telegram as a rename is.
+pub(crate) fn icon(
+    settings: &Settings,
+    key: &str,
+    icon: &str,
+    reply: ReturnAddress,
+) -> Result<Option<String>, CoreError> {
+    let icon = icon.trim().to_string();
+    let busy = owe(settings, Rename::icon(key.into(), icon, reply))?;
+    Ok(busy.map(|other| {
+        format!("The icon was not changed: {other}. Send /icon again once that is answered.")
+    }))
+}
+
+/// Leaves this change of the topic to the writer, once; what is still being
+/// changed when there is another.
+fn owe(settings: &Settings, change: Rename) -> Result<Option<String>, CoreError> {
     let mut busy = None;
     settings
         .update(|c| {
-            if c.renamed.as_deref() == Some(key) {
+            if c.renamed.as_ref() == Some(&change.key) {
                 return;
             }
             match &c.rename {
-                Some(r) if r.key == key => {}
-                Some(r) => busy = Some(r.name.clone()),
-                None => c.rename = Some(Rename::new(key.into(), name.to_string(), reply)),
+                Some(r) if r.key == change.key => {}
+                Some(r) if r.icon.is_some() => {
+                    busy = Some("the topic's icon is still being changed".to_string());
+                }
+                Some(r) => {
+                    busy = Some(format!(
+                        "the topic is still being renamed to \"{}\"",
+                        r.name
+                    ));
+                }
+                None => c.rename = Some(change),
             }
         })
         .map_err(io)?;
-    Ok(busy.map(|other| {
-        format!(
-            "Not renamed: the topic is still being renamed to \"{other}\". Send /rename again once that is answered."
-        )
-    }))
+    Ok(busy)
+}
+
+/// The person changed the topic in Telegram's own interface: its name, which
+/// the writer tells the other entries and the app, its icon, or both.
+pub(crate) fn edited(
+    settings: &Settings,
+    name: Option<String>,
+    icon: Option<String>,
+) -> Result<(), CoreError> {
+    settings
+        .update(|c| {
+            if name.is_some() {
+                c.name = name;
+                c.register = true;
+            }
+            if let Some(id) = icon {
+                let emoji = id.is_empty().then(String::new);
+                c.icon = Some(Icon { id, emoji });
+            }
+        })
+        .map(|_| ())
+        .map_err(io)
 }
 
 #[cfg(test)]

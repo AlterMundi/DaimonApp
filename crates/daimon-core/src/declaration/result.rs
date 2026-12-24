@@ -67,8 +67,8 @@ impl Disposition {
     }
 }
 
-const OPEN: &str = "<daimon-result>";
-const CLOSE: &str = "</daimon-result>";
+pub(super) const OPEN: &str = "<daimon-result>";
+pub(super) const CLOSE: &str = "</daimon-result>";
 const BOUNDS: [usize; 4] = [64, 128, 64, 128];
 
 fn valid(body: &str, d: &Declaration) -> bool {

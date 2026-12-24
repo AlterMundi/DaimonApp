@@ -23,6 +23,7 @@ from directives import Native, aside, compose, controller, first_work, mark, par
 
 
 HOOK_KEY, HOOK_HASH = '/<session-flags>/config.toml:pre_tool_use:0:0', 'sha256:fixture'
+BACK_KEY, BACK_HASH = '/<session-flags>/config.toml:session_start:0:0', 'sha256:fixture-compacted'
 
 
 def merge(below, above):
@@ -65,12 +66,16 @@ class AppServer:
         self.cwd = os.getcwd()
         # One command hook before each tool, as `-c hooks.PreToolUse=...`
         # gives it: it runs only in a thread that trusts its hash.
-        self.hook = None
+        self.hook = self.back_hook = None
         for a in argv:
             # A Codex without hooks: the state directory says so.
-            if a.startswith('hooks.PreToolUse=') and not (pathlib.Path(state) / 'no-hooks').exists():
-                self.hook = json.loads(a.split('command=', 1)[1].rsplit(',timeout', 1)[0])
-        self.trusted = False
+            if a.startswith('hooks.') and not (pathlib.Path(state) / 'no-hooks').exists():
+                command = json.loads(a.split('command=', 1)[1].rsplit(',timeout', 1)[0])
+                if a.startswith('hooks.PreToolUse='):
+                    self.hook = command
+                elif a.startswith('hooks.SessionStart=[{matcher="compact",') and 'additionalContextLimit=0' in a:
+                    self.back_hook = command
+        self.trusted = self.back_trusted = False
         self.steps = 0
         self.left = []  # what turns left running: until when, whether a subagent, how
         self.own = None  # the turn that one of those opened: until when, itself, how
@@ -171,6 +176,7 @@ class AppServer:
             self.mcp = (spec['command'], spec.get('args', []))
         state = (params.get('config') or {}).get('hooks.state') or {}
         self.trusted = state.get(HOOK_KEY, {}).get('trusted_hash') == HOOK_HASH
+        self.back_trusted = state.get(BACK_KEY, {}).get('trusted_hash') == BACK_HASH
         # Full access runs every tool; any other sandbox asks, and `never` refuses.
         # Without one, the fixture's own configuration has no full access.
         self.ask = params.get('approvalPolicy') == 'never' and params.get('sandbox') != 'danger-full-access'
@@ -207,8 +213,10 @@ class AppServer:
                 self.experimental = (p.get('capabilities') or {}).get('experimentalApi') is True
                 self.ok(msg, {'userAgent': 'codex-fixture'})
             elif method == 'hooks/list':
-                hooks = [{'key': HOOK_KEY, 'eventName': 'preToolUse', 'command': self.hook, 'source': 'sessionFlags',
-                          'currentHash': HOOK_HASH, 'trustStatus': 'untrusted'}] if self.hook else []
+                hooks = [{'key': key, 'eventName': event, 'command': command, 'source': 'sessionFlags',
+                          'currentHash': digest, 'trustStatus': 'untrusted'} for key, event, command, digest in (
+                              (HOOK_KEY, 'preToolUse', self.hook, HOOK_HASH),
+                              (BACK_KEY, 'sessionStart', self.back_hook, BACK_HASH)) if command]
                 self.ok(msg, {'data': [{'cwd': self.cwd, 'hooks': hooks, 'warnings': [], 'errors': []}]})
             elif method == 'model/list':
                 self.ok(msg, {'data': [{'id': m, 'model': m, 'hidden': m == 'two'} for m in ('one', 'two')], 'nextCursor': None})
@@ -572,12 +580,35 @@ class AppServer:
             # Of one model alone: not the account's.
             self.note('account/rateLimits/updated', {'rateLimits': {
                 'limitId': 'premium', 'primary': {**limits[0], 'usedPercent': 1}, 'secondary': None}})
-        if d.get('compact'):
+        if d.get('compact') == 'sub':
+            # A subagent's thread: no hook runs there.
+            sub = str(uuid.uuid4())
+            self.emit({'method': 'thread/started', 'params': {'thread': {'id': sub}}})
+            self.emit({'method': 'item/completed', 'params': {'threadId': sub, 'turnId': 's', 'item': {
+                'type': 'contextCompaction', 'id': str(uuid.uuid4())}}})
+            self.emit({'method': 'thread/compacted', 'params': {'threadId': sub, 'turnId': 's'}})
+        elif d.get('compact'):
             # Codex 0.177 reports a compaction as an item, then the older notice.
-            item = {'type': 'contextCompaction', 'id': str(uuid.uuid4())}
-            self.note('item/started', {'turnId': tid, 'item': item})
-            self.item(turn, item)
-            self.note('thread/compacted', {'threadId': self.thread['id'], 'turnId': tid})
+            times = 2 if d['compact'] == 'twice' else 1
+            for _ in range(times):
+                item = {'type': 'contextCompaction', 'id': str(uuid.uuid4())}
+                self.note('item/started', {'turnId': tid, 'item': item})
+                self.item(turn, item)
+                self.note('thread/compacted', {'threadId': self.thread['id'], 'turnId': tid})
+            if d['compact'] == 'cut':
+                # Nobody reads what the hook prints.
+                read, write = os.pipe()
+                os.close(read)
+                subprocess.run(['/bin/sh', '-c', self.back_hook], stdout=write, stderr=subprocess.DEVNULL, env={}, text=True,
+                               input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'compact'}))
+                os.close(write)
+            elif d['compact'] in ('ask', 'step', 'back', 'twice') and self.back_hook and self.back_trusted:
+                for _ in range(times):
+                    r = subprocess.run(['/bin/sh', '-c', self.back_hook], capture_output=True, text=True, env={},
+                                       input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'compact',
+                                                         'session_id': self.thread['id'], 'cwd': self.cwd}))
+                    out = json.loads(r.stdout or '{}').get('hookSpecificOutput') or {}
+                    self.native.restored([out.get('additionalContext')])
         if d.get('lost_outcome_once') and self.native.once('lost_outcome', text):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'x', 'delta': 'Draft of an answer whose outcome will be lost'})
             while True:

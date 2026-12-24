@@ -1779,8 +1779,8 @@ async fn an_app_file_reaches_a_new_core_general_as_its_bytes() {
     .remove(0);
     for text in ["Leé esto", ""] {
         let id = uuid::Uuid::now_v7().to_string();
-        let request =
-            json!({"binding": page_binding(&app), "id": id, "text": text, "files": [file]});
+        let request = json!({"binding": page_binding(&app), "id": id, "text": text, "files": [file],
+                   "client": {"surface": "holodeck", "device": "tablet"}});
         let answer = conversation_inputs::command_input(&app, 100, &format!("submit {request}"))
             .await
             .unwrap();
@@ -1790,6 +1790,11 @@ async fn an_app_file_reaches_a_new_core_general_as_its_bytes() {
     assert_eq!(journal.len(), 2, "{journal:?}");
     for item in &journal {
         let files = item.payload["files"].as_array().unwrap();
+        // Where the person wrote and on what goes with it, as the client said.
+        assert_eq!(
+            item.payload["client"],
+            json!({"surface": "holodeck", "device": "tablet"})
+        );
         assert_eq!(files.len(), 1, "{:?}", item.payload);
         assert_eq!(files[0]["name"], "informe.pdf");
         assert_eq!(files[0]["media_type"], "application/pdf");
@@ -1801,6 +1806,76 @@ async fn an_app_file_reaches_a_new_core_general_as_its_bytes() {
         .unwrap();
         assert_eq!(staged, b"%PDF-1.4\nfixture\n%%EOF");
     }
+}
+
+/// A message for a topic of the new core, from the app's general: what the
+/// client said of itself goes with it.
+#[tokio::test]
+async fn a_message_routed_to_a_new_core_topic_says_what_it_was_written_with() {
+    let (app, _db, _dir, driver) = general_with_bee(Engine::New);
+    let said = json!({"surface": "daimonapp-web", "device": "phone"});
+    let destinations = app
+        .shared
+        .store
+        .conversation_workspace_destinations(100, A)
+        .unwrap();
+    let mut bee = destinations["items"].as_array().unwrap().iter();
+    let bee = bee.find(|v| v["audio_key"] == "100:8").unwrap()["destination"].clone();
+    let request = json!({"binding": page_binding(&app), "id": uuid::Uuid::now_v7().to_string(),
+        "text": "para vos", "client": said, "reply": bee});
+    let sent = conversation_inputs::command_input(&app, 100, &format!("submit {request}"))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if !given(&driver, B).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let [item] = &given(&driver, B)[..] else {
+        panic!("not journaled once: {sent}")
+    };
+    assert_eq!(item.entry, EntryPoint::SessionRequest);
+    assert_eq!(item.payload["client"], said, "{:?}", item.payload);
+}
+
+/// A voice capture's transcript: voice, with the device its client said.
+#[tokio::test]
+async fn a_voice_capture_for_the_new_core_says_what_it_was_spoken_into() {
+    let (app, _db, _dir, driver) = general_on(Engine::New);
+    let store = &app.shared.store;
+    let spoken = |client: Option<Value>| {
+        let id = uuid::Uuid::now_v7().to_string();
+        let binding = page_binding(&app).as_str().unwrap().to_owned();
+        let mut input = store
+            .conversation_input_capture(100, A, &binding, &id, "dicho")
+            .unwrap()
+            .0;
+        store
+            .conversation_input_record_client(
+                &mut input,
+                client.map(|c| serde_json::from_value(c).unwrap()),
+            )
+            .unwrap();
+        input.voice = Some(crate::store::ConversationVoice {
+            transcription_profile: None,
+            avatar_interrupt: None,
+            preserve_original: None,
+            audio_sha256: "b".repeat(64),
+            mime: "audio/webm".into(),
+            capture_stop: None,
+            transcription: None,
+        });
+        new_core::journal_input(&app, &input).unwrap();
+        driver.journal(&key(A)).unwrap().pop().unwrap().payload
+    };
+    let phone = spoken(Some(json!({"surface": "daimonapp-web", "device": "phone"})));
+    assert_eq!(phone["voice"], true);
+    assert_eq!(
+        phone["client"],
+        json!({"surface": "voice", "device": "phone"})
+    );
+    assert_eq!(spoken(None)["client"], json!({"surface": "voice"}));
 }
 
 /// SabioAstra r6 #1797-1: a control whose selection names no conversation

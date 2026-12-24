@@ -48,6 +48,38 @@ pub fn shortened(text: &str, limit: usize, mark: &str) -> String {
     format!("{}{mark}", first.trim_end())
 }
 
+/// `text`, or `mark` and its end when it takes more than `limit` UTF-16 code
+/// units, both in the limit; it begins at a word where there is one near.
+/// Nothing when only a few would fit.
+#[must_use]
+pub fn ending(text: &str, limit: usize, mark: &str) -> String {
+    const FEW: usize = 40;
+    if text.encode_utf16().count() <= limit {
+        return text.to_owned();
+    }
+    if limit < FEW {
+        return String::new();
+    }
+    let mut room = limit - mark.encode_utf16().count();
+    let mut from = text.len();
+    let mut word = None;
+    for (at, c) in text.char_indices().rev() {
+        let Some(left) = room.checked_sub(c.len_utf16()) else {
+            break;
+        };
+        room = left;
+        from = at;
+        if c.is_whitespace() {
+            word = Some(at);
+        }
+    }
+    // The first word may be cut, and a mark may lack its letter: from the
+    // next one, unless it is a long way.
+    let from = word.filter(|w| w - from <= limit / 4).unwrap_or(from);
+    let rest = text[from..].trim_start_matches(|c: char| c.is_whitespace() || attached(c));
+    format!("{mark}{rest}")
+}
+
 /// Splits `text` into ordered parts of at most `limit` UTF-16 code units
 /// each, whose concatenation is `text` exactly. A part ends after a blank
 /// line, a line break or a space in its second half when there is one, and
@@ -146,5 +178,21 @@ mod tests {
             );
         }
         assert!(parts.iter().all(|p| units(p) <= 4_095));
+    }
+
+    #[test]
+    fn an_end_is_within_the_limit_and_cuts_no_character() {
+        for text in ["🐆", "e\u{301}", "ñandú 🐆 café ", "👩\u{200d}🔬 "].map(|t| t.repeat(3_000))
+        {
+            for limit in [40, 41, 1_000, 4_095, 4_096] {
+                let end = ending(&text, limit, "… ");
+                let rest = end.strip_prefix("… ").unwrap_or_default();
+                assert!(units(&end) <= limit && units(&end) > limit / 2, "{limit}");
+                assert!(text.ends_with(rest) && !rest.is_empty());
+                assert!(!rest.chars().next().is_some_and(attached), "{limit}");
+            }
+        }
+        assert_eq!(ending("🐆🐆", 4, "… "), "🐆🐆");
+        assert_eq!(ending(&"🐆".repeat(50), 39, "… "), "");
     }
 }

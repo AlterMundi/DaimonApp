@@ -552,6 +552,10 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             relocating_to: None,
             compacted: None,
             transcript: None,
+            workspace: None,
+            bound_after: None,
+            restorations: Vec::new(),
+            not_restored: None,
         },
     )?;
     put(
@@ -572,6 +576,10 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             relocating_to: None,
             compacted: None,
             transcript: None,
+            workspace: None,
+            bound_after: None,
+            restorations: Vec::new(),
+            not_restored: None,
         },
     )?;
     let workspace = session_row
@@ -845,6 +853,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
                 braked: None,
                 waiting: None,
                 woken: None,
+                decided_at: None,
                 updated_by: author,
                 updated_at: Timestamp(millis(g.get("updated_at"))),
             },
@@ -1665,6 +1674,8 @@ fn carry_more(
             stopped_early: None,
             commission: None,
             withdrawn: false,
+            goal_change: None,
+            also_for: None,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),

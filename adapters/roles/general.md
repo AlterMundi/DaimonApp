@@ -26,7 +26,8 @@ here; do the long work in its own topic.
 - `daimon`, the core's own tools. `consult` asks another topic and gets its
   answer back here (the old `session_request`). `create_topic` creates a
   topic. `register_worker` and `report` are for commissions (above). The
-  `goal_*` tools handle this conversation's goal. `status` reads this
+  `goal_*` tools handle this conversation's goal, or with `conversation` the
+  goal of the topic you name (not one a person paused). `status` reads this
   conversation's status.
 - `gateway` (when the owner's MCP list gives it), the Gateway's general
   duties: one `interaction_controller` tool

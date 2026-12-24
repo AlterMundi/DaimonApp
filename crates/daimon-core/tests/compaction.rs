@@ -307,8 +307,11 @@ fn nothing_of_a_human_gives_no_block() {
     let (_, _, block) = prepare(&mut s, &sid);
     assert_eq!(block, None);
     assert!(
-        s.obs().conversations.iter().all(|x| x.compacted.is_none()),
-        "nothing to give leaves no mark"
+        s.obs()
+            .conversations
+            .iter()
+            .all(|x| x.compacted.is_none() && x.restorations.is_empty()),
+        "nothing to give leaves no mark, and no receipt of it"
     );
 }
 
@@ -336,7 +339,11 @@ fn a_continuation_refused_before_work_leaves_the_record_to_the_next_prompt() {
     );
     s.say("t", "Status?");
     let (_, _, again) = prepare(&mut s, &sid);
-    assert_eq!(again, block, "the next prompt carries it");
+    let (again, block) = (again.unwrap(), block.unwrap());
+    let record = |b: &str| b[b.find("Last exchanges").unwrap()..].to_string();
+    assert_eq!(record(&again), record(&block), "the next prompt carries it");
+    // This prompt does not say the goal by itself, as the continuation did.
+    assert!(!block.contains("Ship the release") && again.contains("Ship the release"));
 }
 
 /// A Tribu mention kept as the entry keeps it: under the tribe member's own

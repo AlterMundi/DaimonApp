@@ -233,6 +233,7 @@ pub(super) fn journal_input(app: &App, input: &crate::store::ConversationInput) 
             .admit(entry, EntryPoint::Web, IngressKind::Human, &dedup, || {
                 json!({"text": input.text, "client_id": id, "author": human,
                    "voice": input.voice.is_some(), "files": files,
+                   "client": input.client_surface(),
                    "return": web_return(entry, id)})
             })?;
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);
