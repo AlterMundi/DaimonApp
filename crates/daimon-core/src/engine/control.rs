@@ -141,6 +141,7 @@ impl Core {
                 automatic: crate::model::Automatic::default(),
                 untold_pause: None,
                 kept_texts: Vec::new(),
+                untold_cuts: Vec::new(),
                 home_surface: None,
                 told_closed: false,
             });
@@ -1343,6 +1344,7 @@ impl Core {
                 self.resume.remove(&session.conversation);
                 self.native_took_wake(&session.conversation, goal_revision);
                 let turn = TurnId::new(self.next_id("t"));
+                let trial = self.trial_starts(&session.conversation);
                 self.put_turn(Turn {
                     id: turn.clone(),
                     session: sid.clone(),
@@ -1364,6 +1366,7 @@ impl Core {
                     heard: Vec::new(),
                     messages: 0,
                     status_line: None,
+                    trial,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -1449,7 +1452,7 @@ impl Core {
     /// goes on after the human's next message. Otherwise when the resume is
     /// due and how many continuations were refused before work in a row: a
     /// refusal's reset, or its backoff, holds across restarts.
-    fn resume_record(&self, conversation: &ConversationId) -> Option<(Timestamp, u32)> {
+    pub(crate) fn resume_record(&self, conversation: &ConversationId) -> Option<(Timestamp, u32)> {
         match self.history_wait(conversation) {
             HistoryWait::Human => None,
             HistoryWait::Retry { due, refused, .. } => Some((due, refused)),
@@ -1704,6 +1707,7 @@ impl Core {
         if let Some(note) = self.taken_off_note(conversation, &turn) {
             input.text.push_str(&note);
         }
+        let trial = self.trial_starts(conversation);
         self.put_turn(Turn {
             id: turn.clone(),
             session: sid.clone(),
@@ -1727,6 +1731,7 @@ impl Core {
             heard: Vec::new(),
             messages: 0,
             status_line: None,
+            trial,
         });
         if self.wake_binds(conversation) {
             self.wake_carried(conversation, &turn);

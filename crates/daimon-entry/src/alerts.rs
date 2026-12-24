@@ -306,6 +306,10 @@ pub(crate) fn failing(
         now_ms,
     ) {
         out.insert(Kind::TopicTurns, why);
+    } else if conv.is_some_and(|c| c.failures_held.is_some()) {
+        // The core holds it for its failed turns (#1833): the incident lasts
+        // as long, however slowly they came.
+        out.insert(Kind::TopicTurns, "automatic_turns_held".into());
     }
     if conv.is_some_and(|c| {
         c.failed_opens as usize >= FAILURE_STREAK
@@ -417,13 +421,19 @@ fn turns_failing(
     (recent && within >= FAILURE_STREAK).then_some(why)
 }
 
-/// When the newest failure of the current session finished.
+/// When the newest failure of the current session finished, or the core held
+/// the conversation for one.
 fn newest_failure(obs: &Observation, conversation: &str) -> Option<u64> {
     obs.turns
         .iter()
         .filter(|t| t.conversation.as_str() == conversation)
         .filter(|t| t.result.as_ref().and_then(failed).is_some())
         .filter_map(|t| t.finished_at.map(|f| f.0))
+        .chain(
+            (obs.conversations.iter())
+                .filter(|c| c.id.as_str() == conversation)
+                .filter_map(|c| c.failures_held.as_ref().map(|h| h.at.0)),
+        )
         .max()
 }
 

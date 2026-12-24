@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 use daimon_core::ids::{ConversationId, Timestamp};
 use serde_json::json;
 
-use super::text;
+use super::{held_words, text};
 use crate::settings::{Choice, Chosen};
 use crate::{Config, EntryLauncher, Reports};
 
@@ -187,4 +187,14 @@ fn the_status_of_the_longest_goal_fits_a_message() {
         assert!(parts.iter().all(|t| t.encode_utf16().count() <= 4_096));
         assert!(parts.concat().contains(&objective), "{letter}");
     }
+}
+
+#[test]
+fn both_holds_are_shown() {
+    let nothing = "nothing is tried: the loop brake holds what waits";
+    assert_eq!(
+        held_words(Timestamp(0), Some(nothing), true),
+        "held after failed turns since 1970-01-01T00:00:00Z, until your next message; nothing is tried: the loop brake holds what waits; the loop brake holds it too"
+    );
+    assert!(!held_words(Timestamp(0), Some("it tries"), false).contains("loop brake"));
 }

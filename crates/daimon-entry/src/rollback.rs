@@ -62,12 +62,17 @@ pub(crate) fn cli(args: &[String]) -> i32 {
     }
 }
 
+/// The same, of `core`.
+const NEW_CORE_SETTINGS: [&str; 2] = ["wait_background_grace_ms", "failure_trials_ms"];
+
 /// The settings of this release in a configuration, which an earlier entry
 /// refuses: each one a blocker.
 fn refused_settings(raw: &Value) -> Vec<String> {
-    NEW_SETTINGS
-        .iter()
+    let core = |k: &&str| raw.get("core").is_some_and(|c| c.get(*k).is_some());
+    (NEW_SETTINGS.iter())
         .filter(|k| raw.get(**k).is_some())
+        .map(|key| (*key).to_string())
+        .chain((NEW_CORE_SETTINGS.iter().filter(|k| core(k))).map(|key| format!("core.{key}")))
         .map(|key| format!("remove `{key}` from the configuration"))
         .collect()
 }

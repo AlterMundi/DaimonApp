@@ -687,6 +687,35 @@ episodes are:
   incident is opened, written and offered first, and the next start that
   serves resolves it.
 - `loop_brake`: the loop brake paused the conversation or its active goal.
+  The hold for failed turns (#1833) is another, and neither hides nor lifts
+  this one: after three automatic turns in a row that failed, however far
+  apart, what comes by itself waits in the queue (the goal, a module's rounds
+  and events, returns, requests of other entries), with one notice in the
+  topic. A turn failed if its end is unknown, if the harness was unavailable,
+  or if the core cut it because it showed no sign of work. A stop, a hold, the
+  quota (which waits for its reset), a busy harness and a turn cut at the limit
+  of a whole turn, which did work, are neither failures nor successes. A
+  person's message, a Resume, or a turn that completes lets it go on; a
+  person's message or Resume also begins the streak anew. A failure that ended
+  by itself needs no person: while held, one thing that waits is tried, the
+  first of the queue or else the goal's next step, 30 minutes after the hold
+  began, then 1 hour, 2 hours and every 6 hours after each failure
+  (`core.failure_trials_ms`, the last one repeated; the time is stored, so a
+  restart keeps it). A trial counts as any turn of its kind, passes no Stop,
+  hold, loop brake or limit of the account, and chooses no account; one that
+  meets the quota waits for its reset. The next one is set as a trial begins,
+  so that one withdrawn before it began is followed by another. If nothing
+  waits when it is due, the next thing that comes is the trial. A goal that is
+  paused, or whose last step ended with no known outcome, is not tried. A
+  failed trial brings no notice, however it failed; the one that completes lets
+  the rest go on, with one notice that also says how many were cut. That
+  number is kept with the conversation until it is told, however the hold ends
+  (a message, a Resume, a turn that completes), and where nobody wrote yet,
+  until the first message. The notice of the hold and
+  `/status` say what is tried and when, or why nothing is, and `/status` says
+  too if the loop brake holds it as well. Its
+  incident is `topic_turns`, open as long as the hold and until a turn
+  completes.
 - `goal_recovery`: the active goal's own continuations (its revision, its
   session) keep failing for `goal_after_seconds` from the first failure
   observed. A new revision or session supersedes the chain.

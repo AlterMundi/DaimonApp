@@ -377,6 +377,9 @@ pub(crate) struct Tunables {
     /// The loop brake's bounds (#1636): turns nobody outside asked for, and
     /// continuations of a person's goal.
     automatic_limit: Option<u32>,
+    /// How long after each failed turn a conversation held for its failed
+    /// turns tries one thing that waits; the last one is repeated.
+    failure_trials_ms: Option<Vec<u64>>,
     human_goal_limit: Option<u32>,
 }
 
@@ -839,6 +842,7 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             .wait_background_grace_ms
             .unwrap_or(d.wait_background_grace_ms),
         automatic_limit: t.automatic_limit.unwrap_or(d.automatic_limit),
+        failure_trials_ms: (t.failure_trials_ms.clone()).unwrap_or(d.failure_trials_ms),
         human_goal_limit: t.human_goal_limit.unwrap_or(d.human_goal_limit),
         consultation_deadline_ms: t
             .consultation_deadline_ms

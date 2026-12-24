@@ -717,6 +717,7 @@ impl Core {
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
         };
+        let hold = self.count_failure(&turn, result);
         self.wake_ended(&turn, result);
         self.resume_ended(
             &turn,
@@ -841,7 +842,7 @@ impl Core {
                     self.force_phase(oid, phase);
                     self.release_obligation(oid);
                 }
-                if let InterruptCause::QuotaAfterWork { .. } = cause {
+                if matches!(cause, InterruptCause::QuotaAfterWork { .. }) && !self.owes_cut(&turn) {
                     self.notice_home(
                         &turn.conversation,
                         exposed.clone(),
@@ -862,12 +863,13 @@ impl Core {
                 for oid in &not_sent {
                     self.force_phase(oid, Phase::Queued);
                 }
-                if turn.originals.is_empty() {
+                if turn.originals.is_empty() && !self.owes_cut(&turn) {
                     self.tell_lost_step(&turn.conversation);
                 }
             }
         }
         self.commissions_after(&turn, result);
+        self.tell_hold(&turn.conversation, hold);
         let link = self.link(&turn.session);
         if !link.opened || link.leaving().is_some() {
             return;
@@ -946,7 +948,7 @@ impl Core {
             return;
         };
         if !o.author.is_human() {
-            if !self.tell_uncertain_item(&o) {
+            if !self.owes_cut(turn) && !self.tell_uncertain_item(&o) {
                 o.phase = Phase::Uncertain { since, told: false };
                 self.put_original(o);
             }
@@ -1045,12 +1047,18 @@ impl Core {
             }
             self.put_original(o);
         }
+        // The step of a silent trial is told in the count of them.
+        let owed = (self.state.conversations.get(&written.conversation))
+            .map_or(Vec::new(), |c| c.untold_cuts.clone());
         let lost_step = |t: &Turn| {
             let uncertain = matches!(
                 &t.state,
                 TurnState::Finished { result, .. } if *result == TurnResult::Uncertain
             );
-            t.conversation == written.conversation && t.originals.is_empty() && uncertain
+            t.conversation == written.conversation
+                && t.originals.is_empty()
+                && uncertain
+                && !owed.contains(&t.id)
         };
         if self.state.turns.values().any(lost_step) {
             self.tell_lost_step(&written.conversation);

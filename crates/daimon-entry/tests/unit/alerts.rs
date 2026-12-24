@@ -86,6 +86,9 @@ fn conv(session: &str, session_state: &str) -> ConversationView {
         identity: None,
         external_writes: false,
         loop_paused: None,
+        failures_held: None,
+        failures_retry_at: None,
+        failures_trial: None,
         goal_waiting: None,
         kept_texts: Vec::new(),
         compacted: None,
@@ -1011,4 +1014,36 @@ fn a_refused_start_keeps_and_delivers_what_is_owed_to_the_general() {
         state.active.keys().copied().collect::<Vec<_>>(),
         [Kind::Identity, Kind::LoopBrake]
     );
+}
+
+/// #1989 review: the core holds a conversation after three failures however
+/// slowly they came; the incident follows the hold, not the hour.
+#[test]
+fn a_hold_for_slow_failures_is_an_incident_until_a_turn_completes() {
+    let mut state = State::default();
+    let t0 = 10 * 3_600_000;
+    let mut o = obs(
+        S1,
+        (0..3)
+            .map(|n| turn(n + 1, S1, t0 + n * 40 * MIN, refused()))
+            .collect(),
+    );
+    let now = t0 + 81 * MIN;
+    assert!(step(&mut state, &o, now).is_empty());
+    o.conversations[0].failures_held = Some(daimon_core::model::LoopPause {
+        reason: "3 automatic turns in a row failed".into(),
+        at: Timestamp(t0 + 80 * MIN),
+        stalled: false,
+    });
+    assert_eq!(
+        step(&mut state, &o, now).keys().collect::<Vec<_>>(),
+        [&Kind::TopicTurns]
+    );
+    // It lasts while held, and past it until a turn completes.
+    assert_eq!(step(&mut state, &o, now + 600 * MIN).len(), 1);
+    o.conversations[0].failures_held = None;
+    assert_eq!(step(&mut state, &o, now + 601 * MIN).len(), 1);
+    o.turns.push(turn(4, S1, now + 602 * MIN, completed()));
+    assert!(step(&mut state, &o, now + 603 * MIN).is_empty());
+    assert!(state.active.is_empty());
 }

@@ -48,6 +48,13 @@ A12. that incident, open and not yet accepted, does not keep an earlier entry
     know, `rollback-check` lets it go and names what is owed, the earlier entry
     serves and leaves that as it is, and this release then delivers it, and
     its end. With EARLIER_ENTRY=PATH a real earlier daimon-entry does it.
+A13. three automatic rounds fail in a row: the next ones wait, also across a
+    restart of the entry, the person is told once, and one incident opens; a
+    person's message is answered, then what waited, and the incident resolves.
+A14. held so, one thing that waits is tried now and then, also across a restart:
+    a failed trial brings no notice at all; when the provider is back, with nobody writing,
+    one completes, the rest goes on, that is told once and the incident
+    resolves. Under a Stop nothing is tried.
 
 usage: j_entry_alerts.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -95,6 +102,12 @@ def alerts_config(general=GENERAL):
 def published(x):
     log = x.root / 'alerts.log'
     return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def recorded(x):
+    """The entry keeps the receipts of what it offered: killed before that,
+    it offers the same again (A6)."""
+    wait('the receipts', lambda: not json.loads((x.root / 'entry' / 'alerts.json').read_text()).get('outbox'), 30)
 
 
 def journal(x, key):
@@ -312,6 +325,7 @@ def identity_kept():
             return [o['revision'] for o in published(x) if o['phase'] == 'identity']
         wait('the incident', stages, 60)
         for n in range(2):
+            recorded(x)
             x.restart()
             x.say(f'Still {n}')
             wait('the answer', lambda n=n: x.texts(f'Still {n}'))
@@ -355,6 +369,7 @@ def destination_kept():
         config = json.loads((x.root / 'entry.json').read_text())
         config['alerts']['general'] = other
         (x.root / 'entry.json').write_text(json.dumps(config))
+        recorded(x)
         x.restart()
         x.say('All good now')
         wait('the answer', lambda: x.texts('All good now'))
@@ -386,6 +401,7 @@ def session_does_not_open():
             'session_start', 'open', 'dispatch_unresolved'), opened
         [told] = wait('the general is told', lambda: journal(x, GENERAL), 30)
         assert 'does not open' in told['payload']['text'] and '· open]' in told['payload']['text'], told
+        recorded(x)
         x.restart()
         time.sleep(12)
         assert len(published(x)) == 1 and len(journal(x, GENERAL)) == 1, published(x)
@@ -434,6 +450,108 @@ def way_back():
         assert '· open]' in first['payload']['text'] and '· resolved]' in ended['payload']['text'], (first, ended)
 
 
+def failure_circuit():
+    with Rig(alerts=alerts_config()) as x:
+        x.say('Hello')
+        wait('the answer', lambda: x.texts('Hello'))
+
+        def round_(n, text):
+            x.flag('admit', KEY, 'old', 'heartbeat', 'return', f'heartbeat:{n}', json.dumps(
+                {'kind': 'heartbeat', 'dedup': f'heartbeat:{n}', 'heartbeat': {}, 'text': text}))
+
+        def turns():
+            return len(x.observe()['turns'])
+
+        def held():
+            return x.observe()['conversations'][0].get('failures_held')
+        for n in (1, 2, 3):
+            assert not held(), 'held too soon'
+            round_(n, f'Round {n} [fixture:fail]')
+            wait(f'round {n} ended', lambda: sum(1 for t in x.observe()['turns'] if t['state'] == 'finished') == n + 1, 30)
+        wait('the pause', held)
+        for n in (4, 5):
+            round_(n, f'Round {n}')
+        time.sleep(3)
+        assert turns() == 4, 'an automatic round ran while held'
+        wait('the incident', lambda: published(x), 30)
+        recorded(x)
+        x.restart()
+        wait('the rounds are kept', lambda: len([o for o in x.observe()['originals'] if o['text'] in ('Round 4', 'Round 5')]) == 2, 30)
+        time.sleep(2)
+        assert turns() == 4 and held(), 'the restart let it go'
+        assert len(x.texts('automatic turns in a row failed')) == 1, x.texts('Paused')
+        opened = wait('the incident', lambda: published(x), 30)
+        assert [(o['phase'], o['revision']) for o in opened] == [('topic_turns', 1)], opened
+        x.say('Is it better now?')
+        wait('the person is answered', lambda: x.texts('Is it better now?'))
+        assert not held()
+        wait('what waited is served', lambda: all(o['outcome'] == 'settled' for o in x.observe()['originals']
+                                                  if o['text'] in ('Round 4', 'Round 5')), 30)
+        wait('resolved', lambda: [o['revision'] for o in published(x)] == [1, 2], 30)
+        assert len(x.texts('automatic turns in a row failed')) == 1
+
+
+def trials():
+    with Rig(alerts=alerts_config(), core={'failure_trials_ms': [8000]}) as x:
+        x.say('Hello')
+        wait('the answer', lambda: x.texts('Hello'))
+        sent = iter(range(1, 100))
+
+        def rounds(*texts):
+            for text in texts:
+                n = next(sent)
+                x.flag('admit', KEY, 'old', 'heartbeat', 'return', f'heartbeat:{n}', json.dumps(
+                    {'kind': 'heartbeat', 'dedup': f'heartbeat:{n}', 'heartbeat': {}, 'text': text}))
+
+        def ended():
+            return sum(1 for t in x.observe()['turns'] if t['state'] == 'finished')
+
+        def view():
+            return x.observe()['conversations'][0]
+
+        def fail(k):
+            for i in range(3):
+                before = ended()
+                rounds(f'{k}{i} [fixture:fail]')
+                wait('it failed', lambda: ended() == before + 1, 30)
+            wait('held', lambda: view().get('failures_held'))
+
+        def notices():
+            return sum(1 for d in x.observe()['deliveries'] if d['kind'] == 'notice')
+
+        def told():
+            return len(x.texts('automatic turns in a row failed')), len(x.texts('Going on again'))
+        fail('First')
+        before = ended()
+        rounds('Down [fixture:fail]', 'Back', 'After')
+        x.say('/status', {'command': '/status', 'args': ''})
+        [status] = wait('the status', lambda: x.texts('Status of'))
+        assert 'held after failed turns since 20' in status and 'it tries one thing that waits at 20' in status, status
+        opened = wait('the incident', lambda: published(x), 30)
+        recorded(x)
+        assert ended() == before and told() == (1, 0), told()
+        quiet = notices()
+        x.restart()
+        wait('a trial failed', lambda: ended() > before, 40)
+        assert ended() == before + 1 and view().get('failures_held') and told() == (1, 0), told()
+        assert notices() == quiet, 'a failed trial was told'
+        wait('the rest is served', lambda: ended() >= before + 3, 40)
+        assert not view().get('failures_held')
+        wait('told that it is back', lambda: told() == (1, 1))
+        assert notices() == quiet + 1 and 'cut: 1.' in x.texts('Going on again')[0], x.texts('Going on')
+        wait('resolved', lambda: [(o['incident_id'], o['revision']) for o in published(x)] == [
+            (opened[0]['incident_id'], n) for n in (1, 2)], 30)
+
+        fail('Second')
+        x.say('/stop', {'command': '/stop', 'args': ''})
+        wait('stopped', lambda: view()['stopped'])
+        before = ended()
+        rounds('Not under a Stop')
+        time.sleep(12)
+        assert ended() == before and view()['stopped'], 'tried under a Stop'
+        assert told() == (2, 1), told()
+
+
 if __name__ == '__main__':
     run([('A1 a failure streak opens and resolves one incident; the general is told each stage', streak),
          ('A2 a refused open is offered again unchanged; no resolution before it; restarts open nothing', refused_then_accepted),
@@ -446,4 +564,6 @@ if __name__ == '__main__':
          ('A8 a duplicate blocked by the writer lock leaves the producer alone', blocked_duplicate),
          ('A9 an incident keeps its general across a configuration change', destination_kept),
          ('A10 a session that does not open is one incident, told to the general, until one opens', session_does_not_open),
-         ('A12 an alert that an earlier entry does not know never blocks the way back to it', way_back)])
+         ('A12 an alert that an earlier entry does not know never blocks the way back to it', way_back),
+         ('A13 a streak of failed turns holds the automatic rounds, tells the person once, and their message lets go', failure_circuit),
+         ('A14 held for failed turns, it tries one thing now and then and goes on by itself; never under a Stop', trials)])
