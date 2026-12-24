@@ -462,6 +462,8 @@ const RULES: &[(&str, Class, &str)] = &[
     ("provider_exhaustion", G, ""),
     ("goal_recovery_alert_outbox", G, ""),
     ("standing_identity_alerts", G, ""),
+    ("unopened_incidents", G, ""),
+    ("unopened_told", G, ""),
     ("integrator_stream_backfills", G, ""),
     ("conversation_request_order", G, ""),
     ("nexus_bindings", G, ""),

@@ -321,6 +321,9 @@ pub struct Held {
     pub since: u64,
     /// The one before the last, when there is one.
     pub before: Option<u64>,
+    /// They stopped the conversation before it and did not say `/resume`
+    /// since: it is not answered until they do.
+    pub stopped: bool,
     /// The last of them: its position, when it came and its id.
     pub seq: u64,
     /// When the last one came.
@@ -337,6 +340,15 @@ fn stops(e: &JournalEntry) -> bool {
         || c["stop_phrase"] == true
         || matches!(c["command"].as_str(), Some("/stop" | "/interrupt"))
             && c["args"].as_str().is_none_or(|a| a.trim() != "status")
+}
+
+/// Whether an item takes a Stop back.
+fn resumes(e: &JournalEntry) -> bool {
+    let p = &e.payload;
+    p["x_control"]["command"] == "/resume"
+        || [&p["text"], &p["message"]["text"]]
+            .iter()
+            .any(|t| t.as_str().is_some_and(|t| t.trim() == "/resume"))
 }
 
 /// Whether an item is something that this person says and somebody is to
@@ -1699,10 +1711,15 @@ impl FlagStore {
     /// Whether what waits for the old engine is looked at by whoever moves its
     /// topics.
     pub fn mover_looks(&self, now: u64) -> Result<bool, FlagError> {
+        Ok(self.mover_until()?.is_some_and(|until| now < until))
+    }
+
+    /// Until when its last look spoke for it. `None`: it never looked.
+    pub fn mover_until(&self) -> Result<Option<u64>, FlagError> {
         Ok(self
             .kept("mover_looked_at")?
             .and_then(|at| at.as_u64())
-            .is_some_and(|at| now < at.saturating_add(MOVER_MS)))
+            .map(|at| at.saturating_add(MOVER_MS)))
     }
 
     /// What this person said to conversations of the old engine that it has not
@@ -1721,17 +1738,24 @@ impl FlagStore {
             &[],
         )?;
         let mut out: std::collections::BTreeMap<String, Held> = std::collections::BTreeMap::new();
+        let mut stopped = std::collections::BTreeSet::new();
         for e in waiting {
             let key = e.conversation.as_str();
             if stops(&e) {
                 out.remove(key);
+                stopped.insert(key.to_owned());
             } else if says(&e, human) {
+                // What was said while it was stopped is answered from here on.
+                if resumes(&e) && stopped.remove(key) {
+                    out.remove(key);
+                }
                 let last = out.get(key);
                 let held = Held {
                     conversation: e.conversation.clone(),
                     items: last.map_or(0, |h| h.items) + 1,
                     since: last.map_or(e.at, |h| h.since),
                     before: last.map(|h| h.at),
+                    stopped: stopped.contains(key),
                     seq: e.seq,
                     at: e.at,
                     dedup: e.dedup,

@@ -575,6 +575,17 @@ impl EngineFlag {
         Ok(self.off && self.waits_for_new_topics() && self.with(looks)?.unwrap_or(false))
     }
 
+    /// With this engine switched off, until when whoever opens its topics
+    /// spoke for itself, if that is over: nobody looks at what waits since
+    /// then, or ever (0). `None`: somebody looks, or this engine serves.
+    pub(crate) fn nobody_opens_since(&self) -> Result<Option<u64>> {
+        if !self.off {
+            return Ok(None);
+        }
+        let until = self.with(|s| s.mover_until())?.flatten().unwrap_or(0);
+        Ok((now() >= until).then_some(until))
+    }
+
     /// Queues a command of the app for the conversation's entry, when that
     /// entry takes commands. `None`: no flag, this engine serves everything.
     pub(crate) fn admit_command(

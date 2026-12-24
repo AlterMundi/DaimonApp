@@ -321,6 +321,7 @@ pub(crate) mod topic_publications;
 mod topics;
 mod tribu;
 mod turn_failure_guard;
+mod unopened;
 pub(crate) use identity_alerts::IdentityAlert;
 pub use interactions::{HumanInteraction, TaskWithdrawal};
 pub(crate) use new_topic_harness::NewTopicPolicy;
@@ -669,6 +670,7 @@ impl Store {
         store.init_turn_failure_guard()?;
         store.init_topic_failure_alerts()?;
         store.init_identity_alerts()?;
+        store.init_unopened()?;
         store.init_session_archive()?;
         store.init_repetition_guard()?;
         store.init_silence_supervision()?;

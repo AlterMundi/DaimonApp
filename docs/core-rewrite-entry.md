@@ -1542,18 +1542,23 @@ With `old_engine_off` the topics that did not move sleep, and open the same way.
 What the person writes there (in Telegram or, by the topic's name, in the app; words, a
 file, a voice or a command, never a rename, an icon or a pressed button) waits in the
 journal, and the Gateway begins the move from there as soon as the topic has leave.
-They read once that it is being opened. Nobody else would answer, so a move that fails
+They read once that it is being opened. Nobody else would answer the others, so the next topic opens as soon as the turn of the
+last one is at work, also while it waits for its quota; memory and disk limit how many.
+One that has leave and does not come to rest in the old engine holds back no other. Whoever
+waits longer than a minute and a half reads once that others open first. A move that fails
 leaves the topic as it was and the message in the journal; the person reads in the topic
 that it could not be opened, why in plain words, and that the message is kept; `moves.repairs`
 gets a turn. It is tried again by itself after each of `moves.retries`, at the
-person's next message, and when its class is given `class-go`. One that the gate refuses,
-or that is moved by hand, says the same, and is measured again at the next message
-or after half an hour. A Stop leaves it asleep: `/resume` opens it and what waited is
-answered; opened by another message it is stopped, as any conversation of the new core. What another
+person's next message, and when its class is given `class-go`. One that the gate refuses
+says the same, and is measured again at the next message or after half an hour; one that
+is moved by hand says that writing again does not open it. A Stop leaves it asleep: `/resume` opens it and what waited is
+answered; another message is kept, with a sentence that it is answered after `/resume`. What another
 conversation asks of it does not open it: whoever asked is told that it sleeps, and the
 request is handed over once it is open. One that never ran a turn opens with its history and the
 harness chosen for it. If whoever moves the topics does not run, the message waits and
-the Gateway says so, as without `moves`.
+the Gateway says so, as without `moves`. If it stops with messages already waiting (no look
+in twenty minutes), the Gateway says it once in each of those topics and raises one alert
+(`[goal_recovery.alerts]`), which ends when it looks again.
 
 Each tick measures one topic of the old engine, last used first: its own
 acceptance report, which has to be of a class that is accepted, or be given to it

@@ -11,7 +11,7 @@
 //! | `parts=N` | answer in N parts |
 //! | `private=HUMAN` | add a part visible only to HUMAN |
 //! | `fail` | end the turn with an unknown outcome |
-//! | `quota_once` | refuse before work with a quota reset, the first time |
+//! | `quota_once` | refuse before work with a quota reset, the first time; `quota_once=MS`: that far away |
 //! | `busy_once` | refuse before work as busy, the first time |
 //! | `quota_after_work` | accept, do work, then run out of quota |
 //! | `crash_before_commit_once` | the worker dies at prepare, the first time |
@@ -96,6 +96,7 @@ struct Directives {
     private: Option<String>,
     fail: bool,
     quota_once: bool,
+    quota_ms: Option<u64>,
     busy_once: bool,
     quota_after_work: bool,
     crash_before_commit_once: bool,
@@ -189,7 +190,7 @@ fn parse(text: &str) -> Directives {
                 "parts" => d.parts = value.parse().unwrap_or(1),
                 "private" => d.private = Some(value),
                 "fail" => d.fail = true,
-                "quota_once" => d.quota_once = true,
+                "quota_once" => (d.quota_once, d.quota_ms) = (true, value.parse().ok()),
                 "busy_once" => d.busy_once = true,
                 "quota_after_work" => d.quota_after_work = true,
                 "crash_before_commit_once" => d.crash_before_commit_once = true,
@@ -931,7 +932,9 @@ impl Fixture {
                 turn,
                 result: TurnResult::RefusedBeforeWork {
                     reason: RefusalReason::Quota,
-                    reset: Some(daimon_core::ids::Timestamp::now().plus(600)),
+                    reset: Some(
+                        daimon_core::ids::Timestamp::now().plus(directives.quota_ms.unwrap_or(600)),
+                    ),
                 },
                 ran_tool: Some(false),
                 stopped_early: None,

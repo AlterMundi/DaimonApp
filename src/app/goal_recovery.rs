@@ -27,6 +27,7 @@ pub(super) async fn run(app: App) {
     {
         return;
     }
+    let mut unopened = None;
     let mut hold_capacity = super::session_requests::HoldCapacityCache::default();
     let mut muse_capacity = super::execution_status::WorkerCapacityCache::default();
     let mut agy_capacity = super::execution_status::WorkerCapacityCache::default();
@@ -123,6 +124,13 @@ pub(super) async fn run(app: App) {
             }
             // Repeatedly failing topics raise one incident and tell the human once.
             tell_failing_topics(&app, human, settings.alerts.as_ref());
+            // With the old engine off: nobody opens the topics that wait.
+            if super::unopened::run(&app, human, settings.alerts.as_ref(), &mut unopened)
+                .await
+                .is_err()
+            {
+                tracing::warn!("What waits with nobody to open it is not told yet");
+            }
             // The daimon itself is told in its general conversation.
             if super::topic_failure_alerts::run(&app, human).await.is_err() {
                 tracing::warn!("Topic failure alerts to the general remain pending");

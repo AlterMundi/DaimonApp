@@ -89,6 +89,7 @@ class Host:
     def __init__(self, at, conf):
         self.at, self.conf, self.troubles, self.given, self.stops = at, conf, [], None, []
         self.classes, self.gateway_on, self.no_room = [], True, None
+        self.off = True
         self.flag, self.entry, self.journal, self.woken, self.posted = ['flag', 'store'], {}, [], [], []
 
     def wake(self, dedup, text, to=None):
@@ -104,6 +105,8 @@ class Host:
             return {'engine': 'new' if args[0] == '100:9' else 'old'}
         if what == 'new-topics':
             return {'gateway': self.gateway_on}
+        if what == 'held':
+            return {'off': self.off, 'held': []}
         if what == 'may-move':
             self.given = list(args[1:])
         if what == 'class-stop':
@@ -255,6 +258,67 @@ class Which(unittest.TestCase):
         self.verdict('100:60', moves=False, why='x', seq=7)
         self.assertFalse(self.moves.classes and self.moves.fresh('100:60', self.moves.verdict('100:60')))
 
+    def leave_since(self, seconds):
+        path = self.moves.work / 'leave.json'
+        gave = json.loads(path.read_text())
+        path.write_text(json.dumps({**gave, 'since': {k: at - seconds for k, at in gave['since'].items()}}))
+
+    def test_one_that_never_comes_to_rest_does_not_hold_back_the_measure_of_the_others(self):
+        self.verdict('100:60')
+        self.sleeps(t60=5, t61=6)
+        self.moves.leave()
+        self.assertEqual((self.measured, self.host.given), ([], ['100:60']))
+        self.leave_since(91)
+        self.moves.leave()
+        self.assertEqual((self.measured, sorted(self.host.given)), (['100:61'], ['100:60', '100:61']))
+        self.moves.leave()
+        self.assertEqual(['still runs' in p for p in self.host.posted], [False, True], 'the other was told that others go first')
+        # The time of a move, or with no room, is no time with leave.
+        self.host.posted.clear()
+        self.sleeps(t60=7)
+        self.record(63, scenario='passed', ended=time.time() + 1)
+        self.moves.leave()
+        self.assertEqual(self.host.posted, [])
+
+    def test_with_the_old_engine_off_a_turn_at_work_holds_nobody_and_who_waits_is_told_once(self):
+        self.verdict('100:60')
+        self.record(63)
+        self.sleeps(t60=5)
+        for _ in range(3):
+            self.moves.leave()
+        self.assertEqual((self.host.given, len(self.host.posted), 'others open before it' in self.host.posted[0], self.host.woken), ([], 1, True, []))
+        self.record(63, ran=1)
+        self.moves.leave()
+        self.assertIn('100:60', self.host.given)
+        self.host.no_room = {'es': '', 'en': 'no memory'}
+        self.record(63, ran=1, ended=time.time() + 1)
+        self.moves.leave()
+        self.assertEqual((self.host.given, 'no room' in self.host.posted[-1]), ([], True), 'the machine is the limit')
+        self.host.no_room, self.moves.off, self.moves.held = None, False, {}
+        self.record(63, ran=1, ended=time.time() + 2)
+        self.moves.leave()
+        self.assertEqual(self.host.given, [], 'with it on, the last one has to be well first')
+
+    def test_two_causes_that_take_turns_are_each_said_once(self):
+        self.sleeps(t60=5)
+        for name in ('host', 'room', 'host', 'room'):
+            self.moves.shut({'100:60': (name, 'x')})
+        self.assertEqual((len(self.host.posted), len(self.host.woken)), (2, 2))
+
+    def test_what_is_promised_is_what_happens(self):
+        self.sleeps(t62=5)
+        self.moves.leave()
+        self.assertIn('writing again does not open it', self.host.posted[0])
+        self.assertNotIn('If you write again', self.host.posted[0])
+        self.assertIn('Nobody but you opens it', self.host.woken[0][1])
+        # Switched on again since the tick began: the old engine answers.
+        self.host.off, self.moves.off = False, True
+        self.moves.shut({'100:60': ('room', 'x')})
+        self.assertEqual(len(self.host.posted), 1)
+        self.moves.after(self.record(60, state='aborted', scenario=None, slept=True, tries=1, why='x', seq=5), {'id': 'hv'})
+        self.assertIn('I tried to move this Topic', self.host.posted[-1])
+        self.assertEqual(len(self.host.woken), 1)
+
     def test_one_that_slept_and_failed_is_tried_again_so_many_times_and_at_a_message_or_class_go(self):
         self.verdict('100:60')
         ago = lambda seconds, **more: self.record(60, state='aborted', scenario=None, slept=True, seq=5, ended=time.time() - seconds, **more)  # noqa: E731
@@ -293,6 +357,8 @@ class Which(unittest.TestCase):
 
     stop = None
 
+    phase = None
+
     def proved(self, answers, state='open', turn='finished', **more):
         r = self.record(60, **more)
         at = self.at / 'daimon-t60'
@@ -301,7 +367,7 @@ class Which(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(at / 'core/core.sqlite')) as db, db:
             db.execute('DROP TABLE IF EXISTS docs')
             db.execute('CREATE TABLE docs(kind, id, body)')
-            db.execute("INSERT INTO docs VALUES('original', 'o1', ?)", (json.dumps({'dedup': 'tg:5'}),))
+            db.execute("INSERT INTO docs VALUES('original', 'o1', ?)", (json.dumps({'dedup': 'tg:5', 'phase': self.phase}),))
             db.execute("INSERT INTO docs VALUES('turn', 't1', ?)", (json.dumps({'state': {'state': turn}}),))
             db.execute("INSERT INTO docs VALUES('conversation', '100:60', ?)", (json.dumps({'stop': self.stop}),))
             for n in range(answers):
@@ -319,6 +385,16 @@ class Which(unittest.TestCase):
         self.assertEqual(self.proved(2), 'failed')
         self.assertEqual(self.proved(0, state='failed'), 'failed')
         self.assertEqual({s[0] for s in self.host.stops}, {'class:a'})
+
+    def test_a_wait_for_quota_is_work(self):
+        self.phase = {'phase': 'retained_unsent', 'retry_at': 9, 'reason': 'quota'}
+        self.assertEqual(self.proved(0, ended=1), 'runs')
+        self.assertTrue(json.loads((self.at / 'daimon-t60/move.json').read_text())['ran'])
+        self.phase = {'phase': 'retained_unsent', 'retry_at': 9, 'reason': 'unavailable'}
+        self.assertEqual(self.proved(0, ended=1), 'failed')
+        self.host.stops.clear()
+        self.phase = {'phase': 'reconciliation', 'cause': {'cause': 'quota_after_work', 'observed_spend': 1}}
+        self.assertEqual((self.proved(0, ended=1), self.host.stops), ('untested', []))
 
     def test_a_stop_of_the_person_is_no_failure_and_no_proof(self):
         self.stop = {'by': {'kind': 'human', 'id': '7'}, 'at': 2000}

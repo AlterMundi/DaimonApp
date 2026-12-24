@@ -420,6 +420,13 @@ pub(super) fn asleep_text(
             if held.before.is_some_and(together) {
                 return None;
             }
+            if held.stopped {
+                return Some(if spanish {
+                    "Este Topic está detenido. Tu mensaje está guardado y no se contesta hasta que mandes /resume. No hace falta reenviarlo."
+                } else {
+                    "This Topic is stopped. Your message is kept and is not answered until you send /resume. You need not send it again."
+                });
+            }
             return Some(if spanish {
                 "Este Topic estaba dormido y lo estoy abriendo en el motor nuevo. Tu mensaje está guardado y te contesto acá cuando abra; puede tardar unos minutos. No hace falta reenviarlo."
             } else {

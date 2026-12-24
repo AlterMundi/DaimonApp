@@ -30,6 +30,9 @@ With the old engine switched off (`old_engine_off` in the Gateway) its Topics sl
 the journal. There is no engine to answer it if the move fails: the message stays there, the person reads that the Topic could not be opened and why, whoever
 repairs gets a turn, and it is tried again: twice more by itself, at the person's next message, and when its class is given class-go. One that the
 gate refuses is told the same, and is measured again at the next message. What another conversation asks of one that sleeps does not open it.
+Nobody else would answer the others meanwhile, so there the next one may open once the last one's entry is up and its turn is at work, also while that
+waits for its quota; what limits how many is the memory and the disk (open_topic.py full). Whoever waits longer than RESTS reads that others go first.
+If this program stops looking, the Gateway says so in the Topics that wait and raises one alert (src/app/unopened.rs).
 
 The move has five minutes, whoever stops: after them the store ends it by itself, and the old engine answers. Each step is written in
 STATE/daimon-tTHREAD/move.json before it is taken; a tick that finds one half way ends it, and never goes on with it.
@@ -67,6 +70,10 @@ SHUT = {'es': 'No pude abrir este Topic en el motor nuevo: {why}. Tu mensaje est
         'en': 'I could not open this Topic on the new engine: {why}. Your message is kept and is answered when it opens; there is no need to repeat it. {next}'}
 NEXT = {'es': ('Lo vuelvo a intentar solo en unos minutos.', 'Ya avisé a quien lo repara. Si escribís de nuevo, lo intento otra vez.'),
         'en': ('I try again by myself in some minutes.', 'Whoever repairs it was told. If you write again, I try again.')}
+HANDS = {'es': 'Ya avisé a quien lo hace. Hasta entonces, que escribas de nuevo no lo abre.',
+         'en': 'Whoever does it was told. Until then, writing again does not open it.'}
+QUEUE = {'es': 'Todavía no abrí este Topic: hay otros que se abren antes. Tu mensaje está guardado y se atiende cuando abra; no hace falta repetirlo.',
+         'en': 'I did not open this Topic yet: others open before it. Your message is kept and is answered when it opens; there is no need to repeat it.'}
 PLAIN = {'by_hand': ('este Topic se pasa a mano, y todavía no se hizo', 'this Topic is moved by hand, and it was not done yet'),
          'goal': ('tiene un objetivo activo que hay que cerrar antes', 'it has an active goal that has to be closed first'),
          'lacks': ('usa algo que el motor nuevo todavía no tiene listo', 'it uses something that the new engine does not have ready yet'),
@@ -285,7 +292,8 @@ class Moves:
 
     def ready(self, topics):
         """The ones that may move at a message now."""
-        if any(r['state'] == 'moving' or r['scenario'] == 'runs' for r in self.records()):
+        # Switched off, nobody else answers the ones that wait: the last one holds them only until its turn is at work.
+        if any(r['state'] == 'moving' or r['scenario'] == 'runs' and not (self.off and r.get('ran')) for r in self.records()):
             return []
         stopped = {c.get('class') for c in self.classes if c.get('stopped')}
         return [k for k in topics if (v := self.verdict(k)) and v['moves'] and self.fresh(k, v) and v.get('class') not in stopped and self.again(k)]
@@ -310,22 +318,28 @@ class Moves:
         may = self.ready(topics)
         # Then one never measured. With one ready where somebody waits, that one goes first.
         waits = sorted((k for k in topics if not self.fresh(k, self.verdict(k))), key=lambda k: (k not in self.held, bool(self.verdict(k))))
-        if waits and not self.held.keys() & set(may):
-            # Nobody moves meanwhile: a message would wait for the end of the measure.
-            h.flagged('may-move', 0)
-            (self.work / 'leave.json').unlink(missing_ok=True)
-            self.measure(waits[0], mine[waits[0]])
-            may = self.ready(topics)
         self.work.mkdir(mode=0o700, parents=True, exist_ok=True)
         said, gave = self.work / 'leave.json', {}
         if said.exists():
             gave = json.loads(said.read_text())
+        ended = max([0, *(r.get('ended', 0) for r in self.records())])
+        if gave.get('ended') != ended or gave.get('full'):
+            gave['since'] = {}  # none had leave in that time
+        # One that has leave and does not come to rest holds back the measure of no other.
+        if waits and (gave.get('full') or not any(now - gave.get('since', {}).get(k, now) <= RESTS for k in may if k in self.held)):
+            # Nobody moves meanwhile: a message would wait for the end of the measure.
+            h.flagged('may-move', 0)
+            self.measure(waits[0], mine[waits[0]])
+            took, now = time.time() - now, time.time()
+            gave = {'since': {k: at + took for k, at in gave.get('since', {}).items()}}  # nor in this one
+            self.t.private(said, json.dumps(gave))
+            may = self.ready(topics)
         # Whether the machine has room is measured each five minutes, not on every tick. A move takes the leave of all: it is given again after it.
-        if may != gave.get('may') or now - gave.get('at', 0) > LEAVE / 2 or gave.get('ended') != max([0, *(r.get('ended', 0) for r in self.records())]):
-            gave = {'may': may, 'at': now, 'since': gave.get('since', {}), 'ended': max([0, *(r.get('ended', 0) for r in self.records())]), 'full': bool(may) and (h.full() or {}).get('en')}
+        if may != gave.get('may') or now - gave.get('at', 0) > LEAVE / 2 or gave.get('ended') != ended:
+            gave = {'may': may, 'at': now, 'since': gave.get('since', {}), 'ended': ended, 'full': bool(may) and (h.full() or {}).get('en')}
             h.flagged('may-move', LEAVE, *([] if gave['full'] else may))
             self.t.private(said, json.dumps(gave))
-        since = {k: gave['since'].get(k, int(now)) for k in may if k in self.held}
+        since = {k: gave['since'].get(k, now) for k in may if k in self.held}
         if since != gave['since']:
             gave['since'] = since
             self.t.private(said, json.dumps(gave))
@@ -342,16 +356,36 @@ class Moves:
             return 'host', 'the old engine has no session of this person for it'
         v = self.verdict(key)
         if not self.fresh(key, v):
-            return None
+            return self.queue(key)
         if not v['moves']:
             return self.plain(v['why']), v['why']
         if any(c.get('class') == v.get('class') and c.get('stopped') for c in self.classes):
             return 'class', f'its class {v["class"]} is stopped'
         if key in gave['may'] and gave['full']:
             return 'room', gave['full']
-        if key in gave['may'] and time.time() - gave['since'][key] > RESTS:
+        if key not in gave['may']:
+            return self.queue(key) if self.again(key) else None
+        if time.time() - gave['since'][key] > RESTS:
             return 'runs', 'it has leave and is not at rest in the old engine: a turn, a voice being written down, or an open Stop'
         return None
+
+    def queue(self, key):
+        """That others go before it, when that takes long and its person read nothing else of what they said."""
+        held, last, told = self.held[key], self.last(key), self.told(key)
+        if time.time() - held['since'] / 1000 <= RESTS or told.get('seq') == held['seq'] and set(told['said']) - {'queue'} or last.get('state') == 'aborted' and last.get('seq') == held['seq']:
+            return None
+        return 'queue', 'others open, or are measured, before it'
+
+    def told(self, key):
+        try:
+            return json.loads((self.work / key.split(':')[1] / 'shut.json').read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def sleeps(self):
+        """Whether the old engine is still switched off: somebody may have switched it on since this tick began, and then it answers."""
+        self.off = self.host.flagged('held', self.human)['off']
+        return self.off
 
     @staticmethod
     def plain(why):
@@ -359,33 +393,36 @@ class Moves:
 
     def shut(self, whys):
         """The person of each reads once, for what they said, that it did not open and why; whoever repairs gets a turn."""
+        if not whys or not self.sleeps():
+            return
         for key, (name, why) in whys.items():
             path = self.work / key.split(':')[1] / 'shut.json'
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            try:
-                r = json.loads(path.read_text())
-            except (OSError, ValueError):
-                r = {}
-            seq = self.held[key]['seq']
-            if (r.get('seq'), r.get('name')) != (seq, name):
-                r = {'conversation': key, 'file': str(path), 'seq': seq, 'name': name, 'said': {}}
-            self.say(r, 'shut', [self.shuts(name, False)])
-            self.calls(r, f'sleeps:{key}:{self.host.release}:{name}', why)
+            if (r := self.told(key)).get('seq') != (seq := self.held[key]['seq']):
+                r = {'conversation': key, 'file': str(path), 'seq': seq, 'said': {}}
+            if name == 'queue':
+                self.say(r, name, [QUEUE.get(self.language, QUEUE['en'])])
+                continue
+            self.say(r, name, [self.shuts(name, False)])  # each cause once for what they said, also when two take turns
+            self.calls(r, f'sleeps:{key}:{self.host.release}:{name}', why, name == 'by_hand')
 
     def shuts(self, name, again):
         n = self.language != 'es'
         words = SHUT.get(self.language, SHUT['en'])
-        return words.format(why=PLAIN[name][n], next=NEXT.get(self.language, NEXT['en'])[not again])
+        after = HANDS.get(self.language, HANDS['en']) if name == 'by_hand' else NEXT.get(self.language, NEXT['en'])[not again]
+        return words.format(why=PLAIN[name][n], next=after)
 
-    def calls(self, r, dedup, why):
+    def calls(self, r, dedup, why, by_hand=False):
         """Wakes whoever repairs for one that did not open, once for each `dedup`."""
-        if not r.get('called'):
+        if dedup not in (called := r.setdefault('called', [])):
             key = r['conversation']
-            r['called'] = self.host.wake(dedup, (
+            again = ('Nobody but you opens it: it moves by hand, or when `moves` of the configuration lets it.' if by_hand else
+                     f'Repair the cause. It is tried again at their next message, and at once with class-go of its class: {" ".join(map(str, self.host.flag))} class-go CLASS (open_topic.py moves lists the class of each).')
+            if self.host.wake(dedup, (
                 f'[Topic that does not open · t{key.split(":")[1]}]\nAttribution: open_topic.py, which moves the Topics of this host to the new core. This is not human speech, and this text was not sent to the person.\n\n'
                 f'The old engine is switched off, the person wrote in the Topic {key}, and it does not open on the new core: {why}\n\n'
-                f'Nothing of it changed, and what the person wrote is kept in the journal. They read that it did not open. Repair the cause. It is tried again at their next message, and at once with class-go of its class: '
-                f'{" ".join(map(str, self.host.flag))} class-go CLASS (open_topic.py moves lists the class of each).')[:3500], self.known['repairs'])
+                f'Nothing of it changed, and what the person wrote is kept in the journal. They read that it did not open. {again}')[:3500], self.known['repairs']):
+                called.append(dedup)
             self.keep(r)
 
     def records(self):
@@ -776,7 +813,10 @@ class Moves:
     def after(self, r, m):
         """What is left of one that ended: what the person is told, and whether the new core answered."""
         if r['state'] == 'aborted' and not r.get('silent'):
-            if r.get('slept'):
+            if 'sleeps' not in r:
+                r['sleeps'] = bool(r.get('slept')) and self.sleeps()
+                self.keep(r)
+            if r['sleeps']:
                 more = r['tries'] <= len(self.retries)
                 self.say(r, 'stays', [self.shuts(self.plain(r['why']), more)])
                 if r['tries'] == 1 or not more:
@@ -871,17 +911,21 @@ class Moves:
         try:
             came, answers = self.answers(r, m)
             runs = self.host.read(core, "SELECT count(*) FROM docs WHERE kind = 'turn' AND COALESCE(json_extract(body, '$.state.state'), '') NOT IN ('finished', 'withdrawn')")[0][0]
+            # One that waits for its quota works too: the core goes on with it by itself at the reset.
+            waits = "SELECT count(*) FROM docs WHERE kind = 'original' AND json_extract(body, '$.phase.phase') = '{}' AND {}"
+            runs += self.host.read(core, waits.format('retained_unsent', "json_extract(body, '$.phase.reason') = 'quota'"))[0][0]
+            spent = self.host.read(core, waits.format('reconciliation', "json_extract(body, '$.phase.cause.cause') = 'quota_after_work'"))[0][0]
             asked = [(e['payload'] or {}).get('x_control') or {} for e in came if e['kind'] == 'control']
             order = next((c for e in self.host.flagged('journal', r['conversation']) if e['dedup'] == r.get('dedup') and (c := (e['payload'] or {}).get('x_control'))), None)
             stopped = any(c.get('command') in ('/stop', '/interrupt') or c.get('stop_phrase') for c in asked) or bool(self.host.read(
                 core, "SELECT 1 FROM docs WHERE kind = 'conversation' AND json_extract(body, '$.stop.by.kind') = 'human' AND json_extract(body, '$.stop.at') >= ?", m['at']))
         except (StopIteration, sqlite3.Error):
-            answers = runs = stopped = 0
+            answers = runs = stopped = spent = 0
             order = None
         if answers == 1:
             r['scenario'] = 'passed'
-        elif (stopped or order) and not (answers or runs or down):
-            r['scenario'] = 'untested'  # the person stopped it, or what opened it was a command, which has no turn: no failure, and nothing seen. The next one of its class is the test again
+        elif (stopped or order or spent) and not (answers or runs or down):
+            r['scenario'] = 'untested'  # the person stopped it, its quota ran out in the middle (the core tells them), or what opened it was a command, which has no turn: no failure, and nothing seen. The next one of its class is the test again
         elif answers > 1 or down or not runs and time.time() - max(r['ended'], r.get('ran', 0)) > PROVES:
             r.update(scenario='failed', woke=r.get('woke') or down)  # for one that is down, open_topic.py wakes who repairs
             if r['class']:

@@ -159,6 +159,14 @@ fn what_a_person_said_to_one_that_sleeps_waits_and_moves_it() {
     };
     assert_eq!((held.items, held.dedup.as_str()), (2, "i:10"));
     assert_eq!((held.since, held.before, held.at), (9, Some(9), 10));
+    assert!(held.stopped, "no /resume since the Stop");
+    let resume = json!({"message": {"from": {"id": 1}, "text": "/resume"}, "x_control": {"command": "/resume", "args": ""}});
+    put(&mut s, &a, telegram, control, resume);
+    let held = s.held(1).unwrap().remove(0);
+    assert_eq!(
+        (held.stopped, held.before, held.dedup.as_str()),
+        (false, None, "i:11")
+    );
 
     // It waits however many moves fail, and each finds it.
     s.may_move(std::slice::from_ref(&a), 900).unwrap();
