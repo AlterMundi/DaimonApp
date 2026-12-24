@@ -26,7 +26,7 @@ use crate::ingress::{Item, item};
 use crate::{Config, alert_store, core_config, media};
 
 /// Settings of this release that an earlier entry refuses.
-const NEW_SETTINGS: [&str; 11] = [
+const NEW_SETTINGS: [&str; 12] = [
     "max_file_bytes",
     "incoming_max_bytes",
     "adapters",
@@ -39,6 +39,7 @@ const NEW_SETTINGS: [&str; 11] = [
     "labels_registry",
     "human_identity",
     "coordinates",
+    "direction",
 ];
 
 pub(crate) fn cli(args: &[String]) -> i32 {

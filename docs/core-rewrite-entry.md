@@ -658,6 +658,32 @@ placed`). Choosing a placement records nothing.
 harness with `scripts/harness_identity_appendix.py` (copy it with
 `adapters/{claude,codex}/identity-first/` into the release, same layout).
 
+## The files that direct a conversation (`direction`)
+
+```json
+"direction": {"files": ["RULES.md", "HEADING.md"], "resume": ["PLAN.md", "/path/to/STATE.md"]}
+```
+
+`files` are what directs the conversation (its role, its rules, where it is
+heading); `resume` lists where its work goes on from. At most 8 are given in
+all. A relative path is one of the workspace. A new session has them with its
+first prompt, one that is started again with its next prompt, and each
+compaction of the harness gives them again, as they are then: the texts of
+`files` whole, up to 32 KiB together, and then those of `resume` that still fit.
+A longer one of `files` is cut where the room ends, with its path to read the
+rest; one that has no room, is not UTF-8 text or is over 4 MiB is only named, with
+its size and digest. The receipt says of each whether it was given `whole`,
+`cut`, as a `pointer` or `unread`, and all but the first are gaps. They are read
+at that moment, so nothing is restarted to change them. Without the setting, the goal (whole up to
+16 KiB) and the Gateway's record come back all the same. The standing identity
+and the duties of `role` are the session's system text, which a compaction does
+not touch. `GET /v1/health` has the latest receipt and what is pending under
+`compactions` ([core-spec](core-spec.md), *Continuity after compaction*).
+
+An earlier entry refuses `direction`: `rollback-check` names it. The receipts are
+lost there, not the work (`tests/core_routes/direction_checks.py` takes a
+conversation there and back when it is given an earlier release).
+
 ## The conversation's role (#1785)
 
 `role` in the entry's configuration names the conversation's role in the

@@ -88,11 +88,19 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # (Codex, Muse), a draft that is given up (Claude), a thought (ACP).
         'sends', 'early', 'quoted', 'message', 'tail', 'aside',
         # #1802: the harness compacts its context during the turn (Claude's
-        # compact_boundary, Codex's contextCompaction item).
+        # compact_boundary, Codex's contextCompaction item). compact=ask also
+        # runs its SessionStart hooks before the model goes on (#1914), all at
+        # once; compact=step one after the other; compact=sub in a subagent
+        # it started; compact=cut leaves it after its first hook (Claude)
+        # or with nobody to read it (Codex); compact=back the last hook first;
+        # compact=twice two of them before either's hook (Codex). The record
+        # keeps what they gave (`restored`). Muse and localharness only tell it.
         'compact',
         # usage=A+B: its provider tells that A % of the five-hour limit and B %
         # of the weekly one are used (Claude, Codex).
         'usage',
+        # consulted_do=A=1+B is the directives of the question.
+        'consulted_do',
         # Codex's face (#BrainStorm, 2026-12-20): the model spawns a subagent,
         # which works and answers in its own thread; it is sent a followup and
         # answers again, all before the turn's own answer.
@@ -100,7 +108,7 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
 
 # What the Gateway gives after a compaction quotes earlier messages, their
 # directives with them: a model does not act on a quote (#1802).
-RECORD = re.compile(r'\[Gateway record after a compaction of your context\].*?\[end of the Gateway record\]', re.S)
+RECORD = re.compile(r'\[Gateway record, given again\].*?\[end of the Gateway record\]', re.S)
 
 
 def mark(state, what):
@@ -195,6 +203,11 @@ class Native:
             if name and not name.endswith('?'):
                 (pathlib.Path(self.record['workspace']) / name).write_text(f'{name} of {self.record["id"]}')
 
+    def restored(self, parts):
+        """What the hooks that run after a compaction gave."""
+        self.record.setdefault('restored', []).append({'parts': [p for p in parts if p], 't': time.time()})
+        self.save()
+
     def once(self, key, text):
         # Once per input carrying the directive, whatever else shares its turn.
         blocks = [b for b in text.split('\n\n') if '[fixture:' in b and key in b] or [text]
@@ -275,6 +288,8 @@ def controller(mcp_spec, d, prompt, refuses=None):
             q = strip(prompt)
             if d.get('consulted_slow'):
                 q += f" [fixture:slow={d['consulted_slow']}]"
+            if d.get('consulted_do'):
+                q += f" [fixture:{d['consulted_do'].replace('+', ',')}]"
             ok, text = m.tool('consult', {'to': target, 'question': q,
                                           'scope': 'arbiter' if d.get('arbiter') else 'conversation',
                                           'visibility': 'private',

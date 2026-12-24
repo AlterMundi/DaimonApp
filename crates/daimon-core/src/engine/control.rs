@@ -18,12 +18,12 @@ use crate::ids::{
     OriginalId, RequestId, SessionId, Timestamp, TurnId,
 };
 use crate::model::{
-    Author, AuthorEvidence, BindingState, ConsultScope, Consultation, ConsultationState,
-    Conversation, Delivery, DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold,
-    HoldScope, InputKind, InterruptCause, InterruptReason, Obligation, ObligationState, Original,
-    Phase, ProgressText, Receipts, RefusalReason, ResolveAction, ReturnAddress, Session,
-    SessionState, Spend, StopRecord, Surface, Turn, TurnClock, TurnKind, TurnResult, TurnState,
-    WakeClass,
+    Author, AuthorEvidence, BindingState, BoundAfter, ConsultScope, Consultation,
+    ConsultationState, Conversation, Delivery, DeliveryKind, DeliveryState, Embodiment, Goal,
+    GoalStatus, Hold, HoldScope, InputKind, InterruptCause, InterruptReason, Obligation,
+    ObligationState, Original, Phase, ProgressText, Receipts, RefusalReason, ResolveAction,
+    ReturnAddress, Session, SessionState, Spend, StopRecord, Surface, Turn, TurnClock, TurnKind,
+    TurnResult, TurnState, WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -608,10 +608,15 @@ impl Core {
             identity: None,
             external_writes: false,
             relocating_to: None,
-            compacted: bound.map(|_| self.now),
+            compacted: bound.and_then(|b| b.compacted),
             transcript: bound.and_then(|b| b.transcript.clone()),
             workspace: None,
-            bound_after: bound.and(replaced),
+            bound_after: bound.and(replaced).map(|session| BoundAfter {
+                session,
+                at: self.now,
+            }),
+            restorations: bound.map_or_else(Vec::new, |b| b.restorations.clone()),
+            not_restored: bound.and_then(|b| b.not_restored.clone()),
         });
         conv.harness = Some(harness.clone());
         conv.session = Some(sid.clone());
@@ -1416,11 +1421,8 @@ impl Core {
                     conversation: session.conversation.clone(),
                 });
                 // A grant reaches the harness at once: so does the block.
-                let continuity = self.continuity_due(sid).map(|(at, block)| {
-                    self.links.entry(sid.clone()).or_default().reseed = Some((turn.clone(), at));
-                    self.continuity_given(sid, at);
-                    block
-                });
+                let continuity = self.continuity_with(sid, &turn, false);
+                self.continuity_prepared(sid, &turn);
                 // An older adapter would drop it: the next prepared turn says it.
                 let reads = self.link(sid).descriptor;
                 let note = reads
@@ -1810,10 +1812,7 @@ impl Core {
         });
         // After a native compaction the resumed turn, too, begins with what
         // the harness lost, as a prepared turn of originals does (1.13, #1802).
-        let continuity = self.continuity_due(sid).map(|(at, block)| {
-            self.links.entry(sid.clone()).or_default().reseed = Some((turn.clone(), at));
-            block
-        });
+        let continuity = self.continuity_with(sid, &turn, false);
         self.send(
             sid,
             Request::Prepare {

@@ -343,6 +343,11 @@ class Muse:
                 'availableChoices': [{'choiceId': 'c-yes', 'decision': 'approved'}, {'choiceId': 'c-no', 'decision': 'denied'}]}})
         self.use_servers()
         self.item(turn, 'reasoning', 'started', True)
+        if d.get('compact'):
+            # As Muse 1.5.5 tells it.
+            at = self.item(turn, 'compaction', 'started', status='inProgress', trigger='auto', tokensBefore=57028)
+            self.item(turn, 'compaction', itemId=at, status='completed', trigger='auto', outcome='compacted',
+                      tokensBefore=57028, tokensAfter=27643)
         consulted, hook = controller(self.mcp, d, text)
         steered = []
         hold = bool(d.get('hold'))

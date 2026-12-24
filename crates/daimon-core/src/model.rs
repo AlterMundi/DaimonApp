@@ -2044,7 +2044,120 @@ pub struct Session {
     /// The session it took the conversation back from (`Core::bind_session`),
     /// until a prompt carried what happened meanwhile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bound_after: Option<SessionId>,
+    pub bound_after: Option<BoundAfter>,
+    /// What this native session was given back after its latest compactions,
+    /// oldest first (1.24, #1914).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restorations: Vec<Restoration>,
+    /// Why what the compaction pending now lost was not given at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_restored: Option<String>,
+}
+
+/// What a session that was bound again did not see.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BoundAfter {
+    /// The session that served meanwhile.
+    pub session: SessionId,
+    /// When the owner bound it.
+    pub at: Timestamp,
+}
+
+/// The receipt of what a session was given back after a compaction: it is
+/// read without asking any model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Restoration {
+    /// Why it was owed.
+    #[serde(default, skip_serializing_if = "RestoreCause::is_compaction")]
+    pub cause: RestoreCause,
+    /// When the harness compacted or was started, or the session was bound.
+    pub compacted: Timestamp,
+    /// When this was given.
+    pub at: Timestamp,
+    /// By which way.
+    pub route: RestoreRoute,
+    /// The turn whose prompt carried it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+    /// Why it was not given at once, where the harness could have waited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// It was bound again since, and was told from which session and what
+    /// happened meanwhile, whatever else was owed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_after: Option<BoundAfter>,
+    /// The revision of the goal it names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<u64>,
+    /// The owner's files it names, with the digest of each as it was read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<RestoredFile>,
+    /// What was not given, or not whole, in words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<String>,
+    /// Its size.
+    pub bytes: u64,
+}
+
+/// Why the direction of the work was given again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreCause {
+    /// The harness compacted its context.
+    #[default]
+    Compacted,
+    /// The harness was started again with the session it had.
+    Restarted,
+    /// The session is new.
+    Opened,
+    /// The owner bound the conversation back to it.
+    Bound,
+}
+
+impl RestoreCause {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde asks for this shape
+    const fn is_compaction(&self) -> bool {
+        matches!(self, Self::Compacted)
+    }
+}
+
+/// How what a compaction lost was given back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreRoute {
+    /// Before the model went on.
+    AtOnce,
+    /// With the next prompt.
+    NextPrompt,
+    /// Not at all: the harness compacted again before it was.
+    NotGiven,
+}
+
+/// A file of the owner's, and how much of it a session was given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RestoredFile {
+    /// Its path.
+    pub path: String,
+    /// The digest of what it held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// How much of it was given. All but [`FileGiven::Whole`] is among the
+    /// gaps too.
+    pub given: FileGiven,
+}
+
+/// How much of a file a session was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FileGiven {
+    /// All its text.
+    Whole,
+    /// Its beginning.
+    Cut,
+    /// Its path alone.
+    Pointer,
+    /// Its path alone: it could not be read.
+    Unread,
 }
 
 /// A conversation stop requested by the human (C8).
