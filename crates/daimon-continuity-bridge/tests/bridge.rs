@@ -2735,6 +2735,87 @@ mod mapping {
     /// first, with its words; each person's request that did not end well
     /// (Córdoba time, who, one line, plainly); sessions and modules counted,
     /// listed apart. "cerrados", never "entregados".
+    /// What a Topic that moves by itself left: the person reads a line of each
+    /// of their own words, and its daimon has the whole and the answers it
+    /// never read. A request that crosses is no original, and what somebody
+    /// had moved elsewhere is named to nobody.
+    #[test]
+    fn what_a_topic_left_is_told_once_and_a_request_that_crosses_is_no_original() {
+        let mut b = base();
+        let at = "2026-12-20T10:15:00Z";
+        let long = format!("prune the lemon tree {}", "before the frost ".repeat(9));
+        let mut said = |id: &str, channel: &str, update: Option<i64>, phase: &str, doc: Value| {
+            push(
+                &mut b,
+                "interaction_sources",
+                json!([id, 100, null, channel, "e", 100, 7, update, "{}", at]),
+            );
+            push(
+                &mut b,
+                "interaction_instructions",
+                json!([format!("i-{id}"), id, 1, 1, phase, doc.to_string(), "i"]),
+            );
+        };
+        let closed = |doc: Value| serde_json::from_str::<Value>(&closed_doc(doc)).unwrap();
+        let mut words = told(100, 100, None);
+        words["text"] = json!(long);
+        said(
+            "a",
+            "telegram:1",
+            Some(ID),
+            "cancelled",
+            closed(words.clone()),
+        );
+        words["text"] = json!("in the other Topic now");
+        words["late_context"] = json!({"moved_to": "100:9", "reason": "r"});
+        said("b", "telegram:1", Some(ID + 1), "cancelled", closed(words));
+        let answer = json!({"text": "there are nine trees"});
+        said(
+            "c",
+            "local-session-result",
+            None,
+            "cancelled",
+            closed(answer),
+        );
+        let crosses = json!({"text": "count them", "moved": {"as": "asked", "act": "x", "at": at}});
+        said("d", "local-session", None, "cancelled", crosses);
+        // A voice note with no words, which a Stop held.
+        let mut v: Value = serde_json::from_str(&update(ID + 2, "")).unwrap();
+        v["message"].as_object_mut().unwrap().remove("text");
+        v["message"]["voice"] = json!({"file_id": "v", "duration": 102});
+        v["message"]["date"] = json!(1_797_085_806);
+        push(
+            &mut b,
+            "incoming_updates",
+            json!([ID + 2, v.to_string(), "closed_by_move", "i", "t", null]),
+        );
+        stamp(&mut b);
+        assert!(daimon_continuity_bridge::pending(&b).is_empty());
+        let left = daimon_continuity_bridge::left_behind(&b, true);
+        let lines: Vec<&str> = left.person.lines().collect();
+        assert!(lines[0].contains("viejo, no ejecutado"), "{lines:?}");
+        assert!(
+            left.person.contains("12/12/2026 11:30: audio, 1:42")
+                && left
+                    .person
+                    .contains("20/12/2026 07:15: «prune the lemon tree")
+                && left.person.contains('…')
+                && !left.person.contains(long.trim()),
+            "{}",
+            left.person
+        );
+        assert!(!left.person.contains("nine trees") && !left.person.contains("the other Topic"));
+        assert!(
+            left.daimon.contains(long.trim()) && left.daimon.contains("there are nine trees"),
+            "{}",
+            left.daimon
+        );
+        assert!(!left.daimon.contains("the other Topic") && !left.daimon.contains("count them"));
+        let core = old_to_core(&b, &target()).unwrap();
+        assert!(core.docs["original"].get("o-instr-i-d").is_none());
+        assert!(core.docs["original"].get("o-instr-i-c").is_some());
+    }
+
     #[test]
     fn the_closing_message_says_what_did_not_end_well() {
         let mut b = base();

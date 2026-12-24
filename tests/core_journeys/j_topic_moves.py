@@ -462,16 +462,13 @@ def v10():
 def leaves(x):
     """What the old engine keeps unfinished for Garden: two requests of Alpha never started, one cut, and words of the person that a Stop held."""
     [(session,)] = x.j.row('SELECT id FROM sessions WHERE thread_id=60')
-    x.j.admit('/stop', topic=60)
-    wait('it is stopped', lambda: any(m.get('message_thread_id') == 60 for m, _ in x.j.messages[-3:]), 30)
-    time.sleep(2)
-    x.j.admit('Water the roses before the frost', topic=60)
-    held = lambda: x.j.row("SELECT status FROM incoming_updates WHERE payload_json LIKE '%before the frost%'")  # noqa: E731
-    wait('its words are held', lambda: held() == [('stop_held',)], 30)
-    before = len(x.j.messages)
-    x.j.admit('/resume', topic=60)
-    wait('it goes on', lambda: len(x.j.messages) > before, 30)
-    time.sleep(2)
+    # A Stop that comes while a voice is written down keeps it like this (src/store/stopping.rs, stop_retain_input).
+    [(payload,)] = x.j.row("SELECT payload_json FROM incoming_updates WHERE payload_json LIKE '%tamarind%'")
+    payload = json.loads(payload)
+    payload['update_id'] += 500000
+    payload['message'].update(message_id=payload['message']['message_id'] + 500000, text='Water the roses before the frost', voice={'file_id': 'v', 'duration': 12})
+    sql(x, "INSERT INTO incoming_updates(update_id, payload_json, status, instance_id, turn_id, updated_at) SELECT ?, ?, 'stop_held', instance_id, NULL, updated_at"
+           " FROM incoming_updates WHERE payload_json LIKE '%tamarind%'", payload['update_id'], json.dumps(payload))
     sql(x, 'UPDATE sessions SET busy=1 WHERE id=?', session)
     x.j.admit('/self#Alpha Ask the garden.', topic=1)
     wait('Alpha is at work', lambda: x.old_read('Ask the garden'), 30)
@@ -486,9 +483,14 @@ def leaves(x):
         time.sleep(1.1)
     x.j.answer(7, 'Alpha waits for the garden.')
     time.sleep(2)
+    x.j.stop()
     for name, phase in (('one', 'retained_unsent'), ('two', 'retained_unsent'), ('cut', 'uncertain')):
         sql(x, "UPDATE interaction_instructions SET phase=?1, doc=json_set(doc, '$.phase', ?1) WHERE id=?2", phase, asked[name])
+    for name in ('one', 'two'):  # these never started
+        sql(x, "UPDATE interaction_instructions SET doc=json_set(doc, '$.local_turn', NULL, '$.native_turn', NULL, '$.native_thread', NULL) WHERE id=?", asked[name])
+    sql(x, "UPDATE turns SET status='failed' WHERE session_id=? AND status IN ('queued','running','observing')", session)
     sql(x, 'UPDATE sessions SET busy=0 WHERE id=?', session)
+    x.j.start()
     return asked
 
 

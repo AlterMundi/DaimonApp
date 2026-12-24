@@ -305,7 +305,7 @@ pub fn left_behind(m1: &Value, spanish: bool) -> Left {
     let answers: Vec<&&Entry> = left
         .iter()
         .filter(
-            |e| matches!(&e.label, Label::Record { name } if name.starts_with("session_result")),
+            |e| matches!(&e.label, Label::Record { name } if name.starts_with("session_result") || name == "local-session-result"),
         )
         .collect();
     if !answers.is_empty() {
