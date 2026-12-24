@@ -183,7 +183,7 @@ def cleared():
         wait('stopped', lambda: topic(x)['stop_state'] == 'stopped')
         command(x, '/resume')
         wait('resumed', lambda: not topic(x)['stopped'])
-        asked = command(x, '/clear')
+        asked = command(x, '/clear and start again')  # The text names nothing.
         [text] = wait('told', lambda: replies(x, asked))
         assert text.startswith('Session renewed') and topic(x)['session'] != first and not x.bot.renames, text
         x.say('After clear')

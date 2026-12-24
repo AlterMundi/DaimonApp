@@ -1696,6 +1696,11 @@ def old_topic_commands(x):
               'read_by_the_model': sum(x.old_read(text) for text, _ in typed)}
     assert counts == {'answers_each': [1] * len(typed), 'kept': ('m-old', 'high', 'Gamma'), 'refused_is_told': True, 'stale': True,
                       'posted_on_telegram': 0, 'read_by_the_model': 0}, (counts, told)
+    # /clear is /new with no name.
+    got = app.send('#Gamma /clear and start again')
+    assert got['phase'] == 'journaled', got
+    wait('/clear is answered in the app', lambda: len([t for t in app.answers() if typed[-1][1] in t]) == 2, 60)
+    assert session()[2] == 'Gamma', session()
     report('E the commands of a Topic of the old engine are answered in the app', counts)
 
 
