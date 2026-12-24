@@ -27,7 +27,8 @@ O5. one that nobody uses is stopped and does not count; the next message opens
     it again, with its conversation, and its old backups share their files.
 O6. with the switch off a Topic the person opens is the old engine's, as
     always, and the tick does nothing; a request to one a daimon created is
-    declined at once, from the new core and from the old engine. The binaries of
+    declined at once, from the new core and from the old engine. What a Topic
+    that was set up by hand is told, and its health, are what they were. The binaries of
     before this change, given to this case, print the same line.
 O7. its harness does not stay up: the entry has taken the message from the
     queue when it is stopped, and it is tried again, told, and served by `retry`.
@@ -314,12 +315,31 @@ WantedBy=default.target
         return out
 
 
+def identities(value):
+    """The standing identity in what a harness was given, wherever it is."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield from [v] if k == 'standing_identity' and v else identities(v)
+
+
+def overheard(program):
+    """The harness, with what it is given written beside it."""
+    program.unlink(missing_ok=True)
+    program.write_text(f'#!/bin/bash\nexec {ADAPTER} "$@" < <(tee -a {program}.told)\n')
+    program.chmod(0o755)
+
+
 @contextlib.contextmanager
 def host(on=True, accepted=True):
     # A short path of its own: the name of a socket has at most 107 bytes.
     short = tempfile.TemporaryDirectory(prefix='o-', dir='/tmp')
     home = pathlib.Path(short.name)
-    x = Rig(True, door=True, settings={'ask_outside': True}, flag=lambda _: (
+    identity = home / 'identity.md'
+    identity.write_text('I am the daimon of this test.\n')
+    identity.chmod(0o600)
+    overheard(home / 'adapter')
+    theirs = {} if on else {'standing_identity': str(identity), 'adapter': {'program': str(home / 'adapter'), 'profile': 'journey', 'args': []}}
+    x = Rig(True, door=True, settings={'ask_outside': True, **theirs}, flag=lambda _: (
         f'new_topic_door = "{home}/.local/state/daimon-t{{thread}}/door/door.sock"\n' if on else ''))
     h = None
     try:
@@ -389,15 +409,10 @@ def ask(x, h, thread, answer, seconds=90, times=1):
 
 def o1():
     with host() as (x, h):
-        identity, told = h.home / 'identity.md', h.home / 'told'
-        identity.write_text('I am the daimon of this test.\n')
-        identity.chmod(0o600)
-        h.entry['standing_identity'] = str(identity)
+        h.entry['standing_identity'] = str(h.home / 'identity.md')
         h.model('core-one')
         program = h.releases / 'core-one/bin/daimon-reference-adapter'
-        program.unlink()
-        program.write_text(f'#!/bin/bash\nexec {ADAPTER} "$@" < <(tee -a {told})\n')  # what the harness is given
-        program.chmod(0o755)
+        overheard(program)
         person_opens(x, 60, 'Garden')
         time.sleep(3)
         assert not h.record('t60'), 'nothing is started for a Topic nobody wrote in'
@@ -408,7 +423,7 @@ def o1():
         status = json.loads((h.state / 'daimon-t60/ready.json').read_text())['status']
         with urllib.request.urlopen(f'http://{status}/v1/health', timeout=10) as answer:
             lacks = json.load(answer)['open_at_birth']
-        given = told.read_text()
+        given = pathlib.Path(f'{program}.told').read_text()
         assert 'tg-topic-conversation' in lacks and 'What this topic may not have yet' in given and all(f'- {row}: ' in given for row in lacks), lacks
         assert set(json.loads(verdict['said'])['open_at_birth']) <= set(lacks), verdict
         counts = {'opened': len(r['opened']), 'tries': r['tries'], 'gate': h.asked.read_text().split(), 'verdict': verdict['passed'],
@@ -542,6 +557,10 @@ def o6():
         time.sleep(2)
         ok, refused = x.j.tool(7, 'session_request', {'parent_instruction': x.j.instructions(7)[0][0], 'request_id': 'first-work',
                                                       'selector': 'Workshop', 'text': 'Work for the new room.'})
+        with urllib.request.urlopen(f'{x.status}/v1/health', timeout=10) as answer:
+            health = sorted(json.load(answer))
+        given = {text for line in (h.home / 'adapter.told').read_text().splitlines() for text in identities(json.loads(line))}
+        same = given == {'I am the daimon of this test.\n\n' + (REPO / 'adapters/roles/topic.md').read_text().rstrip()}
         x.say('Go on [fixture:consult=Workshop]')
         [asked] = wait('its question', lambda: x.observe()['consultations'], 30)
         state = lambda: x.observe()['consultations'][0]  # noqa: E731
@@ -551,8 +570,8 @@ def o6():
             [names] = db.execute('SELECT count(*) FROM conversations WHERE id = ?', (f'{x.chat}:{thread}',)).fetchone()
         counts = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'opened': h.record('t60'), 'tick': sorted({s.split(':')[0] for s in h.said}),
                   'old_asks': {k: refused.get(k) for k in ('kind', 'admitted', 'candidates', 'reason')}, 'new_asks': len(notice) == 1, 'ledger': ledger(x, thread),
-                  'named': names, 'said_in_it': posts(x, thread)}
-        assert counts == {'owner': 'old', 'opened': None, 'tick': ['off'], 'new_asks': True, 'ledger': 0, 'named': 0,
+                  'named': names, 'said_in_it': posts(x, thread), 'told_as_always': same, 'health': health}
+        assert counts == {'told_as_always': True, 'health': ['ok', 'processes', 'rollback', 'standing_identity'], 'owner': 'old', 'opened': None, 'tick': ['off'], 'new_asks': True, 'ledger': 0, 'named': 0,
                           'said_in_it': [], 'old_asks': {'kind': 'clarification_required', 'admitted': False, 'candidates': [], 'reason': None}}, counts
         report('O6 with the switch off nothing changes', counts)
 

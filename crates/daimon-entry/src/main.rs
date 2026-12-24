@@ -148,8 +148,13 @@ pub(crate) struct Config {
     pub being: String,
     /// The body.
     pub embodiment: String,
-    /// What a topic born here lacks (role.rs): from this release's catalog at
-    /// each start, never configured. Empty for one that moved here.
+    /// Written by `scripts/topic/open_topic.py` for a topic that it opens at
+    /// its birth. Only such a topic is told what it lacks (`open_at_birth`);
+    /// one set up by hand is served as it always was.
+    #[serde(default)]
+    pub opened_by_itself: bool,
+    /// What a topic opened at its birth lacks (role.rs): from this release's
+    /// catalog at each start, never configured. Empty for every other.
     #[serde(skip)]
     pub open_at_birth: std::collections::BTreeMap<String, String>,
     /// The owner's standing identity, given to the harness (#1605). None: it
@@ -1021,7 +1026,7 @@ fn run(mut config: Config) -> Result<(), String> {
             ));
         }
     };
-    if store.born(&key).map_err(|e| e.to_string())? {
+    if config.opened_by_itself && store.born(&key).map_err(|e| e.to_string())? {
         config.open_at_birth =
             daimon_engine_flag::acceptance::open_at_birth(&config.conversation.harness);
     }
