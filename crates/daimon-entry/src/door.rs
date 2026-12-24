@@ -64,6 +64,9 @@ pub(crate) struct SessionRequest {
     pub depth: u32,
     #[serde(skip)]
     pub arbiter: bool,
+    /// Whose words the sender asks it on, from that same record.
+    #[serde(skip)]
+    pub words: Option<daimon_core::model::WordsOf>,
     /// The change of this conversation's goal it asks for, from that same
     /// record.
     #[serde(skip)]
@@ -238,6 +241,9 @@ fn chained(request: &SessionRequest, author: &Value) -> SessionRequest {
             .and_then(|d| u32::try_from(d).ok())
             .unwrap_or(0),
         arbiter: author["arbiter"] == true,
+        words: serde_json::from_value(author["words"].clone())
+            .ok()
+            .flatten(),
         goal: serde_json::from_value(author["goal"].clone())
             .ok()
             .flatten(),
@@ -668,7 +674,8 @@ mod tests {
                     executor: ConversationKey::new("100:8"),
                     instruction: "i-r1".into(),
                     author: json!({"kind": "session_request", "consultation": "c1",
-                        "direct": true, "depth": 3, "arbiter": true}),
+                        "direct": true, "depth": 3, "arbiter": true,
+                        "words": "another"}),
                     state: "open".into(),
                     epoch: String::new(),
                 },
@@ -694,6 +701,7 @@ mod tests {
                 Author::Session {
                     depth: 3,
                     arbiter: true,
+                    words: Some(daimon_core::model::WordsOf::Another),
                     ..
                 }
             ),

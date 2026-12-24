@@ -13,6 +13,7 @@ use daimon_core::contract::{
     AdapterEvent, Capabilities, ContinuationDecision, ContinuationRefusal, ControllerOp,
     ControllerReply, Request, TurnInput, continuation_prompt,
 };
+use daimon_core::engine::HumanGoal;
 use daimon_core::events::EventKind;
 use daimon_core::ids::Timestamp;
 use daimon_core::ids::{RequestId, SessionId, TurnId};
@@ -454,6 +455,62 @@ fn a_harness_without_a_native_goal_is_resumed_after_a_restart() {
     let mut s = restart_with(s, &path, &sid, hookless());
     let (turn, _) = s.start(&sid);
     s.complete(&sid, &turn, "step");
+    assert!(resumed(&mut s, &sid).is_some());
+}
+
+/// The goal as an earlier release kept it, which never ran it there.
+fn kept_by_an_earlier_release(path: &Path) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE docs SET body = json_remove(body, '$.decided_at') WHERE kind = 'goal'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+/// A new release starts no old goal by itself where nothing ran it: not as
+/// it opens nor after a person's turn, only once it is set or resumed.
+#[test]
+fn an_old_goal_nobody_ran_starts_only_when_somebody_resumes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = first_step(&path);
+    kept_by_an_earlier_release(&path);
+    let mut s = restart_with(s, &path, &sid, hookless());
+    s.advance(600_000);
+    assert!(resumed(&mut s, &sid).is_none(), "as it opened");
+    s.say("c1", "hello");
+    s.serve(&sid, "hello");
+    s.advance(600_000);
+    assert!(resumed(&mut s, &sid).is_none(), "after a person's turn");
+    let t = s.t();
+    let shown = s
+        .core
+        .human_goal(t, &c("c1"), HumanGoal::Show, human())
+        .unwrap();
+    assert!(shown.dormant && !shown.goes_on);
+    let t = s.t();
+    let done = s
+        .core
+        .human_goal(t, &c("c1"), HumanGoal::Resume, human())
+        .unwrap();
+    assert!(done.goes_on && !done.dormant, "{done:?}");
+    s.drain();
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "step");
+    assert!(resumed(&mut s, &sid).is_some(), "and it goes on");
+}
+
+/// Where the harness asks for the next step, an old goal goes on as it did.
+#[test]
+fn an_old_goal_goes_on_where_a_stop_hook_ran_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, sid) = with_goal(&path);
+    kept_by_an_earlier_release(&path);
+    let mut s = restart(s, &path, &sid);
     assert!(resumed(&mut s, &sid).is_some());
 }
 

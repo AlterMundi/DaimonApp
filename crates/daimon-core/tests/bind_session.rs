@@ -40,7 +40,11 @@ fn native(s: &Sim) -> Option<String> {
 /// c1 answered once in its first session, was renewed, and answered once in
 /// the second: both, with their native ones.
 fn two() -> (Sim, SessionId, SessionId, String) {
-    let mut s = Sim::with(config(), Store::memory().unwrap(), caps());
+    two_in(Store::memory().unwrap())
+}
+
+fn two_in(store: Store) -> (Sim, SessionId, SessionId, String) {
+    let mut s = Sim::with(config(), store, caps());
     let first = s.conversation("c1", "alpha");
     s.say("c1", "remember blue");
     s.serve(&first, "blue it is");
@@ -171,20 +175,54 @@ fn what_is_not_a_session_of_the_conversation_is_never_bound() {
     assert_eq!(s.core.sessions(&c("c1")).unwrap().len(), before + 1);
 }
 
+/// Goes to another directory, with the session that serves open.
+fn moved(s: &mut Sim, to: &str) {
+    s.core.check_relocate(&c("c1")).unwrap();
+    let t = s.t();
+    s.core.relocate(t, &c("c1"), to.into()).unwrap();
+    s.drain();
+    let workspace = to.to_string();
+    let sid = s.obs().conversations[0].session.clone().unwrap();
+    s.event(&sid, AdapterEvent::Relocated { workspace });
+    assert_eq!(s.obs().conversations[0].workspace, to);
+}
+
+/// One an earlier release archived, which kept no directory of it: it worked
+/// where the conversation was until its first move, and is held to that.
+#[test]
+fn one_archived_before_directories_were_kept_is_held_to_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let (s, first, second, _) = two_in(Store::open(&path).unwrap());
+    let old = s.obs().conversations[0].workspace.clone();
+    let now = s.now + 10;
+    drop(s);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let changed = db.execute(
+        "UPDATE docs SET body = json_remove(body, '$.workspace') WHERE kind = 'session' AND id = ?1",
+        [&first.0],
+    );
+    assert_eq!(changed.unwrap(), 1);
+    drop(db);
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    s.boot(&second);
+    let can = |s: &Sim| s.core.sessions(&c("c1")).unwrap()[0].bindable;
+    assert!(can(&s), "never moved");
+    moved(&mut s, "/elsewhere");
+    moved(&mut s, "/further");
+    s.exit(&second);
+    let refused = bind(&mut s, &first).unwrap_err().to_string();
+    assert!(refused.contains(&old), "{refused}");
+    s.boot(&second);
+    moved(&mut s, &old);
+    s.exit(&second);
+    bind(&mut s, &first).unwrap();
+}
+
 #[test]
 fn one_that_worked_in_another_directory_is_bound_once_it_is_back_there() {
     let (mut s, first, second, _) = two();
     let old = s.obs().conversations[0].workspace.clone();
-    let moved = |s: &mut Sim, to: &str| {
-        s.core.check_relocate(&c("c1")).unwrap();
-        let t = s.t();
-        s.core.relocate(t, &c("c1"), to.into()).unwrap();
-        s.drain();
-        let workspace = to.to_string();
-        let sid = s.obs().conversations[0].session.clone().unwrap();
-        s.event(&sid, AdapterEvent::Relocated { workspace });
-        assert_eq!(s.obs().conversations[0].workspace, to);
-    };
     moved(&mut s, "/elsewhere");
     s.exit(&second);
     let refused = bind(&mut s, &first).unwrap_err().to_string();

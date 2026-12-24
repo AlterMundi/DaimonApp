@@ -257,6 +257,7 @@ fn a_session_request_is_attributed_to_the_asking_conversation() {
             parent: None,
             depth: 0,
             arbiter: false,
+            words: None,
         }
     );
 }
@@ -1321,6 +1322,7 @@ fn the_goal_answers_say_what_happened() {
         braked: None,
         waiting: None,
         woken: None,
+        decided_at: None,
     };
     let report = |change, g, stopped, running, goes_on| GoalReport {
         change,
@@ -1329,8 +1331,23 @@ fn the_goal_answers_say_what_happened() {
         running,
         braked: false,
         goes_on,
+        dormant: false,
     };
     let a = |r| goal_answer(&c, &r);
+    let kept = a(GoalReport {
+        dormant: true,
+        ..report(
+            GoalChange::Shown,
+            goal(GoalStatus::Active, None),
+            false,
+            false,
+            false,
+        )
+    });
+    assert!(
+        kept.contains("/goal resume starts it") && !kept.contains("/goal pause"),
+        "{kept}"
+    );
     let shown = a(report(
         GoalChange::Shown,
         goal(GoalStatus::Paused, Some(crate::human(&c))),

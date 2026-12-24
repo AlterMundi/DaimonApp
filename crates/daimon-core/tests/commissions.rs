@@ -933,6 +933,7 @@ fn a_request_of_another_entry_is_reminded_and_released() {
         parent: None,
         depth: 0,
         arbiter: false,
+        words: None,
     };
     let asked = s.request_from("c1", "is it ready?", from);
     s.serve(&sid, "tests run");
@@ -1019,6 +1020,7 @@ fn a_request_of_another_entry_withdrawn_while_it_waits_never_starts() {
             parent: None,
             depth: 0,
             arbiter: false,
+            words: None,
         };
         let asked = s.request_from("c1", "is it ready?", from);
         assert_eq!(s.core.commissions_owed(&c("c1")), ["r1"]);

@@ -966,6 +966,7 @@ impl Core {
             native_goal_ref: previous.and_then(|g| g.native_goal_ref),
             updated_by: by,
             updated_at: self.now,
+            decided_at: Some(self.now),
             braked: None,
             waiting: None,
             woken: None,
@@ -1048,7 +1049,9 @@ impl Core {
         let braked = g.braked.take().is_some() || brake;
         let waited = g.waiting.take();
         let paused = g.status == GoalStatus::Paused;
-        if !(paused || (g.status == GoalStatus::Active && (braked || waited.is_some()))) {
+        let dormant = self.never_ran(&g);
+        if !(paused || (g.status == GoalStatus::Active && (braked || waited.is_some() || dormant)))
+        {
             return false;
         }
         let evidence = if matches!(by, Author::Human { .. }) {
@@ -1061,6 +1064,7 @@ impl Core {
         g.revision += 1;
         g.updated_by = by.clone();
         g.updated_at = self.now;
+        g.decided_at = Some(self.now);
         let (session, revision) = (g.session.clone(), g.revision);
         self.put_goal(g);
         self.emit(EventKind::GoalChanged {
@@ -1185,7 +1189,10 @@ impl Core {
                     let lifted = before.as_ref().is_some_and(|g| {
                         g.status == GoalStatus::Paused
                             || (g.status == GoalStatus::Active
-                                && (brake || g.braked.is_some() || g.waiting.is_some()))
+                                && (brake
+                                    || g.braked.is_some()
+                                    || g.waiting.is_some()
+                                    || core.never_ran(g)))
                     });
                     match status {
                         Some(GoalStatus::Active | GoalStatus::Paused) if lifted => {
@@ -1217,7 +1224,9 @@ impl Core {
                 .as_ref()
                 .is_some_and(|g| g.status == GoalStatus::Active)
                 && core.brake_holds(conversation);
+            let dormant = goal.as_ref().is_some_and(|g| core.never_ran(g));
             let goes_on = !braked
+                && !dormant
                 && goal
                     .as_ref()
                     .is_some_and(|g| g.status == GoalStatus::Active && g.waiting.is_none())
@@ -1230,6 +1239,7 @@ impl Core {
                 running,
                 braked,
                 goes_on,
+                dormant,
             })
         })
     }
@@ -1444,6 +1454,18 @@ impl Core {
     }
 
     // ---- goal resume ----------------------------------------------------
+
+    /// An active goal nobody set or resumed since the core runs goals on
+    /// harnesses with no stop hook, on such a one: it was never going on, and
+    /// a new release does not start it. Somebody does, by resuming it.
+    fn never_ran(&self, g: &Goal) -> bool {
+        g.status == GoalStatus::Active
+            && g.decided_at.is_none()
+            && self
+                .link(&g.session)
+                .descriptor
+                .is_some_and(|d| d.capabilities.native_goal.is_none())
+    }
 
     /// Marks the active goal of a conversation to be resumed by the core once
     /// the conversation is idle: no stop hook is left to ask for it.
@@ -1670,7 +1692,9 @@ impl Core {
             return;
         }
         let wake = self.wake_prompt(conversation);
-        let Some(goal) = self.state.goals.get(conversation).cloned() else {
+        let goal = (self.state.goals.get(conversation).cloned())
+            .filter(|g| wake.is_some() || !self.never_ran(g));
+        let Some(goal) = goal else {
             self.resume.remove(conversation);
             return;
         };
@@ -2310,10 +2334,12 @@ impl Core {
         visibility: crate::model::Visibility,
     ) -> ConsultationId {
         let cid = ConsultationId::new(self.next_id("c"));
+        let (goal, another) = self.asked_for(&conv.id, live, original.as_ref(), goal);
         let effective_author = original
             .as_ref()
             .and_then(|o| self.state.originals.get(o))
             .map(Original::effective_author)
+            .or(another)
             .or_else(|| goal.as_ref().map(|(_, author)| author.clone()))
             .unwrap_or(Author::Conversation {
                 id: conv.id.clone(),
@@ -2497,6 +2523,17 @@ impl Core {
         let conversation = s.conversation.clone();
         self.put_session(s);
         if let Some(mut c) = self.state.conversations.get(&conversation).cloned() {
+            // A session archived before they kept it worked where the
+            // conversation is until this move, its first one since.
+            let unsaid: Vec<Session> = (self.state.sessions.values())
+                .filter(|s| s.conversation == conversation && s.workspace.is_none())
+                .filter(|s| s.state == SessionState::Archived)
+                .cloned()
+                .collect();
+            for mut old in unsaid {
+                old.workspace = Some(c.workspace.clone());
+                self.put_session(old);
+            }
             c.workspace.clone_from(&workspace);
             let _ = self.hold_workspace(&workspace, true);
             self.put_conversation(c);
@@ -3133,6 +3170,9 @@ pub struct GoalReport {
     /// The core will continue the goal (now, after the running turn, or
     /// after the conversation's Resume).
     pub goes_on: bool,
+    /// Active, but kept from before goals went on by themselves on its
+    /// harness: a `/goal resume` or a new goal starts it.
+    pub dormant: bool,
 }
 
 /// The name of a delivery's state in its events.

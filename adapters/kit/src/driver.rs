@@ -3157,7 +3157,7 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
         }
         R::ConsultationChainTooLong => "Answer this question yourself, without forwarding it.",
         R::NoAuthority => {
-            "This turn serves somebody who is not your paired human, or your paired human took this from this conversation: another conversation's goal changes only in a turn that answers their own message. You can ask that conversation with consult."
+            "The last person heard here is not your paired human, or your paired human took this from this conversation: another conversation's goal changes from here only after your paired human writes here. You can ask that conversation with consult."
         }
         R::InvalidArguments => "Fix the arguments and call again.",
         R::NoGoal => {

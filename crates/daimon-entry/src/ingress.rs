@@ -790,6 +790,7 @@ fn author(request: &SessionRequest) -> Author {
         parent: request.parent.clone(),
         depth: request.depth,
         arbiter: request.arbiter,
+        words: request.words,
     }
 }
 
@@ -1102,6 +1103,9 @@ pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
         }
         GoalChange::Shown => {
             let status = match goal.map(|g| g.status) {
+                _ if r.dormant => {
+                    "active, from before goals went on by themselves here: /goal resume starts it"
+                }
                 Some(daimon_core::model::GoalStatus::Paused) => "paused",
                 _ if r.braked => "active, held by the loop brake",
                 _ => "active",
@@ -1110,7 +1114,7 @@ pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
                 .and_then(|g| g.waiting.as_ref())
                 .map(|w| format!("\n{}", w.describe()))
                 .unwrap_or_default();
-            let next = if status == "active" {
+            let next = if status == "active" && !r.dormant {
                 "/goal pause · /goal clear"
             } else {
                 "/goal resume · /goal clear"

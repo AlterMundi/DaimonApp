@@ -1101,6 +1101,7 @@ fn session() -> Author {
         parent: None,
         depth: 0,
         arbiter: false,
+        words: None,
     }
 }
 

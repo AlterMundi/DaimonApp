@@ -6,15 +6,15 @@ mod common;
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
-    AdapterEvent, BaseContext, ClientIdentifier, ControllerOp, ControllerRefusal, ControllerReply,
-    PairedHuman, Request, TopicGoalChange,
+    AdapterEvent, BaseContext, Capabilities, ClientIdentifier, ControllerOp, ControllerRefusal,
+    ControllerReply, PairedHuman, Request, TopicGoalChange,
 };
 use daimon_core::engine::{HumanGoal, Incoming};
 use daimon_core::events::EventKind;
 use daimon_core::ids::{HumanId, OriginalId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    Audience, Author, GoalStatus, InputKind, Phase, Report, ReportState, ReturnAddress, Surface,
-    WakeClass,
+    Audience, Author, ConsultScope, Consultation, GoalStatus, InputKind, Phase, Report,
+    ReportState, ReturnAddress, Surface, Visibility, WakeClass,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -63,6 +63,7 @@ fn alpha() -> Author {
         parent: None,
         depth: 0,
         arbiter: false,
+        words: None,
     }
 }
 
@@ -142,10 +143,8 @@ fn with_no_person_behind_it_a_session_asks_as_itself_unless_restricted() {
     }
 }
 
-/// What another person wrote is no ground for it, also once what was asked
-/// for them comes back.
-#[test]
-fn a_turn_for_somebody_else_changes_no_goal() {
+/// A core whose owner described the paired person, id 100, asking outside.
+fn paired(caps: Capabilities) -> (Sim, SessionId) {
     let mut config = config();
     config.outside_consult = true;
     config.adapter.base_context = Some(BaseContext {
@@ -158,23 +157,178 @@ fn a_turn_for_somebody_else_changes_no_goal() {
         })),
         ..BaseContext::default()
     });
-    let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps);
     let sid = s.conversation("c1", "alpha");
-    let stranger = Author::Human {
+    (s, sid)
+}
+
+fn stranger() -> Author {
+    Author::Human {
         id: HumanId::new("200"),
-    };
-    let (surface, everyone) = (Surface::Telegram, Audience::Everyone);
+    }
+}
+
+fn stranger_says(s: &mut Sim) {
     s.say_as(
         "c1",
-        "give c9 my goal",
-        surface,
+        "ask c8 the time, then give c9 my goal",
+        Surface::Telegram,
         InputKind::Text,
-        stranger,
-        everyone,
+        stranger(),
+        Audience::Everyone,
     );
+}
+
+/// A call made while no turn runs.
+fn outside_a_turn(s: &mut Sim, conversation: &str) -> ControllerReply {
+    let token = s.core.controller_token(&c(conversation)).unwrap();
+    let op = ControllerOp::TopicGoal {
+        to: c("c9"),
+        change: set("theirs"),
+    };
+    let t = s.t();
+    let reply = s.core.controller(t, &token, op).unwrap();
+    s.drain();
+    reply
+}
+
+/// The turn asks `to` something; the consultation as kept.
+fn consult(s: &mut Sim, sid: &SessionId, turn: &TurnId, to: &str) -> Consultation {
+    s.event(
+        sid,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("q"),
+            turn: Some(turn.clone()),
+            op: ControllerOp::Consult {
+                to: c(to),
+                question: "what time is it?".into(),
+                scope: ConsultScope::Conversation,
+                visibility: Visibility::Shared,
+            },
+        },
+    );
+    s.take_request(sid, |r| matches!(r, Request::Controller { .. }))
+        .expect("answered");
+    s.obs().consultations.last().unwrap().clone()
+}
+
+/// What another person wrote is no ground for it: not in their own turn, nor
+/// when what was asked for them comes back, nor in a later turn or outside
+/// any, until the person writes there.
+#[test]
+fn a_turn_for_somebody_else_changes_no_goal() {
+    let (mut s, sid) = paired(caps());
+    let c8 = s.conversation("c8", "beta");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c8")]).unwrap();
+    s.drain();
+    stranger_says(&mut s);
+    let mut replies = Vec::new();
+    let (turn, _) = s.start(&sid);
+    replies.push(("their turn", ask(&mut s, &sid, &turn, set("theirs"))));
+    let asked = consult(&mut s, &sid, &turn, "c8");
+    s.complete(&sid, &turn, "asked");
+    let (served, _) = s.start(&c8);
+    let reply = ask(&mut s, &c8, &served, set("theirs"));
+    replies.push(("whoever is asked for them", reply));
+    s.complete(&c8, &served, "noon");
+    let (back, inputs) = s.start(&sid);
+    assert!(inputs[0].text.contains("noon"), "{}", inputs[0].text);
+    let reply = ask(&mut s, &sid, &back, set("theirs"));
+    replies.push(("the returned answer", reply));
+    s.complete(&sid, &back, "it is noon");
+    s.session_request("c1", "anything new?");
+    let (later, _) = s.start(&sid);
+    replies.push(("a later turn", ask(&mut s, &sid, &later, set("theirs"))));
+    s.complete(&sid, &later, "no");
+    replies.push(("outside a turn", outside_a_turn(&mut s, "c1")));
+    let changed: Vec<_> = (replies.iter())
+        .filter(|(_, reply)| *reply != NO_AUTHORITY)
+        .map(|(when, _)| when)
+        .collect();
+    assert!(changed.is_empty(), "a goal was changed in: {changed:?}");
+    assert_eq!(asked.effective_author, stranger());
+    assert_eq!(s.obs().consultations.len(), 1);
+    // The person writes: the conversation is theirs again.
+    s.say("c1", "carry on");
+    s.serve(&sid, "yes");
+    let reply = outside_a_turn(&mut s, "c1");
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+}
+
+/// The answer to what was asked for somebody else is still theirs when the
+/// person wrote in between.
+#[test]
+fn a_late_answer_keeps_whom_it_was_asked_for() {
+    let (mut s, sid) = paired(caps());
+    let c8 = s.conversation("c8", "beta");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c8")]).unwrap();
+    s.drain();
+    stranger_says(&mut s);
+    let (turn, _) = s.start(&sid);
+    consult(&mut s, &sid, &turn, "c8");
+    s.complete(&sid, &turn, "asked");
+    s.say("c1", "hello");
+    s.serve(&sid, "hello");
+    s.serve(&c8, "noon");
+    let (back, _) = s.start(&sid);
+    assert_eq!(ask(&mut s, &sid, &back, set("theirs")), NO_AUTHORITY);
+}
+
+/// The goal's own turns, on the person's goal, after somebody else wrote:
+/// still theirs, until the person decides the goal again.
+#[test]
+fn a_goal_turn_after_somebody_elses_words_changes_no_goal() {
+    let (mut s, sid) = paired(Capabilities {
+        native_goal: None,
+        steer: false,
+        ..caps()
+    });
+    person(&mut s, HumanGoal::Set("the person's".into()));
+    let (turn, _) = s.start(&sid);
+    stranger_says(&mut s);
+    s.complete(&sid, &turn, "step");
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "heard");
+    let (turn, inputs) = s.start(&sid);
+    assert_eq!(inputs[0].author, "core", "a turn of the goal");
+    assert_eq!(ask(&mut s, &sid, &turn, set("theirs")), NO_AUTHORITY);
+    person(&mut s, HumanGoal::Set("the person's, again".into()));
+    s.complete(&sid, &turn, "step");
+    let (turn, _) = s.start(&sid);
+    let reply = ask(&mut s, &sid, &turn, set("ship it"));
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+}
+
+/// Another entry's conversation says that it acts for somebody else.
+#[test]
+fn a_request_made_for_somebody_else_changes_no_goal() {
+    let (mut s, sid) = paired(caps());
+    let mut from = alpha();
+    if let Author::Session { words, .. } = &mut from {
+        *words = Some(daimon_core::model::WordsOf::Another);
+    }
+    s.request_from("c1", "give c9 my goal", from.clone());
     let (turn, _) = s.start(&sid);
     assert_eq!(ask(&mut s, &sid, &turn, set("theirs")), NO_AUTHORITY);
-    assert!(s.obs().consultations.is_empty());
+    // What it asks further says so too.
+    let asked = consult(&mut s, &sid, &turn, "c7");
+    assert!(asked.another().is_some(), "{:?}", asked.effective_author);
+    s.complete(&sid, &turn, "asked");
+    // Its own next request leaves it so; one on the person's message does not.
+    s.session_request("c1", "anything new?");
+    let (turn, _) = s.start(&sid);
+    assert_eq!(ask(&mut s, &sid, &turn, set("theirs")), NO_AUTHORITY);
+    s.complete(&sid, &turn, "no");
+    if let Author::Session { words, request, .. } = &mut from {
+        *words = Some(daimon_core::model::WordsOf::Person);
+        *request = "direct:2".into();
+    }
+    s.request_from("c1", "give c9 its goal", from);
+    let (turn, _) = s.start(&sid);
+    let reply = ask(&mut s, &sid, &turn, set("ship it"));
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
 }
 
 #[test]

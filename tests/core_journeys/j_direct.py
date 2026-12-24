@@ -98,11 +98,11 @@ class Node:
         self.entry.wait(10)
         self.start()
 
-    def say(self, text, control=None):
+    def say(self, text, control=None, person=100):
         self.n += 1
         update = {'update_id': self.thread * 1000 + self.n, 'message': {
             'message_id': self.thread * 1000 + self.n, 'chat': {'id': CHAT}, 'message_thread_id': self.thread,
-            'from': {'id': 100}, 'text': text}}
+            'from': {'id': person}, 'text': text}}
         if control:
             update['x_control'] = control
         flag_cli(self.flag_path, 'admit', self.key, 'old', 'telegram', 'human',

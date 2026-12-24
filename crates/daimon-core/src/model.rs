@@ -98,6 +98,10 @@ pub enum Author {
         /// that serves it answers once, with no goal and no forwarding.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         arbiter: bool,
+        /// Whose words the sender asks it on, as its own core read them: the
+        /// receiver acts for the same. Absent: its own, or not known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        words: Option<WordsOf>,
     },
     /// Someone who wrote into the native session directly (`external_writer`).
     ExternalWriter {
@@ -106,6 +110,18 @@ pub enum Author {
     },
     /// The core itself.
     Core,
+}
+
+/// Whose words a request stands on.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WordsOf {
+    /// The paired person's own message.
+    Person,
+    /// Somebody else's, or what the person only forwarded.
+    Another,
 }
 
 /// The author an unnamed member of the tribe is recorded as (a Tribu
@@ -1324,7 +1340,10 @@ pub struct Consultation {
     pub to: ConversationId,
     /// Reference to the original it is made for.
     pub original: Option<OriginalId>,
-    /// The effective author (the human behind the request).
+    /// The effective author (the human behind the request). With neither
+    /// `original` nor `goal_revision`, a human here is somebody whose words
+    /// give no authority: what comes of it is theirs too
+    /// ([`Consultation::another`]).
     pub effective_author: Author,
     /// Where the return goes.
     pub return_to: ConversationId,
@@ -1634,6 +1653,31 @@ pub struct Spend {
     pub seconds: u64,
 }
 
+impl Consultation {
+    /// Whose words it was asked on, when they are not the paired person's.
+    pub fn another(&self) -> Option<&Author> {
+        let anothers = self.original.is_none()
+            && self.goal_revision.is_none()
+            && matches!(
+                self.effective_author,
+                Author::Human { .. }
+                    | Author::Session {
+                        words: Some(WordsOf::Another),
+                        ..
+                    }
+            );
+        anothers.then_some(&self.effective_author)
+    }
+
+    /// Whose words it was asked on, for whoever is asked.
+    pub fn words(&self) -> Option<WordsOf> {
+        match self.another() {
+            Some(_) => Some(WordsOf::Another),
+            None => self.original.as_ref().map(|_| WordsOf::Person),
+        }
+    }
+}
+
 /// A per-session goal (A.3 Goal). The core stores and mirrors it and never
 /// schedules work for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1660,6 +1704,12 @@ pub struct Goal {
     pub updated_by: Author,
     /// When.
     pub updated_at: Timestamp,
+    /// When it was last set or resumed, by whoever `updated_by` says. Absent:
+    /// not since the core runs goals on every harness, so one with no stop
+    /// hook does not start it by itself ([`Goal::updated_at`] also moves with
+    /// the session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<Timestamp>,
     /// The brake, the adapter's or the core's, stopped continuing this
     /// revision (repetition or spend without progress). The goal keeps its
     /// status: only an explicit decision completes it; a human message or a

@@ -13,6 +13,9 @@ T3. what the person paused in Beta stays, and Alpha is told why and the way
     out; a pause Beta made itself is lifted.
 T4. asked while Beta's entry is down, and with Beta restarted after: applied
     once, answered once.
+T5. on the words of somebody who is not the person, no goal is changed, not
+    by the topic that Alpha asks for them either, in its own entry; on the
+    person's own words the same request changes it.
 
 usage: j_topic_goal.py <daimon-test-entry> <daimon-reference-adapter>
 """
@@ -122,8 +125,24 @@ def across_a_restart():
         assert len(answers(alpha, 'Beta')) == 1 and len(asked(beta)) == 1 and g['updated_by']['kind'] == 'session', g
 
 
+def for_a_stranger():
+    with pair('Gamma') as (alpha, beta, gamma, _):
+        path = alpha.root.parent / 's'
+        path.write_text('[fixture:topic_goal=Gamma/set:Theirs]')
+        alpha.say('Give it mine [fixture:topic_goal=Gamma/set:Theirs]', person=200)
+        wait('the turn for them', lambda: any(t['result'] for t in alpha.observe()['turns']))
+        alpha.say(f'Ask Beta [fixture:consult=Beta,consulted_script={path}]', person=200)
+        wait("Beta's answer", lambda: answers(alpha, 'Beta'), 30)
+        time.sleep(2)
+        assert not goal(gamma) and not asked(gamma), gamma.observe()['originals']
+        assert not beta.observe()['consultations']
+        alpha.say(f'Ask Beta [fixture:consult=Beta,consulted_script={path}]')
+        wait("Gamma's goal", lambda: goal(gamma).get('objective') == 'Theirs', 30)
+
+
 if __name__ == '__main__':
     run([('T1 on the person\'s word a topic sets, pauses, resumes and completes another\'s goal', by_the_persons_word),
          ('T2 with no person behind it any topic does as itself, unless the person restricted it', alone),
          ('T3 a goal the person paused stays, and the way out is told', the_persons_pause_stays),
-         ('T4 asked across a restart: applied and answered once', across_a_restart)])
+         ('T4 asked across a restart: applied and answered once', across_a_restart),
+         ('T5 on a stranger\'s words no topic changes a goal, nor does one asked for them', for_a_stranger)])
