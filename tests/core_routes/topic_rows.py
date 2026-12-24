@@ -763,6 +763,43 @@ def as_the_old_worker(route, options, evidence, plugins=False):
         assert pictures == 1, f'{pictures} pictures'
 
 
+def chosen_only(route, evidence):
+    """What stands for the old Antigravity worker's provider gate, which let a
+    turn reach the model only with the tools and the model selected: with
+    another model nothing is given to the harness and the person is told why;
+    the message waits and is given once with the right one."""
+    good = ['--option', 'model=gemini-4-carbon', '--option', 'effort=high']
+    servers = [{'name': 'drive', **SERVER, 'tools': ['digest']}, {'name': 'elsewhere', **SERVER, 'harnesses': ['claude']}]
+    with topic(route, lambda root: {'args': [*entry_adapter(BIN, route)['args'], *good], 'mcp_servers': listed(root, servers)},
+               core={'retry_backoff_ms': 300}) as x:
+        ask = 'Use them [fixture:asks=drive/digest+drive/other+elsewhere/digest+unlisted/digest]'
+        x.say(ask)
+        wait('the first answer', lambda: settled(x, 'Use them'))
+        evidence(x.root / 'entry' / 'adapter')
+        path = x.root / 'entry.json'
+        right = path.read_text()
+        path.write_text(right.replace('model=gemini-4-carbon', 'model=gemini-0-nobody'))
+        x.restart()
+        x.say('With another model')
+        [told] = wait('the person is told', lambda: x.texts('gemini-0-nobody'))
+        time.sleep(3)
+        assert given(x, 'With another model') == 0 and not settled(x, 'With another model'), (told, history(x))
+        path.write_text(right)
+        x.restart()
+        wait('its answer with the right one', lambda: settled(x, 'With another model'), 60)
+        assert given(x, 'With another model') == 1, history(x)
+
+
+def agy_asked(state):
+    [record] = [json.loads(p.read_text()) for p in state.glob('native-*.json')]
+    yes, no = ['allow_once'] * 2, ['reject_once'] * 2
+    asked = {k: v for k, v in record['asked'].items() if '/' in k}
+    assert asked == {'drive/digest': yes, 'drive/other': no, 'elsewhere/digest': no, 'unlisted/digest': no}, asked
+    assert record['asked']['malformed'] == 'reject_once', record['asked']
+    config = record['prompts'][-1]['config']
+    assert (config['model'], config['thought_level']) == ('gemini-4-carbon', 'high'), config
+
+
 def by_tool(x):
     """The agent listed the skills and read one, with the server it was given."""
     return any('For boats' in text for text in x.texts('Row gently.'))
@@ -782,6 +819,7 @@ def agy_sdk_given(state, record, x):
     config = json.loads((state / 'localharness-config.json').read_text())
     skills = [p for d in config.get('skillsPaths', []) for p in pathlib.Path(d).glob('*/SKILL.md') if p.parent.name == 'boats']
     models = json.dumps(config)
+    assert [s.get('enabledTools') for s in config['mcpServers'] if s['name'] == 'drive'] == [['digest']], config['mcpServers']
     return ([s['name'] for s in config['mcpServers']], skills,
             'gemini-4-carbon' if 'gemini-4-carbon' in models else None, 'high' if '"high"' in models.lower() else None,
             sum(part == ['media'] for parts in record['parts'] for part in parts))
@@ -936,6 +974,8 @@ if __name__ == '__main__':
          ('W Claude: its process has what the old engine gave it, in one worker', as_the_old_claude),
          ('W Antigravity: its agent has what the old engine gave it, in one worker',
           lambda: as_the_old_worker('acp-antigravity', ['model=gemini-4-carbon', 'effort=high'], agy_given)),
+         ('W Antigravity: a turn has the tools of its list and the model chosen, and with another model nothing is given to it',
+          lambda: chosen_only('acp-antigravity', agy_asked)),
          ('W Antigravity SDK: its harness has what the old engine gave it, in one worker',
           lambda: as_the_old_worker('agy-sdk', ['model=gemini-4-carbon', 'effort=high'], agy_sdk_given, plugins=True)),
          ('W Muse: its agent has what the old engine gave it, in one worker', lambda: as_the_old_worker('acp-muse', [], muse_given)),
