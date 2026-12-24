@@ -714,6 +714,13 @@ pub(super) async fn run_journaled_update(app: &App, update: Update) {
             if let Err(error) = app.shared.store.mark_update_journaled(update.update_id) {
                 tracing::error!("Could not record a journaled Telegram update: {error:#}");
             }
+            // The press is kept: Telegram stops showing it as under way. What
+            // came of it is the owning engine's to say, as a message.
+            if let Some(pressed) = &update.callback_query
+                && let Err(error) = app.shared.telegram.answer_callback_query(&pressed.id).await
+            {
+                tracing::warn!("Could not acknowledge a journaled button: {error:#}");
+            }
             return;
         }
         Err(error) => {

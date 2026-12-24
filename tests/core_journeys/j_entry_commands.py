@@ -23,7 +23,7 @@ C8. A command this entry does not offer is still answered.
 C9. /pending lists what waits for the person, from the core's records: a
     blocked commission until it is closed, also across a restart, a Stop, and
     apart what is not confirmed (a message with no outcome, an answer whose
-    send was lost). It says what it leaves out, changes nothing and answers
+    send was lost; an earlier list is not one). It says what it leaves out, changes nothing and answers
     the paired human alone.
 C10. /clear does what /new does.
 C11. /icon changes the topic's icon to one of Telegram's own for topics, once,
@@ -31,6 +31,15 @@ C11. /icon changes the topic's icon to one of Telegram's own for topics, once,
 C12. a name or an icon the paired human changes in Telegram's own interface is
     in /status and is told the other entries, with no answer; what the bot
     changed itself, or another person, is not taken, and says nothing.
+C13. /pending by its buttons: one is opened whole, then said to be done or
+    cancelled, once and with no turn; pressed again it changes nothing and says
+    how it ended. A press while the entry is down counts, once, when it is
+    back; another person's does not. The daimon is told with its next turn.
+C14. one is answered, as the next text after its button or as a reply to what
+    shows it, once; a reply to one settled is a message as any other, and says
+    so. The history tells how each ended, and opens it.
+C15. a button of the old engine's list, still in the chat, opens the new list
+    or says that it is of the old one.
 
 usage: j_entry_commands.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -359,6 +368,13 @@ def pending():
                 wait('acknowledged', lambda: all(d['state']['state'] not in ('pending', 'sending')
                                                  for d in x.observe()['deliveries']))
                 x.restart()
+        # A list whose send was lost, across a restart, is not in the next one.
+        x.bot.drop_when = lambda body: body.get('text', '').startswith('Waiting for you in')
+        command(x, '/pending')
+        wait('it is uncertain', lambda: sum('uncertain' in json.dumps(d['state']) for d in x.observe()['deliveries']) == 2)
+        x.restart()
+        text = told()
+        assert text.split('\nNot confirmed: ')[1].startswith('2\n') and '«Waiting for you' not in text, text
         assert len(x.observe()['turns']) == turns, 'a model read it'
         x.say(f'On commission {work["id"]}, which is still open [fixture:report=done:has it]')
         wait('closed', lambda: x.observe()['consultations'][0]['state']['state'] != 'open')
@@ -369,6 +385,175 @@ def pending():
         asked = command_of(x, 999, '/pending')
         [text] = wait('refused', lambda: replies(x, asked))
         assert text.startswith('Only the paired human can ask what waits'), text
+
+
+def press(x, message, data, who=100):
+    """The person presses a button of that message, as the Gateway journals it."""
+    x.n += 1
+    update = {'update_id': x.n, 'callback_query': {'id': str(x.n), 'from': {'id': who, 'is_bot': False}, 'data': data, 'message': {
+        'message_id': message['message_id'], 'chat': {'id': CHAT}, 'message_thread_id': x.thread,
+        'from': {'id': 7, 'is_bot': True}, 'text': message['text']}}}
+    x.flag('admit', x.key, 'old', 'telegram', 'control', f'tg:{x.n}', json.dumps(update))
+
+
+def shown(x, start, after=None):
+    """The newest message that begins so, sent after that one."""
+    def newest():
+        with x.bot.lock:
+            got = [m for m in x.bot.sent if m.get('text', '').startswith(start)
+                   and m['message_id'] > (after['message_id'] if after else 0)]
+        return got[-1] if got else None
+    return wait(f'a message that begins {start!r}', newest)
+
+
+def quoting(x, text):
+    """What the person's message is told to the daimon to answer."""
+    with contextlib.closing(sqlite3.connect(x.root / 'entry' / 'core.sqlite', timeout=20)) as db:
+        docs = [json.loads(b) for b, in db.execute("SELECT body FROM docs WHERE kind = 'original'")]
+    [kind] = [d['kind'] for d in docs if d['text'] == text]
+    return kind.get('quoted', '')
+
+
+def keys(message):
+    """What its buttons say and carry."""
+    rows = (message.get('reply_markup') or {}).get('inline_keyboard', [])
+    return {b['text']: b['callback_data'] for row in rows for b in row}
+
+
+def last(x):
+    with x.bot.lock:
+        return x.bot.sent[-1]
+
+
+class Waiting:
+    """What the daimon opened for the person, and the buttons that show it."""
+
+    def __init__(self, x, *names):
+        self.x, self.first = x, {}
+        for what in names:
+            x.say(f'For them [fixture:person={what}/the site cannot go up]')
+            self.first[what] = shown(x, 'Blocked: commission ', next(reversed(self.first.values()), None))
+            wait('the turn ended', lambda: all(t['state'] == 'finished' for t in x.observe()['turns']))
+        self.ident = {what: re.search(r'commission (\S+),', m['text'])[1] for what, m in self.first.items()}
+
+    def state(self, what):
+        [c] = [c for c in self.x.observe()['consultations'] if c['id'] == self.ident[what]]
+        return c['state']['state'], c['commission']['state']
+
+    def lists(self):
+        before = last(self.x)
+        command(self.x, '/pending')
+        return shown(self.x, 'Waiting for you in Files: ', before)
+
+    def opens(self, menu, what):
+        before = last(self.x)
+        [data] = [d for t, d in keys(menu).items() if t.endswith(what)]
+        press(self.x, menu, data)
+        return shown(self.x, 'Te espera · It waits for you: ', before)
+
+    def acknowledged(self):
+        wait('acknowledged', lambda: all(d['state']['state'] not in ('pending', 'sending') for d in self.x.observe()['deliveries']))
+
+
+def by_buttons():
+    with Rig() as x:
+        w = Waiting(x, 'Pay the domain', 'Choose a name')
+        # The first word of each already has what can be done with it.
+        assert list(keys(w.first['Pay the domain']))[:3] == ['Responder · Answer', 'Hecho · Done', 'Cancelar · Cancel'], w.first
+        turns = len(x.observe()['turns'])
+        menu = w.lists()
+        assert menu['text'].startswith('Waiting for you in Files: 2\n'), menu
+        assert [t.split(' · ', 1)[1] for t in keys(menu)] == ['Choose a name', 'Pay the domain', 'History (0)'], keys(menu)
+        # Done, twice.
+        card = w.opens(menu, 'Pay the domain')
+        assert f'{number(w.ident["Pay the domain"])}. Pay the domain' in card['text'] and 'the site cannot go up' in card['text'], card
+        press(x, card, keys(card)['Hecho · Done'])
+        took = shown(x, 'Taken off your list: ', card)
+        assert 'Pay the domain' in took['text'] and w.state('Pay the domain') == ('returned', 'done'), took
+        press(x, card, keys(card)['Hecho · Done'])
+        again = shown(x, 'Nothing was changed: ', took)
+        assert 'you said it was done' in again['text'] and 'lo diste por hecho' in again['text'], again
+        press(x, card, keys(card)['Cancelar · Cancel'])
+        shown(x, 'Nothing was changed: ', again)
+        assert w.state('Pay the domain') == ('returned', 'done')
+        # Somebody else's press; and one made while the entry is down.
+        card = w.opens(menu, 'Choose a name')
+        press(x, card, keys(card)['Cancelar · Cancel'], who=999)
+        refused = shown(x, 'Only the paired human can', card)
+        assert w.state('Choose a name') == ('open', 'blocked'), refused
+        w.acknowledged()
+        x.entry.kill()
+        x.entry.wait(10)
+        press(x, card, keys(card)['Cancelar · Cancel'])
+        x.start()
+        gone = shown(x, 'Cancelled: ', refused)
+        assert 'Choose a name' in gone['text'] and w.state('Choose a name') == ('returned', 'declined'), gone
+        w.acknowledged()
+        x.restart()
+        assert len(x.texts('Cancelled: ')) == 1
+        assert len(x.observe()['turns']) == turns, 'a model ran for a button'
+        x.say('Go on q0')
+        [(_, read)] = wait('the daimon read it', lambda: received(x, 'Go on q0'))
+        assert f'as done: commission {w.ident["Pay the domain"]}' in read['text'], read
+        assert f'does not want done: commission {w.ident["Choose a name"]}' in read['text'], read
+
+
+def answered():
+    with Rig() as x:
+        w = Waiting(x, 'Lend the key', 'Sign the form')
+        # An answer, as the next text (some clients do not make it a reply).
+        first = w.first['Lend the key']
+        press(x, first, keys(first)['Responder · Answer'])
+        asks = shown(x, 'Tu respuesta a · Your answer to: ')
+        assert asks['reply_markup']['force_reply'] is True, asks
+        x.say('It is under the mat q1')
+        given = shown(x, 'Your answer reached the daimon: ', asks)
+        assert 'Lend the key' in given['text'] and w.state('Lend the key') == ('returned', 'done'), given
+        wait('the daimon read it', lambda: received(x, 'It is under the mat q1'))
+        assert quoting(x, 'It is under the mat q1').startswith(f'Commission {w.ident["Lend the key"]}, which waited for me in /pending')
+        # The next one is a message as any other.
+        x.say('And how is it going q2')
+        wait('the daimon read it', lambda: received(x, 'And how is it going q2'))
+        assert quoting(x, 'And how is it going q2') == ''
+        # An answer as a reply to the first word of it; and to one settled.
+
+        def replies_to(message, text):
+            x.say(text, reply_to_message={'message_id': message['message_id'], 'from': {'id': 7, 'is_bot': True}, 'text': message['text']})
+        w.acknowledged()
+        replies_to(w.first['Sign the form'], 'Signed q3')
+        given = shown(x, 'Your answer reached the daimon: ', given)
+        assert 'Sign the form' in given['text'] and w.state('Sign the form') == ('returned', 'done'), given
+        replies_to(first, 'It was the blue one q4')
+        told = shown(x, f'{number(w.ident["Lend the key"])}. Lend the key did not wait for you any more', given)
+        assert 'you answered it' in told['text'], told
+        for text in ('Signed q3', 'It was the blue one q4'):
+            wait('the daimon read it once', lambda: len(received(x, text)) == 1)
+        # The history, and one of it whole.
+        menu = w.lists()
+        assert menu['text'].startswith('Waiting for you in Files: 0\n') and list(keys(menu)) == ['Historial · History (2)'], menu
+        press(x, menu, keys(menu)['Historial · History (2)'])
+        past = shown(x, 'Historial · History: 2', menu)
+        assert sum('lo respondiste · you answered it' in line for line in past['text'].splitlines()) == 2, past['text']
+        [data] = [d for t, d in keys(past).items() if t.endswith('Lend the key')]
+        press(x, past, data)
+        one = shown(x, 'Ya no te espera · It does not wait any more: ', past)
+        assert 'the site cannot go up' in one['text'] and 'lo respondiste' in one['text'] and not keys(one), one
+        press(x, past, keys(past)['Pendientes · Pending (0)'])
+        shown(x, 'Waiting for you in Files: 0', one)
+
+
+def old_buttons():
+    with Rig() as x:
+        old = {'message_id': 5, 'text': 'Pendientes'}
+        press(x, old, 'qpending')
+        menu = shown(x, 'Waiting for you in Files: 0')
+        press(x, old, 'qhistory:0')
+        past = shown(x, 'Historial · History: 0', menu)
+        press(x, old, 'hp:0123:done')
+        told = shown(x, 'That button is of the old list. Nothing was changed', past)
+        press(x, old, 'q:0123:0:1')
+        shown(x, 'That button is of the old list. Nothing was changed', told)
+        assert not x.observe()['turns'], 'a model ran for a button'
 
 
 def status(x):
@@ -452,4 +637,7 @@ if __name__ == '__main__':
          ('C9 /pending lists what waits for the person and what is not confirmed', pending),
          ('C10 /clear does what /new does: a new native session, at rest only', cleared),
          ('C11 /icon changes the topic icon once, to one Telegram has', icon),
-         ('C12 a name or an icon changed in Telegram itself is known here, and the bot own change is not', in_telegram)])
+         ('C12 a name or an icon changed in Telegram itself is known here, and the bot own change is not', in_telegram),
+         ('C13 /pending by its buttons: one is opened, done or cancelled once, also pressed while the entry is down', by_buttons),
+         ('C14 one of /pending is answered in Telegram, and the history tells how each ended', answered),
+         ('C15 a button of the old list opens the new one or says it is old', old_buttons)])

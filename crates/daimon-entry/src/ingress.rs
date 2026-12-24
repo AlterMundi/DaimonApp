@@ -27,6 +27,7 @@ use serde_json::Value;
 use crate::commands::{self, Choose};
 use crate::door::SessionRequest;
 use crate::media::{self, Brought, Media};
+use crate::pending::Ask;
 use crate::settings::Settings;
 use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, pending, status};
 
@@ -92,12 +93,13 @@ pub(crate) enum Item {
     /// `/status`: the conversation's state, answered once at `reply`, where it
     /// was asked. It changes nothing, so it needs no sender.
     Status { reply: ReturnAddress },
-    /// The paired human's `/pending`: what waits for them here (pending.rs),
-    /// answered once at `reply`. It changes nothing.
-    Pending { reply: ReturnAddress },
-    /// The paired human's `/pending done N`: that one is taken off their list,
-    /// with no turn of the model, and the answer goes to `reply`.
-    PendingDone { item: String, reply: ReturnAddress },
+    /// The paired human's `/pending`, typed or by its buttons (pending.rs),
+    /// answered once at `reply`.
+    Pending { ask: Ask, reply: ReturnAddress },
+    /// The paired human's message that replies to what this bot shows as
+    /// that message: where it is one that waits for them, its answer; else an
+    /// original as any other.
+    Reply(Box<Incoming>, String),
     /// A notice to this address, once; nothing else changes.
     Tell(ReturnAddress, String),
     /// The person's interruption of the turn that ran when they asked (at
@@ -435,9 +437,29 @@ fn apply(
         }
         Item::Media(..) => return false,
         Item::Request(request) => receive_request(handle, config, &request).map(|r| r.map(|_| ())),
-        Item::Original(incoming) => call(handle, move |core, now| {
-            core.receive(now, *incoming).map(|_| ())
-        }),
+        Item::Original(incoming) => {
+            // A plain text of the person in the Topic may be the answer they
+            // were asked for with a button of `/pending`.
+            let quotes = |i: &Incoming| {
+                (i.envelope.as_ref()).is_some_and(|e| e.quoted.is_some() || e.forwarded.is_some())
+            };
+            let person = human(config);
+            let plain = e.entry == EntryPoint::Telegram
+                && incoming.author == person
+                && incoming.kind == InputKind::Text
+                && !quotes(&incoming);
+            call(handle, move |core, now| {
+                let asked = plain.then(|| pending::asked_for(core, now, &conv, &person));
+                match asked.flatten() {
+                    Some(item) => core
+                        .apply_once(now, &key, |core, now| {
+                            pending::reply(core, now, &conv, &item, *incoming)
+                        })
+                        .map(|_| ()),
+                    None => core.receive(now, *incoming).map(|_| ()),
+                }
+            })
+        }
         Item::Tell(address, text) => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| core.notify(now, address, text))
                 .map(|_| ())
@@ -539,20 +561,48 @@ fn apply(
                 .map(|_| ())
             })
         }
-        Item::Pending { reply } => {
+        Item::Pending { ask, reply } => {
             let (config, known) = (config.clone(), known.clone());
+            let incoming = |text: &str| {
+                let (by, at) = (human(&config), reply.surface);
+                let mut incoming = incoming(&config, by, at, text, reply.clone(), key.clone());
+                incoming.envelope = Some(daimon_core::model::SurfaceEnvelope::author(
+                    AuthorEvidence::Carried,
+                ));
+                incoming
+            };
+            let answer = match &ask {
+                Ask::Answer(_, text) => Some(incoming(text)),
+                _ => None,
+            };
             call(handle, move |core, now| {
                 core.apply_once(now, &key, |core, now| {
-                    let text = pending::text(core, &config, &known.settings.get(), &reply);
-                    core.notify(now, reply, text)
+                    if let (Ask::Answer(item, _), Some(answer)) = (&ask, answer)
+                        && let Some(told) = pending::answer(core, now, &conv, item, answer)?
+                    {
+                        // In the app what the daimon says to it is its answer.
+                        return if reply.surface == Surface::Telegram {
+                            core.notify(now, reply, told)
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    let chosen = known.settings.get();
+                    let told = pending::told(core, now, &config, &chosen, &ask, &reply)?;
+                    core.notify(now, reply, told)
                 })
                 .map(|_| ())
             })
         }
-        Item::PendingDone { item, reply } => call(handle, move |core, now| {
+        Item::Reply(incoming, to) => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| {
-                let text = pending::done(core, now, &conv, &item)?;
-                core.notify(now, reply, text)
+                // The message that asked may not have its id recorded yet.
+                let item = pending::shown_as(core, &to)
+                    .or_else(|| pending::asked_for(core, now, &conv, &incoming.author));
+                match item {
+                    Some(item) => pending::reply(core, now, &conv, &item, *incoming),
+                    None => core.receive(now, *incoming).map(|_| ()),
+                }
             })
             .map(|_| ())
         }),
@@ -976,7 +1026,10 @@ fn command(
         ("/status", "") => Item::Status { reply },
         ("/pending", args) => {
             match paired(config, author, &reply, "ask what waits for them here") {
-                Ok(_) => pending_command(args, reply),
+                Ok(_) => match pending::ask(args) {
+                    Ok(ask) => Item::Pending { ask, reply },
+                    Err(how) => Item::Tell(reply, how),
+                },
                 Err(refused) => *refused,
             }
         }
@@ -1023,23 +1076,6 @@ fn paired(
         let text = format!("Only the paired human can {what}. Nothing was changed.");
         Box::new(Item::Tell(reply.clone(), text))
     })
-}
-
-/// `/pending`, or `/pending done N`.
-fn pending_command(args: &str, reply: ReturnAddress) -> Item {
-    let words: Vec<&str> = args.split_whitespace().collect();
-    match words[..] {
-        [] => Item::Pending { reply },
-        [done, item] if done.eq_ignore_ascii_case("done") => Item::PendingDone {
-            item: item.trim_start_matches('#').to_owned(),
-            reply,
-        },
-        _ => Item::Tell(
-            reply,
-            "Nothing was changed. /pending lists what waits for you; /pending done NUMBER takes that one off."
-                .into(),
-        ),
-    }
 }
 
 /// `/model` or `/effort`: without arguments what it is now, for anyone;
@@ -1674,8 +1710,40 @@ fn album(u: &Value) -> bool {
     m["media_group_id"].is_string() && m["from"]["is_bot"] != true && media::brought(m).is_some()
 }
 
+/// A button pressed in this conversation's own topic. Those of `/pending`
+/// carry the command they stand for, from whoever pressed them; of the old
+/// engine's, the ones of its list open the one there is now.
+fn pressed(config: &Config, q: &Value) -> Item {
+    let m = &q["message"];
+    let at = (m["chat"]["id"].as_i64(), m["message_thread_id"].as_i64());
+    let home = config.conversation.telegram();
+    if home.is_none_or(|(c, t)| at != (Some(c), Some(t))) {
+        return Item::Refused("a button of another chat or thread".into());
+    }
+    let by = q["from"]["id"].as_i64().map(|id| Author::Human {
+        id: HumanId::new(id.to_string()),
+    });
+    let reply = self::home(config, m["message_id"].as_i64());
+    let data = q["data"].as_str().unwrap_or_default();
+    let args = match (data.strip_prefix(pending::COMMAND), data.split(':').next()) {
+        (Some(args), _) => args,
+        (None, Some("qpending" | "qpage")) => "",
+        (None, Some("qhistory")) => "history",
+        (None, Some("hp" | "q" | "qopen")) => {
+            let text = "That button is of the old list. Nothing was changed; /pending shows what waits for you now.\nEse botón es de la lista vieja. No se cambió nada; /pending muestra lo que te espera ahora.";
+            return Item::Tell(reply, text.into());
+        }
+        _ => return Item::Tell(reply, unavailable_text("This button")),
+    };
+    command(config, pending::COMMAND, args, by, reply)
+        .unwrap_or_else(|| Item::Refused("a button with no command".into()))
+}
+
 /// A Telegram update journaled by the old engine for this conversation.
 fn telegram(config: &Config, u: &Value, control: bool) -> Item {
+    if u["callback_query"].is_object() {
+        return pressed(config, &u["callback_query"]);
+    }
     let m = message_of(u);
     let home = config.conversation.telegram();
     let at = (m["chat"]["id"].as_i64(), m["message_thread_id"].as_i64());
@@ -1732,6 +1800,7 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     if brought.is_none() && text.trim().is_empty() {
         return Item::Refused("a Telegram update with no content".into());
     }
+    let paired = author == human(config);
     let mut quoted = quoted(u);
     let kind = match quoted.take_if(|_| brought.is_none()) {
         Some(quoted) => InputKind::QuotedReply { quoted },
@@ -1759,8 +1828,25 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         // What anyone sends in this conversation's own chat and thread is
         // read (Nicolás, 2026-12-19); the old engine read only its human's.
         Some(brought) => Item::Media(Box::new(incoming), brought),
-        None => Item::Original(Box::new(incoming)),
+        None => match answers(m).filter(|_| paired && !forwarded) {
+            Some(to) => Item::Reply(Box::new(incoming), to),
+            None => Item::Original(Box::new(incoming)),
+        },
     }
+}
+
+/// The message of a bot this one replies to, where it reads as one of those
+/// that show what waits for the person: the core says whether it is.
+fn answers(m: &Value) -> Option<String> {
+    let to = &m["reply_to_message"];
+    let shows = to["from"]["is_bot"] == true
+        && to["text"]
+            .as_str()
+            .and_then(pending::view)?
+            .item()
+            .is_some();
+    let id = to["message_id"].as_i64()?;
+    shows.then(|| id.to_string())
 }
 
 /// What the message replies to: as the Gateway kept it where its own fields do

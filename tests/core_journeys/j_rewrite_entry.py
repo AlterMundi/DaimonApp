@@ -51,6 +51,9 @@ F. /pending in DaimonApp and in Telegram: the commission that waits for the
    message written in Telegram is named and not repeated; no model reads it.
    What the daimon opens for the person is in the same list; they take one off
    alone from either place, with no turn, and its next turn is told, once.
+   In Telegram by its buttons, which the Gateway journals, acknowledges and
+   never applies itself, also while the entry is down; in the app the same is
+   typed: one whole, cancelled, answered, and the history of how each ended.
 W. (DaimonApp, the real dashboard) The person writes to the Topic with eight
    pictures in order, each with the point they marked, and a file: the new
    core gets all of it once and answers in the app, not on Telegram. Without
@@ -1666,6 +1669,91 @@ def app_pending(x):
               'read_by_the_model': x.harness_read('/pending done')}
     assert counts == {'turns_of_its_own': 0, 'item': ('returned', 'done'), 'told': 1, 'names_both': 1, 'read_by_the_model': 0}, counts
     report('F4 in Telegram too, and the daimon learns it once with its next turn', counts)
+    pending_buttons(x, opened, state)
+    pending_in_the_app(x, app, opened, state)
+
+
+def pending_buttons(x, opened, state):
+    """F5. A button of the entry's message, pressed in Telegram: the update is
+    the Gateway's, the work is the entry's."""
+    x.j.telegram_methods = []
+
+    def acknowledged():
+        return x.j.telegram_methods.count('answerCallbackQuery')
+
+    def press(message, text, user=100):
+        [data] = [b['callback_data'] for row in message['reply_markup']['inline_keyboard'] for b in row if text in b['text']]
+        seen = acknowledged()
+        x.j.admit(callback=({'message_id': message['message_id'], 'chat': {'id': x.chat, 'type': 'private'},
+                             'from': {'id': 123, 'is_bot': True, 'first_name': 'Fixture'}, 'text': message['text']}, data),
+                  topic=8, user=user)
+        wait('the Gateway acknowledges the press', lambda: acknowledged() == seen + 1, 60)
+
+    def newest(start, count=1):
+        return wait(start, lambda: (lambda got: got[-1] if len(got) >= count else None)(
+            [m for m in x.posts(start) if m['text'].startswith(start)]), 60)
+    seal, book = opened('Lend the seal'), opened('Buy the book')
+    turns = len(x.observe()['turns'])
+    lists = len(x.posts('Waiting for you in Rewrite'))
+    x.say('/pending')
+    menu = newest('Waiting for you in Rewrite', lists + 1)
+    press(menu, 'Lend the seal')
+    card = newest('Te espera · It waits for you: ')
+    # The entry is down when it is pressed: kept, and done once.
+    x.kill()
+    press(card, 'Hecho · Done')
+    waited = state_kept(x, seal)
+    x.start()
+    newest(f'Taken off your list: {number(seal)}. Lend the seal')
+    press(card, 'Hecho · Done')
+    newest(f'Nothing was changed: no {number(seal)} waits for you here any more')
+    press(menu, 'Buy the book')
+    card = newest('Te espera · It waits for you: ', 2)
+    press(card, 'Responder · Answer')
+    newest('Tu respuesta a · Your answer to: ')
+    quiet = len(x.observe()['turns']) - turns
+    x.say('F bought at the fair')
+    newest(f'Your answer reached the daimon: {number(book)}. Buy the book')
+    wait('the daimon read it', lambda: x.harness_read('F bought at the fair'), 60)
+    counts = {'waited_while_down': waited, 'done': state(seal), 'answered': state(book), 'turns_of_the_buttons': quiet,
+              'done_once': len(x.posts(f'Taken off your list: {number(seal)}.')),
+              'read_with_what_it_answers': sum(f'Commission {book}, which waited for me in /pending' in o['kind'].get('quoted', '') for o in x.kept()),
+              'old_engine_read_it': x.old_read('F bought at the fair', 'native-topic-8')}
+    assert counts == {'waited_while_down': 'open', 'done': ('returned', 'done'), 'answered': ('returned', 'done'), 'turns_of_the_buttons': 0,
+                      'done_once': 1, 'read_with_what_it_answers': 1, 'old_engine_read_it': 0}, counts
+    report('F5 the buttons of /pending in Telegram: each press counts once, also while the entry is down', counts)
+
+
+def state_kept(x, item):
+    """How that one stands in the store of an entry that is down."""
+    with contextlib.closing(sqlite3.connect(x.root / 'entry' / 'core.sqlite', timeout=10)) as db:
+        [body] = [json.loads(b) for b, in db.execute("SELECT body FROM docs WHERE kind = 'consultation'") if json.loads(b)['id'] == item]
+    return body['state']['state']
+
+
+def pending_in_the_app(x, app, opened, state):
+    """F6. The same from DaimonApp, typed, and answered there."""
+    form, gift = opened('Sign the form'), opened('Choose the gift')
+    turns, posted = len(x.observe()['turns']), len(x.bot.sent)
+
+    def typed(text, start):
+        known = len(app.answers())
+        app.send(text, app.topic(x.rewrite))
+        return wait(f'{text} is answered in the app', lambda: [t for t in app.answers()[known:] if start in t], 60)[0]
+    whole = typed(f'/pending {number(form)}', 'Te espera · It waits for you: ')
+    typed(f'/pending cancel {number(form)}', f'Cancelled: {number(form)}. Sign the form')
+    again = typed(f'/pending cancel {number(form)}', 'Nothing was changed: ')
+    quiet, seen = len(x.observe()['turns']) - turns, len(x.bot.sent) - posted
+    app.send(f'/pending answer {number(gift)} F a kite,\nred', app.topic(x.rewrite))
+    wait('the daimon read it', lambda: x.harness_read('F a kite,\nred'), 60)
+    wait('and answered in the app', lambda: [t for t in app.answers() if 'F a kite' in t], 60)
+    past = typed('/pending history', 'Historial · History: ')
+    counts = {'whole': 'the site cannot go up' in whole and f'/pending cancel {number(form)}' in whole, 'cancelled': state(form),
+              'said_so': 'you cancelled it' in again, 'answered': state(gift), 'turns': quiet, 'posted_on_telegram': seen,
+              'history': f'{number(form)}. Sign the form: lo cancelaste' in past and f'{number(gift)}. Choose the gift: lo respondiste' in past}
+    assert counts == {'whole': True, 'cancelled': ('returned', 'declined'), 'said_so': True, 'answered': ('returned', 'done'), 'turns': 0,
+                      'posted_on_telegram': 0, 'history': True}, (counts, past)
+    report('F6 in the app one is seen whole, cancelled or answered, and the history tells how each ended', counts)
 
 
 def app_choices(x):

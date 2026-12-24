@@ -2911,6 +2911,63 @@ impl Core {
         out
     }
 
+    /// How the notice begins that this delivery is, or is a later part of:
+    /// the parts of one are made together, in order.
+    #[must_use]
+    pub fn notice_begins<'a>(&'a self, d: &'a Delivery) -> &'a str {
+        let same = |x: &&Delivery| {
+            x.part == 0
+                && x.id < d.id
+                && (x.created_at, x.parts) == (d.created_at, d.parts)
+                && x.destination == d.destination
+        };
+        let first = (d.part > 0)
+            .then(|| self.notices(d.destination.surface).filter(same))
+            .and_then(|all| all.max_by(|a, b| a.id.cmp(&b.id)));
+        &first.unwrap_or(d).text
+    }
+
+    /// The notice of the core's own (no turn wrote it) that a surface shows as
+    /// this message.
+    #[must_use]
+    pub fn notice_shown(&self, surface: Surface, shown: &str) -> Option<&Delivery> {
+        self.notices(surface).find(|d| {
+            matches!(&d.state, DeliveryState::Published { message, .. }
+                if message.as_deref() == Some(shown))
+        })
+    }
+
+    /// The newest notice of the core's own that `asks`, made since then for
+    /// this conversation on a surface, if this person wrote nothing there
+    /// after it.
+    #[must_use]
+    pub fn notice_unanswered(
+        &self,
+        conv: &ConversationId,
+        (surface, person): (Surface, &Author),
+        since: Timestamp,
+        asks: impl Fn(&str) -> bool,
+    ) -> Option<&Delivery> {
+        let asked = self
+            .notices(surface)
+            .filter(|d| d.destination.conversation == conv.0 && d.created_at >= since)
+            .filter(|d| asks(&d.text))
+            .max_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)))?;
+        let wrote = |o: &crate::model::Original| {
+            &o.conversation == conv
+                && o.surface == surface
+                && &o.author == person
+                && o.receipts.reception > asked.created_at
+        };
+        (!self.state.originals.values().any(wrote)).then_some(asked)
+    }
+
+    fn notices(&self, surface: Surface) -> impl Iterator<Item = &Delivery> {
+        self.state.deliveries.values().filter(move |d| {
+            d.destination.surface == surface && d.kind == DeliveryKind::Notice && d.turn.is_none()
+        })
+    }
+
     /// Records that a delivery is being handed to the surface. Must be
     /// committed before the surface call. Refused for a late text that must
     /// wait: a Stop may have come after the surface read it.
