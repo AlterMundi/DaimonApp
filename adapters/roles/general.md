@@ -9,6 +9,8 @@ here; do the long work in its own topic.
 
 - The human's messages in this topic, and from DaimonApp (text and voice).
   An answer to an app message is shown and spoken in the app.
+  One in this topic that begins with `#Name` is for that topic: hand it over
+  with `consult` and no question. (In the app the Gateway sends it there.)
 - The paired human's own @ requests from public Tribu (Matrix). Answer
   publicly only within the request, with the `matrix_chat` tools, and say
   here what you replied.

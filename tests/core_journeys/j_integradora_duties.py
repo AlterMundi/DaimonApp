@@ -18,6 +18,13 @@ E. end to end from each default entrance: what the person writes in the app
    all reach the general, which gives the work to another topic; each result
    comes back once, in the app or in the general's topic, and the old engine
    opens no turn for any of them.
+S. what the person writes in the app as `#Beta ...` goes to Beta itself, once,
+   with no turn of the general; in the general's topic the general hands it
+   over word for word. Each result comes back where they wrote.
+V. what is said in a voice dialogue of the app reaches the general as context,
+   both sides attributed and never as work: it reads and incorporates it with
+   the calls the batch names, leaves the voice a guide, and nothing of it is
+   published; the next words come as the next batch.
 
 usage: j_integradora_duties.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and telecodex are taken from beside them)
@@ -29,8 +36,11 @@ import sys
 import time
 import uuid
 
+import j_direct
 from j_direct import Node, asked
-from j_integradora_bridge import Rig, report, return_phases, wait
+from j_integradora_bridge import Rig, mcp, report, return_phases, wait
+
+j_direct.CHAT = 100  # the fixture Gateway's, which has a Topic Beta (8)
 
 BEING = 'dm:being:v1:' + 'A' * 43
 SOURCE = {'being_ref': BEING, 'embodiment_id': 'embodiment:general'}
@@ -77,6 +87,17 @@ class Duties(Rig):
         path.write_text(json.dumps(item))
         path.rename(path.with_suffix('.json'))
         return ident
+
+    def page(self):
+        return self.j.read('presentation', 'list', '0', '0')['result']
+
+    def in_app(self, text):
+        return [i for i in self.page()['items'] if i['kind'] == 'integrator_answer' and text in i.get('preview', '')]
+
+    def submit(self, text, ident=None):
+        ident = ident or str(uuid.uuid4())
+        body = {'id': ident, 'binding': self.page()['binding'], 'text': text}
+        return ident, self.j.read('input', 'submit', json.dumps(body))['result']
 
     def heartbeat(self):
         return self.j.read('heartbeat', 'status')['result']
@@ -207,12 +228,8 @@ def from_the_defaults(x, beta):
         path.write_text(f'[fixture:reply={name}-RESULT]')
         return f'[fixture:consult=Beta,consulted_script={path}]'
 
-    def in_app(text):
-        page = j.read('presentation', 'list', '0', '0')['result']
-        return [i for i in page['items'] if i['kind'] == 'integrator_answer' and text in i.get('preview', '')]
-    binding = j.read('presentation', 'list', '0', '0')['result']['binding']
-    sent = j.read('input', 'submit', json.dumps({'id': str(uuid.uuid4()), 'binding': binding,
-                                                 'text': f'From the app {work("APP")}'}))['result']
+    in_app = x.in_app
+    _, sent = x.submit(f'From the app {work("APP")}')
     assert sent['phase'] == 'journaled', sent
     wait('the result in the app', lambda: in_app('APP-RESULT'), 90)
     x.records[ident] = {'schema': 'dm.tribu-human-request/v1', 'id': ident, 'revision': 'e' * 64,
@@ -235,14 +252,101 @@ def from_the_defaults(x, beta):
     report('E from the app, Tribu and the Heartbeat the general gives work and brings each result back', counts)
 
 
+def picked(x, beta):
+    turns = len(x.observe()['turns'])
+
+    def heard(text):
+        return [o for o in beta.observe()['originals'] if text in o['text']]
+
+    def results(text):
+        return {'app': sum(text in i.get('preview', '') for i in x.page()['items']),
+                'topic': len(x.posts(text)) + sum(text in m['text'] and m.get('message_thread_id') == 1 for m, _ in list(x.j.messages))}
+    text = '#Beta Look at the pump [fixture:reply=PUMP-RESULT]'
+    ident, _ = x.submit(text)
+    wait('Beta has it', lambda: heard('Look at the pump'), 60)
+    wait('its result in the app', lambda: results('PUMP-RESULT')['app'], 60)
+    x.submit(text, ident)  # the same message once more
+    time.sleep(3)
+    topic = results('conversation:Beta said')['topic']
+    direct = len(x.observe()['turns']) - turns
+    x.j.admit('#Beta And at the tank [fixture:consult=Beta,hand_over]', topic=1)
+    wait('Beta has that too', lambda: heard('And at the tank'), 60)
+    back = 'conversation:Beta said'
+    wait('its result in the topic', lambda: results(back)['topic'] > topic, 60)
+    time.sleep(3)
+    [pump], [tank] = heard('Look at the pump'), heard('And at the tank')
+    counts = {'authors': [(o['author']['kind'], o['author'].get('words')) for o in (pump, tank)],
+              'results': [results('PUMP-RESULT'), {**(r := results(back)), 'topic': r['topic'] - topic}],
+              'handed_over': 'handed over word for word' in tank['text'], 'pump_read_by_the_general': x.harness_read('Look at the pump'),
+              'its_turns_for_the_pump': direct, 'old_native_turns': x.native_starts() - x.old_starts}
+    assert counts == {'authors': [('human', None), ('session', 'person')], 'results': [{'app': 1, 'topic': 0}, {'app': 0, 'topic': 1}],
+                      'handed_over': True, 'pump_read_by_the_general': 0, 'its_turns_for_the_pump': 0, 'old_native_turns': 0}, counts
+    report('S a destination the person picks gets their message once: from the app with no turn of the general, from its topic handed over', counts)
+
+
+def voice_context(x):
+    j, dialogue, generation = x.j, str(uuid.uuid4()), str(uuid.uuid4())
+    posts, turns = len(x.bot.sent), len(x.observe()['turns'])
+
+    def context(action, **more):
+        return j.read('input', 'foreground', 'context', json.dumps({'action': action, 'dialogue': dialogue, **more}))['result']
+
+    def batches():
+        """The batches the general's harness read, as it read them."""
+        out = []
+        for path in (x.root / 'entry' / 'adapter').glob('native-*.json'):
+            for h in json.loads(path.read_text())['history']:
+                text = h.get('text') or ''
+                if dialogue in text and (at := text.find('{')) >= 0:
+                    out.append(json.JSONDecoder().raw_decode(text[at:])[0])
+        return out
+
+    def call(template, ok=True, **more):
+        _, _, (answer,) = mcp(x, x.general, [{'operation': template['operation'],
+                                              'arguments': {**template['arguments'], **more}}])
+        assert answer['result']['isError'] is not ok, answer
+        return answer['result']['content'][0]['text']
+    context('open', generation=generation, binding=x.page()['binding'])
+    j.read('input', 'foreground', 'retain', json.dumps({
+        'binding': x.page()['binding'], 'id': str(uuid.uuid4()), 'dialogue_id': dialogue, 'text': 'An idea said aloud, not work.'}))
+    context('sync', generation=generation)
+    wait('the general reads the first words', lambda: len(batches()) == 1, 60)
+    first = batches()[0]
+    said = first['evidence']['content']['events']
+    # What only the voice producer may do is refused, and so is a made-up call.
+    call({'operation': 'live_context', 'arguments': {'action': 'close', 'dialogue': dialogue, 'generation': generation}}, ok=False)
+    call(first['after_incorporation'])
+    call({'operation': 'live_context', 'arguments': {
+        'action': 'guide', **first['guidance_scope'], 'id': str(uuid.uuid4()), 'mode': 'context_only', 'text': 'It was tried in spring.'}})
+    guidance = json.dumps(context('guidance', generation=generation))
+    context('sync', generation=generation, assistant=[{'source': str(uuid.uuid4()), 'text': 'And an answer said aloud.', 'interrupted': False}])
+    wait('and the next ones', lambda: len(batches()) == 2, 60)
+    second = batches()[1]
+    call(second['after_incorporation'])
+    pin = context('pin_read', generation=generation)['pin']
+    wait('at rest', lambda: all(t['result'] for t in x.observe()['turns']), 30)
+    time.sleep(3)
+    counts = {'authors': x.originals(lambda o: dialogue in o['text'])[0]['author'], 'first': [(e['role'], e['text']) for e in said],
+              'second': [(e['role'], e['text']) for e in second['evidence']['content']['events']],
+              'kept': [e['role'] for e in pin['content']['events']], 'guide_for_the_voice': 'It was tried in spring.' in guidance,
+              'turns': len(x.observe()['turns']) - turns, 'posted': len(x.bot.sent) - posts,
+              'shown_in_app': len(x.in_app('said aloud')), 'old_native_turns': x.native_starts() - x.old_starts}
+    assert counts == {'authors': {'kind': 'module', 'name': 'return'}, 'first': [('human', 'An idea said aloud, not work.')],
+                      'second': [('assistant', 'And an answer said aloud.')], 'kept': ['human', 'assistant'],
+                      'guide_for_the_voice': True, 'turns': 2, 'posted': 0, 'shown_in_app': 0, 'old_native_turns': 0}, counts
+    report("V a voice dialogue's words reach the general as context, are incorporated and guide the voice, unpublished", counts)
+
+
 def main():
     x, beta = Duties(), None
     try:
         reports_lane(x)
         model_free(x)
         messaging_lane(x)
-        beta = Node(x.root / 'beta', x.bot, x.store, 9, 'Beta')
+        beta = Node(x.root / 'beta', x.bot, x.store, 8, 'Beta')
         from_the_defaults(x, beta)
+        picked(x, beta)
+        voice_context(x)
     except BaseException:
         print(x.tail(), file=sys.stderr)
         raise
