@@ -726,6 +726,13 @@ impl Core {
                 _ => ResumeEnd::Done,
             },
         );
+        // No stop hook asks for the goal's next step where the harness has no
+        // native goal: the core takes it, once the conversation is idle.
+        if matches!(result, TurnResult::Completed { .. })
+            && self.link(&turn.session).caps().native_goal.is_none()
+        {
+            self.arm_resume(&turn.conversation);
+        }
         if *result == TurnResult::Uncertain {
             self.left.insert(turn.session.clone());
         }

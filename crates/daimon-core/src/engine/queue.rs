@@ -625,6 +625,9 @@ impl Core {
                 }
             )),
             surface: matches!(o.author, Author::Human { .. }).then_some(o.surface),
+            client: (o.envelope.as_ref())
+                .filter(|_| matches!(o.author, Author::Human { .. }))
+                .and_then(|e| e.client.clone().map(Box::new)),
             speaker: None,
             forwarded: o.forwarded().map(str::to_owned),
             kind: o.kind.clone(),

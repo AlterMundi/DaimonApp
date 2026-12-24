@@ -18,7 +18,7 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # person=WHAT/WHY opens something for the person, report=STATE:TEXT
         # says where the commission named in the prompt stands, with the tool.
         'person', 'report',
-        'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'env_probe', 'steer_silent', 'soak', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
+        'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'env_probe', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
         'nested', 'result_only', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
         # #1680: a tool runs, silent, for the turn's whole wait; work left in
@@ -277,7 +277,8 @@ def controller(mcp_spec, d, prompt, refuses=None):
                 q += f" [fixture:slow={d['consulted_slow']}]"
             ok, text = m.tool('consult', {'to': target, 'question': q,
                                           'scope': 'arbiter' if d.get('arbiter') else 'conversation',
-                                          'visibility': 'private'})
+                                          'visibility': 'private',
+                                          **({'hold': {'file': d['hold_file']}} if d.get('hold_file') else {})})
             if ok:
                 try:
                     consulted = json.loads(text).get('consultation') or text

@@ -42,7 +42,7 @@ item is not merged; a step that keeps all of them may delete anything else.
 |---|---|---|
 | C1 | **Each daimon stays itself** | Identity, keys, signed bindings, Tribe membership, standing identity per body, its memory (DMK) untouched |
 | C2 | **Each conversation stays the same place** | Same id from the human's side (Telegram topic, web, Matrix), its full history readable, its workspace, its paired human, its checkpoint |
-| C3 | **The native thread of thought continues** | The current native session resumes; when it cannot (harness change, incompatible store), the new session starts from a continuity seed and the old one is archived read-only, never deleted |
+| C3 | **The native thread of thought continues** | The current native session resumes; when it cannot (harness change, incompatible store), the new session starts from a continuity seed and the old one is archived read-only, never deleted. An archived session never resumes by itself: only an explicit `bind` of the operator, with no turn in flight and no goal set, brings it back |
 | C4 | **No human word is lost silently or answered twice** | Every received original keeps its receipts; an `uncertain` one is told to the human, never replayed automatically, and holds nothing back: nobody has to settle it |
 | C5 | **Work in flight is carried, not dropped** | At cutover a conversation is at rest, or its running turn finishes first; queued and retained originals move with it; goals keep objective, status and authorship |
 | C6 | **Beings can still reach each other** | Who can address whom (Tribe, mailbox, A2A, session requests) is the same set, or wider only by an explicit human decision |
@@ -709,8 +709,8 @@ it. A quota exhausted after acceptance or after a tool ran is not
 and the attempt goes to reconciliation; rotation serves only the next eligible
 work. *Goal*: a per-session record `{objective, revision, status, paused_by?,
 budget?, accounting?, native_goal_ref?, updated_by}` that its session or the
-human can change at any time; the core stores and mirrors it and never
-schedules work for it. **Before every native continuation** the adapter asks
+human can change at any time; the core stores and mirrors it, and starts a
+continuation of its own only where no stop hook asks for one. **Before every native continuation** the adapter asks
 the core, and continues only if the goal revision is the current one, no
 pause is set and no human original is pending; a pending human original goes
 first. A human pause is durable: it survives restart and the expiry of any
@@ -718,8 +718,9 @@ operational lease. *Loop brake* (#1636): no conversation runs on by itself
 without end, whatever its harness. The core counts, per conversation, the
 turns nobody outside asked for since the last outside input: goal
 continuations, and rounds of consultations opened by a continuation or by the
-turn that answers a return (the only loop of a harness without a native
-goal). Progress is judged by work: the adapter says with each `outcome`
+turn that answers a return. A harness without a native goal has no hook that
+asks: there the core itself starts the goal's next continuation after each
+completed turn, by the same check and count. Progress is judged by work: the adapter says with each `outcome`
 whether a tool ran (`ran_tool`, optional; absent is unknown, never "no").
 `idle_limit` (5) continuations in a row that ran no tool pause the
 conversation, and one that ran a tool ends the streak. So do `quick_limit` (20)
@@ -936,7 +937,7 @@ or the adapter's configuration, never from the harness's ambient environment
 | Operation | Required | Meaning |
 |---|---|---|
 | `open(conversation, workspace, identity, seed?)` | yes | Create or resume the native session in that workspace; `config.outputs` (1.9) is a directory of this session alone for copies of the files its turns made; standing-identity readback (or attestation where no readback exists) is a precondition, once per session revision and not per turn; from 1.9 the configuration may carry the owner's `standing_identity` text, given to the harness while the adapter attests the name (#1605); a module (Matrix) is never a per-turn precondition, and only a body with no verified binding yet waits for its first check (F11); return `native_session` |
-| `submit(turn, originals[])` | yes | Each original names its author and, from 1.8, its `place`: equal names mean the same destination and readers; from 1.10, the `surface` where a person wrote it; from 1.15, who wrote what a person only forwarded, and when (`forwarded`), which the harness is told as quoted data; from 1.13, an optional `continuity` block given before the inputs after the harness compacted its context (*Continuity after compaction* below, #1802). Two-phase: adapter sends `prepare`, Gateway records exposure, replies `commit`; only then the prompt goes to the model |
+| `submit(turn, originals[])` | yes | Each original names its author and, from 1.8, its `place`: equal names mean the same destination and readers; from 1.10, the `surface` where a person wrote it; from 1.23, what the client they wrote with said of itself and its class of device (`client`, optional: absent, the harness is told that it is not known, and nothing is guessed); from 1.15, who wrote what a person only forwarded, and when (`forwarded`), which the harness is told as quoted data; from 1.13, an optional `continuity` block given before the inputs after the harness compacted its context (*Continuity after compaction* below, #1802). Two-phase: adapter sends `prepare`, Gateway records exposure, replies `commit`; only then the prompt goes to the model |
 | `steer(attempt, original)` | if `steer` | Deliver into the running turn under a stable attempt id; answer `declined` (proven not sent; it stays queued), `incorporated`, or nothing (exposed, unconfirmed: never re-queued automatically, reconciled like `uncertain`) |
 | `interrupt(turn)` | yes, natively or by a proven equivalent | Stop that turn at the next safe boundary; never affects other sessions. An adapter without native interrupt proves another effective way to stop **that** turn (for example ending its worker and writing `interrupted`) in its conformance profile before it serves any conversation that promises C8 |
 | `goal_sync(goal)` | if `native_goal` | Mirror the core goal (with its revision) into the native goal; enforce a pause the harness lacks by suppressing native continuation; a continuation carrying an older revision is dropped |
@@ -952,7 +953,13 @@ of a steer's answer (1.12, optional, *Words before work* above),
 `for_person(what, why)` controller call opens a commission that waits for the
 person, and an allowed continuation may carry a `note` for the end of its
 prompt (1.17); the core does not count one as told to an adapter of an older
-contract, and says it in the next turn it prepares. A
+contract, and says it in the next turn it prepares. The `topic_goal(to,
+change)` controller call (1.21) changes another conversation's goal, on the
+person's word or by their standing grant, never for somebody else: a consultation the other
+core applies and answers with no turn. A goal a person paused stays. The `held_consult(to,
+question, when[], until_ms)` controller call (1.22) is a consultation the core
+sends once every condition holds, with no model turn, or never: it expires,
+and whoever asked is told once. A
 completed `outcome` may carry `files` (1.9, *Files* above). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another

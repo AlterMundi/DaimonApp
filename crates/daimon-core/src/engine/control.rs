@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::held::Ask;
 use super::{ConformanceRecord, Core, Effect, Resume, binding_key, conformance_key};
 use crate::contract::{
     ContinuationDecision, ContinuationRefusal, ControllerOp, ControllerRefusal, ControllerReply,
@@ -176,7 +177,7 @@ impl Core {
             }
             core.at_rest(&conv)?;
             let previous = conv.session.clone();
-            let sid = core.open_session(conv, harness, seed);
+            let sid = core.open_session(conv, harness, seed, None);
             core.emit(EventKind::HarnessSelected {
                 conversation: conversation.clone(),
                 session: sid.clone(),
@@ -231,7 +232,7 @@ impl Core {
             let notice = format!(
                 "Harness switched from {from} to {harness}: this conversation continues in a new native session; the previous one is archived read-only. Reason: {reason}"
             );
-            let sid = core.open_session(conv, harness, seed);
+            let sid = core.open_session(conv, harness, seed, None);
             // What the previous harness refused before work (its quota, its
             // load) waits for that harness's reset no more: it is offered to
             // the new session now, in order (no handover hold is in place:
@@ -330,7 +331,11 @@ impl Core {
     /// What every session change needs, a renewal and a switch alike: a
     /// bound conversation wholly at rest that no handover holds. The
     /// previous session when it may change. `verb`: what was not done.
-    fn check_change(&self, conv: &Conversation, verb: &str) -> Result<SessionId, CoreError> {
+    pub(super) fn check_change(
+        &self,
+        conv: &Conversation,
+        verb: &str,
+    ) -> Result<SessionId, CoreError> {
         let (Some(from), Some(previous)) = (conv.harness.clone(), conv.session.clone()) else {
             return Err(CoreError::NoHarness(conv.id.clone()));
         };
@@ -367,7 +372,7 @@ impl Core {
     /// `Host::switch_harness`). Fails closed: a worker the core still
     /// accounts for, also one told to end whose end was not proven, refuses
     /// the change, and that worker stays accounted for until it ends.
-    fn previous_ended(&self, previous: &SessionId, verb: &str) -> Result<(), CoreError> {
+    pub(super) fn previous_ended(&self, previous: &SessionId, verb: &str) -> Result<(), CoreError> {
         if self.links.contains_key(previous) {
             return Err(CoreError::Rejected(format!(
                 "the worker of {previous} has not been seen to end: nothing was {verb}"
@@ -428,7 +433,7 @@ impl Core {
     /// Offers now, in order, what was refused before work for such a reason
     /// and waits for its time (no handover hold is in place: every session
     /// change checks that).
-    fn offer_retained(
+    pub(super) fn offer_retained(
         &mut self,
         conversation: &ConversationId,
         reasons: impl Fn(RefusalReason) -> bool,
@@ -460,7 +465,7 @@ impl Core {
             .harness
             .clone()
             .ok_or_else(|| CoreError::NoHarness(conversation.clone()))?;
-        let sid = self.open_session(conv, harness, seed);
+        let sid = self.open_session(conv, harness, seed, None);
         // What the previous session refused is offered to the new one now. A
         // quota is the harness's, and this is the same one: it waits on.
         self.offer_retained(conversation, |r| r != RefusalReason::Quota);
@@ -479,6 +484,7 @@ impl Core {
             session: sid.clone(),
             by,
             reason,
+            bound: None,
         });
         Ok(sid)
     }
@@ -561,12 +567,14 @@ impl Core {
     /// Opens a new session of this harness at the conversation's next
     /// revision, seeded (the continuity seed when none is given), archives
     /// the old one read-only and moves the goal to the new one, with its
-    /// next continuation.
-    fn open_session(
+    /// next continuation. `bound`: an archived session whose native one it
+    /// goes on with, instead of a new one.
+    pub(super) fn open_session(
         &mut self,
         mut conv: Conversation,
         harness: HarnessName,
         seed: Option<String>,
+        bound: Option<&Session>,
     ) -> SessionId {
         let previous = conv
             .session
@@ -574,6 +582,7 @@ impl Core {
             .and_then(|s| self.state.sessions.get(&s).cloned());
         if let Some(mut old) = previous.clone() {
             old.state = SessionState::Archived;
+            old.workspace = Some(conv.workspace.clone());
             self.put_session(old.clone());
             self.close_attempts(&old.id);
             self.effect(Effect::End {
@@ -585,12 +594,13 @@ impl Core {
         }
         conv.revision += 1;
         let sid = SessionId::new(format!("{}~{}", conv.id, conv.revision));
+        let replaced = previous.as_ref().map(|p| p.id.clone());
         let seed = seed.or_else(|| previous.map(|p| archived_seed(&p)));
         self.put_session(Session {
             id: sid.clone(),
             conversation: conv.id.clone(),
             harness: harness.clone(),
-            native_session: None,
+            native_session: bound.and_then(|b| b.native_session.clone()),
             revision: conv.revision,
             state: SessionState::Opening,
             seed,
@@ -598,8 +608,10 @@ impl Core {
             identity: None,
             external_writes: false,
             relocating_to: None,
-            compacted: None,
-            transcript: None,
+            compacted: bound.map(|_| self.now),
+            transcript: bound.and_then(|b| b.transcript.clone()),
+            workspace: None,
+            bound_after: bound.and(replaced),
         });
         conv.harness = Some(harness.clone());
         conv.session = Some(sid.clone());
@@ -930,7 +942,7 @@ impl Core {
         })
     }
 
-    fn set_goal_inner(
+    pub(super) fn set_goal_inner(
         &mut self,
         conversation: &ConversationId,
         objective: String,
@@ -954,6 +966,7 @@ impl Core {
             native_goal_ref: previous.and_then(|g| g.native_goal_ref),
             updated_by: by,
             updated_at: self.now,
+            decided_at: Some(self.now),
             braked: None,
             waiting: None,
             woken: None,
@@ -985,7 +998,7 @@ impl Core {
         })
     }
 
-    fn pause_goal_inner(&mut self, conversation: &ConversationId, by: &Author) {
+    pub(super) fn pause_goal_inner(&mut self, conversation: &ConversationId, by: &Author) {
         if let Some(mut g) = self.state.goals.get(conversation).cloned() {
             if g.status == GoalStatus::Active {
                 g.status = GoalStatus::Paused;
@@ -1025,7 +1038,7 @@ impl Core {
     /// A goal that is paused, waits or was braked goes on, at a new
     /// revision; true when it changed. Whoever resumes it (the human, or the
     /// session itself, which manages its own goal: Nicolás, 2026-12-22).
-    fn resume_goal_inner(&mut self, conversation: &ConversationId, by: Author) -> bool {
+    pub(super) fn resume_goal_inner(&mut self, conversation: &ConversationId, by: Author) -> bool {
         let Some(mut g) = self.state.goals.get(conversation).cloned() else {
             return false;
         };
@@ -1036,7 +1049,9 @@ impl Core {
         let braked = g.braked.take().is_some() || brake;
         let waited = g.waiting.take();
         let paused = g.status == GoalStatus::Paused;
-        if !(paused || (g.status == GoalStatus::Active && (braked || waited.is_some()))) {
+        let dormant = self.never_ran(&g);
+        if !(paused || (g.status == GoalStatus::Active && (braked || waited.is_some() || dormant)))
+        {
             return false;
         }
         let evidence = if matches!(by, Author::Human { .. }) {
@@ -1049,6 +1064,7 @@ impl Core {
         g.revision += 1;
         g.updated_by = by.clone();
         g.updated_at = self.now;
+        g.decided_at = Some(self.now);
         let (session, revision) = (g.session.clone(), g.revision);
         self.put_goal(g);
         self.emit(EventKind::GoalChanged {
@@ -1173,7 +1189,10 @@ impl Core {
                     let lifted = before.as_ref().is_some_and(|g| {
                         g.status == GoalStatus::Paused
                             || (g.status == GoalStatus::Active
-                                && (brake || g.braked.is_some() || g.waiting.is_some()))
+                                && (brake
+                                    || g.braked.is_some()
+                                    || g.waiting.is_some()
+                                    || core.never_ran(g)))
                     });
                     match status {
                         Some(GoalStatus::Active | GoalStatus::Paused) if lifted => {
@@ -1205,7 +1224,9 @@ impl Core {
                 .as_ref()
                 .is_some_and(|g| g.status == GoalStatus::Active)
                 && core.brake_holds(conversation);
+            let dormant = goal.as_ref().is_some_and(|g| core.never_ran(g));
             let goes_on = !braked
+                && !dormant
                 && goal
                     .as_ref()
                     .is_some_and(|g| g.status == GoalStatus::Active && g.waiting.is_none())
@@ -1218,11 +1239,16 @@ impl Core {
                 running,
                 braked,
                 goes_on,
+                dormant,
             })
         })
     }
 
-    fn clear_goal_inner(&mut self, conversation: &ConversationId, by: Author) -> GoalView {
+    pub(super) fn clear_goal_inner(
+        &mut self,
+        conversation: &ConversationId,
+        by: Author,
+    ) -> GoalView {
         if let Some(mut g) = self.state.goals.get(conversation).cloned() {
             g.status = GoalStatus::Complete;
             g.waiting = None;
@@ -1429,6 +1455,18 @@ impl Core {
 
     // ---- goal resume ----------------------------------------------------
 
+    /// An active goal nobody set or resumed since the core runs goals on
+    /// harnesses with no stop hook, on such a one: it was never going on, and
+    /// a new release does not start it. Somebody does, by resuming it.
+    fn never_ran(&self, g: &Goal) -> bool {
+        g.status == GoalStatus::Active
+            && g.decided_at.is_none()
+            && self
+                .link(&g.session)
+                .descriptor
+                .is_some_and(|d| d.capabilities.native_goal.is_none())
+    }
+
     /// Marks the active goal of a conversation to be resumed by the core once
     /// the conversation is idle: no stop hook is left to ask for it.
     pub(crate) fn arm_resume(&mut self, conversation: &ConversationId) {
@@ -1611,8 +1649,9 @@ impl Core {
     }
 
     /// The core resumes an active goal by itself, once per idle period: after
-    /// it opened, or after the worker that served the conversation went away
-    /// on its own, nothing else would continue it until a human writes. The
+    /// it opened, after the worker that served the conversation went away on
+    /// its own, or after each completed turn of a harness with no native goal
+    /// (`finish`), nothing else would continue it until a human writes. The
     /// same pre-continuation check as a stop hook's request decides (B4), and
     /// the turn is counted by the loop brake as any continuation is. Called by
     /// the pump with the session open and ready, no turn live and nothing in
@@ -1652,18 +1691,10 @@ impl Core {
             self.resume.remove(conversation);
             return;
         }
-        // Only a harness that declares a native goal runs a goal's loop (its
-        // stop hook asks): one that does not is not started on one either,
-        // unless a wait it asked for ended (`goal_wait`).
         let wake = self.wake_prompt(conversation);
-        let native = self.link(sid).caps().native_goal.is_some() || wake.is_some();
-        let Some(goal) = self
-            .state
-            .goals
-            .get(conversation)
-            .cloned()
-            .filter(|_| native)
-        else {
+        let goal = (self.state.goals.get(conversation).cloned())
+            .filter(|g| wake.is_some() || !self.never_ran(g));
+        let Some(goal) = goal else {
             self.resume.remove(conversation);
             return;
         };
@@ -1710,6 +1741,7 @@ impl Core {
             author: "core".into(),
             place,
             surface: None,
+            client: None,
             speaker: None,
             forwarded: None,
             kind: InputKind::Text,
@@ -1785,8 +1817,8 @@ impl Core {
     /// A resume turn ended. Refused before any work (a quota, a busy
     /// harness), the goal is resumed again later, each time later; withdrawn
     /// (a stop or a hold came first), once the check allows it. Otherwise the
-    /// resume is done: what the harness does at the end of it is its stop
-    /// hook's.
+    /// resume is done: what comes at the end of it is the stop hook's, or, on
+    /// a harness with none, armed anew by `finish`.
     pub(crate) fn resume_ended(&mut self, turn: &Turn, end: ResumeEnd) {
         let ours = self.resume.get(&turn.conversation);
         if ours.is_none_or(|r| r.turn.as_ref() != Some(&turn.id)) {
@@ -2119,6 +2151,25 @@ impl Core {
             ControllerOp::CreateTopic { name } => {
                 self.request_topic(&conv, named.map(|t| &t.id), call, name)
             }
+            ControllerOp::TopicGoal { to, change } => {
+                self.ask_topic_goal(&conv, live.as_ref(), named, to, change)
+            }
+            ControllerOp::HeldConsult {
+                to,
+                question,
+                scope,
+                visibility,
+                when,
+                until_ms,
+            } => {
+                let ask = Ask {
+                    to,
+                    question,
+                    scope,
+                    visibility,
+                };
+                self.hold_consult(&conv, live.as_ref(), named, ask, when, until_ms)
+            }
         }
     }
 
@@ -2147,7 +2198,7 @@ impl Core {
         self.put_turn(t);
     }
 
-    fn chain_authority(&self, conv: &Conversation, turn: &Turn) -> Authority {
+    pub(super) fn chain_authority(&self, conv: &Conversation, turn: &Turn) -> Authority {
         let goal = |revision: u64| {
             self.state
                 .goals
@@ -2227,8 +2278,51 @@ impl Core {
         }
     }
 
+    /// Queues what a consultation asks in its target, a conversation of this
+    /// core.
+    pub(super) fn queue_request(&mut self, c: &Consultation) {
+        self.put_original(Original {
+            id: c.request.clone(),
+            conversation: c.to.clone(),
+            author: Author::Conversation { id: c.from.clone() },
+            surface: Surface::Internal,
+            kind: InputKind::Text,
+            text: c.question.clone(),
+            attachments: Vec::new(),
+            return_address: crate::model::ReturnAddress {
+                surface: Surface::Internal,
+                conversation: c.from.0.clone(),
+                message: None,
+            },
+            audience: crate::model::Audience::Conversation { id: c.from.clone() },
+            receipts: Receipts {
+                reception: self.now,
+                incorporation: None,
+                publication: None,
+                shown: None,
+            },
+            obligation: Some(Obligation {
+                owner: c.to.clone(),
+                state: ObligationState::Open,
+            }),
+            refers_to: None,
+            consultation: Some(c.id.clone()),
+            phase: Phase::Queued,
+            attempts: Vec::new(),
+            declined_by: Vec::new(),
+            wake: crate::model::WakeClass::Evidence,
+            dedup: None,
+            envelope: None,
+            commission: None,
+        });
+        self.emit(EventKind::OriginalReceived {
+            original: c.request.clone(),
+            conversation: c.to.clone(),
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn open_consultation(
+    pub(super) fn open_consultation(
         &mut self,
         conv: &Conversation,
         live: Option<&Turn>,
@@ -2240,63 +2334,18 @@ impl Core {
         visibility: crate::model::Visibility,
     ) -> ConsultationId {
         let cid = ConsultationId::new(self.next_id("c"));
+        let (goal, another) = self.asked_for(&conv.id, live, original.as_ref(), goal);
         let effective_author = original
             .as_ref()
             .and_then(|o| self.state.originals.get(o))
             .map(Original::effective_author)
+            .or(another)
             .or_else(|| goal.as_ref().map(|(_, author)| author.clone()))
             .unwrap_or(Author::Conversation {
                 id: conv.id.clone(),
             });
         let request = OriginalId::new(self.next_id("o"));
-        // Outside this core (#1728) the request is the other engine's to keep.
-        let inside = self.state.conversations.contains_key(&to);
-        let queued = Original {
-            id: request.clone(),
-            conversation: to.clone(),
-            author: Author::Conversation {
-                id: conv.id.clone(),
-            },
-            surface: Surface::Internal,
-            kind: InputKind::Text,
-            text: question.clone(),
-            attachments: Vec::new(),
-            return_address: crate::model::ReturnAddress {
-                surface: Surface::Internal,
-                conversation: conv.id.0.clone(),
-                message: None,
-            },
-            audience: crate::model::Audience::Conversation {
-                id: conv.id.clone(),
-            },
-            receipts: Receipts {
-                reception: self.now,
-                incorporation: None,
-                publication: None,
-                shown: None,
-            },
-            obligation: Some(Obligation {
-                owner: to.clone(),
-                state: ObligationState::Open,
-            }),
-            refers_to: None,
-            consultation: Some(cid.clone()),
-            phase: Phase::Queued,
-            attempts: Vec::new(),
-            declined_by: Vec::new(),
-            wake: crate::model::WakeClass::Evidence,
-            dedup: None,
-            envelope: None,
-            commission: None,
-        };
-        if inside {
-            self.put_original(queued);
-            self.emit(EventKind::OriginalReceived {
-                original: request.clone(),
-                conversation: to.clone(),
-            });
-        }
-        self.put_consultation(Consultation {
+        let c = Consultation {
             id: cid.clone(),
             from: conv.id.clone(),
             to,
@@ -2318,7 +2367,13 @@ impl Core {
             stopped_early: None,
             commission: None,
             withdrawn: false,
-        });
+            goal_change: None,
+        };
+        // Outside this core (#1728) the request is the other engine's to keep.
+        if self.state.conversations.contains_key(&c.to) {
+            self.queue_request(&c);
+        }
+        self.put_consultation(c);
         if let Some(h) = original {
             if let Some(mut o) = self.state.originals.get(&h).cloned() {
                 if let Some(ob) = o.obligation.as_mut() {
@@ -2468,6 +2523,17 @@ impl Core {
         let conversation = s.conversation.clone();
         self.put_session(s);
         if let Some(mut c) = self.state.conversations.get(&conversation).cloned() {
+            // A session archived before they kept it worked where the
+            // conversation is until this move, its first one since.
+            let unsaid: Vec<Session> = (self.state.sessions.values())
+                .filter(|s| s.conversation == conversation && s.workspace.is_none())
+                .filter(|s| s.state == SessionState::Archived)
+                .cloned()
+                .collect();
+            for mut old in unsaid {
+                old.workspace = Some(c.workspace.clone());
+                self.put_session(old);
+            }
             c.workspace.clone_from(&workspace);
             let _ = self.hold_workspace(&workspace, true);
             self.put_conversation(c);
@@ -3040,7 +3106,7 @@ pub(crate) fn goal_view(goal: Option<&Goal>) -> GoalView {
 }
 
 /// The human authority a turn consults under (`Core::chain_authority`).
-enum Authority {
+pub(super) enum Authority {
     /// A human original: in the turn, or the one a chain's result refers to.
     Human(OriginalId),
     /// The goal a human set, at this revision, and that human.
@@ -3104,6 +3170,9 @@ pub struct GoalReport {
     /// The core will continue the goal (now, after the running turn, or
     /// after the conversation's Resume).
     pub goes_on: bool,
+    /// Active, but kept from before goals went on by themselves on its
+    /// harness: a `/goal resume` or a new goal starts it.
+    pub dormant: bool,
 }
 
 /// The name of a delivery's state in its events.
