@@ -814,6 +814,19 @@ fn last_question(answer: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// The room is what the text takes behind its margin, not what it had: one
+    /// that fits only without the margin is cut, and said to be.
+    #[test]
+    fn a_text_is_measured_behind_its_margin() {
+        let text = "ab\n".repeat(9) + "ab";
+        let taken = text.len() + 9 * 4;
+        assert_eq!(within(&text, taken), (text.replace('\n', "\n    "), true));
+        for room in [taken - 1, text.len()] {
+            let (said, whole) = within(&text, room);
+            assert!(!whole && said.len() <= room, "{room}: {}", said.len());
+        }
+    }
+
     #[test]
     fn trimming_keeps_both_ends_and_counts_the_rest() {
         let t = "a".repeat(100) + &"b".repeat(100);
