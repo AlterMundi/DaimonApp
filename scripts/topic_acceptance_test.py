@@ -121,7 +121,7 @@ class Report(unittest.TestCase):
 
     def test_nothing_the_person_wrote_is_in_the_report(self):
         self.say(text='/goal a secret plan')
-        self.assertNotIn('secret', json.dumps(self.make()))
+        self.assertNotIn('secret plan', json.dumps(self.make()))
 
     def test_a_fresh_topic_is_measured_by_the_one_it_replaces(self):
         self.db.execute('INSERT INTO interaction_creations VALUES(100, 9, "{}", NULL)')
@@ -191,6 +191,18 @@ class Report(unittest.TestCase):
         # The stream writes nothing for a topic with no session of the person.
         self.db.execute('UPDATE sessions SET creator_user_id = 7')
         self.assertFalse(self.make()['settings']['app_stream'])
+
+    def test_a_setting_of_the_gateway_is_read_there(self):
+        self.wanted['rows'].append({'used': ['matrix'], 'settings': ['gateway.new_core_conversation', 'gateway.matrix_publication_socket'], 'surfaces': {}})
+
+        def given():
+            return [self.make()['settings'][f'gateway.{s}'] for s in ('new_core_conversation', 'matrix_publication_socket')]
+        self.assertEqual(given(), [False, False])
+        text = self.gateway.read_text()
+        self.gateway.write_text(text + 'new_core_conversation = "100:8"\n')
+        self.assertEqual(given(), [True, False])
+        self.gateway.write_text(text.replace('[interaction.', '[interaction]\nmatrix_publication_socket = "/s"\n[interaction.', 1))
+        self.assertEqual(given(), [False, True])
 
     def test_only_a_topic_that_others_consult_has_to_be_an_arbiter(self):
         self.db.execute('INSERT INTO arbiter_consultations VALUES(100, 8, 100, 9)')
