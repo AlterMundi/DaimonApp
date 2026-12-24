@@ -117,6 +117,14 @@ fn wait(s: &mut Sim, on: WaitCondition, deadline_ms: Option<u64>) -> ControllerR
     reply
 }
 
+/// The same from inside the goal's own step, which the core started: no stop
+/// hook asks on that harness.
+fn wait_in_its_step(s: &mut Sim, sid: &SessionId, on: WaitCondition) {
+    let (turn, _) = s.start(sid);
+    wait(s, on, None);
+    s.complete(sid, &turn, "I wait");
+}
+
 fn waiting(s: &Sim) -> Option<String> {
     s.obs().conversations[0].goal_waiting.clone()
 }
@@ -488,7 +496,7 @@ fn a_wait_wakes_a_harness_without_a_native_goal() {
         ..caps()
     };
     let (mut s, sid) = with_goal_in(Store::memory().unwrap(), plain);
-    wait(&mut s, WaitCondition::Time { after_ms: 5_000 }, None);
+    wait_in_its_step(&mut s, &sid, WaitCondition::Time { after_ms: 5_000 });
     s.advance(6_000);
     let (_, input) = woken(&mut s, &sid).expect("woken");
     assert!(input.text.contains("its time came"));
@@ -778,7 +786,7 @@ fn a_wake_survives_a_restart_before_commit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("core.db");
     let (mut s, sid) = with_goal_in(Store::open(&path).unwrap(), plain());
-    wait(&mut s, WaitCondition::Time { after_ms: 5_000 }, None);
+    wait_in_its_step(&mut s, &sid, WaitCondition::Time { after_ms: 5_000 });
     s.advance(6_000);
     assert!(woken(&mut s, &sid).is_some(), "prepared, never committed");
     let now = s.now + 10;
@@ -795,7 +803,7 @@ fn a_wake_survives_a_restart_before_commit() {
 #[test]
 fn a_wake_refused_before_work_is_carried_again() {
     let (mut s, sid) = with_goal_in(Store::memory().unwrap(), plain());
-    wait(&mut s, WaitCondition::Time { after_ms: 5_000 }, None);
+    wait_in_its_step(&mut s, &sid, WaitCondition::Time { after_ms: 5_000 });
     s.advance(6_000);
     let (turn, _) = woken(&mut s, &sid).unwrap();
     prepared_and_committed(&mut s, &sid, &turn);
@@ -814,8 +822,9 @@ fn a_wake_refused_before_work_is_carried_again() {
     prepared_and_committed(&mut s, &sid, &turn);
     s.complete(&sid, &turn, "done");
     assert!(s.obs().goals[0].woken.is_none(), "taken once it ran");
-    s.advance(10 * 60 * 1000);
-    assert!(s.take_prepare(&sid).is_none());
+    // The goal's next step is an ordinary one.
+    let (_, input) = woken(&mut s, &sid).expect("the goal goes on");
+    assert!(!input.text.contains("its time came"), "{}", input.text);
 }
 
 /// Finding 3 (iii): a person resumes a waiting goal on a harness without a
@@ -823,7 +832,7 @@ fn a_wake_refused_before_work_is_carried_again() {
 #[test]
 fn a_person_resuming_a_waiting_goal_continues_it_on_every_harness() {
     let (mut s, sid) = with_goal_in(Store::memory().unwrap(), plain());
-    wait(&mut s, WaitCondition::Message, None);
+    wait_in_its_step(&mut s, &sid, WaitCondition::Message);
     let t = s.t();
     s.core.resume_goal(t, &c("c1"), human()).unwrap();
     s.drain();

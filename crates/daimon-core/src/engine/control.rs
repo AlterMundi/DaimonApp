@@ -1627,8 +1627,9 @@ impl Core {
     }
 
     /// The core resumes an active goal by itself, once per idle period: after
-    /// it opened, or after the worker that served the conversation went away
-    /// on its own, nothing else would continue it until a human writes. The
+    /// it opened, after the worker that served the conversation went away on
+    /// its own, or after each completed turn of a harness with no native goal
+    /// (`finish`), nothing else would continue it until a human writes. The
     /// same pre-continuation check as a stop hook's request decides (B4), and
     /// the turn is counted by the loop brake as any continuation is. Called by
     /// the pump with the session open and ready, no turn live and nothing in
@@ -1668,18 +1669,8 @@ impl Core {
             self.resume.remove(conversation);
             return;
         }
-        // Only a harness that declares a native goal runs a goal's loop (its
-        // stop hook asks): one that does not is not started on one either,
-        // unless a wait it asked for ended (`goal_wait`).
         let wake = self.wake_prompt(conversation);
-        let native = self.link(sid).caps().native_goal.is_some() || wake.is_some();
-        let Some(goal) = self
-            .state
-            .goals
-            .get(conversation)
-            .cloned()
-            .filter(|_| native)
-        else {
+        let Some(goal) = self.state.goals.get(conversation).cloned() else {
             self.resume.remove(conversation);
             return;
         };
@@ -1801,8 +1792,8 @@ impl Core {
     /// A resume turn ended. Refused before any work (a quota, a busy
     /// harness), the goal is resumed again later, each time later; withdrawn
     /// (a stop or a hold came first), once the check allows it. Otherwise the
-    /// resume is done: what the harness does at the end of it is its stop
-    /// hook's.
+    /// resume is done: what comes at the end of it is the stop hook's, or, on
+    /// a harness with none, armed anew by `finish`.
     pub(crate) fn resume_ended(&mut self, turn: &Turn, end: ResumeEnd) {
         let ours = self.resume.get(&turn.conversation);
         if ours.is_none_or(|r| r.turn.as_ref() != Some(&turn.id)) {

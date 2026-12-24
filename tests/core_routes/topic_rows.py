@@ -5,6 +5,9 @@ the native fixtures and a fake Bot API. No account and no network.
 
 G. the person's /goal: set, shown, paused, resumed and cleared. The core
    continues a goal only while it is active.
+L. a harness with no native goal, and so no stop hook that asks: the core
+   gives the goal one turn after each completed one, until the loop brake
+   holds it (told once), a person writes again, or the session ends the goal.
 N. the entry dies during a turn: the harness ends it with nobody there, and
    the next start publishes that answer once. The input is given once.
 C. the session itself asks another conversation and sets and ends its own
@@ -134,6 +137,41 @@ def goals(route):
         assert not [g for g in x.observe()['goals'] if g['status'] == 'active'], x.observe()['goals']
         goal('', 'No goal is set')
         assert not given(x, '/goal'), 'a command was given to the model'
+
+
+def goal_loop(route):
+    """The goal's own turns there: `Continue working on the goal: OBJECTIVE`,
+    whose directives the fixture acts out in each one."""
+    limit = 3
+    with topic(route, core={'human_goal_limit': limit, 'wait_backoff_ms': 0}) as x:
+        def steps(objective):
+            return given(x, f'Continue working on the goal: {objective}')
+
+        def at_rest():
+            turns = x.observe()['turns']
+            assert sum(t['state'] == 'running' for t in turns) <= 1, turns
+            return all(t['result'] for t in turns)
+
+        def stays(objective, n):
+            wait('at rest', at_rest)
+            time.sleep(3)
+            assert at_rest() and steps(objective) == n, (steps(objective), n)
+        x.say('Hello [fixture:reply=Here]')
+        wait('the first answer', lambda: x.texts('Here'))
+        x.say('/goal Draft it', control={'command': '/goal', 'args': 'Draft it [fixture:slow=300]'})
+        wait('the loop brake', lambda: x.texts('Paused: '), 30)
+        stays('Draft it', limit)
+        x.restart()
+        stays('Draft it', limit)
+        x.say('Go on, please [fixture:reply=On it]')
+        wait('the answer', lambda: x.texts('On it'))
+        wait('it goes on after the message', lambda: steps('Draft it') == 2 * limit, 30)
+        stays('Draft it', 2 * limit)
+        x.say('/goal Close it', control={'command': '/goal', 'args': 'Close it [fixture:goal_clear]'})
+        wait('the session ends its goal', lambda: steps('Close it') and not [
+            g for g in x.observe()['goals'] if g['status'] in ('active', 'paused')])
+        stays('Close it', 1)
+        assert len(x.texts('Paused: ')) == 2, x.texts('Paused: ')
 
 
 def cut_by_a_crash(route):
@@ -555,6 +593,10 @@ def told_of_failures():
 if __name__ == '__main__':
     run([('G Claude: /goal sets, shows, pauses, resumes and clears the goal', lambda: goals('claude-agent-sdk')),
          ('G Codex: /goal sets, shows, pauses, resumes and clears the goal', lambda: goals('codex')),
+         ('G Antigravity: /goal sets, shows, pauses, resumes and clears the goal', lambda: goals('acp-antigravity')),
+         ('G Muse: /goal sets, shows, pauses, resumes and clears the goal', lambda: goals('acp-muse')),
+         ('L Antigravity: a goal gets one turn after each completed one, until the brake or its end', lambda: goal_loop('acp-antigravity')),
+         ('L Muse: a goal gets one turn after each completed one, until the brake or its end', lambda: goal_loop('acp-muse')),
          ('N Claude: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('claude-agent-sdk')),
          ('N Codex: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('codex')),
          ('N Antigravity: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('acp-antigravity')),

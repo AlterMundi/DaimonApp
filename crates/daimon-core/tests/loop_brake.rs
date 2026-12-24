@@ -332,8 +332,8 @@ fn the_pause_survives_a_restart() {
     assert_eq!(notices(&s), 1);
 }
 
-/// A harness with no native goal (the ACP family) loops only by consulting
-/// again from each return. At the bound the return waits in the queue,
+/// A harness with no native goal (the ACP family), and no goal set, loops by
+/// consulting again from each return. At the bound the return waits in the queue,
 /// nothing is dropped, and a human message takes both.
 #[test]
 fn a_chain_that_feeds_itself_is_paused_on_a_harness_without_goals() {

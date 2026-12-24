@@ -709,8 +709,8 @@ it. A quota exhausted after acceptance or after a tool ran is not
 and the attempt goes to reconciliation; rotation serves only the next eligible
 work. *Goal*: a per-session record `{objective, revision, status, paused_by?,
 budget?, accounting?, native_goal_ref?, updated_by}` that its session or the
-human can change at any time; the core stores and mirrors it and never
-schedules work for it. **Before every native continuation** the adapter asks
+human can change at any time; the core stores and mirrors it, and starts a
+continuation of its own only where no stop hook asks for one. **Before every native continuation** the adapter asks
 the core, and continues only if the goal revision is the current one, no
 pause is set and no human original is pending; a pending human original goes
 first. A human pause is durable: it survives restart and the expiry of any
@@ -718,8 +718,9 @@ operational lease. *Loop brake* (#1636): no conversation runs on by itself
 without end, whatever its harness. The core counts, per conversation, the
 turns nobody outside asked for since the last outside input: goal
 continuations, and rounds of consultations opened by a continuation or by the
-turn that answers a return (the only loop of a harness without a native
-goal). Progress is judged by work: the adapter says with each `outcome`
+turn that answers a return. A harness without a native goal has no hook that
+asks: there the core itself starts the goal's next continuation after each
+completed turn, by the same check and count. Progress is judged by work: the adapter says with each `outcome`
 whether a tool ran (`ran_tool`, optional; absent is unknown, never "no").
 `idle_limit` (5) continuations in a row that ran no tool pause the
 conversation, and one that ran a tool ends the streak. So do `quick_limit` (20)
