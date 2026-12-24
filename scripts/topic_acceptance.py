@@ -575,6 +575,21 @@ def session_servers(path):
     return out, refused
 
 
+def read_entry(path):
+    """An entry's configuration, as it will be installed. A staged one (NAME.next-REL) names its files by
+    the place where they will be: its list of MCP servers is the one staged beside it, also when an older
+    one is installed there."""
+    path = pathlib.Path(path)
+    entry = json.loads(path.read_text())
+    _, staged, release = path.name.partition('.next-')
+    for adapter in (entry.get('adapter'), *(entry.get('adapters') or {}).values()) if staged else ():
+        if isinstance(adapter, dict) and adapter.get('mcp_servers'):
+            beside = path.with_name(f'{pathlib.Path(adapter["mcp_servers"]).name}.next-{release}')
+            if beside.is_file():
+                adapter['mcp_servers'] = str(beside)
+    return entry
+
+
 def listed(entry):
     """The names of the entry's own list of MCP servers, for its harness. A
     Home publisher whose custody has no current grant of this topic is not one
@@ -954,7 +969,7 @@ def main():
         _, wanted = flag(a.flag)
         v1_acceptance.stamped(pathlib.Path(a.flag).parent, wanted['commit'])
         record = v1_acceptance.read_record(a.record, wanted['commit']) if a.record else v1_acceptance.release(wanted['commit'])
-        entry = json.loads(pathlib.Path(a.entry).read_text())
+        entry = read_entry(a.entry)
         report = make(a.key, entry, a.store, a.gateway, wanted, record, a.word,
                       replaces=a.replaces, sessions=a.session, consoles=a.consoles, answers=a.answers, own=a.own, mcp_logs=a.mcp_logs,
                       given_to=a.given_to, new_topics=flag(a.flag, 'new-topics', store=entry['flag_store'])[1])

@@ -323,7 +323,9 @@ class Host:
             thread, (relay, status) = key.split(':')[1], self.ports(at)
             theirs = [like.entry['conversation']['id'].split(':')[1], *(like.entry[k].split(':')[-1].split('/')[0] for k in ('telegram', 'status'))]
             mine = [thread, relay, status]
-            entry = {k: v for k, v in like.entry.items() if k not in ('handover', *self.conf['drop'])}
+            # `adapters`, the other harnesses that a model may be switched to, each have a list of servers of their own, which is not installed
+            # here: with one that is not there the entry does not start.
+            entry = {k: v for k, v in like.entry.items() if k not in ('handover', 'adapters', *self.conf['drop'])}
             if handover:
                 entry['handover'] = handover
             else:
@@ -335,8 +337,15 @@ class Host:
             source = {'entry.json': json.dumps(entry, indent=2, ensure_ascii=False) + '\n',
                       'mcp-servers.json': pathlib.Path(servers).read_text() if servers else '{"mcpServers": {}}\n',
                       files[2]: like.relay, files[3]: (UNITS / f'daimon-{model}.service').read_text()}
+            # What the model has beside its own files, a login for example, is one for all: it is not made for each Topic.
+            own = [like.entry.get(k) for k in ('dir', 'door', 'ready_file', 'relay_secret', 'control_secret')] + [like.entry['conversation'].get('seed_file'), servers]
+            own = {pathlib.Path(v).relative_to(like.at).parts[0] for v in own if v and pathlib.Path(v).is_relative_to(like.at)} | {'mcp-servers.json'}
             text = {}
             for f, t in source.items():
+                shared = [v for v in set(re.findall(re.escape(str(like.at)) + r'/[^\s"\\,]+', t)) if f in files[:2]
+                          and pathlib.Path(v).relative_to(like.at).parts[0] not in own and pathlib.Path(v).exists()]
+                for i, v in enumerate(shared := sorted(shared, key=len, reverse=True)):
+                    t = t.replace(v, f'\0{i}\0')
                 t = re.sub(rf'\bdaimon-{re.escape(model)}(?![A-Za-z0-9_])', f'daimon-{name}', t)
                 if f == 'entry.json':
                     t = t.replace(f'127.0.0.1:{theirs[1]}/', f'127.0.0.1:{relay}/').replace(f'"127.0.0.1:{theirs[2]}"', f'"127.0.0.1:{status}"')
@@ -347,6 +356,8 @@ class Host:
                 # Its own identity whole, or none: with another's, it would write in that one's Topic.
                 if left := [v for v, m in zip(theirs, mine) if v != m and re.search(rf'(?<!\d){v}(?!\d)', t)] + re.findall(rf'daimon-{re.escape(model)}(?![A-Za-z0-9_])', t):
                     raise Refused(f'{f} of the model still names what is the model\'s ({len(left)})')
+                for i, v in enumerate(shared):
+                    t = t.replace(f'\0{i}\0', v)
                 text[f] = t
             for secret in ('relay.secret', 'control.secret'):
                 if not (at / secret).exists():

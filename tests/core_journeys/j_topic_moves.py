@@ -97,7 +97,7 @@ import subprocess
 import sys
 import time
 
-from j_topic_open import REPO, cli, host, posts, report, validate, wait
+from j_topic_open import COMMIT, REPO, cli, host, posts, report, validate, wait
 
 OLD = str(pathlib.Path(sys.argv[3]).resolve())
 OLD_SAYS = 'Served by the old engine.'
@@ -388,7 +388,8 @@ def replaced(h, what, text):
     path = h.releases / 'core-one' / what
     real = path.resolve() if path.is_symlink() else path.read_bytes()
     path.unlink()
-    path.write_text(text.replace('REAL', str(real) if path.name.startswith('daimon-') else ''))
+    text = text.replace('REAL', str(real) if path.name.startswith('daimon-') else '')
+    path.write_text(text.replace('\n', f'\n# in the place of the program of {COMMIT}\n', 1))  # the gate looks for its commit
     path.chmod(0o755)
 
     def back():
@@ -409,7 +410,7 @@ def v7():
         goal(x, 60, 'Plant every tree', 'paused')
         h.configure(moves=h.moves)
         movable(x, h, 60, 61)
-        back = replaced(h, 'bin/daimon-reference-adapter', '#!/bin/sh\nexit 1\n')
+        back = replaced(h, 'bin/daimon-reference-adapter', '#!/bin/sh\ncase "$*" in *--check-config*) exit 0;; esac\nexit 1\n')
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
         r = ended(h, 60, 'moved')
         wait('the person is told', lambda: posts(x, 60, 'no pudo abrirse'), 240)
@@ -832,7 +833,7 @@ def v18():
         x.j.admit(None, topic=62, message_fields={'forum_topic_created': {'name': 'Meadow', 'icon_color': 7322096}})
         wait('it is known', lambda: x.j.row('SELECT 1 FROM sessions WHERE thread_id=62'), 30)
         since = sleeps(x)
-        h.configure(moves={**h.moves, 'transcripts': {**h.moves['transcripts'], 'reference': [str(h.home / 'kit')]}})
+        h.configure(moves=h.moves)
         wait('the mover looks', lambda: sql_read(x.store, "SELECT 1 FROM meta WHERE key='mover_looked_at'"), 60)
         x.j.admit('Not yet [fixture:reply=a stopped answer]', topic=60)
         wait('it is told that it opens', lambda: gateway(x, 60, 'I am opening it'), 30)
@@ -1027,7 +1028,6 @@ def v25():
         topic(x, 60, 'Canary')
         # Its first turns failed without a word, as those of the real one; the harness of then has a server that its entry has not.
         sql(x, "UPDATE turns SET status='failed', assistant_text=NULL WHERE session_id IN (SELECT id FROM sessions WHERE thread_id=60)")
-        canary_slot.native_server(h.home)
         [made] = h.moves['models']
         x.j.stop()
         x.j.config.write_text(x.j.config.read_text() + canary_slot.config(x.root, 60))
@@ -1040,15 +1040,9 @@ def v25():
             return r['state'], r.get('served_by'), r.get('reason')
         before = [canary(), canary()]
         history = x.j.row('SELECT execution_harness, status, count(*) FROM turns WHERE session_id IN (SELECT id FROM sessions WHERE thread_id=60) GROUP BY 1, 2 ORDER BY 1')
-        # What the gate says of its servers and of its Home publisher is its own here.
-        gate = h.releases / 'core-one/scripts/topic_acceptance.py'
-        text = gate.read_text()
-        for was, now in (('gate.old_servers = lambda *_: set()\n', ''),
-                         ("in ('new_topic_door', 'app_stream')}", "in ('new_topic_door', 'app_stream', 'mcp_servers', 'mcp:home')}")):
-            assert text.count(was) == 1, was
-            text = text.replace(was, now)
-        gate.write_text(text)
-        h.entry['adapter']['profile'] = 'canary'
+        # As a host has it: an entry with no server, for the harness of the slot.
+        h.entry['adapter'] = {'program': '', 'profile': 'canary', 'args': []}
+        h.entry['conversation']['harness'] = canary_slot.SLOT
         h.model('core-one')
         h.moves.update(models={canary_slot.SLOT: 'model'}, transcripts={canary_slot.SLOT: [str(h.home / 'kit')]})
         config, other = x.j.config.read_text(), x.root / 'other/canary_worker.py'
@@ -1089,7 +1083,7 @@ def v26():
         owner = cli(x.store, 'owner', f'{x.chat}:62')
         time.sleep(3)
         early = len(posts(x, 62))
-        h.configure(moves={**h.moves, 'only': [], 'transcripts': {**h.moves['transcripts'], 'reference': [str(h.home / 'kit')]}})
+        h.configure(moves={**h.moves, 'only': []})
         wait('it answers once it is looked at', lambda: posts(x, 62, 'the meadow is here'), 200)
         x.j.admit(None, topic=63, message_fields={'forum_topic_created': {'name': 'Creek', 'icon_color': 7322096}})
         x.j.admit('Hello [fixture:reply=the creek is here]', topic=63)

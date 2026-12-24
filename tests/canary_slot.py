@@ -31,9 +31,3 @@ command = {json.dumps([sys.executable, str(status)])}
 source = {{ kind = "body", being_ref = "{being}", embodiment_id = "{body}" }}
 timeout_seconds = 5
 '''
-
-
-def native_server(home):
-    """The harness that the Topic was made with has here a server of its own."""
-    (home / '.codex').mkdir()
-    (home / '.codex/config.toml').write_text('[mcp_servers.mail]\ncommand = "mail"\n')

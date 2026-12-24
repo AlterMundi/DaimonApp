@@ -600,10 +600,12 @@ class Moves:
             v.update(harness=harness, goals=[{'whose': g['whose'], 'status': g['status']} for g in goals])
             model = self.like(harness)
             self.memory.takes(self.memory.read()[2], key, self.state / f'daimon-t{key.split(":")[1]}/entry.json', model.entry['being'], harness, self.conf['transcripts'].get(harness))
-            entry = {**model.entry, 'conversation': {'id': key, 'name': title, 'harness': model.entry['conversation']['harness']}}
-            entry.pop('handover', None)
-            self.t.private(at / 'entry.json', json.dumps(entry))
-            v['class'] = self.report(key, at / 'entry.json', at / 'acceptance.json', None, sessions).get('class')
+            # The same files that its move would have, and the same way to judge them.
+            shutil.rmtree(at / 'staged', ignore_errors=True)
+            (at / 'staged').mkdir(mode=0o700)
+            self.host.stage(f't{key.split(":")[1]}', at / 'staged', {'conversation': key, 'name': title, 'opened': []}, self.host.release, model,
+                            {'bundle': str(at / 'staged/bundle.json.gz'), 'seed_file': str(at / 'staged/seed.md'), 'left': self.language})
+            v['class'] = self.report(key, at / f'staged/entry.json.next-{self.host.release}', at / 'acceptance.json', None, sessions).get('class')
             self.bundle(key, reads, at / 'probe.json.gz')
             v['left'] = self.closes(at)
             if (took := time.time() - v['at']) > MEASURES:
@@ -618,6 +620,7 @@ class Moves:
             v['seconds'] = round(time.time() - v['at'])
             for name in ('probe.json.gz', 'pending.json'):
                 (at / name).unlink(missing_ok=True)
+            shutil.rmtree(at / 'staged', ignore_errors=True)
         self.t.private(at / 'verdict.json', json.dumps(v, indent=1) + '\n')
 
     # ---- one move --------------------------------------------------------
