@@ -957,7 +957,10 @@ prompt (1.17); the core does not count one as told to an adapter of an older
 contract, and says it in the next turn it prepares. The `topic_goal(to,
 change)` controller call (1.21) changes another conversation's goal, on the
 person's word or by their standing grant, never for somebody else: a consultation the other
-core applies and answers with no turn. A goal a person paused stays. The `held_consult(to,
+core applies and answers with no turn. A goal a person paused stays. From 1.24
+the change may be `show`, which changes nothing and answers how the goal
+stands with its revision, or `if_revision(revision, then)`, applied only while
+the goal is at that revision; an earlier core is asked either in words. The `held_consult(to,
 question, when[], until_ms)` controller call (1.22) is a consultation the core
 sends once every condition holds, with no model turn, or never: it expires,
 and whoever asked is told once. A

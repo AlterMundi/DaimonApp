@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::held::Ask;
+use super::held::{Ask, Until};
 use super::{ConformanceRecord, Core, Effect, Resume, binding_key, conformance_key};
 use crate::contract::{
     ContinuationDecision, ContinuationRefusal, ControllerOp, ControllerRefusal, ControllerReply,
@@ -689,6 +689,23 @@ impl Core {
             let mut conv = core.conversation(conversation)?;
             if conv.home_surface != Some(surface) {
                 conv.home_surface = Some(surface);
+                core.put_conversation(conv);
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether the conversation is an arbiter, as its owner configures it.
+    pub fn set_arbiter(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        arbiter: bool,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let mut conv = core.conversation(conversation)?;
+            if conv.arbiter != arbiter {
+                conv.arbiter = arbiter;
                 core.put_conversation(conv);
             }
             Ok(())
@@ -2101,6 +2118,27 @@ impl Core {
                 {
                     return refused(ControllerRefusal::Unreachable);
                 }
+                let Some(question) = self.handed_over(&conv, named, question) else {
+                    return refused(ControllerRefusal::InvalidArguments);
+                };
+                // Over the bound it waits its turn, with the same authority.
+                if to != conv.id && !self.has_room(&conv.id) {
+                    let ask = Ask {
+                        to,
+                        question,
+                        scope,
+                        visibility,
+                    };
+                    let longest = super::wait::LONGEST;
+                    return self.hold_consult(
+                        &conv,
+                        live.as_ref(),
+                        named,
+                        ask,
+                        Until::Room,
+                        longest,
+                    );
+                }
                 let (original, goal) = match named.map(|t| self.chain_authority(&conv, t)) {
                     Some(Authority::Revoked) => {
                         return refused(ControllerRefusal::ChainRevoked);
@@ -2180,9 +2218,45 @@ impl Core {
                     scope,
                     visibility,
                 };
+                let when = Until::All(when);
                 self.hold_consult(&conv, live.as_ref(), named, ask, when, until_ms)
             }
         }
+    }
+
+    /// What a consultation asks: with no question of the session's own, the
+    /// person's message its turn stands on, word for word. One that only its
+    /// writer may see is not handed to anybody, nor is another person's.
+    fn handed_over(
+        &self,
+        conv: &Conversation,
+        named: Option<&Turn>,
+        question: String,
+    ) -> Option<String> {
+        if !question.trim().is_empty() {
+            return Some(question);
+        }
+        let Authority::Human(o) = self.chain_authority(conv, named?) else {
+            return None;
+        };
+        let o = self.state.originals.get(&o)?;
+        if o.audience != crate::model::Audience::Everyone || o.text.trim().is_empty() {
+            return None;
+        }
+        let files = match o.attachments.len() {
+            0 => String::new(),
+            n => format!(" ({n} files came with it; ask for them)"),
+        };
+        Some(format!(
+            "[Your paired human's message in #{}, handed over word for word{files}]\n{}",
+            self.config
+                .adapter
+                .base_context
+                .as_ref()
+                .and_then(|b| b.conversation_name.as_deref())
+                .unwrap_or(conv.id.as_str()),
+            o.text
+        ))
     }
 
     /// The human authority a turn consults under (#1634). A human original
@@ -2381,6 +2455,7 @@ impl Core {
             commission: None,
             withdrawn: false,
             goal_change: None,
+            goal_ask: None,
         };
         // Outside this core (#1728) the request is the other engine's to keep.
         if self.state.conversations.contains_key(&c.to) {

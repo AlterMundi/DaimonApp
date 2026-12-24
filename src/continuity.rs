@@ -3343,7 +3343,7 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
                 .context("The profile has no [engine_flag]")?;
             let key = daimon_engine_flag::ConversationKey::topic(chat, thread);
             anyhow::ensure!(
-                flag.topics.iter().any(|t| t == "*" || t == key.as_str()),
+                flag.old_engine_off || flag.topics.iter().any(|t| t == "*" || t == key.as_str()),
                 "{key} is not opted in to the engine flag ([engine_flag] topics)"
             );
             let mut ledger = daimon_engine_flag::FlagStore::open(&flag.store)?;

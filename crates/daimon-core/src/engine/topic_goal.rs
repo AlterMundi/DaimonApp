@@ -10,8 +10,8 @@ use crate::contract::{ControllerRefusal, ControllerReply, TopicGoalChange};
 use crate::error::CoreError;
 use crate::ids::{ConversationId, OriginalId, Timestamp};
 use crate::model::{
-    AttemptState, AttemptVia, Author, ConsultScope, Conversation, GoalStatus, Original, Phase,
-    Report, ReportState, ReturnAddress, Turn, TurnState, Visibility, WordsOf,
+    AttemptState, AttemptVia, Author, ConsultScope, Conversation, Goal, GoalStatus, Original,
+    PEER_MESSAGES, Phase, Report, ReportState, ReturnAddress, Turn, TurnState, Visibility, WordsOf,
 };
 
 use super::Core;
@@ -31,8 +31,26 @@ impl TopicGoalChange {
             Self::Pause => "Pause",
             Self::Resume => "Resume",
             Self::Clear => "Mark complete",
+            Self::Show => {
+                return "Say what your own goal is: its objective, status and revision. Change nothing.".into();
+            }
+            Self::IfRevision { revision, then } => {
+                return format!(
+                    "Only if your own goal is at revision {revision}, and otherwise change nothing and say so: {}",
+                    then.words()
+                );
+            }
         };
         format!("{what} your own goal, unless a person paused it: then leave it and say so.")
+    }
+
+    /// An objective to set that says nothing.
+    fn blank(&self) -> bool {
+        match self {
+            Self::Set { objective } => objective.trim().is_empty(),
+            Self::IfRevision { then, .. } => then.blank(),
+            _ => false,
+        }
     }
 
     fn done(&self) -> &'static str {
@@ -41,8 +59,29 @@ impl TopicGoalChange {
             Self::Pause => "paused",
             Self::Resume => "resumed",
             Self::Clear => "cleared",
+            Self::Show | Self::IfRevision { .. } => "read",
         }
     }
+}
+
+/// A goal as whoever asked for it reads it.
+fn stands(goal: Option<&Goal>) -> String {
+    let Some(g) = goal else {
+        return "It has no goal (revision 0).".into();
+    };
+    let by = match &g.updated_by {
+        Author::Human { .. } => "a person".into(),
+        Author::Session { id, name, .. } => format!("#{}", name.as_ref().unwrap_or(id)),
+        _ => "that conversation".to_string(),
+    };
+    let paused = (g.paused_by.as_ref()).is_some_and(Author::is_human);
+    format!(
+        "Its goal is {}{} at revision {}, last changed by {by}. Objective: {}",
+        format!("{:?}", g.status).to_lowercase(),
+        if paused { " (a person paused it)" } else { "" },
+        g.revision,
+        g.objective
+    )
 }
 
 impl Core {
@@ -60,9 +99,7 @@ impl Core {
         change: TopicGoalChange,
     ) -> ControllerReply {
         let refused = |reason| ControllerReply::Refused { reason };
-        let blank =
-            matches!(&change, TopicGoalChange::Set { objective } if objective.trim().is_empty());
-        if to == conv.id || blank {
+        if to == conv.id || change.blank() {
             return refused(ControllerRefusal::InvalidArguments);
         }
         let inside = self.state.conversations.contains_key(&to);
@@ -109,7 +146,12 @@ impl Core {
             Visibility::Shared,
         );
         if let Some(mut c) = self.state.consultations.get(&cid).cloned() {
-            c.goal_change = Some(change);
+            match change {
+                TopicGoalChange::Show | TopicGoalChange::IfRevision { .. } => {
+                    c.goal_ask = Some(change);
+                }
+                _ => c.goal_change = Some(change),
+            }
             self.put_consultation(c);
         }
         ControllerReply::Ok {
@@ -129,6 +171,7 @@ impl Core {
             let anothers = match &o.author {
                 Author::Human { .. } => !self.human_authority(o),
                 Author::Session { words, .. } => *words == Some(WordsOf::Another),
+                Author::Module { name } => name == PEER_MESSAGES,
                 _ => false,
             };
             anothers.then(|| o.effective_author())
@@ -252,6 +295,22 @@ impl Core {
         })
     }
 
+    /// Shown in the conversation's topic, also where no person has written yet.
+    pub(super) fn notice_topic(&mut self, conversation: &ConversationId, text: String) {
+        let conv = self.state.conversations.get(conversation);
+        let surface = conv.and_then(|c| c.home_surface);
+        if !self.notice_home(conversation, Vec::new(), text.clone())
+            && let Some(surface) = surface
+        {
+            let topic = ReturnAddress {
+                surface,
+                conversation: conversation.0.clone(),
+                message: None,
+            };
+            self.notice(Some(conversation), topic, Vec::new(), text);
+        }
+    }
+
     /// Applies the change to the conversation's goal and shows it there. What
     /// holds it is the person's: a Stop, or a goal they paused, which no
     /// other conversation resumes, replaces or ends.
@@ -269,10 +328,23 @@ impl Core {
         if conv.arbiter {
             return no("an arbiter has no goal.");
         }
+        let goal = self.state.goals.get(conversation).cloned();
+        match change {
+            TopicGoalChange::Show => return (ReportState::Done, stands(goal.as_ref())),
+            TopicGoalChange::IfRevision { revision, then } => {
+                if goal.as_ref().map_or(0, |g| g.revision) == *revision {
+                    return self.change_topic_goal(conversation, then, by, from);
+                }
+                return no(&format!(
+                    "it is not at revision {revision} any more. {}",
+                    stands(goal.as_ref())
+                ));
+            }
+            _ => {}
+        }
         if conv.stop.is_some() {
             return no("a person stopped that conversation: they write /resume in that topic.");
         }
-        let goal = self.state.goals.get(conversation).cloned();
         let status = goal.as_ref().map(|g| g.status);
         if status == Some(GoalStatus::Paused)
             && goal
@@ -314,18 +386,7 @@ impl Core {
             "#{from} {what} the goal of this conversation (revision {}). Objective: {}",
             g.revision, g.objective
         );
-        // Shown in its topic also where no person has written yet.
-        let surface = conv.home_surface;
-        if !self.notice_home(conversation, Vec::new(), shown.clone())
-            && let Some(surface) = surface
-        {
-            let topic = ReturnAddress {
-                surface,
-                conversation: conversation.0.clone(),
-                message: None,
-            };
-            self.notice(Some(conversation), topic, Vec::new(), shown);
-        }
+        self.notice_topic(conversation, shown);
         let mut text = format!(
             "The goal was {what} (revision {}). Objective: {}",
             g.revision, g.objective

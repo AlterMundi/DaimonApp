@@ -807,6 +807,15 @@ impl FlagStore {
         Ok(owned || handover_of(&self.conn, key)?.is_some())
     }
 
+    /// True when something of the conversation waits for `engine` in the
+    /// journal, reserved by it or not.
+    pub fn waits(&self, key: &ConversationKey, engine: Engine) -> Result<bool, FlagError> {
+        Ok(
+            unclaimed_in(&self.conn, key, engine)? > 0
+                || unapplied_in(&self.conn, key, engine)? > 0,
+        )
+    }
+
     /// True when any conversation has an owner record or a handover in
     /// progress.
     pub fn any_engaged(&self) -> Result<bool, FlagError> {

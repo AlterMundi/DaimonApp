@@ -110,6 +110,21 @@ pub(crate) fn text(
         lines.push(format!("Messages waiting: {waiting}"));
     }
 
+    if config.arbiter.is_some() {
+        let quota = crate::core_config(config).arbiter_quota;
+        let usage = core.arbiter_usage(&id);
+        let used = (usage.iter()).map(|(_, u)| format!("#{}: {}", u.name, quota.words(u)));
+        let used: Vec<String> = used.collect();
+        lines.push(format!(
+            "Arbiter, requests by who asked: {}",
+            if used.is_empty() {
+                "none this week".into()
+            } else {
+                used.join("; ")
+            }
+        ));
+    }
+
     let objective = |g: &Goal| shortened(&g.objective, SHOWN, "… [cut: /goal shows it whole]");
     lines.push(match core.goal(&id) {
         Some(g) if g.status == GoalStatus::Paused => format!("Goal (paused): {}", objective(g)),

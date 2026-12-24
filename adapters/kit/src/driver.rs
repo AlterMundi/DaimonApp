@@ -1394,7 +1394,15 @@ fn topic_goal(tool: &str, args: &Value) -> Option<ControllerOp> {
         "goal_pause" => TopicGoalChange::Pause,
         "goal_resume" => TopicGoalChange::Resume,
         "goal_clear" => TopicGoalChange::Clear,
+        "goal_get" => TopicGoalChange::Show,
         _ => return None,
+    };
+    let change = match args["if_revision"].as_u64() {
+        Some(revision) if change != TopicGoalChange::Show => TopicGoalChange::IfRevision {
+            revision,
+            then: Box::new(change),
+        },
+        _ => change,
     };
     Some(ControllerOp::TopicGoal {
         to: ConversationId::new(to),
@@ -1870,6 +1878,10 @@ impl<B: Backend> Driver<B> {
             .unwrap_or_default();
         req.helper.clone_from(&exe);
         req.mcp = vec![exe, "--mcp".into(), req.socket.display().to_string()];
+        if self.kit.args.record.is_some() {
+            req.mcp.push("--placeholder".into());
+            req.mcp.push(format!("{}=on", crate::mcp::RECORD));
+        }
         for (k, v) in &config.placeholders {
             req.mcp.push("--placeholder".into());
             req.mcp.push(format!("{k}={v}"));
@@ -2202,6 +2214,12 @@ impl<B: Backend> Driver<B> {
             crate::context::QUOTA_BOUNDARY => format!("{note}{}", self.b.after_quota()),
             note => note.to_string(),
         });
+        let folder = Path::new(&self.journal.workspace);
+        let agreed = (self.kit.args.record.as_ref()).and_then(|r| r.shown(folder, inputs));
+        let note = match (note, agreed) {
+            (Some(note), Some(agreed)) => Some(format!("{note}\n\n{agreed}")),
+            (note, agreed) => note.or(agreed),
+        };
         let (at, continuity) = (Timestamp::now().rfc3339(), continuity.map(String::from));
         Ok(render::Content::Turn {
             seed,
@@ -3215,6 +3233,23 @@ impl<B: Backend> Driver<B> {
             match tool {
                 "status" => {
                     let _ = reply.send(json!({ "ok": true, "text": "reachable" }));
+                    return;
+                }
+                // The project's own record, not the core's: apart, as it may
+                // take a while.
+                "record_add" => {
+                    let Some(record) = self.kit.args.record.clone() else {
+                        let _ = reply.send(
+                            json!({ "ok": false, "text": "no work record is configured here" }),
+                        );
+                        return;
+                    };
+                    let (folder, args) = (PathBuf::from(&self.journal.workspace), args.clone());
+                    let actor = self.identity.clone();
+                    std::thread::spawn(move || {
+                        let (ok, text) = record.add(&folder, &actor, &args);
+                        let _ = reply.send(json!({ "ok": ok, "text": text }));
+                    });
                     return;
                 }
                 "goal_get" => ControllerOp::GoalGet,

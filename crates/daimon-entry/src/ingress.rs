@@ -17,7 +17,7 @@ use daimon_core::engine::{GoalChange, GoalReport, HumanGoal, Incoming};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConversationId, HumanId};
 use daimon_core::model::{
-    Audience, Author, AuthorEvidence, InputKind, ReturnAddress, Surface, WakeClass,
+    Audience, Author, AuthorEvidence, InputKind, PEER_MESSAGES, ReturnAddress, Surface, WakeClass,
 };
 use daimon_engine_flag::{
     ConversationKey, Engine, EntryPoint, FlagError, FlagStore, IngressKind, JournalEntry,
@@ -1554,7 +1554,14 @@ fn heartbeat(config: &Config, p: &Value, text: &str) -> Item {
     let mut batch = incoming(
         config,
         Author::Module {
-            name: "heartbeat".into(),
+            // Its messaging lane brings what others wrote (the one point
+            // where the items of a Matrix inbox enter): never anybody's
+            // authority here.
+            name: if p["heartbeat"]["lane"] == "messaging" {
+                PEER_MESSAGES.into()
+            } else {
+                "heartbeat".into()
+            },
         },
         Surface::Internal,
         text,

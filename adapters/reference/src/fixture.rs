@@ -27,8 +27,9 @@
 //! | `report=STATE` / `report=STATE:TEXT` | report the commission the input names as still open, or else the one the turn serves |
 //! | `wait_files=PATH\|PATH` | wait for all those files (`goal_wait`) |
 //! | `script=FILE` | the directives (and text) in FILE, read when the input comes |
+//! | `hand_over` | with `consult`: no question of its own, the message as it came |
 //! | `consulted_script=FILE` | the consulted side follows the script FILE |
-//! | `topic_goal=TO/CHANGE` / `topic_goal=TO/set:OBJECTIVE` | change another conversation's goal (`pause`, `resume`, `clear`) |
+//! | `topic_goal=TO/CHANGE` / `topic_goal=TO/set:OBJECTIVE` | change another conversation's goal (`pause`, `resume`, `clear`), or read it (`show`); `N?CHANGE` only at revision N |
 //! | `held=TO\|SECONDS\|CONDITION...` | consult TO once all conditions hold, or never after SECONDS: `file:PATH`, `after:COMMISSION`, `any:COMMISSION`, `time:SECONDS` |
 //! | `create_topic=NAME` | ask the core to create a topic named NAME (#1778) |
 //! | `hook_delay=MS` | the stop hook asks to continue only after MS |
@@ -127,6 +128,8 @@ struct Directives {
     draft: Option<String>,
     texts: Vec<String>,
     typed: bool,
+    /// Consult with no question of its own.
+    hand_over: bool,
     every_ms: Option<u64>,
     linger_ms: Option<u64>,
     tools: Option<u32>,
@@ -137,6 +140,32 @@ struct Directives {
 
 /// The reasoning efforts the fixture takes (`--check-config`).
 pub const EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
+
+/// The profile that serves a deploy canary's conversation on the production
+/// entry: no model, no quota, and an answer that proves the whole way
+/// (docs/daimon-deploy.md, Canary).
+const CANARY: &str = "canary";
+const CANARY_EXPLANATION: &str = "Soy el topic de prueba de los despliegues: acá no converso. / This is the deploy test topic: I don't chat here.";
+
+/// The nonce daimon-deploy sent (`canary-` and 32 hexadecimal digits).
+fn canary_nonce(text: &str) -> Option<&str> {
+    text.match_indices("canary-").find_map(|(at, _)| {
+        let nonce = text.get(at..at + 39)?;
+        let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+        nonce[7..].chars().all(hex).then_some(nonce)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn the_canary_finds_its_nonce_and_nothing_else() {
+    let nonce = format!("canary-{}", "0a".repeat(16));
+    assert_eq!(
+        canary_nonce(&format!("the canary-topic {nonce}.")),
+        Some(nonce.as_str())
+    );
+    assert_eq!(canary_nonce("canary-ñandú says canary-0a0a"), None);
+}
 
 fn parse(text: &str) -> Directives {
     let text = &scripted(text);
@@ -173,6 +202,7 @@ fn parse(text: &str) -> Directives {
                 "person" => d.person = Some(value),
                 "wait_files" => d.wait_files = Some(value),
                 "consulted_script" => d.consulted_script = Some(value),
+                "hand_over" => d.hand_over = true,
                 "create_topic" => d.create_topic = Some(value),
                 "topic_goal" => d.topic_goal = Some(value),
                 "held" => d.held = Some(value),
@@ -265,17 +295,30 @@ fn own_work(c: &Current) -> Vec<ControllerOp> {
             why: why.into(),
         });
     }
-    if let Some((to, change)) = (c.directives.topic_goal.as_ref()).and_then(|g| g.split_once('/')) {
+    if let Some((to, asked)) = (c.directives.topic_goal.as_ref()).and_then(|g| g.split_once('/')) {
+        let change = |change: &str| match change.split_once(':') {
+            Some((_, objective)) => TopicGoalChange::Set {
+                objective: objective.into(),
+            },
+            None if change == "show" => TopicGoalChange::Show,
+            None if change == "pause" => TopicGoalChange::Pause,
+            None if change == "resume" => TopicGoalChange::Resume,
+            None => TopicGoalChange::Clear,
+        };
+        // `N?CHANGE`: only while it is at revision N.
+        let asked = match asked
+            .split_once('?')
+            .and_then(|(n, c)| Some((n.parse().ok()?, c)))
+        {
+            Some((revision, then)) => TopicGoalChange::IfRevision {
+                revision,
+                then: Box::new(change(then)),
+            },
+            None => change(asked),
+        };
         ops.push(ControllerOp::TopicGoal {
             to: ConversationId::new(to),
-            change: match change.split_once(':') {
-                Some((_, objective)) => TopicGoalChange::Set {
-                    objective: objective.into(),
-                },
-                None if change == "pause" => TopicGoalChange::Pause,
-                None if change == "resume" => TopicGoalChange::Resume,
-                None => TopicGoalChange::Clear,
-            },
+            change: asked,
         });
     }
     if let Some(held) = &c.directives.held {
@@ -853,7 +896,12 @@ impl Fixture {
             .map(|i| i.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let directives = parse(&text);
+        // The deploy canary follows nothing it reads.
+        let directives = if self.profile.name == CANARY {
+            Directives::default()
+        } else {
+            parse(&text)
+        };
         if directives.repeat_continuations {
             self.record.repeat = true;
         }
@@ -1034,6 +1082,11 @@ impl Fixture {
             if let Some(ms) = c.directives.consulted_slow {
                 let _ = write!(question, " [fixture:slow={ms}]");
             }
+            let mut visibility = Visibility::Private;
+            if c.directives.hand_over {
+                question.clear();
+                visibility = Visibility::Shared;
+            }
             Self::emit(&AdapterEvent::ControllerCall {
                 call,
                 turn: Some(turn.clone()),
@@ -1041,7 +1094,7 @@ impl Fixture {
                     to: ConversationId::new(to),
                     question,
                     scope,
-                    visibility: Visibility::Private,
+                    visibility,
                 },
             });
         }
@@ -1327,6 +1380,13 @@ impl Fixture {
     }
 
     fn compose(&self, c: &Current) -> Vec<ResultPart> {
+        if self.profile.name == CANARY {
+            let asked = c.inputs.iter().find_map(|i| canary_nonce(&i.text));
+            return vec![ResultPart {
+                text: asked.map_or(CANARY_EXPLANATION.into(), |n| format!("Canary reply {n}")),
+                audience: None,
+            }];
+        }
         if c.continuation && parse(&self.goal.objective).reply_empty {
             return Vec::new();
         }

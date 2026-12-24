@@ -1675,6 +1675,7 @@ fn carry_more(
             commission: None,
             withdrawn: false,
             goal_change: None,
+            goal_ask: None,
             also_for: None,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),

@@ -18,6 +18,12 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # person=WHAT/WHY opens something for the person, report=STATE:TEXT
         # says where the commission named in the prompt stands, with the tool.
         'person', 'report',
+        # record_add=TITLE records an agreement in the project's work record
+        # and the answer says what the tool said; topic_goal=TO/CHANGE is the
+        # goal tool on another conversation (CHANGE: show, pause, resume,
+        # clear, set:OBJECTIVE; N?CHANGE only at revision N).
+        # worker=LABEL|PATH registers external work whose end is the file PATH.
+        'record_add', 'topic_goal', 'worker',
         'consulted_slow', 'goal', 'goal_clear', 'goal_read', 'hook_delay', 'env_probe', 'skill', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
         'nested', 'result_only', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
@@ -278,7 +284,7 @@ def controller(mcp_spec, d, prompt, refuses=None):
     if not mcp_spec:
         return None, None
     consulted = hook = None
-    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('goal_read') or d.get('env_probe') or d.get('person') or d.get('report')
+    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('goal_read') or d.get('env_probe') or d.get('person') or d.get('report') or d.get('record_add') or d.get('topic_goal') or d.get('worker')
     if not need:
         return None, None
     m = Mcp(*mcp_spec, refuses)
@@ -314,6 +320,19 @@ def controller(mcp_spec, d, prompt, refuses=None):
             state, _, why = d['report'].partition(':')
             named = re.search(r'commission (\S+), which is still open', prompt)
             m.tool('report', {'commission': named[1] if named else '', 'state': state, 'text': why})
+        if d.get('record_add'):
+            ok, text = m.tool('record_add', {'title': d['record_add']})
+            hook = f'record_add {"ok" if ok else "refused"}: {text}'
+        if d.get('worker'):
+            label, path = d['worker'].split('|', 1)
+            m.tool('register_worker', {'label': label, 'file': path, 'every_seconds': 10})
+        if d.get('topic_goal'):
+            to, change = d['topic_goal'].split('/', 1)
+            revision, asked, then = change.partition('?')
+            change, _, objective = (then if asked else change).partition(':')
+            m.tool('goal_get' if change == 'show' else f'goal_{change}', {
+                'conversation': to, **({'objective': objective} if objective else {}),
+                **({'if_revision': int(revision)} if asked else {})})
         if d.get('env_probe'):
             ok, text = m.tool('status', {})
             try:

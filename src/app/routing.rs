@@ -331,6 +331,22 @@ pub(super) fn explicit(text: &str) -> bool {
     explicit_selector(text).is_some() || text.starts_with("/interaction")
 }
 
+/// Whether this Gateway itself sends on a `#Topic ...` typed in the app to the
+/// general: no general of this engine reads it, and it names one other
+/// conversation.
+pub(super) fn picked_for_gateway(app: &App, key: SessionKey, text: &str) -> Result<bool> {
+    let flag = &app.shared.engine_flag;
+    let Some((name, _)) = explicit_selector(text) else {
+        return Ok(false);
+    };
+    let Ok(cfg) = profile(&app.shared) else {
+        return Ok(false);
+    };
+    Ok(key == cfg.entry()
+        && matches!(cfg.resolve(name)[..], [topic] if topic != key)
+        && (flag.old_engine_off() || flag.foreign(key)?))
+}
+
 fn route(message: &Message) -> ReturnRoute {
     ReturnRoute {
         chat_id: message.chat.id,
@@ -2637,6 +2653,13 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // never held by a handler that is gone.
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     if route == crate::engine_flag::Route::Journaled {
+        if request.is_none() {
+            let source = app.shared.store.interaction_source(&i.id, human)?;
+            if source.channel == "conversation" && source.origin.message_id.is_none() {
+                let at = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
+                super::new_core::say_asleep(app, i.target, &source.event_id, Some(at));
+            }
+        }
         return Ok(());
     }
     // Test hook (journeys, review r11): fail right after the admission.

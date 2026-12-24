@@ -2982,6 +2982,44 @@
             "change"
           ],
           "type": "object"
+        },
+        {
+          "description": "Change nothing: say what it is, with its revision (1.24).",
+          "properties": {
+            "change": {
+              "const": "show",
+              "type": "string"
+            }
+          },
+          "required": [
+            "change"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Only while the goal is at this revision, so nobody undoes what they\nhave not read (1.24). An earlier core reads no such change and is\nasked it in words.",
+          "properties": {
+            "change": {
+              "const": "if_revision",
+              "type": "string"
+            },
+            "revision": {
+              "description": "The revision the caller read.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "then": {
+              "$ref": "#/$defs/TopicGoalChange",
+              "description": "The change."
+            }
+          },
+          "required": [
+            "change",
+            "revision",
+            "then"
+          ],
+          "type": "object"
         }
       ]
     },

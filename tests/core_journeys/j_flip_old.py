@@ -1796,7 +1796,7 @@ def r3_reports_only_a_seed_it_read_back():
         x.close()
 
 
-run([('M5 r2: the portable route receives the history after R3, the original kept', claude_route_recalls_after_r3_once_and_keeps_the_original),
+JOURNEYS = [('M5 r2: the portable route receives the history after R3, the original kept', claude_route_recalls_after_r3_once_and_keeps_the_original),
      ('M5 r3: a different pending seed fails the import and both are kept', a_different_pending_seed_fails_the_import_and_both_are_kept),
      ('M5 r4: R3 reports only a seed it read back', r3_reports_only_a_seed_it_read_back),
      ('M5 r1: an export only reads; prepare-r2 registers the selected topic before the owner changes', export_reads_and_prepare_r2_registers),
@@ -1825,4 +1825,7 @@ run([('M5 r2: the portable route receives the history after R3, the original kep
       lambda: queued_instruction_runs_once_back_on_the_old_engine(stopped=True)),
      ('M4 an instruction the new core never sent runs once back on the old engine (review r7)', queued_instruction_runs_once_back_on_the_old_engine),
      ('M4 a real DaimonApp send while the new core owns the entry conversation, and back', real_daimonapp_send),
-     ('M4 flip of a real old-engine conversation old -> new -> old, late message and late return at each flip, crash on each side', real_old_engine_flip)])
+     ('M4 flip of a real old-engine conversation old -> new -> old, late message and late return at each flip, crash on each side', real_old_engine_flip)]
+
+if __name__ == '__main__':
+    run(JOURNEYS)

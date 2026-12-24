@@ -642,6 +642,36 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
     flag.admit(key, EntryPoint::Telegram, kind, &dedup, payload)
 }
 
+/// Tells an allowed person that what they sent waits: this engine owns the
+/// conversation and is switched off (`old_engine_off`).
+async fn say_asleep(app: &App, update: &Update) {
+    let (from, message) = match (&update.callback_query, &update.message) {
+        (Some(callback), _) => (Some(&callback.from), callback.message.as_ref()),
+        // Not Telegram's own service messages (a Topic created or renamed).
+        (None, Some(message)) if message.text.is_some() || message.has_own_attachment() => {
+            (message.from.as_ref(), Some(message))
+        }
+        _ => return,
+    };
+    let (Some(from), Some(message)) = (from.filter(|from| !from.is_bot), message) else {
+        return;
+    };
+    let key = SessionKey::new(message.chat.id, message.message_thread_id);
+    let shared = &app.shared;
+    if !shared.engine_flag.asleep(key).unwrap_or(false)
+        || !matches!(shared.store.get_user(from.id), Ok(Some(user)) if user.allowed)
+    {
+        return;
+    }
+    let text = super::new_core::asleep_text(app);
+    if let Err(error) = app
+        .send_plain_status(message.chat.id, message.message_thread_id, text)
+        .await
+    {
+        tracing::warn!("Could not say that the old engine is off: {error:#}");
+    }
+}
+
 /// A topic born on the new engine has no session here, and DaimonApp and the
 /// Mini App show a conversation under its human's session (#1917). The first
 /// message of an allowed human makes the same inert anchor a request of that
@@ -714,6 +744,7 @@ pub(super) async fn run_journaled_update(app: &App, update: Update) {
             if let Err(error) = app.shared.store.mark_update_journaled(update.update_id) {
                 tracing::error!("Could not record a journaled Telegram update: {error:#}");
             }
+            say_asleep(app, &update).await;
             return;
         }
         Err(error) => {

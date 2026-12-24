@@ -104,10 +104,14 @@ pub(super) const OPERATIONS: &[(&str, &str)] = &[
         "coordination_graph",
         "Read the coordination graph of the requests between topics.",
     ),
+    (
+        "live_context",
+        "The language of a voice dialogue ({action, dialogue, ...}): read, part, incorporate, checkpoint, guide, guide_status. Each batch arrives by itself with the exact calls to make; copy them.",
+    ),
 ];
 
 /// Why the rest of the old general's catalog is not here.
-const NOT_HERE: &str = "Not served for a conversation of the new core. Use the core's own tools: consult (session_request), create_topic (create), goal_set/goal_get/goal_clear (session_goal for this conversation). Operations that need a human original of the old engine (dispatch, workflow_declare, goal_prepare/decide/execute, questions, routes, human tasks) wait for originals attested across engines (#1778).";
+const NOT_HERE: &str = "Not served for a conversation of the new core. Use the core's own tools: consult (session_request; with no question it hands over the person's message word for word, as dispatch did; with hold, one step after another, as workflow_declare did), create_topic (create), the goal_* tools with `conversation` for another topic's goal (goal_prepare/decide/execute) and without it for this one's, record_add for a new agreement. Questions and tasks for the person: consult to the person.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -216,6 +220,7 @@ pub(super) async fn command(app: &App, human: i64, raw: &str) -> Result<Value> {
             )
             .await
         }
+        "live_context" => super::dialogue::live_context(app, key, human, arguments).await,
         "goal_inspect" => super::goals::inspect(app, human, arguments).await,
         "coordination_graph" => Ok(serde_json::to_value(app.shared.store.coordination_graph(
             human,
@@ -242,6 +247,7 @@ mod tests {
             "matrix_response",
             "workflow_advance",
             "goal_inspect",
+            "live_context",
         ] {
             assert!(operations.contains_key(wanted), "{wanted}");
         }

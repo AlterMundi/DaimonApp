@@ -2803,6 +2803,7 @@ async fn flagged_claude_topic(fixture: &mut Fixture, text: &str) -> (App, Sessio
         topics: vec!["*".into()],
         cross_engine: true,
         doors: Default::default(),
+        old_engine_off: false,
         new_topic_door: None,
     });
     let app = App::bootstrap(fixture.config.clone()).await.unwrap();

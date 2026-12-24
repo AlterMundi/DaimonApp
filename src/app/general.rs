@@ -673,6 +673,10 @@ async fn enqueue_inner(
 ) -> Result<()> {
     let store = &app.shared.store;
     anyhow::ensure!(
+        !app.shared.engine_flag.old_engine_off(),
+        "The old engine is switched off: the general's delivery stays retained"
+    );
+    anyhow::ensure!(
         store.general_delivery_queue(&record.id)?,
         "General delivery is not known unsent"
     );

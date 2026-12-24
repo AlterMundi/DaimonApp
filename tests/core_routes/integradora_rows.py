@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""What reaches the daimon's general conversation and the topics it works
+with, as their harness reads it: the production entry, the adapter of each
+harness, the native fixtures and a fake Bot API. No account and no network.
+
+S. the general reads, on every surface, who wrote and with what.
+H. a general served by Claude takes the heartbeat and the topics' returns as
+   inputs of their own, each with its author, after the turn that runs.
+W. on every harness, an answer, the end of external work and the outcome of
+   another topic's goal come back as attributed inputs, once each.
+Q. a message queued before the owner took its writer's account from the
+   paired human is read, when its turn comes, as nobody's authority.
+K. a topic that is handed work reads its project's open agreements and
+   records a new one with one call.
+
+usage: integradora_rows.py <daimon-test-entry> <daimon-reference-adapter>
+(daimon-entry, daimon-engine-flag and the adapters are taken from beside them)
+"""
+import contextlib
+import json
+import os
+import pathlib
+import re
+import sys
+import tempfile
+import time
+
+import topic_rows
+from topic_rows import Asker, history, topic  # noqa: F401  (sets the path of the journeys)
+from harness import FakeBot, run  # noqa: E402
+from j_direct import Node, answers, asked, flag_cli  # noqa: E402
+from j_files import wait  # noqa: E402
+from j_topic_goal import goal, shown  # noqa: E402
+
+RECORD = str(pathlib.Path(__file__).resolve().parents[1] / 'native_fixtures' / 'work_record.py')
+GENERAL = {'role': {'name': 'general'}}
+
+
+def paired(root, *telegram):
+    """The owner's file of who the paired human is."""
+    path = root / 'human.json'
+    path.unlink(missing_ok=True)
+    path.write_text(json.dumps({'name': 'Ada', 'identifiers': [
+        *({'client': 'telegram', 'id': i} for i in telegram), {'client': 'web', 'id': '100'}]}))
+    path.chmod(0o600)
+    return str(path)
+
+
+def line(x, needle):
+    """The one input of the harness with this text, from its author on."""
+    found = {m.group(0) for text in history(x) for m in re.finditer(rf'^\S.*{re.escape(needle)}.*$', text, re.M)}
+    assert len(found) == 1, (needle, found)
+    return found.pop()
+
+
+def served(*made):
+    """Each conversation is served by the production entry."""
+    for x in made:
+        assert pathlib.Path(os.readlink(f'/proc/{x.entry.pid}/exe')).name == 'daimon-entry', x.key
+
+
+@contextlib.contextmanager
+def nodes(route, **own):
+    """Alpha on a route's own adapter, and Beta on the reference one."""
+    with tempfile.TemporaryDirectory(prefix='core-general-') as tmp, contextlib.closing(FakeBot()) as bot:
+        root, made = pathlib.Path(tmp), []
+        Node.own = own
+        try:
+            made.append(Asker(route, root / 'alpha', bot, root / 'flag.sqlite', 8, 'Alpha'))
+            made.append(Node(root / 'beta', bot, root / 'flag.sqlite', 9, 'Beta'))
+            served(*made)
+            yield *made, root
+        finally:
+            Node.own = {}
+            for n in made:
+                n.close()
+
+
+def who_and_with_what():
+    with topic('claude-agent-sdk', human_identity=lambda root: paired(root, '100'), **GENERAL) as x:
+        served(x)
+
+        def app(ident, text, **more):
+            x.flag('admit', x.key, 'old', 'web', 'human', f'web:{ident}', json.dumps({
+                'client_id': ident, 'text': text, 'author': 100,
+                'return': {'surface': 'web', 'conversation': x.key, 'message': ident}, **more}))
+        x.say('From the topic [fixture:reply=Here in the topic]')
+        wait('the answer in the topic', lambda: x.texts('Here in the topic'))
+        def seen(text):
+            wait(text, lambda: any(text in d['text'] for d in x.observe()['deliveries']) and all(
+                t['result'] for t in x.observe()['turns']), 30)
+        app('a1', 'From the app [fixture:reply=Here in the app]', client={'surface': 'daimonapp-web', 'device': 'phone'})
+        seen('Here in the app')
+        app('a2', 'Said aloud [fixture:reply=Here for the voice]', client={'surface': 'holodeck', 'device': 'headset'}, voice=True)
+        seen('Here for the voice')
+        x.flag('admit', x.key, 'old', 'heartbeat', 'return', 'heartbeat:1', json.dumps({
+            'heartbeat': {'return_id': 'r1', 'revision': '1', 'lane': 'reports'}, 'dedup': 'heartbeat:1',
+            'text': 'A report changed [fixture:reply=Seen the report]'}))
+        wait('the report is answered in the topic', lambda: x.texts('Seen the report'), 30)
+        for needle, frame in [
+                ('From the topic', 'Ada (your paired human, through Telegram, device not known, authenticated by the gateway)'),
+                ('From the app', 'Ada (your paired human, through DaimonApp web on a phone, authenticated by the gateway)'),
+                ('Said aloud', 'Ada (your paired human, through DaimonApp web with Holodeck on a headset, authenticated by the gateway) (voice transcript)'),
+                ('A report changed', 'module:heartbeat')]:
+            assert line(x, needle).startswith(frame), (needle, line(x, needle))
+        assert not x.texts('Here in the app') and x.texts('Seen the report'), 'answered on another surface'
+
+
+def the_general_on_claude():
+    with nodes('claude-agent-sdk', Alpha=GENERAL) as (alpha, beta, root):
+        alpha.say('Ask Beta how it goes [fixture:consult=Beta,consulted_slow=9000]')
+        wait('the request at Beta', lambda: asked(beta))
+        alpha.say('Long work of mine [fixture:slow=5000,reply=The long work is done]')
+        wait('the long turn', lambda: any('Long work of mine' in t for t in history(alpha)))
+        flag_cli(alpha.flag_path, 'admit', alpha.key, 'old', 'heartbeat', 'return', 'heartbeat:1', json.dumps({
+            'heartbeat': {'return_id': 'r1', 'revision': '1', 'lane': 'reports'}, 'dedup': 'heartbeat:1',
+            'text': 'A disk fills up [fixture:reply=I looked at the disk]'}))
+        wait('the heartbeat is answered in the topic', lambda: shown(alpha, 'I looked at the disk'), 40)
+        assert not answers(alpha, 'Beta'), 'Beta answered before'
+        [back] = wait("Beta's answer", lambda: answers(alpha, 'Beta'), 40)
+        wait('everything read', lambda: all(o['outcome'] in ('settled', 'answered') for o in alpha.observe()['originals']), 40)
+        view = alpha.observe()
+        turns = {o: t['id'] for t in view['turns'] for o in t['originals']}
+        [batch] = [o for o in view['originals'] if o['author'].get('name') == 'heartbeat']
+        [person] = [o for o in view['originals'] if o['text'].startswith('Long work')]
+        assert len({turns[o] for o in (person['id'], batch['id'], back['id'])}) == 3, 'not turns of their own'
+        assert line(alpha, 'A disk fills up').startswith('module:heartbeat: '), line(alpha, 'A disk fills up')
+        told = [t for t in history(alpha) if re.search(r'^conversation:Beta', t, re.M)]
+        assert len(told) == 1 and back['text'].splitlines()[0][:40] in told[0], (told, back)
+        assert len(shown(alpha, 'I looked at the disk')) == 1 and len(answers(alpha, 'Beta')) == 1
+
+
+def returns(route):
+    with nodes(route) as (alpha, beta, root):
+        beta.say('/goal Mind the store', control={'command': '/goal', 'args': 'Mind the store'})
+        wait("Beta's goal", lambda: goal(beta).get('status') == 'active')
+        done = root / 'build.done'
+        alpha.say(f'Start it all [fixture:consult=Beta,worker=the build|{done}]')
+        wait("Beta's answer", lambda: answers(alpha, 'Beta'), 30)
+        wait('the work is registered', lambda: len(alpha.observe()['consultations']) == 2)
+        alpha.say('And let Beta rest [fixture:topic_goal=Beta/pause]')
+        wait('the goal rests', lambda: goal(beta).get('status') == 'paused', 30)
+        done.write_text('0\n')
+        wanted = {'conversation:Beta': 2, 'module:': 1}
+
+        def back():
+            heads = [m.group(0) for t in history(alpha) for m in re.finditer(r'^(conversation:Beta|module:)', t, re.M)]
+            return {h: heads.count(h) for h in wanted}
+        wait('the three returns are read', lambda: back() == wanted, 60)
+        alpha.restart()
+        time.sleep(3)
+        assert back() == wanted, back()
+        said = '\n'.join(history(alpha))
+        assert 'the build' in said and 'exit code 0' in said and 'The goal was paused' in said, said[-3000:]
+        people = [o for o in alpha.observe()['originals'] if o['author']['kind'] == 'human']
+        assert len(people) == 2, people
+
+
+def rechecked():
+    with nodes('claude-agent-sdk') as (alpha, beta, root):
+        path = alpha.root / 'entry.json'
+        config = json.loads(path.read_text())
+        config['human_identity'] = paired(root, '100', '200')
+        path.write_text(json.dumps(config))
+        alpha.restart()
+        beta.say('/goal Mind the store', control={'command': '/goal', 'args': 'Mind the store'})
+        wait("Beta's goal", lambda: goal(beta).get('status') == 'active')
+        alpha.say('Good day to you [fixture:reply=Ready]', person=200)
+        wait('the first answer', lambda: shown(alpha, 'Ready'))
+        assert line(alpha, 'Good day').startswith('Ada (your paired human, through Telegram'), line(alpha, 'Good day')
+        alpha.say('/stop', control={'command': '/stop', 'args': ''})
+        wait('stopped', lambda: alpha.observe()['conversations'][0]['stopped'])
+        alpha.say('Let Beta rest [fixture:topic_goal=Beta/pause,reply=Tried it]', person=200)
+        [o] = wait('it is queued', lambda: [o for o in alpha.observe()['originals'] if 'Let Beta rest' in o['text']])
+        assert o['outcome'] in ('queued', 'held') and o['author'] == {'kind': 'human', 'id': '200'}, o
+        paired(root, '100')
+        alpha.restart()
+        alpha.say('/resume', control={'command': '/resume', 'args': ''})
+        wait('it is read', lambda: shown(alpha, 'Tried it'), 30)
+        read = line(alpha, 'Let Beta rest')
+        assert read.startswith('human:200 (through Telegram, device not known; not your paired human'), read
+        time.sleep(2)
+        assert goal(beta)['status'] == 'active' and not asked(beta), 'on an account the owner had taken away'
+        [again] = [q for q in alpha.observe()['originals'] if q['id'] == o['id']]
+        assert (again['author'], again['conversation']) == (o['author'], o['conversation']), again
+        alpha.say('Let it rest, I say [fixture:topic_goal=Beta/pause]')
+        wait('on their word it does', lambda: goal(beta)['status'] == 'paused', 30)
+
+
+def agreements(route):
+    with nodes(route) as (alpha, beta, root):
+        record = root / 'record'
+        record.mkdir()
+        (record / 'project.json').write_text('{"name": "example"}')
+        (record / 'items.json').write_text(json.dumps([
+            {'alias': 'eg-1', 'title': 'Keep the well open', 'state': 'open'},
+            {'alias': 'eg-2', 'title': 'Paint the door', 'state': 'in-progress'}]))
+        owner = root / 'work-record.json'
+        owner.write_text(json.dumps({'root': str(record), 'command': [sys.executable, RECORD]}))
+        path = alpha.root / 'entry.json'
+        config = json.loads(path.read_text())
+        config['adapter']['args'] = [*config['adapter']['args'], '--option', f'work-record={owner}']
+        path.write_text(json.dumps(config))
+        # Its own start writes the configuration again.
+        alpha.start = lambda: Node.start(alpha)
+        alpha.restart()
+        alpha.say('Good morning')
+        wait('its turn', lambda: any('Good morning' in t for t in history(alpha)))
+        assert not any('Open agreements' in t for t in history(alpha)), 'shown to a person'
+        beta.say('We agreed to ship on Friday: go ahead [fixture:consult=Alpha,hand_over,record_add=Ship on Friday]')
+        wait('the request at Alpha', lambda: asked(alpha))
+        items = wait('the new agreement', lambda: (lambda i: i if len(i) == 3 else None)(
+            json.loads((record / 'items.json').read_text())), 30)
+        assert items[-1]['title'] == 'Ship on Friday' and items[-1]['actor'], items
+        [given] = [t for t in history(alpha) if 'Open agreements' in t]
+        assert given.index('eg-2 [in-progress] Paint the door') < given.index('eg-1 [open] Keep the well open'), given
+        [back] = wait('the answer names it', lambda: answers(beta, 'Alpha'), 30)
+        assert f"Record: {items[-1]['alias']}" in back['text'], back
+        assert len(json.loads((record / 'items.json').read_text())) == 3
+
+
+if __name__ == '__main__':
+    run([('S the general reads who wrote and with what, from Telegram, the app, voice and the heartbeat', who_and_with_what),
+         ('H Claude: heartbeat and returns reach the general as attributed inputs after the running turn', the_general_on_claude),
+         ('W Claude: an answer, the end of work and a goal\'s outcome return as attributed inputs, once', lambda: returns('claude-agent-sdk')),
+         ('W Codex: an answer, the end of work and a goal\'s outcome return as attributed inputs, once', lambda: returns('codex')),
+         ('W Antigravity: an answer, the end of work and a goal\'s outcome return as attributed inputs, once', lambda: returns('acp-antigravity')),
+         ('W Muse: an answer, the end of work and a goal\'s outcome return as attributed inputs, once', lambda: returns('acp-muse')),
+         ('Q a queued message is read by what its writer is when its turn comes', rechecked),
+         ('K Claude: a topic handed work reads the open agreements and records a new one', lambda: agreements('claude-agent-sdk')),
+         ('K Codex: a topic handed work reads the open agreements and records a new one', lambda: agreements('codex'))])
