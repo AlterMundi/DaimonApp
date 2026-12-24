@@ -267,16 +267,16 @@ def picked(x, beta):
     wait('its result in the app', lambda: results('PUMP-RESULT')['app'], 60)
     x.submit(text, ident)  # the same message once more
     time.sleep(3)
-    topic = results('conversation:Beta said')['topic']
+    before = results('conversation:Beta said')
     direct = len(x.observe()['turns']) - turns
     x.j.admit('#Beta And at the tank [fixture:consult=Beta,hand_over]', topic=1)
     wait('Beta has that too', lambda: heard('And at the tank'), 60)
     back = 'conversation:Beta said'
-    wait('its result in the topic', lambda: results(back)['topic'] > topic, 60)
+    wait('its result in the topic', lambda: results(back)['topic'] > before['topic'], 60)
     time.sleep(3)
     [pump], [tank] = heard('Look at the pump'), heard('And at the tank')
     counts = {'authors': [(o['author']['kind'], o['author'].get('words')) for o in (pump, tank)],
-              'results': [results('PUMP-RESULT'), {**(r := results(back)), 'topic': r['topic'] - topic}],
+              'results': [results('PUMP-RESULT'), {k: n - before[k] for k, n in results(back).items()}],
               'handed_over': 'handed over word for word' in tank['text'], 'pump_read_by_the_general': x.harness_read('Look at the pump'),
               'its_turns_for_the_pump': direct, 'old_native_turns': x.native_starts() - x.old_starts}
     assert counts == {'authors': [('human', None), ('session', 'person')], 'results': [{'app': 1, 'topic': 0}, {'app': 0, 'topic': 1}],
