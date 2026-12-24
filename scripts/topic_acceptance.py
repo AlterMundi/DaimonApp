@@ -427,9 +427,15 @@ def not_read(db, sessions, chat, topic):
     `sessions` is of (a transcript's file has its session's id), as
     (harness, what it is)."""
     read = {pathlib.Path(p).stem for p in sessions}
-    ran = db.execute(f'SELECT DISTINCT execution_harness, native_thread_id FROM turns WHERE session_id IN {S}',
-                     {'chat': chat, 'topic': topic}).fetchall()
-    ran = {(FAMILIES.get(h or 'codex', h), native) for h, native in ran}
+    at = {'chat': chat, 'topic': topic}
+    # A turn with no native session whose instruction the engine kept as never sent was given nothing.
+    phases = {}
+    for turn, phase, native in db.execute("SELECT json_extract(doc, '$.local_turn'), phase, json_extract(doc, '$.native_thread')"
+                                          f' FROM interaction_instructions WHERE session_id IN {S}', at):
+        phases.setdefault(turn, set()).add((phase, native))
+    ran = {(FAMILIES.get(h or 'codex', h), native) for turn, h, native in db.execute(
+               f'SELECT id, execution_harness, native_thread_id FROM turns WHERE session_id IN {S}', at)
+           if native or phases.get(turn) != {('retained_unsent', None)}}
     out = sorted((h, f'the {h} session {native}') for h, native in ran if native and native not in read)
     # Turns that name no session, in a topic with none read.
     if not read and ('claude', None) in ran and not any(h == 'claude' for h, _ in out):
@@ -451,21 +457,45 @@ def naming(path, word):
                 at = whole.find(word, end)
 
 
+# What Claude answers in the place of a server that it cannot sign in to: no call reached it.
+NO_SIGN_IN = re.compile(r'Incompatible auth server\b.*\bdoes not support dynamic client registration')
+
+
+def refused_calls(file):
+    """The calls of a transcript that ended at a sign-in that cannot be made, by their id."""
+    out = set()
+    for line in naming(file, b'Incompatible auth server'):
+        content = (json.loads(line).get('message') or {}).get('content')
+        for c in content if isinstance(content, list) else []:
+            if isinstance(c, dict) and c.get('type') == 'tool_result' and c.get('is_error') is True:
+                said = c.get('content')
+                if isinstance(said, list):
+                    said = said[0].get('text') if len(said) == 1 and isinstance(said[0], dict) else None
+                if isinstance(said, str) and NO_SIGN_IN.match(said.strip()):
+                    out.add(c.get('tool_use_id'))
+    return out - {None}
+
+
 def session_servers(path):
-    """{server: calls} of a Claude session's own transcript and its subagents':
-    every MCP server it was ever offered. Names only."""
-    out, name, path = {}, re.compile(r'mcp__(.+?)__'), pathlib.Path(path)
+    """({server: calls}, {server: calls refused at sign-in}) of a Claude session's
+    own transcript and its subagents': in the first, every MCP server it was ever
+    offered, without the calls of the second. Names only."""
+    out, refused, name, path = {}, {}, re.compile(r'mcp__(.+?)__'), pathlib.Path(path)
     for file in (path, *sorted((path.with_suffix('') / 'subagents').glob('**/*.jsonl'))):
+        shut = refused_calls(file)
         for line in naming(file, b'"mcp__'):
             said = json.loads(line)
             offered = (said.get('attachment') or {}).get('addedNames') or []
             content = (said.get('message') or {}).get('content')
-            calls = [c.get('name', '') for c in content if isinstance(c, dict) and c.get('type') == 'tool_use'] \
+            calls = [(c.get('name', ''), c.get('id')) for c in content if isinstance(c, dict) and c.get('type') == 'tool_use'] \
                 if isinstance(content, list) else []
-            for tool, n in [*((t, 0) for t in offered if isinstance(t, str)), *((t, 1) for t in calls)]:
+            for tool, n in [*((t, 0) for t in offered if isinstance(t, str)), *((t, 0 if i in shut else 1) for t, i in calls)]:
                 if m := name.match(tool):
                     out[m[1]] = out.get(m[1], 0) + n
-    return out
+            for tool, i in calls:
+                if i in shut and (m := name.match(tool)):
+                    refused[m[1]] = refused.get(m[1], 0) + 1
+    return out, refused
 
 
 def listed(entry):
@@ -500,6 +530,12 @@ def lost(old, new):
     return sorted(n for n in old if (same := RENAMED.get(n, (n,))) and not set(same) & set(new))
 
 
+def is_arbiter(gateway, chat, topic):
+    """Whether the old engine's configuration names it as an arbiter now."""
+    config = tomllib.loads(pathlib.Path(gateway).read_text()).get('interaction') or {}
+    return config.get('chat_id') == chat and any(a['topic_id'] == topic for a in config.get('arbiter_topics') or [])
+
+
 def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door=None, gateway=None):
     if name.startswith('gateway.'):
         # Of the Gateway, not of the entry: in its `[interaction]`, or for one of its bodies.
@@ -514,10 +550,9 @@ def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door
     if name.startswith('mcp:'):
         return any(name[4:] in n for n in listed(entry))
     if name == 'arbiter':
-        # Only one that others consulted has to be one: who asks sets nothing.
-        # With no quota it is there and empty.
-        return isinstance(entry.get('arbiter'), dict) or not db.execute(
-            'SELECT count(*) FROM arbiter_consultations WHERE arbiter_chat = ? AND arbiter_topic = ?', (chat, topic)).fetchone()[0]
+        # Only one that is an arbiter in the old engine now has to be one: who asks sets
+        # nothing, nor who was one. With no quota it is there and empty.
+        return isinstance(entry.get('arbiter'), dict) or not is_arbiter(gateway, chat, topic)
     if name == 'role':
         # Asked of who uses a row of the general's.
         return (entry.get('role') or {}).get('name') == 'general'
@@ -727,7 +762,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
         found = [evidence(db, terms - servers, entry if place == measured[0] else None, human, *place) for place in measured]
         # Declared for a topic, or used by its session: it must have it. The rest
         # a session was offered (its account's connectors, a plugin's) is only named.
-        had, seen_there, unread, gave, unknown = set(), {}, set(), set(), set()
+        had, seen_there, refused, unread, gave, unknown = set(), {}, {}, set(), set(), set()
         for place in measured:
             for kept, new in zip((gave, unknown), old_publisher(db, gateway, consoles, *place), strict=True):
                 kept |= set(new)
@@ -737,8 +772,9 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
         # configuration: one not read may have used any server.
         had |= {f'{UNKNOWN}{what}, not given with --session' for harness, what in unread if harness == 'claude'}
         for path in sessions:
-            for n, calls in session_servers(path).items():
-                seen_there[n] = seen_there.get(n, 0) + calls
+            for total, new in zip((seen_there, refused), session_servers(path), strict=True):
+                for n, calls in new.items():
+                    total[n] = total.get(n, 0) + calls
         had |= {n for n, calls in seen_there.items() if calls and n != 'daimon'}
         missing = lost(had, listed(entry))
         gave |= {f'its server {n}' for n in had if publishes(n) and not n.startswith(UNKNOWN)}
@@ -770,7 +806,12 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             'new_topic_door': door,
             'mcp_servers': {'old': sorted(had), 'new': sorted(listed(entry)), 'lost': missing,
                             'sessions_not_read': sorted(what for _, what in unread),
-                            'offered_unused': lost({n for n, calls in seen_there.items() if not calls} - had, listed(entry))},
+                            'offered_unused': lost({n for n, calls in seen_there.items() if not calls} - had - set(refused), listed(entry)),
+                            # It called these, and no call ever got past a sign-in that cannot be made: no capability it had.
+                            'never_signed_in': {n: calls for n, calls in sorted(refused.items()) if n not in had}},
+            # Asked of it only if it is one now; who consulted it before is told, and asks nothing.
+            'arbiter': {'now': is_arbiter(gateway, chat, topic), 'consulted': db.execute(
+                'SELECT count(*) FROM arbiter_consultations WHERE arbiter_chat = ? AND arbiter_topic = ?', (chat, topic)).fetchone()[0]},
         }
 
 
@@ -845,6 +886,10 @@ def main():
             print(f'not read, of another harness (its servers are not compared): {", ".join(other)}', file=sys.stderr)
         if servers['offered_unused']:
             print(f'its session was also offered, and never used: {", ".join(servers["offered_unused"])}', file=sys.stderr)
+        if servers['never_signed_in']:
+            print(f'it called these, and every call failed at a sign-in that cannot be made, so they are not asked of it: {json.dumps(servers["never_signed_in"])}', file=sys.stderr)
+        if (arbiter := report['arbiter'])['consulted'] and not arbiter['now']:
+            print(f'it was consulted as an arbiter {arbiter["consulted"]} times, and the old engine no longer has it as one: it is not asked to be', file=sys.stderr)
         for row, pair in report['answers'].items():
             print(f'{row}\n  {pair["form"]}\n  {pair["question"]}\n  {pair["answer"]}', file=sys.stderr)
         for whole in dict.fromkeys(pair['message'] for pair in report['answers'].values()):

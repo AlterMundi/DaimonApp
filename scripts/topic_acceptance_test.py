@@ -31,7 +31,7 @@ CREATE TABLE topic_publications(session_id INTEGER, kind TEXT);
 CREATE TABLE interaction_goal_controls(entry_chat INTEGER, entry_topic INTEGER, target_chat INTEGER, target_topic INTEGER);
 CREATE TABLE gateway_goals(chat_id INTEGER, thread_id INTEGER);
 CREATE TABLE interaction_session_requests(caller_chat INTEGER, caller_topic INTEGER, target_instruction INTEGER);
-CREATE TABLE interaction_instructions(id INTEGER, session_id INTEGER);
+CREATE TABLE interaction_instructions(id INTEGER, session_id INTEGER, phase TEXT, doc TEXT);
 CREATE TABLE arbiter_consultations(caller_chat INTEGER, caller_topic INTEGER, arbiter_chat INTEGER, arbiter_topic INTEGER);
 CREATE TABLE interaction_creations(entry_chat INTEGER, entry_topic INTEGER, doc TEXT, topic INTEGER);
 CREATE TABLE new_topic_harness(session_id INTEGER, harness TEXT);
@@ -204,12 +204,20 @@ class Report(unittest.TestCase):
         self.gateway.write_text(text.replace('[interaction.', '[interaction]\nmatrix_publication_socket = "/s"\n[interaction.', 1))
         self.assertEqual(given(), [False, True])
 
-    def test_only_a_topic_that_others_consult_has_to_be_an_arbiter(self):
+    def test_only_an_arbiter_of_the_old_engine_now_has_to_be_one(self):
         self.db.execute('INSERT INTO arbiter_consultations VALUES(100, 8, 100, 9)')
         asks = self.make()
         self.assertEqual((asks['settings']['arbiter'], asks['evidence']['arbiter']), (True, 1))
         self.db.execute('INSERT INTO arbiter_consultations VALUES(100, 9, 100, 8)')
-        self.assertFalse(self.make()['settings']['arbiter'])
+        was = self.make()
+        self.assertEqual((was['settings']['arbiter'], was['evidence']['arbiter'], was['arbiter']), (True, 2, {'now': False, 'consulted': 1}), 'it was one, and is told')
+        before = self.gateway.read_text()
+        for chat, topic, now in ((100, 9, False), (101, 8, False), (100, 8, True)):
+            self.gateway.write_text(f'{before}[interaction]\nchat_id = {chat}\n[[interaction.arbiter_topics]]\ntopic_id = {topic}\n')
+            is_one = self.make()
+            self.assertEqual((is_one['settings']['arbiter'], is_one['arbiter']['now']), (not now, now))
+        self.db.execute('DELETE FROM arbiter_consultations')
+        self.assertFalse(self.make()['settings']['arbiter'], 'by its configuration, consulted or not')
         self.entry['arbiter'] = {}
         self.assertTrue(self.make()['settings']['arbiter'])
 
@@ -263,6 +271,50 @@ class Report(unittest.TestCase):
         (said.parent / 'one' / 'subagents' / 'agent-a.jsonl').write_text(
             json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'mcp__mail__send'}]}}))
         self.assertEqual(judge('cad', 'matrix', 'daimon_drive', sessions=[said]), (['mail'], False, 0))
+
+    def test_a_server_that_never_let_it_sign_in_is_told_and_not_asked(self):
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'claude', 'one')")
+        servers = self.dir / 'mcp.json'
+        servers.write_text(json.dumps({'servers': [{'name': 'dmk'}]}))
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+        file, no = self.dir / 'one.jsonl', 'Incompatible auth server: does not support dynamic client registration'
+
+        def judge(*ends):
+            """One call for each end: (what it answered, whether as an error), or None, no answer."""
+            lines = [{'attachment': {'addedNames': ['mcp__plugin_x_drive__get']}}]
+            for n, end in enumerate(ends):
+                lines.append({'message': {'content': [{'type': 'tool_use', 'id': f'c{n}', 'name': 'mcp__plugin_x_drive__get'}]}})
+                if end:
+                    lines.append({'message': {'content': [{'type': 'tool_result', 'tool_use_id': f'c{n}', 'content': end[0], 'is_error': end[1]}]}})
+            file.write_text('\n'.join(map(json.dumps, lines)))
+            r = self.make(sessions=[file])
+            return r['mcp_servers']['lost'], r['mcp_servers']['never_signed_in'], r['settings']['mcp_servers'], r['mcp_servers']['offered_unused']
+        self.assertEqual(judge((no, True), ([{'type': 'text', 'text': no}], True)), ([], {'plugin_x_drive': 2}, True, []))
+        # One that worked, that failed for another reason, that has no answer, or that only quotes those words, is a use.
+        for other in (('a file', False), ('not found', True), None, (no, False), (f'the page says: {no}', True)):
+            lost, told, passes, _ = judge((no, True), other)
+            self.assertEqual((lost, told, passes), (['plugin_x_drive'], {}, False), other)
+        # Declared for the topic, it is asked whatever became of its calls.
+        self.owner.write_text(json.dumps({'mcpServers': {'plugin_x_drive': {}}}))
+        self.assertEqual(judge((no, True))[:3], (['plugin_x_drive'], {}, False))
+
+    def test_a_turn_whose_instruction_was_never_sent_had_no_session(self):
+        self.db.execute("INSERT INTO turns(id, session_id, execution_harness) VALUES(7, 1, 'claude')")
+        (self.dir / 'topics.json').write_text('{}')
+        servers = self.dir / 'mcp.json'
+        servers.write_text(json.dumps({'servers': [{'name': 'dmk'}]}))
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+
+        def judge(*kept):
+            self.db.execute('DELETE FROM interaction_instructions')
+            self.db.executemany('INSERT INTO interaction_instructions(session_id, phase, doc) VALUES(1, ?, ?)',
+                                [(phase, json.dumps({'local_turn': turn, 'native_thread': native})) for phase, turn, native in kept])
+            r = self.make()
+            return r['settings']['mcp_servers'], r['home_publisher']['old_engine']
+        self.assertEqual(judge(('retained_unsent', 7, None)), (True, 'never'))
+        for kept in ((), (('retained_unsent', 6, None),), (('accepted', 7, None),), (('retained_unsent', 7, 'one'),),
+                     (('retained_unsent', 7, None), ('uncertain', 7, None))):
+            self.assertEqual(judge(*kept), (False, 'unknown'), kept)
 
     def test_only_the_messages_stand_for_the_messages_of_codex(self):
         """Codex's `matrix` carries messages, and Claude's a status: the foundation stands only for the second."""

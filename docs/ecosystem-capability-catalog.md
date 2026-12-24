@@ -196,7 +196,12 @@ transcript tells which it used. So a topic that Claude ever served needs
 `--session TRANSCRIPT...` with every one of its Claude sessions. The report counts
 the servers they called, names those they were only offered, and, for each one not
 given, says so and does not set `mcp_servers`. Sessions of another harness are
-named as not read.
+named as not read. A server whose every call failed at a sign-in that cannot be made
+is told apart (`never_signed_in`) and not asked: it was no capability. A turn with no
+native session, whose instruction the old engine kept as never sent, was given none.
+
+Whether a topic has to be an arbiter is what the old engine's configuration says now
+(`arbiter_topics`); how often one was consulted before is only told (`arbiter`).
 
 A conversation the new core creates by itself has nothing to lose and is not
 gated. The report is evidence honestly gathered, not a signature: whoever can
