@@ -397,8 +397,8 @@ fn a_message_is_handed_over_by_its_name_and_once() {
     for (to, one, goes, says) in [
         ("#Beta", &second, 0, "Nothing was sent"),
         ("beta", &first, 1, "«look at the accounts»"),
-        ("gamma", &second, 1, "Held as commission"),
-        ("gamma", &second, 0, "Nothing was sent"),
+        ("gamma", &second, 1, "NOT delivered yet"),
+        ("gamma", &second, 0, "already waits to go to"),
     ] {
         let (reply, asked) = sent(&mut s, to, Some(one), &turn);
         let ControllerReply::Ok { note: Some(n), .. } = reply else {
@@ -449,4 +449,36 @@ fn an_answer_hands_over_nothing_by_itself() {
             reason: ControllerRefusal::InvalidArguments
         }
     );
+}
+
+/// What cannot be handed over says why, and what to do instead.
+#[test]
+fn a_message_that_cannot_go_says_why() {
+    for (text, audience, why) in [
+        (
+            "between us",
+            Audience::Human {
+                id: daimon_core::ids::HumanId::new("100"),
+            },
+            ControllerRefusal::PrivateMessage,
+        ),
+        (" ", Audience::Everyone, ControllerRefusal::NoText),
+    ] {
+        let mut s = sim(CoreConfig {
+            outside_consult: true,
+            ..config()
+        });
+        let sid = s.conversation("c1", "alpha");
+        s.say_as(
+            "c1",
+            text,
+            Surface::Telegram,
+            InputKind::File,
+            common::human(),
+            audience,
+        );
+        let (turn, _) = s.start(&sid);
+        let reply = call(&mut s, &sid, &turn, hand("beta", None));
+        assert_eq!(reply, ControllerReply::Refused { reason: why });
+    }
 }

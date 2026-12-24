@@ -1728,6 +1728,16 @@
           "const": "no_commission",
           "description": "No commission of this conversation, asked or served, has that id; or\nthe turn serves none, or several, and the call names none.",
           "type": "string"
+        },
+        {
+          "const": "private_message",
+          "description": "Only its writer may see the message, so it is not handed over (1.26).",
+          "type": "string"
+        },
+        {
+          "const": "no_text",
+          "description": "The message has no text to hand over: files, or a sticker (1.26).",
+          "type": "string"
         }
       ]
     },

@@ -3359,6 +3359,12 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
             "You can tell them: \"I did not change that goal, because this conversation is not acting on my paired human's words alone; their next message here, in a turn with nobody else's, clears it.\""
         }
         R::InvalidArguments => "Fix the arguments and call again.",
+        R::PrivateMessage => {
+            "Only the person who wrote that message may see it, so no other conversation gets it. Answer it here, or ask them to write for everyone what is to go there."
+        }
+        R::NoText => {
+            "That message has no text to hand over. Call consult with a question of yours that says what is asked, and which files it is about and where they are."
+        }
         R::NoGoal => {
             "There is no active goal: goal_set sets one (goal_resume resumes a paused one). Without a goal, goal_wait needs a condition or deadline_seconds."
         }

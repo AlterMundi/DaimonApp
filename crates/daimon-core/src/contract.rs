@@ -793,6 +793,10 @@ pub enum ControllerRefusal {
     /// No commission of this conversation, asked or served, has that id; or
     /// the turn serves none, or several, and the call names none.
     NoCommission,
+    /// Only its writer may see the message, so it is not handed over (1.26).
+    PrivateMessage,
+    /// The message has no text to hand over: files, or a sticker (1.26).
+    NoText,
 }
 
 /// How the harness answered a steer.

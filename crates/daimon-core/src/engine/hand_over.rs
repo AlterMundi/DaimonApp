@@ -101,8 +101,11 @@ impl Core {
             return ControllerReply::WhichMessage { messages };
         };
         // One that only its writer may see is not handed to anybody.
-        if o.audience != Audience::Everyone || o.text.trim().is_empty() {
-            return refused(ControllerRefusal::InvalidArguments);
+        if o.audience != Audience::Everyone {
+            return refused(ControllerRefusal::PrivateMessage);
+        }
+        if o.text.trim().is_empty() {
+            return refused(ControllerRefusal::NoText);
         }
         let before = self.state.consultations.values().find(|c| {
             let to = c.held().map_or(&c.to, |h| &h.to);
@@ -117,7 +120,12 @@ impl Core {
                 consultation: Some(c.id.clone()),
                 topic: None,
                 note: Some(format!(
-                    "Nothing was sent: {} already has that message, as commission {}. It begins: «{}»",
+                    "Nothing was sent: that message {} {}, as commission {}. It begins: «{}»",
+                    if c.held().is_some() {
+                        "already waits to go to"
+                    } else {
+                        "was already sent to"
+                    },
                     hand.to,
                     c.id,
                     begins(&o)
@@ -143,10 +151,12 @@ impl Core {
                 c.handed = Some(o.id.clone());
                 self.put_consultation(c);
             }
-            let said = format!("Handed over to {to}, word for word: «{}»", begins(&o));
+            let begins = begins(&o);
             *note = Some(match note.take() {
-                Some(held) => format!("{said}. {held}"),
-                None => said,
+                Some(held) => format!(
+                    "NOT delivered yet: it waits until there is room, and then goes to {to} word for word: «{begins}». {held}"
+                ),
+                None => format!("Handed over to {to}, word for word: «{begins}»"),
             });
         }
         reply
