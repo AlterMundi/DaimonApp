@@ -833,12 +833,15 @@ fn main() {
     if args.first().map(String::as_str) == Some("rollback-check") {
         std::process::exit(rollback::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("movable") {
+        std::process::exit(handover::movable(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("publication-hold") {
         std::process::exit(publication::hold_cli(&args[1..]));
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | movable <bundle.json.gz> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });

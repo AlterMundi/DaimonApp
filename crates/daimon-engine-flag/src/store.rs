@@ -301,6 +301,55 @@ fn put_handover(tx: &Transaction<'_>, h: &Handover) -> Result<(), FlagError> {
     Ok(())
 }
 
+/// What `meta` calls the leave of a conversation to move
+/// ([`FlagStore::may_move`]).
+const MAY_MOVE: &str = "may_move:";
+
+fn forget_moves(tx: &Transaction<'_>) -> Result<(), FlagError> {
+    tx.execute(
+        "DELETE FROM meta WHERE substr(key, 1, ?1) = ?2",
+        params![i(MAY_MOVE.len() as u64), MAY_MOVE],
+    )?;
+    Ok(())
+}
+
+/// Writes the handover and its `begun`; the caller checked that it may.
+#[allow(clippy::too_many_arguments)]
+fn begin_in(
+    tx: &Transaction<'_>,
+    key: &ConversationKey,
+    owner: &Owner,
+    to: Engine,
+    now: u64,
+    lease_ms: u64,
+    accepted: Option<&Accepted>,
+    by: &str,
+) -> Result<Handover, FlagError> {
+    let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
+    let h = Handover {
+        id: format!("hv-{}-{}-{}", owner.revision + 1, now, n + 1),
+        conversation: key.clone(),
+        from: owner.engine,
+        to,
+        expected_revision: owner.revision,
+        step: Step::Begun,
+        position: None,
+        bundle: None,
+        writer: None,
+        lease_until: now.saturating_add(lease_ms),
+        started_at: now,
+    };
+    put_handover(tx, &h)?;
+    record(
+        tx,
+        key,
+        now,
+        &json!({"handover": h.id, "event": "begun", "from": h.from.as_str(), "to": to.as_str(),
+                "revision": owner.revision, "acceptance": accepted, "by": by}),
+    )?;
+    Ok(h)
+}
+
 fn record(
     tx: &Transaction<'_>,
     key: &ConversationKey,
@@ -1512,30 +1561,109 @@ impl FlagStore {
         {
             return Err(FlagError::Unaccepted(key.as_str().into(), why));
         }
-        let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
-        let h = Handover {
-            id: format!("hv-{}-{}-{}", owner.revision + 1, now, n + 1),
-            conversation: key.clone(),
-            from: owner.engine,
-            to,
-            expected_revision: owner.revision,
-            step: Step::Begun,
-            position: None,
-            bundle: None,
-            writer: None,
-            lease_until: now.saturating_add(lease_ms),
-            started_at: now,
-        };
-        put_handover(&tx, &h)?;
-        record(
-            &tx,
-            key,
-            now,
-            &json!({"handover": h.id, "event": "begun", "from": h.from.as_str(), "to": to.as_str(),
-                    "revision": owner.revision, "acceptance": accepted}),
-        )?;
+        let h = begin_in(&tx, key, &owner, to, now, lease_ms, accepted, "hand")?;
         tx.commit()?;
         Ok(h)
+    }
+
+    /// Lets each of these conversations move at its next message, until
+    /// `until`, and no other: whoever moves them
+    /// (`scripts/topic/open_topic.py`) measured them and says it again while
+    /// it works, so its end is theirs too.
+    pub fn may_move(&mut self, keys: &[ConversationKey], until: u64) -> Result<(), FlagError> {
+        let tx = self.tx()?;
+        forget_moves(&tx)?;
+        for key in keys {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                params![format!("{MAY_MOVE}{key}"), until.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether the conversation may move at a message of now.
+    pub fn moves_now(&self, key: &ConversationKey, now: u64) -> Result<bool, FlagError> {
+        Ok(self
+            .kept(&format!("{MAY_MOVE}{key}"))?
+            .and_then(|until| until.as_u64())
+            .is_some_and(|until| now < until))
+    }
+
+    /// Begins the move of a conversation to the new engine by the message that
+    /// just came, which the caller then admits: it is journaled, and the
+    /// engine that owns the conversation in the end takes it, once. `None`:
+    /// it does not move now, and nothing changed. Only one that may
+    /// ([`Self::may_move`]) and is at rest here. One move takes the leave of
+    /// every other: the next waits until this one is known to have gone well.
+    /// It has no acceptance yet, and does not flip without it.
+    pub fn begin_by_message(
+        &mut self,
+        key: &ConversationKey,
+        now: u64,
+        lease_ms: u64,
+    ) -> Result<Option<Handover>, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let until = kept_in(&tx, &format!("{MAY_MOVE}{key}"))?.and_then(|v| v.as_u64());
+        let owner = owner_in(&tx, key)?;
+        if until.is_none_or(|until| now >= until)
+            || owner.engine == Engine::New
+            || !quiet_in(&tx, key, Engine::Old)?
+            || pending_direct(&tx, key)? > 0
+            || crate::intent::stop_open(&tx, key)?
+        {
+            return Ok(None);
+        }
+        forget_moves(&tx)?;
+        let h = begin_in(
+            &tx,
+            key,
+            &owner,
+            Engine::New,
+            now,
+            lease_ms,
+            None,
+            "message",
+        )?;
+        tx.commit()?;
+        Ok(Some(h))
+    }
+
+    /// The last move of each conversation that a message began: its handover
+    /// and how it is, a step in progress, `released` (it moved) or `aborted`,
+    /// with the reason. Never the message.
+    pub fn moves_by_message(&self) -> Result<Vec<Value>, FlagError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT conversation, at, event FROM history b
+             WHERE json_extract(event, '$.event') = 'begun' AND json_extract(event, '$.by') = 'message'
+               AND seq = (SELECT MAX(seq) FROM history l WHERE l.conversation = b.conversation
+                          AND json_extract(l.event, '$.event') = 'begun')
+             ORDER BY seq",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, u(r.get(1)?), r.get::<_, String>(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for (conversation, at, event) in rows {
+            let id = serde_json::from_str::<Value>(&event)?["handover"].take();
+            let key = ConversationKey::new(conversation);
+            let mut doc = json!({"conversation": key, "id": id, "at": at});
+            if let Some(h) = handover_of(&self.conn, &key)? {
+                doc["state"] = json!(h.step.as_str());
+            } else {
+                let last = self.history(&key)?.into_iter().rev().find(|e| {
+                    e["handover"] == id && (e["event"] == "aborted" || e["event"] == "released")
+                });
+                doc["state"] = last.as_ref().map_or(Value::Null, |e| e["event"].clone());
+                doc["reason"] = last.map_or(Value::Null, |mut e| e["reason"].take());
+            }
+            out.push(doc);
+        }
+        Ok(out)
     }
 
     /// Renews the handover's lease.

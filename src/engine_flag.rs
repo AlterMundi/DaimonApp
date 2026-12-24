@@ -110,6 +110,10 @@ pub(crate) enum Handed {
 /// A request the door did not take is sent again this often.
 const DOOR_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long a move that a message began waits for whoever goes on with it.
+/// After it, this engine takes the message.
+const MOVE_LEASE_MS: u64 = 180_000;
+
 /// Where an entry point hands an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Route {
@@ -289,13 +293,16 @@ impl EngineFlag {
         if owner.engine == Engine::Old {
             return Ok(None);
         }
-        // One that moved here has its own entry, with a door or with none.
+        // One moved by hand has its own entry, with a door or with none; one
+        // that moved by itself has the directory of its door there.
         Ok(named.cloned().or_else(|| {
-            let born = self
+            let door: PathBuf = self
                 .new_topic_door
-                .as_ref()
-                .filter(|_| owner.revision == 0)?;
-            Some(born.replace("{thread}", &k.thread_id.to_string()).into())
+                .as_ref()?
+                .replace("{thread}", &k.thread_id.to_string())
+                .into();
+            (owner.revision == 0 || door.parent().is_some_and(std::path::Path::is_dir))
+                .then_some(door)
         }))
     }
 
@@ -447,6 +454,33 @@ impl EngineFlag {
                 Route::Journaled
             }
         })
+    }
+
+    /// Begins the move of a topic by the message that just came, when it may
+    /// move (`daimon-engine-flag may-move`, which only
+    /// `scripts/topic/open_topic.py` with its `moves` set gives) and `at_rest`
+    /// says so of this engine. The caller then admits the message as always.
+    /// Never while a topic is not opted in: its handlers would not hold it.
+    pub(crate) fn moves_by_message(
+        &self,
+        k: SessionKey,
+        at_rest: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        let id = key(k);
+        let opted = self.topics.contains("*") || self.topics.contains(id.as_str());
+        let applying = APPLYING.try_with(|_| ()).is_ok();
+        if !opted
+            || applying
+            || !self.waits_for_new_topics()
+            || !self.with(|s| s.moves_now(&id, now()))?.unwrap_or(false)
+            || !at_rest()?
+        {
+            return Ok(false);
+        }
+        let begun = self
+            .with(|s| s.begin_by_message(&id, now(), MOVE_LEASE_MS))?
+            .flatten();
+        Ok(begun.is_some())
     }
 
     /// Queues a command of the app for the conversation's entry, when that
@@ -1212,6 +1246,54 @@ mod tests {
         assert!(read("dropped").is_empty());
         assert_eq!(read("kept")[0]["text"], "kept");
         assert!(f.results(topic(9), "kept").unwrap().is_empty());
+    }
+
+    /// A topic with leave moves at its message, once: only opted in, with the
+    /// door of those topics, at rest, and never for an item applied from the
+    /// journal. Its requests find the door that its entry was given.
+    #[tokio::test]
+    async fn a_topic_with_leave_moves_at_its_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let door = format!("{}/t{{thread}}/door/door.sock", dir.path().display());
+        let open = |topics: &[&str], door: Option<&str>| {
+            EngineFlag::open(Some(&EngineFlagConfig {
+                store: path.clone(),
+                topics: topics.iter().map(|t| t.to_string()).collect(),
+                cross_engine: false,
+                doors: Default::default(),
+                new_topic_door: door.map(str::to_string),
+            }))
+            .unwrap()
+        };
+        let f = open(&["*"], Some(&door));
+        let moves = |f: &EngineFlag, rest: bool| f.moves_by_message(K, || Ok(rest)).unwrap();
+        assert!(!f.moves_by_message(K, || unreachable!("no leave")).unwrap());
+        let mut driver = FlagStore::open(&path).unwrap();
+        driver.may_move(&[key(K)], now() + 60_000).unwrap();
+        assert!(!moves(&open(&[], Some(&door)), true), "not opted in");
+        assert!(!moves(&open(&["*"], None), true), "it would have no door");
+        assert!(!moves(&f, false), "not at rest");
+        let applied = applying(K, async { moves(&f, true) });
+        assert!(!applied.await, "it was journaled");
+        assert!(moves(&f, true));
+        assert!(!moves(&f, true), "once");
+        let said = f.admit(K, EntryPoint::Telegram, IngressKind::Human, "tg:1", || {
+            Value::Null
+        });
+        assert_eq!(said.unwrap(), Route::Journaled);
+
+        // One that moved by hand has no door here; one that moved so, its own.
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO owners VALUES(?1, 'new', 1, 0, 1)",
+            [key(K).as_str()],
+        )
+        .unwrap();
+        assert_eq!(f.door(K).unwrap(), None);
+        let own = PathBuf::from(door.replace("{thread}", &K.thread_id.to_string()));
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        assert_eq!(f.door(K).unwrap(), Some(own));
     }
 
     #[test]

@@ -144,7 +144,7 @@ sys.path.insert(0, {str(REPO / 'scripts')!r})
 import topic_acceptance as gate
 gate.old_servers = lambda *_: set()
 key, given = sys.argv[1], sys.argv[2:]
-at = lambda name: given[given.index(name) + 1]
+at = lambda name: given[given.index(name) + 1] if name in given else None
 if at('--for') == 'common':
     sys.exit('written by hand in this journey')
 with open('ASKED', 'a') as out:
@@ -156,6 +156,10 @@ report = gate.make(key, entry, at('--store'), at('--gateway'), passed, passed, g
 # The switch is the host's own; the rest of what the model has is not of this journey.
 real = {{'new_topic_door': report['settings']['new_topic_door']}}
 report.update(commit=wanted['commit'], accepted_commit=wanted['commit'], settings={{**dict.fromkeys(report['settings'], True), **real}})
+if at('--for') != 'birth':  # one that moves: its harness, which is a fake one here, counts as the one it had
+    with gate.open_store(at('--store')) as db:
+        had = gate.harnesses(db, None, *map(int, key.split(':')))
+    report['evidence'].update({{e: int(e in had) for e in report['evidence'] if e.startswith('harness:')}})
 pathlib.Path(at('--out')).write_text(json.dumps(report))
 code, said = gate.judge(at('--flag'), key, at('--out'), entry['flag_store'], at('--for'))
 print(json.dumps(said))
@@ -344,7 +348,7 @@ def overheard(program):
 
 
 @contextlib.contextmanager
-def host(on=True, accepted=True):
+def host(on=True, accepted=True, flag=''):
     # A short path of its own: the name of a socket has at most 107 bytes.
     short = tempfile.TemporaryDirectory(prefix='o-', dir='/tmp')
     home = pathlib.Path(short.name)
@@ -354,7 +358,7 @@ def host(on=True, accepted=True):
     overheard(home / 'adapter')
     theirs = {} if on else {'standing_identity': str(identity), 'adapter': {'program': str(home / 'adapter'), 'profile': 'journey', 'args': []}}
     x = Rig(True, door=True, settings={'ask_outside': True, **theirs}, flag=lambda _: (
-        f'new_topic_door = "{home}/.local/state/daimon-t{{thread}}/door/door.sock"\n' if on else ''))
+        f'new_topic_door = "{home}/.local/state/daimon-t{{thread}}/door/door.sock"\n{flag}' if on else ''))
     h = None
     try:
         h = Host(x, home)

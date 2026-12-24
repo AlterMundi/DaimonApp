@@ -238,6 +238,30 @@ pub(crate) fn no_pending(m1: &serde_json::Value) -> Result<(), String> {
     ))
 }
 
+/// `daimon-entry movable BUNDLE`: what of an export would refuse its move, by
+/// the rules of the held start itself, before anybody begins one. Reads the
+/// bundle and nothing else; no text of the conversation is printed.
+pub(crate) fn movable(args: &[String]) -> i32 {
+    let [path] = args else {
+        eprintln!("usage: daimon-entry movable <bundle.json.gz>");
+        return 2;
+    };
+    match read_m1(Path::new(path)) {
+        Ok(m1) => {
+            let said = serde_json::json!({
+                "goal": no_goal(&m1).err(), "pending": daimon_continuity_bridge::pending(&m1).len(),
+                "sha256": m1["sha256"],
+            });
+            println!("{said}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 /// Room for a part's number ("12/34" and a blank line).
 const PART_LABEL: usize = 24;
 

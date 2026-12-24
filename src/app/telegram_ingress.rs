@@ -639,7 +639,33 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
     } else {
         IngressKind::Control
     };
+    if kind == IngressKind::Human && moves(app, key, update)? {
+        tracing::info!(
+            chat = key.chat_id,
+            thread = key.thread_id,
+            "This topic moves to the new core by its message"
+        );
+    }
     flag.admit(key, EntryPoint::Telegram, kind, &dedup, payload)
+}
+
+/// Begins the move of a topic whose paired human just wrote in it, when it
+/// may move and nothing of it runs here. The message is then kept in the
+/// journal like any other of a handover: the new core answers it, or this
+/// engine when the move does not end well.
+fn moves(app: &App, key: SessionKey, update: &Update) -> Result<bool> {
+    let shared = &app.shared;
+    let human = update.message.as_ref().and_then(|m| m.from.as_ref());
+    let Some(cfg) = shared.config.interaction.as_ref().filter(|cfg| {
+        cfg.chat_id == key.chat_id
+            && key.thread_id > 0
+            && human.is_some_and(|h| h.id == cfg.human_id)
+    }) else {
+        return Ok(false);
+    };
+    shared
+        .engine_flag
+        .moves_by_message(key, || shared.store.topic_at_rest(key, cfg.human_id))
 }
 
 /// A topic born on the new engine has no session here, and DaimonApp and the

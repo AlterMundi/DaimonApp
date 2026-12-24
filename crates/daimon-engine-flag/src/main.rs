@@ -27,6 +27,8 @@
 //! daimon-engine-flag STORE obligations KEY
 //! daimon-engine-flag STORE begin KEY old LEASE_MS
 //! daimon-engine-flag STORE begin KEY new LEASE_MS REPORT
+//! daimon-engine-flag STORE may-move SECONDS [KEY...]
+//! daimon-engine-flag STORE moves
 //! daimon-engine-flag STORE renew ID LEASE_MS
 //! daimon-engine-flag STORE at-rest ID
 //! daimon-engine-flag STORE writer ID none|not-declared|EVIDENCE
@@ -228,6 +230,15 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             let accepted = gate(&key()?, to, args, 4)?;
             value(store.begin_with(&key()?, to, t, lease, accepted.as_ref()))
         }
+        // The mover (scripts/topic/open_topic.py): the conversations of the old
+        // engine that move at their next message for so long, and no other;
+        // and what became of the moves that began so.
+        "may-move" => {
+            let until = t.saturating_add(num(args, 1)?.saturating_mul(1_000));
+            let keys: Vec<_> = args[2..].iter().map(ConversationKey::new).collect();
+            value(store.may_move(&keys, until))
+        }
+        "moves" => value(store.moves_by_message()),
         "renew" => value(store.renew(arg(args, 1)?, t, num(args, 2)?)),
         "at-rest" => value(store.at_rest(arg(args, 1)?, t)),
         "writer" => {

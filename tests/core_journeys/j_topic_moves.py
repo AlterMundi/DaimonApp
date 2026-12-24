@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""A Topic that the old engine serves moves to the new core by itself, at its
+next message (#1778, scripts/topic/move_topic.py): the real old engine, the
+production daimon-entry, relay, open_topic.py and deploy-topic.sh, on the host
+of j_topic_open.py, which says what of it is not real. Here too: the memory
+kit is a stand-in that reads the two files it is given, and takes them or not.
+
+V1. it is measured first; its next message moves it. That message has one
+    answer, of the new core. Its goals, its harness's own and the Gateway's, are kept
+    word for word, cleared before the move and told to the person. It is
+    enrolled in the memory before it is the new core's. A program that it left
+    running and its files are as they were, and one request finds its door.
+V2. its entry cannot start: the old engine answers that message, once; the
+    person reads one sentence; nothing of the attempt is left, in the units, in
+    the memory or in its directory, and it is not tried again.
+V3. what moves it is cut in the middle, with its entry down and with its entry
+    already held: the next tick ends the move, or finds that it was made, and
+    the message has one answer.
+V4. one with a turn at work does not move with its next message, nor do the
+    general and one of `stay`; a Stop during the move ends it.
+V5. without `moves` nothing is measured and nothing moves.
+V6. it moves and does not answer: the person is told, and no other of its class
+    moves until somebody lets the class go on.
+
+usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
+"""
+import contextlib
+import json
+import pathlib
+import sqlite3
+import subprocess
+import sys
+import time
+
+from j_topic_open import cli, host, posts, report, wait
+
+OLD = str(pathlib.Path(sys.argv[3]).resolve())
+OLD_SAYS = 'Served by the old engine.'
+KIT = '''import json, pathlib, sys
+profile = json.loads(pathlib.Path(sys.argv[sys.argv.index('--profile') + 1]).read_text())
+if not all(e['entry'].startswith('/') for s in profile['inventory'] for e in s['entries']):
+    sys.exit('refused')
+print('{}')
+'''
+
+
+@contextlib.contextmanager
+def moving(**more):
+    with host(accepted=False, flag='topics = ["*"]\n') as (x, h):
+        # The Topics of the person can be asked by their name, as on a real host.
+        x.j.stop()
+        x.j.config.write_text(x.j.config.read_text().replace('[interaction]\n', '[interaction]\ndiscover_owned_sessions=true\n'))
+        x.j.start()
+        kit = h.home / 'kit'
+        kit.mkdir()
+        (kit / 'session_harvest.py').write_text(KIT)
+        h.profile, h.sueno = kit / 'profile.json', kit / 'sueno.json'
+        h.profile.write_text(json.dumps({'inventory': [{'kind': 'core-entries', 'owner': 'test-being', 'entries': [{'entry': '/x/entry.json', 'name': 'x', 'conversation': '100:1000'}]}],
+                                         'budget': {'initial_lookback_days': 30}}))
+        h.sueno.write_text(json.dumps({'runtime': str(kit), 'profile': str(h.profile), 'watch': {'entries': ['/x/entry.json']}}))
+        [(kind,)] = x.j.row('SELECT DISTINCT execution_harness FROM turns WHERE execution_harness IS NOT NULL')
+        h.kept = [h.profile.read_text(), h.sueno.read_text()]
+        h.moves = {'allow': [], 'stay': [], 'models': {kind: 'model'}, 'transcripts': {kind: [str(kit)]}, 'sueno': str(h.sueno), 'writes': 'the person of this test', **more}
+        h.conf['gateway_program'] = OLD
+        yield x, h
+
+
+def topic(x, thread, name):
+    """A Topic of the old engine, with a turn of it."""
+    x.j.admit(None, topic=thread, message_fields={'forum_topic_created': {'name': name, 'icon_color': 7322096}})
+    x.j.admit('Remember the word tamarind', topic=thread)
+    wait('the old engine answers', lambda: old(x, thread) == 1 and not x.j.row('SELECT busy FROM sessions WHERE thread_id=?', (thread,))[0][0], 60)
+
+
+def old(x, thread):
+    return sum(OLD_SAYS in m.get('text', '') for m, _ in x.j.messages if m.get('message_thread_id') == thread)
+
+
+def movable(x, h, *threads):
+    def leave():
+        with contextlib.closing(sqlite3.connect(x.store)) as db:
+            return {k for k, in db.execute("SELECT substr(key, 10) FROM meta WHERE key LIKE 'may_move:%'")}
+    try:
+        wait('they may move', lambda: leave() >= {f'{x.chat}:{t}' for t in threads}, 90)
+    except AssertionError:
+        print(h.do('moves').stdout, file=sys.stderr)
+        raise
+    return leave()
+
+
+def move_of(h, thread):
+    path = h.state / f'daimon-t{thread}/move.json'
+    return json.loads(path.read_text()) if path.exists() else {'state': None, 'steps': [], 'scenario': None}
+
+
+def ended(h, thread, state):
+    wait(f'the move is {state}', lambda: move_of(h, thread)['state'] == state, 150)
+    return move_of(h, thread)
+
+
+def events(x, thread):
+    return [e['event'] for e in cli(x.store, 'history', f'{x.chat}:{thread}')]
+
+
+def v1():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        topic(x, 61, 'Orchard')
+        [(native, cwd)] = x.j.row('SELECT codex_thread_id, cwd FROM sessions WHERE thread_id=60')
+        x.j.goals[native] = {'threadId': native, 'objective': 'Plant every tree', 'status': 'paused', 'tokenBudget': None, 'tokensUsed': 0,
+                             'timeUsedSeconds': 0, 'createdAt': 1, 'updatedAt': 1}
+        with contextlib.closing(sqlite3.connect(x.j.root / 'state.sqlite', timeout=10)) as db, db:
+            db.execute("INSERT INTO gateway_goals(chat_id,thread_id,human_id,id,objective,status,parent_instruction,rounds,updated_at)"
+                       " VALUES(?,60,100,'g','Water ' || ? || ' the garden','paused','p',0,'2026-01-01T00:00:00Z')", (x.chat, 'every day ' * 400))
+        pathlib.Path(cwd).mkdir(parents=True, exist_ok=True)
+        (pathlib.Path(cwd) / 'notes.txt').write_text('a file of the Topic')
+        left = subprocess.Popen(['sleep', '600'], cwd=cwd, start_new_session=True)
+        try:
+            h.configure(moves=h.moves)
+            movable(x, h, 60, 61)
+            seen = cli(x.store, 'owner', f'{x.chat}:60')['engine']
+            x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+            wait('the answer', lambda: posts(x, 60, 'the word is tamarind'), 150)
+            r = ended(h, 60, 'moved')
+            wait('its scenario', lambda: move_of(h, 60)['scenario'] == 'passed', 60)
+            wait('the goal is told', lambda: len(posts(x, 60)) >= 4, 30)
+            time.sleep(3)
+            told = ''.join(posts(x, 60))
+            memory = r['memory']
+            seeds = [json.loads(p.read_text()).get('seed') or '' for p in (h.state / 'daimon-t60/core/adapter').glob('native-*.json')]
+            goals = x.j.row('SELECT count(*) FROM gateway_goals WHERE thread_id=60')[0][0], x.j.goals.get(native)
+            counts = {'before': seen, 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'answers': len(posts(x, 60, 'the word is tamarind')), 'old': old(x, 60),
+                      'goals_left': goals, 'goals_told': [told.count('Plant every tree'), told.count('every day ')], 'stays_told': len(posts(x, 60, 'no se pudo')),
+                      'seeded': 'Plant every tree' in seeds[0] and 'Water every day' in seeds[0] and 'Remember the word tamarind' in seeds[0],
+                      'memory': [memory['in_profile'], memory['watched'], memory['initial_lookback_days'], memory['written_by']],
+                      'order': [s for s, _ in r['steps']], 'program': left.poll(), 'file': (pathlib.Path(cwd) / 'notes.txt').read_text(), 'alerts': h.told()}
+            assert counts == {'before': 'old', 'owner': 'new', 'answers': 1, 'old': 1, 'goals_left': (0, None), 'goals_told': [1, 400], 'stays_told': 0, 'seeded': True,
+                              'memory': [True, True, 30, 'the person of this test'], 'order': ['report', 'rest', 'memory', 'goal', 'export', 'entry', 'deployed'],
+                              'program': None, 'file': 'a file of the Topic', 'alerts': []}, counts
+            # The other one moves too, after this one is known to be well; and a conversation of the old engine still reaches the first.
+            movable(x, h, 61)
+            x.j.admit('/self#Alpha Ask the garden.', topic=1)
+            wait('Alpha is at work', lambda: x.old_read('Ask the garden'), 30)
+            time.sleep(1)
+            parent = x.j.instructions(7)[-1][0]
+            ok, result = x.j.tool(7, 'session_request', {'parent_instruction': parent, 'request_id': 'to-the-moved', 'selector': 'Garden', 'text': 'A request. [fixture:reply=it worked there,declare=complete]'})
+            assert ok, result
+            x.j.answer(7, 'Alpha waits for the garden.')
+            try:
+                wait('its door takes it', lambda: x.old_read('it worked there') >= 1, 90)
+            except AssertionError:
+                print(json.dumps(result)[:1500], [e['kind'] for e in x.events(x.alpha)], posts(x, 60)[-1:], file=sys.stderr)
+                raise
+            report('V1 a Topic moves at its next message, which has one answer, and its goal is told', counts)
+        finally:
+            left.kill()
+
+
+def v2():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        broken = h.releases / 'core-one/scripts/telegram_relay.py'
+        broken.unlink()
+        broken.write_text('raise SystemExit(1)\n')
+        h.configure(moves=h.moves)
+        movable(x, h, 60)
+        x.j.admit('Which word?', topic=60)
+        wait('the old engine answers it', lambda: old(x, 60) == 2, 200)
+        r = ended(h, 60, 'aborted')
+        wait('the person is told', lambda: posts(x, 60, 'no se pudo'), 30)
+        time.sleep(6)
+        x.j.admit('And now?', topic=60)
+        wait('it goes on as it was', lambda: old(x, 60) == 3, 60)
+        # Its goals are never cleared but in a move.
+        cleared = subprocess.run([OLD, 'continuity', 'goal-clear', '--config', str(x.j.config), '--topic', f'{x.chat}:60'], capture_output=True, text=True, timeout=30)
+        assert cleared.returncode and 'only while its conversation moves' in cleared.stderr, cleared
+        at = h.state / 'daimon-t60'
+        now = [json.loads(p.read_text()) for p in (h.profile, h.sueno)]
+        counts = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'told': len(posts(x, 60)), 'units': sorted(p.name for p in h.units.glob('daimon-t60*')),
+                  'memory': now == [json.loads(t) for t in h.kept], 'left': sorted(p.name for p in at.glob('*.json')), 'begun': events(x, 60).count('begun'), 'again': r['ended'] > 0}
+        assert counts == {'owner': 'old', 'told': 1, 'units': [], 'memory': True, 'left': ['acceptance.json', 'move.json'], 'begun': 1, 'again': True}, (counts, r['why'])
+        report('V2 its entry cannot start: the old engine answers, once, and nothing is left of it', counts)
+
+
+def v3():
+    counts = {}
+    for step, units in (('memory', True), ('entry', False)):
+        with moving() as (x, h):
+            topic(x, 60, 'Garden')
+            h.configure(moves=h.moves)
+            movable(x, h, 60)
+            x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+            wait(f'it is at {step}', lambda: step in [s for s, _ in move_of(h, 60)['steps']], 90)
+            if not units:
+                wait('its entry runs', lambda: h.running('t60'), 60)
+            h.crash(units=units)
+            h.over.clear()
+            h.start_timer()
+            wait('one answer', lambda: old(x, 60) == 2 or posts(x, 60, 'the word is tamarind'), 150)
+            wait('it ended', lambda: move_of(h, 60)['state'] in ('aborted', 'moved'), 60)
+            time.sleep(12)
+            owner = cli(x.store, 'owner', f'{x.chat}:60')['engine']
+            enrolled = 'daimon-t60' in h.profile.read_text() and 'daimon-t60' in h.sueno.read_text()
+            seen = {'answers': old(x, 60) - 1 + len(posts(x, 60, 'the word is tamarind')), 'enrolled_as_owned': enrolled == (owner == 'new'),
+                    'runs_as_owned': h.running('t60') == (owner == 'new'), 'told': len(posts(x, 60, 'no se pudo')) == (owner == 'old')}
+            assert seen == {'answers': 1, 'enrolled_as_owned': True, 'runs_as_owned': True, 'told': True}, (step, seen, owner, move_of(h, 60))
+            counts[step] = {**seen, 'owner': owner}
+    report('V3 what moves it is cut in the middle: one engine has it, and one answer', counts)
+
+
+def v4():
+    with moving() as (x, h):
+        for thread, name in ((60, 'Garden'), (61, 'Orchard')):
+            topic(x, thread, name)
+        h.configure(moves={**h.moves, 'stay': [f'{x.chat}:61']})
+        leave = movable(x, h, 60)
+        [(session,)] = x.j.row('SELECT id FROM sessions WHERE thread_id=60')
+        held = lambda n: x.j.row('SELECT 1') and sql(x, 'UPDATE sessions SET busy=? WHERE id=?', n, session)  # noqa: E731
+        held(1)
+        x.j.admit('While it works', topic=60)
+        time.sleep(3)
+        busy = events(x, 60)
+        held(0)
+        wait('the old engine answers', lambda: old(x, 60) == 2, 60)
+        movable(x, h, 60)
+        x.j.admit('Which word?', topic=60)
+        wait('it moves', lambda: 'begun' in events(x, 60), 30)
+        x.j.admit('/stop', topic=60)
+        wait('the move ended', lambda: 'aborted' in events(x, 60), 30)
+        ended(h, 60, 'aborted')
+        time.sleep(6)
+        listed = {json.loads(line)['conversation']: json.loads(line)['why'] for line in h.do('moves').stdout.splitlines()}
+        counts = {'stays': f'{x.chat}:61' not in leave, 'general': f'{x.chat}:1' not in leave, 'busy': busy, 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'told': posts(x, 60),
+                  'why': listed[f'{x.chat}:61'], 'why_general': 'moves.allow' in listed[f'{x.chat}:1'], 'answers': old(x, 60)}
+        assert counts == {'stays': True, 'general': True, 'busy': [], 'owner': 'old', 'told': [], 'why': 'it is in moves.stay', 'why_general': True, 'answers': counts['answers']} and counts['answers'] <= 3, counts
+        report('V4 at rest only, never an excluded one, and a Stop ends the move', counts)
+
+
+def sql(x, text, *args):
+    with contextlib.closing(sqlite3.connect(x.j.root / 'state.sqlite', timeout=10)) as db, db:
+        db.execute(text, args)
+
+
+def v5():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        time.sleep(6)
+        x.j.admit('Which word?', topic=60)
+        wait('the old engine answers', lambda: old(x, 60) == 2, 60)
+        counts = {'measured': (h.state / 'daimon-open-topic/moves').exists(), 'history': events(x, 60), 'said': posts(x, 60), 'list': h.do('moves').stdout.strip()}
+        assert counts == {'measured': False, 'history': [], 'said': [], 'list': 'off: no moves in its configuration'}, counts
+        report('V5 without its switch no Topic of the old engine moves', counts)
+
+
+def v6():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        topic(x, 61, 'Orchard')
+        h.configure(moves=h.moves)
+        movable(x, h, 60, 61)
+        x.j.admit('Which word? [fixture:slow=19000,reply=the word is tamarind]', topic=60)
+        ended(h, 60, 'moved')
+        # Its entry stops with the turn at work, and cannot come back.
+        broken = h.releases / 'core-one/scripts/telegram_relay.py'
+        broken.unlink()
+        broken.write_text('raise SystemExit(1)\n')
+        h.systemctl('stop', 'daimon-t60', 'daimon-t60-relay')
+        r = move_of(h, 60)
+        try:
+            wait('its class is stopped', lambda: any(c.get('stopped') for c in cli(x.store, 'classes')), 200)
+        except AssertionError:
+            print(move_of(h, 60), h.record('t60')['state'], [(c.get('class'), c.get('stopped')) for c in cli(x.store, 'classes')], file=sys.stderr)
+            raise
+        [stopped] = [c for c in cli(x.store, 'classes') if c.get('stopped')]
+        x.j.admit('Which word?', topic=61)
+        wait('the old engine goes on with the other', lambda: old(x, 61) == 2, 60)
+        counts = {'scenario': move_of(h, 60)['scenario'], 'other': events(x, 61), 'class': stopped['class'] == r['class'], 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine']}
+        assert counts == {'scenario': 'failed', 'other': [], 'class': True, 'owner': 'new'}, counts
+        cli(x.store, 'class-go', r['class'])
+        report('V6 one that moved does not answer: no other of its class moves', counts)
+
+
+if __name__ == '__main__':
+    only = sys.argv[5:]
+    for name, case in (('V1', v1), ('V2', v2), ('V3', v3), ('V4', v4), ('V5', v5), ('V6', v6)):
+        if not only or name in only:
+            case()
