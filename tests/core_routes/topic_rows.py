@@ -31,8 +31,9 @@ B. after a renewal the owner binds the earlier session again, and its harness
 W. the worker of each harness gives it what the old engine's worker gave it:
    the owner's standing identity, MCP servers (memory among them) and shared
    skills and no others, the model and effort chosen, a picture as a picture,
-   the original once; one worker serves the turns of the session. Claude's
-   whole command line is compared with the old engine's own `runClaudeTurn`.
+   the original once; one worker serves the turns of the session. Claude is
+   sent no picture here (K65 does); every option that the old engine's own
+   `runClaudeTurn` gives it is compared, and one not named fails.
 F. failed turns in a row: the person is told once in the topic, with the
    cause, across a restart, and once that it answers again.
 
@@ -726,7 +727,7 @@ const outcome = await runClaudeTurn({
 });
 if (!given) throw new Error(`the old worker asked nothing: ${JSON.stringify(outcome)}`);
 const { hooks, abortController, env, mcpServers, ...rest } = given;
-writeFileSync(out, JSON.stringify({ ...rest, hooks: Object.keys(hooks), mcpServers: Object.keys(mcpServers) }));
+writeFileSync(out, JSON.stringify({ ...rest, env, hooks: Object.keys(hooks), mcpServers: Object.keys(mcpServers) }));
 """
 
 
@@ -761,22 +762,45 @@ def as_the_old_claude():
                              capture_output=True, text=True, timeout=30)
         assert out.exists(), ran.stdout + ran.stderr
         old = json.loads(out.read_text())
-        assert (now['model'], now['effort']) == (old['model'], old['effort']) == ('claude-test', 'high'), (now, old)
-        assert now['permission-mode'] == old['permissionMode'] == 'bypassPermissions', (now, old)
-        assert now['disallowedTools'].split(',') == old['disallowedTools'], (now['disallowedTools'], old['disallowedTools'])
-        assert now['setting-sources'] == ','.join(old['settingSources']) == '', now['setting-sources']
-        assert '--strict-mcp-config' in argv and old['strictMcpConfig'] is True, argv
-        assert '--include-partial-messages' in argv, argv
         settings = json.loads(now['settings'])
-        assert all(settings[k] == old['settings'][k] is False for k in ('autoMemoryEnabled', 'autoDreamEnabled')), (settings, old['settings'])
         plugins = [argv[i + 1] for i, a in enumerate(argv) if a == '--plugin-dir']
-        assert [p['type'] for p in old['plugins']] == ['local'] and len(plugins) == 1, (plugins, old['plugins'])
-        assert (pathlib.Path(plugins[0]) / 'skills' / 'boats' / 'SKILL.md').is_file(), plugins
-        assert set(json.loads(now['mcp-config'])['mcpServers']) == {'daimon', 'dmk', 'drive'}, now['mcp-config']
         [record] = [json.loads(p.read_text()) for p in state.glob('native-*.json')]
-        assert STANDING in record['identity'] and STANDING in old['systemPrompt']['append'], (record['identity'], old['systemPrompt'])
-        # The blocking waits are capped in both by a hook before each tool.
-        assert 'PreToolUse' in old['hooks'], old['hooks']
+        servers = set(json.loads(now['mcp-config'])['mcpServers'])
+        # Every option of the old turn, with what stands for it here. One the
+        # old turn gives and this list does not name fails the scenario.
+        same = {
+            'cwd': os.path.realpath(record['cwd']) == os.path.realpath(x.observe()['conversations'][0]['workspace']),
+            'pathToClaudeCodeExecutable': True,  # the fixture itself, in both
+            'model': now['model'] == old['model'] == 'claude-test',
+            'effort': now['effort'] == old['effort'] == 'high',
+            'sessionId': bool(now['session-id']),
+            'persistSession': '--no-session-persistence' not in argv,
+            'systemPrompt': STANDING in record['identity'] and STANDING in old['systemPrompt']['append'],
+            'settingSources': now['setting-sources'] == ','.join(old['settingSources']) == '',
+            # Claude's sandbox is off unless a settings file turns it on, and none is read.
+            'settings': old['settings'] == {**settings, 'sandbox': {'enabled': False}},
+            'plugins': len(old['plugins']) == len(plugins) == 1,
+            # The plugin folder given here holds the chosen skills and no other.
+            'skills': [f'compaii-shared:{p.name}' for p in (pathlib.Path(plugins[0]) / 'skills').iterdir()] == old['skills'],
+            'strictMcpConfig': '--strict-mcp-config' in argv and old['strictMcpConfig'] is True,
+            'tools': old['tools'] == {'type': 'preset', 'preset': 'claude_code'} and 'tools' not in now,
+            # Claude has these two only when they are named.
+            'allowedTools': now['allowedTools'].split(',') == ['Glob', 'Grep', 'mcp__dmk', 'mcp__drive']
+            and old['allowedTools'][:2] == ['Glob', 'Grep'],
+            'disallowedTools': now['disallowedTools'].split(',') == old['disallowedTools'],
+            'permissionMode': now['permission-mode'] == old['permissionMode'] == 'bypassPermissions',
+            'allowDangerouslySkipPermissions': old['allowDangerouslySkipPermissions'] is True,  # the mode above, in the SDK
+            'permissionPrompts': old['permissionPrompts'] == 'none' and not any(a.startswith('--permission-prompt-tool') for a in argv),
+            # The old one runs Claude's own goal loop without check-ins; here the
+            # core holds the goal and gives each continuation.
+            'env': set(old['env']) == {'HOME', 'CLAUDE_CODE_GOAL_CHECKIN_MINUTES'},
+            # The blocking waits are capped in both, by hooks before and after each tool.
+            'hooks': set(old['hooks']) <= set(record['hooks']),
+            'mcpServers': servers == {'daimon', 'dmk', 'drive'},
+        }
+        assert set(old) == set(same), f'not compared: {set(old) ^ set(same)}'
+        assert all(same.values()), ([k for k, v in same.items() if not v], argv, old)
+        assert '--include-partial-messages' in argv, argv
 
 
 def told_of_failures():

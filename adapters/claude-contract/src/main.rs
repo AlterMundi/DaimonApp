@@ -120,13 +120,22 @@ pub fn mcp_config(
     Ok(offer)
 }
 
-/// The permission rules for the owner's servers: the selection is the approval
+/// Claude's `--allowedTools`: its file search tools, and the permission rules
+/// for the owner's servers. The selection is the approval
 /// a permission mode other than the default would ask for. One names a whole
 /// server, which has no other tools than the listed ones: the helper it starts
 /// through refuses the rest. The controller's own are not the owner's to approve.
 pub fn approved(servers: &[Server]) -> Vec<String> {
-    servers.iter().map(|s| format!("mcp__{}", s.name)).collect()
+    SEARCH_TOOLS
+        .iter()
+        .map(ToString::to_string)
+        .chain(servers.iter().map(|s| format!("mcp__{}", s.name)))
+        .collect()
 }
+
+/// Claude Code (seen in 2.1.354) leaves its file search tools out of its own
+/// catalog unless they are named; the old engine named them too.
+const SEARCH_TOOLS: [&str; 2] = ["Glob", "Grep"];
 
 /// Claude Code's tools that publish on claude.ai: a daimon publishes from its
 /// own home, as in the old engine (#1616).
@@ -443,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_listed_servers_are_approved() {
+    fn the_search_tools_and_only_the_listed_servers_are_approved() {
         let server = |name: &str, tools: &[&str]| Server {
             name: name.into(),
             transport: Transport::Http { url: String::new() },
@@ -453,6 +462,9 @@ mod tests {
             server("docs", &[]),
             server("drive", &["drive_search", "x,Bash(*)"]),
         ];
-        assert_eq!(approved(&servers), ["mcp__docs", "mcp__drive"]);
+        assert_eq!(
+            approved(&servers),
+            ["Glob", "Grep", "mcp__docs", "mcp__drive"]
+        );
     }
 }

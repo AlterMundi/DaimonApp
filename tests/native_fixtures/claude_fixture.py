@@ -978,6 +978,9 @@ class Sdk(Harness):
                         for m in matchers:
                             for cb in m.get('hookCallbackIds', []):
                                 self.hooks[cb] = event
+                    # Where it runs and which hooks it was given, for the tests.
+                    self.native.record.update(cwd=os.getcwd(), hooks=sorted(set(self.hooks.values())))
+                    self.native.save()
                     if self.seat and (slow := pathlib.Path(self.seat) / 'slow-start').exists():
                         time.sleep(float(slow.read_text()))
                     version = self.state / 'claude-version'  # a test's own, or the qualified one

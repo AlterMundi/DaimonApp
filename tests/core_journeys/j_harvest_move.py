@@ -12,6 +12,8 @@ M2. An old exchange is already in the memory, and a model answers with it all
     the same, beside something new. The new one is written; the old one is held
     before its write, named in the report of the next sleep, and never written
     a second time: whoever runs the hand consolidate drops it.
+M3. As M1, but the first sleep comes three days after the move: with the
+    profile's `initial_lookback_days` at 30 it still asks about both exchanges.
 usage: j_harvest_move.py <daimon-entry> <daimon-reference-adapter> <old engine> <daimon-engine-flag> <daimon-memory-kit checkout>
 """
 import contextlib
@@ -74,9 +76,9 @@ class Moved(DmkSleep, Rig):
             [(at,)] = db.execute("SELECT min(json_extract(body, '$.started_at')) FROM docs WHERE kind = 'turn'")
         return dt.datetime.fromtimestamp(at / 1000, dt.timezone.utc)
 
-    def asks(self):
+    def asks(self, hours=3):
         """One sleep: its request, and what the session that is asked holds."""
-        self.later(3)
+        self.later(hours)
         watch, night = self.sleep()
         assert night['state'] == 'done' and len(night['requests']) == 1, (watch, night)
         [question] = wait('the question', self.asked)
@@ -85,10 +87,10 @@ class Moved(DmkSleep, Rig):
         return night['requests'][0], question['text'], holds
 
 
-def from_the_move():
+def from_the_move(hours=3):
     with Moved() as x:
         x.remembers(('Bread', 'A mill by the river brings the neighbours.'))
-        request, question, holds = x.asks()
+        request, question, holds = x.asks(hours)
         assert [t for t in OLD if t in holds] == OLD[-6:] and all(t in holds for t in NEW), holds[:3000]
         first = x.first_turn()  # the whole of it is in the question, not only the turns after it
         assert x.old_lived < since(question) <= first, (x.old_lived, question[:300], first)
@@ -127,4 +129,5 @@ def harvested_before():
 
 if __name__ == '__main__':
     run([('M1 a moved conversation is harvested from its first day, and nothing from before is asked', from_the_move),
-         ('M2 what was harvested before the move is not written a second time after it', harvested_before)])
+         ('M2 what was harvested before the move is not written a second time after it', harvested_before),
+         ('M3 a first sleep three days after the move still asks about its first day', lambda: from_the_move(72))])
