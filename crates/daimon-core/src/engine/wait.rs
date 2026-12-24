@@ -60,7 +60,7 @@ pub(crate) const LONGEST: u64 = 7 * 24 * 60 * 60 * 1000;
 /// The longest reason kept.
 const REASON_MAX: usize = 300;
 /// The most conditions one wait has.
-const CONDITIONS_MAX: usize = 16;
+pub(super) const CONDITIONS_MAX: usize = 16;
 /// How long one unit check may take.
 const CHECK_TIME: Duration = Duration::from_secs(10);
 /// How much of a check's output is kept as evidence.
@@ -643,7 +643,7 @@ impl Core {
     }
 
     /// A condition of a wait held: kept with it, so it is not asked again.
-    fn condition_met(&mut self, waiter: &Waiter, condition: usize, evidence: &str) {
+    pub(super) fn condition_met(&mut self, waiter: &Waiter, condition: usize, evidence: &str) {
         let note = |w: &mut Wait| w.met.push((condition, evidence.to_string()));
         match waiter {
             Waiter::Goal(conversation) => {
@@ -727,7 +727,14 @@ impl Core {
     fn wait_over(&mut self, waiter: &Waiter, evidence: &str) {
         match waiter {
             Waiter::Goal(conversation) => self.wake_goal(conversation, evidence, Then::Core),
-            Waiter::Commission(cid) => self.work_ended(cid, evidence),
+            Waiter::Commission(cid) => {
+                let held = |c: &Consultation| c.held().is_some();
+                if self.state.consultations.get(cid).is_some_and(held) {
+                    self.held_over(cid);
+                } else {
+                    self.work_ended(cid, evidence);
+                }
+            }
         }
     }
 
@@ -832,6 +839,17 @@ impl Core {
             }
             // Its owner was told until when: a mark is not watched for ever.
             if wait.since.plus(LONGEST) <= now && c.stand() == CommissionState::Blocked {
+                continue;
+            }
+            if c.held().is_some() {
+                if !self.held_ready(&c, wait) {
+                    continue;
+                }
+                // With what its other commissions said just now.
+                let waiter = Waiter::Commission(cid);
+                if let Some(wait) = self.wait_of(&waiter) {
+                    self.advance_wait(&c.from, &waiter, &wait);
+                }
                 continue;
             }
             self.advance_wait(&c.from, &Waiter::Commission(cid), wait);

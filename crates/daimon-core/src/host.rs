@@ -536,6 +536,24 @@ impl Host {
         renewed
     }
 
+    /// Binds the conversation back to one of its archived sessions
+    /// ([`Core::bind_session`]), the previous worker seen to end first as for
+    /// a renewal.
+    pub fn bind_session(
+        &mut self,
+        conversation: &ConversationId,
+        to: &SessionId,
+        by: Author,
+        reason: String,
+    ) -> Result<SessionId, CoreError> {
+        let previous = self.core.check_bind(conversation, to, &reason)?;
+        self.end_previous(&previous, "bound")?;
+        let now = self.now();
+        let bound = self.core.bind_session(now, conversation, to, by, reason);
+        self.apply();
+        bound
+    }
+
     /// The paired human's `/renew` through the session-change path, applied
     /// once under `key` (the entry's item): the previous session's worker
     /// is ended and seen to end first ([`Host::end_previous`]), then

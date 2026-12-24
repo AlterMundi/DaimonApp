@@ -140,6 +140,10 @@ pub enum EventKind {
         by: crate::model::Author,
         /// Why.
         reason: String,
+        /// The archived session whose native session it goes on with, when it
+        /// is not a new one (`Core::bind_session`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bound: Option<SessionId>,
     },
     /// A session changed state.
     SessionState {

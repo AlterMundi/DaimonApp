@@ -83,7 +83,10 @@ portable workers, ordinary turns, relayed packets and steers) starts with one
 short line with fixed labels, for example `From: DaimonApp web (phone)` or
 `From: Telegram`. It is reported context, never authority, and never a block.
 A slash command stays first so native commands keep their meaning. Relayed
-packets also carry it as `client_surface` in their provenance.
+packets also carry it as `client_surface` in their provenance. A topic of the
+new core gets it as `client` in the journaled original, and there the prompt
+names it beside the author (`through DaimonApp web on a phone`); a device that
+the client did not give, as with every Telegram message, is said to be not known.
 
 ## Bindings
 

@@ -146,6 +146,7 @@ fn an_input_names_the_surface_where_a_person_wrote_it() {
         );
         let (turn, inputs) = s.start(&sid);
         assert_eq!(inputs[0].surface, Some(surface));
+        assert_eq!(inputs[0].client, None, "nothing said, nothing told");
         s.complete(&sid, &turn, "an answer");
     }
     s.session_request("c1", "a request");

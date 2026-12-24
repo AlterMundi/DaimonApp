@@ -182,6 +182,10 @@ impl Core {
 
     /// The check of a commission this conversation asked for.
     fn check_asked(&mut self, mut c: Consultation) {
+        // Not sent yet: it is sent or expires by itself (`engine::held`).
+        if c.held().is_some() {
+            return;
+        }
         // What waits for the person was asked of nobody: no Stop ends it.
         if c.chain_revoked && c.wait().is_none() && !for_person(&c) {
             return self.lapse(c);
@@ -840,7 +844,7 @@ impl Core {
 
     /// A message about a commission in its owner's queue, addressed as its
     /// return is.
-    fn queue_message(
+    pub(super) fn queue_message(
         &mut self,
         c: &Consultation,
         text: String,
@@ -910,7 +914,12 @@ impl Core {
 
     /// Something of a commission changed that whoever asked is told through
     /// the outbox (another entry reads it from the record).
-    fn commission_moved(&mut self, conversation: &ConversationId, id: &str, to: CommissionState) {
+    pub(super) fn commission_moved(
+        &mut self,
+        conversation: &ConversationId,
+        id: &str,
+        to: CommissionState,
+    ) {
         self.emit(EventKind::ContinuationDecided {
             conversation: conversation.clone(),
             decision: format!("commission {id}: {}", to.as_str()),
@@ -998,7 +1007,7 @@ impl Core {
         self.open_work(conversation, label, serves, (None, None), wait, None)
     }
 
-    fn open_work(
+    pub(super) fn open_work(
         &mut self,
         conversation: &ConversationId,
         label: Option<&str>,
@@ -1029,10 +1038,13 @@ impl Core {
         check_ms: Option<u64>,
     ) -> ConsultationId {
         let cid = ConsultationId::new(self.next_id("c"));
+        let live = self.live_turn_of(conversation);
+        let (goal, another) = self.asked_for(conversation, live.as_ref(), original.as_ref(), goal);
         let effective_author = original
             .as_ref()
             .and_then(|o| self.state.originals.get(o))
             .map(Original::effective_author)
+            .or(another)
             .or_else(|| goal.as_ref().map(|(_, author)| author.clone()))
             .unwrap_or(Author::Conversation {
                 id: conversation.clone(),
@@ -1071,6 +1083,7 @@ impl Core {
                 ..Commission::default()
             }),
             withdrawn: false,
+            goal_change: None,
         });
         self.emit(EventKind::ConsultationOpened {
             consultation: cid.clone(),
@@ -1129,7 +1142,7 @@ impl Core {
     }
 
     /// Closes a commission of this conversation, on this last result.
-    fn close(&mut self, mut c: Consultation, original: OriginalId) {
+    pub(super) fn close(&mut self, mut c: Consultation, original: OriginalId) {
         c.state = ConsultationState::Returned { original };
         let consultation = c.id.clone();
         self.put_consultation(c);
@@ -1274,6 +1287,7 @@ impl Core {
             .iter()
             .filter_map(|cid| self.state.consultations.get(cid))
             .filter(|c| c.from == o.conversation)
+            .filter(|c| c.held().is_none())
             .filter(|c| c.wait().is_some_and(|w| matches!(w.on, WakeOn::Message)))
             .cloned()
             .collect();

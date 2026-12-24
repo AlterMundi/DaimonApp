@@ -248,6 +248,7 @@ fn a_routed_original_keeps_its_attribution() {
         parent: None,
         depth: 0,
         arbiter: false,
+        words: None,
     };
     s.request_from("c1", "and you?", author);
     let (_, inputs) = s.start(&sid);

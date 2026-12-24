@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use daimon_core::ids::Timestamp;
+use daimon_core::model::ConsultationState;
 use daimon_core::{Core, Store};
 use serde_json::{Value, json};
 
@@ -25,7 +26,7 @@ use crate::ingress::{Item, item};
 use crate::{Config, alert_store, core_config, media};
 
 /// Settings of this release that an earlier entry refuses.
-const NEW_SETTINGS: [&str; 10] = [
+const NEW_SETTINGS: [&str; 11] = [
     "max_file_bytes",
     "incoming_max_bytes",
     "adapters",
@@ -37,6 +38,7 @@ const NEW_SETTINGS: [&str; 10] = [
     "embodiment_label",
     "labels_registry",
     "human_identity",
+    "coordinates",
 ];
 
 pub(crate) fn cli(args: &[String]) -> i32 {
@@ -118,7 +120,14 @@ pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
         }
     }
     let keys: Vec<String> = waiting.iter().map(|seq| format!("journal:{seq}")).collect();
-    let (kept, applied, bound) = core_view(&config, &keys)?;
+    let (kept, applied, bound, held) = core_view(&config, &keys)?;
+    // An earlier entry reads it as a wait of the conversation, and never
+    // sends it.
+    for id in held {
+        blockers.push(format!(
+            "commission {id} is a request held until its conditions: let it be sent or expire, or have the conversation withdraw it (`report` with declined)"
+        ));
+    }
     // An earlier entry runs one adapter, for `conversation.harness`: a
     // conversation switched to another harness would have every worker
     // refused there.
@@ -381,8 +390,8 @@ fn journal_media(config: &Config) -> Result<Vec<u64>, String> {
 /// applied each of these journal items, read from a snapshot of the store. A log
 /// without its store is an error.
 /// What the core holds: originals with a kept file, whether each journal key
-/// was applied, and the conversation's bound harness.
-type CoreView = (Vec<String>, Vec<bool>, Option<String>);
+/// was applied, the conversation's bound harness, and its held requests.
+type CoreView = (Vec<String>, Vec<bool>, Option<String>, Vec<String>);
 
 fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
     let store = config.dir.join("core.sqlite");
@@ -390,7 +399,7 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
         if there(&config.dir.join("core.sqlite-wal"))? {
             return Err(format!("{}: a log without its store", store.display()));
         }
-        return Ok((Vec::new(), vec![false; keys.len()], None));
+        return Ok((Vec::new(), vec![false; keys.len()], None, Vec::new()));
     }
     snapshot(&store, CORE, false, |copy| {
         let store = Store::open(copy).map_err(|e| e.to_string())?;
@@ -412,7 +421,12 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             .into_iter()
             .find(|c| c.id == home)
             .and_then(|c| c.harness);
-        Ok((kept.collect(), applied.collect::<Result<_, _>>()?, bound))
+        let held = (core.observe().consultations.iter())
+            .filter(|c| c.held().is_some() && c.state == ConsultationState::Open)
+            .map(|c| c.id.0.clone())
+            .collect();
+        let applied = applied.collect::<Result<_, _>>()?;
+        Ok((kept.collect(), applied, bound, held))
     })
 }
 

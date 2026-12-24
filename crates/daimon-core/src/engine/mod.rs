@@ -19,11 +19,14 @@ mod deadline;
 mod files;
 mod halt;
 mod handover;
+mod held;
 mod module;
 pub mod progress;
 mod queue;
 mod restart;
+mod sessions;
 pub mod status_line;
+mod topic_goal;
 mod topics;
 mod turns;
 mod wait;
@@ -58,6 +61,7 @@ pub use handover::{
     BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
     ReturnKey, WriterYield,
 };
+pub use held::HeldRequest;
 pub use module::{
     BudgetCharge, MODULE_RECORD_MAX_BYTES, ModuleCommit, ModuleCommitted, ModuleExpect,
     ModuleRefusal, ModuleSet,
@@ -105,6 +109,11 @@ pub struct CoreConfig {
     /// A consultation may name a conversation this core does not serve: the
     /// host asks it through the other engine (#1728). Off by default.
     pub outside_consult: bool,
+    /// This core's conversations may change the goal of others without the
+    /// person's message behind each change. On by default: the person's
+    /// standing grant is for every conversation of theirs, and only they
+    /// take it from one.
+    pub coordinates: bool,
     /// Sessions open only with a verified identity binding (F11).
     pub require_binding: bool,
     /// Sessions serve only with a passing conformance record (R4).
@@ -181,6 +190,7 @@ impl Default for CoreConfig {
             consultation_deadline_ms: 30 * 60 * 1000,
             commission_checks: 4,
             outside_consult: false,
+            coordinates: true,
             require_binding: false,
             require_conformance: false,
             progress_message: false,
