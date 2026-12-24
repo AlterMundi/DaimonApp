@@ -275,7 +275,7 @@ def server_down(route):
         chosen = [{'name': 'drive', **SERVER}, {'name': 'notes', **SERVER, 'args': [MCP_SERVER, '--down', str(down)]}]
         with topic(route, lambda root: {'mcp_servers': listed(root, chosen)}, core=core, alerts=alerts_config()) as x:
             x.flag('assign', f'{CHAT}:7', 'old')
-            line = 'are not connected now: notes.'
+            line = 'were not connected when this message was sent: notes.'
 
             def turn(text):
                 x.say(text)
@@ -314,7 +314,7 @@ def server_slow():
     slow = {'name': 'notes', **SERVER, 'args': [MCP_SERVER, '--slow', '26']}
     with topic('claude-agent-sdk', lambda root: {'mcp_servers': listed(root, [slow])}, core=core, alerts=alerts_config()) as x:
         x.flag('assign', f'{CHAT}:7', 'old')
-        line, pids = 'are not connected now: notes.', set()
+        line, pids = 'were not connected when this message was sent: notes.', set()
 
         def went_on():
             got = [line in t for t in history(x) if 'Continue working on the goal' in t]

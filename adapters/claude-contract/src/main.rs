@@ -25,6 +25,7 @@
 mod pool;
 mod sdk;
 mod transcript;
+mod trial;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
