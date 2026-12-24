@@ -27,9 +27,11 @@ mod sdk;
 mod transcript;
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use daimon_adapter_kit::{Args, Backend, Kit, Offer, OpenReq, Picture, Runs, Server, Transport};
+use daimon_adapter_kit::{
+    Args, Backend, Continues, Kit, Offer, OpenReq, Picture, Runs, Server, Transport,
+};
 use daimon_core::contract::{BackgroundSupport, Capabilities, InterruptSupport, NativeGoal};
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::RefusalReason;
@@ -297,8 +299,15 @@ impl Backend for Claude {
     fn exited(&mut self, _kit: &mut Kit, generation: u64) -> Vec<daimon_adapter_kit::Native> {
         self.0.exited(generation)
     }
-    fn continues_here(&mut self, kit: &mut Kit) -> bool {
-        self.0.continues_here(kit)
+    fn continues(&mut self, kit: &mut Kit) -> Continues {
+        self.0.continues(kit)
+    }
+    fn native_turn_over(&mut self, kit: &mut Kit) -> bool {
+        self.0.native_turn_over(kit)
+    }
+    fn after_quota(&self) -> String {
+        let stopped = self.0.transcript();
+        stopped.map_or_else(String::new, |t| transcript::after_quota(Path::new(&t)))
     }
     fn answer_stop(&mut self, _kit: &mut Kit, token: &str, prompt: Option<&str>) {
         self.0.answer_stop(token, prompt);

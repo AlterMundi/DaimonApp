@@ -20,6 +20,7 @@ import uuid
 from codex_fixture import ask_server
 from directives import Mcp, Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, usage, working
 
+BEGAN = time.time()
 CONT = 'Continue working on the goal: '
 # A command given without a description: Claude Code describes it by all of it.
 SCRIPT = 'set -e\nmake all\necho "the end of the script"'
@@ -102,6 +103,7 @@ class Harness:
             if spec:
                 self.mcp = (spec['command'], spec.get('args', []))
         self.events = queue.Queue()
+        self.speaking = threading.Lock()
         self.deferred = []
 
     def entry(self, kind, content, **extra):
@@ -400,9 +402,11 @@ class Sdk(Harness):
         def reader():
             for line in sys.stdin:
                 try:
-                    self.events.put(json.loads(line))
+                    ev = json.loads(line)
                 except ValueError:
-                    pass
+                    continue
+                if not self.of_servers(ev):
+                    self.events.put(ev)
             self.events.put('EOF')
         threading.Thread(target=reader, daemon=True).start()
 
@@ -435,7 +439,10 @@ class Sdk(Harness):
                 if own.exists():
                     servers |= json.loads(own.read_text())['mcpServers']
         free = lambda *rules: self.o['mode'] == 'bypassPermissions' or any(r in self.o['allowed'] for r in rules)  # noqa: E731
+        self.states = {name: self.connect(spec) for name, spec in servers.items()}
         for name, spec in servers.items():
+            if self.states[name] != 'connected':
+                continue
             if name == 'daimon' or 'url' in spec:
                 used[name] = {**spec, 'runs': free(f'mcp__{name}')}
                 continue
@@ -445,9 +452,39 @@ class Sdk(Harness):
                           'runs': [t for t in ('digest', 'other') if t in tools and free(f'mcp__{name}', f'mcp__{name}__{t}')]}
         (self.state / 'mcp-used.json').write_text(json.dumps(used))
 
+    @staticmethod
+    def connect(spec):
+        """How a server's connection ends: its `--down FILE` is there or not,
+        and after its `--slow SECONDS`."""
+        args = spec.get('args', [])
+        if '--slow' in args and time.time() < BEGAN + float(args[args.index('--slow') + 1]):
+            return 'pending'
+        down = '--down' in args and pathlib.Path(args[args.index('--down') + 1]).exists()
+        return 'failed' if down else 'connected'
+
+    def of_servers(self, ev):
+        """Answers what is asked of its MCP servers, also while a hook is
+        open; whether this was that. A server that failed stays so until it
+        is told to connect again."""
+        req = ev['request'] if ev.get('type') == 'control_request' else {}
+        if req.get('subtype') == 'mcp_reconnect':
+            self.states[req['serverName']] = self.connect(self.servers[req['serverName']])
+            if self.states[req['serverName']] == 'failed':
+                self.emit({'type': 'control_response', 'response': {
+                    'subtype': 'error', 'request_id': ev['request_id'], 'error': 'Connection closed'}})
+            else:
+                self.respond(ev['request_id'], {})
+        elif req.get('subtype') == 'mcp_status':
+            self.states |= {n: self.connect(self.servers[n]) for n, s in self.states.items() if s == 'pending'}
+            self.respond(ev['request_id'], {'mcpServers': [{'name': n, 'status': s} for n, s in self.states.items()]})
+        else:
+            return False
+        return True
+
     def emit(self, obj):
-        sys.stdout.write(json.dumps(obj) + '\n')
-        sys.stdout.flush()
+        with self.speaking:
+            sys.stdout.write(json.dumps(obj) + '\n')
+            sys.stdout.flush()
 
     def respond(self, rid, response):
         self.emit({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': response}})

@@ -11,6 +11,8 @@
 //   {type:"user", uuid}               the next streamed user message, same uuid
 //   control_request initialize        answered once the SDK initialized
 //   control_request interrupt         a fence, then query.interrupt() (see `stop`)
+//   control_request mcp_status        which servers Claude has connected, as it says it
+//   control_request mcp_reconnect     query.reconnectMcpServer(serverName)
 //   control_response                  the answer to a hook
 //   end of input                      hooks settle, the running turn ends (see `closeInput`)
 //
@@ -504,6 +506,10 @@ async function run(o) {
         fences += 1;
         const unsent = queue.splice(0).map((x) => x.uuid);
         stops = stops.then(() => stop(id, unsent));
+      } else if (sub === 'mcp_status') {
+        q.mcpServerStatus().then((mcpServers) => respond(id, { mcpServers })).catch((e) => fail(id, e));
+      } else if (sub === 'mcp_reconnect') {
+        q.reconnectMcpServer(m.request.serverName).then(() => respond(id, {})).catch((e) => fail(id, e));
       } else {
         fail(id, `unsupported request ${sub}`);
       }

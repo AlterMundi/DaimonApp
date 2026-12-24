@@ -630,6 +630,12 @@ impl Reports {
             .flatten()
     }
 
+    /// What the adapter started last reported in `file`, since it was started.
+    pub fn latest(&self, file: &str) -> Option<serde_json::Value> {
+        let (harness, since, adapter) = self.running()?;
+        Self::read(&adapter.state.join(file), &harness, since)
+    }
+
     /// Adds to the health what the adapter started last reported.
     fn add(&self, health: &mut serde_json::Value) {
         let running = self.running();
@@ -643,10 +649,7 @@ impl Reports {
             // Only an adapter whose harness lists its skills writes it.
             ("skills", "skills.json", false),
         ] {
-            let report = running
-                .as_ref()
-                .and_then(|(harness, since, a)| Self::read(&a.state.join(file), harness, *since));
-            if let Some(report) = report {
+            if let Some(report) = self.latest(file) {
                 health[field] = report;
             } else if expected {
                 health[field] = json!("not reported by the adapter");
@@ -1114,14 +1117,23 @@ fn run(config: Config) -> Result<(), String> {
     }
     if let Some(a) = config.alerts.clone() {
         let state = alert_store::load(&config)?;
-        let (handle, config, flag, identity) = (
+        let (handle, config, flag, identity, reports) = (
             handle.clone(),
             config.clone(),
             flag.clone(),
             standing.clone(),
+            reports.clone(),
         );
         std::thread::spawn(move || {
-            alerts::run(&handle, &config, &a, &flag, identity.as_ref(), state);
+            alerts::run(
+                &handle,
+                &config,
+                &a,
+                &flag,
+                identity.as_ref(),
+                &reports,
+                state,
+            );
         });
     }
     if let Some(app) = app.clone() {

@@ -1047,3 +1047,38 @@ fn a_hold_for_slow_failures_is_an_incident_until_a_turn_completes() {
     assert!(step(&mut state, &o, now + 603 * MIN).is_empty());
     assert!(state.active.is_empty());
 }
+
+/// The person is told of each server once, and once that it is back; a
+/// harness that does not say what connected tells nothing.
+#[test]
+fn the_person_is_told_once_of_a_missing_server_and_once_that_it_is_back() {
+    let report = |of: &[(&str, Option<bool>)]| {
+        let one = |(name, has): &(&str, Option<bool>)| match has {
+            Some(has) => json!({ "name": name, "state": "configured", "connected": has }),
+            None => json!({ "name": name, "state": "configured" }),
+        };
+        json!({ "servers": of.iter().map(one).collect::<Vec<_>>() })
+    };
+    assert_eq!(servers(&Value::Null, None), None);
+    let own = json!({ "servers": [], "core": [{ "name": "daimon", "connected": false }] });
+    assert_eq!(servers(&own, None).unwrap_or_default().0, "daimon");
+    assert_eq!(servers(&report(&[("a", None)]), Some("a")), None);
+    let down = report(&[("a", Some(false)), ("b", Some(true))]);
+    let (told, text) = servers(&down, None).unwrap_or_default();
+    assert!(
+        told == "a" && text.contains("did not connect: a."),
+        "{text}"
+    );
+    assert_eq!(servers(&down, Some(&told)), None);
+    let other = report(&[("a", Some(true)), ("b", Some(false))]);
+    let (told, text) = servers(&other, Some(&told)).unwrap_or_default();
+    assert!(
+        told == "b" && text.contains("did not connect: b."),
+        "{text}"
+    );
+    assert!(text.contains("Connected again: a."), "{text}");
+    let up = report(&[("a", Some(true)), ("b", Some(true))]);
+    let (told, text) = servers(&up, Some(&told)).unwrap_or_default();
+    assert!(told.is_empty() && text == "Connected again: b.", "{text}");
+    assert_eq!(servers(&up, Some(&told)), None);
+}

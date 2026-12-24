@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    BackgroundTask, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer, Waited,
-    bridge,
+    BackgroundTask, Continues, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer,
+    Waited, bridge,
 };
 use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -223,6 +223,10 @@ pub struct Sdk {
     /// This process was given a message: from then on only its own word says
     /// that it is idle.
     given: bool,
+    /// The MCP servers this process was given, and whether it is yet to be
+    /// asked for the first time which of them it connected.
+    given_servers: Vec<String>,
+    connecting: bool,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Value>>,
 }
@@ -230,6 +234,15 @@ pub struct Sdk {
 /// The most picture bytes one message carries, as in the old engine. Claude
 /// opens any other by the path its text gives.
 const MAX_PICTURE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// How long a new Claude may take to connect its MCP servers before the turn
+/// starts without them (the old engine's), and how long a later turn waits
+/// for the ones that failed to connect again.
+const CONNECT: Duration = Duration::from_secs(15);
+const RECONNECT: Duration = Duration::from_secs(5);
+
+/// How long the end of a native turn may follow its Stop hook.
+const NATIVE_END: Duration = Duration::from_secs(10);
 
 /// How many messages of earlier turns are remembered.
 const PAST: usize = 256;
@@ -401,6 +414,10 @@ impl Sdk {
             ));
         }
         kit.mcp_applied(&offer);
+        self.given_servers = vec!["daimon".into()];
+        let selected = offer.selected().iter().map(|s| s.name.clone());
+        self.given_servers.extend(selected);
+        self.connecting = true;
         kit.plugins_applied(&plugins);
         // Each row has the name it is chosen by and the model it is now.
         let rows = init["response"]["response"]["models"].as_array();
@@ -772,7 +789,38 @@ impl Sdk {
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         self.sit(kit, false)?;
         self.follow_model(kit);
-        self.revive_here(kit)
+        self.revive_here(kit)?;
+        self.servers(kit);
+        Ok(())
+    }
+
+    /// Asks Claude which of its MCP servers it has connected, for the prompt
+    /// that is about to go. One that is missing never holds the turn: a new
+    /// Claude gets time to connect them, and later one that is connecting gets
+    /// less, and the ones that failed are tried once more.
+    fn servers(&mut self, kit: &mut Kit) {
+        let Some(p) = self.proc.as_mut() else { return };
+        let fresh = std::mem::take(&mut self.connecting);
+        let until = Instant::now() + if fresh { CONNECT } else { RECONNECT };
+        let mut now = mcp_status(kit, p, until);
+        if !fresh && now.iter().flatten().any(|(_, s)| s == "failed") {
+            let failed = now.iter().flatten().filter(|(_, s)| s == "failed");
+            for (name, _) in failed {
+                let again = json!({ "subtype": "mcp_reconnect", "serverName": name });
+                let _ = ask(kit, p, &again, until);
+            }
+            let soon = until.max(Instant::now() + Duration::from_secs(1));
+            now = mcp_status(kit, p, soon).or(now);
+        }
+        while now.iter().flatten().any(|(_, s)| s == "pending") && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(200));
+            now = mcp_status(kit, p, until).or(now);
+        }
+        let connected: Option<Vec<String>> = now.map(|all| {
+            let connected = all.into_iter().filter(|(_, s)| s == "connected");
+            connected.map(|(name, _)| name).collect()
+        });
+        kit.mcp_connected(&self.given_servers, connected.as_deref());
     }
 
     /// Claude starts again on the same session for a newer model, once it does
@@ -917,9 +965,38 @@ impl Sdk {
         }
     }
 
-    /// Its seat may be out since the turn began, or the pool cannot say.
-    pub fn continues_here(&mut self, kit: &mut Kit) -> bool {
-        self.pool.is_none() || self.sit(kit, true) == Ok(false)
+    /// Its seat may be out since the turn began, or the pool cannot say. A
+    /// server never ends the process, which would connect them all again and
+    /// lose the one that took long: Claude gives the tools of one that came
+    /// back with its next native turn, not in a continuation that its Stop
+    /// hook takes (seen in 2.1.354), so that continuation is the next turn.
+    pub fn continues(&mut self, kit: &mut Kit) -> Continues {
+        if self.pool.is_some() && self.sit(kit, true) != Ok(false) {
+            return Continues::NewProcess;
+        }
+        let missed = kit.not_connected.clone();
+        self.servers(kit);
+        if missed.iter().all(|n| kit.not_connected.contains(n)) {
+            Continues::AtTheHook
+        } else {
+            Continues::NextNativeTurn
+        }
+    }
+
+    /// Waits for the result of the native turn that the Stop hook let end. If
+    /// it comes later it is known as an earlier turn's (`past`).
+    pub fn native_turn_over(&mut self, kit: &mut Kit) -> bool {
+        let Some(generation) = self.proc.as_ref().map(|p| p.generation) else {
+            return false;
+        };
+        match kit.wait_for_or_end(generation, NATIVE_END, |v| v["type"] == "result") {
+            Ok(result) => {
+                // Its answer was given at the hook.
+                let _ = self.frame(&result);
+                true
+            }
+            Err(ended) => !ended,
+        }
     }
 
     pub fn answer_stop(&mut self, token: &str, prompt: Option<&str>) {
@@ -1308,6 +1385,31 @@ impl Sdk {
             p.kill();
         }
     }
+}
+
+/// Asks Claude's process something, and waits for its answer until then.
+fn ask(kit: &mut Kit, p: &mut Proc, request: &Value, until: Instant) -> Option<Value> {
+    let id = kit.next_id("ask");
+    if !p.send(&json!({ "type": "control_request", "request_id": id, "request": request })) {
+        return None;
+    }
+    let left = until.saturating_duration_since(Instant::now());
+    let answer = kit.wait_for_or_end(p.generation, left, |v| {
+        v["type"] == "control_response" && v["response"]["request_id"] == *id
+    });
+    let answer = answer.ok()?["response"].take();
+    (answer["subtype"] == "success").then(|| answer["response"].clone())
+}
+
+/// Claude's MCP servers and the state it gives each: `connected`, `pending`,
+/// `failed`, `needs-auth` or `disabled`. None where it does not say: it answers
+/// at once, so one that is silent is not waited for as a server that connects.
+fn mcp_status(kit: &mut Kit, p: &mut Proc, until: Instant) -> Option<Vec<(String, String)>> {
+    let until = until.min(Instant::now() + RECONNECT);
+    let said = ask(kit, p, &json!({ "subtype": "mcp_status" }), until)?;
+    let word = |s: &Value, key: &str| s[key].as_str().unwrap_or_default().to_string();
+    let all = said["mcpServers"].as_array()?.iter();
+    Some(all.map(|s| (word(s, "name"), word(s, "status"))).collect())
 }
 
 /// Keeps what a move cut, added to what an earlier one cut and nobody told
