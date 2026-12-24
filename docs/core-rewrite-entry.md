@@ -863,6 +863,14 @@ never holds a turn, whichever it is: the model is told in every turn while it is
 missing, and the person once, and once when it is back (with `alerts`). It is
 no reason to end the harness's process either, which may still connect it: one
 that connects late, or comes back, is in the next prompt of the same process.
+A server has a minute to connect. One that Claude gave up is started apart
+first, and Claude is told to connect it again only once it answers there: until
+that connection ends Claude reads nothing more, a Stop neither. One that ends at
+once is tried so in every turn; one that hangs, in the background, ten minutes
+after the last trial ended. One over HTTP that hung is not tried again before
+Claude's next start. Claude's own wait is set by two variables that it does not
+document for this: `claude_servers_real.py CLAUDE` in `tests/core_routes` says
+whether a new version still takes them.
 `core` tells the same of the core's own server, `daimon`. With
 `provided_by: harness` it is the harness's own definition of that same server
 that runs (Codex, below). The entry reads the reports and the processes of the

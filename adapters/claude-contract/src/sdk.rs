@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    BackgroundTask, Continues, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, SteerAnswer,
-    UsageWindow, Waited, bridge,
+    BackgroundTask, Continues, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, Server,
+    SteerAnswer, UsageWindow, Waited, bridge,
 };
 use daimon_core::contract::TaskEnded;
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::pool::{self, Cut, Pool, Refusal, Session, Taken};
 use crate::transcript;
+use crate::trial::{self, Trials};
 
 /// The background work a prompt of the harness's own reports: one wake for
 /// each `<task-notification>`, by its tool call where it names one, and the
@@ -225,8 +226,10 @@ pub struct Sdk {
     given: bool,
     /// The MCP servers this process was given, and whether it is yet to be
     /// asked for the first time which of them it connected.
-    given_servers: Vec<String>,
+    given_servers: Vec<Server>,
     connecting: bool,
+    /// The ones of them that were slow or hung.
+    trials: Trials,
     /// The model of the last message of the session and how many tokens of
     /// context it read and wrote.
     context: Option<(String, u64)>,
@@ -243,6 +246,18 @@ const MAX_PICTURE_BYTES: u64 = 4 * 1024 * 1024;
 /// for the ones that failed to connect again.
 const CONNECT: Duration = Duration::from_secs(15);
 const RECONNECT: Duration = Duration::from_secs(5);
+
+/// The adapter waits for the servers ([`Sdk::servers`]), so that Claude does
+/// not hold a prompt for them as well, and a slow one goes on connecting
+/// across turns instead of failing after 27 seconds. Claude documents neither
+/// for this: `tests/core_routes/claude_servers_real.py` notices when they stop
+/// working. Then turns are held longer, and nothing the model is told is false.
+fn waits() -> [(&'static str, String); 2] {
+    [
+        ("CLAUDE_CODE_MCP_STARTUP_WAIT_MS", "1000".into()),
+        ("MCP_TIMEOUT", trial::START.as_millis().to_string()),
+    ]
+}
 
 /// How long the end of a native turn may follow its Stop hook.
 const NATIVE_END: Duration = Duration::from_secs(10);
@@ -417,10 +432,9 @@ impl Sdk {
             ));
         }
         kit.mcp_applied(&offer);
-        self.given_servers = vec!["daimon".into()];
-        let selected = offer.selected().iter().map(|s| s.name.clone());
-        self.given_servers.extend(selected);
+        self.given_servers.clone_from(&offer.servers);
         self.connecting = true;
+        self.trials = Trials::default();
         kit.plugins_applied(&plugins);
         kit.report(
             "harness.json",
@@ -514,9 +528,11 @@ impl Sdk {
         for (name, value) in crate::BILLED_ELSEWHERE
             .into_iter()
             .chain([("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1")])
+            .map(|(name, value)| (name, value.to_string()))
+            .chain(waits())
         {
             kit.args.env.retain(|(k, _)| k != name);
-            kit.args.env.push((name.into(), value.into()));
+            kit.args.env.push((name.into(), value));
         }
         self.started = req.started;
         self.mcp = Some((req.mcp.clone(), req.conversation.clone()));
@@ -793,18 +809,28 @@ impl Sdk {
     /// Asks Claude which of its MCP servers it has connected, for the prompt
     /// that is about to go. One that is missing never holds the turn: a new
     /// Claude gets time to connect them, and later one that is connecting gets
-    /// less, and the ones that failed are tried once more.
+    /// less. One that failed is connected again once it answers a trial.
     fn servers(&mut self, kit: &mut Kit) {
         let Some(p) = self.proc.as_mut() else { return };
         let fresh = std::mem::take(&mut self.connecting);
-        let until = Instant::now() + if fresh { CONNECT } else { RECONNECT };
+        let mut until = Instant::now() + if fresh { CONNECT } else { RECONNECT };
         let mut now = mcp_status(kit, p, until);
-        if !fresh && now.iter().flatten().any(|(_, s)| s == "failed") {
-            let failed = now.iter().flatten().filter(|(_, s)| s == "failed");
-            for (name, _) in failed {
-                let again = json!({ "subtype": "mcp_reconnect", "serverName": name });
-                let _ = ask(kit, p, &again, until);
+        let failed = now.iter().flatten().filter(|(_, s)| s == "failed");
+        let failed = self
+            .given_servers
+            .iter()
+            .filter(|s| !fresh && failed.clone().any(|(name, _)| *name == s.name));
+        let ready: Vec<&Server> = failed
+            .filter(|s| self.trials.answers(s, &kit.args.env, until))
+            .collect();
+        for server in &ready {
+            let again = json!({ "subtype": "mcp_reconnect", "serverName": server.name });
+            until = Instant::now() + RECONNECT;
+            if ask(kit, p, &again, until).is_none() && Instant::now() >= until {
+                self.trials.over(&server.name);
             }
+        }
+        if !ready.is_empty() {
             let soon = until.max(Instant::now() + Duration::from_secs(1));
             now = mcp_status(kit, p, soon).or(now);
         }
@@ -812,11 +838,19 @@ impl Sdk {
             std::thread::sleep(Duration::from_millis(200));
             now = mcp_status(kit, p, until).or(now);
         }
+        for (name, state) in now.iter().flatten() {
+            match state.as_str() {
+                "connected" => self.trials.connected(name),
+                "pending" => self.trials.slow(name),
+                _ => {}
+            }
+        }
         let connected: Option<Vec<String>> = now.map(|all| {
             let connected = all.into_iter().filter(|(_, s)| s == "connected");
             connected.map(|(name, _)| name).collect()
         });
-        kit.mcp_connected(&self.given_servers, connected.as_deref());
+        let given: Vec<String> = self.given_servers.iter().map(|s| s.name.clone()).collect();
+        kit.mcp_connected(&given, connected.as_deref());
     }
 
     /// Claude starts again on the same session for a newer model, once it does

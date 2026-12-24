@@ -262,12 +262,13 @@ pub fn compose(
 }
 
 /// What the model is told first, in every turn while a server of its list is
-/// missing: its tools do not exist, and nothing else says so.
+/// missing: nothing else says so. It stays true when the server connects
+/// before the harness reads it, or during the turn.
 #[must_use]
 pub fn not_connected(servers: &[String]) -> Option<String> {
     (!servers.is_empty()).then(|| {
         format!(
-            "[MCP servers of this session that are not connected now: {}. Their tools do not exist in this turn. Do not work as if you had them; if what is asked needs one, say so.]\n\n",
+            "[MCP servers of this session that were not connected when this message was sent: {}. Do not work as if you had their tools: one is there only if you see it among yours. If what is asked needs one that is not, say so.]\n\n",
             servers.join(", ")
         )
     })
