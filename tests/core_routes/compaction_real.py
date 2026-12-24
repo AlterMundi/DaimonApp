@@ -29,7 +29,8 @@ from routes import BRIDGE
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
 import harness as _  # noqa: E402,F401  (it runs this file again, in a scope of its own)
 
-LOST = '\n'.join(f'- human:1 wrote: line {n} of what was lost' for n in range(560))
+LINES = 1600  # about the longest block of the core
+LOST = '\n'.join(f'- human:1 wrote: line {n} of what was lost' for n in range(LINES))
 FULL = 250_000
 
 # Codex takes no other provider from us (#1633): this one stands between.
@@ -162,13 +163,29 @@ def adapter(o, harness, model, root, port):
     return str(pathlib.Path(o.target).resolve() / args[0]), args[1:]
 
 
+def in_one(messages):
+    """The texts of these messages, without the titles of Claude's parts."""
+    from direction_checks import joined
+    found = []
+
+    def texts(v):
+        if isinstance(v, dict):
+            found.extend([v['text']] if isinstance(v.get('text'), str) else [])
+        for w in v.values() if isinstance(v, dict) else v if isinstance(v, list) else []:
+            texts(w)
+    for m in messages:
+        texts(m if not isinstance(m.get('content'), str) else {'text': m['content']})
+    return joined('\n'.join(found))
+
+
 def journey(o, harness, model, commissioned):
     """The production entry whole, over the real harness. A person or another
     conversation asks for work; the goal, the role and the plan change while the
     turn runs, and what they are now is in the first request after the
     compaction. An entry that starts again gives the files as they are then."""
     sys.argv[1:] = [f'{o.target}/daimon-test-entry', f'{o.target}/daimon-reference-adapter']
-    from direction_checks import answered, answers, conversation, entries, running, sets_goal, wait
+    from direction_checks import (answered, answers, conversation, entries, heading, of_compactions,
+                                  rules, running, sets_goal, wait, whole)
     from j_direct import Node
 
     with tempfile.TemporaryDirectory(prefix='core-journey-', dir=o.scratch) as tmp:
@@ -176,20 +193,21 @@ def journey(o, harness, model, commissioned):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model)
         server.asked, server.split = [], False
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        with entries('codex', 'Alpha') as (role, plan, alpha):
+        with entries('codex', 'Alpha') as (role, north, plan, alpha):
             program, args = adapter(o, harness, model, root, server.server_port)
             profile = args[args.index('--profile') + 1]
             del args[args.index('--profile'):][:2]
             real = type('Real', (Node,), {
                 'harness': harness, 'adapter': {'program': program, 'profile': profile, 'args': args},
-                'more': {'direction': {'role': str(role), 'resume': [str(plan)]}}})
+                'more': {'direction': {'files': [str(role), str(north)], 'resume': [str(plan)]}}})
             beta = real(root / 'beta', alpha.bot, alpha.flag_path, 20, 'Beta')
 
             def given():
                 return [d for d in beta.observe()['deliveries'] if d['kind'] == 'answer' and 'finished' in d['text']]
 
             def fills():
-                role.write_text('Integrate, second version.')
+                role.write_text(rules('second'))
+                north.write_text(heading('second'))
                 plan.write_text('Step two')
                 try:
                     if not commissioned:
@@ -209,16 +227,16 @@ def journey(o, harness, model, commissioned):
                     beta.say(work)
                     wait('the answer', given, 90)
                 assert not failed, failed
-                [receipt] = conversation(beta)['restorations']
+                [receipt] = of_compactions(beta)
                 if not commissioned:
                     wait('its rest', lambda: not running(beta), 40)
                     before = len(server.asked)
-                    role.write_text('Integrate, third version.')
+                    role.write_text(rules('third'))
                     beta.restart()
                     beta.say('And now')
                     wait('the answer after the restart', lambda: len(given()) > 1, 90)
                     [again] = [a['text'] for a in server.asked[before:] if 'And now' in a['text']][:1]
-                    assert again.rfind('second version') < again.rfind('third version') and 'started again' in again, again[-3000:]
+                    assert again.rfind('Integrate, second version') < again.rfind('Integrate, third version, to the end') and 'started again' in again, again[-3000:]
                     last = conversation(beta)['restorations'][-1]
                     assert (last['cause'], last['route']) == ('restarted', 'next_prompt'), last
             except AssertionError as e:
@@ -227,11 +245,15 @@ def journey(o, harness, model, commissioned):
                 beta.close()
                 server.shutdown()
         after = [a['text'] for a in server.asked if not a['summary'] and 'SUMMARY_HERE' in a['text']]
-        # Codex keeps its first messages through a compaction, the old text of the seed too: what is given back comes after it.
+        # Codex keeps its first messages through a compaction, the old text they had too: what is given back comes after it.
         assert after[0].rfind('first version') < after[0].rfind('second version'), after[0][-3000:]
-        for says in ('Integrate, second version.', 'Step two', str(plan), 'This turn works on' if commissioned else 'Ship the second stage'):
+        block = in_one([m for m in json.loads(after[0]) if 'to the end' in json.dumps(m) and 'second version' in json.dumps(m)])
+        for file in (rules('second'), heading('second')):
+            assert whole(block, file), ('not whole', file[:30], block[-3000:])
+        for says in ('Step two', str(plan), 'This turn works on' if commissioned else 'Ship the second stage'):
             assert says in after[0], (says, after[0][-3000:])
-        assert receipt['route'] == 'at_once' and len(receipt['files']) == 2, receipt
+        assert receipt['route'] == 'at_once' and [f['given'] for f in receipt['files']] == ['whole'] * 3, receipt
+        assert receipt['bytes'] > 24_066 and not receipt.get('gaps'), receipt
         return f'the entry gave {receipt["bytes"]} bytes of now back, in the first request after the compaction' + (
             '' if commissioned else ', and the files again after a restart')
 
@@ -284,7 +306,7 @@ def run(o, harness, model, split):
         if split:
             assert not told, told
             return 'a subagent compacted, and the conversation was told of none'
-        assert all(f'line {n} of' in after[0] for n in range(560)), f'the first request after the compaction lacks it ({before} before, {len(after[0])} long)'
+        assert all(f'line {n} of' in after[0] for n in range(LINES)), f'the first request after the compaction lacks it ({before} before, {len(after[0])} long)'
         assert [e['event'] for e in told] == ['compacted', 'restore_request', 'restored'], told
         return f'{taken} bytes, whole, in the first request after the compaction'
     finally:

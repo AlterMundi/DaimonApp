@@ -10,19 +10,19 @@
 //! stated. The old engine's historySeed is the precedent, with its bound.
 //!
 //! Before the record goes what directs the work, read now: the goal, the
-//! owner's role file and the files the work resumes from
-//! ([`crate::direction`]); a file is a path and its digest, and its text only
-//! where it is short. There are two ways to give it, and each leaves a
+//! owner's files that direct it, whole, and those it resumes from
+//! ([`crate::direction`]). There are two ways to give it, and each leaves a
 //! [`Restoration`]: at once, where the harness waits for it before its model
 //! goes on (1.18), and else with the next prompt.
 
 use std::fmt::Write as _;
 
 use crate::contract::Request;
+use crate::direction::DirectionFile;
 use crate::ids::{ConversationId, DeliveryId, RequestId, SessionId, Timestamp, TurnId};
 use crate::margin;
 use crate::model::{
-    Author, DeliveryKind, DeliveryState, GoalStatus, ObligationState, Original, Phase,
+    Author, DeliveryKind, DeliveryState, FileGiven, GoalStatus, ObligationState, Original, Phase,
     ResolveAction, Restoration, RestoreCause, RestoreRoute, RestoredFile, Session,
 };
 
@@ -42,14 +42,23 @@ const OPEN: usize = 6;
 const OPEN_CHARS: usize = 400;
 const DECISIONS: usize = 8;
 const DECISION_CHARS: usize = 300;
-/// A goal goes whole up to this many bytes, beside [`MAX_BYTES`]; `goal_get`
-/// has the rest of a longer one, and the receipt says that it was cut.
+// What directs the work goes beside [`MAX_BYTES`]. These bounds count what is
+// given, margins included; what goes over one is cut or only named, in sight
+// of the model and in the receipt.
+/// The goal; `goal_get` has the rest of a longer one.
 const GOAL_BYTES: usize = 16 * 1024;
-/// The texts of the owner's files that go along, in bytes; past it a file is
-/// a path and its digest.
-const FILES_BYTES: usize = 12 * 1024;
-/// Characters kept of a request the turn works on.
+/// The texts of the owner's files, together.
+const FILES_BYTES: usize = 32 * 1024;
+/// A file is not cut to less than this: it is named.
+const FILE_LEAST: usize = 1024;
+/// The files that are named at most.
+const FILES: usize = 8;
+/// The requests the turn works on, together, and characters of each.
+const REQUESTS_BYTES: usize = 4 * 1024;
 const REQUEST_CHARS: usize = 600;
+/// The longest block there can be, so that a harness that takes it in parts
+/// can tell how many it needs.
+pub const BLOCK_MAX: usize = 70 * 1000;
 /// Receipts a session keeps, the latest ones.
 const RESTORATIONS: usize = 12;
 
@@ -59,6 +68,10 @@ pub const HEAD: &str = "Your harness compacted this conversation's context: earl
 /// The same after a restart, which loses nothing of the conversation: only
 /// what directs it may have changed meanwhile.
 pub const RESTARTED: &str = "Your harness was started again with this same conversation. What directs it is given as it is now; where you read it otherwise before, this is right.";
+
+/// The same with the first prompt of a new session.
+pub const OPENED: &str =
+    "Your session is new. What directs this conversation is given as it is now.";
 
 /// Words that state a decision or a standing instruction, in the languages
 /// our humans write (lowercase, matched inside a sentence).
@@ -315,22 +328,44 @@ impl Core {
     /// Marks the session: its harness compacted (1.13).
     pub(crate) fn on_compacted(&mut self, sid: &SessionId) {
         if let Some(mut s) = self.state.sessions.get(sid).cloned() {
+            let why = s.not_restored.take();
             if let Some(before) = s.compacted.replace(self.now) {
-                Self::keep(
-                    &mut s,
-                    Restoration {
-                        cause: RestoreCause::Compacted,
-                        compacted: before,
-                        at: self.now,
-                        route: RestoreRoute::NotGiven,
-                        goal: None,
-                        files: Vec::new(),
-                        gaps: Vec::new(),
-                        bytes: 0,
-                    },
-                );
+                let mut lost =
+                    self.receipt(RestoreCause::Compacted, before, RestoreRoute::NotGiven);
+                lost.why = why;
+                Self::keep(&mut s, lost);
             }
             self.put_session(s);
+        }
+    }
+
+    /// The harness went on without it: why is kept until it is given.
+    pub(crate) fn not_restored(&mut self, sid: &SessionId, why: String) {
+        if let Some(mut s) = self.state.sessions.get(sid).cloned()
+            && s.compacted.is_some()
+        {
+            s.not_restored = Some(why);
+            self.put_session(s);
+        }
+    }
+
+    const fn receipt(
+        &self,
+        cause: RestoreCause,
+        compacted: Timestamp,
+        route: RestoreRoute,
+    ) -> Restoration {
+        Restoration {
+            cause,
+            compacted,
+            at: self.now,
+            route,
+            turn: None,
+            why: None,
+            goal: None,
+            files: Vec::new(),
+            gaps: Vec::new(),
+            bytes: 0,
         }
     }
 
@@ -351,7 +386,7 @@ impl Core {
         live: Option<&[&Original]>,
         given: &mut Restoration,
     ) -> String {
-        let (mut out, mut cut) = (String::new(), None);
+        let mut out = String::new();
         let standing = |s: &GoalStatus| matches!(s, GoalStatus::Active | GoalStatus::Paused);
         if let Some(g) = self.state.goals.get(conv).filter(|g| standing(&g.status)) {
             given.goal = Some(g.revision);
@@ -361,113 +396,73 @@ impl Core {
                 } else {
                     ""
                 };
-                let mut said = cut_bytes(&g.objective, GOAL_BYTES);
-                if said.len() < g.objective.len() {
-                    said.push_str("\n[CUT HERE: read the rest with goal_get before you go on]");
-                    cut = Some(format!(
-                        "the goal is cut at {GOAL_BYTES} of its {} bytes",
+                let (said, whole) = within(&g.objective, GOAL_BYTES);
+                let _ = writeln!(out, "- Goal at revision {}{paused}: {said}", g.revision);
+                if !whole {
+                    out.push_str("    [CUT HERE: read the rest with goal_get before you go on]\n");
+                    given.gaps.push(format!(
+                        "the goal is cut, for its length ({} bytes)",
                         g.objective.len()
                     ));
                 }
-                let _ = writeln!(
-                    out,
-                    "- Goal at revision {}{paused}: {}",
-                    g.revision,
-                    margin::indented(&said, "    ")
-                );
             }
         }
-        let requests = live.into_iter().flatten().filter(|o| !o.author.is_human());
-        for o in requests.take(OPEN) {
+        let requests = || live.into_iter().flatten().filter(|o| !o.author.is_human());
+        let mut room = REQUESTS_BYTES;
+        for o in requests().take(OPEN) {
             let by = match (&o.author, &o.consultation) {
-                (Author::Session { request, .. }, _) => format!("request {request}"),
+                (Author::Session { request, .. }, _) => {
+                    format!("request {}", margin::name(request))
+                }
+                (Author::ExternalWriter { .. }, _) => {
+                    "words written directly into your native session".into()
+                }
                 (_, Some(c)) => format!("commission {c}"),
                 _ => "a message of the Gateway".into(),
             };
-            let _ = writeln!(
-                out,
-                "- This turn works on {by}: {}",
-                margin::indented(&trim(&o.text, REQUEST_CHARS), "    ")
-            );
+            let (said, whole) = within(&trim(&o.text, REQUEST_CHARS), room);
+            room -= said.len();
+            let cut = if whole { "" } else { " [CUT HERE]" };
+            let _ = writeln!(out, "- This turn works on {by}: {said}{cut}");
+            if !whole {
+                given.gaps.push(format!("{by} is cut, for its length"));
+            }
+        }
+        let more = requests().count().saturating_sub(OPEN);
+        if more > 0 {
+            let gap = format!("{more} more requests of this turn are not repeated here");
+            let _ = writeln!(out, "- GAP: {gap}.");
+            given.gaps.push(gap);
         }
         let workspace = self.state.conversations.get(conv).map(|c| &c.workspace);
-        let (files, read, gaps) = self.direction_files(workspace.map(String::as_str));
-        given.files = read;
-        given.gaps.extend(cut.into_iter().chain(gaps));
-        out.push_str(&files);
+        let files = self.config.direction.as_ref().zip(workspace);
+        files_that_direct(
+            files.map_or_else(Vec::new, |(d, w)| d.now(w)),
+            &mut out,
+            given,
+        );
         if out.is_empty() {
             return out;
         }
         format!("\nWhat directs this work, read now:\n{out}")
     }
 
-    /// The owner's files that direct a conversation in this workspace, in
-    /// words, with what a receipt keeps of them.
-    pub(crate) fn direction_files(
-        &self,
-        workspace: Option<&str>,
-    ) -> (String, Vec<RestoredFile>, Vec<String>) {
-        let (mut out, mut read, mut gaps) = (String::new(), Vec::new(), Vec::new());
-        let mut room = FILES_BYTES;
-        let files = self.config.direction.as_ref().zip(workspace);
-        for f in files.map_or_else(Vec::new, |(d, w)| d.now(w)) {
-            let path = margin::name(&f.path);
-            let what = if f.role {
-                "Your role here"
-            } else {
-                "Resume from"
-            };
-            if let Some(why) = f.gap {
-                let gap = format!("{path} could not be read: {}", margin::name(&why));
-                let _ = writeln!(out, "- {what}: GAP, {gap}. Say so if you need it.");
-                gaps.push(gap);
-            } else {
-                let digest = f.sha256.as_deref().unwrap_or("not digested");
-                let _ = write!(out, "- {what}: {path} ({} bytes, {digest})", f.bytes);
-                match f.text.as_ref().filter(|t| t.len() <= room) {
-                    Some(t) => {
-                        room -= t.len();
-                        let _ = writeln!(out, ":\n    {}", margin::indented(t.trim(), "    "));
-                    }
-                    None => out.push_str(". Read it before you go on.\n"),
-                }
-            }
-            read.push(RestoredFile {
-                path,
-                sha256: f.sha256,
-            });
-        }
-        (out, read, gaps)
-    }
-
-    /// What a session whose harness compacted is given back, and its receipt.
-    /// `None`: it is owed nothing.
-    fn owed_after_compaction(
+    /// What a session is given back, and its receipt. `None`: it is owed
+    /// nothing.
+    fn owed_back(
         &self,
         sid: &SessionId,
         route: RestoreRoute,
         goal: bool,
     ) -> Option<(Restoration, Option<String>)> {
         let s = self.state.sessions.get(sid)?;
-        let restarted = || {
-            let at = self.links.get(sid)?.restarted?;
-            (route == RestoreRoute::NextPrompt && self.config.direction.is_some())
-                .then_some((RestoreCause::Restarted, at))
-        };
-        let (cause, compacted) = match s.compacted {
+        let (cause, at) = match s.compacted {
             Some(at) => (RestoreCause::Compacted, at),
-            None => restarted()?,
+            None => (self.links.get(sid)?.began)
+                .filter(|_| route == RestoreRoute::NextPrompt && self.config.direction.is_some())?,
         };
-        let mut given = Restoration {
-            cause,
-            compacted,
-            at: self.now,
-            route,
-            goal: None,
-            files: Vec::new(),
-            gaps: Vec::new(),
-            bytes: 0,
-        };
+        let mut given = self.receipt(cause, at, route);
+        given.why.clone_from(&s.not_restored);
         let live = self
             .live_turn(sid)
             .filter(|_| route == RestoreRoute::AtOnce);
@@ -478,34 +473,46 @@ impl Core {
                 .collect()
         });
         let direction = self.direction(&s.conversation, goal, asks.as_deref(), &mut given);
+        let headed =
+            |head| (!direction.is_empty()).then(|| format!("{head}\n{}", direction.trim_end()));
         let block = match cause {
-            RestoreCause::Compacted => {
-                self.continuity_block(&s.conversation, compacted, &direction)
-            }
-            // It lost nothing of the record.
-            RestoreCause::Restarted => {
-                (!direction.is_empty()).then(|| format!("{RESTARTED}\n{}", direction.trim_end()))
-            }
+            RestoreCause::Compacted => self.continuity_block(&s.conversation, at, &direction),
+            // These lost nothing of the record.
+            RestoreCause::Restarted => headed(RESTARTED),
+            RestoreCause::Opened => headed(OPENED),
         };
         given.bytes = block.as_ref().map_or(0, String::len) as u64;
         Some((given, block))
     }
 
-    /// The continuity block this turn's prompt carries, if the session's
-    /// harness compacted.
+    /// The continuity block this turn's prompt carries, if one is owed.
     pub(crate) fn continuity_with(
         &mut self,
         sid: &SessionId,
         turn: &TurnId,
         goal: bool,
     ) -> Option<String> {
-        let (given, block) = self.owed_after_compaction(sid, RestoreRoute::NextPrompt, goal)?;
-        self.links.entry(sid.clone()).or_default().reseed = Some((turn.clone(), given));
+        let (mut given, block) = self.owed_back(sid, RestoreRoute::NextPrompt, goal)?;
         if block.is_none() {
-            // There is nothing to give, whatever becomes of the turn.
-            self.continuity_prepared(sid, turn);
+            self.nothing_owed(sid, given.cause);
+            return None;
         }
+        given.turn = Some(turn.clone());
+        self.links.entry(sid.clone()).or_default().reseed = Some(given);
         block
+    }
+
+    /// There is nothing to give back: the mark goes and leaves no receipt.
+    fn nothing_owed(&mut self, sid: &SessionId, cause: RestoreCause) {
+        if let Some(l) = self.links.get_mut(sid) {
+            l.began = None;
+        }
+        if cause == RestoreCause::Compacted
+            && let Some(mut s) = self.state.sessions.get(sid).cloned()
+        {
+            (s.compacted, s.not_restored) = (None, None);
+            self.put_session(s);
+        }
     }
 
     /// It reached the harness: the mark is cleared, unless the harness
@@ -514,14 +521,15 @@ impl Core {
         let Some(mut s) = self.state.sessions.get(sid).cloned() else {
             return;
         };
-        match given.cause {
-            RestoreCause::Compacted if s.compacted != Some(given.compacted) => return,
-            RestoreCause::Compacted => s.compacted = None,
-            RestoreCause::Restarted => {}
+        if given.cause == RestoreCause::Compacted {
+            if s.compacted != Some(given.compacted) {
+                return;
+            }
+            (s.compacted, s.not_restored) = (None, None);
         }
         // One way or the other it was given the files as they are.
         if let Some(l) = self.links.get_mut(sid) {
-            l.restarted = None;
+            l.began = None;
         }
         Self::keep(&mut s, given);
         self.put_session(s);
@@ -529,24 +537,32 @@ impl Core {
 
     /// The block went with this prepared turn: it is given once committed.
     pub(crate) fn continuity_prepared(&mut self, sid: &SessionId, turn: &TurnId) {
-        let given = self
-            .links
-            .get(sid)
-            .and_then(|l| l.reseed.clone())
-            .filter(|(t, _)| t == turn);
-        if let Some((_, given)) = given {
+        if let Some(given) = self.carried(sid, turn) {
             self.continuity_given(sid, given);
         }
+    }
+
+    /// The receipt of what this prepared turn carries.
+    fn carried(&mut self, sid: &SessionId, turn: &TurnId) -> Option<Restoration> {
+        let link = self.links.get_mut(sid)?;
+        link.reseed.take_if(|r| r.turn.as_ref() == Some(turn))
     }
 
     /// The answer to a harness that compacted and waits: what it lost.
     pub(crate) fn restore(&mut self, sid: &SessionId, request: RequestId) {
         // `None`: its prompt carried it already, or nothing is known to be lost.
-        let owed = self.owed_after_compaction(sid, RestoreRoute::AtOnce, true);
-        let continuity = owed.and_then(|(given, block)| {
-            self.links.entry(sid.clone()).or_default().restoring = Some((request.clone(), given));
-            block
-        });
+        let continuity = match self.owed_back(sid, RestoreRoute::AtOnce, true) {
+            Some((given, Some(block))) => {
+                let link = self.links.entry(sid.clone()).or_default();
+                link.restoring = Some((request.clone(), given));
+                Some(block)
+            }
+            Some((given, None)) => {
+                self.nothing_owed(sid, given.cause);
+                None
+            }
+            None => None,
+        };
         self.send(
             sid,
             Request::Restore {
@@ -571,26 +587,100 @@ impl Core {
     /// A turn that carried the block (a granted continuation, a committed
     /// turn) and ended refused before any work: the harness never read it,
     /// so the next prompt carries it again, unless a newer compaction is
-    /// already marked.
+    /// already marked. The receipt names the turn, so this holds for one that
+    /// an earlier process of the entry gave.
     pub(crate) fn continuity_refused(&mut self, sid: &SessionId, turn: &TurnId, refused: bool) {
-        let carried = self
-            .links
-            .get_mut(sid)
-            .and_then(|l| l.reseed.take_if(|(t, _)| t == turn));
-        if let (Some((_, given)), true) = (carried, refused)
-            && let Some(mut s) = self.state.sessions.get(sid).cloned()
-        {
-            s.restorations.retain(|r| r != &given);
-            if given.cause == RestoreCause::Restarted {
-                if let Some(l) = self.links.get_mut(sid) {
-                    l.restarted = Some(given.compacted);
-                }
-            } else if s.compacted.is_none() {
-                s.compacted = Some(given.compacted);
+        self.carried(sid, turn);
+        let Some(mut s) = self.state.sessions.get(sid).filter(|_| refused).cloned() else {
+            return;
+        };
+        let with = |r: &Restoration| r.turn.as_ref() == Some(turn);
+        let Some(i) = s.restorations.iter().rposition(with) else {
+            return;
+        };
+        let given = s.restorations.remove(i);
+        if given.cause != RestoreCause::Compacted {
+            if let Some(l) = self.links.get_mut(sid) {
+                l.began = Some((given.cause, given.compacted));
             }
-            self.put_session(s);
+        } else if s.compacted.is_none() {
+            (s.compacted, s.not_restored) = (Some(given.compacted), given.why);
         }
+        self.put_session(s);
     }
+}
+
+/// The owner's files, in words, with what the receipt keeps of them.
+fn files_that_direct(files: Vec<DirectionFile>, out: &mut String, given: &mut Restoration) {
+    let mut room = FILES_BYTES;
+    let more = files.len().saturating_sub(FILES);
+    for f in files.into_iter().take(FILES) {
+        let path = margin::name(&f.path);
+        let what = if f.directs {
+            "Directs you"
+        } else {
+            "Resume from"
+        };
+        let digest = f.sha256.as_deref().unwrap_or("not digested");
+        let named = format!("- {what}: {path} ({} bytes, {digest})", f.bytes);
+        let (part, gap) = match (&f.gap, &f.text) {
+            (Some(why), _) => {
+                let gap = format!("{path} could not be read: {}", margin::name(why));
+                let _ = writeln!(out, "- {what}: GAP, {gap}. Say so if you need it.");
+                (FileGiven::Unread, Some(gap))
+            }
+            (None, None) => (
+                FileGiven::Pointer,
+                Some(format!(
+                    "{path} is only named: it is not text, or too long to read"
+                )),
+            ),
+            (None, Some(text)) => {
+                let (said, whole) = within(text.trim_end(), room);
+                if whole {
+                    room -= said.len();
+                    let _ = writeln!(out, "{named}:\n    {said}");
+                    (FileGiven::Whole, None)
+                } else if f.directs && room >= FILE_LEAST {
+                    room = 0;
+                    let _ = writeln!(
+                        out,
+                        "{named}:\n    {said}\n    [CUT HERE: read the rest in {path} before you go on]"
+                    );
+                    let gap = format!("{path} is cut, for its length ({} bytes)", f.bytes);
+                    (FileGiven::Cut, Some(gap))
+                } else {
+                    let gap = format!(
+                        "{path} is only named: there was no room for its {} bytes",
+                        f.bytes
+                    );
+                    (FileGiven::Pointer, Some(gap))
+                }
+            }
+        };
+        if part == FileGiven::Pointer {
+            let _ = writeln!(out, "{named}. Not given here: read it before you go on.");
+        }
+        given.gaps.extend(gap);
+        given.files.push(RestoredFile {
+            path,
+            sha256: f.sha256,
+            given: part,
+        });
+    }
+    if more > 0 {
+        let gap = format!("{more} more files are configured, over the {FILES} that are given");
+        let _ = writeln!(out, "- GAP: {gap}.");
+        given.gaps.push(gap);
+    }
+}
+
+/// The text behind the margin of an entry, cut where it takes more than
+/// `room` bytes there; and whether it is whole.
+fn within(text: &str, room: usize) -> (String, bool) {
+    let said = margin::indented(text, "    ");
+    let whole = said.len() <= room;
+    (if whole { said } else { cut_bytes(&said, room) }, whole)
 }
 
 fn render(

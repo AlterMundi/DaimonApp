@@ -10,25 +10,33 @@ use std::sync::{Arc, Mutex};
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{AdapterEvent, ControllerOp, ControllerReply, Request};
 use daimon_core::direction::{Direction, DirectionFile};
+use daimon_core::engine::continuity::BLOCK_MAX;
 use daimon_core::ids::{RequestId, SessionId, Timestamp, TurnId};
-use daimon_core::model::{ConsultScope, Restoration, RestoreCause, RestoreRoute, Visibility};
+use daimon_core::model::{
+    ConsultScope, FileGiven, RefusalReason, Restoration, RestoreCause, RestoreRoute, TurnResult,
+    Visibility,
+};
 use daimon_core::{CoreConfig, Store};
 
 /// The owner's files, as each test leaves them.
 #[derive(Debug, Default)]
 struct Files(Mutex<Vec<DirectionFile>>);
 
+fn holds(path: &str, directs: bool, text: &str) -> DirectionFile {
+    DirectionFile {
+        path: path.into(),
+        directs,
+        bytes: text.len() as u64,
+        sha256: Some(daimon_core::files::digest(text.as_bytes())),
+        text: Some(text.into()),
+        gap: None,
+    }
+}
+
 impl Files {
     fn role(&self, text: &str) {
         *self.0.lock().unwrap() = vec![
-            DirectionFile {
-                path: "/w/ROLE.md".into(),
-                role: true,
-                bytes: text.len() as u64,
-                sha256: Some(daimon_core::files::digest(text.as_bytes())),
-                text: Some(text.into()),
-                gap: None,
-            },
+            holds("/w/ROLE.md", true, text),
             DirectionFile {
                 path: "/w/PLAN.md".into(),
                 gap: Some("No such file".into()),
@@ -112,10 +120,32 @@ fn back(s: &mut Sim, sid: &SessionId) -> Option<String> {
     }
 }
 
+/// What is pending, and the receipts but the one of its first prompt.
 fn restorations(s: &Sim, conv: &str) -> (Option<Timestamp>, Vec<Restoration>) {
+    let (pending, mut given) = receipts(s, conv);
+    given.retain(|r| r.cause != RestoreCause::Opened);
+    (pending, given)
+}
+
+fn receipts(s: &Sim, conv: &str) -> (Option<Timestamp>, Vec<Restoration>) {
     let all = s.obs().conversations;
     let one = all.into_iter().find(|x| x.id == c(conv)).unwrap();
     (one.compacted, one.restorations)
+}
+
+/// A text of about this size, in lines of this many bytes.
+fn lines(what: &str, bytes: usize, line: usize) -> String {
+    let mut out = String::new();
+    while out.len() < bytes {
+        let n = out.len();
+        let begins = format!("{what} {n} ");
+        out.push_str(&begins);
+        out.push_str(&"x".repeat(line.saturating_sub(begins.len() + 1)));
+        out.push('\n');
+    }
+    out.truncate(bytes - 1);
+    out.push('.');
+    out
 }
 
 /// Goes on to the next prompt, and gives what it brings of the direction.
@@ -211,10 +241,14 @@ fn a_prompt_that_carried_it_leaves_nothing_to_give() {
     assert_eq!(back(&mut s, &sid), None);
 }
 
-/// A renewal is no compaction: the new session gets the files with its seed.
+/// A renewal is no compaction: the new session gets the files with its first
+/// prompt, as they are then and not when it was made.
 #[test]
 fn a_renewed_session_gets_the_files_that_direct_it() {
     let (mut s, files, sid, turn) = directed();
+    let t = s.t();
+    s.core.pause_goal(t, &c("c2"), &human()).unwrap();
+    s.drain();
     s.complete(&sid, &turn, "done");
     files.role("the role of now");
     s.exit(&sid);
@@ -228,8 +262,182 @@ fn a_renewed_session_gets_the_files_that_direct_it() {
     s.boot(&new);
     let (_, opened_with) = s.seeds.pop().expect("opened");
     let seed = opened_with.expect("a seed");
-    assert!(seed.contains("Continuity seed") && seed.contains("the role of now"));
-    assert!(restorations(&s, "c2").1.is_empty());
+    assert!(seed.contains("Continuity seed") && !seed.contains("the role of"));
+    files.role("the role of the morning after");
+    let block = next_prompt(&mut s, &new).expect("the files");
+    for says in ["the role of the morning after", "The old goal", "is new"] {
+        assert!(block.contains(says), "{says}: {block}");
+    }
+    assert!(!block.contains("the role of now"), "{block}");
+    let (_, given) = receipts(&s, "c2");
+    assert_eq!(given.len(), 1);
+    assert_eq!(
+        (given[0].cause, given[0].route),
+        (RestoreCause::Opened, RestoreRoute::NextPrompt)
+    );
+    assert_eq!(next_prompt(&mut s, &new), None, "given once");
+}
+
+/// Files as long as real ones are given whole; one that is longer than the
+/// room is cut in sight, and one to resume from is only named: the receipt
+/// says which, and has the last two as gaps.
+#[test]
+fn files_go_whole_and_the_receipt_says_of_each_what_was_given() {
+    let (mut s, files, sid, turn) = directed();
+    let (rules, heading) = (lines("rule", 9_798, 70), lines("heading", 14_268, 70));
+    let plan = lines("plan", 20_000, 70);
+    let long = lines("long", 50_000, 70);
+    let give = |s: &mut Sim, all: Vec<DirectionFile>, request: &str| {
+        *files.0.lock().unwrap() = all;
+        compacts(s, &sid, &turn, request);
+        let block = back(s, &sid).expect("a block");
+        takes(s, &sid, request, block.len() as u64);
+        (block, restorations(s, "c2").1.pop().expect("a receipt"))
+    };
+    let flat = |t: &str| t.replace('\n', "\n    ");
+    let whole = vec![
+        holds("/w/RULES.md", true, &rules),
+        holds("/w/HEADING.md", true, &heading),
+        holds("/w/PLAN.md", false, &plan),
+    ];
+    let (block, receipt) = give(&mut s, whole, "r1");
+    assert!(block.contains(&flat(&rules)) && block.contains(&flat(&heading)));
+    assert!(!block.contains("plan 0 ") && block.contains("/w/PLAN.md (20000 bytes, sha256:"));
+    let given = |r: &Restoration| r.files.iter().map(|f| f.given).collect::<Vec<_>>();
+    assert_eq!(
+        given(&receipt),
+        [FileGiven::Whole, FileGiven::Whole, FileGiven::Pointer]
+    );
+    assert_eq!(receipt.gaps.len(), 1);
+    assert!(receipt.gaps[0].contains("/w/PLAN.md is only named"));
+    let cut = vec![
+        holds("/w/LONG.md", true, &long),
+        holds("/w/RULES.md", true, &rules),
+        DirectionFile {
+            text: None,
+            ..holds("/w/PICTURE", true, "x")
+        },
+    ];
+    let (block, receipt) = give(&mut s, cut, "r2");
+    assert!(block.contains("long 0 ") && !block.contains(&long[long.len() - 80..]));
+    assert!(block.contains("[CUT HERE: read the rest in /w/LONG.md before you go on]"));
+    assert_eq!(
+        given(&receipt),
+        [FileGiven::Cut, FileGiven::Pointer, FileGiven::Pointer]
+    );
+    for (gap, says) in receipt.gaps.iter().zip([
+        "/w/LONG.md is cut",
+        "/w/RULES.md is only named",
+        "/w/PICTURE is only named",
+    ]) {
+        assert!(gap.contains(says), "{says}: {gap}");
+    }
+}
+
+/// Everything at its longest, in the lines that the margin makes the most of:
+/// the block is no longer than what a harness is told to expect.
+#[test]
+fn the_longest_block_is_within_its_bound() {
+    let (mut s, files, sid, turn) = directed();
+    let short = "ab\n".repeat(40_000);
+    s.complete(&sid, &turn, "done");
+    for _ in 0..8 {
+        s.say("c2", &"\u{1F600}\n".repeat(1_500));
+        let (turn, _) = s.start(&sid);
+        s.complete(&sid, &turn, &"\u{1F600}\n".repeat(1_500));
+    }
+    s.say("c2", "begin");
+    let (first, _) = s.start(&sid);
+    for n in 0..9 {
+        s.module("c2", &format!("{n} {}", "a\n".repeat(1_000)));
+    }
+    s.complete(&sid, &first, "begun");
+    let (turn, inputs) = s.start(&sid);
+    assert!(inputs.len() > 6, "{} requests", inputs.len());
+    let deep = |n: usize| format!("/{}/{n}", "\u{1F600}".repeat(200));
+    let mut all: Vec<_> = (0..12).map(|n| holds(&deep(n), true, &short)).collect();
+    all[1].gap = Some("w".repeat(900));
+    *files.0.lock().unwrap() = all;
+    aims(&mut s, &short);
+    compacts(&mut s, &sid, &turn, "r1");
+    let block = back(&mut s, &sid).expect("a block");
+    assert!(
+        (62_000..=BLOCK_MAX).contains(&block.len()),
+        "{} bytes",
+        block.len()
+    );
+    takes(&mut s, &sid, "r1", 1);
+    let receipt = restorations(&s, "c2").1.pop().expect("a receipt");
+    assert_eq!(receipt.files.len(), 8);
+    for gap in ["4 more files", "3 more requests", "the goal is cut"] {
+        assert!(receipt.gaps.iter().any(|g| g.contains(gap)), "{gap}");
+    }
+}
+
+/// A harness that went on without it says why: health shows it while it is
+/// pending, and the receipt of the prompt that brings it keeps it.
+#[test]
+fn why_it_was_not_given_at_once_is_known() {
+    let (mut s, _, sid, turn) = directed();
+    let why = |s: &Sim| {
+        let all = s.core.compactions();
+        let view = all.into_iter().find(|v| v.conversation == c("c2")).unwrap();
+        (view.pending_since.is_some(), view.pending_why)
+    };
+    let gone_on = |s: &mut Sim, why: &str| {
+        let why = why.to_owned();
+        s.event(&sid, AdapterEvent::NotRestored { why });
+    };
+    gone_on(&mut s, "of nothing");
+    assert_eq!(why(&s), (false, None), "nothing was pending");
+    compacts(&mut s, &sid, &turn, "r1");
+    gone_on(&mut s, "too long");
+    assert_eq!(why(&s), (true, Some("too long".into())));
+    compacts(&mut s, &sid, &turn, "r2");
+    assert_eq!(why(&s), (true, None), "that was of the one before");
+    gone_on(&mut s, "too late");
+    s.complete(&sid, &turn, "done");
+    assert!(next_prompt(&mut s, &sid).is_some());
+    assert_eq!(why(&s), (false, None));
+    let given = restorations(&s, "c2").1;
+    let told: Vec<_> = given.iter().map(|r| (r.route, r.why.as_deref())).collect();
+    assert_eq!(
+        told,
+        [
+            (RestoreRoute::NotGiven, Some("too long")),
+            (RestoreRoute::NextPrompt, Some("too late"))
+        ]
+    );
+}
+
+/// The entry dies after it committed a turn that carried the block, and that
+/// turn turns out refused before any work: the block is owed again, and the
+/// receipt that said it was given is gone.
+#[test]
+fn a_turn_refused_after_the_entry_started_again_gives_the_block_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c2", "y");
+    s.say("c2", "Plan the release");
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "planned");
+    s.event(&sid, AdapterEvent::Compacted { turn: None });
+    s.say("c2", "and now?");
+    let (turn, _) = s.start(&sid);
+    let (pending, given) = receipts(&s, "c2");
+    assert_eq!((pending, given.len()), (None, 1));
+    assert_eq!(given[0].turn.as_ref(), Some(&turn));
+    let now = s.now;
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), caps(), now + 10);
+    let result = TurnResult::RefusedBeforeWork {
+        reason: RefusalReason::Busy,
+        reset: None,
+    };
+    s.outcome(&sid, &turn, result);
+    let (pending, given) = receipts(&s, "c2");
+    assert!(pending.is_some() && given.is_empty(), "{given:?}");
 }
 
 /// The goal and what follows it are whole however much the human wrote; one

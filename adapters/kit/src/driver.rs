@@ -46,8 +46,8 @@ const ALIVE_EVERY: Duration = Duration::from_secs(30);
 /// How much of what a compaction lost the harness was handed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handed {
-    /// Nothing, and nothing will be.
-    Nothing,
+    /// Nothing, and nothing will be: why, in words.
+    Nothing(&'static str),
     /// Not all yet, or not known: the last of it is told by
     /// [`Native::RestoreTaken`] or [`Msg::Taken`].
     Underway,
@@ -251,6 +251,9 @@ pub enum Native {
     RestoreAsk(String),
     /// All of that answer was handed to the harness.
     RestoreTaken(String),
+    /// It compacted, and does not wait although it could: why, in words. The
+    /// next prompt carries what that lost.
+    NotRestored(&'static str),
     /// How much of the account's usage windows is used, as the harness hears
     /// it from its provider (an entry's `/status`).
     Usage(Vec<UsageWindow>),
@@ -455,7 +458,7 @@ pub trait Backend {
     /// Answers a harness that compacted and waits ([`Native::RestoreAsk`]):
     /// with this text, or with nothing.
     fn answer_restore(&mut self, _kit: &mut Kit, _token: &str, _text: Option<&str>) -> Handed {
-        Handed::Nothing
+        Handed::Nothing("this harness does not wait for it")
     }
     /// Moves the session to another workspace; `Ok` once it serves there.
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String>;
@@ -1023,6 +1026,15 @@ const RESTORE_WAIT: Duration = Duration::from_secs(30);
 /// The time a harness is told to give that hook, in seconds.
 pub const RESTORE_HOOK_S: u64 = 60;
 
+const STOPPED: &str = "the turn was stopped before it was given";
+
+/// What a compaction lost was not given before the model went on.
+fn not_restored(why: &str) {
+    eprintln!("not given back after a compaction, so the next prompt carries it: {why}");
+    let why = why.to_owned();
+    Kit::emit(&AdapterEvent::NotRestored { why });
+}
+
 /// Runs an adapter (or one of its helpers) with this backend; returns the
 /// process exit status.
 pub fn main_with<B: Backend>(backend: B) -> i32 {
@@ -1412,8 +1424,8 @@ impl<B: Backend> Driver<B> {
                 }
             }
             if let Some((token, _, _)) = self.restoring.take_if(|r| Instant::now() >= r.2) {
-                eprintln!("nothing was given back in time: the next prompt carries it");
                 self.b.answer_restore(&mut self.kit, &token, None);
+                not_restored("the core did not answer in time");
             }
             self.flush_progress(false);
             self.alive(None);
@@ -1612,7 +1624,7 @@ impl<B: Backend> Driver<B> {
                     .is_some_and(|a| a.id == turn && a.committed)
                 {
                     self.stop_turn();
-                    self.restore_let_go();
+                    self.restore_let_go(STOPPED);
                 } else {
                     self.settle_unopened(turn);
                 }
@@ -1627,7 +1639,7 @@ impl<B: Backend> Driver<B> {
             Request::Halt { order, on } => {
                 self.halt = on.then(|| halt::Halt::new(order));
                 if on {
-                    self.restore_let_go();
+                    self.restore_let_go(STOPPED);
                 }
             }
             Request::GoalSync { goal } => {
@@ -1975,10 +1987,14 @@ impl<B: Backend> Driver<B> {
 
     /// Whoever waits after a compaction waits no more: a Stop does not wait
     /// for what the next prompt carries anyway.
-    fn restore_let_go(&mut self) {
-        self.taking = None;
-        if let Some((token, ..)) = self.restoring.take() {
-            self.b.answer_restore(&mut self.kit, &token, None);
+    fn restore_let_go(&mut self, why: &'static str) {
+        let taking = self.taking.take().is_some();
+        let waits = self.restoring.take();
+        if let Some((token, ..)) = &waits {
+            self.b.answer_restore(&mut self.kit, token, None);
+        }
+        if taking || waits.is_some() {
+            not_restored(why);
         }
     }
 
@@ -2005,8 +2021,10 @@ impl<B: Backend> Driver<B> {
         // The goal is not taken as told by it: the next continuation gives it
         // in full once more.
         let handed = self.b.answer_restore(&mut self.kit, &token, given);
-        if let Some(given) = given.filter(|_| handed != Handed::Nothing) {
-            self.taking = Some((token.clone(), request, given.len() as u64));
+        match (given, handed) {
+            (Some(_), Handed::Nothing(why)) => not_restored(why),
+            (Some(given), _) => self.taking = Some((token.clone(), request, given.len() as u64)),
+            (None, _) => {}
         }
         if handed == Handed::All {
             self.restore_taken(&token);
@@ -2538,7 +2556,7 @@ impl<B: Backend> Driver<B> {
             Native::Ended(end) => {
                 // A turn that ends leaves its hooks: what comes now would be
                 // read by nobody.
-                self.restore_let_go();
+                self.restore_let_go("the turn ended before it was given");
                 // A turn that was cut may not have taken what it read: the
                 // core tells it then.
                 let told = std::mem::take(&mut self.told);
@@ -2565,7 +2583,7 @@ impl<B: Backend> Driver<B> {
                 self.woken.clear();
                 self.told.clear();
                 self.result_due = false;
-                (self.restoring, self.taking) = (None, None);
+                self.restore_let_go("the harness ended before it was given");
             }
             // An answer for another revision than the current goal's says
             // nothing about it: the current one stays pending.
@@ -2591,6 +2609,7 @@ impl<B: Backend> Driver<B> {
                 Kit::emit(&AdapterEvent::RestoreRequest { request });
             }
             Native::RestoreTaken(token) => self.restore_taken(&token),
+            Native::NotRestored(why) => not_restored(why),
             Native::Usage(windows) => self.kit.used(windows),
             Native::Context { used, window } => {
                 let report = json!({ "used": used, "window": window });

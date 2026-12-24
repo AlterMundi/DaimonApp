@@ -738,6 +738,24 @@
           "type": "object"
         },
         {
+          "description": "What the latest compaction lost was not given before the model went\non (1.18): the next prompt carries it.",
+          "properties": {
+            "event": {
+              "const": "not_restored",
+              "type": "string"
+            },
+            "why": {
+              "description": "Why, in words.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "why"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Input someone wrote directly into the native session. With an id it may\nbe sent again after a reopen, for a core that may have missed it (1.9).",
           "properties": {
             "event": {

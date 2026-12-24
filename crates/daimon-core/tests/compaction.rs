@@ -307,8 +307,11 @@ fn nothing_of_a_human_gives_no_block() {
     let (_, _, block) = prepare(&mut s, &sid);
     assert_eq!(block, None);
     assert!(
-        s.obs().conversations.iter().all(|x| x.compacted.is_none()),
-        "nothing to give leaves no mark"
+        s.obs()
+            .conversations
+            .iter()
+            .all(|x| x.compacted.is_none() && x.restorations.is_empty()),
+        "nothing to give leaves no mark, and no receipt of it"
     );
 }
 

@@ -3,15 +3,19 @@
 production entries sharing one flag store, with the real Claude and Codex
 adapters over their native fixtures and a fake Bot API.
 
-D1. the goal, the role and the files to resume from change after the session
-    started; Claude compacts in the middle of a turn, and has them as they are
-    then, with the person's words, before its model goes on; the receipt says
-    so. The next prompt does not repeat them.
+D1. the goal, the files that direct it (as long as real ones) and those to
+    resume from change after the session started; Claude compacts in the middle
+    of a turn, and has them as they are then, whole, with the person's words,
+    before its model goes on; the receipt says so of each. The next prompt does
+    not repeat them.
 D2. the same with Codex.
 D3. a commissioned conversation that compacts has the request it works on, and
     its answer arrives. Claude and Codex.
-D4. an entry that starts again gives the session it resumes the files as they
+D4. a new session has the files as they are when its first turn is given, and
+    an entry that starts again gives the session it resumes the files as they
     are then, once, with its next prompt. Claude and Codex.
+D5. Muse and Antigravity (its SDK) tell a compaction and wait for nothing: the
+    next prompt brings the files whole, and health says that they do not wait.
 
 usage: direction_checks.py <daimon-test-entry> <daimon-reference-adapter> [OLD_BIN...]
 (daimon-entry, daimon-engine-flag and the adapters are taken from beside them)
@@ -24,6 +28,7 @@ and works on, and this release takes it back.
 import contextlib
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -39,22 +44,50 @@ OLD = [pathlib.Path(p).resolve() for p in sys.argv[3:]]
 ROUTES = ('claude-agent-sdk', 'codex')
 
 
+def long(what, size):
+    """A text of this many bytes, whose first and last lines say what it is."""
+    lines, n = f'{what}, from the top.\n', 0
+    while len(lines) < size - 200:
+        n += 1
+        lines += f'- Rule {n}: what is to be kept in mind of this, in words of a common length.\n'
+    end = f'{what}, to the end.'
+    return lines + 'x' * (size - len(lines) - len(end) - 1) + '\n' + end
+
+
+def rules(version):
+    return long(f'Integrate, {version} version', 9_798)
+
+
+def heading(version):
+    return long(f'North, {version} version', 14_268)
+
+
+def whole(text, of):
+    """It is there to its last line, behind the margin of the block."""
+    return of.replace('\n', '\n    ') in text
+
+
+def of_compactions(node):
+    return [r for r in conversation(node)['restorations'] if 'cause' not in r]
+
+
 @contextlib.contextmanager
 def entries(route, *names):
     """The files that direct them, and an entry per name."""
     from j_direct import Node  # here, where the catalog's check reads which entry a case runs
     with tempfile.TemporaryDirectory(prefix='core-direction-') as tmp:
         root, bot, nodes = pathlib.Path(tmp), FakeBot(), []
-        role, plan = root / 'ROLE.md', root / 'PLAN.md'
-        role.write_text('Integrate, first version.')
+        role, north, plan = root / 'ROLE.md', root / 'NORTH.md', root / 'PLAN.md'
+        role.write_text(rules('first'))
+        north.write_text(heading('first'))
         plan.write_text('Step one')
         served = type('Served', (Node,), {
             'harness': route, 'adapter': routes.entry_adapter(BIN.resolve(), route),
-            'more': {'direction': {'role': str(role), 'resume': [str(plan), str(root / 'GONE.md')]}}})
+            'more': {'direction': {'files': [str(role), str(north)], 'resume': [str(plan), str(root / 'GONE.md')]}}})
         try:
             for n, name in enumerate(names):
                 nodes.append(served(root / name.lower(), bot, root / 'flag.sqlite', 8 + n, name))
-            yield role, plan, *nodes
+            yield role, north, plan, *nodes
         finally:
             for n in nodes:
                 n.close()
@@ -79,6 +112,11 @@ def prompt(node, words):
 def restored(node):
     """What the hooks after a compaction gave its native sessions."""
     return ['\n'.join(r['parts']) for rec in records(node) for r in rec.get('restored', [])]
+
+
+def joined(parts):
+    """Without the titles of the parts that Claude takes it in."""
+    return re.sub(r'\n*\[Given back after the compaction, part .*\n', '\n', parts)
 
 
 def conversation(node):
@@ -115,26 +153,29 @@ def aims(node, objective):
 
 
 def at_once(route):
-    with entries(route, 'Alpha') as (role, plan, alpha):
+    with entries(route, 'Alpha') as (role, north, plan, alpha):
         answered(alpha, 'Set it up')
         aims(alpha, 'Ship the first stage')
         aims(alpha, 'Ship the second stage')
-        role.write_text('Integrate, second version.')
+        role.write_text(rules('second'))
+        north.write_text(heading('second'))
         plan.write_text('Step two')
         answered(alpha, 'Go on', 'compact=ask,')
-        [text] = restored(alpha)
-        for says in ('Integrate, second version.', 'Step two', str(plan), 'sha256:', 'GONE.md could not be read',
+        text = joined(restored(alpha)[0])
+        for file in (rules('second'), heading('second')):
+            assert whole(text, file), text
+        for says in ('Step two', str(plan), 'sha256:', 'GONE.md could not be read',
                      'Ship the second stage', 'Set it up'):
             assert says in text, (says, text)
         assert 'first version' not in text and 'Step one' not in text, text
         assert 'Goal at revision' in text and 'Ship the first stage' not in text.partition('Last exchanges')[0], text
         # The fixture had it before it went on, so before it answered.
         c = conversation(alpha)
-        [receipt] = c['restorations']
+        [receipt] = of_compactions(alpha)
         assert c['compacted'] is None and receipt['route'] == 'at_once', c
-        assert len(receipt['files']) == 3 and len(receipt['gaps']) == 1 and receipt['bytes'] >= len(text.encode()), receipt
-        with urllib.request.urlopen(alpha.status + '/v1/health', timeout=10) as r:
-            [health] = json.loads(r.read())['compactions']
+        assert [f['given'] for f in receipt['files']] == ['whole', 'whole', 'whole', 'unread'], receipt
+        assert len(receipt['gaps']) == 1 and receipt['bytes'] > 9_798 + 14_268, receipt
+        [health] = compactions(alpha)
         assert health['at_once'] and health['last'] == receipt and not health['pending_since'] and not health['not_given'], health
         print(f'    {route}: {receipt["bytes"]} bytes given back', flush=True)
         answered(alpha, 'What is left')
@@ -143,7 +184,7 @@ def at_once(route):
 
 def commissioned():
     for route in ROUTES:
-        with entries(route, 'Alpha', 'Beta') as (role, _, alpha, beta):
+        with entries(route, 'Alpha', 'Beta') as (role, _, _, alpha, beta):
             answered(alpha, 'Set it up')
             answered(beta, 'Set it up')
             role.write_text('Build, as it is now.')
@@ -151,24 +192,51 @@ def commissioned():
             [back] = wait('the answer at Alpha', lambda: answers(alpha, 'Beta') or answers(alpha, beta.key), 60)
             assert 'It holds' in back['text'], back
             [text] = restored(beta)
-            works_on = text.partition('This turn works on request ')[2].partition('- Your role here')[0]
+            works_on = text.partition('This turn works on request ')[2].partition('- Directs you')[0]
             assert 'Judge the second way' in works_on and 'Build, as it is now.' in text, text
 
 
 def restarted():
     for route in ROUTES:
-        with entries(route, 'Alpha') as (role, _, alpha):
+        with entries(route, 'Alpha') as (role, _, _, alpha):
+            role.write_text(rules('second'))  # after the session was made
             answered(alpha, 'Set it up')
+            text = prompt(alpha, 'Set it up')
+            assert whole(text, rules('second')) and 'first version, to' not in text.partition('North')[0], text
+            [receipt] = conversation(alpha)['restorations']
+            assert (receipt['cause'], receipt['route']) == ('opened', 'next_prompt'), receipt
             role.write_text('Integrate, third version.')
             alpha.restart()
             answered(alpha, 'And now')
             text = prompt(alpha, 'And now')
             assert 'Integrate, third version.' in text and 'started again' in text, text
             assert 'compacted this conversation' not in text, text
-            [receipt] = conversation(alpha)['restorations']
+            receipt = conversation(alpha)['restorations'][-1]
             assert (receipt['cause'], receipt['route']) == ('restarted', 'next_prompt'), receipt
             answered(alpha, 'And then')
             assert 'Integrate' not in prompt(alpha, 'And then')
+
+
+def told_only():
+    for route in ('acp-muse', 'agy-sdk'):
+        with entries(route, 'Alpha') as (role, north, _, alpha):
+            answered(alpha, 'Set it up')
+            role.write_text(rules('second'))
+            answered(alpha, 'Go on', 'compact,')
+            [health] = compactions(alpha)
+            assert health['reported'] and not health['at_once'] and health['pending_since'], health
+            answered(alpha, 'And now')
+            text = prompt(alpha, 'And now')
+            assert whole(text, rules('second')) and whole(text, heading('first')), text
+            [receipt] = of_compactions(alpha)
+            assert receipt['route'] == 'next_prompt' and 'why' not in receipt, receipt
+            answered(alpha, 'And then')
+            assert 'Gateway record' not in prompt(alpha, 'And then')
+
+
+def compactions(node):
+    with urllib.request.urlopen(node.status + '/v1/health', timeout=10) as r:
+        return json.loads(r.read())['compactions']
 
 
 def started(node, program_dir, route, direction):
@@ -187,9 +255,9 @@ def started(node, program_dir, route, direction):
 
 
 def there_and_back(old, route):
-    with entries(route, 'Alpha') as (_, _, alpha):
+    with entries(route, 'Alpha') as (_, _, _, alpha):
         answered(alpha, 'First', 'compact=ask,')
-        assert conversation(alpha)['restorations']
+        assert of_compactions(alpha)
         check = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(alpha.root / 'entry.json')],
                                capture_output=True, text=True, timeout=60)
         assert check.returncode == 1 and 'direction' in check.stdout, check.stdout + check.stderr
@@ -197,7 +265,7 @@ def there_and_back(old, route):
         answered(alpha, 'Second')
         started(alpha, BIN.resolve(), route, alpha.more['direction'])
         answered(alpha, 'Third', 'compact=ask,')
-        assert 'Integrate, first version.' in restored(alpha)[-1], restored(alpha)
+        assert 'Integrate, first version, to the end.' in restored(alpha)[-1], restored(alpha)
         for words in ('First', 'Second', 'Third'):
             prompt(alpha, f'{words} [fixture')
 
@@ -207,6 +275,7 @@ if __name__ == '__main__':
           lambda: at_once('claude-agent-sdk')),
          ('D2 Codex has the direction of now back after a compaction, before its model goes on', lambda: at_once('codex')),
          ('D3 a commissioned conversation that compacts has its request and its role back', commissioned),
-         ('D4 a session that is started again has the files as they are now, once', restarted),
-         *((f'D5 {old.parent.name} takes over and gives back, {route}', lambda old=old, route=route: there_and_back(old, route))
+         ('D4 a session that is started, anew or again, has the files as they are now, once', restarted),
+         ('D5 Muse and Antigravity have the direction of now back with the next prompt after a compaction', told_only),
+         *((f'D6 {old.parent.name} takes over and gives back, {route}', lambda old=old, route=route: there_and_back(old, route))
            for old in OLD for route in ROUTES)])

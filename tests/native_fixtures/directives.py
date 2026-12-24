@@ -92,8 +92,9 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # runs its SessionStart hooks before the model goes on (#1914), all at
         # once; compact=step one after the other; compact=sub in a subagent
         # it started; compact=cut leaves it after its first hook (Claude)
-        # or with nobody to read it (Codex); compact=back the last hook first.
-        # The record keeps what they gave (`restored`).
+        # or with nobody to read it (Codex); compact=back the last hook first;
+        # compact=twice two of them before either's hook (Codex). The record
+        # keeps what they gave (`restored`). Muse and localharness only tell it.
         'compact',
         # usage=A+B: its provider tells that A % of the five-hour limit and B %
         # of the weekly one are used (Claude, Codex).

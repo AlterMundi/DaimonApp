@@ -1,7 +1,7 @@
-//! The owner's files that direct this conversation (#1914): its role, and
-//! where its work resumes. They are read each time a compaction makes the
-//! core give them back, so a session that lives for weeks is pointed to them
-//! as they are now.
+//! The owner's files that direct this conversation (#1914), and those its work
+//! resumes from. They are read each time the core gives them (after a
+//! compaction, and with the first prompt after a start), so a session that
+//! lives for weeks has them as they are now.
 //!
 //! These are the working files of the topic, in its own workspace. The
 //! standing identity and the duties of `role` are not among them: they are
@@ -15,22 +15,20 @@ use daimon_core::direction::{Direction, DirectionFile};
 use rustix::fs::OFlags;
 use serde::Deserialize;
 
-/// A longer file is a path and its digest, for the session to read.
-const TEXT_BYTES: u64 = 3 * 1024;
 /// A longer file is named and not read.
 const READ_BYTES: u64 = 4 * 1024 * 1024;
-/// Files to resume from that are named; the rest of the list is a gap.
-const RESUME: usize = 8;
 
 /// The setting `direction`. A path that is not absolute is one of the
 /// conversation's workspace.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Files {
-    /// What this conversation is for and how it works.
+    /// What directs the conversation (its role, its rules, where it is
+    /// heading): given whole, up to the core's bound.
     #[serde(default)]
-    pub role: Option<PathBuf>,
-    /// Where its work goes on from (a plan, a state, a map).
+    pub files: Vec<PathBuf>,
+    /// Where its work goes on from (a plan, a state, a map): given whole
+    /// where the room allows, and only named otherwise.
     #[serde(default)]
     pub resume: Vec<PathBuf>,
 }
@@ -38,25 +36,17 @@ pub(crate) struct Files {
 impl Direction for Files {
     fn now(&self, workspace: &str) -> Vec<DirectionFile> {
         let at = |path: &Path| Path::new(workspace).join(path);
-        let mut out: Vec<_> = self.role.iter().map(|p| read(&at(p), true)).collect();
-        out.extend(self.resume.iter().take(RESUME).map(|p| read(&at(p), false)));
-        if let Some(over) = self.resume.get(RESUME) {
-            out.push(DirectionFile {
-                path: at(over).display().to_string(),
-                gap: Some(format!(
-                    "`direction.resume` names more than {RESUME} files: this one and those after it are not given"
-                )),
-                ..DirectionFile::default()
-            });
-        }
-        out
+        let files = self.files.iter().map(|p| read(&at(p), true));
+        files
+            .chain(self.resume.iter().map(|p| read(&at(p), false)))
+            .collect()
     }
 }
 
-fn read(path: &Path, role: bool) -> DirectionFile {
+fn read(path: &Path, directs: bool) -> DirectionFile {
     let file = DirectionFile {
         path: path.display().to_string(),
-        role,
+        directs,
         ..DirectionFile::default()
     };
     match body(path) {
@@ -64,9 +54,7 @@ fn read(path: &Path, role: bool) -> DirectionFile {
         Ok((bytes, Some(body))) => DirectionFile {
             bytes,
             sha256: Some(daimon_core::files::digest(&body)),
-            text: (bytes <= TEXT_BYTES)
-                .then(|| String::from_utf8(body).ok())
-                .flatten(),
+            text: String::from_utf8(body).ok(),
             ..file
         },
         Err(why) => DirectionFile {

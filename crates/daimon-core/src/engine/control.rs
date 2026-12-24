@@ -586,13 +586,6 @@ impl Core {
         conv.revision += 1;
         let sid = SessionId::new(format!("{}~{}", conv.id, conv.revision));
         let seed = seed.or_else(|| previous.map(|p| archived_seed(&p)));
-        // A new session never had the owner's files that direct it (#1914).
-        let (files, ..) = self.direction_files(Some(&conv.workspace));
-        let files = (!files.is_empty()).then(|| format!("What directs this work:\n{files}"));
-        let seed = match (seed, files) {
-            (Some(seed), Some(files)) => Some(format!("{seed}\n\n{files}")),
-            (seed, files) => seed.or(files),
-        };
         self.put_session(Session {
             id: sid.clone(),
             conversation: conv.id.clone(),
@@ -608,6 +601,7 @@ impl Core {
             compacted: None,
             transcript: None,
             restorations: Vec::new(),
+            not_restored: None,
         });
         conv.harness = Some(harness.clone());
         conv.session = Some(sid.clone());

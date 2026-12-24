@@ -256,24 +256,34 @@ struct Restore {
     handed: usize,
 }
 
-/// Enough for the record, the goal, the requests of the turn and the owner's
-/// files, each at its bound.
+/// Enough for the longest block of the core
+/// ([`daimon_core::engine::continuity::BLOCK_MAX`]).
 const RESTORE_PARTS: usize = 8;
 const RESTORE_PART: usize = 9_500;
 
-/// The text in parts of at most [`RESTORE_PART`] bytes, cut at line ends.
-/// `None`: it does not fit in the hooks there are.
+/// The text in parts of at most [`RESTORE_PART`] bytes, cut at line ends
+/// where that does not take more hooks than there are. `None`: it does not fit
+/// in them either way.
 fn in_parts(text: &str) -> Option<Vec<String>> {
+    [RESTORE_PART, 500]
+        .into_iter()
+        .find_map(|spare| parts_sparing(text, spare))
+}
+
+/// In parts, where a line that does not fit in what is left of one goes to the
+/// next if that leaves at most `spare` bytes empty, and is cut otherwise.
+fn parts_sparing(text: &str, spare: usize) -> Option<Vec<String>> {
     let mut parts = vec![String::new()];
     for line in text.split_inclusive('\n') {
         let mut rest = line;
         while !rest.is_empty() {
             let last = parts.last_mut()?;
-            if !last.is_empty() && last.len() + rest.len() > RESTORE_PART {
+            let left = RESTORE_PART - last.len();
+            if !last.is_empty() && rest.len() > left && left <= spare {
                 parts.push(String::new());
                 continue;
             }
-            let mut end = rest.len().min(RESTORE_PART);
+            let mut end = rest.len().min(left);
             while !rest.is_char_boundary(end) {
                 end -= 1;
             }
@@ -1192,7 +1202,7 @@ impl Sdk {
             .as_mut()
             .filter(|r| r.token == token && r.parts.is_none())
         else {
-            return Handed::Nothing;
+            return Handed::Nothing("Claude no longer waits for it");
         };
         let parts = text.and_then(in_parts);
         let given = parts.is_some();
@@ -1201,7 +1211,8 @@ impl Sdk {
         match (all, given && self.proc.is_some()) {
             (true, _) => Handed::All,
             (_, true) => Handed::Underway,
-            _ => Handed::Nothing,
+            _ if given => Handed::Nothing("Claude ended"),
+            _ => Handed::Nothing("it is too long for the hooks of Claude"),
         }
     }
 
@@ -1397,7 +1408,6 @@ impl Sdk {
                 }
             }
             "result" => {
-                self.restore_over();
                 self.working = false;
                 self.woken = false;
                 let ids: Vec<&str> = v["user_message_uuids"]
@@ -1410,6 +1420,7 @@ impl Sdk {
                 if !ids.is_empty() && ids.iter().all(|i| self.past.iter().any(|p| p == i)) {
                     return out; // the late result of an earlier turn
                 }
+                self.restore_over();
                 // The end of the native turn that told Claude what a move
                 // cut is that turn's alone: no turn of the core ends by it.
                 if self.waking.is_some()

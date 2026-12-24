@@ -652,16 +652,20 @@ harness with `scripts/harness_identity_appendix.py` (copy it with
 ## The files that direct a conversation (`direction`)
 
 ```json
-"direction": {"role": "ROLE.md", "resume": ["PLAN.md", "/path/to/STATE.md"]}
+"direction": {"files": ["RULES.md", "HEADING.md"], "resume": ["PLAN.md", "/path/to/STATE.md"]}
 ```
 
-`role` says what this conversation is for; `resume` lists where its work goes on
-from (at most 8). A relative path is one of the workspace. A new session is given
-them, one that is started again has them with its next prompt, and after each
-compaction of the harness they are given again, as they are then: each as its
-path, size and digest, with its text when it has at most 3 KiB (12 KiB in all).
-They are read at that moment, so nothing is restarted to change them, and one
-that is missing is told as a gap. Without the setting, the goal (whole up to
+`files` are what directs the conversation (its role, its rules, where it is
+heading); `resume` lists where its work goes on from. At most 8 are given in
+all. A relative path is one of the workspace. A new session has them with its
+first prompt, one that is started again with its next prompt, and each
+compaction of the harness gives them again, as they are then: the texts of
+`files` whole, up to 32 KiB together, and then those of `resume` that still fit.
+A longer one of `files` is cut where the room ends, with its path to read the
+rest; one that has no room, is not UTF-8 text or is over 4 MiB is only named, with
+its size and digest. The receipt says of each whether it was given `whole`,
+`cut`, as a `pointer` or `unread`, and all but the first are gaps. They are read
+at that moment, so nothing is restarted to change them. Without the setting, the goal (whole up to
 16 KiB) and the Gateway's record come back all the same. The standing identity
 and the duties of `role` are the session's system text, which a compaction does
 not touch. `GET /v1/health` has the latest receipt and what is pending under

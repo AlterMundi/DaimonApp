@@ -589,10 +589,12 @@ class AppServer:
             self.emit({'method': 'thread/compacted', 'params': {'threadId': sub, 'turnId': 's'}})
         elif d.get('compact'):
             # Codex 0.177 reports a compaction as an item, then the older notice.
-            item = {'type': 'contextCompaction', 'id': str(uuid.uuid4())}
-            self.note('item/started', {'turnId': tid, 'item': item})
-            self.item(turn, item)
-            self.note('thread/compacted', {'threadId': self.thread['id'], 'turnId': tid})
+            times = 2 if d['compact'] == 'twice' else 1
+            for _ in range(times):
+                item = {'type': 'contextCompaction', 'id': str(uuid.uuid4())}
+                self.note('item/started', {'turnId': tid, 'item': item})
+                self.item(turn, item)
+                self.note('thread/compacted', {'threadId': self.thread['id'], 'turnId': tid})
             if d['compact'] == 'cut':
                 # Nobody reads what the hook prints.
                 read, write = os.pipe()
@@ -600,12 +602,13 @@ class AppServer:
                 subprocess.run(['/bin/sh', '-c', self.back_hook], stdout=write, stderr=subprocess.DEVNULL, env={}, text=True,
                                input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'compact'}))
                 os.close(write)
-            elif d['compact'] in ('ask', 'step', 'back') and self.back_hook and self.back_trusted:
-                r = subprocess.run(['/bin/sh', '-c', self.back_hook], capture_output=True, text=True, env={},
-                                   input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'compact',
-                                                     'session_id': self.thread['id'], 'cwd': self.cwd}))
-                out = json.loads(r.stdout or '{}').get('hookSpecificOutput') or {}
-                self.native.restored([out.get('additionalContext')])
+            elif d['compact'] in ('ask', 'step', 'back', 'twice') and self.back_hook and self.back_trusted:
+                for _ in range(times):
+                    r = subprocess.run(['/bin/sh', '-c', self.back_hook], capture_output=True, text=True, env={},
+                                       input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'compact',
+                                                         'session_id': self.thread['id'], 'cwd': self.cwd}))
+                    out = json.loads(r.stdout or '{}').get('hookSpecificOutput') or {}
+                    self.native.restored([out.get('additionalContext')])
         if d.get('lost_outcome_once') and self.native.once('lost_outcome', text):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'x', 'delta': 'Draft of an answer whose outcome will be lost'})
             while True:

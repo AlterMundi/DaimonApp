@@ -18,8 +18,8 @@ use crate::ids::{
 use crate::model::{
     AttemptState, AttemptVia, Audience, CommissionState, ConsultationState, Delivery, DeliveryKind,
     DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InterruptCause, InterruptReason,
-    ObligationState, Original, Phase, RefusalReason, ResultPart, ReturnAddress, SessionState,
-    Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
+    ObligationState, Original, Phase, RefusalReason, RestoreCause, ResultPart, ReturnAddress,
+    SessionState, Spend, Surface, Turn, TurnFile, TurnResult, TurnState,
 };
 
 /// What a return appends to the consulted answer: the human's corrections
@@ -139,7 +139,12 @@ impl Core {
                 self.left.remove(sid);
                 if let Some(link) = self.links.get_mut(sid) {
                     link.opened = true;
-                    link.restarted = again.then_some(self.now);
+                    let cause = if again {
+                        RestoreCause::Restarted
+                    } else {
+                        RestoreCause::Opened
+                    };
+                    link.began = Some((cause, self.now));
                 }
                 if let Some(workspace) = relocating {
                     self.send(sid, Request::Relocate { workspace });
@@ -276,6 +281,7 @@ impl Core {
             AdapterEvent::Compacted { .. } => self.on_compacted(sid),
             AdapterEvent::RestoreRequest { request } => self.restore(sid, request),
             AdapterEvent::Restored { request, bytes } => self.on_restored(sid, &request, bytes),
+            AdapterEvent::NotRestored { why } => self.not_restored(sid, why),
         }
     }
 

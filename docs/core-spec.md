@@ -949,7 +949,7 @@ or the adapter's configuration, never from the harness's ambient environment
 `silent(turn)` (1.7, optional), `steer_read(attempt)` and the `unread` flag
 of a steer's answer (1.12, optional, *Words before work* above),
 `compacted(turn?)` (1.13, optional), `halted(order, runs?, background[])` (1.15),
-`restore_request(request)` and `restored(request, bytes)` (1.18, optional). The
+`restore_request(request)`, `restored(request, bytes)` and `not_restored(why)` (1.18, optional). The
 `for_person(what, why)` controller call opens a commission that waits for the
 person, and an allowed continuation may carry a `note` for the end of its
 prompt (1.17); the core does not count one as told to an adapter of an older
@@ -1036,42 +1036,53 @@ lost:
   and the originals of the turn itself are not repeated in it.
 - Before the record the block says what directs the work, read when it is
   given and never kept from the start (1.18, #1914): the goal at its revision,
-  whole up to 16 KiB (a longer one says where it is cut, `goal_get` has the
-  rest, and the receipt has it as a gap); the requests of other
-  conversations the running turn works on; and the owner's files of the
-  conversation (`CoreConfig.direction`): its role and the files its work
-  resumes from, each as a path with its size and digest, and with its text when
-  it has at most 3 KiB (12 KiB in all). One that cannot be read is a gap, and
-  said. This has bounds of its own, beside the record's.
+  whole up to 16 KiB (a longer one says where it is cut, and `goal_get` has the
+  rest); the requests of other conversations the running turn works on (six, 4
+  KiB); and the owner's files of the conversation (`CoreConfig.direction`, at
+  most 8): those that direct it, whole up to 32 KiB together, and those its work
+  resumes from, where they still fit. Past that a file that directs is cut, in
+  sight and with its path, and any other is only named. What is not whole is
+  said in the block and is a gap of the receipt. These bounds stand beside the
+  record's and count what is given, margins included, so a block has at most
+  `continuity::BLOCK_MAX` bytes (70,000).
 - Where the harness can wait (`compaction.at_once`), it is not the next prompt
   that brings it: the adapter sends `restore_request` before the model goes on,
   and the core answers `restore` with the block. The next prompt does not repeat
   what was given so.
-- `restored(request, bytes)` says that the harness took all of it. Without that
-  (the turn was cut before its last part was handed over, the core did not
-  answer in 30 seconds, the hook is not there, the worker ended) the mark stays
-  and the next prompt carries the block, as before 1.18.
+- `restored(request, bytes)` says that the harness took all of it. Otherwise
+  `not_restored(why)` says why not (the turn was stopped or ended before its last
+  part was handed over, the core did not answer in 30 seconds, the hook is not
+  there, the text does not fit in the hooks, the worker ended): the mark stays,
+  the next prompt carries the block as before 1.18, and `why` is kept in health
+  and in that receipt.
 - Each time leaves a receipt in the session (`Session.restorations`, the latest
   12): when it compacted and when it was given back, by which way (`at_once`,
-  `next_prompt`), the goal's revision, the files with their digests, the gaps
-  and the bytes. A compaction followed by another before anything was given back
+  `next_prompt`), the turn whose prompt carried it, the goal's revision, the
+  files with their digests and how much of each was given (`whole`, `cut`,
+  `pointer`, `unread`), the gaps and the bytes. When there was nothing to give,
+  the mark goes and there is no receipt. A compaction followed by another before anything was given back
   leaves one as well, `not_given`. `/v1/health` shows, under `compactions`, the
   latest one given, what is still pending, and when nothing was given.
 - Claude takes it from its `SessionStart` hook for a compaction, in at most eight
   numbered parts of 9,500 bytes; Codex from the same hook, whole. A subagent
   that compacts is no compaction of its conversation: nothing is asked and
-  nothing given. A harness that does not report its compactions (Goose,
-  Antigravity, Muse) says `reported: false`: nothing is given back after one,
-  and only the goal's revision with each continuation goes on naming the
-  direction.
-- A new session, a renewal's too, gets the owner's files with its seed. A
-  restart resumes the native session as it was, which loses nothing of the
-  record; the next prompt then gives the goal and the owner's files as they are
-  now, and leaves a receipt whose `cause` is `restarted`. It needs
+  nothing given. Muse (its `compaction` item with the outcome `compacted`) and
+  Antigravity over its SDK (a step with `compaction` that is done) tell theirs
+  and wait for nothing: the next prompt carries the block (`at_once: false`), so
+  the rest of the turn that compacted goes on without it. Both were seen live over
+  a stand-in model (Muse 1.5.5, localharness 0.1.24). Goose and Antigravity
+  over ACP do not report theirs and say `reported: false`: nothing is given back
+  after one, and only the goal's revision with each continuation goes on naming
+  the direction.
+- A new session, a renewal's too, gets the goal and the owner's files with its
+  first prompt, read when that is prepared (`cause: opened`). A restart resumes
+  the native session as it was, which loses nothing of the record; the next
+  prompt then gives them as they are now (`cause: restarted`). Both need
   `CoreConfig.direction`.
 - The mark is cleared once the block reached the harness: a continuation at
-  its grant, a turn once it is prepared. A turn refused before that gives
-  the block to the next one.
+  its grant, a turn once it is committed. A turn that ends refused before any
+  work gives the block to the next one and takes its receipt away, also when the
+  core was started again in between.
 - A goal continuation carries the objective in full on the first one of a
   worker, when the revision changes and after a compaction; otherwise a short
   reference to the revision and `goal_get`.

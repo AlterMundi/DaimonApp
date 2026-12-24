@@ -82,10 +82,13 @@ struct Codex {
     trust: Value,
     /// The hook that waits after a compaction, by its token.
     restore: Option<(String, Sender<Value>)>,
+    /// This Codex runs that hook.
+    waits: bool,
     /// A compaction is told twice, by its item and by that hook, in either
-    /// order: which of the two came alone so far.
-    noticed: bool,
-    hooked: bool,
+    /// order, and Codex may run the hooks of several after the last: how many
+    /// each of the two told alone so far.
+    noticed: usize,
+    hooked: usize,
     /// This Codex tells a compaction as an item: its older notice of the same
     /// one says nothing new.
     itemized: bool,
@@ -151,6 +154,9 @@ struct OpenParams {
     mcp: Vec<String>,
     hook: Hooks,
 }
+
+/// Why a Codex that does not list the hook gives nothing back at once.
+const NO_HOOK: &str = "this Codex does not run the hook after a compaction";
 
 /// The command lines of our hooks, as given to the app-server and as it
 /// lists them.
@@ -571,7 +577,7 @@ impl Codex {
     fn runs_on(&mut self, proc: Option<Proc>) {
         self.proc = proc;
         self.subagents.clear();
-        (self.restore, self.noticed, self.hooked) = (None, false, false);
+        (self.restore, self.noticed, self.hooked) = (None, 0, 0);
     }
 
     /// The exit of a process of the app-server was read.
@@ -782,9 +788,15 @@ impl Codex {
                     // latest user messages, none of its own answers (#1802).
                     "contextCompaction" => {
                         self.itemized = true;
-                        if !std::mem::take(&mut self.hooked) {
-                            self.noticed = true;
+                        if self.hooked > 0 {
+                            self.hooked -= 1;
+                        } else {
                             out.push(Native::Compacted);
+                            if self.waits {
+                                self.noticed += 1;
+                            } else {
+                                out.push(Native::NotRestored(NO_HOOK));
+                            }
                         }
                     }
                     _ => {
@@ -927,11 +939,7 @@ impl Codex {
                 })
         };
         let (tools, restore) = (ours(&hook.tools), ours(&hook.restore));
-        if restore.is_none() {
-            eprintln!(
-                "this Codex does not run the hook after a compaction: what one loses comes with the next prompt"
-            );
-        }
+        self.waits = restore.is_some();
         let trusted: serde_json::Map<String, Value> = tools.into_iter().chain(restore).collect();
         self.trust = if trusted.is_empty() {
             Value::Null
@@ -1383,8 +1391,10 @@ impl Backend for Codex {
                 let _ = before.send(json!({}));
             }
             let mut out = Vec::new();
-            if !std::mem::take(&mut self.noticed) {
-                self.hooked = true;
+            if self.noticed > 0 {
+                self.noticed -= 1;
+            } else {
+                self.hooked += 1;
                 out.push(Native::Compacted);
             }
             out.push(Native::RestoreAsk(token));
@@ -1419,14 +1429,14 @@ impl Backend for Codex {
 
     fn answer_restore(&mut self, _kit: &mut Kit, token: &str, text: Option<&str>) -> Handed {
         let Some((_, reply)) = self.restore.take_if(|(t, _)| t == token) else {
-            return Handed::Nothing;
+            return Handed::Nothing("Codex no longer waits for it");
         };
         let output = bridge::restore_answer(text);
         let receipt = text.map(|_| token);
         // The hook's helper says when it passed it on.
         match reply.send(json!({ "output": output, "receipt": receipt })) {
             Ok(()) => Handed::Underway,
-            Err(_) => Handed::Nothing,
+            Err(_) => Handed::Nothing("the hook of Codex is gone"),
         }
     }
 

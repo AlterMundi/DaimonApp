@@ -1915,6 +1915,9 @@ pub struct Session {
     /// oldest first (1.18, #1914).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restorations: Vec<Restoration>,
+    /// Why what the compaction pending now lost was not given at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_restored: Option<String>,
 }
 
 /// The receipt of what a session was given back after a compaction: it is
@@ -1924,19 +1927,25 @@ pub struct Restoration {
     /// Why it was owed.
     #[serde(default, skip_serializing_if = "RestoreCause::is_compaction")]
     pub cause: RestoreCause,
-    /// When the harness compacted, or was started again.
+    /// When the harness compacted, or was started.
     pub compacted: Timestamp,
     /// When this was given.
     pub at: Timestamp,
     /// By which way.
     pub route: RestoreRoute,
+    /// The turn whose prompt carried it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+    /// Why it was not given at once, where the harness could have waited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
     /// The revision of the goal it names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<u64>,
     /// The owner's files it names, with the digest of each as it was read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<RestoredFile>,
-    /// What could not be read, in words.
+    /// What was not given, or not whole, in words.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<String>,
     /// Its size.
@@ -1952,6 +1961,8 @@ pub enum RestoreCause {
     Compacted,
     /// The harness was started again with the session it had.
     Restarted,
+    /// The session is new.
+    Opened,
 }
 
 impl RestoreCause {
@@ -1973,7 +1984,7 @@ pub enum RestoreRoute {
     NotGiven,
 }
 
-/// A file of the owner's a session was pointed to.
+/// A file of the owner's, and how much of it a session was given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RestoredFile {
     /// Its path.
@@ -1981,6 +1992,23 @@ pub struct RestoredFile {
     /// The digest of what it held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// How much of it was given. All but [`FileGiven::Whole`] is among the
+    /// gaps too.
+    pub given: FileGiven,
+}
+
+/// How much of a file a session was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FileGiven {
+    /// All its text.
+    Whole,
+    /// Its beginning.
+    Cut,
+    /// Its path alone.
+    Pointer,
+    /// Its path alone: it could not be read.
+    Unread,
 }
 
 /// A conversation stop requested by the human (C8).

@@ -554,3 +554,26 @@ fn the_main_error_s_own_status_chooses_its_refusal() {
     let out = s.trajectory(&json!({ "trajectoryId": "cid", "state": "STATE_FULLY_IDLE" }));
     assert!(matches!(out.last(), Some(Native::Ended(End::Busy))));
 }
+
+/// As localharness 0.1.24 tells a compaction, seen live: a step of its own,
+/// active and then done. It is one, once; a subagent's is none of ours.
+#[test]
+fn a_compaction_is_told_once_when_it_is_done() {
+    let (mut s, _) = wired(1);
+    let step = |of: &str, state: &str| {
+        json!({ "cascadeId": "cid", "trajectoryId": of, "stepIndex": 4, "state": state,
+                "source": "SOURCE_SYSTEM", "target": "TARGET_USER",
+                "text": "Context compaction", "compaction": {} })
+    };
+    let mut told = |of: &str, state: &str| {
+        let out = s.step_update(&step(of, state));
+        out.iter()
+            .filter(|n| matches!(n, Native::Compacted))
+            .count()
+    };
+    assert_eq!(told("cid", "STATE_ACTIVE"), 0);
+    assert_eq!(told("other", "STATE_DONE"), 0);
+    assert_eq!(told("cid", "STATE_ERROR"), 0);
+    assert_eq!(told("cid", "STATE_DONE"), 1);
+    assert_eq!(told("cid", "STATE_DONE"), 0);
+}

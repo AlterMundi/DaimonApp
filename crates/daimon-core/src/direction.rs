@@ -1,5 +1,5 @@
-//! What directs a conversation and is kept in files of its owner: its role,
-//! and where its work resumes (#1914). The entry says which files those are
+//! What directs a conversation and is kept in files of its owner, and where
+//! its work resumes (#1914). The entry says which files those are
 //! ([`Direction`]); the core gives them back when the harness compacts, as
 //! they are at that moment and never as they were when the session started.
 
@@ -8,13 +8,14 @@
 pub struct DirectionFile {
     /// Its path, as the session can open it.
     pub path: String,
-    /// It is the conversation's role; otherwise a place to resume from.
-    pub role: bool,
+    /// It directs the conversation: given whole, or cut where it is too long.
+    /// Otherwise a place to resume from, which may only be named.
+    pub directs: bool,
     /// Its size in bytes.
     pub bytes: u64,
     /// The digest of what it holds (`sha256:...`). Absent: not read.
     pub sha256: Option<String>,
-    /// Its text, where it is short enough to be repeated.
+    /// Its text. Absent: it is not text, or too long to read.
     pub text: Option<String>,
     /// Why it could not be read, in words.
     pub gap: Option<String>,

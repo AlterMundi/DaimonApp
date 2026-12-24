@@ -109,6 +109,8 @@ pub struct CompactionView {
     pub at_once: bool,
     /// The harness compacted then, and nothing was given back yet.
     pub pending_since: Option<crate::ids::Timestamp>,
+    /// Why it was not given at once, where the harness waited for it.
+    pub pending_why: Option<String>,
     /// The latest receipt.
     pub last: Option<crate::model::Restoration>,
     /// When it compacted and nothing was given back before it compacted
@@ -624,6 +626,7 @@ impl Core {
                         .and_then(|d| d.capabilities.compaction)
                         .is_some_and(|c| c.at_once),
                     pending_since: s.compacted,
+                    pending_why: s.not_restored.clone(),
                     last: s.restorations.iter().rfind(|r| given(r)).cloned(),
                     not_given: (s.restorations.iter().filter(|r| !given(r)))
                         .map(|r| r.compacted)

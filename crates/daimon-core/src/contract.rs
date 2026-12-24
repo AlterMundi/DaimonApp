@@ -1104,6 +1104,12 @@ pub enum AdapterEvent {
         /// The bytes given, frames included.
         bytes: u64,
     },
+    /// What the latest compaction lost was not given before the model went
+    /// on (1.18): the next prompt carries it.
+    NotRestored {
+        /// Why, in words.
+        why: String,
+    },
     /// Input someone wrote directly into the native session. With an id it may
     /// be sent again after a reopen, for a core that may have missed it (1.9).
     ExternalOriginal {

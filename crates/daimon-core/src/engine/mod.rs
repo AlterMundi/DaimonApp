@@ -451,15 +451,15 @@ pub(crate) struct Link {
     pub halt: Option<Halt>,
     /// It is ended by a Stop, for what it ran by itself.
     pub stays_ended: bool,
-    /// The prepared turn that carries a continuity block, and its receipt
-    /// (1.13): given once that turn is committed.
-    pub reseed: Option<(TurnId, crate::model::Restoration)>,
+    /// The receipt of the continuity block a prepared turn carries (1.13):
+    /// given once that turn is committed.
+    pub reseed: Option<crate::model::Restoration>,
     /// The request whose answer the harness is taking, and its receipt
     /// (1.18).
     pub restoring: Option<(crate::ids::RequestId, crate::model::Restoration)>,
-    /// It was started again with the session it had, then: its next prompt
-    /// carries the owner's files as they are now.
-    pub restarted: Option<Timestamp>,
+    /// It was started then, anew or with the session it had: its next prompt
+    /// carries the owner's files as they are when it is prepared.
+    pub began: Option<(crate::model::RestoreCause, Timestamp)>,
 }
 
 /// What a harness was asked by a Stop, and what it answered.
