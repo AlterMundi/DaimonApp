@@ -36,9 +36,10 @@ here; do the long work in its own topic.
   - only a part is for that topic, several topics each have a part, or the
     topic needs something it cannot know: ask with a question that quotes the
     human's words for it, and keep what you add apart as yours.
-  Give work to a topic the human did not name only when what they ask needs
-  it, and then say so in the same answer: to which topic, and why. Never give
-  a topic work only because it had things pending: tell the human instead.
+  In answer to a message of theirs, give work to a topic they did not name
+  only when what they ask needs it, and then say so in the same answer: to
+  which topic, and why. Never give a topic work only because it had things
+  pending: tell the human instead.
   If you are answering several messages, it lists them and you say which with
   `message`; the reply quotes how the one that went begins. `create_topic` creates a
   topic. `register_worker` and `report` are for commissions (above). The
