@@ -407,7 +407,8 @@ class Report(unittest.TestCase):
         self.assertIn('antigravity', r['mcp_servers']['lost'][0])
 
     def test_the_servers_antigravity_had_are_read_from_its_worker_and_from_agys_own_files(self):
-        self.db.execute("INSERT INTO turns(session_id, execution_harness, execution_native_scope) VALUES(1, 'antigravity', 'agy-cli/w')")
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id, execution_native_scope) VALUES(1, 'antigravity', 'n', 'agy-cli/w')")
+        self.db.execute("INSERT INTO turns(session_id, execution_harness) VALUES(1, 'antigravity')")  # it failed before it ran
         home, work = self.dir / 'home', self.dir / 'work/topic'
         for d in (home / '.gemini/config', work, self.dir / 'work/.agents'):
             d.mkdir(parents=True)
@@ -454,7 +455,7 @@ class Report(unittest.TestCase):
         self.gateway.write_text(before + route.replace('true', 'false'))
         self.assertEqual(unread(), held)
         self.gateway.write_text(before + route)
-        self.db.execute("INSERT INTO turns(session_id, execution_harness, execution_native_scope) VALUES(1, 'antigravity', 'w')")
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id, execution_native_scope) VALUES(1, 'antigravity', 'n', 'w')")
         self.assertEqual(unread(), held)
         self.db.execute("DELETE FROM turns WHERE execution_native_scope = 'w'")
         self.assertEqual(judge(), (had, [], True, 'never'))

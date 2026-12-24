@@ -300,7 +300,9 @@ def agy_servers(home, workspaces):
 def antigravity_servers(db, config, chat, topic):
     """What the old engine gives a topic on Antigravity: only its route through `agy` is read."""
     at = {'chat': chat, 'topic': topic}
-    ran = {scope for harness, scope in db.execute(f'SELECT DISTINCT execution_harness, execution_native_scope FROM turns WHERE session_id IN {S}', at)
+    # A turn with no native session never got to run: it was given nothing.
+    ran = {scope for harness, scope in db.execute('SELECT DISTINCT execution_harness, execution_native_scope FROM turns'
+                                                  f' WHERE native_thread_id IS NOT NULL AND session_id IN {S}', at)
            if FAMILIES.get(harness) == 'antigravity'}
     worker = config.get('interaction', {}).get('antigravity_foreground') or {}
     unread = {f'{UNKNOWN}the own list of antigravity'}

@@ -2986,9 +2986,9 @@ mod mapping {
             left.person
         );
         assert!(
-            left.person
-                .contains("1. 20/12/2026 07:15: «come and see the lemons before noon» (lo traía el Gateway")
-                && !left.person.contains("3. "),
+            left.person.contains(
+                "1. 20/12/2026 07:15: «come and see the lemons before noon» (lo traía el Gateway"
+            ) && !left.person.contains("3. "),
             "{}",
             left.person
         );
