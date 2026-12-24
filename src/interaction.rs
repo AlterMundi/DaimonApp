@@ -1816,6 +1816,12 @@ pub struct Instruction {
     /// so no queue recovery of this engine admits it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) new_core_journal: Option<serde_json::Value>,
+    /// Its target moved to the new core by itself, and somebody waits for it
+    /// (`scripts/continuity_close.py`): `{act, at, as}`. `asked`: it never
+    /// started, and is handed to the new core; `cut`: it did, is not repeated,
+    /// and whoever asked is told (`routing::cross_moved`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) moved: Option<serde_json::Value>,
 }
 
 impl Instruction {

@@ -146,6 +146,12 @@ pub struct Entry {
     pub update: Option<i64>,
     /// What a message with no words carried: `voice`, `photo`, `document`.
     pub carried: Option<&'static str>,
+    /// How long that sound is, in seconds, as Telegram says.
+    pub seconds: Option<u64>,
+    /// What the old engine did with it before this move, or in it: somebody
+    /// moved it to another conversation (`elsewhere`), or the move's closing
+    /// act found that it had started (`cut`).
+    pub fate: Option<&'static str>,
 }
 
 /// A row of the old store, as the closing act addresses it.
@@ -352,6 +358,10 @@ pub fn inventory(m1: &Value) -> Inventory {
                 } else {
                     None
                 },
+                seconds: m["voice"]["duration"]
+                    .as_u64()
+                    .or_else(|| m["audio"]["duration"].as_u64()),
+                fate: None,
             },
         );
     }
@@ -387,6 +397,8 @@ pub fn inventory(m1: &Value) -> Inventory {
                 telegram: false,
                 update: None,
                 carried: None,
+                seconds: None,
+                fate: None,
             },
         );
     }
@@ -518,6 +530,14 @@ pub fn inventory(m1: &Value) -> Inventory {
                 telegram: kind == "telegram",
                 update,
                 carried: None,
+                seconds: None,
+                fate: if !doc["late_context"]["moved_to"].is_null() {
+                    Some("elsewhere")
+                } else if doc["moved"]["as"] == "cut" {
+                    Some("cut")
+                } else {
+                    None
+                },
             },
         );
     }
@@ -567,6 +587,8 @@ pub fn inventory(m1: &Value) -> Inventory {
                 telegram: false,
                 update: None,
                 carried: None,
+                seconds: None,
+                fate: None,
             },
         );
     }
@@ -595,6 +617,8 @@ pub fn inventory(m1: &Value) -> Inventory {
                 telegram: false,
                 update: None,
                 carried: None,
+                seconds: None,
+                fate: None,
             },
         );
     }

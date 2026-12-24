@@ -249,8 +249,10 @@ def evidence(db, terms, entry, human, chat, topic):
 
 # The old engine's MCP servers with another name in an entry's list. The core
 # itself gives the controller (`gateway`); the body's status, a server of its
-# own there, is a tool of the foundation's.
+# own there, is a tool of the foundation's. Codex's own `matrix` is another
+# one: it carries the messages of the tribe, and only `matrix_chat` does.
 RENAMED = {'gateway': None, 'hmk': ('hmk', 'dmk', 'dmk_recall'), 'matrix': ('matrix', 'matrix_foundation'),
+           'matrix (messages)': ('matrix_chat',),
            'home_publisher': ('home_publisher', 'home'), 'hmk (writing)': ('dmk_curate',)}
 # The fields of a worker's profile that give a server, with its name. The old
 # engine's two Claude workers and its Muse one name them alike.
@@ -271,7 +273,7 @@ def codex_servers():
     """The MCP servers of this host's own Codex configuration, which every topic on Codex gets."""
     home = pathlib.Path(os.environ.get('CODEX_HOME') or pathlib.Path.home() / '.codex')
     native = tomllib.loads((home / 'config.toml').read_text()).get('mcp_servers', {})
-    return {n for n, server in native.items() if server.get('enabled') is not False}
+    return {'matrix (messages)' if n == 'matrix' else n for n, server in native.items() if server.get('enabled') is not False}
 
 
 def old_servers(db, gateway, consoles, chat, topic):

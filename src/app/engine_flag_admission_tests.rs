@@ -2615,21 +2615,28 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
     };
     let created = json!({"forum_topic_created":{"name":"Garden","icon_color":123}});
     // On with nobody to open it (no timer), it stays here too: it is served.
-    // And with no valid report of its class, it would be born with less.
+    // And with no valid report of its class, or one of another release than the
+    // opener's, it would be born with less.
+    let here = daimon_engine_flag::acceptance::commit();
     for (on, opener, class, entry, born) in [
-        (true, true, true, false, true),
-        (true, true, true, true, false),
-        (true, true, false, false, false),
-        (true, false, true, false, false),
-        (false, true, true, false, false),
-        (false, false, false, false, false),
+        (true, true, Some(here), false, true),
+        (true, true, Some("another"), false, false),
+        (true, true, Some(here), true, false),
+        (true, true, None, false, false),
+        (true, false, Some(here), false, false),
+        (false, true, Some(here), false, false),
+        (false, false, None, false, false),
     ] {
         let (mut app, _db, dir, mut driver) = flagged_app();
         if opener {
             driver.opener_worked(now()).unwrap();
         }
-        let until = if class { now() + 60_000 } else { now() - 1 };
-        let accepted = json!({"commit": "c", "report_sha256": "r", "words": {},
+        let until = if class.is_some() {
+            now() + 60_000
+        } else {
+            now() - 1
+        };
+        let accepted = json!({"commit": class.unwrap_or(here), "report_sha256": "r", "words": {},
             "until": until, "class": "class:goal"});
         rusqlite::Connection::open(dir.path().join("flag.sqlite"))
             .unwrap()
@@ -2664,7 +2671,7 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
         assert_eq!(
             owner.engine == Engine::New,
             born,
-            "{on} {opener} {class} {entry}"
+            "{on} {opener} {class:?} {entry}"
         );
         assert!(app.shared.store.get_session(k).unwrap().is_some());
         let named = driver.conversation_named("garden").unwrap();

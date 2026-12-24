@@ -151,10 +151,10 @@ sys.path.insert(0, {str(REPO / 'scripts')!r})
 import topic_acceptance as gate
 gate.old_servers = lambda *_: set()
 key, given = sys.argv[1], sys.argv[2:]
-at = lambda name: given[given.index(name) + 1]
+at = lambda name: given[given.index(name) + 1] if name in given else None
 if at('--for') == 'common':
     sys.exit('written by hand in this journey')
-with open(pathlib.Path(__file__).parent / 'asked', 'a') as out:
+with open('ASKED', 'a') as out:
     out.write(key + '\\n')
 wanted, entry = gate.flag(at('--flag'))[1], json.loads(pathlib.Path(at('--entry')).read_text())
 passed = {{**wanted, 'commit': '0' * 40}}
@@ -163,6 +163,10 @@ report = gate.make(key, entry, at('--store'), at('--gateway'), passed, passed, g
 # The switch is the host's own; the rest of what the model has is not of this journey.
 real = {{'new_topic_door': report['settings']['new_topic_door']}}
 report.update(commit=wanted['commit'], accepted_commit=wanted['commit'], settings={{**dict.fromkeys(report['settings'], True), **real}})
+if at('--for') != 'birth':  # one that moves: its harness, which is a fake one here, counts as the one it had
+    with gate.open_store(at('--store')) as db:
+        had = gate.harnesses(db, None, *map(int, key.split(':')))
+    report['evidence'].update({{e: int(e in had) for e in report['evidence'] if e.startswith('harness:')}})
 pathlib.Path(at('--out')).write_text(json.dumps(report))
 code, said = gate.judge(at('--flag'), key, at('--out'), entry['flag_store'], at('--for'))
 print(json.dumps(said))
@@ -181,9 +185,10 @@ class Host:
         tools = x.root / 'tools'
         for d in (self.state / 'daimon-model', self.units, self.home / '.config/daimon-core', self.releases, tools):
             d.mkdir(parents=True)
-        for name, text in (('systemctl', SYSTEMCTL), ('alert.py', ALERT), ('accept.py', ACCEPT), ('unfinished.py', 'print(0)\n')):
+        for name, text in (('systemctl', SYSTEMCTL), ('alert.py', ALERT), ('unfinished.py', 'print(0)\n')):
             (tools / name).write_text(text)
         (tools / 'systemctl').chmod(0o755)
+        self.asked = tools / 'asked'
         self.release('core-one')
         self.release('core-two')
         token = self.home / 'bot.token'
@@ -233,8 +238,7 @@ Restart=on-failure
 WantedBy=default.target
 ''')
         self.conf = {'model': 'model', 'gateway': str(x.j.config), 'old_store': str(x.j.root / 'state.sqlite'), 'memory_gb': 0,
-                     'disk_gb': 0, 'ports': [18840 + 10 * (os.getpid() % 200), 18849 + 10 * (os.getpid() % 200)], 'acceptance': [sys.executable, '-B', str(tools / 'accept.py')]}
-        self.asked = tools / 'asked'
+                     'disk_gb': 0, 'ports': [18840 + 10 * (os.getpid() % 200), 18849 + 10 * (os.getpid() % 200)]}
         self.over = threading.Event()
         self.timer = None
         self.said = []
@@ -245,6 +249,8 @@ WantedBy=default.target
         for binary, to in (('daimon-entry', ENTRY), ('daimon-reference-adapter', ADAPTER), ('daimon-engine-flag', FLAG)):
             (self.releases / name / 'bin' / binary).symlink_to(to)
         shutil.copy(REPO / 'scripts/m5/telegram_relay.py', self.releases / name / 'scripts')
+        # The gate of this release: what it measures is real, and what this journey cannot have is given.
+        (self.releases / name / 'scripts/topic_acceptance.py').write_text(ACCEPT.replace('ASKED', str(self.asked)))
 
     def model(self, release):
         self.entry['adapter']['program'] = str(self.releases / release / 'bin/daimon-reference-adapter')
@@ -349,7 +355,7 @@ def overheard(program):
 
 
 @contextlib.contextmanager
-def host(on=True, accepted=True):
+def host(on=True, accepted=True, flag=''):
     # A short path of its own: the name of a socket has at most 107 bytes.
     short = tempfile.TemporaryDirectory(prefix='o-', dir='/tmp')
     home = pathlib.Path(short.name)
@@ -359,7 +365,7 @@ def host(on=True, accepted=True):
     overheard(home / 'adapter')
     theirs = {} if on else {'standing_identity': str(identity), 'adapter': {'program': str(home / 'adapter'), 'profile': 'journey', 'args': []}}
     x = Rig(True, door=True, settings={'ask_outside': True, **theirs}, flag=lambda _: (
-        f'new_topic_door = "{home}/.local/state/daimon-t{{thread}}/door/door.sock"\n' if on else ''))
+        f'new_topic_door = "{home}/.local/state/daimon-t{{thread}}/door/door.sock"\n{flag}' if on else ''))
     h = None
     try:
         h = Host(x, home)

@@ -192,7 +192,7 @@ def old_fixture():
                     return True
                 if self.routed and 'Transport provenance: ' not in text:  # written in its own topic, not routed to it
                     thread = m['params']['threadId']
-                    turn = self.runs[thread] = f'direct-{m["id"]}-{thread}'
+                    turn = self.runs[thread] = f'direct-{len(self.rpc)}-{thread}'  # each process of it numbers its calls from one
                     send({'id': m['id'], 'result': {'turn': {'id': turn}}})
                     self.broadcast(thread, 'turn/started', {'turn': {'id': turn, 'status': 'inProgress'}})
                     self.reply(thread, turn, 'Served by the old engine.')

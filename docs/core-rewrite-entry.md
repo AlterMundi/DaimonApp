@@ -1526,6 +1526,86 @@ carries the files that `scripts/topic/release-files.txt` names, with the
 acceptance record of its commit (`v1-acceptance-record.json`): there is no
 repository there to ask. Journey `tests/core_journeys/j_topic_open.py`.
 
+## A topic of the old engine that moves by itself (#1778)
+
+With `moves` in `open-topic.json`, and `new_topic_door` on, a topic that the old
+engine serves moves to the new core at its next message. Off by default: without
+`moves` nothing is measured, and no topic moves. Before it is turned on,
+`scripts/topic/move_dry.py` says which topics would move with a release to come, what
+the others lack, and which ones have a goal at work that their next message would take
+off. It changes nothing and judges no class in the live flag store. `scripts/topic/move_topic.py`
+names what `moves` takes; its two lists, `allow` and `stay`, have to be written
+also when they are empty. The Gateway's `[engine_flag] topics` has to name the
+topic, or `*`. With `old_engine_off` none moves by itself: a move that fails gives
+the message back to the old engine, which would not answer it.
+
+Each tick measures one topic of the old engine, last used first: its own
+acceptance report, which has to be of a class that is accepted, or be given to it
+by hand (`own`); its goals; and what the old engine has not finished in it.
+`open_topic.py moves` lists them, with why one does not move. The ones that could move
+have leave for ten minutes, given again while the opener works and the machine
+has room. A turn in the topic ends its leave until it is measured again.
+
+| Step | Who | If it fails or is cut |
+|---|---|---|
+| Leave | the opener (`daimon-engine-flag may-move`) | no leave, no move: the old engine serves it |
+| The message comes, of the paired person and of nobody else | the Gateway: it begins the handover only if nothing of the topic runs, and keeps the message in the journal. Leave ends for every other topic | no handover: the old engine takes the message |
+| Files, report against its class (`accepted`), rest | the opener | the handover is aborted |
+| What the old engine never finished for it is closed, reversibly (below) | `scripts/continuity_close.py close --crossing`, of the release | aborted, and all of it is opened again as it was |
+| It is enrolled in the memory (`mem-moved-harvest`) and the kit asked | the opener | aborted, and the enrolment is taken out |
+| Goals: their text in the seed first, then cleared by their own route and read again | `telecodex continuity goal-clear`, only within the handover | aborted, and the goals are put back as they were (below). A Claude session with a goal does not get this far: only a turn clears it, and it stays in the list |
+| Export, `positioned`, held entry | the opener, `deploy-topic.sh --open` | aborted; its units, `core/` and files are taken away |
+| Import, verify, flip, release | the entry | aborted before the flip. The flip is one write of the flag store |
+| After the flip | `open_topic.py`, as for any topic it opens | the new core has the message: tried again, then the person and an alert are told |
+
+A move has five minutes from when the opener takes it, and three until then; after
+them the store itself ends it and the old engine takes the message. So whoever
+stops, one engine answers it, once. Thirty seconds after the message, a move that goes
+on says once in the topic that the message is kept and answered when it ends
+(`human_request_language`); the bot says it, not the core, so it is no answer. When it stays, one sentence says so in the
+topic, and it is not tried again for a day. A Stop ends a move and says nothing of it.
+
+A move that ends without the flip puts its goals back by the same routes and reads them
+again (`telecodex continuity goal-restore`): the same text in the same state, a paused one
+paused. Only if nobody took the goal in hand since, no Stop holds the topic and it is still the old
+engine's; after a Stop of the person it is off. One that cannot be put back so is off, and
+its text is told in the topic. A Codex goal begins its count of use again; one with a token
+budget partly spent would have all of it again, so it is not put back.
+
+Each move is a scenario of its class, on the topic itself: the message that moved it has
+one answer, published. Until then no other topic gets leave, so there is one at a time. A
+Stop of the person after the flip is no failure and no proof: no alert, and the next move of
+the class is its scenario. If it has no answer in ten minutes with no turn at work, or its entry does not
+start twice, `class-stop` holds its class; the other classes go on. The person
+reads that the message is kept, and when the entry comes back (`open_topic.py retry`) it is
+answered, once.
+
+An alert in a list wakes nobody, so whoever repairs gets a turn too: `moves.repairs`
+names a topic of the new core, and `daimon-engine-flag alert` puts there, once, what failed and
+where to look. It has to be of the new core for any topic to get leave. That topic, and nobody
+else, gives `class-go`, after it read the cause and repaired it. Nothing gives it by itself.
+
+Nothing of the topic outside its turns is touched: its files, a unit or a program it
+left running.
+
+What the old engine never finished for a topic does not hold it back, and is lost to nobody.
+Its class is the state the old engine kept, never a guess:
+
+| In the old engine | What becomes of it |
+|---|---|
+| Never started, and nobody waits for it | closed there, readable, not run. The person's own words, also a voice that a Stop held, are told to them once, in one message, a line each: the date in Córdoba and how they begin, or how long the sound is; old, not run. The whole text on request; nothing is taken up by itself. The answers the topic asked for and never read go to its daimon, whole and attributed, in `handover/ID.left.txt`, which its seed names |
+| Never started, and another conversation waits for it | it crosses once, under its own obligation (`cross_moved`, `src/app/routing.rs`): one at a time in each topic, with who asked it and when, and "check first whether it is still needed". "No longer needed, because ..." is an answer, and closes it. The next one goes when the new core gave its word on this one, or after six hours without any. The answer goes back through the ledger to its asker, in either engine |
+| It started, and how it ended is not known | it is not repeated. It travels as history, and whoever asked is told that it was cut and that it is not known whether it was done |
+| A turn at work, or a step of a workflow that still runs | the topic waits: it does not move |
+
+What crosses is of its session, never the person's word: it does not lift the brake of the
+accounts. The message that moved the topic is answered first; its goal and what it left are
+told after that answer. The Gateway has to be one that hands these over (`prepare-r2` says
+`crosses`): with an older one no topic moves.
+
+The general and the arbiters move only when `allow` names them. There is no way back after the
+flip. Journey `tests/core_journeys/j_topic_moves.py`.
+
 ## The Claude account pool (#1628)
 
 With two options of the adapter, a conversation runs on our pool of Claude

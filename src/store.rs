@@ -285,6 +285,7 @@ mod voice;
 pub use conversation_inputs::{
     ConversationInput, ConversationInputEvent, ConversationPlayback, ConversationVoice,
 };
+pub(crate) use stopping::stop_fences;
 pub use stopping::{StopOperation, StopTarget};
 mod continuity_seed;
 mod general_quota;

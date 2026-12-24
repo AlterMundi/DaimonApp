@@ -264,6 +264,21 @@ class Report(unittest.TestCase):
             json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'mcp__mail__send'}]}}))
         self.assertEqual(judge('cad', 'matrix', 'daimon_drive', sessions=[said]), (['mail'], False, 0))
 
+    def test_only_the_messages_stand_for_the_messages_of_codex(self):
+        """Codex's `matrix` carries messages, and Claude's a status: the foundation stands only for the second."""
+        (self.dir / 'codex/config.toml').write_text('[mcp_servers.matrix]\ncommand = "x"\n[mcp_servers.matrix_foundation]\ncommand = "x"\n')
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'codex', 'one')")
+        servers = self.dir / 'mcp.json'
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+
+        def lost(*names):
+            servers.write_text(json.dumps({'servers': [{'name': n} for n in names]}))
+            return self.make()['mcp_servers']['lost']
+        self.assertEqual(lost('matrix_foundation'), ['matrix (messages)'])
+        self.assertEqual(lost('matrix_foundation', 'matrix'), ['matrix (messages)'])
+        self.assertEqual(lost('matrix_chat'), ['matrix_foundation'])
+        self.assertEqual(lost('matrix_foundation', 'matrix_chat'), [])
+
     def test_the_switch_of_new_topics_is_asked_of_who_uses_it(self):
         """`new_topic_door` of 100:8: at its birth and once it creates topics, never of one that only moves; its real value is always said."""
         on = {'on': True, 'gateway': True, 'opener': True}
