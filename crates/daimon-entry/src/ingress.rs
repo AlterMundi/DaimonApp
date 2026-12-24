@@ -250,6 +250,24 @@ pub(crate) fn run(
                 };
                 checked = got;
             }
+            // What comes before a Stop of the same pass (all of it waited for
+            // this entry) begins no turn just to be cut and never answered:
+            // that Stop is applied first, and this waits for the Resume. When
+            // the loop gets to the Stop, it is applied already.
+            if begins(&what)
+                && let Some((stop, op)) = next_stop(asked.as_slice())
+                && !apply(
+                    handle,
+                    config,
+                    known,
+                    stop,
+                    op.clone(),
+                    commands::Checked::Needless,
+                )
+            {
+                whole = false;
+                break;
+            }
             match starts(handle, flag, e) {
                 Some(true) => {}
                 // Closed: the Gateway answers it in the app.
@@ -291,6 +309,26 @@ pub(crate) fn run(
         restart_for_settings(handle, config, &known.settings);
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Whether an item is something the conversation answers with a turn.
+fn begins(what: &Item) -> bool {
+    matches!(
+        what,
+        Item::Original(_) | Item::Read(..) | Item::Request(_) | Item::Reply(..)
+    )
+}
+
+/// The Stop among the items that follow, unless a Resume comes before it.
+fn next_stop<'a>(later: &'a [(&'a JournalEntry, Item)]) -> Option<&'a (&'a JournalEntry, Item)> {
+    later
+        .iter()
+        .find(|(_, i)| match i {
+            Item::Resume { .. } => true,
+            Item::Control(op) => op == "stop",
+            _ => false,
+        })
+        .filter(|(_, i)| matches!(i, Item::Control(_)))
 }
 
 /// A model or an effort the person chose reaches the harness: its worker

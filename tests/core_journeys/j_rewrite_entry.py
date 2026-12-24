@@ -78,6 +78,12 @@ P. "pará", "stop", "basta" and "frená", recognized by the Gateway, each
    The restarted entry applies and claims nothing; once the row is readable
    again the Stop is applied and the later message is not answered before
    /resume (review r4).
+7. a Stop that waits in the journal behind messages, with the entry down,
+   goes before them: none begins a turn just to be cut and never answered.
+   They are answered once after /resume, whether it waits there too or comes
+   later, also when the Stop is a phrase. A message after the Stop waits as
+   ever. One whose turn had begun before the entry went down ends as it did,
+   and is not given again.
 
 Rows with coordination on:
 1. exchange: the Integradora asks #Rewrite (a session request of the old
@@ -944,6 +950,56 @@ def stop_after_unreadable_recovery(x):
                       'later_answered_before_stop': 0, 'stop_applied_after_restore': True,
                       'later_answered_after_resume': 1}, counts
     report('6 a failed recovery read never lets a later message overtake a Stop', counts)
+
+
+def stop_behind_messages(x):
+    ns = time.time_ns()
+
+    def stopped():
+        return any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite)
+
+    def phases(name):
+        return [o['phase']['phase'] for o in x.originals(lambda o: o['text'].startswith(f'{name} {ns}'))]
+
+    def waiting(name, *after):
+        """Six messages and what follows them, all while the entry is down. The first one's turn would last."""
+        x.kill()
+        for n in range(6):
+            x.say(f'{name} {ns} part {n}' + (f' [fixture:slow=4000,reply=answer to {name} {ns}]' if n == 0 else ''))
+        for text in after:
+            x.say(text)
+            time.sleep(0.2)
+        with contextlib.closing(sqlite3.connect(x.store)) as db:
+            wait('they are journaled', lambda: db.execute('SELECT count(*) FROM journal WHERE conversation=? AND applied=0', (x.rewrite,)).fetchone()[0] == 6 + len(after), 30)
+        x.start()
+
+    def answered(name):
+        wait(f'{name} is answered', lambda: x.posts(f'answer to {name} {ns}'), 60)
+        wait('each of them', lambda: set(phases(name)) == {'answered'}, 30)
+        return [len(phases(name)), len(x.posts(f'answer to {name} {ns}')), x.harness_read(f'{name} {ns} part 0')]
+    waiting('resumed', '/stop', '/resume')
+    counts = {'resumed': answered('resumed')}
+    for name, stop in (('stopped', '/stop'), ('phrase', 'pará')):
+        waiting(name, stop, f'after {name} {ns}')
+        wait('it is stopped', stopped, 30)
+        time.sleep(3)
+        kept = [sorted(set(phases(name))), phases(f'after {name}'), x.harness_read(f'{name} {ns}')]
+        x.say('/resume')
+        counts[name] = [*kept, answered(name)]
+        wait('and the one after the Stop', lambda name=name: phases(f'after {name}') == ['answered'], 60)
+    x.say(f'begun {ns} [fixture:slow=60000,reply=answer to begun {ns}]')
+    wait('its turn runs', lambda: x.harness_read(f'begun {ns}') == 1, 30)
+    x.kill()
+    x.say('/stop')
+    x.say('/resume')
+    x.start()
+    x.say(f'next {ns} [fixture:reply=answer to next {ns}]')
+    wait('the next one is answered', lambda: x.posts(f'answer to next {ns}'), 90)
+    # Cut, or what its harness had ended meanwhile: never given again.
+    counts['begun'] = [phases('begun')[0] in ('answered', 'interrupted', 'uncertain'), x.harness_read(f'begun {ns}'), len(x.posts(f'answer to begun {ns}')) <= 1]
+    each = [['queued'], ['queued'], 0, [6, 1, 1]]
+    assert counts == {'resumed': [6, 1, 1], 'stopped': each, 'phrase': each, 'begun': [True, 1, True]}, counts
+    report('7 a Stop behind messages that wait for the entry goes before them, and each is answered once after /resume', counts)
 
 
 def through_the_door(x):
@@ -2097,6 +2153,14 @@ def main():
         # Here, as isolated_start's rows need the chat's writes of a minute.
         quotes_arrive(x)
         menu_is_set(x)
+    except BaseException:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
+    x = Rig(cross_engine=False)
+    try:
+        stop_behind_messages(x)
     except BaseException:
         print(x.tail())
         raise
