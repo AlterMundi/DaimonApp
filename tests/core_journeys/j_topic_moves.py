@@ -72,6 +72,8 @@ V22. what is said is what happens: for one moved by hand, that writing again doe
     not open it; after a Stop, that nothing is answered until /resume.
 V23. the old engine is switched on again while one is being opened, and that
     fails: the old engine answers, and the person reads that.
+V24. something is under way in a Topic when it is measured: it is refused then,
+    and may move soon after that ends, with nothing else happening in it.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -552,7 +554,7 @@ def leaves(x):
     for kind, source, body in (('heartbeat_attention', 'h1', 'look at the clock'), ('heartbeat_attention', 'h2', 'look at the clock'), ('session_return', 'back', 'Alpha says the well is dry'),
                                ('tribu', 'm1', 'Come and see the lemons')):
         sql(x, "INSERT INTO general_deliveries(id, input_id, human_id, session_id, generation, kind, source, attempt, harness, body, phase, instance_id, created_at, updated_at)"
-               " SELECT ?1, ?1, 100, id, 'g', ?2, ?3, 1, 'claude', ?4, 'retained_unsent', 'x', '2026-12-20T10:15:00Z', '2026-12-20T10:15:00Z' FROM sessions WHERE thread_id=60", f'{kind}:{source}@1', kind, source, body)
+               " SELECT ?1, ?1, 100, id, 'g', ?2, ?3, 1, 'h', ?4, 'retained_unsent', 'x', '2026-12-20T10:15:00Z', '2026-12-20T10:15:00Z' FROM sessions WHERE thread_id=60", f'{kind}:{source}@1', kind, source, body)
     # And what the person wrote in the app, which the engine kept unsent when it was started again.
     typed = {'id': 'typed', 'human': 100, 'entry': {'chat_id': x.chat, 'thread_id': 60}, 'session': session, 'native': '', 'epoch': 'e', 'text': 'Tie up the vine', 'phase': 'retained',
              'local_turn': None, 'retired': False}
@@ -977,7 +979,24 @@ def v23():
         report('V23 the old engine is switched on again while one is being opened: it answers, and the person reads that', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23}
+def v24():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        # What comes to a Topic is `received` until its turn comes behind what came before it (a rename answers in a second or more, Telegram's own pace).
+        sql(x, "INSERT INTO incoming_updates(update_id, payload_json, status, instance_id, turn_id, updated_at) SELECT update_id + 500000, payload_json, 'received', instance_id, NULL, updated_at"
+               " FROM incoming_updates WHERE payload_json LIKE '%tamarind%'")
+        h.configure(moves=h.moves)
+        verdict = h.state / 'daimon-open-topic/moves/60/verdict.json'
+        wait('it is measured meanwhile', lambda: verdict.exists() and 'incoming_updates' in (json.loads(verdict.read_text())['why'] or ''), 60)
+        sql(x, 'DELETE FROM incoming_updates WHERE update_id >= 500000')
+        since = time.time()
+        movable(x, h, 60)  # nothing else happens in it
+        counts = {'soon': time.time() - since < 60, 'turns': old(x, 60)}
+        assert counts == {'soon': True, 'turns': 1}, counts
+        report('V24 what was under way when a Topic was measured holds it only until it ends', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24}
 
 
 def alone(name):

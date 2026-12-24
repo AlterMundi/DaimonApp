@@ -60,6 +60,7 @@ SLOW = 30  # seconds after its message when the person is told that it is being 
 PART = 3500  # characters of a goal in one message
 RETRIES = (300, 1800)  # seconds until one that sleeps is tried again by itself: so many times for one message
 LOOKS = 1800  # seconds that a refusal holds for one that sleeps while its person waits
+SOON = 15  # seconds that a refusal holds which may pass by itself; twice as long each time, up to LOOKS
 RESTS = 90  # seconds that one with leave may take to be at rest before its person is told
 STAYS = ('Quise pasar este Topic al motor nuevo y no se pudo; sigue como estaba y respondo acá, no hace falta repetir nada.',
          'I tried to move this Topic to the new engine and could not; it goes on as it was and I answer here, there is no need to repeat anything.')
@@ -92,6 +93,10 @@ GOAL = ('Para pasar este Topic de motor le quité su objetivo. Si querés que si
 
 class Stays(Exception):
     """This Topic does not move now, and why: for the log and the list, not for the person."""
+
+
+class Passes(Stays):
+    """The same, for what may end by itself with no turn of the Topic: it is looked at again soon."""
 
 
 def whole(path, text):
@@ -270,6 +275,8 @@ class Moves:
         return self.host.read(self.host.conf['old_store'], 'SELECT max(t.id) FROM turns t JOIN sessions s ON s.id = t.session_id WHERE s.chat_id = ? AND s.thread_id = ?', *key.split(':'))[0][0]
 
     def fresh(self, key, v):
+        if (n := v.get('passes')) and v['at'] + min(SOON * 2 ** (min(n, 20) - 1), LOOKS) <= time.time():
+            return False
         good = v.get('release') == self.host.release and v.get('conf') == self.conf and v.get('at', 0) + HOLDS > time.time() and v.get('turn') == self.turn(key)
         if good and not v['moves'] and (held := self.held.get(key)):  # somebody waits: what refused it may be repaired
             return v.get('seq') == held['seq'] and v['at'] + LOOKS > time.time() and v['at'] >= self.went(v.get('class'))
@@ -531,7 +538,7 @@ class Moves:
         finally:
             listed.unlink(missing_ok=True)
         if done.returncode:
-            raise Stays(f'PENDING: {(done.stdout or done.stderr).strip()[-400:]}')
+            raise Passes(f'PENDING: {(done.stdout or done.stderr).strip()[-400:]}')
         return json.loads(done.stdout)['as']
 
     def reopen(self, r, at):
@@ -566,12 +573,13 @@ class Moves:
         at.mkdir(mode=0o700, parents=True, exist_ok=True)
         v = {'conversation': key, 'name': title, 'release': self.host.release, 'conf': self.conf, 'at': int(time.time()), 'turn': self.turn(key), 'moves': False, 'why': None,
              'seq': self.held.get(key, {}).get('seq')}
+        before = self.verdict(key)
         try:
             if key in self.host.entries():
                 raise Stays('somebody prepared an entry for it by hand')
             harness, session, reads, goals, sessions = self.goals(key)
             if self.lives(session):
-                raise Stays('a process of this host still has its native session')
+                raise Passes('a process of this host still has its native session')
             v.update(harness=harness, goals=[{'whose': g['whose'], 'status': g['status']} for g in goals])
             model = self.like(harness)
             self.memory.takes(self.memory.read()[2], key, self.state / f'daimon-t{key.split(":")[1]}/entry.json', model.entry['being'], harness, self.conf['transcripts'].get(harness))
@@ -586,6 +594,8 @@ class Moves:
             v['moves'] = True
         except (Stays, self.t.Refused, self.t.Broken, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
             v['why'] = f'{"" if isinstance(e, Stays) else type(e).__name__ + ": "}{e}'[-1800:]
+            if isinstance(e, (Passes, self.t.Broken, OSError, subprocess.SubprocessError)):
+                v['passes'] = 1 + (before.get('passes', 0) if before.get('turn') == v['turn'] else 0)
         finally:
             v['seconds'] = round(time.time() - v['at'])
             for name in ('probe.json.gz', 'pending.json'):

@@ -160,6 +160,21 @@ class Which(unittest.TestCase):
         self.moves.leave()
         self.assertEqual(self.host.given, ['100:60'], 'a turn since then: it has to be measured again')
 
+    def test_what_may_pass_by_itself_is_looked_at_again_soon_and_then_less_often(self):
+        key, now = '100:60', time.time()
+        for n, ago, fresh in ((1, 10, True), (1, 16, False), (2, 16, True), (2, 31, False), (40, 1700, True), (40, 1801, False), (None, 3600, True)):
+            v = {'release': 'core-one', 'conf': self.moves.conf, 'at': now - ago, 'turn': None, 'moves': False, 'passes': n}
+            self.assertEqual(self.moves.fresh(key, v), fresh, (n, ago))
+        # Measured for real: a refusal that may pass counts, one that does not is as before, and a turn begins the count again.
+        why, moves = [move_topic.Passes('PENDING'), move_topic.Passes('PENDING'), OSError('busy'), Stays('its report'), move_topic.Passes('PENDING')], Moves(self.host, open_topic)
+        moves.goals = lambda _: (_ for _ in ()).throw(why.pop(0))
+        self.host.entries = dict
+        said = []
+        while why:
+            moves.measure(key, 'T')
+            said.append(self.moves.verdict(key).get('passes'))
+        self.assertEqual(said, [1, 2, 3, None, 1])
+
     def test_with_only_no_other_moves(self):
         self.moves.conf = {**self.moves.conf, 'only': ['100:60', '100:62', '100:1']}
         for _ in range(3):
