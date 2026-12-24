@@ -248,8 +248,16 @@ pub(crate) fn movable(args: &[String]) -> i32 {
     };
     match read_m1(Path::new(path)) {
         Ok(m1) => {
+            let pending = daimon_continuity_bridge::pending(&m1);
+            let mut kinds = std::collections::BTreeMap::<String, usize>::new();
+            for p in &pending {
+                let of = |k: &str| p[k].as_str().unwrap_or("?").to_string();
+                *kinds
+                    .entry(format!("{} {}", of("table"), of("state")))
+                    .or_default() += 1;
+            }
             let said = serde_json::json!({
-                "goal": no_goal(&m1).err(), "pending": daimon_continuity_bridge::pending(&m1).len(),
+                "goal": no_goal(&m1).err(), "pending": pending.len(), "pending_kinds": kinds,
                 "sha256": m1["sha256"],
             });
             println!("{said}");

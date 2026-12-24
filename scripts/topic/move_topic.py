@@ -324,7 +324,8 @@ class Moves:
             raise Stays(f'its export cannot be read: {done.stderr.strip()[-200:]}')
         said = json.loads(done.stdout)
         if said['pending']:
-            raise Stays(f'PENDING: {said["pending"]} things of the old engine are not finished; nothing is closed by itself')
+            kinds = ', '.join(f'{k} {n}' for k, n in said.get('pending_kinds', {}).items())
+            raise Stays(f'PENDING: {said["pending"]} things of the old engine are not finished; nothing is closed by itself ({kinds})')
         return said
 
     def movable(self, bundle):
@@ -569,7 +570,7 @@ class Moves:
         if r['state'] == 'aborted' and not r.get('silent'):
             self.say(r, 'stays', ['\n\n'.join(STAYS)])
         if r['cleared']:
-            goals = [g['objective'] for g in r['goals'] if g['status'] != 'complete']
+            goals = [g['objective'] for g in r['goals'] if g['status'] not in ('complete', 'native')]  # `native`: the Gateway's note of one of its harness's own
             parts = [t[i:i + PART] for t in goals for i in range(0, len(t), PART)]
             self.say(r, 'goal', ['\n\n'.join(GOAL), *parts] if parts else [])
         if r['state'] == 'moved' and r['scenario'] == 'runs':
