@@ -221,8 +221,8 @@ pub struct Attachment {
 /// What a surface gave with an original beyond its text and files (review
 /// crosscheck 7f), kept from ingress as received: the original can then be
 /// handed back to another engine whole, and a move that cannot do so says
-/// what it would lose. The core reads only `author`, `forwarded`, `quoted` and
-/// `client`.
+/// what it would lose. The core reads only `author`, `forwarded`, `quoted`,
+/// `client` and `taken_at`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SurfaceEnvelope {
     /// The surface's kind of conversation (Telegram: `private`, `group`,
@@ -256,6 +256,10 @@ pub struct SurfaceEnvelope {
     /// nothing of it (Telegram never does).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<ClientSurface>,
+    /// When the door took it, where the entry received it later (it was not
+    /// running). Absent: not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_at: Option<Timestamp>,
 }
 
 /// The client a person wrote from and its class of device, in the client's
@@ -378,6 +382,7 @@ impl SurfaceEnvelope {
             forwarded: forwarded(&update["forwarded_origin"]),
             quoted: None,
             client: None,
+            taken_at: None,
         }
     }
 }
@@ -588,6 +593,10 @@ pub struct Original {
     /// entry's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commission: Option<Commission>,
+    /// The person's message this one is again: given alone, because it asked
+    /// for what only a turn of theirs alone may do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<OriginalId>,
 }
 
 /// The wake class of an original (#1823, heartbeat design §9.3, §10.1).
@@ -619,6 +628,14 @@ impl WakeClass {
 }
 
 impl Original {
+    /// When it was written, as far as is known: when the door took it, or
+    /// when the core received it.
+    pub fn written_at(&self) -> Timestamp {
+        let received = self.receipts.reception;
+        let taken = self.envelope.as_ref().and_then(|e| e.taken_at);
+        taken.map_or(received, |at| at.min(received))
+    }
+
     /// Who wrote it and when, where its author only forwarded it.
     pub fn forwarded(&self) -> Option<&str> {
         self.envelope.as_ref()?.forwarded.as_deref()
@@ -1450,6 +1467,11 @@ pub struct Consultation {
     /// daimon's general conversation: only then does it lift their pause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_asked: Option<PersonAsked>,
+    /// The messages of the paired person in the turn that asked to resume a
+    /// goal: if only what else it read refuses it, they are given again,
+    /// alone. In the turn that read a goal too, for the one its answer opens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_turn: Vec<OriginalId>,
 }
 
 /// Who asked the general conversation for something, and through where, for
@@ -1461,6 +1483,9 @@ pub struct PersonAsked {
     pub name: Option<String>,
     /// The client they wrote from (`telegram`, `daimonapp-web`, `holodeck`).
     pub through: String,
+    /// When they wrote it: a pause of theirs that came later holds.
+    #[serde(default)]
+    pub at: Timestamp,
 }
 
 impl PersonAsked {
@@ -1691,6 +1716,10 @@ pub struct Report {
     /// person.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub for_another: bool,
+    /// Declined because a person paused that goal then, and nobody but them
+    /// may ask to resume it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_paused_at: Option<Timestamp>,
 }
 
 impl Report {
@@ -1814,6 +1843,13 @@ pub struct Goal {
     /// before work loses it; a new revision (a new goal, a pause) voids it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub woken: Option<GoalWake>,
+}
+
+impl Goal {
+    /// Paused, and by a person: only they lift it.
+    pub fn paused_by_person(&self) -> bool {
+        self.status == GoalStatus::Paused && self.paused_by.as_ref().is_some_and(Author::is_human)
+    }
 }
 
 /// What woke a goal, until a turn takes it ([`Goal::woken`]).

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use daimon_core::ids::Timestamp;
-use daimon_core::model::ConsultationState;
+use daimon_core::model::{ConsultationState, Phase};
 use daimon_core::{Core, Store};
 use serde_json::{Value, json};
 
@@ -412,7 +412,7 @@ struct CoreView {
     applied: Vec<bool>,
     /// The conversation's bound harness.
     bound: Option<String>,
-    /// Its held requests.
+    /// Its held requests, and what else an earlier entry would misread.
     held: Vec<String>,
     /// The conversations whose goal is to go on after a cut step.
     after_a_cut: Vec<String>,
@@ -457,6 +457,27 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
                 c.id
             ))
             .collect();
+        // An earlier entry takes it for a new message, and does all of it again.
+        // One in a turn too: what the harness did not take goes back to the queue.
+        held.extend(
+            (core.observe().originals.iter())
+                .filter(|o| o.again.is_some())
+                .filter(|o| {
+                    matches!(
+                        o.phase,
+                        Phase::Queued
+                            | Phase::Submitting
+                            | Phase::Accepted
+                            | Phase::RetainedUnsent { .. }
+                    )
+                })
+                .map(|o| {
+                    format!(
+                        "message {} is given again to resume a goal: start this release and let that turn end, or /stop the conversation, which drops it while it waits",
+                        o.id
+                    )
+                }),
+        );
         // An earlier entry would never let that goal go on.
         if let Some(id) = crate::maintenance::open(&core).map_err(|e| e.to_string())? {
             held.push(format!(

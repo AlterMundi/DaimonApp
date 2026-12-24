@@ -171,7 +171,10 @@ pub(crate) fn run(
         // Before this pass's items: a message that comes once the turn that
         // ran ended starts with what the person chose.
         restart_for_settings(handle, config, &known.settings);
-        let asked: Vec<_> = items.iter().map(|e| (e, item(config, e))).collect();
+        let asked: Vec<_> = items
+            .iter()
+            .map(|e| (e, dated(item(config, e), e.at)))
+            .collect();
         // The Stops of this pass: the writer starts only once the journal
         // is drained and none is left unapplied (review of #1779, round 2).
         let mut stops: Vec<u64> = asked
@@ -1343,6 +1346,17 @@ pub(crate) fn control(
             .and_then(|()| core.stop_from(now, conv, author, Some(evidence))),
         other => Err(CoreError::Rejected(format!("unknown control {other}"))),
     }
+}
+
+/// An original with when the door took it: it may have waited in the journal
+/// while this entry was down.
+fn dated(mut item: Item, at: u64) -> Item {
+    if let Item::Original(i) | Item::Media(i, _) | Item::Reply(i, _) = &mut item
+        && let Some(envelope) = &mut i.envelope
+    {
+        envelope.taken_at = Some(daimon_core::ids::Timestamp(at));
+    }
+    item
 }
 
 /// What a journal item asks, read from its entry point, kind and payload.

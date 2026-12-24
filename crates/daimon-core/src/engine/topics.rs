@@ -460,6 +460,7 @@ impl Core {
             dedup: None,
             envelope: None,
             commission: None,
+            again: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: oid,

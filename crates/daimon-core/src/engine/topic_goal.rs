@@ -6,18 +6,25 @@
 //! ([`Core::ask_topic_goal`]); what a conversation takes, where it is applied
 //! ([`Core::take_topic_goal`]).
 
+use std::collections::BTreeSet;
+
 use crate::contract::{ControllerRefusal, ControllerReply, TopicGoalChange};
 use crate::error::CoreError;
+use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, OriginalId, Timestamp};
 use crate::model::{
     AttemptState, AttemptVia, Author, ConsultScope, Conversation, Goal, GoalStatus,
-    ON_ANOTHERS_WORDS, Original, PEER_MESSAGES, PersonAsked, Phase, Report, ReportState,
-    ReturnAddress, Turn, TurnState, Visibility, WordsOf,
+    ON_ANOTHERS_WORDS, Obligation, ObligationState, Original, PEER_MESSAGES, PersonAsked, Phase,
+    Receipts, Report, ReportState, ResolveAction, ReturnAddress, Turn, TurnKind, TurnState,
+    Visibility, WordsOf,
 };
 
 use super::Core;
 use super::control::{Authority, goal_view};
 use super::queue::Incoming;
+
+/// What is said beside a refusal whose message is given again.
+pub const GIVEN_AGAIN: &str = "\n[core: that was refused only because the turn that asked for it read something else too. The person's message is given to you again, alone, in a turn of its own, and that turn settles it: do nothing about it here, and do not ask them to repeat it.]";
 
 impl TopicGoalChange {
     /// The change in words: what a conversation that reads it as an ordinary
@@ -45,14 +52,26 @@ impl TopicGoalChange {
         format!("{what} your own goal, unless a person paused it: then leave it and say so.")
     }
 
+    /// The change, whatever revision it is for.
+    fn bare(&self) -> &Self {
+        match self {
+            Self::IfRevision { then, .. } => then.bare(),
+            change => change,
+        }
+    }
+
+    pub(super) fn resumes(&self) -> bool {
+        *self.bare() == Self::Resume
+    }
+
+    fn shows(&self) -> bool {
+        *self.bare() == Self::Show
+    }
+
     /// The same where the person asked the general conversation for it: their
     /// own pause is no reason to leave a goal paused.
     fn words_for(&self, person: Option<&PersonAsked>) -> String {
-        let resumes = match self {
-            Self::IfRevision { then, .. } => **then == Self::Resume,
-            change => *change == Self::Resume,
-        };
-        match person.filter(|_| resumes) {
+        match person.filter(|_| self.resumes()) {
             None => self.words(),
             Some(p) => {
                 let words = self.words();
@@ -142,12 +161,23 @@ impl Core {
             return refused(ControllerRefusal::ConsultationChainTooLong);
         }
         let person = self.person_asked(conv, named);
+        let shared_turn = if change.resumes() || change.shows() {
+            self.theirs_in(named)
+        } else {
+            Vec::new()
+        };
         if inside {
             let by = Author::Conversation {
                 id: conv.id.clone(),
             };
-            let (state, text) =
+            let paused = self.person_paused(&to, &change);
+            let (state, mut text) =
                 self.change_topic_goal(&to, &change, by, &conv.id.0, person.as_ref());
+            if state == ReportState::Declined
+                && paused.is_some_and(|at| self.give_again(&conv.id, &shared_turn, at))
+            {
+                text.push_str(GIVEN_AGAIN);
+            }
             return ControllerReply::Ok {
                 goal: (state == ReportState::Done).then(|| goal_view(self.state.goals.get(&to))),
                 consultation: None,
@@ -177,6 +207,7 @@ impl Core {
                 _ => c.goal_change = Some(change),
             }
             c.person_asked = person;
+            c.shared_turn = shared_turn;
             self.put_consultation(c);
         }
         ControllerReply::Ok {
@@ -188,22 +219,175 @@ impl Core {
     }
 
     /// The paired person, where `turn` answers a message of theirs to the
-    /// general conversation (`CoreConfig::general`): their own words are among
-    /// its inputs, not what comes of an earlier request of theirs, and nobody
-    /// else's are ([`Self::acts_for`]).
+    /// general conversation (`CoreConfig::general`) and nothing else: a turn
+    /// is worth the least of its inputs, from the moment each enters. So not a
+    /// goal's turn, nor one with another conversation's answer or a module's
+    /// batch in it or on its way to it, whichever came first, and not after
+    /// somebody else's words ([`Self::acts_for`]).
     fn person_asked(&self, conv: &Conversation, turn: Option<&Turn>) -> Option<PersonAsked> {
         let turn = turn.filter(|_| self.config.general)?;
         if self.acts_for(&conv.id, Some(turn)).is_some() {
             return None;
         }
-        let o = (turn.originals.iter().rev())
-            .filter_map(|o| self.state.originals.get(o))
-            .find(|o| self.human_authority(o))?;
+        // A steer nobody said was read may have been.
+        let on_the_way = (self.state.attempts.values())
+            .filter(|a| a.turn == turn.id && a.via == AttemptVia::Steer)
+            .filter(|a| a.state != AttemptState::NotSent)
+            .map(|a| &a.original);
+        let theirs =
+            |o: &OriginalId| (self.state.originals.get(o)).is_some_and(|o| self.human_authority(o));
+        if !matches!(turn.kind, TurnKind::Originals)
+            || !turn.originals.iter().chain(on_the_way).all(theirs)
+        {
+            return None;
+        }
+        let o = self.state.originals.get(turn.originals.last()?)?;
         let client = o.envelope.as_ref().and_then(|e| e.client.as_ref());
         Some(PersonAsked {
             name: self.speaker(o).and_then(|s| s.name),
             through: client.map_or_else(|| o.surface.client().into(), |c| c.surface.clone()),
+            at: (turn.originals.iter())
+                .filter_map(|o| self.state.originals.get(o))
+                .map(Original::written_at)
+                .min()?,
         })
+    }
+
+    /// The paired person's messages in a turn of the general conversation,
+    /// also those on their way to it, and those of the turn that asked how a
+    /// goal stands where the answer is read in this one: to look first costs
+    /// them nothing. None in a turn that gives them again.
+    fn theirs_in(&self, turn: Option<&Turn>) -> Vec<OriginalId> {
+        let Some(turn) = turn.filter(|t| self.config.general && !self.gives_again(t)) else {
+            return Vec::new();
+        };
+        let mut all: Vec<&OriginalId> = turn.originals.iter().collect();
+        for a in self.state.attempts.values() {
+            if a.turn == turn.id && a.state != AttemptState::NotSent && !all.contains(&&a.original)
+            {
+                all.push(&a.original);
+            }
+        }
+        let mut theirs: Vec<OriginalId> = Vec::new();
+        for o in all.iter().filter_map(|o| self.state.originals.get(*o)) {
+            let read = (o.consultation.as_ref())
+                .and_then(|c| self.state.consultations.get(c))
+                .filter(|c| c.goal_ask.is_some() && !c.chain_revoked && !c.withdrawn);
+            if self.human_authority(o) {
+                theirs.push(o.id.clone());
+            } else if let Some(c) = read.filter(|c| c.request != o.id) {
+                theirs.extend(c.shared_turn.iter().cloned());
+            }
+        }
+        let mut seen = BTreeSet::new();
+        theirs.retain(|o| seen.insert(o.clone()));
+        theirs
+    }
+
+    /// When a person paused the goal of `conversation`, where that alone
+    /// refuses `change`: to resume it, with nothing else that holds it.
+    fn person_paused(
+        &self,
+        conversation: &ConversationId,
+        change: &TopicGoalChange,
+    ) -> Option<Timestamp> {
+        let conv = self.state.conversations.get(conversation)?;
+        let g = self.state.goals.get(conversation)?;
+        (g.paused_by_person() && change.resumes() && conv.stop.is_none() && !conv.arbiter)
+            .then_some(g.updated_at)
+    }
+
+    /// The conversation asked declined to resume a goal because a person had
+    /// paused it (`paused`), and `cid` was asked in a turn the person's
+    /// message shared: that message is given again, alone. True while it
+    /// waits for that turn; what whoever asked reads then says so
+    /// ([`GIVEN_AGAIN`]).
+    pub fn give_shared_again(
+        &mut self,
+        now: Timestamp,
+        cid: &ConsultationId,
+        paused: Timestamp,
+    ) -> Result<bool, CoreError> {
+        self.run(now, |core| {
+            let c = core.state.consultations.get(cid).cloned();
+            // A Stop since then ended what that turn had asked for.
+            let c = c.filter(|c| !c.chain_revoked && !c.withdrawn);
+            Ok(c.is_some_and(|c| core.give_again(&c.from, &c.shared_turn, paused)))
+        })
+    }
+
+    /// Queues those messages once more, each once ever, with their author,
+    /// place and moment, for a turn of their own. Not one the pause came
+    /// after, nor in a stopped conversation.
+    fn give_again(
+        &mut self,
+        conversation: &ConversationId,
+        messages: &[OriginalId],
+        paused: Timestamp,
+    ) -> bool {
+        let stopped = self.state.conversations.get(conversation);
+        if stopped.is_none_or(|c| c.stop.is_some()) {
+            return false;
+        }
+        let waits = |p: &Phase| matches!(p, Phase::Queued | Phase::RetainedUnsent { .. });
+        let mut given = false;
+        for m in messages {
+            let Some(o) = self.state.originals.get(m).cloned() else {
+                continue;
+            };
+            // One the harness did not take is given anyway.
+            if o.written_at() < paused || waits(&o.phase) {
+                continue;
+            }
+            let key = format!("again:{m}");
+            let before = self.state.dedup.get(&(conversation.clone(), key.clone()));
+            if let Some(before) = before {
+                given |= (self.state.originals.get(before)).is_some_and(|b| waits(&b.phase));
+                continue;
+            }
+            let id = OriginalId::new(self.next_id("o"));
+            self.store_original(Original {
+                id: id.clone(),
+                receipts: Receipts {
+                    reception: o.receipts.reception,
+                    ..Receipts::default()
+                },
+                obligation: Some(Obligation {
+                    owner: conversation.clone(),
+                    state: ObligationState::Open,
+                }),
+                phase: Phase::Queued,
+                attempts: Vec::new(),
+                declined_by: Vec::new(),
+                dedup: Some(key),
+                again: Some(m.clone()),
+                ..o
+            });
+            self.emit(EventKind::OriginalReceived {
+                original: id,
+                conversation: conversation.clone(),
+            });
+            given = true;
+        }
+        given
+    }
+
+    /// A Stop: what was to be given again and has not been is not.
+    pub(super) fn drop_given_again(&mut self, conversation: &ConversationId) {
+        let waiting: Vec<OriginalId> = (self.state.originals.values())
+            .filter(|o| &o.conversation == conversation && o.again.is_some())
+            .filter(|o| matches!(o.phase, Phase::Queued | Phase::RetainedUnsent { .. }))
+            .map(|o| o.id.clone())
+            .collect();
+        for id in waiting {
+            self.release_obligation(&id);
+            self.force_phase(
+                &id,
+                Phase::Resolved {
+                    action: ResolveAction::Dismissed,
+                },
+            );
+        }
     }
 
     /// Whose words, not the paired person's own, an original brings:
@@ -377,6 +561,7 @@ impl Core {
                 }
             );
             let person = person.filter(|_| on_theirs);
+            let paused = core.person_paused(&conversation, change);
             let (state, text) = core.change_topic_goal(&conversation, change, by, &from, person);
             let mut o = core.original(&received.original)?;
             let mut m = o.commission.take().unwrap_or_default();
@@ -387,6 +572,7 @@ impl Core {
                 at: core.now,
                 turn: None,
                 for_another: false,
+                person_paused_at: paused.filter(|_| state == ReportState::Declined),
             });
             o.commission = Some(m);
             core.put_original(o);
@@ -435,7 +621,12 @@ impl Core {
         match change {
             TopicGoalChange::Show => return (ReportState::Done, stands(goal.as_ref())),
             TopicGoalChange::IfRevision { revision, then } => {
-                if goal.as_ref().map_or(0, |g| g.revision) == *revision {
+                // What holds a goal the person paused is their word, not a
+                // revision: nobody else can have changed it since.
+                let theirs = goal.as_ref().is_some_and(Goal::paused_by_person);
+                if goal.as_ref().map_or(0, |g| g.revision) == *revision
+                    || theirs && change.resumes()
+                {
                     return self.change_topic_goal(conversation, then, by, from, person);
                 }
                 return no(&format!(
@@ -449,15 +640,18 @@ impl Core {
             return no("a person stopped that conversation: they write /resume in that topic.");
         }
         let status = goal.as_ref().map(|g| g.status);
-        let theirs = status == Some(GoalStatus::Paused)
-            && goal
-                .as_ref()
-                .and_then(|g| g.paused_by.as_ref())
-                .is_some_and(Author::is_human);
+        let theirs = goal.as_ref().is_some_and(Goal::paused_by_person);
         let person = person.filter(|_| theirs && *change == TopicGoalChange::Resume);
+        if let (Some(p), Some(g)) = (person, &goal)
+            && g.updated_at > p.at
+        {
+            return no(
+                "a person paused that goal, or stopped its topic, after they asked for it to go on: it stays paused.",
+            );
+        }
         if theirs && person.is_none() {
             return no(
-                "a person paused that goal; only they lift it: they ask the daimon's general conversation to resume it, in a message of their own, or in that topic they write /goal resume, or /goal with a new objective.",
+                "a person paused that goal; only they lift it: they ask the daimon's general conversation to resume it, in a message that it reads in a turn of its own (one read together with another conversation's answer, or in a goal's turn, does not count; goal_resume at once, with no goal_get before), or in that topic they write /goal resume, or /goal with a new objective.",
             );
         }
         let open = matches!(status, Some(GoalStatus::Active | GoalStatus::Paused));

@@ -20,7 +20,7 @@ fn tools(record: bool) -> Value {
     // tools (Codex, refused under `never`) runs these without asking.
     let reads = json!({ "readOnlyHint": true, "openWorldHint": false });
     let writes = json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false });
-    let other = json!({ "type": "string", "description": "Another conversation, by name, whose goal to change instead of yours. You are recorded as who changed it and your paired human sees it there; not in a turn that serves somebody else. What came of it returns as a message. A goal a person paused stays as they left it; only the general conversation resumes it, in the turn of a message in which the person asks for it." });
+    let other = json!({ "type": "string", "description": "Another conversation, by name, whose goal to change instead of yours. You are recorded as who changed it and your paired human sees it there; not in a turn that serves somebody else. What came of it returns as a message. A goal a person paused stays as they left it; only the general conversation resumes it, in the turn of a message in which the person asks for it, with nothing else in that turn: goal_resume at once, with no goal_get before, whose answer would come in another turn." });
     let revision = json!({ "type": "integer", "minimum": 0, "description": "With `conversation`: change it only if its goal is still at the revision you read with goal_get; otherwise nothing changes and you are told how it stands." });
     let mut all = json!([
         { "name": "goal_get", "description": "Read this conversation's goal (objective, revision, status), or another's with `conversation`: that one returns as a message.", "annotations": reads,

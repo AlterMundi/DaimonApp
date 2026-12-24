@@ -778,6 +778,9 @@ impl Core {
                 .goals
                 .get(conversation)
                 .is_some_and(|g| g.status == GoalStatus::Active);
+            if by.is_human() {
+                core.hold_again(conversation, by);
+            }
             core.pause_goal_inner(conversation, by);
             if active {
                 // The goal this Stop paused: its Resume resumes it too.
@@ -790,6 +793,7 @@ impl Core {
             }
             // What it asked for and was not started yet never starts.
             core.withdraw_topics(conversation);
+            core.drop_given_again(conversation);
             // A check out for its goal's wait is part of what may still run.
             core.cancel_checks(conversation);
             if let Some(t) = core.live_turn_of(conversation) {
@@ -1044,6 +1048,21 @@ impl Core {
         })
     }
 
+    /// A person pauses again, or stops, a conversation whose goal they had
+    /// paused: that pause is as of now, and no earlier word of theirs lifts
+    /// it. False when no pause of a person's is there.
+    fn hold_again(&mut self, conversation: &ConversationId, by: &Author) -> bool {
+        let g = self.state.goals.get(conversation).cloned();
+        let Some(mut g) = g.filter(Goal::paused_by_person) else {
+            return false;
+        };
+        g.paused_by = Some(by.clone());
+        g.updated_by = by.clone();
+        g.updated_at = self.now;
+        self.put_goal(g);
+        true
+    }
+
     pub(super) fn pause_goal_inner(&mut self, conversation: &ConversationId, by: &Author) {
         if let Some(mut g) = self.state.goals.get(conversation).cloned() {
             if g.status == GoalStatus::Active {
@@ -1235,6 +1254,8 @@ impl Core {
                             }
                             GoalChange::Paused
                         } else {
+                            // Theirs already, and said again: as of now.
+                            core.hold_again(conversation, &by);
                             GoalChange::NotActive
                         }
                     }
@@ -2068,6 +2089,17 @@ impl Core {
             if conv.stop.is_some() {
                 return refused(ControllerRefusal::Paused);
             }
+            // A message given again is for a paused goal alone: what else it
+            // asked for was done in the turn that read it first. Nor is that
+            // goal read before: the answer would come in another turn.
+            let left = match &op {
+                ControllerOp::TopicGoal { change, .. } => change.resumes(),
+                ControllerOp::Report { .. } => true,
+                _ => false,
+            };
+            if !left && live.as_ref().is_some_and(|t| self.gives_again(t)) {
+                return refused(ControllerRefusal::OutOfScope);
+            }
         }
         // A continuation works for the goal revision it was opened for, as
         // Prepared checks (review of #1798, round 4): once the goal was
@@ -2433,6 +2465,7 @@ impl Core {
             dedup: None,
             envelope: None,
             commission: None,
+            again: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: c.request.clone(),
@@ -2490,6 +2523,7 @@ impl Core {
             goal_change: None,
             goal_ask: None,
             person_asked: None,
+            shared_turn: Vec::new(),
             handed: None,
             answered_for: None,
         };
@@ -3246,6 +3280,7 @@ impl Core {
             dedup,
             envelope: None,
             commission: None,
+            again: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: id,

@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use daimon_core::engine::{Incoming, ReturnKey};
+use daimon_core::engine::{GIVEN_AGAIN, Incoming, ReturnKey};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, Timestamp};
 use daimon_core::model::{
@@ -958,8 +958,11 @@ fn emit_answers_as(view: &Observation, flag: &Flag, signer: impl Fn() -> Signer)
                     && view.turns.iter().any(|v| &v.id == t && v.result.is_some())
             });
             if due {
-                let body = json!({"text": r.line(), "report": {"state": r.state},
+                let mut body = json!({"text": r.line(), "report": {"state": r.state},
                     "history": format!("core:{}", original.id)});
+                if let Some(at) = r.person_paused_at {
+                    body["report"]["person_paused_at"] = json!(at);
+                }
                 let another =
                     r.for_another || r.turn.as_ref().is_some_and(|t| for_another(view, &t.0));
                 let body = words_of(body, another);
@@ -1109,7 +1112,7 @@ fn receive_event(
     let why = revoked
         .or(foreign.then_some("another request"))
         .or(gone.then_some("request withdrawn"));
-    let text = e.body["text"].as_str().unwrap_or_default().to_string();
+    let mut text = e.body["text"].as_str().unwrap_or_default().to_string();
     // The one meaning of what its executor said, in either engine's words.
     let state = said(e);
     let cid = e.obligation.author["consultation"]
@@ -1125,6 +1128,14 @@ fn receive_event(
             let by = e.obligation.executor.to_string();
             core.answer_is_anothers(now, cid, by, e.obligation.id.clone())?;
         }
+    }
+    // Refused only because the turn that asked was not the person's alone:
+    // their message goes again before this is read, and this says so.
+    if let Ok(at) = serde_json::from_value(e.body["report"]["person_paused_at"].clone())
+        && let Some(cid) = cid.as_ref().filter(|_| why.is_none())
+        && core.give_shared_again(now, cid, at)?
+    {
+        text.push_str(GIVEN_AGAIN);
     }
     let dedup = format!("event:{}", e.event_id);
     let incoming = internal(e.obligation.requester.as_str(), &name, text.clone(), dedup);

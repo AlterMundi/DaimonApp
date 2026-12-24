@@ -1768,6 +1768,32 @@ fn a_reply_to_one_that_waits_may_be_its_answer() {
     }
 }
 
+/// A message of the person's counts from when the door took it, whichever way
+/// it goes: as any other, with a file, or as the answer to one that waits.
+#[test]
+fn a_message_counts_from_when_the_door_took_it() {
+    let c = config();
+    let shown = "Blocked: commission c-e0000000042, «pay»: it expires";
+    let mut answer = raw_update("yes");
+    answer["message"]["reply_to_message"] =
+        json!({"message_id": 40, "from": {"id": 7, "is_bot": true}, "text": shown});
+    let mut file = raw_update("");
+    file["message"]["document"] = json!({"file_id": "f", "file_unique_id": "u", "file_size": 3});
+    for (way, u) in [
+        ("any", raw_update("yes")),
+        ("answer", answer),
+        ("file", file),
+    ] {
+        let e = entry(EntryPoint::Telegram, IngressKind::Human, u);
+        let (Item::Original(i) | Item::Reply(i, _) | Item::Media(i, _)) = dated(item(&c, &e), 42)
+        else {
+            panic!("{way}: not a message");
+        };
+        let taken = i.envelope.and_then(|e| e.taken_at);
+        assert_eq!(taken, Some(daimon_core::ids::Timestamp(42)), "{way}");
+    }
+}
+
 /// #1922 review, 4: what a person typed is echoed shortened, and a request's
 /// post counts Telegram's units, so either fits one message.
 #[test]

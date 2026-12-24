@@ -30,6 +30,7 @@
 //! | `hand_over` | with `consult`: no question of its own, the message as it came |
 //! | `consulted_script=FILE` | the consulted side follows the script FILE |
 //! | `topic_goal=TO/CHANGE` / `topic_goal=TO/set:OBJECTIVE` | change another conversation's goal (`pause`, `resume`, `clear`), or read it (`show`); `N?CHANGE` only at revision N |
+//! | `acts` | steered into a running turn, the input's own directives call their tools in it (without it a steered input only joins the answer) |
 //! | `held=TO\|SECONDS\|CONDITION...` | consult TO once all conditions hold, or never after SECONDS: `file:PATH`, `after:COMMISSION`, `any:COMMISSION`, `time:SECONDS` |
 //! | `create_topic=NAME` | ask the core to create a topic named NAME (#1778) |
 //! | `hook_delay=MS` | the stop hook asks to continue only after MS |
@@ -107,6 +108,7 @@ struct Directives {
     goal_clear: bool,
     create_topic: Option<String>,
     topic_goal: Option<String>,
+    acts: bool,
     held: Option<String>,
     workers: Vec<String>,
     report: Option<String>,
@@ -207,6 +209,7 @@ fn parse(text: &str) -> Directives {
                 "hand_over" => d.hand_over = true,
                 "create_topic" => d.create_topic = Some(value),
                 "topic_goal" => d.topic_goal = Some(value),
+                "acts" => d.acts = true,
                 "held" => d.held = Some(value),
                 "hook_delay" => d.hook_delay_ms = value.parse().ok(),
                 "external" => d.external = Some(value),
@@ -265,12 +268,11 @@ fn as_script(text: &str) -> String {
 }
 
 /// The calls a turn makes about its own external work and commissions.
-fn own_work(c: &Current) -> Vec<ControllerOp> {
+fn own_work(d: &Directives, inputs: &[TurnInput]) -> Vec<ControllerOp> {
     let file = |path: &str| WaitCondition::File {
         path: path.to_string(),
     };
-    let mut ops: Vec<ControllerOp> = c
-        .directives
+    let mut ops: Vec<ControllerOp> = d
         .workers
         .iter()
         .filter_map(|w| w.split_once('|'))
@@ -281,7 +283,7 @@ fn own_work(c: &Current) -> Vec<ControllerOp> {
             every_ms: Some(10_000),
         })
         .collect();
-    if let Some(paths) = &c.directives.wait_files {
+    if let Some(paths) = &d.wait_files {
         ops.push(ControllerOp::GoalWait {
             reason: "files of the test".into(),
             on: WaitCondition::All {
@@ -291,13 +293,13 @@ fn own_work(c: &Current) -> Vec<ControllerOp> {
             every_ms: Some(10_000),
         });
     }
-    if let Some((what, why)) = c.directives.person.as_ref().and_then(|p| p.split_once('/')) {
+    if let Some((what, why)) = d.person.as_ref().and_then(|p| p.split_once('/')) {
         ops.push(ControllerOp::ForPerson {
             what: what.into(),
             why: why.into(),
         });
     }
-    if let Some((to, asked)) = (c.directives.topic_goal.as_ref()).and_then(|g| g.split_once('/')) {
+    if let Some((to, asked)) = (d.topic_goal.as_ref()).and_then(|g| g.split_once('/')) {
         let change = |change: &str| match change.split_once(':') {
             Some((_, objective)) => TopicGoalChange::Set {
                 objective: objective.into(),
@@ -323,7 +325,7 @@ fn own_work(c: &Current) -> Vec<ControllerOp> {
             change: asked,
         });
     }
-    if let Some(held) = &c.directives.held {
+    if let Some(held) = &d.held {
         let mut parts = held.split('|');
         let to = ConversationId::new(parts.next().unwrap_or_default());
         let ms = |s: &str| s.parse::<u64>().unwrap_or_default() * 1000;
@@ -348,7 +350,7 @@ fn own_work(c: &Current) -> Vec<ControllerOp> {
             until_ms,
         });
     }
-    if let Some(report) = &c.directives.report {
+    if let Some(report) = &d.report {
         let (state, text) = report.split_once(':').unwrap_or((report, ""));
         let state = match state {
             "done" => ReportState::Done,
@@ -357,8 +359,7 @@ fn own_work(c: &Current) -> Vec<ControllerOp> {
             _ => ReportState::Progress,
         };
         ops.push(ControllerOp::Report {
-            commission: c
-                .inputs
+            commission: inputs
                 .iter()
                 .find_map(|i| commission_in(&i.text))
                 .unwrap_or_default(),
@@ -1142,7 +1143,7 @@ impl Fixture {
                 op: ControllerOp::GoalClear,
             });
         }
-        for op in own_work(&c) {
+        for op in own_work(&c.directives, &c.inputs) {
             let call = RequestId::new(self.next("call"));
             self.calls.insert(call.clone(), turn.clone());
             c.waiting += 1;
@@ -1275,6 +1276,7 @@ impl Fixture {
             decline(input.attempt);
             return;
         }
+        let told = self.given("directives.json", |w| input.text.contains(w));
         let Some(c) = self
             .current
             .as_mut()
@@ -1291,6 +1293,20 @@ impl Fixture {
             c.late_acks.push(input.attempt.clone());
         }
         c.steered.push(input.clone());
+        let acts = parse(told.as_deref().unwrap_or(&input.text));
+        if acts.acts {
+            for op in own_work(&acts, std::slice::from_ref(&input)) {
+                self.seq += 1;
+                let call = RequestId::new(format!("steered-{}", self.seq));
+                self.calls.insert(call.clone(), turn.clone());
+                c.waiting += 1;
+                Self::emit(&AdapterEvent::ControllerCall {
+                    call,
+                    turn: Some(turn.clone()),
+                    op,
+                });
+            }
+        }
         self.record.history.push(Received {
             turn: turn.clone(),
             original: input.original.0.clone(),

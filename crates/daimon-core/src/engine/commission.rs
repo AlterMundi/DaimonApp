@@ -797,7 +797,8 @@ impl Core {
                 at: self.now,
                 turn: None,
                 for_another: false,
-            });
+                person_paused_at: None,
+});
             let conversation = o.conversation.clone();
             o.commission = Some(m);
             self.put_original(o);
@@ -1025,6 +1026,7 @@ impl Core {
             dedup,
             envelope: None,
             commission: None,
+            again: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: rid.clone(),
@@ -1208,6 +1210,7 @@ impl Core {
             goal_change: None,
             goal_ask: None,
             person_asked: None,
+            shared_turn: Vec::new(),
             handed: None,
             answered_for: None,
         });
@@ -1748,6 +1751,7 @@ impl Core {
             at: self.now,
             turn,
             for_another: self.acts_for(&conv.id, live).is_some(),
+            person_paused_at: None,
         };
         let note = match side {
             Side::Asked(cid) => self.settle(&cid, state, text),
@@ -1869,6 +1873,7 @@ impl Core {
             at: self.now,
             turn: None,
             for_another: false,
+            person_paused_at: None,
         });
         c.commission = Some(m.clone());
         match state {
@@ -1929,6 +1934,7 @@ impl Core {
             at: self.now,
             turn: None,
             for_another: false,
+            person_paused_at: None,
         });
         c.commission = Some(m);
         c.withdrawn = true;

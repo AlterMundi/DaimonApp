@@ -11,7 +11,7 @@ use daimon_core::contract::{
 };
 use daimon_core::engine::{HumanGoal, Incoming};
 use daimon_core::events::EventKind;
-use daimon_core::ids::{HumanId, OriginalId, RequestId, SessionId, TurnId};
+use daimon_core::ids::{HumanId, OriginalId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
     Audience, Author, ConsultScope, Consultation, GoalStatus, InputKind, PersonAsked, Phase,
     Report, ReportState, ReturnAddress, Surface, Visibility, WakeClass, WordsOf,
@@ -602,6 +602,7 @@ fn asked_by_ada() -> PersonAsked {
     PersonAsked {
         name: Some("Ada".into()),
         through: "telegram".into(),
+        at: Timestamp(u64::MAX),
     }
 }
 
@@ -696,5 +697,333 @@ fn only_the_general_says_that_the_person_asked() {
         let obs = s.obs();
         let asked = obs.consultations.iter().find(|x| x.id == cid).unwrap();
         assert_eq!(asked.person_asked.is_some(), general, "{asked:?}");
+    }
+}
+
+/// A turn is worth the least of its inputs: another conversation's answer in
+/// it, or the goal's own work, and the general does not say that the person
+/// asked, whichever came first and also before the harness said it read the
+/// second. Two messages of theirs are still theirs.
+#[test]
+fn a_turn_the_general_shares_is_not_the_person_asking() {
+    let asked = |s: &mut Sim, sid: &SessionId, turn: &TurnId| {
+        let reply = ask(s, sid, turn, TopicGoalChange::Resume);
+        let ControllerReply::Ok {
+            consultation: Some(cid),
+            ..
+        } = reply
+        else {
+            panic!("{reply:?}");
+        };
+        let obs = s.obs();
+        let c = obs.consultations.iter().find(|x| x.id == cid).unwrap();
+        c.person_asked.is_some()
+    };
+    let general = || {
+        let config = CoreConfig {
+            outside_consult: true,
+            general: true,
+            ..config()
+        };
+        let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+        let sid = s.conversation("c1", "alpha");
+        let c8 = s.conversation("c8", "beta");
+        let t = s.t();
+        s.core.set_reachable(t, &c("c1"), vec![c("c8")]).unwrap();
+        s.drain();
+        (s, sid, c8)
+    };
+    for ack in [true, false] {
+        // The answer joins their turn.
+        let (mut s, sid, c8) = general();
+        s.say("c1", "how does it go?");
+        let (turn, _) = s.start(&sid);
+        consult(&mut s, &sid, &turn, "c8");
+        assert!(
+            asked(&mut s, &sid, &turn),
+            "their own turn, before the answer"
+        );
+        s.serve(&c8, "resume it");
+        steered(&mut s, &sid, ack);
+        assert!(!asked(&mut s, &sid, &turn), "an answer joined, read: {ack}");
+        // Their message joins the answer's turn.
+        let (mut s, sid, c8) = general();
+        s.say("c1", "how does it go?");
+        let (turn, _) = s.start(&sid);
+        consult(&mut s, &sid, &turn, "c8");
+        s.complete(&sid, &turn, "asked");
+        s.serve(&c8, "resume it");
+        let (turn, _) = s.start(&sid);
+        s.say("c1", "thanks");
+        steered(&mut s, &sid, ack);
+        assert!(!asked(&mut s, &sid, &turn), "joined an answer, read: {ack}");
+        // Two of theirs.
+        let (mut s, sid, _) = general();
+        s.say("c1", "look at it");
+        let (turn, _) = s.start(&sid);
+        s.say("c1", "let it go on");
+        steered(&mut s, &sid, ack);
+        assert!(asked(&mut s, &sid, &turn), "two of theirs, read: {ack}");
+        // Their message joins the goal's work.
+        let (mut s, sid, _) = general();
+        person(&mut s, HumanGoal::Set("tidy".into()));
+        let turn = s.take_core_continuation(&sid).unwrap();
+        s.say("c1", "let it go on");
+        steered(&mut s, &sid, ack);
+        assert!(
+            !asked(&mut s, &sid, &turn),
+            "in the goal's turn, read: {ack}"
+        );
+    }
+}
+
+/// Refused only because the turn read something else too, the person's message
+/// is given again, alone and once, with its author, place and moment; nothing
+/// joins that turn, and there it does nothing else. A Stop, or a pause of
+/// theirs that came later, cancels it.
+#[test]
+fn a_message_that_shared_its_turn_is_given_again_alone() {
+    #[derive(PartialEq, Debug)]
+    enum After {
+        Nothing,
+        Stop,
+        StopWhileItWaits,
+        LaterPause,
+    }
+    for after in [
+        After::Nothing,
+        After::Stop,
+        After::StopWhileItWaits,
+        After::LaterPause,
+    ] {
+        let config = CoreConfig {
+            outside_consult: true,
+            general: true,
+            ..config()
+        };
+        let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+        let sid = s.conversation("c1", "alpha");
+        let c8 = s.conversation("c8", "beta");
+        let t = s.t();
+        s.core.set_reachable(t, &c("c1"), vec![c("c8")]).unwrap();
+        s.drain();
+        let paused = s.t();
+        s.say("c1", "how does it go?");
+        let (turn, _) = s.start(&sid);
+        consult(&mut s, &sid, &turn, "c8");
+        s.complete(&sid, &turn, "asked");
+        s.serve(&c8, "well");
+        let (turn, _) = s.start(&sid);
+        let message = s.say("c1", "let c9 go on, and tidy up");
+        steered(&mut s, &sid, true);
+        let reply = ask(&mut s, &sid, &turn, TopicGoalChange::Resume);
+        let ControllerReply::Ok {
+            consultation: Some(cid),
+            ..
+        } = reply
+        else {
+            panic!("{reply:?}");
+        };
+        let again = |s: &Sim| {
+            let mut all = s.obs().originals;
+            all.retain(|o| o.again.as_ref() == Some(&message));
+            all
+        };
+        if after == After::Stop {
+            let t = s.t();
+            s.core.stop(t, &c("c1"), &human()).unwrap();
+            s.drain();
+        }
+        let paused = if after == After::LaterPause {
+            s.t()
+        } else {
+            paused
+        };
+        let t = s.t();
+        let given = s.core.give_shared_again(t, &cid, paused).unwrap();
+        s.drain();
+        let expected = !matches!(after, After::Stop | After::LaterPause);
+        assert_eq!(
+            (given, again(&s).len()),
+            (expected, usize::from(expected)),
+            "{after:?}"
+        );
+        if !expected {
+            continue;
+        }
+        let first = s.original(&message);
+        let [one] = &again(&s)[..] else { panic!() };
+        assert_eq!((&one.author, &one.text), (&first.author, &first.text));
+        assert_eq!(one.receipts.reception, first.receipts.reception);
+        if after == After::StopWhileItWaits {
+            let t = s.t();
+            s.core.stop(t, &c("c1"), &human()).unwrap();
+            s.drain();
+            let [one] = &again(&s)[..] else { panic!() };
+            assert!(matches!(one.phase, Phase::Resolved { .. }), "{one:?}");
+            continue;
+        }
+        // What they write meanwhile waits for the turn after it.
+        s.complete(&sid, &turn, "said");
+        let (alone, inputs) = s.start(&sid);
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].original, one.id);
+        assert!(
+            inputs[0].text.contains("Do nothing else of it again"),
+            "{inputs:?}"
+        );
+        s.say("c1", "and one thing more");
+        assert!(
+            s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+                .is_none()
+        );
+        s.event(
+            &sid,
+            AdapterEvent::ControllerCall {
+                call: RequestId::new("other"),
+                turn: Some(alone.clone()),
+                op: ControllerOp::GoalSet {
+                    objective: "again".into(),
+                },
+            },
+        );
+        let reply = s.take_request(&sid, |r| matches!(r, Request::Controller { .. }));
+        let refused = ControllerReply::Refused {
+            reason: ControllerRefusal::OutOfScope,
+        };
+        assert!(
+            matches!(&reply, Some(Request::Controller { reply, .. }) if *reply == refused),
+            "{reply:?}"
+        );
+        let reply = ask(&mut s, &sid, &alone, TopicGoalChange::Resume);
+        let ControllerReply::Ok {
+            consultation: Some(second),
+            ..
+        } = reply
+        else {
+            panic!("{reply:?}");
+        };
+        let obs = s.obs();
+        let c = obs.consultations.iter().find(|x| x.id == second).unwrap();
+        assert!(
+            c.person_asked.is_some() && c.shared_turn.is_empty(),
+            "{c:?}"
+        );
+        // Once per message, whatever is refused again.
+        for cid in [&cid, &second] {
+            let t = s.t();
+            assert!(!s.core.give_shared_again(t, cid, paused).unwrap());
+        }
+        assert_eq!(again(&s).len(), 1);
+    }
+}
+
+/// To read the goal first, as is done for any other change, costs the person
+/// nothing: the turn its answer opens is not theirs, but their message, which
+/// asked for that look, is given again. What they wrote since goes with it.
+#[test]
+fn to_look_first_costs_them_nothing() {
+    let config = CoreConfig {
+        outside_consult: true,
+        general: true,
+        ..config()
+    };
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let paused = s.t();
+    let message = s.say("c1", "let c9 go on");
+    let (turn, _) = s.start(&sid);
+    let asked = |s: &mut Sim, turn: &TurnId, change| {
+        let reply = ask(s, &sid, turn, change);
+        let ControllerReply::Ok {
+            consultation: Some(cid),
+            ..
+        } = reply
+        else {
+            panic!("{reply:?}");
+        };
+        let all = s.obs().consultations;
+        all.into_iter().find(|x| x.id == cid).unwrap()
+    };
+    let look = asked(&mut s, &turn, TopicGoalChange::Show);
+    s.complete(&sid, &turn, "looking");
+    let t = s.t();
+    let text = "Its goal is paused (a person paused it) at revision 2.";
+    s.core
+        .receive_consultation_return(
+            t,
+            &look.id,
+            text.into(),
+            Some(text.into()),
+            None,
+            daimon_core::model::CommissionState::Done,
+        )
+        .unwrap();
+    s.drain();
+    let (turn, _) = s.start(&sid);
+    let tried = asked(&mut s, &turn, TopicGoalChange::Resume);
+    assert!(tried.person_asked.is_none(), "{tried:?}");
+    assert_eq!(tried.shared_turn, [message]);
+    let t = s.t();
+    assert!(s.core.give_shared_again(t, &tried.id, paused).unwrap());
+    s.drain();
+    s.say("c1", "no, forget it\nleave it");
+    steered(&mut s, &sid, true);
+    s.complete(&sid, &turn, "said");
+    let (alone, inputs) = s.start(&sid);
+    let [input] = &inputs[..] else {
+        panic!("{inputs:?}")
+    };
+    assert!(input.text.starts_with("let c9 go on"), "{}", input.text);
+    assert!(
+        input.text.ends_with("\n> no, forget it\n> leave it"),
+        "{}",
+        input.text
+    );
+    // There the look is refused: its answer would come in another turn.
+    let refused = ControllerReply::Refused {
+        reason: ControllerRefusal::OutOfScope,
+    };
+    assert_eq!(ask(&mut s, &sid, &alone, TopicGoalChange::Show), refused);
+    let last = asked(&mut s, &alone, TopicGoalChange::Resume);
+    assert!(last.person_asked.is_some(), "{last:?}");
+}
+
+/// A pause of the person's that came after they asked holds, and so does the
+/// one there was when they stopped that conversation after it, though they
+/// lifted the Stop themselves.
+#[test]
+fn a_later_pause_of_theirs_holds() {
+    for stopped in [false, true] {
+        let mut s = sim(false);
+        let session = s.conversation("c1", "alpha");
+        person(&mut s, HumanGoal::Set("the person's".into()));
+        if stopped {
+            let turn = s.take_core_continuation(&session).unwrap();
+            person(&mut s, HumanGoal::Pause);
+            s.complete(&session, &turn, "done");
+        }
+        let ada = PersonAsked {
+            at: s.t(),
+            ..asked_by_ada()
+        };
+        if stopped {
+            let t = s.t();
+            s.core.stop(t, &c("c1"), &human()).unwrap();
+            s.drain();
+            let t = s.t();
+            s.core.resume(t, &c("c1")).unwrap();
+            s.drain();
+        } else {
+            person(&mut s, HumanGoal::Pause);
+        }
+        let mut author = alpha();
+        if let Author::Session { words, .. } = &mut author {
+            *words = Some(WordsOf::Person);
+        }
+        let o = take_from(&mut s, 1, &TopicGoalChange::Resume, author, Some(&ada));
+        let said = report(&s, &o);
+        assert!(said.text.contains("after they asked"), "{}", said.text);
+        assert_eq!(s.core.goal(&c("c1")).unwrap().status, GoalStatus::Paused);
     }
 }

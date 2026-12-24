@@ -137,6 +137,7 @@ impl Core {
                     Phase::Queued | Phase::Submitting | Phase::RetainedUnsent { .. }
                 )
             })
+            .filter(|o| o.again.is_none())
             .filter(|o| {
                 !matches!(
                     o.phase,
