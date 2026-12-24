@@ -129,7 +129,7 @@ def j4_audiences(route):
         obs = e.wait_outcome(lambda o: e.web_original(o, 'w1'), 'settled', timeout=30)
         heard = [h['text'] for r in records(e) for h in r['history']]
         for said, where in (('A public question', 'Telegram'), ('For human 200 only', 'DaimonApp web')):
-            assert any(f' (from {where}): {said}' in h for h in heard), f'{said}: not said where from: {heard}'
+            assert any(f' (from {where}, device not known): {said}' in h for h in heard), f'{said}: not said where from: {heard}'
         pub = e.telegram_original(obs, u1)['id']
         for t in obs['turns']:
             assert not (private in t['originals'] and pub in t['originals']), 'two audiences in one turn'
