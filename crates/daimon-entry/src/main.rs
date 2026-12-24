@@ -62,6 +62,7 @@ mod pending;
 mod publication;
 mod role;
 mod rollback;
+mod sessions;
 mod settings;
 mod status;
 mod stream;
@@ -793,6 +794,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("renew") {
         std::process::exit(operator::cli(&args[1..]));
     }
+    if let Some(name @ ("sessions" | "bind" | "cd")) = args.first().map(String::as_str) {
+        std::process::exit(sessions::cli(name, &args[1..]));
+    }
     if args.first().map(String::as_str) == Some("switch-harness") {
         std::process::exit(switch::cli(&args[1..]));
     }
@@ -1189,6 +1193,7 @@ fn run(config: Config) -> Result<(), String> {
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
                 operator::serve(&handle, &home, control.as_deref(), req)
+                    .or_else(|| sessions::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| deliveries::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| {
                         let told = || app_writer(&config)?.told();

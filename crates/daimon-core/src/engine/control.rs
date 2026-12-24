@@ -176,7 +176,7 @@ impl Core {
             }
             core.at_rest(&conv)?;
             let previous = conv.session.clone();
-            let sid = core.open_session(conv, harness, seed);
+            let sid = core.open_session(conv, harness, seed, None);
             core.emit(EventKind::HarnessSelected {
                 conversation: conversation.clone(),
                 session: sid.clone(),
@@ -231,7 +231,7 @@ impl Core {
             let notice = format!(
                 "Harness switched from {from} to {harness}: this conversation continues in a new native session; the previous one is archived read-only. Reason: {reason}"
             );
-            let sid = core.open_session(conv, harness, seed);
+            let sid = core.open_session(conv, harness, seed, None);
             // What the previous harness refused before work (its quota, its
             // load) waits for that harness's reset no more: it is offered to
             // the new session now, in order (no handover hold is in place:
@@ -330,7 +330,11 @@ impl Core {
     /// What every session change needs, a renewal and a switch alike: a
     /// bound conversation wholly at rest that no handover holds. The
     /// previous session when it may change. `verb`: what was not done.
-    fn check_change(&self, conv: &Conversation, verb: &str) -> Result<SessionId, CoreError> {
+    pub(super) fn check_change(
+        &self,
+        conv: &Conversation,
+        verb: &str,
+    ) -> Result<SessionId, CoreError> {
         let (Some(from), Some(previous)) = (conv.harness.clone(), conv.session.clone()) else {
             return Err(CoreError::NoHarness(conv.id.clone()));
         };
@@ -367,7 +371,7 @@ impl Core {
     /// `Host::switch_harness`). Fails closed: a worker the core still
     /// accounts for, also one told to end whose end was not proven, refuses
     /// the change, and that worker stays accounted for until it ends.
-    fn previous_ended(&self, previous: &SessionId, verb: &str) -> Result<(), CoreError> {
+    pub(super) fn previous_ended(&self, previous: &SessionId, verb: &str) -> Result<(), CoreError> {
         if self.links.contains_key(previous) {
             return Err(CoreError::Rejected(format!(
                 "the worker of {previous} has not been seen to end: nothing was {verb}"
@@ -428,7 +432,7 @@ impl Core {
     /// Offers now, in order, what was refused before work for such a reason
     /// and waits for its time (no handover hold is in place: every session
     /// change checks that).
-    fn offer_retained(
+    pub(super) fn offer_retained(
         &mut self,
         conversation: &ConversationId,
         reasons: impl Fn(RefusalReason) -> bool,
@@ -460,7 +464,7 @@ impl Core {
             .harness
             .clone()
             .ok_or_else(|| CoreError::NoHarness(conversation.clone()))?;
-        let sid = self.open_session(conv, harness, seed);
+        let sid = self.open_session(conv, harness, seed, None);
         // What the previous session refused is offered to the new one now. A
         // quota is the harness's, and this is the same one: it waits on.
         self.offer_retained(conversation, |r| r != RefusalReason::Quota);
@@ -479,6 +483,7 @@ impl Core {
             session: sid.clone(),
             by,
             reason,
+            bound: None,
         });
         Ok(sid)
     }
@@ -561,12 +566,14 @@ impl Core {
     /// Opens a new session of this harness at the conversation's next
     /// revision, seeded (the continuity seed when none is given), archives
     /// the old one read-only and moves the goal to the new one, with its
-    /// next continuation.
-    fn open_session(
+    /// next continuation. `bound`: an archived session whose native one it
+    /// goes on with, instead of a new one.
+    pub(super) fn open_session(
         &mut self,
         mut conv: Conversation,
         harness: HarnessName,
         seed: Option<String>,
+        bound: Option<&Session>,
     ) -> SessionId {
         let previous = conv
             .session
@@ -574,6 +581,7 @@ impl Core {
             .and_then(|s| self.state.sessions.get(&s).cloned());
         if let Some(mut old) = previous.clone() {
             old.state = SessionState::Archived;
+            old.workspace = Some(conv.workspace.clone());
             self.put_session(old.clone());
             self.close_attempts(&old.id);
             self.effect(Effect::End {
@@ -585,12 +593,13 @@ impl Core {
         }
         conv.revision += 1;
         let sid = SessionId::new(format!("{}~{}", conv.id, conv.revision));
+        let replaced = previous.as_ref().map(|p| p.id.clone());
         let seed = seed.or_else(|| previous.map(|p| archived_seed(&p)));
         self.put_session(Session {
             id: sid.clone(),
             conversation: conv.id.clone(),
             harness: harness.clone(),
-            native_session: None,
+            native_session: bound.and_then(|b| b.native_session.clone()),
             revision: conv.revision,
             state: SessionState::Opening,
             seed,
@@ -598,8 +607,10 @@ impl Core {
             identity: None,
             external_writes: false,
             relocating_to: None,
-            compacted: None,
-            transcript: None,
+            compacted: bound.map(|_| self.now),
+            transcript: bound.and_then(|b| b.transcript.clone()),
+            workspace: None,
+            bound_after: bound.and(replaced),
         });
         conv.harness = Some(harness.clone());
         conv.session = Some(sid.clone());

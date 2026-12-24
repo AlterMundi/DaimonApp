@@ -80,11 +80,7 @@ struct Exchange<'a> {
 impl Core {
     /// The continuity block for the next prompt of a session whose harness
     /// compacted, or `None` when the record has nothing of a human here.
-    pub(crate) fn continuity_block(
-        &self,
-        conv: &ConversationId,
-        compacted: Timestamp,
-    ) -> Option<String> {
+    pub(crate) fn continuity_block(&self, conv: &ConversationId, head: &str) -> Option<String> {
         let mut humans: Vec<&Original> = self
             .state
             .originals
@@ -156,7 +152,7 @@ impl Core {
         let mut keep = exchanges.len().min(EXCHANGES);
         loop {
             let text = render(
-                compacted,
+                head,
                 &exchanges[exchanges.len() - keep..],
                 &open,
                 &decisions,
@@ -287,6 +283,7 @@ impl Core {
     pub(crate) fn on_compacted(&mut self, sid: &SessionId) {
         if let Some(mut s) = self.state.sessions.get(sid).cloned() {
             s.compacted = Some(self.now);
+            s.bound_after = None;
             self.put_session(s);
         }
     }
@@ -297,7 +294,11 @@ impl Core {
     pub(crate) fn continuity_due(&mut self, sid: &SessionId) -> Option<(Timestamp, String)> {
         let s = self.state.sessions.get(sid)?;
         let at = s.compacted?;
-        let block = self.continuity_block(&s.conversation, at);
+        let head = match &s.bound_after {
+            None => format!("{HEAD}\nCompacted at {}.\n", when(at)),
+            Some(replaced) => self.bound_head(replaced, at),
+        };
+        let block = self.continuity_block(&s.conversation, &head);
         if block.is_none() {
             self.continuity_given(sid, at);
         }
@@ -311,6 +312,7 @@ impl Core {
             && s.compacted == Some(at)
         {
             s.compacted = None;
+            s.bound_after = None;
             self.put_session(s);
         }
     }
@@ -347,13 +349,13 @@ impl Core {
 }
 
 fn render(
-    compacted: Timestamp,
+    head: &str,
     exchanges: &[Exchange<'_>],
     open: &[String],
     decisions: &[String],
     waiting: &[String],
 ) -> String {
-    let mut s = format!("{HEAD}\nCompacted at {}.\n", when(compacted));
+    let mut s = head.to_string();
     if !exchanges.is_empty() {
         s.push_str("\nLast exchanges with the human, oldest first:\n");
         for x in exchanges {
@@ -396,7 +398,7 @@ fn render(
 }
 
 /// `2026-12-20 02:56 UTC`.
-fn when(t: Timestamp) -> String {
+pub(super) fn when(t: Timestamp) -> String {
     let r = t.rfc3339();
     format!("{} {} UTC", &r[..10], &r[11..16])
 }
