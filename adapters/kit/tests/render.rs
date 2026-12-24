@@ -158,15 +158,15 @@ fn what_the_client_said_of_itself_is_told_and_no_more() {
         ),
         (
             json!({ "surface": "holodeck", "device": "headset" }),
-            "Holodeck on a headset",
+            "DaimonApp web with Holodeck on a headset",
         ),
         (
             json!({ "surface": "holodeck" }),
-            "Holodeck, device not known",
+            "DaimonApp web with Holodeck, device not known",
         ),
         (
             json!({ "surface": "voice", "device": "desktop" }),
-            "voice on a desktop",
+            "DaimonApp web with voice on a desktop",
         ),
         (Value::Null, "DaimonApp web, device not known"),
     ] {
@@ -182,7 +182,7 @@ fn what_the_client_said_of_itself_is_told_and_no_more() {
     named["client"] = json!({ "surface": "holodeck", "device": "tablet" });
     assert_eq!(
         input(&serde_json::from_value(named).unwrap()),
-        "Ana (your paired human, through Holodeck on a tablet, authenticated by the gateway): Hola"
+        "Ana (your paired human, through DaimonApp web with Holodeck on a tablet, authenticated by the gateway): Hola"
     );
 }
 

@@ -1351,6 +1351,10 @@ pub struct Consultation {
     /// give no authority: what comes of it is theirs too
     /// ([`Consultation::another`]).
     pub effective_author: Author,
+    /// Asked on the person's `original`, but where somebody else was heard
+    /// too or since: who. What comes of it is no ground of the person's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub also_for: Option<Author>,
     /// Where the return goes.
     pub return_to: ConversationId,
     /// Agreed visibility.
@@ -1685,7 +1689,8 @@ impl Consultation {
                         ..
                     }
             );
-        anothers.then_some(&self.effective_author)
+        let anothers = anothers.then_some(&self.effective_author);
+        self.also_for.as_ref().or(anothers)
     }
 
     /// Whose words it was asked on, for whoever is asked.

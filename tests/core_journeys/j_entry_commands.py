@@ -354,6 +354,10 @@ def pending():
             assert unconfirmed.startswith('2\n') and 'Your message «Lost p1' in unconfirmed, text
             assert 'Dropped p2' in unconfirmed and 'may not have arrived' in unconfirmed, text
             if not again:
+                # Seen in the chat is not yet acknowledged to the entry: killed
+                # between the two, this answer itself would not be confirmed.
+                wait('acknowledged', lambda: all(d['state']['state'] not in ('pending', 'sending')
+                                                 for d in x.observe()['deliveries']))
                 x.restart()
         assert len(x.observe()['turns']) == turns, 'a model read it'
         x.say(f'On commission {work["id"]}, which is still open [fixture:report=done:has it]')

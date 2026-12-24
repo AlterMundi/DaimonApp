@@ -1126,6 +1126,8 @@ pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
         " The loop brake holds it: /goal resume releases it, or it goes on after your next message."
     } else if r.running {
         " It goes on when the current turn ends."
+    } else if r.goes_on && r.away {
+        " It goes on by itself once the session is open again."
     } else if r.goes_on {
         " It goes on now."
     } else {
@@ -1142,6 +1144,9 @@ pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
                 }
                 Some(daimon_core::model::GoalStatus::Paused) => "paused",
                 _ if r.braked => "active, held by the loop brake",
+                _ if r.away && goal.is_some_and(|g| g.decided_at.is_none()) => {
+                    "active, from before goals went on by themselves here, and no session is open now: /goal resume makes sure that it goes on"
+                }
                 _ => "active",
             };
             let waiting = goal

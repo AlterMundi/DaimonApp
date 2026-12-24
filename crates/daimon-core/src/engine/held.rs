@@ -87,6 +87,11 @@ impl Core {
         if depth >= self.config.consult_chain_limit {
             return refused(ControllerRefusal::ConsultationChainTooLong);
         }
+        // It expires first: said now, and not when it does.
+        let late = |c: &HoldCondition| matches!(c, HoldCondition::Time { after_ms } if *after_ms >= until_ms);
+        if matches!(&when, Until::All(when) if when.iter().any(late)) {
+            return refused(ControllerRefusal::InvalidArguments);
+        }
         let (conditions, room) = match when {
             Until::All(when) => (self.hold_conditions(conv, when), None),
             Until::Room => (Some((WakeOn::Message.into(), Vec::new())), Some(0)),

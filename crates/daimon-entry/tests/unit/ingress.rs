@@ -1332,6 +1332,7 @@ fn the_goal_answers_say_what_happened() {
         braked: false,
         goes_on,
         dormant: false,
+        away: false,
     };
     let a = |r| goal_answer(&c, &r);
     let kept = a(GoalReport {
@@ -1347,6 +1348,25 @@ fn the_goal_answers_say_what_happened() {
     assert!(
         kept.contains("/goal resume starts it") && !kept.contains("/goal pause"),
         "{kept}"
+    );
+    // No worker runs: what it says of the goal is what will happen.
+    let away = |change| {
+        let on = change == GoalChange::Resumed;
+        a(GoalReport {
+            away: true,
+            ..report(change, goal(GoalStatus::Active, None), false, false, on)
+        })
+    };
+    let shown = away(GoalChange::Shown);
+    assert!(
+        shown.contains(
+            "no session is open now: /goal resume makes sure that it goes on (revision 7)"
+        ),
+        "{shown}"
+    );
+    assert_eq!(
+        away(GoalChange::Resumed),
+        "Goal resumed at revision 7. It goes on by itself once the session is open again."
     );
     let shown = a(report(
         GoalChange::Shown,

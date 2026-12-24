@@ -1066,7 +1066,7 @@ impl Core {
         let braked = g.braked.take().is_some() || brake;
         let waited = g.waiting.take();
         let paused = g.status == GoalStatus::Paused;
-        let dormant = self.never_ran(&g);
+        let dormant = self.may_not_run(&g);
         if !(paused || (g.status == GoalStatus::Active && (braked || waited.is_some() || dormant)))
         {
             return false;
@@ -1209,7 +1209,7 @@ impl Core {
                                 && (brake
                                     || g.braked.is_some()
                                     || g.waiting.is_some()
-                                    || core.never_ran(g)))
+                                    || core.may_not_run(g)))
                     });
                     match status {
                         Some(GoalStatus::Active | GoalStatus::Paused) if lifted => {
@@ -1242,6 +1242,7 @@ impl Core {
                 .is_some_and(|g| g.status == GoalStatus::Active)
                 && core.brake_holds(conversation);
             let dormant = goal.as_ref().is_some_and(|g| core.never_ran(g));
+            let away = (goal.as_ref()).is_some_and(|g| core.link(&g.session).descriptor.is_none());
             let goes_on = !braked
                 && !dormant
                 && goal
@@ -1257,6 +1258,7 @@ impl Core {
                 braked,
                 goes_on,
                 dormant,
+                away,
             })
         })
     }
@@ -1482,6 +1484,14 @@ impl Core {
                 .link(&g.session)
                 .descriptor
                 .is_some_and(|d| d.capabilities.native_goal.is_none())
+    }
+
+    /// Whether a person's resume has something to start: a goal that
+    /// [`Self::never_ran`], or, with no worker to tell, may not have.
+    fn may_not_run(&self, g: &Goal) -> bool {
+        let untold = self.link(&g.session).descriptor.is_none();
+        let undecided = g.status == GoalStatus::Active && g.decided_at.is_none();
+        self.never_ran(g) || (untold && undecided)
     }
 
     /// Marks the active goal of a conversation to be resumed by the core once
@@ -2408,12 +2418,12 @@ impl Core {
         visibility: crate::model::Visibility,
     ) -> ConsultationId {
         let cid = ConsultationId::new(self.next_id("c"));
-        let (goal, another) = self.asked_for(&conv.id, live, original.as_ref(), goal);
+        let (goal, another) = self.asked_for(&conv.id, live, goal);
         let effective_author = original
             .as_ref()
             .and_then(|o| self.state.originals.get(o))
             .map(Original::effective_author)
-            .or(another)
+            .or_else(|| another.clone())
             .or_else(|| goal.as_ref().map(|(_, author)| author.clone()))
             .unwrap_or(Author::Conversation {
                 id: conv.id.clone(),
@@ -2423,6 +2433,7 @@ impl Core {
             id: cid.clone(),
             from: conv.id.clone(),
             to,
+            also_for: another.filter(|_| original.is_some()),
             original: original.clone(),
             effective_author,
             return_to: conv.id.clone(),
@@ -3248,6 +3259,8 @@ pub struct GoalReport {
     /// Active, but kept from before goals went on by themselves on its
     /// harness: a `/goal resume` or a new goal starts it.
     pub dormant: bool,
+    /// Its session has no worker now: nothing goes on until one is back.
+    pub away: bool,
 }
 
 /// The name of a delivery's state in its events.

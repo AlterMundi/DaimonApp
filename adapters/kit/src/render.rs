@@ -52,11 +52,15 @@ fn framed(i: &TurnInput, place: Option<&str>) -> String {
         .replace('\n', "\n    ")
 }
 
-/// What a person wrote with: the client in its own word where it gave one, the
-/// door otherwise, and its class of device or that it is not known.
+/// What a person wrote with: the door, the client in its own word where that
+/// says more, and its class of device or that it is not known.
 fn written_with(i: &TurnInput, door: &str) -> String {
     let said = i.client.as_ref();
-    let name = client(said.map_or(door, |c| &c.surface));
+    let door = client(door);
+    let name = match said.map(|c| client(&c.surface)) {
+        Some(own) if own != door => format!("{door} with {own}"),
+        _ => door.to_owned(),
+    };
     match said.and_then(|c| c.device.as_ref()) {
         Some(device) => format!("{name} on a {device}"),
         None => format!("{name}, device not known"),

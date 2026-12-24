@@ -1917,7 +1917,7 @@ async fn a_typo_selector_with_a_kept_selection_changes_nothing() {
         .store
         .conversation_workspace_destinations(100, A)
         .unwrap();
-    let mut bee = destinations["items"]
+    let bee = destinations["items"]
         .as_array()
         .unwrap()
         .iter()

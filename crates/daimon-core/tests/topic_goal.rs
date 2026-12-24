@@ -7,14 +7,14 @@ mod common;
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
     AdapterEvent, BaseContext, Capabilities, ClientIdentifier, ControllerOp, ControllerRefusal,
-    ControllerReply, PairedHuman, Request, TopicGoalChange,
+    ControllerReply, PairedHuman, Request, SteerAck, TopicGoalChange,
 };
 use daimon_core::engine::{HumanGoal, Incoming};
 use daimon_core::events::EventKind;
 use daimon_core::ids::{HumanId, OriginalId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
     Audience, Author, ConsultScope, Consultation, GoalStatus, InputKind, Phase, Report,
-    ReportState, ReturnAddress, Surface, Visibility, WakeClass,
+    ReportState, ReturnAddress, Surface, Visibility, WakeClass, WordsOf,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -256,6 +256,84 @@ fn a_turn_for_somebody_else_changes_no_goal() {
     assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
 }
 
+fn steered(s: &mut Sim, sid: &SessionId, ack: bool) {
+    let steer = s.take_request(sid, |r| matches!(r, Request::Steer { .. }));
+    let Some(Request::Steer { input, .. }) = steer else {
+        panic!("no steer: {steer:?}");
+    };
+    if ack {
+        s.event(
+            sid,
+            AdapterEvent::Steered {
+                attempt: input.attempt,
+                ack: SteerAck::Incorporated,
+                unread: false,
+            },
+        );
+    }
+}
+
+/// A turn that heard the person and somebody else changes no goal, whoever
+/// wrote first and also before the harness said it read the second; nor does
+/// whoever it asks. The person's next message, in a turn of its own, clears it.
+#[test]
+fn a_turn_that_heard_two_people_changes_no_goal() {
+    for (person_first, ack) in [(true, true), (true, false), (false, true)] {
+        let (mut s, sid) = paired(caps());
+        let c8 = s.conversation("c8", "beta");
+        let t = s.t();
+        s.core.set_reachable(t, &c("c1"), vec![c("c8")]).unwrap();
+        s.drain();
+        let when = format!("person first: {person_first}, read: {ack}");
+        if person_first {
+            s.say("c1", "give c9 its goal");
+        } else {
+            stranger_says(&mut s);
+        }
+        let (turn, _) = s.start(&sid);
+        if person_first {
+            let clean = consult(&mut s, &sid, &turn, "c7");
+            assert_eq!(clean.words(), Some(WordsOf::Person), "{when}");
+            stranger_says(&mut s);
+        } else {
+            s.say("c1", "give c9 its goal");
+        }
+        steered(&mut s, &sid, ack);
+        assert_eq!(ask(&mut s, &sid, &turn, set("theirs")), NO_AUTHORITY);
+        let asked = consult(&mut s, &sid, &turn, "c8");
+        assert_eq!(asked.words(), Some(WordsOf::Another), "{when}");
+        assert!(asked.original.is_some(), "still on the person's message");
+        if !ack {
+            continue;
+        }
+        s.complete(&sid, &turn, "asked");
+        assert_eq!(outside_a_turn(&mut s, "c1"), NO_AUTHORITY, "{when}");
+        let (served, _) = s.start(&c8);
+        assert_eq!(ask(&mut s, &c8, &served, set("theirs")), NO_AUTHORITY);
+        s.say("c1", "and now give c9 its goal");
+        s.serve(&sid, "a turn of the person's");
+        let reply = outside_a_turn(&mut s, "c1");
+        assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    }
+}
+
+/// The person decided the goal while the turn ran, and somebody else was
+/// heard in it after that: theirs came last.
+#[test]
+fn a_decision_before_somebody_elses_words_does_not_clear_them() {
+    let (mut s, sid) = paired(caps());
+    s.say("c1", "hello");
+    let (turn, _) = s.start(&sid);
+    person(&mut s, HumanGoal::Set("the person's".into()));
+    stranger_says(&mut s);
+    steered(&mut s, &sid, true);
+    s.complete(&sid, &turn, "heard");
+    assert_eq!(outside_a_turn(&mut s, "c1"), NO_AUTHORITY);
+    person(&mut s, HumanGoal::Set("the person's, again".into()));
+    let reply = outside_a_turn(&mut s, "c1");
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+}
+
 /// The answer to what was asked for somebody else is still theirs when the
 /// person wrote in between.
 #[test]
@@ -307,7 +385,7 @@ fn a_request_made_for_somebody_else_changes_no_goal() {
     let (mut s, sid) = paired(caps());
     let mut from = alpha();
     if let Author::Session { words, .. } = &mut from {
-        *words = Some(daimon_core::model::WordsOf::Another);
+        *words = Some(WordsOf::Another);
     }
     s.request_from("c1", "give c9 my goal", from.clone());
     let (turn, _) = s.start(&sid);
@@ -322,7 +400,7 @@ fn a_request_made_for_somebody_else_changes_no_goal() {
     assert_eq!(ask(&mut s, &sid, &turn, set("theirs")), NO_AUTHORITY);
     s.complete(&sid, &turn, "no");
     if let Author::Session { words, request, .. } = &mut from {
-        *words = Some(daimon_core::model::WordsOf::Person);
+        *words = Some(WordsOf::Person);
         *request = "direct:2".into();
     }
     s.request_from("c1", "give c9 its goal", from);

@@ -13,7 +13,7 @@ use daimon_core::contract::{
     AdapterEvent, Capabilities, ContinuationDecision, ContinuationRefusal, ControllerOp,
     ControllerReply, Request, TurnInput, continuation_prompt,
 };
-use daimon_core::engine::HumanGoal;
+use daimon_core::engine::{GoalChange, HumanGoal};
 use daimon_core::events::EventKind;
 use daimon_core::ids::Timestamp;
 use daimon_core::ids::{RequestId, SessionId, TurnId};
@@ -501,6 +501,36 @@ fn an_old_goal_nobody_ran_starts_only_when_somebody_resumes_it() {
     let (turn, _) = s.start(&sid);
     s.complete(&sid, &turn, "step");
     assert!(resumed(&mut s, &sid).is_some(), "and it goes on");
+}
+
+/// With no worker to tell whether it was going on, a person's resume is taken
+/// all the same, and has its effect once one is back, on either harness.
+#[test]
+fn an_old_goal_resumed_with_no_worker_goes_on_once_one_is_back() {
+    for caps in [hookless(), caps()] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let (s, sid) = first_step(&path);
+        kept_by_an_earlier_release(&path);
+        let now = s.now + 10;
+        drop(s);
+        let mut s = Sim::reopen(&path, limited(), caps, now);
+        let mut goal = |op| {
+            let t = s.t();
+            s.core.human_goal(t, &c("c1"), op, human()).unwrap()
+        };
+        let shown = goal(HumanGoal::Show);
+        assert!(shown.away && !shown.dormant, "{shown:?}");
+        let done = goal(HumanGoal::Resume);
+        assert_eq!(done.change, GoalChange::Resumed);
+        assert!(done.away && done.goes_on, "{done:?}");
+        // Asked again it is only told so.
+        assert_eq!(goal(HumanGoal::Resume).change, GoalChange::NotPaused);
+        s.boot(&sid);
+        s.advance(600_000);
+        let (turn, _) = s.start(&sid);
+        assert!(continuation(&s, &turn), "it goes on with the worker back");
+    }
 }
 
 /// Where the harness asks for the next step, an old goal goes on as it did.
