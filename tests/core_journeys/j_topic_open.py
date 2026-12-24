@@ -24,7 +24,8 @@ O3. a limit does not let one open: the person reads why in the Topic, once,
 O4. it does not open twice: one sentence, one alert, nothing lost, no unit
     left and no third try; `retry`, by hand, opens it on the release of then.
 O5. one that nobody uses is stopped and does not count; the next message opens
-    it again, with its conversation, and its old backups share their files.
+    it again, with its conversation, and its old backups share their files. One
+    that keeps a message unsent is left running, never stopped and started.
 O6. with the switch off a Topic the person opens is the old engine's, as
     always, and the tick does nothing; a request to one a daimon created is
     declined at once, from the new core and from the old engine. What a Topic
@@ -65,7 +66,9 @@ from j_rewrite_entry import ADAPTER, ENTRY, FLAG, Rig, cli, report, wait
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'dashboard'))
+sys.path.insert(0, str(REPO / 'scripts/topic'))
 from alerts_contract import validate  # noqa: E402
+from owed import owed  # noqa: E402
 
 SYSTEMCTL = r'''#!/usr/bin/env python3
 """systemctl --user, for the units of this test: it runs their ExecStart."""
@@ -138,6 +141,8 @@ import topic_acceptance as gate
 gate.old_servers = lambda *_: set()
 key, given = sys.argv[1], sys.argv[2:]
 at = lambda name: given[given.index(name) + 1]
+if at('--for') == 'common':
+    sys.exit('written by hand in this journey')
 with open(pathlib.Path(__file__).parent / 'asked', 'a') as out:
     out.write(key + '\\n')
 wanted, entry = gate.flag(at('--flag'))[1], json.loads(pathlib.Path(at('--entry')).read_text())
@@ -145,7 +150,7 @@ passed = {{**wanted, 'commit': '0' * 40}}
 report = gate.make(key, entry, at('--store'), at('--gateway'), passed, passed)
 report.update(commit=wanted['commit'], accepted_commit=wanted['commit'], settings=dict.fromkeys(report['settings'], True))
 pathlib.Path(at('--out')).write_text(json.dumps(report))
-code, said = gate.flag(at('--flag'), key, at('--out'), birth=entry['flag_store'] if '--birth' in given else None)
+code, said = gate.judge(at('--flag'), key, at('--out'), entry['flag_store'], at('--for'))
 print(json.dumps(said))
 sys.exit(code)
 '''
@@ -347,7 +352,10 @@ def host(on=True, accepted=True):
         if on:
             h.configure()
         if on and accepted:
-            write(x, "INSERT INTO meta VALUES('common_topic_accepted_until', ?)", str(int(time.time() * 1000) + 3600_000))
+            # As the opener's `common` leaves it when the catalog shows all that such a Topic uses.
+            write(x, "INSERT INTO meta VALUES('common_topic', ?)", json.dumps({'class': 'class:always'}))
+            write(x, "INSERT INTO meta VALUES('class:always', ?)", json.dumps({
+                'commit': cli('acceptance')['commit'], 'report_sha256': '', 'words': {}, 'class': 'class:always', 'until': int(time.time() * 1000) + 3600_000}))
         h.start_timer()
         if on:  # before its first tick a Topic is still the old engine's
             wait('it works', lambda: worked(x), 30)
@@ -541,9 +549,18 @@ def o5():
         joined = [(at / b / 'workspace/big').stat().st_nlink for b in backups[:3]]
         with contextlib.closing(rw.sqlite3.connect(h.state / 'daimon-t60/core/core.sqlite')) as db:
             [originals] = db.execute("SELECT count(*) FROM docs WHERE kind = 'original'").fetchone()
-        counts = {'opened': len(h.record('t60')['opened']), 'originals': originals, 'said_besides': len(posts(x, 60)) - 2, 'alerts': h.told(),
+        besides = len(posts(x, 60)) - 2
+        # What it keeps unsent after a Stop never makes it stop and start, time after time.
+        x.j.admit('/stop', topic=60)
+        time.sleep(2)
+        x.j.admit('Kept for later', topic=60)
+        wait('it is kept', lambda: owed(h.state / 'daimon-t60/core/core.sqlite')['not_taken'], 30)
+        pid = (h.home / 'units/daimon-t60').read_text()
+        closed = h.do('close', 't60')
+        counts = {'kept_and_left_alone': [closed.returncode, (h.home / 'units/daimon-t60').read_text() == pid and h.running('t60')],
+                  'opened': len(h.record('t60')['opened']), 'originals': originals, 'said_besides': besides, 'alerts': h.told(),
                   'backups': len(backups), 'joined': joined}
-        assert counts == {'opened': 2, 'originals': 2, 'said_besides': 0, 'alerts': [], 'backups': 4, 'joined': [2, 2, 1]}, counts
+        assert counts == {'kept_and_left_alone': [3, True], 'opened': 2, 'originals': 2, 'said_besides': 0, 'alerts': [], 'backups': 4, 'joined': [2, 2, 1]}, counts
         report('O5 one nobody uses is stopped, and opens again with the next message', counts)
 
 
@@ -558,7 +575,7 @@ def o6():
         ok, refused = x.j.tool(7, 'session_request', {'parent_instruction': x.j.instructions(7)[0][0], 'request_id': 'first-work',
                                                       'selector': 'Workshop', 'text': 'Work for the new room.'})
         with urllib.request.urlopen(f'{x.status}/v1/health', timeout=10) as answer:
-            health = sorted(json.load(answer))
+            told_lacks = 'open_at_birth' in json.load(answer)
         given = {text for line in (h.home / 'adapter.told').read_text().splitlines() for text in identities(json.loads(line))}
         same = given == {'I am the daimon of this test.\n\n' + (REPO / 'adapters/roles/topic.md').read_text().rstrip()}
         x.say('Go on [fixture:consult=Workshop]')
@@ -570,8 +587,8 @@ def o6():
             [names] = db.execute('SELECT count(*) FROM conversations WHERE id = ?', (f'{x.chat}:{thread}',)).fetchone()
         counts = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'opened': h.record('t60'), 'tick': sorted({s.split(':')[0] for s in h.said}),
                   'old_asks': {k: refused.get(k) for k in ('kind', 'admitted', 'candidates', 'reason')}, 'new_asks': len(notice) == 1, 'ledger': ledger(x, thread),
-                  'named': names, 'said_in_it': posts(x, thread), 'told_as_always': same, 'health': health}
-        assert counts == {'told_as_always': True, 'health': ['compactions', 'ok', 'processes', 'rollback', 'standing_identity'], 'owner': 'old', 'opened': None, 'tick': ['off'], 'new_asks': True, 'ledger': 0, 'named': 0,
+                  'named': names, 'said_in_it': posts(x, thread), 'told_as_always': same, 'health_lists_lacks': told_lacks}
+        assert counts == {'told_as_always': True, 'health_lists_lacks': False, 'owner': 'old', 'opened': None, 'tick': ['off'], 'new_asks': True, 'ledger': 0, 'named': 0,
                           'said_in_it': [], 'old_asks': {'kind': 'clarification_required', 'admitted': False, 'candidates': [], 'reason': None}}, counts
         report('O6 with the switch off nothing changes', counts)
 
@@ -702,7 +719,7 @@ def o11():
         own = pathlib.Path(h.state / 'daimon-t60/acceptance.json')
         report_of = json.loads(own.read_text())
         moved = h.home / 'moved.json'
-        moved.write_text(json.dumps({**report_of, 'conversation': f'{x.chat}:61', 'old_history': 0}))
+        moved.write_text(json.dumps({**report_of, 'conversation': f'{x.chat}:61'}))
         refused = subprocess.run([FLAG, str(x.store), 'birth', f'{x.chat}:61', str(moved)], capture_output=True, text=True, timeout=20)
         counts = {'opened_by_person': opened_by_person, 'dormant': h.record('t60')['state'], 'ran': h.running('t60'), 'verdict': verdict['passed'],
                   'why': 'the old engine served it' in verdict['said'], 'moved_opened': h.record('t61'), 'moved_gate': refused.returncode,

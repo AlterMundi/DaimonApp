@@ -12,6 +12,12 @@
 //! daimon-engine-flag acceptance
 //! daimon-engine-flag acceptance KEY REPORT
 //! daimon-engine-flag STORE birth KEY REPORT
+//! daimon-engine-flag STORE class KEY REPORT
+//! daimon-engine-flag STORE common KEY REPORT
+//! daimon-engine-flag STORE classes
+//! daimon-engine-flag STORE class-stop CLASS WHY
+//! daimon-engine-flag STORE class-go CLASS
+//! daimon-engine-flag STORE accepted ID REPORT
 //! daimon-engine-flag STORE assign KEY old
 //! daimon-engine-flag STORE assign KEY new REPORT
 //! daimon-engine-flag STORE handover KEY
@@ -42,7 +48,14 @@
 //! `acceptance` alone prints what a report is made for; with KEY and REPORT it
 //! judges one and moves nothing. `birth` judges the report of a topic that was
 //! born on the new core, before its entry starts: a row not shown is open at its
-//! birth, and it refuses for one that moved or that the old engine served.
+//! birth, and it refuses for one that moved, which this store says, or that the
+//! old engine served, which it reads in the store that the old engine named here.
+//!
+//! `class` says which class the topic of a report is of and judges it for all
+//! of that class in this release; `common` does it for a topic with no history,
+//! the class of one that a person opens. `accepted` gives a handover that began
+//! without a report its acceptance: that of the topic's class, or, with a report
+//! of its own (`--own`), the topic's alone.
 
 #![forbid(unsafe_code)]
 
@@ -115,11 +128,37 @@ fn flip(store: &mut FlagStore, id: &str, t: u64) -> Result<Value, String> {
     }
 }
 
+/// The acceptance of the class of the topic that a report is of. `common`: of
+/// one with no history.
+fn classed(
+    store: &FlagStore,
+    key: &ConversationKey,
+    path: &str,
+    common: bool,
+) -> Result<Accepted, String> {
+    let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let topic = acceptance::class(key.as_str(), &report, now())?;
+    if common && store.old_history(key)? > 0 {
+        return Err(format!(
+            "{key} is no common topic: the old engine served it"
+        ));
+    }
+    store
+        .class_accepted(topic, now())
+        .map_err(|e| e.to_string())
+}
+
 /// `birth`: the judgement of a topic that was born on the new core.
 fn birth(store: &FlagStore, key: &ConversationKey, path: &str) -> Result<Value, String> {
     if !store.born(key).map_err(|e| e.to_string())? {
         return Err(format!(
             "{key} was not born on the new core: it moves, with the report of a move"
+        ));
+    }
+    let served = store.old_history(key)?;
+    if served > 0 {
+        return Err(format!(
+            "{key} was not born on the new core: the old engine served it ({served}). It moves, with the report of a move"
         ));
     }
     let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
@@ -144,6 +183,33 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             value(store.bot_rate_limited(arg(args, 1)?, until))
         }
         "birth" => birth(store, &key()?, arg(args, 2)?),
+        "class" => value(Ok(classed(store, &key()?, arg(args, 2)?, false)?)),
+        "common" => {
+            let accepted = classed(store, &key()?, arg(args, 2)?, true);
+            // Refused, the one of an earlier release does not stand for it.
+            let class = accepted.as_ref().ok().and_then(|a| a.class.as_deref());
+            store.common_topic(class).map_err(|e| e.to_string())?;
+            value(Ok(accepted?))
+        }
+        "classes" => value(store.classes()),
+        "class-stop" => value(store.class_stop(arg(args, 1)?, Some(arg(args, 2)?))),
+        "class-go" => value(store.class_stop(arg(args, 1)?, None)),
+        "accepted" => {
+            let id = arg(args, 1)?;
+            let path = arg(args, 2)?;
+            let key = store
+                .handover_named(id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("no handover {id} in progress"))?
+                .conversation;
+            let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let accepted = if acceptance::own(&report) {
+                acceptance::accepted(key.as_str(), &report, now())?
+            } else {
+                classed(store, &key, path, false)?
+            };
+            value(store.accept(id, &accepted, now()).map(|()| accepted))
+        }
         // A conversation created for an engine owns it from its creation
         // (refused once anything of it is recorded: that moves only by R2).
         "assign" => {

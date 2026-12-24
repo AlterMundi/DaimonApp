@@ -251,10 +251,7 @@ fn the_catalog_of_this_build_has_its_rows() {
 }
 
 fn at_birth(catalog: &str, change: impl FnOnce(&mut Value)) -> Result<Born, String> {
-    let text = report(catalog, |r| {
-        r["old_history"] = json!(0);
-        change(r);
-    });
+    let text = report(catalog, change);
     birth(catalog, "c1", "1:2", &text, NOW)
 }
 
@@ -292,9 +289,6 @@ fn at_a_birth_a_row_not_shown_is_open_and_the_rest_still_refuses() {
         "no alerts",
     );
     refused(set("words", json!({"files": "telegram:5"}))(), "no word");
-    // One that the old engine served was not born here.
-    refused(set("old_history", json!(3))(), "not born on the new core");
-    refused(set("old_history", Value::Null)(), "does not say");
 }
 
 /// What a topic lacks is read from the catalog of the release that serves it:

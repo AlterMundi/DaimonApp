@@ -2627,11 +2627,13 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
             driver.opener_worked(now()).unwrap();
         }
         let until = if class { now() + 60_000 } else { now() - 1 };
+        let accepted = json!({"commit": "c", "report_sha256": "r", "words": {},
+            "until": until, "class": "class:goal"});
         rusqlite::Connection::open(dir.path().join("flag.sqlite"))
             .unwrap()
             .execute(
-                "INSERT INTO meta VALUES('common_topic_accepted_until', ?1)",
-                [until.to_string()],
+                "INSERT INTO meta VALUES('common_topic', '{\"class\":\"class:goal\"}'), ('class:goal', ?1)",
+                [accepted.to_string()],
             )
             .unwrap();
         let shared = Arc::get_mut(&mut app.shared).unwrap();
@@ -2728,4 +2730,46 @@ async fn a_topic_the_new_engine_created_is_known_by_its_name() {
             [k]
         );
     }
+}
+
+/// #1778: the gate of a birth reads here what this engine served of a topic:
+/// its messages as this engine keeps them, with every key of a topic's life
+/// null in an ordinary one. Its opening, and a message handed to its owner, are
+/// none.
+#[test]
+fn what_this_engine_served_of_a_topic_is_its_history() {
+    let (app, db, _dir, driver) = flagged_app();
+    driver.name_old_store(db.path()).unwrap();
+    let k = SessionKey::new(100, Some(88));
+    let keep = |id: i64, more: Value| {
+        let mut message = json!({"message_id":id,"message_thread_id":88,
+            "chat":{"id":100,"type":"private"},"from":{"id":100,"is_bot":false,"first_name":"Human"}});
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let update = serde_json::from_value(json!({"update_id":id,"message":message})).unwrap();
+        assert!(app.shared.store.admit_update(&update).unwrap());
+    };
+    let history = || driver.old_history(&key(k)).unwrap();
+    keep(
+        1,
+        json!({"forum_topic_created":{"name":"Garden","icon_color":1}}),
+    );
+    app.shared.store.begin_update(1).unwrap();
+    keep(2, json!({"text":"for its owner"}));
+    app.shared.store.mark_update_journaled(2).unwrap();
+    assert_eq!(history(), 0);
+    keep(3, json!({"text":"served here"}));
+    app.shared.store.begin_update(3).unwrap();
+    let kept: String = rusqlite::Connection::open(db.path())
+        .unwrap()
+        .query_row(
+            "SELECT payload_json FROM incoming_updates WHERE update_id = 3",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(kept.contains("\"forum_topic_edited\":null"), "{kept}");
+    assert_eq!(history(), 1);
 }
