@@ -23,7 +23,7 @@ X4. a request goes to a member of the tribe as it is now: with the exact words
     request and is given to the general once. To one who left, or with words
     the person did not write or only forwarded, nothing is sent.
 X5. `/we`: a body of the being is a conversation of the new core (a second
-    production entry, on Codex, with that body's messaging grant). What the
+    production entry, on a real adapter, with that body's messaging grant). What the
     person writes to it in the app is signed by the sending body, run once by
     that conversation as the person's, also with the Gateway restarted while it
     works, and its answer comes back signed to where the person wrote. A
@@ -42,7 +42,7 @@ X6. signed publications: the Matrix body goes on calling the Gateway's socket,
     committed while the entry does not answer.
 
 usage: j_matrix.py <daimon-test-entry> <daimon-reference-adapter>
-(daimon-codex-adapter is taken from beside them)
+(the adapter of the body's topic is taken from beside them)
 """
 import concurrent.futures
 import contextlib
@@ -61,8 +61,8 @@ import j_publication as publication
 from j_integradora_bridge import mcp, wait
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_routes'))
-from topic_rows import Topic, listed, matrix_body  # noqa: E402
-from routes import entry_adapter  # noqa: E402
+import we_body  # noqa: E402
+from we_body import ASKED  # noqa: E402
 
 HOST = '''import hashlib, json, pathlib, sys, uuid
 root = pathlib.Path(sys.argv[1])
@@ -183,7 +183,7 @@ class Rig(bridge.Rig):
         self.own = {'matrix_publication': self.publishes, 'publication_socket': str(self.root / 'owner' / 'publication.sock')}
 
     def we_setup(self, _options):
-        """The body Codex's topic is, and this Gateway's own, which sends to it."""
+        """The body that topic is, and this Gateway's own, which sends to it."""
         script = self.tribe / 'we.py'
         script.write_text(WE)
         self.put('lost.json', [])
@@ -194,18 +194,16 @@ class Rig(bridge.Rig):
             return ('{ command = ' + json.dumps([sys.executable, '-B', str(script), str(self.tribe), name, *fixed])
                     + f', source = {{ kind = "body", being_ref = "{OWN["being_ref"]}", embodiment_id = "{name}" }}, timeout_seconds = 15 }}')
         with open(self.j.config, 'a') as f:
-            f.write('\n[interaction.claude_foreground]\nworker_command = ["/bin/false"]\ninteraction_direct = true\n'
-                    f'new_core_conversation = "{BODY}"\ntransport = {body("codex-body")}\n'
-                    f'interaction_origin = {body(OWN["embodiment_id"], "--we-origin", "codex-body")}\n')
+            f.write(we_body.gateway(BODY, body(ASKED), body(OWN['embodiment_id'], '--we-origin', ASKED)))
 
     def signed(self, by=None):
         said = [json.loads(line) for line in (self.tribe / 'thread.jsonl').read_text().splitlines()]
         return [e for e in said if by is None or e['author'] == by]
 
     def app(self, text, ok=True):
-        """The person writes to the Claude body in the app."""
+        """The person writes to that body in the app."""
         binding = self.j.read('presentation', 'list', '0', '0')['result']['binding']
-        body = {'id': str(uuid.uuid4()), 'binding': binding, 'text': text, 'target': 'claude'}
+        body = {'id': str(uuid.uuid4()), 'binding': binding, 'text': text, 'target': we_body.WORKER}
         p = subprocess.run([self.j.binary, '--control', str(self.j.config), 'input', 'submit', json.dumps(body)],
                            capture_output=True, text=True, timeout=30)
         assert (p.returncode == 0) == ok, (p.stdout, p.stderr)
@@ -367,13 +365,11 @@ def requested(x):
 
 @contextlib.contextmanager
 def conversation_of(x):
-    """The conversation of the new core that is `codex-body`, beside the
-    general: the production entry on Codex, with that body's grant."""
+    """The conversation of the new core that is the body `ASKED`, beside
+    the general."""
     bridge.cli(x.store, 'assign', BODY, 'new')
-    with matrix_body() as (chosen, _, grant, _), \
-            Topic(thread=8, adapter=lambda root: {**entry_adapter(bridge.BIN, 'codex'), 'mcp_servers': listed(root, chosen)},
-                  flag_store=str(x.store), conversation={'id': BODY, 'name': 'Claude body', 'harness': 'codex'}) as t:
-        yield t, grant
+    with we_body.conversation(bridge.BIN, BODY, x.store) as both:
+        yield both
 
 
 def body_state(t):
@@ -387,7 +383,7 @@ def body_state(t):
 
 def pick(x, text):
     """Another body's message, which the operator picks: it, and its run."""
-    event = {'request': str(uuid.uuid4()), 'author': 'embodiment:third', 'to': 'codex-body', 'thread_id': str(uuid.uuid4()),
+    event = {'request': str(uuid.uuid4()), 'author': 'embodiment:third', 'to': ASKED, 'thread_id': str(uuid.uuid4()),
              'text': text, 'message_id': str(uuid.uuid4()), 'receipt_event_id': str(uuid.uuid4())}
     with open(x.tribe / 'thread.jsonl', 'a') as f:
         f.write(json.dumps(event) + '\n')
@@ -396,7 +392,7 @@ def pick(x, text):
 
 
 def we(x, act, what):
-    p = subprocess.run([x.j.binary, '--control', str(x.j.config), 'matrix', 'claude', act, what], capture_output=True, text=True, timeout=90)
+    p = subprocess.run([x.j.binary, '--control', str(x.j.config), 'matrix', we_body.WORKER, act, what], capture_output=True, text=True, timeout=90)
     assert p.returncode == 0, p.stderr
     return json.loads(p.stdout)['result']
 
@@ -434,9 +430,9 @@ def another_body(x, t, grant):
     x.restart_gateway()
     wait('the signed answer is where the person wrote', lambda: x.input(first)[0] == 'matrix_replied', 60)
     reply = x.input(first)[1]['private_matrix_reply']
-    [sent], [back] = x.signed(OWN['embodiment_id']), x.signed('codex-body')
-    assert (sent['to'], sent['text']) == ('codex-body', 'Which rope holds? [fixture:slow=6000,reply=The hemp one]'), sent
-    assert (reply['author'], reply['event_id'], back['to']) == ('codex-body', back['message_id'], OWN['embodiment_id']), reply
+    [sent], [back] = x.signed(OWN['embodiment_id']), x.signed(ASKED)
+    assert (sent['to'], sent['text']) == (ASKED, 'Which rope holds? [fixture:slow=6000,reply=The hemp one]'), sent
+    assert (reply['author'], reply['event_id'], back['to']) == (ASKED, back['message_id'], OWN['embodiment_id']), reply
     assert 'The hemp one' in reply['text'], reply
     author = original['author']
     assert author['id'] == 'matrix:' + OWN['embodiment_id'] and author['parent']['human'] == '100', author
@@ -450,13 +446,13 @@ def another_body(x, t, grant):
     [original] = asked('Is the tide high?')
     assert original['author']['id'] == 'matrix:embodiment:third' and original['author']['parent'] is None, original['author']
     assert original['author']['words'] == 'another' and 'did not write it' in original['text'], original
-    [answer] = [e for e in x.signed('codex-body') if e['to'] == 'embodiment:third']
+    [answer] = [e for e in x.signed(ASKED) if e['to'] == 'embodiment:third']
     assert answer['thread_id'] == event['thread_id'] and 'It turned at nine' in answer['text'], answer
 
     # What says it is blocked is its answer, and goes back signed.
     event, run_it = pick(x, 'Is the mast up? [fixture:report=blocked:The crane is missing,reply=Not yet]')
     blocked = run_it()
-    [answer] = [e for e in x.signed('codex-body') if e['thread_id'] == event['thread_id']]
+    [answer] = [e for e in x.signed(ASKED) if e['thread_id'] == event['thread_id']]
     assert blocked['phase'] == 'delivered' and 'Not yet' in answer['text'] and 'The crane is missing' in answer['text'], (blocked, answer)
 
     # One it goes on with is told, and the answer comes later.
@@ -487,7 +483,7 @@ def another_body(x, t, grant):
     resume(x, t)
     x.restart_gateway()
     time.sleep(3)
-    assert len(x.shown('will not answer this')) == 1 and not [e for e in x.signed() if 'The cut' in e['text'] and e['author'] == 'codex-body']
+    assert len(x.shown('will not answer this')) == 1 and not [e for e in x.signed() if 'The cut' in e['text'] and e['author'] == ASKED]
 
     # The entry dies between the answer and the ledger: it is signed when
     # it is up, and nobody is told that another conversation answered.
@@ -505,7 +501,7 @@ def another_body(x, t, grant):
     late_signed = x.input(late)[0] == 'matrix_replied'
 
     # The body is not verified: nothing is signed as it, and nothing is lost.
-    signed = len(x.signed('codex-body'))
+    signed = len(x.signed(ASKED))
     grant('another-body')
     wait('its adapter sees it', lambda: (body_state(t) or ' ')[0] == 'unverified', 60)
     x.app('Which knot? [fixture:reply=A bowline]')
@@ -517,16 +513,16 @@ def another_body(x, t, grant):
     assert 'The small one' in kept['result']['text'], kept
     [notice] = [e for e in x.signed(OWN['embodiment_id']) if e['thread_id'] == event['thread_id']]
     assert notice['to'] == 'embodiment:third' and 'cannot sign today' in notice['text'] and 'The small one' in notice['text'], notice
-    assert len(x.signed('codex-body')) == signed, x.signed('codex-body')
+    assert len(x.signed(ASKED)) == signed, x.signed(ASKED)
     # Verified again, with nothing restarted.
-    grant('codex-body')
+    grant(ASKED)
     wait('its adapter sees it', lambda: body_state(t) == ('verified', False), 60)
     again = x.app('Which anchor? [fixture:reply=The heavy one]')
     wait('it is signed again', lambda: x.input(again)[0] == 'matrix_replied', 60)
-    assert len(x.signed('codex-body')) == signed + 1
+    assert len(x.signed(ASKED)) == signed + 1
 
     # The Matrix host itself does not know the body: nothing is sent.
-    x.put('lost.json', ['codex-body'])
+    x.put('lost.json', [ASKED])
     before = len(x.signed())
     unsent = x.app('Which flag? [fixture:reply=None]')
     wait('the person is told', lambda: x.shown('Nothing was sent'), 60)
@@ -557,15 +553,15 @@ def told_late(x, t, _grant):
     # Blocked, which is told, and later solved while its host refuses to sign.
     event, run = pick(x, 'Is the mast up now? [fixture:report=blocked:The crane is missing,reply=Not yet]')
     assert run()['phase'] == 'delivered'
-    [first] = in_thread(event, 'codex-body')
+    [first] = in_thread(event, ASKED)
     assert 'The crane is missing' in first, first
-    x.put('refuses.json', ['codex-body'])
+    x.put('refuses.json', [ASKED])
     ends(event, 'The mast stands')
     time.sleep(4)
-    assert in_thread(event, 'codex-body') == [first]
+    assert in_thread(event, ASKED) == [first]
     x.restart_gateway()
     x.put('refuses.json', [])
-    [_, solved] = wait('the later answer', lambda: (lambda all: len(all) > 1 and all)(in_thread(event, 'codex-body')), 60)
+    [_, solved] = wait('the later answer', lambda: (lambda all: len(all) > 1 and all)(in_thread(event, ASKED)), 60)
     assert 'later answer' in solved and 'The mast stands' in solved and not in_thread(event, own), solved
     # The person of the app reads it where they read the first.
     asked = x.app('Is the hull painted? [fixture:report=blocked:No paint,reply=Not yet]')
@@ -601,11 +597,11 @@ def told_late(x, t, _grant):
     assert now['asker_told'] is True and 'owed' not in now, now
     # That one was open still: its answer is no later one.
     ends(going, 'The deck is dry')
-    [last] = wait('its answer', lambda: in_thread(going, 'codex-body'), 60)
+    [last] = wait('its answer', lambda: in_thread(going, ASKED), 60)
     assert 'The deck is dry' in last and 'later answer' not in last, last
     x.restart_gateway()
     time.sleep(4)
-    counts = [len(in_thread(e, by)) for e in (event, cut, going) for by in ('codex-body', own)]
+    counts = [len(in_thread(e, by)) for e in (event, cut, going) for by in (ASKED, own)]
     assert counts == [2, 0, 0, 1, 1, 1] and len(x.shown('The paint dried')) == 1, counts
     report('X7 what comes after the first word, or while a host refuses or is away, reaches whoever asked over /we once',
            later=2, waited_for_a_host=3)

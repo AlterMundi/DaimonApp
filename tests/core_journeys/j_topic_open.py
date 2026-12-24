@@ -809,10 +809,10 @@ def o13():
         consoles = Consoles(x.root / 'consoles')
         state = consoles.state(str(alpha))
         state.mkdir(parents=True)
-        transcript = x.root / 'claude-alpha.jsonl'
-        transcript.write_text(json.dumps({'type': 'user', 'sessionId': 'claude-alpha'}) + '\n')
-        (x.root / 'claude-alpha' / 'subagents').mkdir(parents=True)
-        (state / 'native-session').write_text('claude-alpha')
+        transcript = x.root / 'native-alpha.jsonl'
+        transcript.write_text(json.dumps({'type': 'user', 'sessionId': 'native-alpha'}) + '\n')
+        (x.root / 'native-alpha' / 'subagents').mkdir(parents=True)
+        (state / 'native-session').write_text('native-alpha')
         (state / 'transcript-path').write_text(str(transcript))
         consoles.live.append(str(alpha))
 
