@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::held::Ask;
 use super::{ConformanceRecord, Core, Effect, Resume, binding_key, conformance_key};
 use crate::contract::{
     ContinuationDecision, ContinuationRefusal, ControllerOp, ControllerRefusal, ControllerReply,
@@ -2126,6 +2127,22 @@ impl Core {
             ControllerOp::TopicGoal { to, change } => {
                 self.ask_topic_goal(&conv, live.as_ref(), named, to, change)
             }
+            ControllerOp::HeldConsult {
+                to,
+                question,
+                scope,
+                visibility,
+                when,
+                until_ms,
+            } => {
+                let ask = Ask {
+                    to,
+                    question,
+                    scope,
+                    visibility,
+                };
+                self.hold_consult(&conv, live.as_ref(), named, ask, when, until_ms)
+            }
         }
     }
 
@@ -2234,6 +2251,49 @@ impl Core {
         }
     }
 
+    /// Queues what a consultation asks in its target, a conversation of this
+    /// core.
+    pub(super) fn queue_request(&mut self, c: &Consultation) {
+        self.put_original(Original {
+            id: c.request.clone(),
+            conversation: c.to.clone(),
+            author: Author::Conversation { id: c.from.clone() },
+            surface: Surface::Internal,
+            kind: InputKind::Text,
+            text: c.question.clone(),
+            attachments: Vec::new(),
+            return_address: crate::model::ReturnAddress {
+                surface: Surface::Internal,
+                conversation: c.from.0.clone(),
+                message: None,
+            },
+            audience: crate::model::Audience::Conversation { id: c.from.clone() },
+            receipts: Receipts {
+                reception: self.now,
+                incorporation: None,
+                publication: None,
+                shown: None,
+            },
+            obligation: Some(Obligation {
+                owner: c.to.clone(),
+                state: ObligationState::Open,
+            }),
+            refers_to: None,
+            consultation: Some(c.id.clone()),
+            phase: Phase::Queued,
+            attempts: Vec::new(),
+            declined_by: Vec::new(),
+            wake: crate::model::WakeClass::Evidence,
+            dedup: None,
+            envelope: None,
+            commission: None,
+        });
+        self.emit(EventKind::OriginalReceived {
+            original: c.request.clone(),
+            conversation: c.to.clone(),
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_consultation(
         &mut self,
@@ -2256,54 +2316,7 @@ impl Core {
                 id: conv.id.clone(),
             });
         let request = OriginalId::new(self.next_id("o"));
-        // Outside this core (#1728) the request is the other engine's to keep.
-        let inside = self.state.conversations.contains_key(&to);
-        let queued = Original {
-            id: request.clone(),
-            conversation: to.clone(),
-            author: Author::Conversation {
-                id: conv.id.clone(),
-            },
-            surface: Surface::Internal,
-            kind: InputKind::Text,
-            text: question.clone(),
-            attachments: Vec::new(),
-            return_address: crate::model::ReturnAddress {
-                surface: Surface::Internal,
-                conversation: conv.id.0.clone(),
-                message: None,
-            },
-            audience: crate::model::Audience::Conversation {
-                id: conv.id.clone(),
-            },
-            receipts: Receipts {
-                reception: self.now,
-                incorporation: None,
-                publication: None,
-                shown: None,
-            },
-            obligation: Some(Obligation {
-                owner: to.clone(),
-                state: ObligationState::Open,
-            }),
-            refers_to: None,
-            consultation: Some(cid.clone()),
-            phase: Phase::Queued,
-            attempts: Vec::new(),
-            declined_by: Vec::new(),
-            wake: crate::model::WakeClass::Evidence,
-            dedup: None,
-            envelope: None,
-            commission: None,
-        };
-        if inside {
-            self.put_original(queued);
-            self.emit(EventKind::OriginalReceived {
-                original: request.clone(),
-                conversation: to.clone(),
-            });
-        }
-        self.put_consultation(Consultation {
+        let c = Consultation {
             id: cid.clone(),
             from: conv.id.clone(),
             to,
@@ -2326,7 +2339,12 @@ impl Core {
             commission: None,
             withdrawn: false,
             goal_change: None,
-        });
+        };
+        // Outside this core (#1728) the request is the other engine's to keep.
+        if self.state.conversations.contains_key(&c.to) {
+            self.queue_request(&c);
+        }
+        self.put_consultation(c);
         if let Some(h) = original {
             if let Some(mut o) = self.state.originals.get(&h).cloned() {
                 if let Some(ob) = o.obligation.as_mut() {

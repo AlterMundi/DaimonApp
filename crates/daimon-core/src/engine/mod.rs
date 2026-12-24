@@ -19,6 +19,7 @@ mod deadline;
 mod files;
 mod halt;
 mod handover;
+mod held;
 mod module;
 pub mod progress;
 mod queue;
@@ -59,6 +60,7 @@ pub use handover::{
     BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
     ReturnKey, WriterYield,
 };
+pub use held::HeldRequest;
 pub use module::{
     BudgetCharge, MODULE_RECORD_MAX_BYTES, ModuleCommit, ModuleCommitted, ModuleExpect,
     ModuleRefusal, ModuleSet,

@@ -955,7 +955,10 @@ prompt (1.17); the core does not count one as told to an adapter of an older
 contract, and says it in the next turn it prepares. The `topic_goal(to,
 change)` controller call (1.21) changes another conversation's goal, on the
 person's word or by their standing grant, never for somebody else: a consultation the other
-core applies and answers with no turn. A goal a person paused stays. A
+core applies and answers with no turn. A goal a person paused stays. The `held_consult(to,
+question, when[], until_ms)` controller call (1.22) is a consultation the core
+sends once every condition holds, with no model turn, or never: it expires,
+and whoever asked is told once. A
 completed `outcome` may carry `files` (1.9, *Files* above). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another

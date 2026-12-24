@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 21,
+    minor: 22,
 };
 
 impl ContractVersion {
@@ -553,6 +553,24 @@ pub enum ControllerOp {
         /// The change.
         change: TopicGoalChange,
     },
+    /// Consult another conversation once every condition holds (1.22),
+    /// decided by the core with no model turn. If they do not hold in time
+    /// nothing is sent and the caller is told. A call of its own and not a
+    /// field of `Consult`, so an earlier core drops it and never sends early.
+    HeldConsult {
+        /// Target conversation.
+        to: ConversationId,
+        /// The question.
+        question: String,
+        /// Consulted side's scope.
+        scope: ConsultScope,
+        /// Agreed visibility.
+        visibility: Visibility,
+        /// All of them must hold.
+        when: Vec<HoldCondition>,
+        /// It expires after this long (milliseconds; at most 7 days).
+        until_ms: u64,
+    },
 }
 
 /// A change one conversation asks of another's goal (1.21).
@@ -570,6 +588,38 @@ pub enum TopicGoalChange {
     Resume,
     /// Mark it complete.
     Clear,
+}
+
+/// What a held consultation waits for (1.22).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HoldCondition {
+    /// After this long.
+    Time {
+        /// Milliseconds.
+        after_ms: u64,
+    },
+    /// A systemd unit that is no longer active.
+    Unit {
+        /// Unit name.
+        unit: String,
+        /// The user's manager.
+        #[serde(default)]
+        user: bool,
+    },
+    /// A file that appears, or changes after the call.
+    File {
+        /// Absolute path.
+        path: String,
+    },
+    /// Another commission of the caller is done.
+    Commission {
+        /// Its id.
+        commission: String,
+        /// Closed in any way is enough.
+        #[serde(default)]
+        any: bool,
+    },
 }
 
 /// What wakes a goal parked by `goal_wait`, relative to the call; the core

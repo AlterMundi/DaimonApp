@@ -18,7 +18,7 @@ import run_scope
 run_scope.isolate('core-journeys')  # the journeys join this run (one group, one TMPDIR)
 
 HERE = pathlib.Path(__file__).parent
-JOURNEYS = ['j01_originals.py', 'j02_faults.py', 'j03_steer.py', 'j04_answers.py', 'j05_j07_goals_stop.py', 'j06_attention.py', 'j16_first_delivery.py', 'j17_rate_limit.py', 'j_files.py', 'j_files_in.py', 'j_flip.py', 'j_direct.py', 'j_topic_goal.py', 'j_commissions.py', 'j_goal_resume.py', 'j_emulated_steer.py', 'j_leases.py', 'j_topics.py', 'j_renew_session.py', 'j_human_renew.py', 'j_session_change.py', 'j_switch_harness.py', 'j_reactions.py', 'j_entry_alerts.py', 'j_entry_commands.py', 'j_everyday.py', 'j_progress.py']
+JOURNEYS = ['j01_originals.py', 'j02_faults.py', 'j03_steer.py', 'j04_answers.py', 'j05_j07_goals_stop.py', 'j06_attention.py', 'j16_first_delivery.py', 'j17_rate_limit.py', 'j_files.py', 'j_files_in.py', 'j_flip.py', 'j_direct.py', 'j_held.py', 'j_topic_goal.py', 'j_commissions.py', 'j_goal_resume.py', 'j_emulated_steer.py', 'j_leases.py', 'j_topics.py', 'j_renew_session.py', 'j_human_renew.py', 'j_session_change.py', 'j_switch_harness.py', 'j_reactions.py', 'j_entry_alerts.py', 'j_entry_commands.py', 'j_everyday.py', 'j_progress.py']
 
 
 BINARIES = [str(pathlib.Path(p).resolve()) for p in sys.argv[1:3]]

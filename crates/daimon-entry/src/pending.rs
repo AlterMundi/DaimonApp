@@ -7,12 +7,13 @@
 //! running that needs somebody (each was shown to the person once). Each has
 //! its number, also the older ones, and `/pending done NUMBER` takes it off with
 //! no turn of the model ([`done`]). Then a Stop or the loop brake, which only
-//! the person lifts, and, apart, what was not confirmed: messages with no
+//! the person lifts, and, apart, the requests the daimon holds until their
+//! conditions hold, with what each waits for, and what was not confirmed: messages with no
 //! certain outcome and answers that may not have arrived. The native
 //! questions of a harness, which the old engine lists with buttons, are not
 //! recorded: the list says so.
 
-use daimon_core::engine::Blocked;
+use daimon_core::engine::{Blocked, HeldRequest};
 use daimon_core::ids::{ConversationId, Timestamp};
 use daimon_core::model::{Audience, DeliveryKind, ReturnAddress, Surface};
 use daimon_core::segment::shortened;
@@ -83,6 +84,19 @@ pub(crate) fn text(core: &Core, config: &Config, chosen: &Chosen, reply: &Return
     lines.extend(numbered(&items));
     if !items.is_empty() {
         lines.push("Answer here, or take one off with /pending done NUMBER.".into());
+    }
+    let held = core.held_requests(&id);
+    if !held.is_empty() {
+        lines.push(format!(
+            "\nHeld until something happens: {} (nothing to do; to withdraw one, tell the daimon)",
+            held.len()
+        ));
+        let line = |h: HeldRequest| {
+            let (what, waits) = (cut(&h.what), cut(&h.awaited));
+            let (id, until) = (h.id, h.until);
+            format!("{what}: sent once {waits}, or not at all after {until} (commission {id})")
+        };
+        lines.extend(listed(held.into_iter().map(line).collect()));
     }
     lines.push(format!("\nNot confirmed: {}", unconfirmed.len()));
     lines.extend(listed(unconfirmed));
