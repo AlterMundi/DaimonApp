@@ -100,7 +100,7 @@ def who_and_with_what():
         for needle, frame in [
                 ('From the topic', 'Ada (your paired human, through Telegram, device not known, authenticated by the gateway)'),
                 ('From the app', 'Ada (your paired human, through DaimonApp web on a phone, authenticated by the gateway)'),
-                ('Said aloud', 'Ada (your paired human, through Holodeck on a headset, authenticated by the gateway) (voice transcript)'),
+                ('Said aloud', 'Ada (your paired human, through DaimonApp web with Holodeck on a headset, authenticated by the gateway) (voice transcript)'),
                 ('A report changed', 'module:heartbeat')]:
             assert line(x, needle).startswith(frame), (needle, line(x, needle))
         assert not x.texts('Here in the app') and x.texts('Seen the report'), 'answered on another surface'
