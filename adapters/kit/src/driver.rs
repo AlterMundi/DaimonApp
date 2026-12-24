@@ -1859,11 +1859,12 @@ impl<B: Backend> Driver<B> {
     }
 
     /// The project of a turn, as this harness gives it: its own subagents get
-    /// it, or the session is told to pass it on.
+    /// it, or the session is told to pass it on. Of one it does not work for,
+    /// the session alone is told.
     fn work_for(&mut self, project: Option<Box<ProjectContext>>) -> Option<Box<ProjectContext>> {
-        self.kit.project = project.as_deref().map(render::project_brief);
+        self.kit.project = project.as_deref().and_then(render::project_brief);
         let mut project = project?;
-        if !self.b.gives_subagents() {
+        if project.brief.is_some() && !self.b.gives_subagents() {
             project.status.push('\n');
             project.status.push_str(render::PROJECT_BY_HAND);
         }

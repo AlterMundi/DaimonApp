@@ -393,9 +393,10 @@ fn a_subagents_brief_fits_what_a_hook_may_give() {
         let times = if cut { 9_000 / line.len() } else { 100 };
         let brief = project_brief(&ProjectContext {
             id: "alpha".into(),
-            brief: line.repeat(times),
+            brief: Some(line.repeat(times)),
             ..ProjectContext::default()
-        });
+        })
+        .expect("its own project");
         assert!(brief.len() <= BRIEF_MAX, "{}", brief.len());
         assert_eq!(brief.contains("[cut here"), cut && line != "\u{f1}");
         assert!(brief.ends_with("Name this revision in your result.]"));
@@ -417,10 +418,10 @@ fn no_line_of_a_project_reaches_the_margin() {
             id: "alpha".into(),
             status: text.clone(),
             guide: Some(text.clone()),
-            brief: text,
+            brief: Some(text),
             ..ProjectContext::default()
         };
-        for given in [project(&p), project_brief(&p)] {
+        for given in [project(&p), project_brief(&p).expect("its own project")] {
             assert_eq!(
                 given
                     .lines()

@@ -97,6 +97,8 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # which works and answers in its own thread; it is sent a followup and
         # answers again, all before the turn's own answer. Claude's face only
         # starts one. Either record keeps what its SubagentStart hook gave it.
+        # The word STARTS_A_SUBAGENT says the same where a directive cannot go,
+        # as in an answer that comes back.
         'subagent',
         # #1914: about names the project of the consultation; works_for sets
         # the conversation's own with the `project` tool.
@@ -117,6 +119,8 @@ def mark(state, what):
 def parse(text):
     d = {}
     text = RECORD.sub('', text)
+    if 'STARTS_A_SUBAGENT' in text:
+        d['subagent'] = True
     for block in re.findall(r'\[fixture:([^\]]*)\]', text):
         for item in block.split(','):
             key, _, value = item.partition('=')

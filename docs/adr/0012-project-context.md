@@ -16,7 +16,8 @@ changed, and nothing in it said so (#1914, part of #1784).
    project (the `project` tool); a consultation and external work name theirs.
    An unknown name is refused with the known ones. A turn belongs
    to the request it answers: its project is fixed when the request leaves, and
-   what comes back brings its own, told apart.
+   what comes back brings its own, told apart: in words, and nothing of it goes
+   to the harness's subagents.
 2. **The project declares its own guide**, in the form of daimon-matrix's
    project contract: `AGENTS.md`, `NORTE.md` and the relative links of
    `NORTE.md`. The host's owner only lists projects.
@@ -70,7 +71,12 @@ changed, and nothing in it said so (#1914, part of #1784).
   they are fixed: authored text passed as the core's words, a cut that dropped
   the line with a project named and another with none, a line too long for one
   message, and an answer recorded for the project of whoever was asked. Another
-  one of the kind is accepted. What is not: a turn recorded for a project it
+  one of the kind is accepted, and two are known. Work that asks twice while its
+  guide changes, and whose second question leaves in a turn that could not read
+  the guide, no longer knows at which revision it began: its last answer goes
+  out without `NOT CURRENT`, with its project and its record right. And
+  `/pending` quotes the first words of a blocked commission's reason without
+  the warning that went with it when it was told. What is not: a turn recorded for a project it
   did not work for, or as current with a guide it was not given.
 - A turn about a project starts after a look at its origin (seconds, bounded).
   An origin that is away delays a turn by its bound once a minute, not more.

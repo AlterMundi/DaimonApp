@@ -193,7 +193,7 @@ fn a_guide_is_given_once_and_again_when_the_session_lost_it() {
     assert!(first.status.contains("alpha-0"), "{}", first.status);
     let second = turn(&mut s, false);
     assert_eq!(second.guide, None);
-    assert_eq!(second.brief, "brief of alpha number 0");
+    assert_eq!(second.brief.as_deref(), Some("brief of alpha number 0"));
     // A commit that touches nothing of the guide.
     source.change("alpha", &[]);
     let same = turn(&mut s, false);
@@ -673,7 +673,13 @@ fn a_guide_that_cannot_be_checked_is_unverified_and_holds_nothing() {
     let (turn, _, project) = start(&mut s, &sid);
     let project = told(project);
     assert!(project.status.starts_with("UNVERIFIED"), "{project:?}");
-    assert!(project.brief.starts_with("UNVERIFIED"), "{project:?}");
+    assert!(
+        project
+            .brief
+            .as_ref()
+            .is_some_and(|b| b.starts_with("UNVERIFIED")),
+        "{project:?}"
+    );
     s.complete(&sid, &turn, "done");
     assert_eq!(posts(&s, DeliveryKind::Answer), ["done"]);
     let notices = posts(&s, DeliveryKind::Notice).join("\n");
@@ -1232,6 +1238,11 @@ fn a_batch_of_answers_of_two_projects_is_one_turn_of_who_asked() {
     assert_eq!(inputs.len(), 2, "{inputs:?}");
     let context = told(context);
     assert_eq!(context.id, "beta");
+    let brief = context.brief.as_deref();
+    assert!(
+        brief.is_some_and(|b| b.contains("beta") && !b.contains("alpha")),
+        "{brief:?}"
+    );
     let stale = context.status.lines().find(|l| l.contains("NOT CURRENT"));
     let stale = stale.expect("the stale one is told");
     assert!(stale.starts_with("Project alpha: ") && stale.contains("PLAN.md"));
@@ -1258,10 +1269,74 @@ fn an_answer_gives_no_project_to_work_that_has_none() {
         ask(&mut s, &one, ConsultScope::Conversation, None);
         s.serve(&two, "it goes");
         source.change("alpha", &["NORTE.md"]);
-        s.serve(&one, "fine");
+        let (turn, _, context) = start(&mut s, &one);
+        let own = context.filter(|p| p.brief.is_some()).map(|p| p.id);
+        assert_eq!(own.as_deref(), asker, "{case}");
+        s.complete(&one, &turn, "fine");
         let of = last_turn(&s, "c1").map(|p| p.id);
         assert_eq!(of.as_deref(), asker, "{case}");
         assert_eq!(warnings(&s), Vec::<String>::new(), "{case}");
+    }
+}
+
+/// What the harness is given as the turn's own comes from what the record says
+/// it works for: of any other project it is told in words, and its subagents
+/// are given nothing of it.
+#[test]
+fn the_harness_is_given_as_its_own_only_the_project_of_the_turn() {
+    for own in [None, Some("beta")] {
+        for back in [&[][..], &["alpha"], &["alpha", "beta"]] {
+            let case = format!("{own:?}, back from {back:?}");
+            let source = Arc::new(Fake::default());
+            let waits = Capabilities {
+                steer: false,
+                ..caps()
+            };
+            let mut s = Sim::with(with(&source), Store::memory().unwrap(), waits);
+            let one = s.conversation("c1", "x");
+            let others = [s.conversation("c2", "y"), s.conversation("c3", "z")];
+            let t = s.t();
+            let reach = vec![c("c2"), c("c3")];
+            s.core.set_reachable(t, &c("c1"), reach).unwrap();
+            if let Some(own) = own {
+                works_for(&mut s, &one, own);
+            }
+            s.say("c1", "begin");
+            let (turn, _, first) = start(&mut s, &one);
+            for (to, about) in ["c2", "c3"].into_iter().zip(back) {
+                let op = consult(to, ConsultScope::Conversation, Some(about));
+                let reply = call(&mut s, &one, Some(&turn), op);
+                assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+            }
+            for (sid, _) in others.iter().zip(back) {
+                s.serve(sid, "it goes");
+            }
+            s.complete(&one, &turn, "asked");
+            let mut given = vec![first];
+            if !back.is_empty() {
+                let (turn, inputs, context) = start(&mut s, &one);
+                assert_eq!(inputs.len(), back.len(), "{case}");
+                let context = told(context);
+                let words = format!("Project {}: {}", context.id, context.status);
+                for id in back {
+                    assert!(
+                        words.contains(&format!("Project {id}: ")),
+                        "{case}: {words}"
+                    );
+                }
+                s.complete(&one, &turn, "read");
+                given.push(Some(context));
+            }
+            assert_eq!(last_turn(&s, "c1").map(|p| p.id).as_deref(), own, "{case}");
+            for context in given {
+                let brief = context.as_ref().and_then(|p| p.brief.as_ref());
+                let expected = own.map(|own| format!("brief of {own} number 0"));
+                assert_eq!(brief, expected.as_ref(), "{case}: {context:?}");
+                if own.is_none() {
+                    assert!(context.is_none_or(|p| p.guide.is_none()), "{case}");
+                }
+            }
+        }
     }
 }
 
