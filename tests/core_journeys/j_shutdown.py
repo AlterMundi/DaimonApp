@@ -91,7 +91,7 @@ def app(x, text):
 def app_told(x):
     """What the app's stream shows: an answer in the general's native thread,
     or a visible notice while the general has none (as here)."""
-    db = sqlite3.connect(f'file:{x.j.root / 'state.sqlite'}?mode=ro', uri=True, timeout=5)
+    db = sqlite3.connect(f"file:{x.j.root / 'state.sqlite'}?mode=ro", uri=True, timeout=5)
     try:
         return sum(db.execute(q, (f'%{WAITS}%',)).fetchone()[0] for q in (
             "SELECT count(*) FROM audit_log WHERE action='canonical_routing_notice'"
