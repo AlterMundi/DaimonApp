@@ -21,6 +21,10 @@ Q. the subagents that a quota cut stopped are named in the next prompt.
 V. another version of the harness than the qualified one: one alert to
    operations, both in /status and health, and its end when they match.
 S. /status tells the context used, and the models and commands offered.
+R. what the session asks held waits for its file, and is sent once with no
+   turn of the session's.
+B. after a renewal the owner binds the earlier session again, and its harness
+   goes on with it.
 F. failed turns in a row: the person is told once in the topic, with the
    cause, across a restart, and once that it answers again.
 
@@ -43,6 +47,7 @@ from harness import FakeBot, run  # noqa: E402
 from j_direct import Node, answers, asked, consultation, returned  # noqa: E402
 from j_entry_alerts import alerts_config, failing_turns, published  # noqa: E402
 from j_files import BIN, CHAT, Rig, wait  # noqa: E402
+from j_switch_harness import control_secret  # noqa: E402
 from routes import entry_adapter  # noqa: E402
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'scripts'))
@@ -50,6 +55,9 @@ import topic_acceptance  # noqa: E402
 
 MCP_SERVER = str(pathlib.Path(__file__).resolve().parents[1] / 'native_fixtures' / 'mcp_server.py')
 SERVER = {'command': sys.executable, 'args': [MCP_SERVER]}
+
+
+ROUTES = [('Claude', 'claude-agent-sdk'), ('Codex', 'codex'), ('Antigravity', 'acp-antigravity'), ('Muse', 'acp-muse')]
 
 
 def production(entry):
@@ -199,6 +207,56 @@ def controller(route):
         finally:
             for n in nodes:
                 n.close()
+
+
+def held(route):
+    with tempfile.TemporaryDirectory(prefix='core-held-') as tmp, contextlib.closing(FakeBot()) as bot:
+        root, nodes = pathlib.Path(tmp), []
+        try:
+            nodes.append(Asker(route, root / 'alpha', bot, root / 'flag.sqlite', 8, 'Alpha'))
+            nodes.append(Node(root / 'beta', bot, root / 'flag.sqlite', 9, 'Beta'))
+            alpha, beta = nodes
+            mark = root / 'ready'
+            alpha.say(f'Ask it later [fixture:consult=Beta,hold_file={mark}]')
+            c = wait('the held request', lambda: consultation(alpha))
+            wait('at rest', lambda: all(t['result'] for t in alpha.observe()['turns']))
+            before = len(alpha.observe()['turns'])
+            time.sleep(1)
+            assert not asked(beta), 'sent before its time'
+            mark.write_text('0\n')
+            wait('the request at Beta', lambda: asked(beta), 60)
+            wait('the return', lambda: returned(alpha), 30)
+            [answer] = answers(alpha, 'Beta')
+            by = [t['originals'] for t in alpha.observe()['turns'][before:]]
+            assert by in ([], [[answer['id']]]), 'the session ran a turn to send it'
+            assert len(asked(beta)) == 1 and consultation(alpha)['id'] == c['id']
+        finally:
+            for n in nodes:
+                n.close()
+
+
+def bound_again(route):
+    with topic(route, control_secret=control_secret) as x:
+        def of(word):
+            x.say(f'{word} [fixture:reply=Answer {word}]')
+            wait(f'the answer to {word}', lambda: x.texts(f'Answer {word}') and settled(x, word))
+            wait('at rest', lambda: all(t['result'] for t in x.observe()['turns']))
+            [record] = [p.name for p in (x.root / 'entry' / 'adapter').glob('native-*.json')
+                        if any(word in h['text'] for h in json.loads(p.read_text())['history'][-1:])]
+            return record
+
+        def ask(*args):
+            p = subprocess.run([str(BIN / 'daimon-entry'), args[0], str(x.root / 'entry.json'), *args[1:]],
+                               capture_output=True, text=True, timeout=60)
+            assert p.returncode == 0, p.stderr
+        first, session = of('Uno'), x.observe()['conversations'][0]['session']
+        ask('renew', '--reason', 'by mistake')
+        second = of('Dos')
+        assert second != first, 'the same native session'
+        ask('bind', '--to', session, '--reason', 'undo it')
+        assert of('Tres') == first, 'not the session that was bound'
+        x.restart()
+        assert of('Cuatro') == first
 
 
 def listed(root, servers):
@@ -516,4 +574,6 @@ if __name__ == '__main__':
          ('Q Claude: the subagents a quota cut stopped are named in the next prompt', stopped_by_quota),
          ('V Claude: another version than the qualified one is one alert, and shows in /status and health', another_version),
          ('S Claude: /status tells the context used, the models and the commands', offered),
+         *((f'R {name}: a held request waits for its file and is sent once', lambda r=r: held(r)) for name, r in ROUTES),
+         *((f'B {name}: the owner binds the earlier session again', lambda r=r: bound_again(r)) for name, r in ROUTES),
          ('F a failure streak is told once to the person, and its end', told_of_failures)])
