@@ -12,7 +12,8 @@ V1. it is measured first; its next message moves it. That message has one
     running and its files are as they were, and one request finds its door.
 V2. its entry cannot start: the old engine answers that message, once; the
     person reads one sentence; nothing of the attempt is left, in the units, in
-    the memory or in its directory, and it is not tried again.
+    the memory or in its directory, and it is not tried again. One that takes
+    more than half a minute says before that it is moving, once.
 V3. what moves it is cut in the middle, with its entry down and with its entry
     already held: the next tick ends the move, or finds that it was made, and
     the message has one answer.
@@ -207,12 +208,14 @@ def v1():
             left.kill()
 
 
-def v2():
+def v2(late=0):
     with moving() as (x, h):
         topic(x, 60, 'Garden')
         broken = h.releases / 'core-one/scripts/telegram_relay.py'
         broken.unlink()
         broken.write_text('raise SystemExit(1)\n')
+        if late:
+            replaced(h, 'bin/daimon-entry', f'#!/bin/sh\n[ "$1" = movable ] && sleep {late}\nexec REAL "$@"\n')
         h.configure(moves=h.moves)
         movable(x, h, 60)
         x.j.admit('Which word?', topic=60)
@@ -227,11 +230,15 @@ def v2():
         assert cleared.returncode and 'only while its conversation moves' in cleared.stderr, cleared
         at = h.state / 'daimon-t60'
         now = [json.loads(p.read_text()) for p in (h.profile, h.sueno)]
-        # A slow host takes more than the half minute of V10 too: then that sentence is there.
-        counts = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'told': len(posts(x, 60, 'I tried to move')), 'more': [t for t in posts(x, 60) if 'I tried to move' not in t and 'I am moving' not in t], 'units': sorted(p.name for p in h.units.glob('daimon-t60*')),
+        # One that takes more than the half minute of V10, as it does on a slow host, says that sentence too.
+        moving_, wanted = len(posts(x, 60, 'I am moving this Topic; your message is kept')), [1] if late else [0, 1]
+        assert moving_ in wanted, (moving_, posts(x, 60))
+        counts = {'moving': moving_, 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'told': len(posts(x, 60, 'I tried to move')), 'more': [t for t in posts(x, 60) if 'I tried to move' not in t and 'I am moving' not in t], 'units': sorted(p.name for p in h.units.glob('daimon-t60*')),
                   'memory': now == [json.loads(t) for t in h.kept], 'left': sorted(p.name for p in at.glob('*.json')), 'begun': events(x, 60).count('begun'), 'again': r['ended'] > 0}
-        assert counts == {'owner': 'old', 'told': 1, 'more': [], 'units': [], 'memory': True, 'left': ['acceptance.json', 'move.json'], 'begun': 1, 'again': True}, (counts, r['why'])
-        report('V2 its entry cannot start: the old engine answers, once, and nothing is left of it', counts)
+        assert counts == {'moving': moving_, 'owner': 'old', 'told': 1, 'more': [], 'units': [], 'memory': True, 'left': ['acceptance.json', 'move.json'], 'begun': 1, 'again': True}, (counts, r['why'])
+        report('V2 its entry cannot start: the old engine answers, once, and nothing is left of it' + (', and one that takes long says so first' if late else ''), counts)
+    if not late:
+        v2(15)
 
 
 def v3():
