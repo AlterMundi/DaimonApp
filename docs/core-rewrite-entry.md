@@ -430,7 +430,10 @@ a model. A turn that already ran is still collected, never begun again.
 
 What a person writes to a conversation the old engine owns goes to the flag's
 journal, once and in order, and they are told where they wrote that it is
-saved and that nothing works on it yet. It is served, in order and once:
+saved and that nothing works on it yet. An app message that starts with
+`#Topic` goes to that Topic without the general: the Gateway routes it. In
+Telegram's general it waits with the general. What waits is served, in order
+and once:
 
 - by the new core, after the conversation's handover, which gives it
   everything after the exported position. `assign` (a conversation opened with

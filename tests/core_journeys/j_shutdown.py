@@ -35,6 +35,7 @@ usage: j_shutdown.py <daimon-test-entry> <daimon-reference-adapter> <telecodex>
 import json
 import os
 import pathlib
+import sqlite3
 import subprocess
 import sys
 import time
@@ -88,12 +89,28 @@ def app(x, text):
 
 
 def app_told(x):
-    page = x.j.read('presentation', 'list', '0', '0')['result']
-    return sum(WAITS in i.get('preview', '') for i in page['items'])
+    """What the app's stream shows: an answer in the general's native thread,
+    or a visible notice while the general has none (as here)."""
+    db = sqlite3.connect(f'file:{x.j.root / 'state.sqlite'}?mode=ro', uri=True, timeout=5)
+    try:
+        return sum(db.execute(q, (f'%{WAITS}%',)).fetchone()[0] for q in (
+            "SELECT count(*) FROM audit_log WHERE action='canonical_routing_notice'"
+            " AND json_extract(details_json,'$.visible')=1 AND json_extract(details_json,'$.text') LIKE ?",
+            "SELECT count(*) FROM interaction_native_messages WHERE text LIKE ?"))
+    finally:
+        db.close()
 
 
 def waiting(x, key):
     return [e for e in x.flag('journal', key)]
+
+
+def untaken(x, key):
+    db = sqlite3.connect(f'file:{x.store}?mode=ro', uri=True, timeout=5)
+    try:
+        return [d for d, in db.execute('SELECT dedup FROM journal WHERE conversation=? AND taken_by IS NULL', (key,))]
+    finally:
+        db.close()
 
 
 def settle(x):
@@ -131,6 +148,10 @@ def drill():
         switch(x, True)
         start = len(natives(x))
         j.messages.clear()
+        # Nothing waits in this Topic yet: a Stop is answered now, not kept.
+        j.admit('/stop', topic=55)
+        wait('the Stop is answered', lambda: any(m.get('message_thread_id') == 55 for m, _ in list(j.messages)))
+        stop_told = told(x, 55)
 
         for text, topic in (('OFF-ALPHA-1', 7), ('OFF-ALPHA-2', 7), ('OFF-GENERAL-1', 1), ('OFF-NEW-1', 55), ('OFF-BETA-1', 8)):
             j.admit(text, topic=topic)
@@ -141,11 +162,6 @@ def drill():
         wait('told in the app', lambda: app_told(x) == 2)
         x.new.wait('Beta answers on the new core', lambda o: any(
             q['text'] == 'OFF-BETA-1' and q['outcome'] == 'settled' for q in o['originals']), timeout=30)
-        # Nothing waits in this Topic: a Stop is answered now, not kept.
-        j.admit('/stop', topic=77)
-        wait('the Stop is answered', lambda: any(m.get('message_thread_id') == 77 for m, _ in list(j.messages)))
-        stop_told = told(x, 77)
-
         def order(key):
             out = []
             for e in waiting(x, key):
@@ -217,7 +233,7 @@ def reversible():
         _, in_order = last_served(x, start, texts)
         time.sleep(3)
         reads = {t: read(x, t, start) for t in texts}
-        left = [e['dedup'] for e in x.flag('journal', x.alpha) if not e.get('taken_by')]
+        left = untaken(x, x.alpha)
         assert set(reads.values()) == {1} and in_order and not left, (reads, in_order, left)
         report('R reversible: nothing kept was lost or doubled', {'old_read': reads, 'in_order': in_order, 'left': left})
     finally:
@@ -231,6 +247,12 @@ def canary():
     x, entry = Sessions2(topics='[]'), None
     try:
         settle(x)
+        # One entry serves a flag store: the test's own gives way.
+        x.new.kill()
+        # As in production, the general has a native thread, where the app
+        # shows the answers.
+        with sqlite3.connect(x.j.root / 'state.sqlite', timeout=5) as db:
+            db.execute("UPDATE sessions SET codex_thread_id='native-general' WHERE thread_id=1")
         # A conversation opened on the new core with no history, named Beta here.
         assert x.flag('assign', x.beta, 'new')['engine'] == 'new'
         ready = x.root / 'canary-ready.json'
@@ -267,9 +289,10 @@ def canary():
 
 
 if __name__ == '__main__':
-    drill()
-    reversible()
-    canary()
+    # J_ONLY=drill,reversible,canary runs a part (they are independent).
+    for part in (drill, reversible, canary):
+        if part.__name__ in os.environ.get('J_ONLY', part.__name__).split(','):
+            part()
     if ALSO:
         env = {**os.environ, 'CORE_OLD_ENGINE_OFF': '1'}
         subprocess.run([sys.executable, '-B', str(HERE / 'j_integradora_bridge.py'), *sys.argv[1:3]], env=env, check=True)

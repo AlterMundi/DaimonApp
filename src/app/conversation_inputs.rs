@@ -1220,6 +1220,20 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         };
         return own_command(app, human, cfg, &request, target, &command).await;
     }
+    // With the old engine off no general of it reads `#Topic ...` to send it
+    // on: the Gateway routes it, as it does a selection, with no model.
+    let selects = selects
+        || (flag.old_engine_off()
+            && !retained
+            && control.is_none()
+            && !matches!(request.target, Some(InputTarget::Claude))
+            && match selector {
+                Some((name, _)) => matches!(
+                    super::routing::profile(&app.shared)?.resolve(name)[..],
+                    [topic] if topic != cfg.entry()
+                ),
+                None => false,
+            });
     let control_item = |op: &str| {
         serde_json::json!({
             "op": op, "client_id": request.id, "author": human,
