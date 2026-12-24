@@ -135,6 +135,10 @@ pub const TRIBE_MEMBER: &str = "tribe-member";
 /// on it is on another's words, never on the paired person's.
 pub const PEER_MESSAGES: &str = "heartbeat messages";
 
+/// The end of the name of a module whose words come of somebody else's, not
+/// the paired person's.
+pub const ON_ANOTHERS_WORDS: &str = ", on somebody else's words";
+
 impl Author {
     /// True for a human author: human originals go first.
     pub fn is_human(&self) -> bool {
@@ -831,6 +835,10 @@ pub struct Turn {
     /// (#1833): what it left cut is told when the hold ends.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trial: bool,
+    /// As it ended, the conversation acted for somebody else than the paired
+    /// person ([`crate::engine::Core`]'s `acts_for`): so does its answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_another: bool,
 }
 
 /// The last line of a turn's progress message: state, time and tools (#1931).
@@ -1361,6 +1369,11 @@ pub struct Consultation {
     /// too or since: who. What comes of it is no ground of the person's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub also_for: Option<Author>,
+    /// Whoever answered had heard somebody else, not the paired person, in
+    /// that turn or since the person wrote there: an answer is no better
+    /// ground than what it was made on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_for: Option<Author>,
     /// Where the return goes.
     pub return_to: ConversationId,
     /// Agreed visibility.
@@ -1636,6 +1649,10 @@ pub struct Report {
     /// with that turn's answer, as one result. Absent: it went by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<TurnId>,
+    /// Said while the conversation acted for somebody else than the paired
+    /// person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_another: bool,
 }
 
 impl Report {
@@ -1690,6 +1707,7 @@ impl Consultation {
             && matches!(
                 self.effective_author,
                 Author::Human { .. }
+                    | Author::Module { .. }
                     | Author::Session {
                         words: Some(WordsOf::Another),
                         ..

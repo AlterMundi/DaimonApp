@@ -12,7 +12,7 @@ use daimon_core::engine::{ArbiterQuota, Incoming};
 use daimon_core::ids::{OriginalId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
     Audience, Author, ConsultScope, GoalStatus, InputKind, PEER_MESSAGES, Phase, Report,
-    ReportState, ReturnAddress, Surface, Visibility, WakeClass,
+    ReportState, ReturnAddress, Surface, Visibility, WakeClass, WordsOf,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -167,7 +167,10 @@ fn an_arbiter_counts_what_each_one_asks_and_declines_over_its_quota() {
     assert!(declined(&s, &first).is_none() && declined(&s, &second).is_none());
     let said = declined(&s, &third).unwrap().text;
     assert!(
-        said.contains("2 of 2 today") && said.contains("opens at"),
+        said.contains("2 of 2 today")
+            && said.contains("not charged")
+            && said.contains("It opens at 21:00 on ")
+            && said.contains("goal_wait with seconds "),
         "{said}"
     );
     // Another conversation has its own, and one asked again is the same one.
@@ -303,6 +306,10 @@ fn a_peers_message_in_a_heartbeat_changes_no_goal() {
         let (turn, _) = s.start(&sid);
         let reply = call(&mut s, &sid, &turn, change());
         assert_eq!(reply != refused, allowed, "{name}: {reply:?}");
+        // Nor by whoever it asks.
+        call(&mut s, &sid, &turn, consult("c7"));
+        let asked = s.obs().consultations.last().unwrap().words();
+        assert_eq!(asked == Some(WordsOf::Another), !allowed, "{name}");
         s.complete(&sid, &turn, "seen");
     }
     s.say("c1", "pause it");

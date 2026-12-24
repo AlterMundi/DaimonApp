@@ -1433,6 +1433,7 @@ impl Core {
                     messages: 0,
                     status_line: None,
                     trial,
+                    for_another: false,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -1810,6 +1811,7 @@ impl Core {
             messages: 0,
             status_line: None,
             trial,
+            for_another: false,
         });
         if self.wake_binds(conversation) {
             self.wake_carried(conversation, &turn);
@@ -2456,6 +2458,7 @@ impl Core {
             withdrawn: false,
             goal_change: None,
             goal_ask: None,
+            answered_for: None,
         };
         // Outside this core (#1728) the request is the other engine's to keep.
         if self.state.conversations.contains_key(&c.to) {

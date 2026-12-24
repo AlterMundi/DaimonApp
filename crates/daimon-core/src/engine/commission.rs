@@ -676,6 +676,7 @@ impl Core {
                 ),
                 at: self.now,
                 turn: None,
+                for_another: false,
             });
             let conversation = o.conversation.clone();
             o.commission = Some(m);
@@ -1086,6 +1087,7 @@ impl Core {
             withdrawn: false,
             goal_change: None,
             goal_ask: None,
+            answered_for: None,
         });
         self.emit(EventKind::ConsultationOpened {
             consultation: cid.clone(),
@@ -1488,6 +1490,7 @@ impl Core {
                 Side::Served(cid) if !completed => {
                     let (state, lines) = self.said_of(&cid, &OriginalId::new(""), turn, &[]);
                     if !lines.is_empty() {
+                        self.answered_for(&cid, turn.for_another);
                         self.give_result(&cid, lines.join("\n\n"), state, None);
                     }
                 }
@@ -1622,6 +1625,7 @@ impl Core {
             text: text.to_string(),
             at: self.now,
             turn,
+            for_another: self.acts_for(&conv.id, live).is_some(),
         };
         let note = match side {
             Side::Asked(cid) => self.settle(&cid, state, text),
@@ -1674,10 +1678,12 @@ impl Core {
         };
         let mut m = c.commission.take().unwrap_or_default();
         let (with, line, state) = (report.turn.is_some(), report.line(), report.state);
+        let another = report.for_another;
         m.reports.push(report);
         c.commission = Some(m);
         self.put_consultation(c);
         if !with {
+            self.answered_for(cid, another);
             self.give_result(cid, line, state.into(), None);
         }
         report_note(&cid.0, state, with)
@@ -1740,6 +1746,7 @@ impl Core {
             text: text.to_string(),
             at: self.now,
             turn: None,
+            for_another: false,
         });
         c.commission = Some(m.clone());
         match state {
@@ -1799,6 +1806,7 @@ impl Core {
             text: text.to_string(),
             at: self.now,
             turn: None,
+            for_another: false,
         });
         c.commission = Some(m);
         c.withdrawn = true;

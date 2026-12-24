@@ -18,7 +18,7 @@ import time
 import uuid
 
 from codex_fixture import ask_server
-from directives import Mcp, Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, usage, working
+from directives import Mcp, Native, after_steer, aside, compose, controller, first_work, mark, parse, soak_mark, strip, usage, working
 
 SAMPLE = pathlib.Path(__file__).resolve().parents[2] / 'adapters/claude-contract/tests/samples/claude-tasks.json'
 
@@ -274,6 +274,7 @@ class Harness:
                                                       'prompt': [{'type': 'text', 'text': s}], 'source_uuid': self.sent})
                 self.accepted(s, steer=True, silent=bool(d.get('steer_silent')))
                 self.first_work(parse(s), s)
+                hook = hook or after_steer(self.mcp, d, text)
                 continue
             self.deferred.append(ev)
         if d.get('long_tool'):

@@ -22,8 +22,11 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # and the answer says what the tool said; topic_goal=TO/CHANGE is the
         # goal tool on another conversation (CHANGE: show, pause, resume,
         # clear, set:OBJECTIVE; N?CHANGE only at revision N).
+        # steer_goal (as topic_goal) and steer_consult=TO are called once an
+        # input was steered into the turn, and the answer says what the tool
+        # said (Claude's face only).
         # worker=LABEL|PATH registers external work whose end is the file PATH.
-        'record_add', 'topic_goal', 'worker',
+        'record_add', 'topic_goal', 'steer_goal', 'steer_consult', 'worker',
         'consulted_slow', 'goal', 'goal_clear', 'goal_read', 'hook_delay', 'env_probe', 'skill', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
         'nested', 'result_only', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
@@ -327,12 +330,7 @@ def controller(mcp_spec, d, prompt, refuses=None):
             label, path = d['worker'].split('|', 1)
             m.tool('register_worker', {'label': label, 'file': path, 'every_seconds': 10})
         if d.get('topic_goal'):
-            to, change = d['topic_goal'].split('/', 1)
-            revision, asked, then = change.partition('?')
-            change, _, objective = (then if asked else change).partition(':')
-            m.tool('goal_get' if change == 'show' else f'goal_{change}', {
-                'conversation': to, **({'objective': objective} if objective else {}),
-                **({'if_revision': int(revision)} if asked else {})})
+            topic_goal(m, d['topic_goal'])
         if d.get('env_probe'):
             ok, text = m.tool('status', {})
             try:
@@ -342,6 +340,29 @@ def controller(mcp_spec, d, prompt, refuses=None):
     finally:
         m.close()
     return consulted, hook
+
+
+def topic_goal(m, what):
+    to, change = what.split('/', 1)
+    revision, asked, then = change.partition('?')
+    change, _, objective = (then if asked else change).partition(':')
+    return m.tool('goal_get' if change == 'show' else f'goal_{change}', {
+        'conversation': to, **({'objective': objective} if objective else {}),
+        **({'if_revision': int(revision)} if asked else {})})
+
+
+def after_steer(mcp_spec, d, prompt):
+    """steer_goal and steer_consult, as the answer says them."""
+    if not (d.get('steer_goal') or d.get('steer_consult')):
+        return None
+    m = Mcp(*mcp_spec)
+    try:
+        ok, text = topic_goal(m, d['steer_goal']) if d.get('steer_goal') else m.tool('consult', {
+            'to': d['steer_consult'], 'question': f"{strip(prompt)} [fixture:slow={d.get('consulted_slow') or 40}]",
+            'visibility': 'private'})
+        return f'after the steer: {"done" if ok else "refused"} {text}'
+    finally:
+        m.close()
 
 
 def shared_skill(spec, name):

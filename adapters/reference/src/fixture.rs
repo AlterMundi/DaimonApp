@@ -17,7 +17,7 @@
 //! | `crash_before_commit_once` | the worker dies at prepare, the first time |
 //! | `crash_after_accept_once` | the worker dies after accepting, the first time |
 //! | `lost_outcome_once` | accept, draft, then never send an outcome (and ignore interrupts), the first time |
-//! | `consult=CONV` / `arbiter=CONV` | consult another conversation, then say so |
+//! | `consult=CONV` / `consult=A+B` / `arbiter=CONV` | consult another conversation (or each of them), then say so |
 //! | `consulted_slow=MS` | the consulted side answers after MS |
 //! | `goal=OBJECTIVE` | set the session goal through the controller |
 //! | `goal_consult=CONV` | with `goal=`: the goal's first continuation consults CONV (#1778) |
@@ -54,7 +54,9 @@
 //!
 //! A question whose words a test does not choose (another program's) carries no
 //! directive: `answers.json` in the state directory, `{"WORDS": "ANSWER"}`,
-//! answers whatever input contains WORDS.
+//! answers whatever input contains WORDS. `directives.json`, `{"WORDS":
+//! "DIRECTIVES"}`, says what to do with an input that begins with WORDS, which
+//! stay as they were written wherever they are handed on.
 //!
 //! Every native session has a record (`native-<id>.json`) of what the harness
 //! received and how each turn ended; it survives the worker and is the
@@ -900,7 +902,11 @@ impl Fixture {
         let directives = if self.profile.name == CANARY {
             Directives::default()
         } else {
-            parse(&text)
+            parse(
+                &self
+                    .given("directives.json", |w| text.starts_with(w))
+                    .unwrap_or(text),
+            )
         };
         if directives.repeat_continuations {
             self.record.repeat = true;
@@ -1063,7 +1069,10 @@ impl Fixture {
             });
             return;
         }
-        if let Some((to, scope)) = c.directives.consult.clone() {
+        let (asked, scope) = (c.directives.consult.clone()).unzip();
+        let asked = asked.unwrap_or_default();
+        for to in asked.split('+').filter(|to| !to.is_empty()) {
+            let scope = scope.unwrap_or(ConsultScope::Conversation);
             let call = RequestId::new(self.next("call"));
             self.calls.insert(call.clone(), turn.clone());
             c.waiting += 1;
@@ -1373,10 +1382,14 @@ impl Fixture {
 
     /// What `answers.json` says to one of this turn's inputs.
     fn given_answer(&self, c: &Current) -> Option<String> {
-        let file = std::fs::read_to_string(self.state_dir.join("answers.json")).ok()?;
-        let answers: HashMap<String, String> = serde_json::from_str(&file).ok()?;
-        let asked = |words: &str| c.inputs.iter().any(|i| i.text.contains(words));
-        answers.into_iter().find(|(w, _)| asked(w)).map(|(_, a)| a)
+        (c.inputs.iter()).find_map(|i| self.given("answers.json", |w| i.text.contains(w)))
+    }
+
+    /// What that file says of a text, by its WORDS (`says`).
+    fn given(&self, file: &str, says: impl Fn(&str) -> bool) -> Option<String> {
+        let file = std::fs::read_to_string(self.state_dir.join(file)).ok()?;
+        let said: HashMap<String, String> = serde_json::from_str(&file).ok()?;
+        said.into_iter().find(|(w, _)| says(w)).map(|(_, a)| a)
     }
 
     fn compose(&self, c: &Current) -> Vec<ResultPart> {

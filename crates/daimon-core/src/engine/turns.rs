@@ -706,6 +706,7 @@ impl Core {
         if let TurnResult::Completed { files, .. } = &result {
             turn.refused = self.take_files(&turn, files);
         }
+        turn.for_another = self.acts_for(&turn.conversation, Some(&turn)).is_some();
         turn.state = TurnState::Finished {
             result,
             at: self.now,
@@ -1115,6 +1116,7 @@ impl Core {
                     let parts = self.naming_files(turn, parts, files);
                     let (state, lines) = self.said_of(&cid, &o.id, turn, &parts);
                     let stopped = turn.stopped_early.clone();
+                    self.answered_for(&cid, turn.for_another);
                     self.consultation_return(&cid, &parts, stopped, state, &lines);
                     given.push(cid);
                 }
