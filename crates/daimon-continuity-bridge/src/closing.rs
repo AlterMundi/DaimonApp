@@ -413,12 +413,30 @@ fn when_in(e: &Entry, spanish: bool) -> String {
     cordoba(e.written).unwrap_or_else(|| none.into())
 }
 
+/// What somebody wrote, without what the Gateway put before it in a delivery
+/// (`tribu_packet` and `quota_packet`: its name, whose it is, and a blank line).
+fn written_in(e: &Entry) -> &str {
+    let whole = e.text.as_str();
+    if e.origin != "general delivery" || !whole.starts_with("[Gateway ") {
+        return whole;
+    }
+    match whole.split_once("\n\n") {
+        Some((header, words)) if header.contains("]\nAttribution: ") => words
+            .strip_prefix("Original paired human text:\n")
+            .unwrap_or(words),
+        _ => whole,
+    }
+}
+
 /// The beginning of its words, or what it was when it has none.
 fn beginning(e: &Entry, spanish: bool) -> String {
     let words = if e.never_heard() {
         String::new() // Its mark is for whoever reads the history.
     } else {
-        e.text.split_whitespace().collect::<Vec<_>>().join(" ")
+        written_in(e)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
     };
     let sound = e.carried == Some("voice");
     let kind = match (e.carried, spanish) {

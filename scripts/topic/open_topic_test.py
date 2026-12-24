@@ -121,6 +121,21 @@ class Case(unittest.TestCase):
         for secret in ('relay.secret', 'control.secret', 'entry.json.next-core-new'):
             self.assertEqual((at / secret).stat().st_mode & 0o777, 0o600)
 
+    def test_what_the_model_has_beside_its_own_files_is_one_for_all_and_another_harness_of_it_is_left_out(self):
+        (self.model / 'login/home').mkdir(parents=True)
+        (self.model / 'client.json').write_text('{}')
+        (self.model / 'core').mkdir()
+        args = ['--state-dir', f'{self.model}/core/adapter', '--option', f'client={self.model}/client.json', '--env', f'HOME={self.model}/login/home', '--env', f'GONE={self.model}/gone']
+        self.entry['adapter']['args'] = args
+        self.entry['adapters'] = {'codex': {'program': 'x', 'mcp_servers': f'{self.model}/mcp-servers.other.json'}}
+        at = self.at()
+        self.host().stage('t60', at, NEW('100:60', 'Garden'), 'core-new')
+        entry = json.loads((at / 'entry.json.next-core-new').read_text())
+        self.assertNotIn('adapters', entry)
+        self.assertEqual(entry['adapter']['args'], ['--state-dir', f'{at}/core/adapter', '--option', f'client={self.model}/client.json',
+                                                    '--env', f'HOME={self.model}/login/home', '--env', f'GONE={at}/gone'])
+        self.assertEqual((entry['dir'], entry['conversation']['id']), (f'{at}/core', '100:60'))
+
     def test_a_model_whose_files_name_it_in_another_way_opens_nothing(self):
         (self.model / 'mcp-servers.codex.json').write_text('{"mcpServers": {"x": {"env": {"TOPIC": "77001"}}}}')
         with self.assertRaises(open_topic.Refused):

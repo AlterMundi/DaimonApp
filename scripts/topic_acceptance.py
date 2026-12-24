@@ -12,7 +12,9 @@ This script only gathers what the binary cannot know, read only:
 - the entry's configuration, for the `set` cells;
 - the MCP servers the old engine gives the topic (its Gateway's configuration,
   and the topic's own console profile), against the list of the entry: with one
-  that the entry's list lacks, `mcp_servers` is not set, and the server is named;
+  that the entry's list lacks, `mcp_servers` is not set, and the server is named.
+  A topic that only the echo of the deploy canary ever answered had none, and
+  needs no list: the command of its harness's slot says so, not a name;
 - whether the old engine ever gave it a Home publisher (`home_publisher`), from
   that same configuration and its grants, also expired ones: one it never had is
   not lost, so `mcp:home` is then set without one in the entry. What cannot be
@@ -54,6 +56,7 @@ decision, which says which rows are missing and how to clear each.
 import argparse
 import collections
 import contextlib
+import datetime
 import json
 import mmap
 import os
@@ -259,9 +262,13 @@ RENAMED = {'gateway': None, 'hmk': ('hmk', 'dmk', 'dmk_recall'), 'matrix': ('mat
 # engine's two Claude workers and its Muse one name them alike.
 FIELDS = {'sharedDmk': 'hmk', 'matrixFoundation': 'matrix_foundation', 'matrixMessaging': 'matrix_chat',
           'matrixStatusCommand': 'matrix'}
+# The same of the worker that runs `agy`, for Antigravity.
+AGY_FIELDS = {'sharedMemory': 'hmk', 'matrixMessaging': 'matrix_chat', 'matrixStatusCommand': 'matrix'}
 # Servers this cannot name: they count as any, and nothing stands for them.
 UNKNOWN = 'unreadable: '
 CONSOLES = pathlib.Path.home() / '.config/dm-claude-console/topics.json'
+# Where Claude itself logs each MCP server it starts: WORKSPACE/mcp-logs-SERVER/START.jsonl, each line with its session.
+MCP_LOGS = pathlib.Path.home() / '.cache/claude-cli-nodejs'
 
 
 def granted(selection, topic):
@@ -277,6 +284,80 @@ def codex_servers():
     return {'matrix (messages)' if n == 'matrix' else n for n, server in native.items() if server.get('enabled') is not False}
 
 
+def agy_servers(home, workspaces):
+    """The MCP servers `agy` starts by itself, whoever runs it: those of its user directory and of
+    each workspace and the directories above it (docs/core-rewrite-entry.md, "Antigravity")."""
+    out = set()
+    above = {d for w in workspaces for d in (w, *w.parents)}
+    for own in (home / '.gemini/config', *(d / n for d in sorted(above) for n in ('.agents', '_agents'))):
+        try:
+            text = (own / 'mcp_config.json').read_text()
+        except (FileNotFoundError, NotADirectoryError):
+            text = ''
+        # An empty file is one that `agy` wrote itself: it names none.
+        said = json.loads(text) if text.strip() else {}
+        out |= {n for n, server in said.pop('mcpServers', {}).items() if server.get('disabled') is not True}
+        # As the adapter reads it (`config_servers`): anything else that is not an empty list may start one.
+        if any(other != {} for other in said.values()):
+            out.add(f'{UNKNOWN}another list of Antigravity')
+        plugins = own / 'plugins'
+        if (own / 'plugins.json').exists() or plugins.exists() and not (plugins.is_dir() and not any(plugins.iterdir())):
+            out.add(f'{UNKNOWN}the plugins of Antigravity')
+    return out
+
+
+def antigravity_servers(db, config, chat, topic):
+    """What the old engine gives a topic on Antigravity: only its route through `agy` is read."""
+    at = {'chat': chat, 'topic': topic}
+    # A turn with no native session never got to run: it was given nothing.
+    ran = {scope for harness, scope in db.execute('SELECT DISTINCT execution_harness, execution_native_scope FROM turns'
+                                                  f' WHERE native_thread_id IS NOT NULL AND session_id IN {S}', at)
+           if FAMILIES.get(harness) == 'antigravity'}
+    worker = config.get('interaction', {}).get('antigravity_foreground') or {}
+    unread = {f'{UNKNOWN}the own list of antigravity'}
+    if worker.get('agy_cli') is not True or not all((scope or '').startswith('agy-cli/') for scope in ran):
+        return unread
+    try:
+        command = worker['worker_command']
+        profile = json.loads(pathlib.Path(command[command.index('--profile') + 1]).read_text())
+        if profile['adapter'] != 'agy':
+            return unread
+        sessions = db.execute(f'SELECT id, cwd FROM sessions WHERE id IN {S}', at).fetchall()
+        workspaces = {pathlib.Path(w) for w in (profile['cwd'], *(cwd for _, cwd in sessions if cwd))}
+        out = {n for field, n in AGY_FIELDS.items() if profile.get(field)} | agy_servers(pathlib.Path(profile['home']), workspaces)
+        if any(granted(profile.get('homePublisher'), session) for session, _ in sessions):
+            out.add('home_publisher')
+        return out
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return unread  # Never taken as none.
+
+
+def is_echo(config, family):
+    """Whether the slot of a harness runs the echo of the deploy canary (deploy/daimon-deploy/canary_worker.py),
+    which starts no MCP server and has no Home publisher. Its command says so, and never the harness's or the topic's name.
+    It is of the slot as it is now: a turn that has its own native scope is of a real harness that was there before."""
+    slot = config.get('interaction', {}).get(f'{family}_foreground')
+    command = slot.get('worker_command') if isinstance(slot, dict) else None
+    if not isinstance(command, list) or not all(isinstance(c, str) for c in command) or len(command) < 2:
+        return False
+    python, *options, script = command
+    return bool(re.fullmatch(r'python3?(\.\d+)?', pathlib.Path(python).name)) and set(options) <= {'-B', '-I'} \
+        and pathlib.Path(script).parts[-3:] == ('deploy', 'daimon-deploy', 'canary_worker.py')
+
+
+def only_echo(db, config, chat, topic):
+    """Whether the echo is all that ever answered in a topic, and what it has now. The harness it was
+    made with counts for nothing then, nor a turn of another one that failed without a word."""
+    ran = db.execute(f'SELECT execution_harness, execution_native_scope, status, assistant_text FROM turns WHERE session_id IN {S} ORDER BY id',
+                     {'chat': chat, 'topic': topic}).fetchall()
+    chosen = db.execute(f'SELECT harness FROM new_topic_harness WHERE session_id IN {S}', {'chat': chat, 'topic': topic}).fetchall()
+
+    def echo(harness, scope=None):
+        return scope is None and is_echo(config, FAMILIES.get(harness or 'codex', harness))
+    return bool(ran) and echo(*ran[-1][:2]) and all(echo(h) for (h,) in chosen) \
+        and all(echo(h, scope) or status == 'failed' and not said for h, scope, status, said in ran)
+
+
 def old_servers(db, gateway, consoles, chat, topic):
     """The names of the MCP servers the old engine gives a topic, from the
     configuration its workers read. No command, path or credential is kept."""
@@ -284,6 +365,9 @@ def old_servers(db, gateway, consoles, chat, topic):
     if not names:
         return set()  # It ran nothing there.
     config, out = tomllib.loads(pathlib.Path(gateway).read_text()), set()
+    if only_echo(db, config, chat, topic):
+        return out
+    scopes = db.execute(f'SELECT DISTINCT execution_harness, execution_native_scope FROM turns WHERE session_id IN {S}', {'chat': chat, 'topic': topic}).fetchall()
     # A turn that does not say its harness is of before there was another one.
     for family in sorted({FAMILIES.get(n or 'codex', n) for n in names}):
         if family == 'codex':
@@ -296,7 +380,13 @@ def old_servers(db, gateway, consoles, chat, topic):
             if publisher and publisher['chat_id'] == chat and granted(publisher, topic):
                 out.add('home_publisher')
             continue
-        worker = config.get('interaction', {}).get(f'{family}_foreground') if family in ('claude', 'muse') else None
+        echo = is_echo(config, family)
+        if echo and not any(scope and FAMILIES.get(h or 'codex', h) == family for h, scope in scopes):
+            continue
+        if family == 'antigravity':
+            out |= antigravity_servers(db, config, chat, topic)
+            continue
+        worker = config.get('interaction', {}).get(f'{family}_foreground') if family in ('claude', 'muse') and not echo else None
         if not worker:
             # Its servers are in the harness's own files, which differ per route.
             out.add(f'{UNKNOWN}the own list of {family}')
@@ -351,7 +441,7 @@ def old_publisher(db, gateway, consoles, chat, topic):
     sessions = [s for (s,) in db.execute(f'SELECT id FROM sessions WHERE id IN {S}', at)]
     codex = config.get('codex', {}).get('home_publisher')
     look("the Gateway's grant for Codex", lambda: bool(codex) and codex['chat_id'] == chat and grant(codex, topic))
-    if 'codex' in ran:
+    if 'codex' in ran and not only_echo(db, config, chat, topic):
         look("the host's Codex configuration", lambda: any(map(publishes, codex_servers())))
     for name, worker in sorted(config.get('interaction', {}).items()):
         command = worker.get('worker_command', []) if isinstance(worker, dict) else []
@@ -374,9 +464,15 @@ def not_read(db, sessions, chat, topic):
     `sessions` is of (a transcript's file has its session's id), as
     (harness, what it is)."""
     read = {pathlib.Path(p).stem for p in sessions}
-    ran = db.execute(f'SELECT DISTINCT execution_harness, native_thread_id FROM turns WHERE session_id IN {S}',
-                     {'chat': chat, 'topic': topic}).fetchall()
-    ran = {(FAMILIES.get(h or 'codex', h), native) for h, native in ran}
+    at = {'chat': chat, 'topic': topic}
+    # A turn with no native session whose instruction the engine kept as never sent was given nothing.
+    phases = {}
+    for turn, phase, native in db.execute("SELECT json_extract(doc, '$.local_turn'), phase, json_extract(doc, '$.native_thread')"
+                                          f' FROM interaction_instructions WHERE session_id IN {S}', at):
+        phases.setdefault(turn, set()).add((phase, native))
+    ran = {(FAMILIES.get(h or 'codex', h), native) for turn, h, native in db.execute(
+               f'SELECT id, execution_harness, native_thread_id FROM turns WHERE session_id IN {S}', at)
+           if native or phases.get(turn) != {('retained_unsent', None)}}
     out = sorted((h, f'the {h} session {native}') for h, native in ran if native and native not in read)
     # Turns that name no session, in a topic with none read.
     if not read and ('claude', None) in ran and not any(h == 'claude' for h, _ in out):
@@ -398,21 +494,100 @@ def naming(path, word):
                 at = whole.find(word, end)
 
 
+def when(text):
+    """A time of the old store: ISO, or `@seconds` as the way back writes it. None if it is neither."""
+    try:
+        return datetime.datetime.fromtimestamp(int(text[1:]), datetime.UTC) if text.startswith('@') \
+            else datetime.datetime.fromisoformat(text).astimezone(datetime.UTC)
+    except (AttributeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def logged_servers(db, session, chat, topic, known, copies=()):
+    """The servers Claude logged for one of its sessions, for when its transcript is not
+    here; None if they do not say. Which it called is not there: all count. Those logs
+    write a name with `-` for any other mark: it is given as `known` has it. Claude
+    deletes them after some weeks, file by file: `copies` are directories like MCP_LOGS,
+    kept from before, and what any of them has counts."""
+    at = {'chat': chat, 'topic': topic, 'session': session}
+    times = [when(t) for start, end in db.execute(f'SELECT started_at, completed_at FROM turns WHERE native_thread_id = :session AND session_id IN {S}', at)
+             for t in (start, end or start)]
+    if not times or None in times:
+        return None
+    first, last, near = min(times), max(times), datetime.timedelta(minutes=10)
+    found, kept = {}, []
+    for file in {f for d in (MCP_LOGS, *copies) for f in pathlib.Path(d).glob('*/mcp-logs-*/*.jsonl')}:
+        try:
+            began, written = datetime.datetime.strptime(file.stem, '%Y-%m-%dT%H-%M-%S-%fZ').replace(tzinfo=datetime.UTC), file.stat().st_mtime
+        except (ValueError, FileNotFoundError):
+            continue
+        kept.append(written)
+        # A process that was there before its first turn may have served it.
+        if first - datetime.timedelta(days=1) <= began <= last + near and any(json.loads(line).get('sessionId') == session for line in naming(file, session.encode())):
+            name = file.parent.name.removeprefix('mcp-logs-')
+            found[name] = min(began, found.get(name, began))
+    # Those that begin after its first turn are what is left of them: they do not say it all. Nor do they when
+    # its first turn is before the last line of every file there is: others of then were deleted, and one that went on stayed.
+    if not found or min(found.values()) > first + near or min(kept) > (first + near).timestamp():
+        return None
+    named = {re.sub('[^A-Za-z0-9-]', '-', n): n for n in sorted(known)}
+    return {named.get(n, n) for n in found if n != 'daimon'}  # as in a transcript: the controller is the core's own
+
+
+# What Claude answers in the place of a server that it cannot sign in to: no call reached it.
+NO_SIGN_IN = re.compile(r'Incompatible auth server\b.*\bdoes not support dynamic client registration')
+
+
+def refused_calls(file):
+    """The calls of a transcript that ended at a sign-in that cannot be made, by their id."""
+    out = set()
+    for line in naming(file, b'Incompatible auth server'):
+        content = (json.loads(line).get('message') or {}).get('content')
+        for c in content if isinstance(content, list) else []:
+            if isinstance(c, dict) and c.get('type') == 'tool_result' and c.get('is_error') is True:
+                said = c.get('content')
+                if isinstance(said, list):
+                    said = said[0].get('text') if len(said) == 1 and isinstance(said[0], dict) else None
+                if isinstance(said, str) and NO_SIGN_IN.match(said.strip()):
+                    out.add(c.get('tool_use_id'))
+    return out - {None}
+
+
 def session_servers(path):
-    """{server: calls} of a Claude session's own transcript and its subagents':
-    every MCP server it was ever offered. Names only."""
-    out, name, path = {}, re.compile(r'mcp__(.+?)__'), pathlib.Path(path)
+    """({server: calls}, {server: calls refused at sign-in}) of a Claude session's
+    own transcript and its subagents': in the first, every MCP server it was ever
+    offered, without the calls of the second. Names only."""
+    out, refused, name, path = {}, {}, re.compile(r'mcp__(.+?)__'), pathlib.Path(path)
     for file in (path, *sorted((path.with_suffix('') / 'subagents').glob('**/*.jsonl'))):
+        shut = refused_calls(file)
         for line in naming(file, b'"mcp__'):
             said = json.loads(line)
             offered = (said.get('attachment') or {}).get('addedNames') or []
             content = (said.get('message') or {}).get('content')
-            calls = [c.get('name', '') for c in content if isinstance(c, dict) and c.get('type') == 'tool_use'] \
+            calls = [(c.get('name', ''), c.get('id')) for c in content if isinstance(c, dict) and c.get('type') == 'tool_use'] \
                 if isinstance(content, list) else []
-            for tool, n in [*((t, 0) for t in offered if isinstance(t, str)), *((t, 1) for t in calls)]:
+            for tool, n in [*((t, 0) for t in offered if isinstance(t, str)), *((t, 0 if i in shut else 1) for t, i in calls)]:
                 if m := name.match(tool):
                     out[m[1]] = out.get(m[1], 0) + n
-    return out
+            for tool, i in calls:
+                if i in shut and (m := name.match(tool)):
+                    refused[m[1]] = refused.get(m[1], 0) + 1
+    return out, refused
+
+
+def read_entry(path):
+    """An entry's configuration, as it will be installed. A staged one (NAME.next-REL) names its files by
+    the place where they will be: its list of MCP servers is the one staged beside it, also when an older
+    one is installed there."""
+    path = pathlib.Path(path)
+    entry = json.loads(path.read_text())
+    _, staged, release = path.name.partition('.next-')
+    for adapter in (entry.get('adapter'), *(entry.get('adapters') or {}).values()) if staged else ():
+        if isinstance(adapter, dict) and adapter.get('mcp_servers'):
+            beside = path.with_name(f'{pathlib.Path(adapter["mcp_servers"]).name}.next-{release}')
+            if beside.is_file():
+                adapter['mcp_servers'] = str(beside)
+    return entry
 
 
 def listed(entry):
@@ -447,13 +622,19 @@ def lost(old, new):
     return sorted(n for n in old if (same := RENAMED.get(n, (n,))) and not set(same) & set(new))
 
 
-def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door=None, gateway=None):
+def is_arbiter(gateway, chat, topic):
+    """Whether the old engine's configuration names it as an arbiter now."""
+    config = tomllib.loads(pathlib.Path(gateway).read_text()).get('interaction') or {}
+    return config.get('chat_id') == chat and any(a['topic_id'] == topic for a in config.get('arbiter_topics') or [])
+
+
+def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door=None, gateway=None, echo=False, common=False):
     if name.startswith('gateway.'):
         # Of the Gateway, not of the entry: in its `[interaction]`, or for one of its bodies.
         config = tomllib.loads(pathlib.Path(gateway).read_text()).get('interaction') or {}
         return any(t.get(name[8:]) for t in (config, *config.values()) if isinstance(t, dict))
     if name == 'mcp_servers':
-        return bool(listed(entry)) and not missing
+        return (bool(listed(entry)) or echo) and not missing
     if name == 'mcp:home' and publisher == 'never':
         return True  # It loses nothing, and its session is told that it has none.
     if name == 'new_topic_door':
@@ -461,10 +642,9 @@ def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door
     if name.startswith('mcp:'):
         return any(name[4:] in n for n in listed(entry))
     if name == 'arbiter':
-        # Only one that others consulted has to be one: who asks sets nothing.
-        # With no quota it is there and empty.
-        return isinstance(entry.get('arbiter'), dict) or not db.execute(
-            'SELECT count(*) FROM arbiter_consultations WHERE arbiter_chat = ? AND arbiter_topic = ?', (chat, topic)).fetchone()[0]
+        # Only one that is an arbiter in the old engine now has to be one: who asks sets
+        # nothing, nor who was one. With no quota it is there and empty.
+        return isinstance(entry.get('arbiter'), dict) or not is_arbiter(gateway, chat, topic)
     if name == 'role':
         # Asked of who uses a row of the general's.
         return (entry.get('role') or {}).get('name') == 'general'
@@ -473,8 +653,9 @@ def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door
     value = entry
     for part in name.split('.'):
         value = value.get(part) if isinstance(value, dict) else None
-    if name == 'app_stream' and value:
-        # The app reads the topic through its session of the paired human.
+    if name == 'app_stream' and value and not common:
+        # The app reads the topic through its session of the paired human. The common one is no topic
+        # that exists: each has its session, asked for here, before its own entry starts.
         return bool(db.execute('SELECT count(*) FROM sessions WHERE chat_id = ? AND thread_id = ? AND creator_user_id = ?',
                                (chat, topic, human)).fetchone()[0])
     return bool(value)
@@ -653,7 +834,7 @@ def words(given, db, human, chat, answers=()):
 
 
 def make(key, entry, store, gateway, wanted, record, given=(), now=None, replaces=None, sessions=(), consoles=CONSOLES, answers=(), own=False,
-         given_to=None, new_topics=None):
+         given_to=None, new_topics=None, mcp_logs=()):
     if entry['conversation']['id'] != key:
         raise ValueError(f'the entry configuration serves {entry["conversation"]["id"]}, not {key}')
     if not re.fullmatch(r'-?[1-9][0-9]*:(0|[1-9][0-9]*)', key):
@@ -674,20 +855,31 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
         found = [evidence(db, terms - servers, entry if place == measured[0] else None, human, *place) for place in measured]
         # Declared for a topic, or used by its session: it must have it. The rest
         # a session was offered (its account's connectors, a plugin's) is only named.
-        had, seen_there, unread, gave, unknown = set(), {}, set(), set(), set()
+        had, seen_there, refused, from_logs, unread, gave, unknown = set(), {}, {}, {}, set(), set(), set()
         for place in measured:
             for kept, new in zip((gave, unknown), old_publisher(db, gateway, consoles, *place), strict=True):
                 kept |= set(new)
             had |= old_servers(db, gateway, consoles, *place)
-            unread |= set(not_read(db, sessions, *place))
+            for harness, what in not_read(db, sessions, *place):
+                session = what.removeprefix('the claude session ')
+                logged = logged_servers(db, session, *place, {*listed(entry), *RENAMED, *FIELDS.values()}, mcp_logs) if session != what else None
+                if logged is None:
+                    unread.add((harness, what))
+                else:
+                    from_logs[session] = sorted(logged)
+                    had |= logged
         # Only its own transcript tells what a Claude session used beyond its
         # configuration: one not read may have used any server.
         had |= {f'{UNKNOWN}{what}, not given with --session' for harness, what in unread if harness == 'claude'}
         for path in sessions:
-            for n, calls in session_servers(path).items():
-                seen_there[n] = seen_there.get(n, 0) + calls
+            for total, new in zip((seen_there, refused), session_servers(path), strict=True):
+                for n, calls in new.items():
+                    total[n] = total.get(n, 0) + calls
         had |= {n for n, calls in seen_there.items() if calls and n != 'daimon'}
         missing = lost(had, listed(entry))
+        # The echo of the deploys had no server, and needs no list.
+        config = tomllib.loads(pathlib.Path(gateway).read_text())
+        echo = all(only_echo(db, config, *place) for place in measured)
         gave |= {f'its server {n}' for n in had if publishes(n) and not n.startswith(UNKNOWN)}
         unknown |= {n.removeprefix(UNKNOWN) for n in had if n.startswith(UNKNOWN)}
         publisher = 'had' if gave else 'unknown' if unknown else 'never'
@@ -705,7 +897,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             'catalogue_sha256': wanted['catalogue_sha256'], 'accepted_commit': record['commit'],
             'made_at': int(time.time() * 1000) if now is None else now,
             'measured': [f'{c}:{t}' for c, t in measured], 'evidence': {t: max(f.get(t, 0) for f in found) for t in sorted(terms)},
-            'settings': {s: is_set(s, entry, db, human, chat, topic, missing, publisher, door, gateway)
+            'settings': {s: is_set(s, entry, db, human, chat, topic, missing, publisher, door, gateway, echo, given_to == 'common')
                          for s in sorted({s for r in wanted['rows'] for s in r['settings']})},
             'own': bool(own or let_go or replaces),
             'words': let_go,
@@ -715,9 +907,16 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
                                'entry': any(map(publishes, listed(entry)))},
             # The switch of a topic that opens by itself, as this host has it now, and whether this one uses it.
             'new_topic_door': door,
-            'mcp_servers': {'old': sorted(had), 'new': sorted(listed(entry)), 'lost': missing,
+            'mcp_servers': {'echo': echo, 'old': sorted(had), 'new': sorted(listed(entry)), 'lost': missing,
                             'sessions_not_read': sorted(what for _, what in unread),
-                            'offered_unused': lost({n for n, calls in seen_there.items() if not calls} - had, listed(entry))},
+                            # Its transcript is not here: what Claude's own logs of its servers name for it, called or not.
+                            'from_mcp_logs': from_logs,
+                            'offered_unused': lost({n for n, calls in seen_there.items() if not calls} - had - set(refused), listed(entry)),
+                            # It called these, and no call ever got past a sign-in that cannot be made: no capability it had.
+                            'never_signed_in': {n: calls for n, calls in sorted(refused.items()) if n not in had}},
+            # Asked of it only if it is one now; who consulted it before is told, and asks nothing.
+            'arbiter': {'now': is_arbiter(gateway, chat, topic), 'consulted': db.execute(
+                'SELECT count(*) FROM arbiter_consultations WHERE arbiter_chat = ? AND arbiter_topic = ?', (chat, topic)).fetchone()[0]},
         }
 
 
@@ -759,6 +958,9 @@ def main():
     p.add_argument('--session', action='extend', nargs='+', default=[], metavar='TRANSCRIPT',
                    help="the native Claude sessions of the topic, all of them, each with its copy in every account: a server"
                         " that one used counts too. With one not given, mcp_servers is not set")
+    p.add_argument('--mcp-logs', action='append', default=[], metavar='DIR',
+                   help="a copy of Claude's own logs of its MCP servers (%s), made before it deleted some, with the time of each file: read"
+                        ' with those of now for a session whose transcript is not here' % MCP_LOGS)
     p.add_argument('--consoles', default=CONSOLES, help="the old engine's selection of consoles (%(default)s)")
     p.add_argument('--record', help='the acceptance record, when it is already here (else the one its release carries, or fetched with gh)')
     a = p.parse_args()
@@ -767,9 +969,9 @@ def main():
         _, wanted = flag(a.flag)
         v1_acceptance.stamped(pathlib.Path(a.flag).parent, wanted['commit'])
         record = v1_acceptance.read_record(a.record, wanted['commit']) if a.record else v1_acceptance.release(wanted['commit'])
-        entry = json.loads(pathlib.Path(a.entry).read_text())
+        entry = read_entry(a.entry)
         report = make(a.key, entry, a.store, a.gateway, wanted, record, a.word,
-                      replaces=a.replaces, sessions=a.session, consoles=a.consoles, answers=a.answers, own=a.own,
+                      replaces=a.replaces, sessions=a.session, consoles=a.consoles, answers=a.answers, own=a.own, mcp_logs=a.mcp_logs,
                       given_to=a.given_to, new_topics=flag(a.flag, 'new-topics', store=entry['flag_store'])[1])
         if not any(n for e, n in report['evidence'].items() if not e.startswith(('command:', 'harness:', 'surface:'))):
             print(f'{" and ".join(report["measured"])}: no use in the store. If it takes over another conversation, name that one with --replaces', file=sys.stderr)
@@ -792,6 +994,12 @@ def main():
             print(f'not read, of another harness (its servers are not compared): {", ".join(other)}', file=sys.stderr)
         if servers['offered_unused']:
             print(f'its session was also offered, and never used: {", ".join(servers["offered_unused"])}', file=sys.stderr)
+        for session, names in servers['from_mcp_logs'].items():
+            print(f'the claude session {session} has no transcript here: its servers are read from the MCP logs: {", ".join(names)}', file=sys.stderr)
+        if servers['never_signed_in']:
+            print(f'it called these, and every call failed at a sign-in that cannot be made, so they are not asked of it: {json.dumps(servers["never_signed_in"])}', file=sys.stderr)
+        if (arbiter := report['arbiter'])['consulted'] and not arbiter['now']:
+            print(f'it was consulted as an arbiter {arbiter["consulted"]} times, and the old engine no longer has it as one: it is not asked to be', file=sys.stderr)
         for row, pair in report['answers'].items():
             print(f'{row}\n  {pair["form"]}\n  {pair["question"]}\n  {pair["answer"]}', file=sys.stderr)
         for whole in dict.fromkeys(pair['message'] for pair in report['answers'].values()):

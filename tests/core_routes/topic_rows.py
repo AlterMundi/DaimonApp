@@ -766,9 +766,10 @@ def moved_servers(route):
         gateway.write_text(f'[codex]\n[interaction.claude_foreground]\nworker_command=["x", "--profile", "{old}/owner.json"]\n')
         with contextlib.closing(sqlite3.connect(':memory:')) as db, codex_home(old):
             db.executescript("""CREATE TABLE sessions(id, chat_id, thread_id); CREATE TABLE new_topic_harness(session_id, harness);
-                CREATE TABLE turns(id, session_id, execution_harness); CREATE TABLE interaction_creations(entry_chat, topic, doc);""")
+                CREATE TABLE turns(id, session_id, execution_harness, execution_native_scope, native_thread_id, status, assistant_text);
+                CREATE TABLE interaction_creations(entry_chat, topic, doc);""")
             db.execute('INSERT INTO sessions VALUES(1, ?, 8)', (CHAT,))
-            db.execute('INSERT INTO turns VALUES(1, 1, ?)', (topic_acceptance.FAMILIES[route],))
+            db.execute("INSERT INTO turns VALUES(1, 1, ?, 'scope', 'native', 'completed', 'done')", (topic_acceptance.FAMILIES[route],))
             had = topic_acceptance.old_servers(db, gateway, old / 'none.json', CHAT, 8)
         assert had == {'drive', 'hmk'}, had
         entry = {'conversation': {'harness': route}, 'adapter': {'mcp_servers': listed(old, [{'name': 'drive', **SERVER}])}}

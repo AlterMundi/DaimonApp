@@ -4384,7 +4384,7 @@ async fn global_stop_transaction_reverts_and_alerts_when_resume_cannot_verify() 
     assert!(!app.shared.store.stop_fenced(work).unwrap());
     assert_eq!(producer_state(&app, 100), before);
     let alerts: i64 = app.shared.store.test_query_i64(&format!(
-        "SELECT COUNT(*) FROM goal_recovery_alert_outbox WHERE producer='gateway-fixture' AND incident='global-stop-{}' AND json_extract(payload,'$.problem_code')='global_stop_reverted'",
+        "SELECT COUNT(*) FROM goal_recovery_alert_outbox WHERE producer='gateway-fixture' AND incident='global-stop-{}' AND json_extract(payload,'$.problem_code')='dispatch_unresolved'",
         op.id
     ));
     assert_eq!(alerts, 1);

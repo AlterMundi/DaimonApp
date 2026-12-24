@@ -5,13 +5,25 @@ scripts/topic/deploy-topic.sh, with a fake Bot API, a fake harness, and a fake
 `systemctl` that runs the units' own commands. The only act on the host is the
 timer's: `open_topic.py tick` every second.
 
-Not real here, and said: the report of acceptance is made by the real script
-and judged by the real binary, but it says that the run of this commit passed
-and that the entry has every setting and lost no server (a development build
-has no such run, and both engines' harnesses are fake ones). That the class of the Topics a person opens is
-accepted is written by hand in the flag store: no release makes that report
-yet, and without it they are the old engine's. topic-unfinished.py, which reads
-the transcripts of real harnesses, is a stub.
+The gate is the release's own, whole: its files are those of
+scripts/topic/release-files.txt, no setting is given to it, and the entries it
+reads have what those of a host have (tests/host_entry.py). Where a case needs a
+refusal, a setting is taken from the model. The binaries carry their commit, so
+they are built from one.
+
+Not real here, and what may differ on a host:
+- the record that this commit passed its run on master: made here for it, by the
+  same code. On a host it is the one of that run, or the release has none;
+- `systemctl` runs each unit's ExecStart and nothing else of it: no order, no
+  slice, no restart, no limit of time of the timer's own unit;
+- the harness is the reference adapter. It checks its list of servers and starts
+  none; a real one signs in, starts them, and takes longer to be there;
+- the harness of the old engine, its list of servers and Telegram are fakes, the
+  last with no limit of messages; the relay is the real one;
+- topic-unfinished.py, asked before an upgrade or a stop and not before an
+  opening, reads the transcripts of real harnesses: here it always says none;
+- the service of alerts takes each one, which is checked against its contract;
+- no memory or disk is asked to be free, but where a case asks for it.
 
 O1. a person opens a Topic and writes: they are answered in it. The Topic is
     told what it does not have yet, and its health says the same. The gate of
@@ -77,9 +89,16 @@ from j_rewrite_entry import ADAPTER, ENTRY, FLAG, Rig, cli, report, wait
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'dashboard'))
-sys.path.insert(0, str(REPO / 'scripts/topic'))
+sys.path[:0] = [str(REPO / 'scripts/topic'), str(REPO / 'scripts'), str(REPO / 'tests')]
 from alerts_contract import validate  # noqa: E402
+import host_entry  # noqa: E402
+import v1_acceptance  # noqa: E402
 from owed import owed  # noqa: E402
+
+RECORD = 'v1-acceptance-record.json'
+COMMIT = json.loads(subprocess.run([FLAG, 'acceptance'], capture_output=True, text=True, timeout=20).stdout)['commit']
+if not re.fullmatch('[0-9a-f]{40}', COMMIT):
+    sys.exit(f'the gate takes no release that was not built from a commit: these binaries are of {COMMIT}. Commit, and build again')
 
 SYSTEMCTL = r'''#!/usr/bin/env python3
 """systemctl --user, for the units of this test: it runs their ExecStart."""
@@ -146,39 +165,13 @@ with open(pathlib.Path(sys.argv[1]), 'a') as out:
     out.write(json.dumps(value) + '\\n')
 print(json.dumps({**{k: value[k] for k in ('schema', 'producer_id', 'incident_id', 'revision')}, 'accepted_at': value['updated_at'], 'idempotent': False}))
 '''
-ACCEPT = f'''import json, pathlib, sys
-sys.path.insert(0, {str(REPO / 'scripts')!r})
-import topic_acceptance as gate
-gate.old_servers = lambda *_: set()
-key, given = sys.argv[1], sys.argv[2:]
-at = lambda name: given[given.index(name) + 1] if name in given else None
-if at('--for') == 'common':
-    sys.exit('written by hand in this journey')
-with open('ASKED', 'a') as out:
-    out.write(key + '\\n')
-wanted, entry = gate.flag(at('--flag'))[1], json.loads(pathlib.Path(at('--entry')).read_text())
-passed = {{**wanted, 'commit': '0' * 40}}
-report = gate.make(key, entry, at('--store'), at('--gateway'), passed, passed, given_to=at('--for'),
-                   new_topics=gate.flag(at('--flag'), 'new-topics', store=entry['flag_store'])[1])
-# The switch is the host's own; the rest of what the model has is not of this journey.
-real = {{'new_topic_door': report['settings']['new_topic_door']}}
-report.update(commit=wanted['commit'], accepted_commit=wanted['commit'], settings={{**dict.fromkeys(report['settings'], True), **real}})
-if at('--for') != 'birth':  # one that moves: its harness, which is a fake one here, counts as the one it had
-    with gate.open_store(at('--store')) as db:
-        had = gate.harnesses(db, None, *map(int, key.split(':')))
-    report['evidence'].update({{e: int(e in had) for e in report['evidence'] if e.startswith('harness:')}})
-pathlib.Path(at('--out')).write_text(json.dumps(report))
-code, said = gate.judge(at('--flag'), key, at('--out'), entry['flag_store'], at('--for'))
-print(json.dumps(said))
-sys.exit(code)
-'''
 
 
 class Host:
     """This host's own part: releases, the model Topic, units, the timer."""
 
-    def __init__(self, x, home):
-        self.x, self.home, self.releases = x, home, x.root / 'releases'
+    def __init__(self, x, home, accepted=True):
+        self.accepted, self.x, self.home, self.releases = accepted, x, home, x.root / 'releases'
         self.state = self.home / '.local/state'
         self.units = self.home / '.config/systemd/user'
         self.alerts = x.root / 'alerts.jsonl'
@@ -188,26 +181,30 @@ class Host:
         for name, text in (('systemctl', SYSTEMCTL), ('alert.py', ALERT), ('unfinished.py', 'print(0)\n')):
             (tools / name).write_text(text)
         (tools / 'systemctl').chmod(0o755)
-        self.asked = tools / 'asked'
         self.release('core-one')
         self.release('core-two')
         token = self.home / 'bot.token'
         api, token_text = x.bot.api.rsplit('/bot', 1)
         token.write_text(token_text)
-        self.env = {**os.environ, 'HOME': str(self.home), 'PATH': f'{tools}:{os.environ["PATH"]}',
+        self.env = {**{k: v for k, v in os.environ.items() if k != 'CODEX_HOME'}, 'HOME': str(self.home), 'PATH': f'{tools}:{os.environ["PATH"]}',
                     'DAIMON_CORE_RELEASES': str(self.releases), 'DAIMON_TOPIC_UNFINISHED': str(tools / 'unfinished.py'),
                     'DAIMON_WAY_BACK_TMP': str(x.root)}
         s = self.state / 'daimon-model'
+        host_entry.host_servers(self.home)
+        real = host_entry.settings(self.home, s, x.rewrite)
         self.entry = {
+            **real,
             'dir': str(s / 'core'),
-            'adapter': {'program': str(self.releases / 'core-one/bin/daimon-reference-adapter'), 'profile': 'journey', 'args': []},
-            'conversation': {'id': f'{x.chat}:77001', 'name': 'Model', 'harness': 'reference', 'seed_file': str(s / 'seed.md')},
+            'adapter': {'program': str(self.releases / 'core-one/bin/daimon-reference-adapter'), 'profile': 'journey', **real['adapter']},
+            'conversation': {'id': f'{x.chat}:77001', 'name': 'Model', 'harness': host_entry.HARNESS, 'seed_file': str(s / 'seed.md')},
             'flag_store': str(x.store), 'telegram': 'http://127.0.0.1:18801/bot', 'telegram_pacing_ms': 0, 'status': '127.0.0.1:18802',
             'ready_file': str(s / 'ready.json'), 'human': '100', 'being': 'test-being', 'embodiment': 'test-body',
-            'core': {'turn_deadline_ms': 20000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
+            'core': {**real['core'], 'turn_deadline_ms': 20000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
             'cross_engine': False, 'ask_outside': True, 'door': str(s / 'door/door.sock'),
+            # As the model of a real host: the app reads its Topics.
+            'app_stream': {'store': str(x.j.root / 'state.sqlite')},
             'relay_secret': str(s / 'relay.secret'), 'control_secret': str(s / 'control.secret'),
-            'alerts': {'command': [sys.executable, str(tools / 'alert.py'), str(self.alerts)], 'producer_id': 'daimon-journey',
+            'alerts': {**real['alerts'], 'command': [sys.executable, str(tools / 'alert.py'), str(self.alerts)], 'producer_id': 'daimon-journey',
                        'receiving_scope': 'body', 'resource_ref': 'daimon-journey'}}
         self.model('core-one')
         (self.units / 'daimon-model.service').write_text(f'''[Unit]
@@ -237,7 +234,10 @@ Restart=on-failure
 [Install]
 WantedBy=default.target
 ''')
-        self.conf = {'model': 'model', 'gateway': str(x.j.config), 'old_store': str(x.j.root / 'state.sqlite'), 'memory_gb': 0,
+        if not accepted:  # its units, for the model of the births
+            for unit in ('daimon-model', 'daimon-model-relay'):
+                (self.units / f'{unit}.service'.replace('model', 'birth')).write_text(self.of_births((self.units / f'{unit}.service').read_text()))
+        self.conf = {'model': 'model' if accepted else 'birth', 'gateway': str(x.j.config), 'old_store': str(x.j.root / 'state.sqlite'), 'memory_gb': 0,
                      'disk_gb': 0, 'ports': [18840 + 10 * (os.getpid() % 200), 18849 + 10 * (os.getpid() % 200)]}
         self.over = threading.Event()
         self.timer = None
@@ -248,13 +248,32 @@ WantedBy=default.target
         (self.releases / name / 'bin').mkdir()
         for binary, to in (('daimon-entry', ENTRY), ('daimon-reference-adapter', ADAPTER), ('daimon-engine-flag', FLAG)):
             (self.releases / name / 'bin' / binary).symlink_to(to)
+        # Its files are those that a release carries, each at its place.
+        for line in (REPO / 'scripts/topic/release-files.txt').read_text().split():
+            to = self.releases / name / line
+            to.parent.mkdir(parents=True, exist_ok=True)
+            if line == RECORD:
+                to.write_text(json.dumps(v1_acceptance.record(COMMIT, (REPO / 'docs/ecosystem-capability-catalog.md').read_text())))
+            else:
+                shutil.copy(REPO / line, to)
         shutil.copy(REPO / 'scripts/m5/telegram_relay.py', self.releases / name / 'scripts')
-        # The gate of this release: what it measures is real, and what this journey cannot have is given.
-        (self.releases / name / 'scripts/topic_acceptance.py').write_text(ACCEPT.replace('ASKED', str(self.asked)))
 
     def model(self, release):
         self.entry['adapter']['program'] = str(self.releases / release / 'bin/daimon-reference-adapter')
         (self.state / 'daimon-model/entry.json').write_text(json.dumps(self.entry))
+        if not self.accepted:  # a model of the births that lacks one setting that a person's new Topic needs: the gate itself refuses their class
+            at = self.state / 'daimon-birth'
+            at.mkdir(exist_ok=True)
+            lacks = {k: v for k, v in self.entry.items() if k != 'app_stream'}
+            host_entry.servers(at / 'mcp-servers.json')
+            (at / 'entry.json').write_text(self.of_births(json.dumps(lacks)))
+
+    @staticmethod
+    def of_births(text):
+        """What the model has, for the one of the births."""
+        for of, to in (('daimon-model', 'daimon-birth'), ('18801', '18811'), ('18802', '18812'), ('77001', '77011')):
+            text = text.replace(of, to)
+        return text
 
     def configure(self, **change):
         path = self.home / '.config/daimon-core/open-topic.json'
@@ -262,7 +281,7 @@ WantedBy=default.target
         path.with_suffix('.new').replace(path)
 
     def do(self, *args):
-        done = subprocess.run([sys.executable, '-B', str(REPO / 'scripts/topic/open_topic.py'), *args], capture_output=True, text=True,
+        done = subprocess.run([sys.executable, '-B', str(self.releases / 'core-one/scripts/topic/open_topic.py'), *args], capture_output=True, text=True,
                               env=self.env, timeout=400)
         if done.stdout.strip() or done.returncode:
             self.said.append(done.stdout + done.stderr)
@@ -271,7 +290,7 @@ WantedBy=default.target
     def start_timer(self):
         def ticks():
             while not self.over.wait(1):
-                self.ticking = subprocess.Popen([sys.executable, '-B', str(REPO / 'scripts/topic/open_topic.py'), 'tick'], stdout=subprocess.PIPE,
+                self.ticking = subprocess.Popen([sys.executable, '-B', str(self.releases / 'core-one/scripts/topic/open_topic.py'), 'tick'], stdout=subprocess.PIPE,
                                                 stderr=subprocess.STDOUT, text=True, env=self.env, start_new_session=True)
                 if (said := self.ticking.communicate(timeout=400)[0]).strip():
                     self.said.append(said)
@@ -291,7 +310,7 @@ WantedBy=default.target
         path.with_name(f'{tool}.new').replace(path)
 
     def deploy(self, *args):
-        return subprocess.run(['bash', str(REPO / 'scripts/topic/deploy-topic.sh'), *args], capture_output=True, text=True, env=self.env, timeout=300)
+        return subprocess.run(['bash', str(self.releases / 'core-one/scripts/topic/deploy-topic.sh'), *args], capture_output=True, text=True, env=self.env, timeout=300)
 
     def release_of(self, name):
         """The release that its configuration and its two units name."""
@@ -316,6 +335,10 @@ WantedBy=default.target
     def record(self, name):
         path = self.state / f'daimon-{name}/opening.json'
         return json.loads(path.read_text()) if path.exists() else None
+
+    def judged(self):
+        """The Topics that the gate was asked for at their birth."""
+        return sorted(p.parent.name.removeprefix('daimon-') for p in self.state.glob('daimon-t*/acceptance.verdict'))
 
     def told(self):
         """Every alert of the opener, each a valid one of the contract. An entry that cannot serve raises its own."""
@@ -359,26 +382,22 @@ def host(on=True, accepted=True, flag=''):
     # A short path of its own: the name of a socket has at most 107 bytes.
     short = tempfile.TemporaryDirectory(prefix='o-', dir='/tmp')
     home = pathlib.Path(short.name)
-    identity = home / 'identity.md'
-    identity.write_text('I am the daimon of this test.\n')
-    identity.chmod(0o600)
+    identity = home / 'identity.md'  # of #Rewrite, set up by hand
+    host_entry.private(identity, 'I am the daimon of this test.\n')
     overheard(home / 'adapter')
     theirs = {} if on else {'standing_identity': str(identity), 'adapter': {'program': str(home / 'adapter'), 'profile': 'journey', 'args': []}}
     x = Rig(True, door=True, settings={'ask_outside': True, **theirs}, flag=lambda _: (
         f'new_topic_door = "{home}/.local/state/daimon-t{{thread}}/door/door.sock"\n{flag}' if on else ''))
     h = None
     try:
-        h = Host(x, home)
+        h = Host(x, home, accepted)
         if on:
             h.configure()
-        if on and accepted:
-            # As the opener's `common` leaves it when the catalog shows all that such a Topic uses.
-            write(x, "INSERT INTO meta VALUES('common_topic', ?)", json.dumps({'class': 'class:always'}))
-            write(x, "INSERT INTO meta VALUES('class:always', ?)", json.dumps({
-                'commit': cli('acceptance')['commit'], 'report_sha256': '', 'words': {}, 'class': 'class:always', 'until': int(time.time() * 1000) + 3600_000}))
         h.start_timer()
         if on:  # before its first tick a Topic is still the old engine's
             wait('it works', lambda: worked(x), 30)
+            if accepted:  # the opener's own report of the class of a Topic that a person opens
+                wait('such a Topic is accepted', lambda: common(x, h), 60)
         yield x, h
     except BaseException:
         if h:
@@ -399,6 +418,17 @@ def write(x, sql, *args):
 def worked(x):
     with contextlib.closing(rw.sqlite3.connect(x.store)) as db:
         return db.execute("SELECT 1 FROM meta WHERE key = 'opener_worked_at'").fetchone()
+
+
+def common(x, h):
+    """The verdict of the class of the Topics that a person opens, once the store has it."""
+    path = h.state / 'daimon-open-topic/common.verdict'
+    if not path.exists():
+        return False
+    verdict = json.loads(path.read_text())
+    assert verdict['passed'], verdict['said']
+    with contextlib.closing(rw.sqlite3.connect(x.store)) as db:
+        return db.execute("SELECT 1 FROM meta WHERE key = 'common_topic'").fetchone()
 
 
 def posts(x, thread, needle=''):
@@ -437,8 +467,6 @@ def ask(x, h, thread, answer, seconds=90, times=1):
 
 def o1():
     with host() as (x, h):
-        h.entry['standing_identity'] = str(h.home / 'identity.md')
-        h.model('core-one')
         program = h.releases / 'core-one/bin/daimon-reference-adapter'
         overheard(program)
         person_opens(x, 60, 'Garden')
@@ -455,13 +483,17 @@ def o1():
         assert health['new_topic_door'] == {'on': True, 'gateway': True, 'opener': True}, health['new_topic_door']
         assert {k: switch[k] for k in ('on', 'gateway', 'opener', 'born', 'asked')} == {**health['new_topic_door'], 'born': True, 'asked': True}, switch
         given = pathlib.Path(f'{program}.told').read_text()
+        assert health['app_stream']['ok'] and 'app_stream' in entry, health
         assert lacks and 'tg-topic-conversation' not in lacks and 'What this topic may not have yet' in given and all(f'- {row}: ' in given for row in lacks), lacks
-        assert set(json.loads(verdict['said'])['open_at_birth']) <= set(lacks), verdict
-        counts = {'opened': len(r['opened']), 'tries': r['tries'], 'gate': h.asked.read_text().split(), 'verdict': verdict['passed'],
+        # The judgement, and after it what the gate notes of a Topic: that nothing was used there yet, and the switch. No complaint.
+        judged, end = json.JSONDecoder().raw_decode(verdict['said'])
+        notes = [line for line in verdict['said'][end:].splitlines() if line]
+        assert set(judged['open_at_birth']) <= set(lacks) and len(notes) == 2 and 'no use in the store' in notes[0] and 'topics created from it' in notes[1], verdict
+        counts = {'opened': len(r['opened']), 'tries': r['tries'], 'gate': h.judged(), 'verdict': verdict['passed'],
                   'report_kept': (h.state / 'daimon-t60/acceptance.json').exists(), 'said_besides': len(posts(x, 60)) - 1,
                   'alerts': h.told(), 'name': entry['conversation']['name'], 'model_left': 'daimon-model' in json.dumps(entry),
                   'enabled': (h.home / 'units/daimon-t60.enabled').exists(), 'old_engine_sent_it': sum('the garden is open' in str(r) for r in x.j.rpc)}
-        assert counts == {'opened': 1, 'tries': 0, 'gate': [f'{x.chat}:60'], 'verdict': True, 'report_kept': True, 'said_besides': 0,
+        assert counts == {'opened': 1, 'tries': 0, 'gate': ['t60'], 'verdict': True, 'report_kept': True, 'said_besides': 0,
                           'alerts': [], 'name': 'Garden', 'model_left': False, 'enabled': True, 'old_engine_sent_it': 0}, counts
         report('O1 a person opens a Topic, writes and is answered', counts)
 
@@ -511,7 +543,7 @@ def o3():
         x.j.admit('Another question [fixture:reply=the second answers]', topic=61)
         [said] = wait('the reason in the Topic', lambda: posts(x, 61), 30)
         time.sleep(4)
-        held = {'said': len(posts(x, 61)), 'alerts': h.told(), 'gate_asked': len(h.asked.read_text().split())}
+        held = {'said': len(posts(x, 61)), 'alerts': h.told(), 'gate_asked': len(h.judged())}
         assert held == {'said': 1, 'alerts': [('dispatch_unresolved', 1, 'open')], 'gate_asked': 1}, held
         assert 'no le queda memoria para otro Topic' in said and 'no need to repeat it' in said, said
         h.configure()
@@ -621,7 +653,7 @@ def o7():
     with host() as (x, h):
         program = h.releases / 'core-one/bin/daimon-reference-adapter'
         program.unlink()
-        program.write_text('#!/bin/sh\nexit 1\n')
+        program.write_text('#!/bin/sh\ncase "$*" in *--check-config*) exit 0;; esac\nexit 1\n')
         program.chmod(0o755)
         person_opens(x, 60, 'Garden')
         x.j.admit('A question [fixture:reply=late but here]', topic=60)
@@ -722,7 +754,7 @@ def o10():
         # What it ran last says no to the release of now.
         entry = h.releases / 'core-one/bin/daimon-entry'
         entry.unlink()
-        entry.write_text(f'#!/bin/sh\n[ "$1" = rollback-check ] && {{ echo \'{{"blockers": ["a store of later"], "notes": []}}\'; exit 0; }}\nexec {ENTRY} "$@"\n')
+        entry.write_text(f'#!/bin/sh\n# in the place of the program of {COMMIT}\n[ "$1" = rollback-check ] && {{ echo \'{{"blockers": ["a store of later"], "notes": []}}\'; exit 0; }}\nexec {ENTRY} "$@"\n')
         entry.chmod(0o755)
         h.model('core-two')
         ask(x, h, 60, 'the third time', times=3)

@@ -13,6 +13,22 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
+/// An owner's list of MCP servers: a private file, each server with a name.
+fn servers(list: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let about = std::fs::symlink_metadata(list).map_err(|e| e.to_string())?;
+    if !about.is_file() || about.permissions().mode() & 0o077 != 0 {
+        return Err("not a private file of this user".into());
+    }
+    let text = std::fs::read_to_string(list).map_err(|e| e.to_string())?;
+    let list: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let named = |s: &serde_json::Value| s["name"].as_str().is_some_and(|n| !n.is_empty());
+    match list["servers"].as_array() {
+        Some(all) if all.iter().all(named) => Ok(()),
+        _ => Err("no list of servers with their names".into()),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--hook") {
@@ -44,6 +60,21 @@ fn main() {
             // and the effort, in its records (#1825).
             "--option" => options.extend(it.next().cloned()),
             "--check-config" => check = true,
+            // As the production adapters take them, and refuse them: the
+            // fixture starts no server and loads no plugin.
+            "--mcp-servers" => {
+                if let Err(e) = servers(&PathBuf::from(it.next().cloned().unwrap_or_default())) {
+                    eprintln!("MCP server list: {e}");
+                    std::process::exit(2);
+                }
+            }
+            "--plugin-dir" => {
+                let directory = it.next().cloned().unwrap_or_default();
+                if !std::path::Path::new(&directory).is_dir() {
+                    eprintln!("no plugin directory {directory}");
+                    std::process::exit(2);
+                }
+            }
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);

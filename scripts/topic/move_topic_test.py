@@ -129,7 +129,7 @@ class Which(unittest.TestCase):
         self.addCleanup(setattr, open_topic, 'STATE', state)
         (at / 'gateway.toml').write_text('[interaction]\nhuman_id = 7\nchat_id = 100\ntopic_id = 1\n[[interaction.arbiter_topics]]\ntopic_id = 2\n')
         with contextlib.closing(sqlite3.connect(at / 'old')) as db, db:
-            db.executescript('CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, session_title TEXT, creator_user_id INTEGER, updated_at TEXT); CREATE TABLE turns(id, session_id)')
+            db.executescript('CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, session_title TEXT, creator_user_id INTEGER, updated_at TEXT); CREATE TABLE turns(id, session_id, status)')
             db.executemany("INSERT INTO sessions VALUES(?, 100, ?, 'T' || ?, 7, printf('%03d', ?))", [(t, t, t, t) for t in (1, 2, 9, 60, 61, 62)])
         self.at, moves = at, {'allow': [], 'stay': ['100:62'], 'models': {}, 'transcripts': {'claude': [str(at / 'claude')]}, 'sueno': '/s', 'writes': 'w', 'repairs': '100:9'}
         self.host = Host(at, {'moves': moves, 'gateway': str(at / 'gateway.toml'), 'old_store': str(at / 'old'), 'disk_gb': 0})
@@ -145,7 +145,7 @@ class Which(unittest.TestCase):
     def record(self, thread, **more):
         at = self.at / f'daimon-t{thread}'
         at.mkdir(exist_ok=True)
-        r = {'id': 'hv', 'conversation': f'100:{thread}', 'name': 'T', 'state': 'moved', 'scenario': 'runs', 'class': 'class:a', 'ended': time.time(), 'cleared': False, 'goals': [], 'said': {}, **more}
+        r = {'id': 'hv', 'conversation': f'100:{thread}', 'name': 'T', 'release': 'core-one', 'state': 'moved', 'scenario': 'runs', 'class': 'class:a', 'ended': time.time(), 'cleared': False, 'goals': [], 'said': {}, **more}
         (at / 'move.json').write_text(json.dumps(r))
         return r
 
@@ -155,10 +155,25 @@ class Which(unittest.TestCase):
         self.assertEqual(self.measured, ['100:61', '100:60'], 'never the general, the arbiter, one that stays or one that is of the new core')
         self.assertEqual(self.host.given, ['100:61', '100:60'])
         with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
-            db.execute('INSERT INTO turns VALUES(5, 61)')
+            db.execute("INSERT INTO turns VALUES(5, 61, 'completed')")
         self.moves.measure = lambda *_: None
         self.moves.leave()
         self.assertEqual(self.host.given, ['100:60'], 'a turn since then: it has to be measured again')
+
+    def test_a_class_stopped_in_another_release_goes_on_with_its_first_measure_in_this_one(self):
+        self.verdict('100:60', release='core-before')
+        self.verdict('100:61')
+        self.host.classes = [{'class': 'class:a', 'stopped': 'its scenario failed'}]
+        self.host.off = True
+        self.sleeps(t60=5)
+
+        def measure(key, _):  # the store keeps the class of the release that judged it last, and so drops the stop
+            self.verdict(key, seq=5)
+            self.host.classes = [{'class': 'class:a', 'stopped': None}]
+        self.moves.measure = measure
+        self.moves.leave()
+        self.assertEqual(sorted(self.host.given), ['100:60', '100:61'])
+        self.assertEqual(self.host.posted, [], 'nobody is told that another one is being looked at')
 
     def test_what_may_pass_by_itself_is_looked_at_again_soon_and_then_less_often(self):
         key, now = '100:60', time.time()
@@ -166,14 +181,50 @@ class Which(unittest.TestCase):
             v = {'release': 'core-one', 'conf': self.moves.conf, 'at': now - ago, 'turn': None, 'moves': False, 'passes': n}
             self.assertEqual(self.moves.fresh(key, v), fresh, (n, ago))
         # Measured for real: a refusal that may pass counts, one that does not is as before, and a turn begins the count again.
-        why, moves = [move_topic.Passes('PENDING'), move_topic.Passes('PENDING'), OSError('busy'), Stays('its report'), move_topic.Passes('PENDING')], Moves(self.host, open_topic)
+        why, moves = [move_topic.Passes('PENDING'), move_topic.Passes('PENDING'), OSError('busy'), Stays('its report'), move_topic.Passes('PENDING'), subprocess.TimeoutExpired('report', 300)], Moves(self.host, open_topic)
         moves.goals = lambda _: (_ for _ in ()).throw(why.pop(0))
         self.host.entries = dict
         said = []
         while why:
             moves.measure(key, 'T')
             said.append(self.moves.verdict(key).get('passes'))
-        self.assertEqual(said, [1, 2, 3, None, 1])
+        self.assertEqual(said, [1, 2, 3, None, 1, None], 'one that took too long would take as long again')
+        # A turn of it at work refuses it at once, before what takes long; one of another Topic does not.
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute("INSERT INTO turns VALUES(5, 60, 'running'), (4, 60, 'completed')")
+        moves.goals = lambda key: self.fail(f'{key} was looked into')
+        moves.measure(key, 'T')
+        self.assertEqual(self.moves.verdict(key)['why'], 'PENDING: a turn of it has not ended in the old engine')
+        self.assertFalse(moves.runs('100:61'))
+        # It is not measured again while it runs, and is at once when it ends, however many times it was refused.
+        self.assertTrue(moves.fresh(key, self.moves.verdict(key)))
+        for _ in range(9):
+            moves.measure(key, 'T')
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute("UPDATE turns SET status = 'completed'")
+        self.assertFalse(moves.fresh(key, self.moves.verdict(key)))
+
+    def test_one_with_a_turn_at_work_takes_the_leave_of_no_other(self):
+        self.verdict('100:61')
+        self.moves.leave()  # it measures 60
+        self.assertEqual(self.host.given, ['100:61', '100:60'])
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute("INSERT INTO turns VALUES(5, 60, 'running')")
+        said, flagged = [], self.host.flagged
+        self.host.flagged = lambda what, *args: (said.append(args) if what == 'may-move' else None, flagged(what, *args))[1]
+        self.host.entries = dict
+        del self.moves.measure  # the real one
+        self.moves.leave()
+        self.assertTrue(self.moves.verdict('100:60')['runs'])
+        self.assertEqual((said, self.host.given), ([(move_topic.LEAVE, '100:61')], ['100:61']), 'never none, not for a moment')
+        self.moves.leave()
+        self.assertEqual(len(said), 1)
+        # It ended: now it is measured, and nobody moves meanwhile.
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute("UPDATE turns SET status = 'completed'")
+        self.moves.measure = lambda key, name: (self.measured.append(key), self.verdict(key, turn=5))
+        self.moves.leave()
+        self.assertEqual((said[1:], self.measured), ([(0,), (move_topic.LEAVE, '100:61', '100:60')], ['100:60', '100:60']))
 
     def test_with_only_no_other_moves(self):
         self.moves.conf = {**self.moves.conf, 'only': ['100:60', '100:62', '100:1']}
@@ -181,6 +232,14 @@ class Which(unittest.TestCase):
             self.moves.leave()
         self.assertEqual((self.measured, self.host.given), (['100:60'], ['100:60']), 'nor one of `only` that stays, nor the general without its name in allow')
         self.assertIn('moves.only', self.moves.excluded('100:61'))
+        # With the old engine off, one that never had a turn there is no move: it opens for who opened it. The others still wait.
+        self.moves.off = True
+        self.assertIsNone(self.moves.excluded('100:61'))
+        self.assertIn('moves.stay', self.moves.excluded('100:62'))
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute("INSERT INTO turns VALUES(5, 61, 'completed')")
+        self.assertIn('moves.only', self.moves.excluded('100:61'))
+        self.moves.off = False
         self.moves.conf['only'] = []
         self.moves.leave()
         self.assertEqual(self.host.given, [], 'an empty one lets none')
@@ -189,6 +248,19 @@ class Which(unittest.TestCase):
         self.assertEqual(self.moves.media(), [])
         self.moves.conf = {**self.moves.conf, 'media_archive': '/a', 'missing': '/m'}
         self.assertEqual(self.moves.media(), ['--media-archive', '/a', '--already-missing', '/m'])
+
+    def test_the_report_is_told_where_the_kept_logs_are_and_it_stays_of_its_class(self):
+        asked, out = [], self.at / 'report.json'
+        out.write_text('{}')
+        self.host.release = 'core-one'
+        self.host.report = lambda *a: asked.append(a[5:]) or subprocess.CompletedProcess([], 0, '{"class": "class:own"}', '')
+        self.host.flagged = lambda what, *_: {'class': f'asked:{what}'}
+        self.assertEqual(self.moves.report('100:60', '/e', out, None, []), {'class': 'asked:class'})
+        self.moves.conf = {**self.moves.conf, 'mcp_logs': ['/a', '/b']}
+        self.assertEqual(self.moves.report('100:60', '/e', out, None, []), {'class': 'asked:class'})
+        self.moves.conf['own'] = {'100:60': ['--own']}
+        self.assertEqual(self.moves.report('100:60', '/e', out, None, []), {'class': 'class:own'})
+        self.assertEqual(asked, [(), ('--mcp-logs', '/a', '--mcp-logs', '/b'), ('--own', '--mcp-logs', '/a', '--mcp-logs', '/b')])
 
     def test_one_half_way_is_undone_with_the_switch_off_and_each_part_by_itself(self):
         r = self.record(60, state='moving', scenario=None, cleared=True, added=['watch'], steps=[], why=None, sueno=['/s', 'w'], **{'with': self.host.conf['moves']})
@@ -348,6 +420,12 @@ class Which(unittest.TestCase):
         self.assertTrue(self.moves.again('100:60'), 'another message')
         self.moves.held = {}
         self.assertTrue(self.moves.again('100:60'), 'nobody waits: its next message tries')
+        # The old engine is on: a day, or the next release, which may have repaired what did not let it move.
+        self.moves.off = False
+        self.assertFalse(self.moves.again('100:60'))
+        for before in ({'release': 'core-before'}, {'release': None}):
+            ago(10, tries=1, **before)
+            self.assertTrue(self.moves.again('100:60'), before)
 
     def claude(self, goal, code=0):
         root = self.at / 'claude/project'

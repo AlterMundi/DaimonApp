@@ -187,8 +187,6 @@ async fn publish_alerts(
     settings: &crate::config::GoalRecoveryAlerts,
     goals: bool,
 ) -> Result<()> {
-    use std::process::Stdio;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if goals {
         app.shared.store.goal_recovery_alerts_prepare(settings)?;
     }
@@ -217,49 +215,75 @@ async fn publish_alerts(
             Utc::now().timestamp_millis(),
         )?;
     }
+    // One projection the service refuses does not hold the ones behind it.
+    let until = tokio::time::Instant::now() + Duration::from_secs(32);
+    let mut accepted = 0;
+    let mut refused = Ok(());
     for payload in app.shared.store.goal_recovery_alerts_due(settings)? {
         if app.shared.shutdown.is_cancelled() {
             return Ok(());
         }
-        let input = serde_json::to_vec(&payload)?;
-        anyhow::ensure!(input.len() <= 16384, "Safe alert projection exceeded bound");
-        let mut child = tokio::process::Command::new(&settings.command[0])
-            .args(&settings.command[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .context("Alert adapter input unavailable")?;
-        let stdout = child
-            .stdout
-            .take()
-            .context("Alert adapter output unavailable")?;
-        let observed: Result<serde_json::Value> =
-            tokio::time::timeout(Duration::from_secs(8), async {
-                stdin.write_all(&input).await?;
-                drop(stdin);
-                let mut raw = Vec::new();
-                stdout.take(32769).read_to_end(&mut raw).await?;
-                anyhow::ensure!(raw.len() <= 32768, "Alert adapter response exceeded bound");
-                anyhow::ensure!(
-                    child.wait().await?.success(),
-                    "Alert adapter acceptance unavailable"
+        if accepted == 4 || tokio::time::Instant::now() >= until {
+            break;
+        }
+        match publish_alert(app, settings, &payload).await {
+            Ok(()) => accepted += 1,
+            Err(error) => {
+                tracing::warn!(
+                    incident = payload["incident_id"].as_str(),
+                    problem_code = payload["problem_code"].as_str(),
+                    "Alert not accepted: {error:#}"
                 );
-                Ok(serde_json::from_slice(&raw)?)
-            })
-            .await
-            .context("Alert adapter deadline exceeded")?;
-        // One deadline includes stdin, response and process exit. Upserts may replay exact content;
-        // native goal writes and Telegram delivery claims never use this path.
-        app.shared
-            .store
-            .goal_recovery_alert_accepted(&payload, &observed?)?;
+                refused = Err(error);
+            }
+        }
     }
-    Ok(())
+    refused
+}
+
+async fn publish_alert(
+    app: &App,
+    settings: &crate::config::GoalRecoveryAlerts,
+    payload: &serde_json::Value,
+) -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let input = serde_json::to_vec(payload)?;
+    anyhow::ensure!(input.len() <= 16384, "Safe alert projection exceeded bound");
+    let mut child = tokio::process::Command::new(&settings.command[0])
+        .args(&settings.command[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("Alert adapter input unavailable")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("Alert adapter output unavailable")?;
+    let observed: Result<serde_json::Value> = tokio::time::timeout(Duration::from_secs(8), async {
+        stdin.write_all(&input).await?;
+        drop(stdin);
+        let mut raw = Vec::new();
+        stdout.take(32769).read_to_end(&mut raw).await?;
+        anyhow::ensure!(raw.len() <= 32768, "Alert adapter response exceeded bound");
+        anyhow::ensure!(
+            child.wait().await?.success(),
+            "Alert adapter acceptance unavailable"
+        );
+        Ok(serde_json::from_slice(&raw)?)
+    })
+    .await
+    .context("Alert adapter deadline exceeded")?;
+    // One deadline includes stdin, response and process exit. Upserts may replay exact content;
+    // native goal writes and Telegram delivery claims never use this path.
+    app.shared
+        .store
+        .goal_recovery_alert_accepted(payload, &observed?)
 }
 
 async fn tick(app: &App, batch: usize) -> Result<()> {

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """What the acceptance report of a conversation counts, and what it refuses."""
 import contextlib
+import datetime
 import json
 import os
 import pathlib
@@ -19,7 +20,7 @@ import v1_acceptance  # noqa: E402
 
 COMMIT = 'a' * 40
 SCHEMA = '''
-CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, creator_user_id INTEGER);
+CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, creator_user_id INTEGER, cwd TEXT);
 CREATE TABLE incoming_updates(update_id INTEGER, payload_json TEXT, forwarded_origin_json TEXT, legacy_forward_context_json TEXT);
 CREATE TABLE conversation_inputs(human_id INTEGER, session_id INTEGER, doc TEXT);
 CREATE TABLE live_context(chat INTEGER, topic INTEGER);
@@ -31,15 +32,15 @@ CREATE TABLE topic_publications(session_id INTEGER, kind TEXT);
 CREATE TABLE interaction_goal_controls(entry_chat INTEGER, entry_topic INTEGER, target_chat INTEGER, target_topic INTEGER);
 CREATE TABLE gateway_goals(chat_id INTEGER, thread_id INTEGER);
 CREATE TABLE interaction_session_requests(caller_chat INTEGER, caller_topic INTEGER, target_instruction INTEGER);
-CREATE TABLE interaction_instructions(id INTEGER, session_id INTEGER);
+CREATE TABLE interaction_instructions(id INTEGER, session_id INTEGER, phase TEXT, doc TEXT);
 CREATE TABLE arbiter_consultations(caller_chat INTEGER, caller_topic INTEGER, arbiter_chat INTEGER, arbiter_topic INTEGER);
 CREATE TABLE interaction_creations(entry_chat INTEGER, entry_topic INTEGER, doc TEXT, topic INTEGER);
 CREATE TABLE new_topic_harness(session_id INTEGER, harness TEXT);
-CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, execution_harness TEXT, native_thread_id TEXT);
+CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, execution_harness TEXT, native_thread_id TEXT, execution_native_scope TEXT, started_at TEXT, completed_at TEXT, status TEXT DEFAULT 'completed', assistant_text TEXT);
 CREATE TABLE interaction_workflows(entry_chat INTEGER, entry_topic INTEGER);
 CREATE TABLE handoff_messages(chat_id INTEGER, thread_id INTEGER, message_id INTEGER, turn_id INTEGER, text TEXT);
 CREATE TABLE team_tasks(chat_id INTEGER, owner_topic INTEGER, created_by_topic INTEGER);
-INSERT INTO sessions VALUES(1, 100, 8, 100), (2, 100, 9, 100);
+INSERT INTO sessions VALUES(1, 100, 8, 100, NULL), (2, 100, 9, 100, NULL);
 '''
 
 
@@ -73,6 +74,27 @@ class Report(unittest.TestCase):
         home = unittest.mock.patch.dict(os.environ, CODEX_HOME=str(codex))
         home.start()
         self.addCleanup(home.stop)
+        self.logs = self.dir / 'mcp-logs'
+        logs = unittest.mock.patch.object(report, 'MCP_LOGS', self.logs)
+        logs.start()
+        self.addCleanup(logs.stop)
+
+    def test_a_staged_entry_is_read_with_the_list_staged_beside_it(self):
+        listing = lambda name: {'servers': [{'name': name}]}  # noqa: E731
+        final, at = self.dir / 'mcp-servers.json', self.dir / 'entry.json.next-core-new'
+        at.write_text(json.dumps({**self.entry, 'adapter': {'mcp_servers': str(final)}, 'adapters': {'claude': {'mcp_servers': str(final)}, 'muse': {}}}))
+        read = lambda path=at: report.listed(report.read_entry(path))  # noqa: E731
+        self.assertEqual(read(), [], 'neither')
+        (self.dir / 'mcp-servers.json.next-core-new').write_text(json.dumps(listing('staged')))
+        self.assertEqual(read(), ['staged'], 'a birth or a move: only the staged one')
+        final.write_text(json.dumps(listing('installed')))
+        self.assertEqual(read(), ['staged'], 'an upgrade: both')
+        installed = self.dir / 'entry.json'
+        installed.write_text(at.read_text())
+        self.assertEqual(read(installed), ['installed'], 'an installed entry never takes a staged list')
+        (self.dir / 'mcp-servers.json.next-core-new').unlink()
+        self.assertEqual(read(), ['installed'], 'only the installed one')
+        self.assertEqual(set(report.read_entry(at)['adapters']), {'claude', 'muse'})
 
     def say(self, topic=8, who=100, forwarded=None, direct=None, **message):
         self.n += 1
@@ -191,6 +213,11 @@ class Report(unittest.TestCase):
         # The stream writes nothing for a topic with no session of the person.
         self.db.execute('UPDATE sessions SET creator_user_id = 7')
         self.assertFalse(self.make()['settings']['app_stream'])
+        # The common topic is none that exists, so it never has one: only the entry's own setting is asked of it.
+        self.db.execute('DELETE FROM sessions')
+        self.assertEqual({w: self.make(given_to=w)['settings']['app_stream'] for w in ('common', 'birth', None)}, {'common': True, 'birth': False, None: False})
+        del self.entry['app_stream']
+        self.assertFalse(self.make(given_to='common')['settings']['app_stream'])
 
     def test_a_setting_of_the_gateway_is_read_there(self):
         self.wanted['rows'].append({'used': ['matrix'], 'settings': ['gateway.new_core_conversation', 'gateway.matrix_publication_socket'], 'surfaces': {}})
@@ -204,12 +231,20 @@ class Report(unittest.TestCase):
         self.gateway.write_text(text.replace('[interaction.', '[interaction]\nmatrix_publication_socket = "/s"\n[interaction.', 1))
         self.assertEqual(given(), [False, True])
 
-    def test_only_a_topic_that_others_consult_has_to_be_an_arbiter(self):
+    def test_only_an_arbiter_of_the_old_engine_now_has_to_be_one(self):
         self.db.execute('INSERT INTO arbiter_consultations VALUES(100, 8, 100, 9)')
         asks = self.make()
         self.assertEqual((asks['settings']['arbiter'], asks['evidence']['arbiter']), (True, 1))
         self.db.execute('INSERT INTO arbiter_consultations VALUES(100, 9, 100, 8)')
-        self.assertFalse(self.make()['settings']['arbiter'])
+        was = self.make()
+        self.assertEqual((was['settings']['arbiter'], was['evidence']['arbiter'], was['arbiter']), (True, 2, {'now': False, 'consulted': 1}), 'it was one, and is told')
+        before = self.gateway.read_text()
+        for chat, topic, now in ((100, 9, False), (101, 8, False), (100, 8, True)):
+            self.gateway.write_text(f'{before}[interaction]\nchat_id = {chat}\n[[interaction.arbiter_topics]]\ntopic_id = {topic}\n')
+            is_one = self.make()
+            self.assertEqual((is_one['settings']['arbiter'], is_one['arbiter']['now']), (not now, now))
+        self.db.execute('DELETE FROM arbiter_consultations')
+        self.assertFalse(self.make()['settings']['arbiter'], 'by its configuration, consulted or not')
         self.entry['arbiter'] = {}
         self.assertTrue(self.make()['settings']['arbiter'])
 
@@ -263,6 +298,110 @@ class Report(unittest.TestCase):
         (said.parent / 'one' / 'subagents' / 'agent-a.jsonl').write_text(
             json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'mcp__mail__send'}]}}))
         self.assertEqual(judge('cad', 'matrix', 'daimon_drive', sessions=[said]), (['mail'], False, 0))
+
+    def test_a_server_that_never_let_it_sign_in_is_told_and_not_asked(self):
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'claude', 'one')")
+        servers = self.dir / 'mcp.json'
+        servers.write_text(json.dumps({'servers': [{'name': 'dmk'}]}))
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+        file, no = self.dir / 'one.jsonl', 'Incompatible auth server: does not support dynamic client registration'
+
+        def judge(*ends):
+            """One call for each end: (what it answered, whether as an error), or None, no answer."""
+            lines = [{'attachment': {'addedNames': ['mcp__plugin_x_drive__get']}}]
+            for n, end in enumerate(ends):
+                lines.append({'message': {'content': [{'type': 'tool_use', 'id': f'c{n}', 'name': 'mcp__plugin_x_drive__get'}]}})
+                if end:
+                    lines.append({'message': {'content': [{'type': 'tool_result', 'tool_use_id': f'c{n}', 'content': end[0], 'is_error': end[1]}]}})
+            file.write_text('\n'.join(map(json.dumps, lines)))
+            r = self.make(sessions=[file])
+            return r['mcp_servers']['lost'], r['mcp_servers']['never_signed_in'], r['settings']['mcp_servers'], r['mcp_servers']['offered_unused']
+        self.assertEqual(judge((no, True), ([{'type': 'text', 'text': no}], True)), ([], {'plugin_x_drive': 2}, True, []))
+        # One that worked, that failed for another reason, that has no answer, or that only quotes those words, is a use.
+        for other in (('a file', False), ('not found', True), None, (no, False), (f'the page says: {no}', True)):
+            lost, told, passes, _ = judge((no, True), other)
+            self.assertEqual((lost, told, passes), (['plugin_x_drive'], {}, False), other)
+        # Declared for the topic, it is asked whatever became of its calls.
+        self.owner.write_text(json.dumps({'mcpServers': {'plugin_x_drive': {}}}))
+        self.assertEqual(judge((no, True))[:3], (['plugin_x_drive'], {}, False))
+
+    def test_a_session_with_no_transcript_is_read_from_claudes_own_mcp_logs(self):
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id, started_at, completed_at) VALUES"
+                        "(1, 'claude', 'one', '2026-11-28T01:57:09.560613109+00:00', '2026-11-28T03:55:03.768277937+00:00')")
+        (self.dir / 'topics.json').write_text('{}')
+        servers = self.dir / 'mcp.json'
+        servers.write_text(json.dumps({'servers': [{'name': 'dmk'}, {'name': 'matrix_foundation'}]}))
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+
+        def put(where, logs, written=None):
+            shutil.rmtree(where, ignore_errors=True)
+            for server, at, session in logs:
+                file = where / f'-w/mcp-logs-{server}/{at}.jsonl'
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(json.dumps({'debug': 'one', 'sessionId': session}) + '\n')
+                seen = (written or start)[:19].replace('Z', '')
+                seen = datetime.datetime.strptime(seen, '%Y-%m-%dT%H-%M-%S').replace(tzinfo=datetime.UTC).timestamp()
+                os.utime(file, (seen, seen))
+
+        def judge(*logs, written=None, copy=None, **more):
+            put(self.logs, logs, written)
+            if copy is not None:
+                put(self.dir / 'copy', copy)
+                more['mcp_logs'] = [str(self.dir / 'copy')]
+            r = self.make(**more)
+            return r['mcp_servers']['from_mcp_logs'], r['mcp_servers']['lost'], r['settings']['mcp_servers'], r['home_publisher']['old_engine']
+        start, late = '2026-11-28T01-57-12-432Z', '2026-11-28T03-09-18-000Z'
+        both = (('hmk', start, 'one'), ('matrix-foundation', start, 'one'))
+        self.assertEqual(judge(*both), ({'one': ['hmk', 'matrix_foundation']}, [], True, 'never'))
+        self.assertEqual(self.make()['mcp_servers']['sessions_not_read'], [])
+        # Called or not, one that they name counts.
+        self.assertEqual(judge(*both, ('plugin-x-mail', late, 'one'))[1:3], (['plugin-x-mail'], False))
+        self.assertEqual(judge(*both, ('home-publisher', late, 'one'))[1:], (['home_publisher'], False, 'had'))
+        # None, those of another session, or only what is left of them: it is as unreadable as before.
+        for logs in ((), (('hmk', start, 'two'),), (('hmk', late, 'one'),), (('hmk', 'what', 'one'),)):
+            self.assertEqual(judge(*logs), ({}, ['unreadable: the claude session one, not given with --session'], False, 'unknown'), logs)
+        # The controller is the core's own, as in a transcript.
+        self.assertEqual(judge(*both, ('daimon', start, 'one')), ({'one': ['hmk', 'matrix_foundation']}, [], True, 'never'))
+        # Half deleted: a file that went on being written stayed, and nothing else of then. The copy has the rest.
+        unread = ({}, ['unreadable: the claude session one, not given with --session'], False, 'unknown')
+        self.assertEqual(judge(both[0], written=late), unread)
+        mail = ('plugin-x-mail', start, 'one')
+        self.assertEqual(judge(both[0], written=late, copy=[*both, mail])[:3], ({'one': ['hmk', 'matrix_foundation', 'plugin-x-mail']}, ['plugin-x-mail'], False))
+        self.assertEqual(judge(copy=both)[1:3], ([], True))
+        # What it has not yet counts too, and a copy that is not there gives nothing.
+        self.assertEqual(judge(('plugin-x-mail', late, 'one'), written=late, copy=both)[1], ['plugin-x-mail'])
+        self.assertEqual(judge(both[0], written=late, mcp_logs=[str(self.dir / 'none')]), unread)
+        # The way back writes its turns' times as `@seconds`; one that is no time leaves it unread, and the report is made.
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id, started_at, completed_at) VALUES(1, 'claude', 'one', '@1795831800', '@1795831800')")
+        self.assertEqual(report.when('@1795831800').isoformat(), '2026-11-28T02:10:00+00:00')
+        self.assertEqual(judge(*both)[1:3], ([], True))
+        for bad in ('@', '@x', 'yesterday', '@99999999999999999999', None):
+            self.db.execute("UPDATE turns SET started_at = ?, completed_at = NULL WHERE started_at IS NULL OR started_at NOT LIKE '2026%'", (bad,))
+            self.assertEqual(judge(*both), unread, bad)
+        self.db.execute("DELETE FROM turns WHERE started_at IS NULL")
+        # With its transcript, that is what is read.
+        judge(*both, ('plugin-x-mail', late, 'one'))
+        (self.dir / 'one.jsonl').write_text('{}')
+        r = self.make(sessions=[self.dir / 'one.jsonl'])['mcp_servers']
+        self.assertEqual((r['from_mcp_logs'], r['lost']), ({}, []))
+
+    def test_a_turn_whose_instruction_was_never_sent_had_no_session(self):
+        self.db.execute("INSERT INTO turns(id, session_id, execution_harness) VALUES(7, 1, 'claude')")
+        (self.dir / 'topics.json').write_text('{}')
+        servers = self.dir / 'mcp.json'
+        servers.write_text(json.dumps({'servers': [{'name': 'dmk'}]}))
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+
+        def judge(*kept):
+            self.db.execute('DELETE FROM interaction_instructions')
+            self.db.executemany('INSERT INTO interaction_instructions(session_id, phase, doc) VALUES(1, ?, ?)',
+                                [(phase, json.dumps({'local_turn': turn, 'native_thread': native})) for phase, turn, native in kept])
+            r = self.make()
+            return r['settings']['mcp_servers'], r['home_publisher']['old_engine']
+        self.assertEqual(judge(('retained_unsent', 7, None)), (True, 'never'))
+        for kept in ((), (('retained_unsent', 6, None),), (('accepted', 7, None),), (('retained_unsent', 7, 'one'),),
+                     (('retained_unsent', 7, None), ('uncertain', 7, None))):
+            self.assertEqual(judge(*kept), (False, 'unknown'), kept)
 
     def test_only_the_messages_stand_for_the_messages_of_codex(self):
         """Codex's `matrix` carries messages, and Claude's a status: the foundation stands only for the second."""
@@ -405,6 +544,115 @@ class Report(unittest.TestCase):
         r = self.make()
         self.assertEqual((r['settings']['mcp_servers'], r['evidence']['mcp:home']), (False, 1))
         self.assertIn('antigravity', r['mcp_servers']['lost'][0])
+
+    def test_the_servers_antigravity_had_are_read_from_its_worker_and_from_agys_own_files(self):
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id, execution_native_scope) VALUES(1, 'antigravity', 'n', 'agy-cli/w')")
+        self.db.execute("INSERT INTO turns(session_id, execution_harness) VALUES(1, 'antigravity')")  # it failed before it ran
+        home, work = self.dir / 'home', self.dir / 'work/topic'
+        for d in (home / '.gemini/config', work, self.dir / 'work/.agents'):
+            d.mkdir(parents=True)
+        self.db.execute('UPDATE sessions SET cwd = ? WHERE id = 1', (str(work),))
+        own, profile = home / '.gemini/config/mcp_config.json', self.dir / 'agy.json'
+        fields = {'adapter': 'agy', 'home': str(home), 'cwd': str(home), 'sharedMemory': {'a': 1}, 'matrixStatusCommand': ['s'], 'matrixMessaging': {'a': 1}}
+        profile.write_text(json.dumps(fields))
+        own.write_text(json.dumps({'mcpServers': {'drive': {}, 'off': {'disabled': True}}}))
+        before = self.gateway.read_text()
+        route = f'[interaction.antigravity_foreground]\nagy_cli = true\nworker_command = ["n", "--profile", "{profile}"]\n'
+        self.gateway.write_text(before + route)
+        servers = self.dir / 'mcp.json'
+        servers.write_text(json.dumps({'servers': [{'name': n} for n in ('drive', 'dmk', 'matrix_chat', 'matrix_foundation')]}))
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+
+        def judge():
+            r = self.make()
+            return r['mcp_servers']['old'], r['mcp_servers']['lost'], r['settings']['mcp_servers'], r['home_publisher']['old_engine']
+        had = ['drive', 'hmk', 'matrix', 'matrix_chat']
+        self.assertEqual(judge(), (had, [], True, 'never'))
+        # One of its workspace, or of a directory above it, counts too; an empty file is one agy made.
+        above = self.dir / 'work/.agents/mcp_config.json'
+        above.write_text(json.dumps({'mcpServers': {'mail': {}}}))
+        self.assertEqual(judge()[1:3], (['mail'], False))
+        above.write_text('')
+        self.assertEqual(judge()[1:3], ([], True))
+        # A grant says that it had a Home publisher.
+        (self.dir / 'grants').mkdir()
+        profile.write_text(json.dumps({**fields, 'homePublisher': {'grants': str(self.dir / 'grants')}}))
+        self.assertEqual(judge()[3], 'never')
+        (self.dir / 'grants/1.json').write_text('{}')
+        self.assertEqual((judge()[1], judge()[3]), (['home_publisher'], 'had'))
+        profile.write_text(json.dumps(fields))
+        # What it cannot read is never none: plugins, a broken file, no profile, another route, a turn of another one.
+        unread = lambda: (len(judge()[1]) == 1 and judge()[1][0].startswith(report.UNKNOWN), judge()[2:])  # noqa: E731
+        held = (True, (False, 'unknown'))
+        (home / '.gemini/config/plugins/one').mkdir(parents=True)
+        self.assertEqual(unread(), held)
+        (home / '.gemini/config/plugins/one').rmdir()
+        self.assertEqual(judge(), (had, [], True, 'never'))
+        (home / '.gemini/config/plugins').rmdir()
+        (home / '.gemini/config/plugins').write_text('')
+        self.assertEqual(unread(), held, 'nor is it a directory')
+        (home / '.gemini/config/plugins').unlink()
+        for text in ('{', '[]', '{"mcpServers": []}', '{"servers": {"mail": {}}}', '{"mcpServers": {}, "extra": {"a": 1}}', '{"mcpServers": {}, "extra": []}'):
+            above.write_text(text)
+            self.assertEqual(unread(), held, text)
+        above.write_text('{"mcpServers": {}, "extra": {}}')
+        self.assertEqual(judge(), (had, [], True, 'never'), 'an empty list of anything starts nothing')
+        above.unlink()
+        self.gateway.write_text(before + route.replace('true', 'false'))
+        self.assertEqual(unread(), held)
+        self.gateway.write_text(before + route)
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id, execution_native_scope) VALUES(1, 'antigravity', 'n', 'w')")
+        self.assertEqual(unread(), held)
+        self.db.execute("DELETE FROM turns WHERE execution_native_scope = 'w'")
+        self.assertEqual(judge(), (had, [], True, 'never'))
+        profile.unlink()
+        self.assertEqual(unread(), held)
+
+    def test_a_slot_that_runs_the_echo_of_the_deploys_had_no_server_by_its_command(self):
+        # Made with Codex, whose turns failed without a word; the echo answered since.
+        (self.dir / 'codex/config.toml').write_text('[mcp_servers.mail]\ncommand = "m"\n[mcp_servers.home]\ncommand = "m"\n')
+        self.db.execute("INSERT INTO interaction_creations(entry_chat, topic, doc) VALUES(100, 8, ?)",
+                        (json.dumps({'context': {'empty_profile': json.dumps({'harness': 'codex'})}}),))
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id, status) VALUES(1, 'codex', 'c', 'failed')")
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'goose', 'n')")
+        before = self.gateway.read_text()
+
+        def judge(command, slot='goose'):
+            self.gateway.write_text(f'{before}[interaction.{slot}_foreground]\nworker_command = {json.dumps(command)}\n')
+            r = self.make()
+            return r['mcp_servers']['lost'], r['settings']['mcp_servers'], r['home_publisher']['old_engine']
+        echo = '/r/deploy/daimon-deploy/canary_worker.py'
+        real = ['/usr/bin/python3', '-B', echo]
+        self.assertEqual(judge(real), ([], True, 'never'), 'and its entry has no list')
+        self.assertEqual(judge(['python3.13', echo]), ([], True, 'never'))
+        # Any other command of that slot, or the echo in the slot of another harness, is not that.
+        held = (['home', 'mail', f'{report.UNKNOWN}the own list of goose'], False, 'had')
+        for command in (['goose', 'acp'], ['/usr/bin/python3', '-B', '/r/canary_worker.py'], ['goose', echo], [*real, '--profile'],
+                        ['/usr/bin/python3', '/r/other.py', echo], [echo], [], 'python3'):
+            self.assertEqual(judge(command), held, command)
+        self.assertEqual(judge(real, 'qwen'), held)
+        # Once Codex answered there, or said something, or is what it has now, its servers count.
+        codex = (['home', 'mail'], False, 'had')
+        for change, back in (("UPDATE turns SET status = 'completed' WHERE id = 1", "UPDATE turns SET status = 'failed' WHERE id = 1"),
+                             ("UPDATE turns SET assistant_text = 'a' WHERE id = 1", 'UPDATE turns SET assistant_text = NULL WHERE id = 1'),
+                             ("INSERT INTO new_topic_harness VALUES(1, 'codex')", 'DELETE FROM new_topic_harness')):
+            self.db.execute(change)
+            self.assertEqual(judge(real), codex, change)
+            self.db.execute(back)
+        self.assertEqual(judge(real), ([], True, 'never'))
+        # One of a real harness that was in that slot before has its scope: what it had is not known.
+        self.db.execute("INSERT INTO turns(id, session_id, execution_harness, native_thread_id, execution_native_scope) VALUES(9, 1, 'goose', 'r', 'goose-acp/w')")
+        self.assertEqual(judge(real), held)
+        self.db.execute("INSERT INTO turns(id, session_id, execution_harness, native_thread_id) VALUES(10, 1, 'goose', 'n')")
+        self.assertEqual(judge(real), held, 'nor when the echo came after it')
+        # The same in a slot whose harness has a profile, which the echo has not.
+        self.db.execute("UPDATE turns SET execution_harness = 'muse' WHERE execution_harness = 'goose'")
+        self.assertEqual(judge(real, 'muse')[0][-1], f'{report.UNKNOWN}the own list of muse')
+        self.db.execute('DELETE FROM turns WHERE id = 9')
+        self.assertEqual(judge(real, 'muse'), ([], True, 'never'))
+        # Any other topic needs a list.
+        self.db.execute('DELETE FROM turns')
+        self.assertFalse(judge(real)[1])
 
     def test_a_host_with_no_codex_configuration_cannot_say_what_codex_had(self):
         (self.dir / 'codex/config.toml').unlink()

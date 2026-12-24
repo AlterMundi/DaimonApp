@@ -1504,7 +1504,7 @@ The topics that are open go on, and are upgraded and moved like any other.
 
 | | |
 |---|---|
-| Its files | Those of a `model` topic, with its own name, thread, ports and secrets, on the release the model runs now. One that still names what is the model's is not started |
+| Its files | Those of a `model` topic, with its own name, thread, ports and secrets, on the release the model runs now. What the model has beside its own files, the HOME with an account's login for example, is one for all of them: it keeps its path, so the model's directory stays while they are there, and no release or way back of the model touches it (each copies only `core/`, its configuration, its list and its units). The other harnesses of the model (`adapters`) are left out: such a topic cannot be switched to them. One that still names what is the model's is not started |
 | Its gate | Before it starts it passes the acceptance of a birth (`scripts/topic_acceptance.py --for birth`, judged by `daimon-engine-flag STORE birth`); the report and the verdict stay in its directory (`acceptance.json`, `acceptance.verdict`). It refuses as a move does for another commit or catalog, a run that is not whole, a report older than a day or a setting that a row it uses needs. A row not shown yet does not refuse: a topic that a daimon creates is born here today, set up by hand, with the same rows open. A birth is what the flag store says was the new core's since its creation and never moved, and what the old engine never served (its turns there, and the messages it took: the command reads them itself, in the store that the Gateway named). One that moved, or a dormant one, is refused: it moves, with the report of a move |
 | What it lacks | Only a topic that this opened is told (`opened_by_itself` in its `entry.json`); for one set up by hand nothing changes. At each start its entry reads from the catalog of its own release the rows not shown yet that a topic of its harness may use; nothing is kept per topic, so the list shrinks by itself with each release. The harness is told them after the standing identity, one line each, and `/v1/health` has them whole (`open_at_birth`) |
 | Its start | `scripts/topic/deploy-topic.sh REL --open tTHREAD`: the one script that arms, starts and checks a topic's entry, also in an upgrade |
@@ -1566,8 +1566,10 @@ by hand (`own`); its goals; and what the old engine has not finished in it.
 `open_topic.py moves` lists them, with why one does not move. The ones that could move
 have leave for ten minutes, given again while the opener works and the machine
 has room. A turn in the topic ends its leave until it is measured again.
-A topic that was refused for something under way (a message that waits its turn, a
-process, a store that is busy) is measured again after 15 seconds, then twice as long
+A topic with a turn at work or waiting is refused at once, before its report, and
+measured as soon as that turn ends; the others keep their leave meanwhile. One
+refused for something else under way (a message that waits, a process, a store
+that is busy; not a step that ran out of time) is measured again after 15 seconds, then twice as long
 each time, up to half an hour. Any other measure holds twelve hours or until its next turn.
 
 | Step | Who | If it fails or is cut |
@@ -1587,7 +1589,7 @@ them the store itself ends it and the old engine takes the message. So whoever
 stops, one engine answers it, once. Thirty seconds after the message, a move that goes
 on says once in the topic that the message is kept and answered when it ends
 (`human_request_language`); the bot says it, not the core, so it is no answer. When it stays, one sentence says so in the
-topic, and it is not tried again for a day. A Stop ends a move and says nothing of it.
+topic, and it is not tried again for a day, or until the next release. A Stop ends a move and says nothing of it.
 
 A move that ends without the flip puts its goals back by the same routes and reads them
 again (`telecodex continuity goal-restore`): the same text in the same state, a paused one
@@ -1628,6 +1630,11 @@ accounts. The message that moved the topic is answered first; its goal and what 
 told after that answer. The Gateway has to be one that hands these over (`prepare-r2` says
 `crosses`): with an older one no topic moves.
 
+**Claude sessions whose transcript is lost.** Their servers are read from the logs that Claude
+keeps of each one, and it deletes those after some weeks. `moves.mcp_logs` lists the directories
+with a copy of them (`tar` keeps the time of each file, which is needed); without one that goes
+back to the session's first turn, the topic does not move.
+
 **Voices that the old store lost.** What a topic already lacked before it moves does not stop
 it, and what it lacks now and did not then does. `moves.media_archive` is the directory where the
 media retention keeps, by digest, the clips that left the store; `moves.missing` is the exact list
@@ -1638,7 +1645,9 @@ whose words were never written down keeps its sound in `handover/ID.left-voices`
 words but no copy of its sound is named apart. The new core lets no voice note go that nobody wrote
 down (`Core::attached`).
 
-**The first ones.** With `moves.only`, no topic outside that list moves, whatever the others say.
+**The first ones.** With `moves.only`, no topic outside that list moves, whatever the others say. With `old_engine_off`, one that never
+had a turn in the old engine is no move and is not held by that list: a person who opens a topic
+while the class of new topics is not accepted would have nobody to answer there.
 Only words, a file or a voice of the person begin a move: a rename, an icon or a pin do not, and
 none begins while a voice is still being written down. Switching `moves` off with one half way
 undoes it whole: each move keeps the settings it began with.

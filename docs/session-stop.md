@@ -40,7 +40,7 @@ the human turns it back on:
    - releases the fence; nothing is replayed;
    - re-arms the producers again;
    - records the reason in `/stop status` (`transaction.detail`);
-   - raises a `global_stop_reverted` incident through the Gateway's alerts
+   - raises a `global_stop` incident through the Gateway's alerts
      outbox for the owner daimon.
 
 The transaction is retained in `bot_state` (`stop_transaction:ID`). After a

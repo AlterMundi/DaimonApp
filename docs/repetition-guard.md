@@ -99,7 +99,7 @@ One episode per topic (`topic_repetition_trips`), and in this order:
    pedí a la consola de este topic que frene su objetivo: …" for a console, or
    that no active goal was found.
 4. **Receipts.** The stop receipt is retained on the episode and in the audit
-   log; one Alerts incident (`problem_code` `session_repetition_loop`) goes
+   log; one Alerts incident (`problem_code` `worker_stopped`) goes
    through the existing goal-recovery Alerts outbox; `/status` in the topic
    shows the guard's line and that the goal was cleared by the guard.
 5. **Human input is always admitted.** The guard never touches ingress. A human

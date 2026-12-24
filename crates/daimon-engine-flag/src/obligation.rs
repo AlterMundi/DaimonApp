@@ -149,14 +149,41 @@ const REQUESTS: &str = "SELECT json_object('requester', requester, 'consultation
 // costs the same however long the history is.
 const ONE_REQUEST: &str =
     "WHERE (?1 IS NULL OR state = ?1) AND requester = ?2 AND consultation = ?3";
+const IN_STATE: &str = "WHERE state = ?1 ORDER BY at, rowid";
 const UNDELIVERED: &str = "SELECT e.obligation, e.receipt, e.kind, o.requester, o.state,
         EXISTS(SELECT 1 FROM obligation_log l WHERE l.event_id = e.event_id AND l.step = 'admitted')
      FROM obligation_events e JOIN obligations o ON o.id = e.obligation WHERE e.event_id = ?1";
+const OF_STATE: &str = "state = ?1";
+const UNANSWERED: &str = "state = ?1 AND NOT EXISTS(SELECT 1 FROM obligation_events e
+                WHERE e.obligation = obligations.id AND e.kind != 'progress')";
+const NOT_RECEIVED: &str = "e.receipt IS NULL";
+// Asked once for each open consultation, by whoever waits for one.
+const EVENTS_OF: &str = "SELECT event_id, kind FROM obligation_events WHERE obligation = ?1";
 const REVOKED: &str = "SELECT CASE WHEN r.state IN ('refused', 'closed') THEN 'request refused'
         WHEN 'withdrawn' IN (o.state, r.state) THEN 'request withdrawn' END
      FROM obligations o LEFT JOIN requests r ON r.requester = o.requester
         AND r.consultation = json_extract(o.author, '$.consultation')
      WHERE o.id = ?1";
+
+fn obligations_sql(condition: &str) -> String {
+    format!(
+        "SELECT json_object('id', id, 'requester', requester, 'executor', executor,
+                'instruction', instruction, 'author', json(author), 'state', state, 'epoch', epoch)
+             FROM obligations WHERE {condition} ORDER BY created_at, rowid"
+    )
+}
+
+fn events_sql(condition: &str) -> String {
+    format!(
+        "SELECT json_object('v', 1, 'event_id', e.event_id, 'kind', e.kind, 'body', json(e.body),
+                'emitted_by', e.emitted_by, 'receipt', e.receipt, 'delivered_by', e.delivered_by,
+                'obligation', json_object('id', o.id, 'requester', o.requester, 'executor', o.executor,
+                    'instruction', o.instruction, 'author', json(o.author), 'state', o.state,
+                    'epoch', o.epoch))
+             FROM obligation_events e JOIN obligations o ON o.id = e.obligation
+             WHERE {condition} ORDER BY e.emitted_at, e.rowid"
+    )
+}
 
 /// An event not yet delivered, `(obligation, kind, state, admitted)`, read for the
 /// engine that owns its requester with no handover in progress; or its
@@ -474,7 +501,7 @@ impl FlagStore {
     /// Events not yet delivered whose requester `engine` owns now, with no
     /// handover in progress (oldest first): the ones it must apply.
     pub fn pending_events(&self, engine: Engine) -> Result<Vec<ObligationEvent>, FlagError> {
-        let all = self.events_where("e.receipt IS NULL")?;
+        let all = self.events_where(NOT_RECEIVED)?;
         let mut out = Vec::new();
         for e in all {
             let r = &e.obligation.requester;
@@ -669,18 +696,14 @@ impl FlagStore {
 
     /// Obligations in one state (`open`, `returned`, `withdrawn`).
     pub fn obligations_in(&self, state: &str) -> Result<Vec<Obligation>, FlagError> {
-        self.obligations_where("state = ?1", state)
+        self.obligations_where(OF_STATE, state)
     }
 
     /// The open obligations with no answer yet: what a requester still waits
     /// for. One answered without its executor's confirmation stays open, but
     /// waits for nothing.
     pub fn unanswered(&self) -> Result<Vec<Obligation>, FlagError> {
-        self.obligations_where(
-            "state = ?1 AND NOT EXISTS(SELECT 1 FROM obligation_events e
-                WHERE e.obligation = obligations.id AND e.kind != 'progress')",
-            "open",
-        )
+        self.obligations_where(UNANSWERED, "open")
     }
 
     /// The consultations taken as obligations (`author.consultation`) that
@@ -692,9 +715,7 @@ impl FlagStore {
                 AND (state = 'open' OR (state = 'returned' AND ?1 = 'returned'))",
             if returned { "returned" } else { "open" },
         )?;
-        let mut events = self
-            .conn
-            .prepare("SELECT event_id, kind FROM obligation_events WHERE obligation = ?1")?;
+        let mut events = self.conn.prepare(EVENTS_OF)?;
         let mut taken = self
             .conn
             .prepare("SELECT created_at FROM obligations WHERE id = ?1")?;
@@ -811,10 +832,8 @@ impl FlagStore {
         match key {
             // By the primary key: read for each event and each consultation.
             Some((who, consultation)) => read(ONE_REQUEST, &[&state, &who.as_str(), &consultation]),
-            None => read(
-                "WHERE ?1 IS NULL OR state = ?1 ORDER BY at, rowid",
-                &[&state],
-            ),
+            None if state.is_some() => read(IN_STATE, &[&state]),
+            None => read("ORDER BY at, rowid", &[]),
         }
     }
 
@@ -842,11 +861,7 @@ impl FlagStore {
     }
 
     fn obligations_where(&self, condition: &str, arg: &str) -> Result<Vec<Obligation>, FlagError> {
-        let mut q = self.conn.prepare(&format!(
-            "SELECT json_object('id', id, 'requester', requester, 'executor', executor,
-                'instruction', instruction, 'author', json(author), 'state', state, 'epoch', epoch)
-             FROM obligations WHERE {condition} ORDER BY created_at, rowid"
-        ))?;
+        let mut q = self.conn.prepare(&obligations_sql(condition))?;
         let rows = q.query_map(params![arg], |r| r.get::<_, String>(0))?;
         rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
     }
@@ -865,15 +880,7 @@ impl FlagStore {
     }
 
     fn events_where(&self, condition: &str) -> Result<Vec<ObligationEvent>, FlagError> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT json_object('v', 1, 'event_id', e.event_id, 'kind', e.kind, 'body', json(e.body),
-                'emitted_by', e.emitted_by, 'receipt', e.receipt, 'delivered_by', e.delivered_by,
-                'obligation', json_object('id', o.id, 'requester', o.requester, 'executor', o.executor,
-                    'instruction', o.instruction, 'author', json(o.author), 'state', o.state,
-                    'epoch', o.epoch))
-             FROM obligation_events e JOIN obligations o ON o.id = e.obligation
-             WHERE {condition} ORDER BY e.emitted_at, e.rowid"
-        ))?;
+        let mut stmt = self.conn.prepare(&events_sql(condition))?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;

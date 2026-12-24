@@ -10,6 +10,8 @@ of its configuration; without them it does nothing.
   moves.sueno        the sueno.json of the memory kit, and
   moves.writes       who writes in the memory by hand what its harvest answers
   moves.retries      optional: the seconds until one that sleeps is tried again by itself, for each time; [300, 1800] without it
+  moves.mcp_logs     optional: [directories with a copy of ~/.cache/claude-cli-nodejs, with the time of each file], for the Claude sessions whose
+                     transcript is lost: Claude deletes those logs after some weeks
   moves.media_archive  optional: the directory where the media retention keeps, by digest, the voices that left the old store
   moves.missing      optional: the exact list of the voices that were already missing (`move_dry.py --missing FILE` measures it). Any other one that
                      is missing stops its Topic
@@ -243,7 +245,8 @@ class Moves:
     # ---- which ones ----------------------------------------------------
 
     def excluded(self, key):
-        if key not in self.conf.get('only', [key]):
+        # Switched off, one with no turn there is no move: its person opened it now, and nobody else would answer.
+        if key not in self.conf.get('only', [key]) and not (self.off and self.turn(key) is None):
             return 'it is not in moves.only'
         if key in self.conf['stay']:
             return 'it is in moves.stay'
@@ -274,7 +277,14 @@ class Moves:
         """The last turn the old engine ran in it: what was measured before that one may not be so any more."""
         return self.host.read(self.host.conf['old_store'], 'SELECT max(t.id) FROM turns t JOIN sessions s ON s.id = t.session_id WHERE s.chat_id = ? AND s.thread_id = ?', *key.split(':'))[0][0]
 
+    def runs(self, key):
+        """Whether a turn of it is at work or waits in the old engine: its report and its export take a while, and that one refuses it anyway."""
+        return bool(self.host.read(self.host.conf['old_store'], "SELECT 1 FROM turns t JOIN sessions s ON s.id = t.session_id WHERE s.chat_id = ? AND s.thread_id = ?"
+                                   " AND t.status IN ('queued', 'running', 'observing') LIMIT 1", *key.split(':')))
+
     def fresh(self, key, v):
+        if v.get('runs'):  # refused for that alone: it is measured as soon as it ends, however many times it was
+            return self.runs(key)
         if (n := v.get('passes')) and v['at'] + min(SOON * 2 ** (min(n, 20) - 1), LOOKS) <= time.time():
             return False
         good = v.get('release') == self.host.release and v.get('conf') == self.conf and v.get('at', 0) + HOLDS > time.time() and v.get('turn') == self.turn(key)
@@ -289,6 +299,8 @@ class Moves:
     def again(self, key):
         """Whether one whose last move did not end well is tried now."""
         last, held = self.last(key), self.held.get(key)
+        if last.get('state') == 'aborted' and last.get('release') != self.host.release:
+            return True  # what did not let it move may be repaired in this one
         since = time.time() - last.get('ended', 0)
         if not self.off:
             return since >= AGAIN
@@ -334,13 +346,17 @@ class Moves:
             gave['since'] = {}  # none had leave in that time
         # One that has leave and does not come to rest holds back the measure of no other.
         if waits and (gave.get('full') or not any(now - gave.get('since', {}).get(k, now) <= RESTS for k in may if k in self.held)):
-            # Nobody moves meanwhile: a message would wait for the end of the measure.
-            h.flagged('may-move', 0)
-            self.measure(waits[0], mine[waits[0]])
-            took, now = time.time() - now, time.time()
-            gave = {'since': {k: at + took for k, at in gave.get('since', {}).items()}}  # nor in this one
-            self.t.private(said, json.dumps(gave))
-            may = self.ready(topics)
+            if runs := self.runs(waits[0]):  # refused at once: the others keep their leave
+                self.measure(waits[0], mine[waits[0]], runs)
+            else:
+                # Nobody moves meanwhile: a message would wait for the end of the measure.
+                h.flagged('may-move', 0)
+                self.measure(waits[0], mine[waits[0]])
+                self.classes = h.flagged('classes')  # one stopped in another release goes on with its first measure in this one
+                took, now = time.time() - now, time.time()
+                gave = {'since': {k: at + took for k, at in gave.get('since', {}).items()}}  # nor in this one
+                self.t.private(said, json.dumps(gave))
+                may = self.ready(topics)
         # Whether the machine has room is measured each five minutes, not on every tick. A move takes the leave of all: it is given again after it.
         if may != gave.get('may') or now - gave.get('at', 0) > LEAVE / 2 or gave.get('ended') != ended:
             gave = {'may': may, 'at': now, 'since': gave.get('since', {}), 'ended': ended, 'full': bool(may) and (h.full() or {}).get('en')}
@@ -496,7 +512,8 @@ class Moves:
     def report(self, key, entry, out, given_to, sessions):
         own = self.conf.get('own', {}).get(key, [])
         copies = [p for s in sessions for p in self.copies(s)]
-        done = self.host.report(key, entry, out, self.host.release, given_to, *own, *(['--session', *copies] if copies else []))
+        logs = [a for d in self.conf.get('mcp_logs', ()) for a in ('--mcp-logs', d)]
+        done = self.host.report(key, entry, out, self.host.release, given_to, *own, *logs, *(['--session', *copies] if copies else []))
         if done.returncode or not out.is_file():
             raise Stays(f'its acceptance report did not pass: {(done.stderr + done.stdout).strip()[-1500:]}')
         said = json.loads(done.stdout)
@@ -567,8 +584,8 @@ class Moves:
                 continue
         return False
 
-    def measure(self, key, title):
-        """Whether it could move now, and why not. It changes nothing of the Topic."""
+    def measure(self, key, title, runs=False):
+        """Whether it could move now, and why not. It changes nothing of the Topic. `runs`: a turn of it was seen at work."""
         at = self.work / key.split(':')[1]
         at.mkdir(mode=0o700, parents=True, exist_ok=True)
         v = {'conversation': key, 'name': title, 'release': self.host.release, 'conf': self.conf, 'at': int(time.time()), 'turn': self.turn(key), 'moves': False, 'why': None,
@@ -577,16 +594,21 @@ class Moves:
         try:
             if key in self.host.entries():
                 raise Stays('somebody prepared an entry for it by hand')
+            if runs or self.runs(key):
+                v['runs'] = True
+                raise Stays('PENDING: a turn of it has not ended in the old engine')
             harness, session, reads, goals, sessions = self.goals(key)
             if self.lives(session):
                 raise Passes('a process of this host still has its native session')
             v.update(harness=harness, goals=[{'whose': g['whose'], 'status': g['status']} for g in goals])
             model = self.like(harness)
             self.memory.takes(self.memory.read()[2], key, self.state / f'daimon-t{key.split(":")[1]}/entry.json', model.entry['being'], harness, self.conf['transcripts'].get(harness))
-            entry = {**model.entry, 'conversation': {'id': key, 'name': title, 'harness': model.entry['conversation']['harness']}}
-            entry.pop('handover', None)
-            self.t.private(at / 'entry.json', json.dumps(entry))
-            v['class'] = self.report(key, at / 'entry.json', at / 'acceptance.json', None, sessions).get('class')
+            # The same files that its move would have, and the same way to judge them.
+            shutil.rmtree(at / 'staged', ignore_errors=True)
+            (at / 'staged').mkdir(mode=0o700)
+            self.host.stage(f't{key.split(":")[1]}', at / 'staged', {'conversation': key, 'name': title, 'opened': []}, self.host.release, model,
+                            {'bundle': str(at / 'staged/bundle.json.gz'), 'seed_file': str(at / 'staged/seed.md'), 'left': self.language})
+            v['class'] = self.report(key, at / f'staged/entry.json.next-{self.host.release}', at / 'acceptance.json', None, sessions).get('class')
             self.bundle(key, reads, at / 'probe.json.gz')
             v['left'] = self.closes(at)
             if (took := time.time() - v['at']) > MEASURES:
@@ -594,12 +616,14 @@ class Moves:
             v['moves'] = True
         except (Stays, self.t.Refused, self.t.Broken, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
             v['why'] = f'{"" if isinstance(e, Stays) else type(e).__name__ + ": "}{e}'[-1800:]
-            if isinstance(e, (Passes, self.t.Broken, OSError, subprocess.SubprocessError)):
+            # One that took too long would take as long again.
+            if isinstance(e, (Passes, self.t.Broken, OSError, subprocess.SubprocessError)) and not isinstance(e, subprocess.TimeoutExpired):
                 v['passes'] = 1 + (before.get('passes', 0) if before.get('turn') == v['turn'] else 0)
         finally:
             v['seconds'] = round(time.time() - v['at'])
             for name in ('probe.json.gz', 'pending.json'):
                 (at / name).unlink(missing_ok=True)
+            shutil.rmtree(at / 'staged', ignore_errors=True)
         self.t.private(at / 'verdict.json', json.dumps(v, indent=1) + '\n')
 
     # ---- one move --------------------------------------------------------
@@ -627,7 +651,7 @@ class Moves:
                 if lock is None:
                     continue
                 if (before := r).get('id') != m['id']:
-                    r = {'id': m['id'], 'conversation': key, 'name': self.verdict(key).get('name') or name, 'state': 'moving', 'began': m['at'], 'steps': [], 'goals': [],
+                    r = {'id': m['id'], 'conversation': key, 'name': self.verdict(key).get('name') or name, 'state': 'moving', 'began': m['at'], 'release': self.host.release, 'steps': [], 'goals': [],
                          'with': self.conf, 'cleared': False, 'added': [], 'memory': None, 'class': None, 'why': None, 'scenario': None, 'said': {},
                          # One that slept: what its person said last is what has to be answered, and how many times it was tried for that.
                          'slept': self.off, **({k: held[k] for k in ('seq', 'dedup')} if (held := self.held.get(key)) else {})}
