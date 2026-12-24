@@ -39,6 +39,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMAR
      CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
         entry TEXT NOT NULL, kind TEXT NOT NULL, dedup TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL,
         taken_by TEXT, applied INTEGER NOT NULL DEFAULT 0, UNIQUE(conversation, dedup));
+     CREATE INDEX IF NOT EXISTS journal_unapplied ON journal(taken_by, seq) WHERE applied = 0;
      CREATE TABLE IF NOT EXISTS cursors(conversation TEXT NOT NULL, engine TEXT NOT NULL, position INTEGER NOT NULL,
         PRIMARY KEY(conversation, engine));
      CREATE TABLE IF NOT EXISTS handovers(id TEXT NOT NULL UNIQUE, conversation TEXT PRIMARY KEY,
@@ -53,16 +54,25 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMAR
      CREATE TABLE IF NOT EXISTS obligations(id TEXT PRIMARY KEY, requester TEXT NOT NULL, executor TEXT NOT NULL,
         instruction TEXT NOT NULL, author TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL,
         epoch TEXT NOT NULL DEFAULT '', withdrawn_at INTEGER, content TEXT);
+     CREATE INDEX IF NOT EXISTS obligations_by_state ON obligations(state, created_at, id, requester);
      CREATE TABLE IF NOT EXISTS obligation_events(event_id TEXT PRIMARY KEY, obligation TEXT NOT NULL REFERENCES obligations(id),
         kind TEXT NOT NULL, body TEXT NOT NULL, emitted_by TEXT NOT NULL, emitted_at INTEGER NOT NULL,
         receipt TEXT, delivered_by TEXT, delivered_at INTEGER);
+     CREATE INDEX IF NOT EXISTS obligation_events_by_obligation ON obligation_events(obligation, kind);
+     CREATE INDEX IF NOT EXISTS obligation_events_undelivered ON obligation_events(emitted_at) WHERE receipt IS NULL;
      CREATE TABLE IF NOT EXISTS obligation_log(seq INTEGER PRIMARY KEY AUTOINCREMENT,
         obligation TEXT NOT NULL REFERENCES obligations(id), event_id TEXT, step TEXT NOT NULL, at INTEGER NOT NULL);
      CREATE INDEX IF NOT EXISTS obligation_log_event ON obligation_log(event_id);
      CREATE TABLE IF NOT EXISTS requests(requester TEXT NOT NULL, consultation TEXT NOT NULL, body TEXT NOT NULL,
         state TEXT NOT NULL, obligation TEXT, reason TEXT, receipt TEXT, at INTEGER NOT NULL,
         PRIMARY KEY(requester, consultation));
+     CREATE INDEX IF NOT EXISTS requests_by_state ON requests(state, at);
      CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, name TEXT NOT NULL, at INTEGER NOT NULL);";
+
+/// What an engine reserved and did not confirm, of every conversation.
+pub(crate) fn unapplied_sql() -> String {
+    format!("SELECT {ENTRY_COLUMNS} FROM journal WHERE taken_by = ?1 AND applied = 0 ORDER BY seq")
+}
 
 /// The flag store.
 pub struct FlagStore {
@@ -1460,13 +1470,7 @@ impl FlagStore {
     /// reservation and its durable effect the engine applies them again
     /// (their dedup keys make that harmless).
     pub fn unapplied(&self, engine: Engine) -> Result<Vec<JournalEntry>, FlagError> {
-        entries(
-            &self.conn,
-            &format!(
-                "SELECT {ENTRY_COLUMNS} FROM journal WHERE taken_by = ?1 AND applied = 0 ORDER BY seq"
-            ),
-            &[&engine.as_str()],
-        )
+        entries(&self.conn, &unapplied_sql(), &[&engine.as_str()])
     }
 
     /// As [`FlagStore::unapplied`], for one conversation only.

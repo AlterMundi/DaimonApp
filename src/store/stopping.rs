@@ -3,6 +3,11 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// By a range of the key, which its index serves: a `LIKE` reads the whole
+/// table. `;` is the character after `:`.
+const HELD_CARRIES: &str = "SELECT substr(key,17),value FROM bot_state
+     WHERE key >= 'stop_held_carry:' AND key < 'stop_held_carry;' ORDER BY rowid";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StopTarget {
     pub key: SessionKey,
@@ -382,9 +387,7 @@ impl Store {
     }
     pub fn stop_held_carries(&self) -> Result<Vec<(String, SessionKey)>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut q = conn.prepare(
-            "SELECT substr(key,17),value FROM bot_state WHERE key LIKE 'stop_held_carry:%' ORDER BY rowid",
-        )?;
+        let mut q = conn.prepare(HELD_CARRIES)?;
         let rows = q
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -433,6 +436,43 @@ impl Store {
 mod tests {
     use super::*;
     use crate::store::tests::defaults;
+
+    /// Asked every moment by the ingress: only the held ones, in the order they
+    /// came, and never by reading the whole table.
+    #[test]
+    fn the_held_carries_are_read_by_their_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("carry.sqlite"), &[100], &defaults()).unwrap();
+        for near in ["stop_held_carry", "stop_held_carry;x", "stop_held_carrz:x"] {
+            store.save_bot_state(near, "100:9").unwrap();
+        }
+        let key = SessionKey::new(100, Some(7));
+        for instruction in ["b", "a"] {
+            store.stop_hold_carry(instruction, key).unwrap();
+        }
+        let held = store.stop_held_carries().unwrap();
+        assert_eq!(held, [("b".to_owned(), key), ("a".to_owned(), key)]);
+        let conn = store.conn.lock().unwrap();
+        for (sql, index) in [
+            (HELD_CARRIES, "sqlite_autoindex_bot_state_1"),
+            (
+                "SELECT doc FROM interaction_deliveries WHERE request_id='x'",
+                "interaction_deliveries_by_request",
+            ),
+        ] {
+            let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let steps: Vec<String> = plan
+                .query_map([], |r| r.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                steps[0].starts_with("SEARCH") && steps[0].contains(index),
+                "{steps:?}"
+            );
+        }
+    }
+
     #[test]
     fn stop_scope_new_topics_restart_and_nonce_are_durable() {
         let tmp = tempfile::tempdir().unwrap();
