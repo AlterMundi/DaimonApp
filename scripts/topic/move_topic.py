@@ -299,6 +299,8 @@ class Moves:
     def again(self, key):
         """Whether one whose last move did not end well is tried now."""
         last, held = self.last(key), self.held.get(key)
+        if last.get('state') == 'aborted' and last.get('release') != self.host.release:
+            return True  # what did not let it move may be repaired in this one
         since = time.time() - last.get('ended', 0)
         if not self.off:
             return since >= AGAIN
@@ -350,6 +352,7 @@ class Moves:
                 # Nobody moves meanwhile: a message would wait for the end of the measure.
                 h.flagged('may-move', 0)
                 self.measure(waits[0], mine[waits[0]])
+                self.classes = h.flagged('classes')  # one stopped in another release goes on with its first measure in this one
                 took, now = time.time() - now, time.time()
                 gave = {'since': {k: at + took for k, at in gave.get('since', {}).items()}}  # nor in this one
                 self.t.private(said, json.dumps(gave))
@@ -648,7 +651,7 @@ class Moves:
                 if lock is None:
                     continue
                 if (before := r).get('id') != m['id']:
-                    r = {'id': m['id'], 'conversation': key, 'name': self.verdict(key).get('name') or name, 'state': 'moving', 'began': m['at'], 'steps': [], 'goals': [],
+                    r = {'id': m['id'], 'conversation': key, 'name': self.verdict(key).get('name') or name, 'state': 'moving', 'began': m['at'], 'release': self.host.release, 'steps': [], 'goals': [],
                          'with': self.conf, 'cleared': False, 'added': [], 'memory': None, 'class': None, 'why': None, 'scenario': None, 'said': {},
                          # One that slept: what its person said last is what has to be answered, and how many times it was tried for that.
                          'slept': self.off, **({k: held[k] for k in ('seq', 'dedup')} if (held := self.held.get(key)) else {})}

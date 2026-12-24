@@ -2,8 +2,11 @@
 """A Topic that the old engine serves moves to the new core by itself, at its
 next message (#1778, scripts/topic/move_topic.py): the real old engine, the
 production daimon-entry, relay, open_topic.py and deploy-topic.sh, on the host
-of j_topic_open.py, which says what of it is not real. Here too: the memory
-kit is a stand-in that reads the two files it is given, and takes them or not.
+of j_topic_open.py, which says what of it is not real. The gate and the export
+are the real ones here too. The memory kit is a stand-in that reads the two files
+it is given, and takes them or not: the real one also looks for the harness's
+transcripts. The new Topics have a model that lacks a setting, so the gate
+refuses their class.
 
 V1. it is measured first; its next message moves it. That message has one
     answer, of the new core. Its goals, its harness's own and the Gateway's, are kept
@@ -22,7 +25,7 @@ V4. one with a turn at work does not move with its next message, nor do the
 V5. without `moves` nothing is measured and nothing moves; move_dry.py says which
     ones would, and changes nothing.
 V6. it moves and does not answer: the person is told, and no other of its class
-    moves until somebody lets the class go on.
+    moves until somebody lets the class go on, or the next release is installed.
 V7. it moves and its harness does not start, twice: the person reads that the
     message is kept, whoever repairs gets a turn of its own, once, and when the
     entry comes back the message has one answer.
@@ -372,7 +375,15 @@ def v6():
         wait('the old engine goes on with the other', lambda: old(x, 61) == 2, 60)
         counts = {'scenario': move_of(h, 60)['scenario'], 'other': events(x, 61), 'class': stopped['class'] == r['class'], 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine']}
         assert counts == {'scenario': 'failed', 'other': [], 'class': True, 'owner': 'new'}, counts
-        cli(x.store, 'class-go', r['class'])
+        # With the next release installed its class goes on by itself.
+        sql_write(x.store, f"UPDATE meta SET value = json_set(value, '$.commit', '{'0' * 40}') WHERE key = '{r['class']}'")
+        h.model('core-two')
+        movable(x, h, 61)
+        x.j.admit('Which word? [fixture:reply=the word is orchard]', topic=61)
+        ended(h, 61, 'moved')
+        wait('the other moves and answers', lambda: posts(x, 61, 'the word is orchard'), 120)
+        counts['next_release'] = [len(posts(x, 61, 'the word is orchard')), [c['class'] for c in cli(x.store, 'classes') if c.get('stopped')]]
+        assert counts['next_release'] == [1, []], counts
         report('V6 one that moved does not answer: no other of its class moves', counts)
 
 
@@ -800,7 +811,7 @@ def v17():
     with moving() as (x, h):
         topic(x, 60, 'Garden')
         topic(x, 61, 'Orchard')
-        h.configure(moves={**h.moves, 'models': {}, 'stay': [f'{x.chat}:61']})
+        h.configure(moves={**h.moves, 'models': dict.fromkeys(h.moves['models'], 'birth'), 'stay': [f'{x.chat}:61']})  # that one lacks a setting
         since = sleeps(x)
         # What a conversation asks does not open it; whoever asks is told that it sleeps.
         x.j.admit('Ask the garden [fixture:consult=Garden]', topic=int(x.rewrite.split(':')[1]))
@@ -813,7 +824,7 @@ def v17():
         shut = lambda t: posts(x, t, 'I could not open this Topic')  # noqa: E731
         wait('both are told', lambda: shut(60) and shut(61), 200)
         time.sleep(15)
-        refused = {'why': ['is not prepared' in shut(60)[0], 'moved by hand' in shut(61)[0]], 'told': [len(shut(60)), len(shut(61))], 'begun': events(x, 60) + events(x, 61),
+        refused = {'why': ['does not have ready yet' in shut(60)[0], 'moved by hand' in shut(61)[0]], 'told': [len(shut(60)), len(shut(61))], 'begun': events(x, 60) + events(x, 61),
                    'kept': [len(untaken(x, 60)) >= 1, len(untaken(x, 61))]}
         assert refused == {'why': [True, True], 'told': [1, 1], 'begun': [], 'kept': [True, 1]}, refused
         wait('somebody is woken', lambda: x.harness_read('does not open on the new core') == 2, 60)
@@ -916,7 +927,7 @@ def v21():
                            'print(json.dumps({"schema": "daimon-alerts/v1", **{k: p[k] for k in ("producer_id", "incident_id", "revision")}, "accepted_at": 1, "idempotent": False}))\n')
         bad = {'producer_id': 'gateway-journey', 'incident_id': 'refused', 'revision': 1, 'receiving_scope': 'fictional-human', 'resource_ref': 'fictional-topics',
                'problem_code': 'not_of_the_contract'}
-        sql_write(x.store, f"INSERT INTO goal_recovery_alert_outbox VALUES ('gateway-journey', 'refused', 1, '{json.dumps(bad)}', NULL)")
+        sql(x, "INSERT INTO goal_recovery_alert_outbox VALUES ('gateway-journey', 'refused', 1, ?, NULL)", json.dumps(bad))
         since = sleeps(x, more=f'\n[goal_recovery]\ninterval_seconds = 5\n[goal_recovery.alerts]\ncommand = {json.dumps([sys.executable, "-I", str(adapter), str(took)])}\n'
                                'human_id = 100\nproducer_id = "gateway-journey"\nreceiving_scope = "fictional-human"\nresource_ref = "fictional-topics"\n')
 
@@ -1040,9 +1051,9 @@ def v25():
             return r['state'], r.get('served_by'), r.get('reason')
         before = [canary(), canary()]
         history = x.j.row('SELECT execution_harness, status, count(*) FROM turns WHERE session_id IN (SELECT id FROM sessions WHERE thread_id=60) GROUP BY 1, 2 ORDER BY 1')
-        # As a host has it: an entry with no server, for the harness of the slot.
+        # As a host has its model: the reference adapter, with no server.
         h.entry['adapter'] = {'program': '', 'profile': 'canary', 'args': []}
-        h.entry['conversation']['harness'] = canary_slot.SLOT
+        h.entry['conversation']['harness'] = 'reference'
         h.model('core-one')
         h.moves.update(models={canary_slot.SLOT: 'model'}, transcripts={canary_slot.SLOT: [str(h.home / 'kit')]})
         config, other = x.j.config.read_text(), x.root / 'other/canary_worker.py'

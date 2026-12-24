@@ -5,14 +5,25 @@ scripts/topic/deploy-topic.sh, with a fake Bot API, a fake harness, and a fake
 `systemctl` that runs the units' own commands. The only act on the host is the
 timer's: `open_topic.py tick` every second.
 
-Not real here, and said: the report of acceptance is made by the real script
-and judged by the real binary, but it says that the run of this commit passed
-and that the entry has every setting and lost no server (a development build
-has no such run, and both engines' harnesses are fake ones), but for the switch
-and `app_stream`, which are as they are here. The class of the Topics a person
-opens is accepted by the report that the opener itself makes of it at its first
-tick, with that same script; without it they are the old engine's. topic-unfinished.py, which reads
-the transcripts of real harnesses, is a stub.
+The gate is the release's own, whole: its files are those of
+scripts/topic/release-files.txt, no setting is given to it, and the entries it
+reads have what those of a host have (tests/host_entry.py). Where a case needs a
+refusal, a setting is taken from the model. The binaries carry their commit, so
+they are built from one.
+
+Not real here, and what may differ on a host:
+- the record that this commit passed its run on master: made here for it, by the
+  same code. On a host it is the one of that run, or the release has none;
+- `systemctl` runs each unit's ExecStart and nothing else of it: no order, no
+  slice, no restart, no limit of time of the timer's own unit;
+- the harness is the reference adapter. It checks its list of servers and starts
+  none; a real one signs in, starts them, and takes longer to be there;
+- the harness of the old engine, its list of servers and Telegram are fakes, the
+  last with no limit of messages; the relay is the real one;
+- topic-unfinished.py, asked before an upgrade or a stop and not before an
+  opening, reads the transcripts of real harnesses: here it always says none;
+- the service of alerts takes each one, which is checked against its contract;
+- no memory or disk is asked to be free, but where a case asks for it.
 
 O1. a person opens a Topic and writes: they are answered in it. The Topic is
     told what it does not have yet, and its health says the same. The gate of
@@ -175,7 +186,7 @@ class Host:
         token = self.home / 'bot.token'
         api, token_text = x.bot.api.rsplit('/bot', 1)
         token.write_text(token_text)
-        self.env = {**os.environ, 'HOME': str(self.home), 'PATH': f'{tools}:{os.environ["PATH"]}',
+        self.env = {**{k: v for k, v in os.environ.items() if k != 'CODEX_HOME'}, 'HOME': str(self.home), 'PATH': f'{tools}:{os.environ["PATH"]}',
                     'DAIMON_CORE_RELEASES': str(self.releases), 'DAIMON_TOPIC_UNFINISHED': str(tools / 'unfinished.py'),
                     'DAIMON_WAY_BACK_TMP': str(x.root)}
         s = self.state / 'daimon-model'
@@ -254,7 +265,7 @@ WantedBy=default.target
             at = self.state / 'daimon-birth'
             at.mkdir(exist_ok=True)
             lacks = {k: v for k, v in self.entry.items() if k != 'app_stream'}
-            host_entry.private(at / 'mcp-servers.json', pathlib.Path(self.entry['adapter']['mcp_servers']).read_text())
+            host_entry.servers(at / 'mcp-servers.json')
             (at / 'entry.json').write_text(self.of_births(json.dumps(lacks)))
 
     @staticmethod
@@ -474,7 +485,10 @@ def o1():
         given = pathlib.Path(f'{program}.told').read_text()
         assert health['app_stream']['ok'] and 'app_stream' in entry, health
         assert lacks and 'tg-topic-conversation' not in lacks and 'What this topic may not have yet' in given and all(f'- {row}: ' in given for row in lacks), lacks
-        assert set(json.loads(verdict['said'])['open_at_birth']) <= set(lacks), verdict
+        # The judgement, and after it what the gate notes of a Topic: that nothing was used there yet, and the switch. No complaint.
+        judged, end = json.JSONDecoder().raw_decode(verdict['said'])
+        notes = [line for line in verdict['said'][end:].splitlines() if line]
+        assert set(judged['open_at_birth']) <= set(lacks) and len(notes) == 2 and 'no use in the store' in notes[0] and 'topics created from it' in notes[1], verdict
         counts = {'opened': len(r['opened']), 'tries': r['tries'], 'gate': h.judged(), 'verdict': verdict['passed'],
                   'report_kept': (h.state / 'daimon-t60/acceptance.json').exists(), 'said_besides': len(posts(x, 60)) - 1,
                   'alerts': h.told(), 'name': entry['conversation']['name'], 'model_left': 'daimon-model' in json.dumps(entry),

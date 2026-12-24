@@ -1589,7 +1589,7 @@ them the store itself ends it and the old engine takes the message. So whoever
 stops, one engine answers it, once. Thirty seconds after the message, a move that goes
 on says once in the topic that the message is kept and answered when it ends
 (`human_request_language`); the bot says it, not the core, so it is no answer. When it stays, one sentence says so in the
-topic, and it is not tried again for a day. A Stop ends a move and says nothing of it.
+topic, and it is not tried again for a day, or until the next release. A Stop ends a move and says nothing of it.
 
 A move that ends without the flip puts its goals back by the same routes and reads them
 again (`telecodex continuity goal-restore`): the same text in the same state, a paused one

@@ -145,7 +145,7 @@ class Which(unittest.TestCase):
     def record(self, thread, **more):
         at = self.at / f'daimon-t{thread}'
         at.mkdir(exist_ok=True)
-        r = {'id': 'hv', 'conversation': f'100:{thread}', 'name': 'T', 'state': 'moved', 'scenario': 'runs', 'class': 'class:a', 'ended': time.time(), 'cleared': False, 'goals': [], 'said': {}, **more}
+        r = {'id': 'hv', 'conversation': f'100:{thread}', 'name': 'T', 'release': 'core-one', 'state': 'moved', 'scenario': 'runs', 'class': 'class:a', 'ended': time.time(), 'cleared': False, 'goals': [], 'said': {}, **more}
         (at / 'move.json').write_text(json.dumps(r))
         return r
 
@@ -159,6 +159,21 @@ class Which(unittest.TestCase):
         self.moves.measure = lambda *_: None
         self.moves.leave()
         self.assertEqual(self.host.given, ['100:60'], 'a turn since then: it has to be measured again')
+
+    def test_a_class_stopped_in_another_release_goes_on_with_its_first_measure_in_this_one(self):
+        self.verdict('100:60', release='core-before')
+        self.verdict('100:61')
+        self.host.classes = [{'class': 'class:a', 'stopped': 'its scenario failed'}]
+        self.host.off = True
+        self.sleeps(t60=5)
+
+        def measure(key, _):  # the store keeps the class of the release that judged it last, and so drops the stop
+            self.verdict(key, seq=5)
+            self.host.classes = [{'class': 'class:a', 'stopped': None}]
+        self.moves.measure = measure
+        self.moves.leave()
+        self.assertEqual(sorted(self.host.given), ['100:60', '100:61'])
+        self.assertEqual(self.host.posted, [], 'nobody is told that another one is being looked at')
 
     def test_what_may_pass_by_itself_is_looked_at_again_soon_and_then_less_often(self):
         key, now = '100:60', time.time()
@@ -405,6 +420,12 @@ class Which(unittest.TestCase):
         self.assertTrue(self.moves.again('100:60'), 'another message')
         self.moves.held = {}
         self.assertTrue(self.moves.again('100:60'), 'nobody waits: its next message tries')
+        # The old engine is on: a day, or the next release, which may have repaired what did not let it move.
+        self.moves.off = False
+        self.assertFalse(self.moves.again('100:60'))
+        for before in ({'release': 'core-before'}, {'release': None}):
+            ago(10, tries=1, **before)
+            self.assertTrue(self.moves.again('100:60'), before)
 
     def claude(self, goal, code=0):
         root = self.at / 'claude/project'
