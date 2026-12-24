@@ -307,6 +307,8 @@ pub(super) async fn engine_flag_pass(app: &App) {
             tracing::warn!("Cross-session withdrawals not reconciled yet: {error:#}");
         }
         deliver_obligation_events(app).await;
+        // `/we`: what conversations of the new core run as a body.
+        super::matrix::commission::settle(app);
         // #1785: answers new-core conversations owe in the app.
         super::new_core::show_answers(app);
         // #1922: the commands of the app no entry takes any more.

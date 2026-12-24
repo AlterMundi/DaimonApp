@@ -382,6 +382,25 @@ fn matrix_custody_binds_the_grant_to_this_body() {
             .unwrap_err()
             .contains("exactly the messaging methods")
     );
+
+    // The body's tribe socket is another process's: only the one its owner names.
+    let (tribe, other) = (dir.path().join("t.sock"), dir.path().join("o.sock"));
+    let _listening = [&tribe, &other].map(|s| std::os::unix::net::UnixListener::bind(s));
+    let mut binding: Value =
+        serde_json::from_slice(&std::fs::read(&command[5]).expect("binding")).expect("json");
+    binding["socket"] = json!(tribe);
+    std::fs::write(&command[5], binding.to_string()).expect("binding");
+    let apart = |messaging: Option<&Path>| {
+        custody(
+            &json!({ "kind": "matrix_chat", "connection": own, "observation": observation,
+                     "being_ref": "b", "embodiment_id": "e", "incarnation_id": "i",
+                     "messaging_socket": messaging, "object_tool_schemas": true }),
+        )
+    };
+    for refused in [None, Some(other.as_path())] {
+        assert!(apart(refused).unwrap_err().contains("different runtimes"));
+    }
+    assert_eq!(apart(Some(&tribe)).expect("the one named"), command);
 }
 
 /// The label of a body is told only for the DMK binding the start accepted:

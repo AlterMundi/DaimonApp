@@ -1220,6 +1220,13 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         };
         return own_command(app, human, cfg, &request, target, &command).await;
     }
+    // The person writes to the Claude body, which is a conversation of the new
+    // core: signed over Matrix, and never the general's, on either engine.
+    let signed = matches!(request.target, Some(InputTarget::Claude))
+        && cfg
+            .claude_foreground
+            .as_ref()
+            .is_some_and(|claude| claude.new_core_conversation.is_some());
     // With the old engine off, or the general on the new core, no general of
     // this engine reads `#Topic ...` to send it on: the Gateway routes it, as
     // it does a selection, with no model.
@@ -1235,7 +1242,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             "return": super::new_core::web_return(cfg.entry(), &request.id),
         })
     };
-    let route = if retained {
+    let route = if retained || (signed && control.is_none()) {
         crate::engine_flag::Route::Here(None)
     } else if control == Some("resume") {
         flag.admit(
@@ -1316,7 +1323,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             .claude_foreground
             .as_ref()
             .context("Claude is unavailable")?;
-        if receiver.interaction_direct {
+        if receiver.interaction_direct && !signed {
             anyhow::ensure!(
                 private_host_access,
                 "Claude requires the paired Interaction actor"
@@ -1365,6 +1372,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             .interaction_origin
             .as_ref()
             .context("Claude is unavailable")?;
+        super::matrix::commission::runs_in(app, receiver)?;
         let (input, fresh) = {
             let _ingress = app.shared.conversation_ingress.lock().await;
             let (mut input, fresh) = app.shared.store.conversation_private_matrix_capture(
@@ -1390,7 +1398,10 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                 let result =
                     boxed(|| super::matrix::submit_claude_original(&app, &cfg, &input, &origin))
                         .await;
-                if result.is_err() {
+                if let Err(error) = &result {
+                    if signed {
+                        super::matrix::commission::not_taken(&app, &input, error);
+                    }
                     tracing::warn!(input_id = %input.id,
                         "Private Claude input ended before authenticated reply readback");
                 }

@@ -281,7 +281,7 @@ pub(crate) fn run(
         if drained && whole {
             accounted(handle, config, flag);
         }
-        ledger::pass(handle, config, flag, &mut read);
+        ledger::pass(handle, config, flag, &known.reports, &mut read);
         restart_for_settings(handle, config, &known.settings);
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -837,6 +837,15 @@ pub(crate) fn home(config: &Config, message: Option<i64>) -> ReturnAddress {
         surface: Surface::Telegram,
         conversation: config.conversation.id.clone(),
         message: message.map(|m| m.to_string()),
+    }
+}
+
+/// The Telegram home of the served conversation, by its id.
+pub(crate) fn home_of(conv: &ConversationId) -> ReturnAddress {
+    ReturnAddress {
+        surface: Surface::Telegram,
+        conversation: conv.0.clone(),
+        message: None,
     }
 }
 

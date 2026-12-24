@@ -32,6 +32,8 @@ pub(crate) struct Body {
     pub unverified: Option<String>,
     /// The harness started with the other verdict.
     pub stale: bool,
+    /// Which body its owner selected.
+    pub embodiment: Option<String>,
 }
 
 /// None: no adapter reported since it was started, or its owner selected no
@@ -53,6 +55,7 @@ pub(crate) fn of(report: &Value) -> Option<Body> {
     Some(Body {
         unverified: (is["state"] != VERIFIED).then(reason),
         stale: now.is_some(),
+        embodiment: started["embodiment_id"].as_str().map(str::to_owned),
     })
 }
 

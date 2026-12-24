@@ -511,6 +511,7 @@ fn projected_phase_on<'a>(
     let attempt: Option<(String, bool)> = conn
         .query_row(
             "SELECT phase, json_extract(doc,'$.instance')=?5
+                OR (phase<>'returning' AND json_extract(submission,'$.conversation') IS NOT NULL)
             FROM interaction_matrix_requests
             WHERE human_id=?1 AND entry_session=?2 AND source_channel='/we' AND source_event=?3
                 AND (claude_input=?4 OR claude_input IS NULL)",
@@ -1188,7 +1189,10 @@ impl Store {
         input.phase = "matrix_replied".into();
         input.private_matrix_reply = Some(reply);
         anyhow::ensure!(tx.execute(
-            "UPDATE conversation_inputs SET phase=?1,doc=?2 WHERE id=?3 AND human_id=?4 AND phase='matrix_received' AND instance_id=?5",
+            // A commission of the new core outlives the Gateway that sent it.
+            "UPDATE conversation_inputs SET phase=?1,doc=?2 WHERE id=?3 AND human_id=?4 AND phase='matrix_received'
+               AND (instance_id=?5 OR EXISTS(SELECT 1 FROM interaction_matrix_requests m
+                 WHERE m.claude_input=?3 AND json_extract(m.submission,'$.conversation') IS NOT NULL))",
             params![input.phase, serde_json::to_string(&input)?, id, human, self.instance_id],
         )? == 1, "Private Matrix reply is no longer owned");
         tx.commit()?;
@@ -5038,6 +5042,7 @@ mod tests {
                     json!({"fixture": "body"}),
                     original.clone(),
                     Some(&input),
+                    None,
                 )
                 .unwrap()
                 .unwrap();

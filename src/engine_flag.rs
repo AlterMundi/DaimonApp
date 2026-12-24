@@ -868,6 +868,13 @@ impl EngineFlag {
             .unwrap_or_default())
     }
 
+    /// Closes a request this Gateway made under its author's `consultation`:
+    /// its executor is reminded of it no more.
+    pub(crate) fn close_asked(&self, requester: &ConversationKey, asked: &str) -> Result<()> {
+        self.with(|s| s.close_asked(requester, asked, now()))?;
+        Ok(())
+    }
+
     /// Review r10: each side learns the other's withdrawals. Open obligations
     /// this store says are no longer current are withdrawn in the ledger;
     /// the ledger's withdrawn ones are withdrawn here. Run on every pass and

@@ -604,7 +604,7 @@ def body_unverified():
         said = said_in(x, 'While it is verified')
         assert 'reply sent' in said and 'memory written' in said and len(asked()) == 3, (said, asked())
         assert 'NOT VERIFIED' not in identity(), identity()
-        assert x.health()['mcp_servers']['body'] == {'state': 'verified'}, x.health()['mcp_servers']
+        assert x.health()['mcp_servers']['body'] == {'state': 'verified', 'embodiment_id': 'codex-body'}, x.health()['mcp_servers']
         status('Matrix body: verified')
 
         grant('another-body')

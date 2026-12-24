@@ -87,7 +87,7 @@ mod matrix;
 mod merging;
 mod new_core;
 pub(crate) use matrix::foreground::{
-    ClaudeContinuation, WeOriginal, WePhase, WeSelection, valid_claude_scope,
+    ClaudeContinuation, WeCommission, WeOriginal, WePhase, WeSelection, valid_claude_scope,
 };
 pub(crate) use matrix::inbox::{
     Page as MatrixInboxPage, ReadFailure as MatrixInboxReadFailure,

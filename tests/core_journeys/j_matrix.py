@@ -22,19 +22,41 @@ X4. a request goes to a member of the tribe as it is now: with the exact words
     the person wrote to the general, once; its answer comes back under that
     request and is given to the general once. To one who left, or with words
     the person did not write or only forwarded, nothing is sent.
+X5. `/we`: a body of the being is a conversation of the new core (a second
+    production entry, on Codex, with that body's messaging grant). What the
+    person writes to it in the app is signed by the sending body, run once by
+    that conversation as the person's, also with the Gateway restarted while it
+    works, and its answer comes back signed to where the person wrote. A
+    message the operator picks keeps its author. While the body is not verified
+    nothing is signed as it: the person reads the answer and why in the app,
+    and another body is told in its thread. A body with no conversation of the
+    new core to run it is refused before anything is sent.
+X6. signed publications: the Matrix body goes on calling the Gateway's socket,
+    which its installation names; the entry that serves the general commits and
+    signs, the Gateway finishes the group it had begun, and nothing is
+    committed while the entry does not answer.
 
 usage: j_matrix.py <daimon-test-entry> <daimon-reference-adapter>
+(daimon-codex-adapter is taken from beside them)
 """
+import contextlib
 import datetime
 import hashlib
 import json
 import pathlib
+import sqlite3
+import subprocess
 import sys
 import time
 import uuid
 
 import j_integradora_bridge as bridge
+import j_publication as publication
 from j_integradora_bridge import mcp, wait
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_routes'))
+from topic_rows import Topic, listed, matrix_body  # noqa: E402
+from routes import entry_adapter  # noqa: E402
 
 HOST = '''import hashlib, json, pathlib, sys, uuid
 root = pathlib.Path(sys.argv[1])
@@ -81,8 +103,48 @@ else:
                 'submission': submission}
 print(json.dumps(said))
 '''
+# The same being's bodies in one place: what each signed, in the shape of
+# `matrix_operator.py --we-*`. A body named in `lost` is not verified.
+WE = '''import hashlib, json, pathlib, sys, uuid
+root, body, mode = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+asked = json.loads(sys.stdin.buffer.read(65537))
+if body in json.loads((root / 'lost.json').read_text()):
+    sys.exit(1)
+path = root / 'thread.jsonl'
+thread = [json.loads(line) for line in path.read_text().splitlines()]
+status = {'schema': 'dm.runtime.status/v1', 'integrity': 'ok', 'being_ref': asked['source']['being_ref'],
+          'manifest_hash': 'c' * 64, 'local_origin': {'embodiment_id': body, 'incarnation_id': 'i'}}
+assert asked['source']['embodiment_id'] == body
+def sign(schema, request, to, thread_id, text):
+    [known] = [e for e in thread if e['request'] == request] or [None]
+    if known is None:
+        known = {'request': request, 'author': body, 'to': to, 'thread_id': thread_id, 'text': text,
+                 'message_id': str(uuid.uuid4()), 'receipt_event_id': str(uuid.uuid4())}
+        with open(path, 'a') as f:
+            f.write(json.dumps(known) + '\\n')
+    return {'schema': schema, 'request_id': request, 'thread_id': thread_id, 'state': 'delivered', 'message_id': known['message_id'],
+            'message_hash': hashlib.sha256(text.encode()).hexdigest(), 'receipt_event_id': known['receipt_event_id']}
+if mode == '--body-status':
+    said = status
+elif mode == '--we-baseline':
+    said = {'body': status, 'cursor': f'after-{len(thread)}'}
+elif mode == '--we-origin':
+    assert asked['body'] == status
+    said = sign('daimon-gateway.matrix-we-origin/v1', asked['request_id'], sys.argv[4], asked['thread_id'], asked['text'])
+else:
+    chosen = asked['original']
+    assert asked['body'] == status
+    [event] = [e for e in thread if e['message_id'] == chosen['event_id'] and e['author'] == chosen['author'] and e['to'] == body]
+    if mode == '--we-read':
+        said = {'schema': 'daimon-gateway.matrix-we-original/v1', 'event_id': event['message_id'], 'author': event['author'],
+                'thread_id': event['thread_id'], 'receipt_event_id': event['receipt_event_id'], 'text': event['text']}
+    else:
+        said = sign('daimon-gateway.matrix-we-return/v1', asked['send_id'], event['author'], event['thread_id'], asked['text'])
+print(json.dumps(said))
+'''
 MEMBERS = 'daimon-gateway.matrix-members/v1'
 OWN = {'being_ref': 'dm:being:v1:' + 'A' * 43, 'embodiment_id': 'embodiment:source'}
+BODY = '100:8'
 ANA, LEO = ('dm:being:v1:' + c * 43 for c in 'BC')
 
 
@@ -104,6 +166,53 @@ class Rig(bridge.Rig):
         text = self.j.config.read_text()
         assert text.count('[interaction]\n') == 1, text
         self.j.config.write_text(text.replace('[interaction]\n', options))
+        self.we_setup(options)
+        # The Matrix verifier's fixture resource, for the Gateway and the entry.
+        self.publishes = publication.setup(self.root)
+        with open(self.j.config, 'a') as f:
+            f.write('\n[interaction.matrix_publication]\n' + ''.join(f'{k} = {json.dumps(v)}\n' for k, v in self.publishes.items()))
+        self.own = {'matrix_publication': self.publishes, 'publication_socket': str(self.root / 'owner' / 'publication.sock')}
+
+    def we_setup(self, _options):
+        """The body Codex's topic is, and this Gateway's own, which sends to it."""
+        script = self.tribe / 'we.py'
+        script.write_text(WE)
+        self.put('lost.json', [])
+        (self.tribe / 'thread.jsonl').touch()
+
+        def body(name, *fixed):
+            return ('{ command = ' + json.dumps([sys.executable, '-B', str(script), str(self.tribe), name, *fixed])
+                    + f', source = {{ kind = "body", being_ref = "{OWN["being_ref"]}", embodiment_id = "{name}" }}, timeout_seconds = 15 }}')
+        with open(self.j.config, 'a') as f:
+            f.write('\n[interaction.claude_foreground]\nworker_command = ["/bin/false"]\ninteraction_direct = true\n'
+                    f'new_core_conversation = "{BODY}"\ntransport = {body("codex-body")}\n'
+                    f'interaction_origin = {body(OWN["embodiment_id"], "--we-origin", "codex-body")}\n')
+
+    def signed(self, by=None):
+        said = [json.loads(line) for line in (self.tribe / 'thread.jsonl').read_text().splitlines()]
+        return [e for e in said if by is None or e['author'] == by]
+
+    def app(self, text, ok=True):
+        """The person writes to the Claude body in the app."""
+        binding = self.j.read('presentation', 'list', '0', '0')['result']['binding']
+        body = {'id': str(uuid.uuid4()), 'binding': binding, 'text': text, 'target': 'claude'}
+        p = subprocess.run([self.j.binary, '--control', str(self.j.config), 'input', 'submit', json.dumps(body)],
+                           capture_output=True, text=True, timeout=30)
+        assert (p.returncode == 0) == ok, (p.stdout, p.stderr)
+        return body['id'] if ok else p.stdout + p.stderr
+
+    def input(self, ident):
+        [(phase, doc)] = self.j.row('SELECT phase, doc FROM conversation_inputs WHERE id=?', (ident,))
+        return phase, json.loads(doc)
+
+    def shown(self, needle):
+        """What the app shows as answers with those words."""
+        return [t for t, in self.j.row('SELECT text FROM interaction_native_messages WHERE text LIKE ?', (f'%{needle}%',))]
+
+    def restart_gateway(self):
+        self.j.stop()
+        self.j.start()
+        self.j.wait_control_socket(self.j.socket)
 
     def put(self, name, value):
         (self.tribe / name).write_text(json.dumps(value))
@@ -185,6 +294,8 @@ def main():
         batch(x, first)
         disposed(x, first, second)
         requested(x)
+        another_body(x)
+        published(x)
     except BaseException:
         print(x.tail(), file=sys.stderr)
         raise
@@ -240,6 +351,147 @@ def requested(x):
         assert unsaid.startswith("0 of the person's latest messages"), unsaid
     assert len(x.calls('--send')) == 1, gone
     report('X4 a request goes once to a member of now, and its answer comes back under it', sent=1, answer=1, refused=gone[:80])
+
+
+@contextlib.contextmanager
+def conversation_of(x):
+    """The conversation of the new core that is `codex-body`, beside the
+    general: the production entry on Codex, with that body's grant."""
+    bridge.cli(x.store, 'assign', BODY, 'new')
+    with matrix_body() as (chosen, _, grant, _), \
+            Topic(thread=8, adapter=lambda root: {**entry_adapter(bridge.BIN, 'codex'), 'mcp_servers': listed(root, chosen)},
+                  flag_store=str(x.store), conversation={'id': BODY, 'name': 'Claude body', 'harness': 'codex'}) as t:
+        yield t, grant
+
+
+def body_state(t):
+    """What its adapter says of the body now, and whether it started with the
+    other verdict; None while a new adapter has not reported yet."""
+    said = t.health()['mcp_servers']
+    if not isinstance(said, dict):
+        return None
+    return said['body'].get('now', said['body'])['state'], 'now' in said['body']
+
+
+def another_body(x):
+    with conversation_of(x) as (t, grant):
+        def asked(needle):
+            return [o for o in t.observe()['originals'] if needle in o['text']]
+        # The person, from the app; the Gateway restarts while it works.
+        first = x.app('Which rope holds? [fixture:slow=6000,reply=The hemp one]')
+        [original] = wait('the body has it', lambda: asked('Which rope holds?'), 60)
+        x.restart_gateway()
+        wait('the signed answer is where the person wrote', lambda: x.input(first)[0] == 'matrix_replied', 60)
+        reply = x.input(first)[1]['private_matrix_reply']
+        [sent], [back] = x.signed(OWN['embodiment_id']), x.signed('codex-body')
+        assert (sent['to'], sent['text']) == ('codex-body', 'Which rope holds? [fixture:slow=6000,reply=The hemp one]'), sent
+        assert (reply['author'], reply['event_id'], back['to']) == ('codex-body', back['message_id'], OWN['embodiment_id']), reply
+        assert 'The hemp one' in reply['text'], reply
+        author = original['author']
+        assert author['id'] == 'matrix:' + OWN['embodiment_id'] and author['parent']['human'] == '100', author
+        assert author['parent']['instruction'] == first and 'The paired person wrote it' in original['text'], original
+        assert not x.originals(lambda o: 'Which rope holds?' in o['text']), 'the general was given it'
+
+        # Another body's message, which the operator picks: once.
+        def picked(text):
+            event = {'request': str(uuid.uuid4()), 'author': 'embodiment:third', 'to': 'codex-body', 'thread_id': str(uuid.uuid4()),
+                     'text': text, 'message_id': str(uuid.uuid4()), 'receipt_event_id': str(uuid.uuid4())}
+            with open(x.tribe / 'thread.jsonl', 'a') as f:
+                f.write(json.dumps(event) + '\n')
+            chosen = json.dumps({'event_id': event['message_id'], 'author': event['author'], 'thread_id': event['thread_id'], 'cursor': None})
+
+            def run():
+                p = subprocess.run([x.j.binary, '--control', str(x.j.config), 'matrix', 'claude', 'run', chosen],
+                                   capture_output=True, text=True, timeout=90)
+                assert p.returncode == 0, p.stderr
+                return json.loads(p.stdout)['result']
+            return event, run
+        event, run_it = picked('Is the tide high? [fixture:reply=It turned at nine]')
+        done = [run_it(), run_it()]
+        assert done[0] == done[1] and done[0]['phase'] == 'delivered', done
+        [original] = asked('Is the tide high?')
+        assert original['author']['id'] == 'matrix:embodiment:third' and original['author']['parent'] is None, original['author']
+        assert original['author']['words'] == 'another' and 'did not write it' in original['text'], original
+        [answer] = [e for e in x.signed('codex-body') if e['to'] == 'embodiment:third']
+        assert answer['thread_id'] == event['thread_id'] and 'It turned at nine' in answer['text'], answer
+
+        # The body is not verified: nothing is signed as it, and nothing is lost.
+        signed = len(x.signed('codex-body'))
+        grant('another-body')
+        wait('its adapter sees it', lambda: (body_state(t) or ' ')[0] == 'unverified', 60)
+        x.app('Which knot? [fixture:reply=A bowline]')
+        [told] = wait('the person is told', lambda: x.shown('A bowline'), 60)
+        assert 'cannot sign today' in told and 'not of the selected body' in told, told
+        event, run_it = picked('Which sail? [fixture:reply=The small one]')
+        kept = run_it()
+        assert (kept['phase'], kept['result']['reason'], kept['result']['asker_told']) == ('result_retained', 'body_unverified', True), kept
+        assert 'The small one' in kept['result']['text'], kept
+        [notice] = [e for e in x.signed(OWN['embodiment_id']) if e['to'] == 'embodiment:third']
+        assert notice['thread_id'] == event['thread_id'] and 'cannot sign today' in notice['text'] and 'The small one' in notice['text'], notice
+        assert len(x.signed('codex-body')) == signed, x.signed('codex-body')
+        # Verified again, with nothing restarted.
+        grant('codex-body')
+        wait('its adapter sees it', lambda: body_state(t) == ('verified', False), 60)
+        again = x.app('Which anchor? [fixture:reply=The heavy one]')
+        wait('it is signed again', lambda: x.input(again)[0] == 'matrix_replied', 60)
+        assert len(x.signed('codex-body')) == signed + 1
+
+        # The Matrix host itself does not know the body: nothing is sent.
+        x.put('lost.json', ['codex-body'])
+        before = len(x.signed())
+        unsent = x.app('Which flag? [fixture:reply=None]')
+        wait('the person is told', lambda: x.shown('Nothing was sent'), 60)
+        assert x.input(unsent)[0] == 'retained_unsent' and len(x.signed()) == before, x.input(unsent)
+        x.put('lost.json', [])
+        # No conversation of the new core runs it: refused before anything is sent.
+        text = x.j.config.read_text()
+        x.j.config.write_text(text.replace(f'new_core_conversation = "{BODY}"', 'new_core_conversation = "100:9"'))
+        x.restart_gateway()
+        refused = x.app('Which chart?', ok=False)
+        assert 'nothing was sent' in refused and len(x.signed()) == before, refused
+        assert not asked('Which chart?') and x.native_starts() == x.old_starts
+    report('X5 a body of the being that is a conversation of the new core answers signed, and unsigned says why',
+           signed=signed + 1, told=2, refused=1)
+
+
+def published(x):
+    def ask(command, ok=True):
+        verb, *rest = command.split(' ', 1)
+        body = rest.pop() if verb == 'commit' else None
+        p = subprocess.run([x.j.binary, '--control', str(x.j.config), 'matrix', 'publication', verb, *' '.join(rest).split()],
+                           input=body, capture_output=True, text=True, timeout=40)
+        assert (p.returncode == 0) == ok, (command[:40], p.stdout, p.stderr)
+        return json.loads(p.stdout)['result'] if ok else p.stdout + p.stderr
+
+    def kept(db):
+        with contextlib.closing(sqlite3.connect(f'file:{db}?mode=ro', uri=True)) as c:
+            return {r for r, in c.execute('SELECT publication_id FROM conversation_matrix_publications')}
+    old, new = x.j.root / 'state.sqlite', x.root / 'entry' / 'publications.sqlite'
+    # Without the setting the Gateway's own store goes on serving them.
+    before = [publication.request(n, count=2, obligation=b'before') for n in range(2)]
+    first = ask('commit ' + publication.canonical(before[0]))
+    descriptor = ask('status')
+    publication.verify(first, descriptor, before[0])
+    text = x.j.config.read_text()
+    x.j.config.write_text(text.replace('[interaction]\n', '[interaction]\nmatrix_publication_socket = ' + json.dumps(x.own['publication_socket']) + '\n', 1))
+    x.restart_gateway()
+    after = publication.request(obligation=b'after')
+    receipt = ask('commit ' + publication.canonical(after))
+    assert ask('status') == descriptor
+    publication.verify(receipt, descriptor, after)
+    assert ask('commit ' + publication.canonical(after)) == receipt == ask('inspect ' + after['publication_id'])
+    # What the Gateway began, it finishes: the part that lacked goes there.
+    assert ask('inspect ' + before[0]['publication_id']) == first
+    publication.verify(ask('commit ' + publication.canonical(before[1])), descriptor, before[1])
+    assert kept(old) == {r['publication_id'] for r in before} and kept(new) == {after['publication_id']}, (kept(old), kept(new))
+    ask('confirm ' + after['publication_id'] + ' ' + receipt['request_sha256'])
+    # The entry does not answer: nothing is committed in its place.
+    x.proc.terminate()
+    x.proc.wait(30)
+    late = publication.request(obligation=b'late')
+    refused = ask('commit ' + publication.canonical(late), ok=False)
+    assert late['publication_id'] not in kept(old) | kept(new), refused
+    report('X6 the Matrix body publishes through the Gateway, and the entry that serves the general commits and signs it', entry=1, gateway=2)
 
 
 if __name__ == '__main__':

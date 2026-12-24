@@ -69,6 +69,8 @@ pub struct Offer {
     bound: Vec<(String, String, String)>,
     /// What the check of the Matrix body it would sign as said ([`Servers::body`]).
     body: Body,
+    /// Which one the owner selected.
+    embodiment: Option<String>,
     harness: String,
     report: Vec<Value>,
     /// What it was made for: the controller and the conversation.
@@ -315,12 +317,23 @@ pub(crate) fn endpoint(url: &str) -> bool {
 }
 
 impl Servers {
+    /// The custody of the Matrix body `harness` signs as by this list, and the
+    /// body it names.
+    fn body_custody(&self, harness: &str) -> Option<(&Custody, &str)> {
+        self.list.iter().find_map(|s| {
+            let custody = s.custody.as_ref().filter(|_| s.chosen(harness))?;
+            match custody {
+                Custody::MatrixChat { embodiment_id, .. } => {
+                    Some((custody, embodiment_id.as_str()))
+                }
+                _ => None,
+            }
+        })
+    }
+
     /// The Matrix body `harness` signs as by this list, checked now.
     pub(crate) fn body(&self, harness: &str) -> Body {
-        let custody = self.list.iter().find_map(|s| {
-            let custody = s.custody.as_ref().filter(|_| s.chosen(harness))?;
-            matches!(custody, Custody::MatrixChat { .. }).then_some(custody)
-        })?;
+        let (custody, _) = self.body_custody(harness)?;
         // That custody is of the body alone, whatever the conversation.
         Some(
             custody
@@ -564,6 +577,7 @@ pub(crate) fn offer_for(
             theirs: Vec::new(),
             bound: Vec::new(),
             body: None,
+            embodiment: None,
             harness: harness.into(),
             report: Vec::new(),
             made_for: (controller.to_vec(), conversation.clone()),
@@ -589,6 +603,7 @@ pub(crate) fn offer_for(
             (Some(_), Some(e)) => Some(Err(e.clone())),
             (body, _) => body,
         };
+        offer.embodiment = known.body_custody(harness).map(|(_, id)| id.to_owned());
         let list = known.list;
         let signs_as = config.servers.as_ref().filter(|_| offer.body.is_some());
         let signs_as = signs_as.map(|s| format!("{harness}={}", s.path.display()));
@@ -690,6 +705,7 @@ impl Kit {
         let mut report = json!({ "harness": offer.harness, "servers": offer.report });
         if let Some(body) = &offer.body {
             report["body"] = said(body);
+            report["body"]["embodiment_id"] = json!(offer.embodiment);
         }
         self.report(REPORT, &report);
     }

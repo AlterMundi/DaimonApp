@@ -38,8 +38,9 @@ use daimon_engine_flag::{
 };
 use serde_json::{Value, json};
 
+use crate::binding::Body;
 use crate::door::{self, SessionRequest};
-use crate::{Config, Flag, call, now};
+use crate::{Config, Flag, Reports, call, now};
 
 static LEDGER: OnceLock<Arc<Flag>> = OnceLock::new();
 
@@ -66,7 +67,13 @@ pub(crate) fn withdraw_requested_by(conv: &str) -> Result<(), CoreError> {
 /// One pass of the ledger's work. The whole history is read only once the
 /// core's outbox went on from `read`, where the last pass that wrote all it
 /// had to left it.
-pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag, read: &mut Option<u64>) {
+pub(crate) fn pass(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    reports: &Reports,
+    read: &mut Option<u64>,
+) {
     let after = *read;
     let asking = LEDGER.get().filter(|_| config.ask_outside).cloned();
     let home = config.conversation.id.clone();
@@ -91,7 +98,7 @@ pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag, read: &mut
     });
     // Both are attempted; the history is read again until both wrote.
     if let Some((at, view, published)) = news.flatten()
-        && emit_answers(&view, flag)
+        && emit_answers_as(&view, flag, || crate::binding::read(reports))
         && published
     {
         *read = Some(at);
@@ -276,6 +283,24 @@ fn direct_obligation(c: &Consultation, r: &Request, to: &ConversationKey) -> (Ob
     (o, content)
 }
 
+/// Whether the request came over Matrix, from another body of the being (`/we`):
+/// the Gateway wrote it here for the conversation that is the asked body, and
+/// takes its answer back, signed as that body.
+fn over_matrix(o: &Obligation) -> bool {
+    o.requester
+        .as_str()
+        .starts_with(daimon_engine_flag::OVER_MATRIX)
+}
+
+/// The body this conversation answered as, as its adapter verified it: the
+/// Gateway signs the answer only as that one, and only when it was verified.
+fn answered_as(body: Option<&Body>) -> Value {
+    body.map_or(
+        Value::Null,
+        |b| json!({"embodiment_id": b.embodiment, "unverified": b.unverified}),
+    )
+}
+
 /// What this entry already took of the direct requests (#1778), and the
 /// last reason one still waits, said once. A restart takes again: the
 /// reception is idempotent under the request's instruction.
@@ -310,10 +335,14 @@ fn take_direct(handle: &HostHandle, config: &Config, flag: &Flag) {
             .with(|s| s.conversation_named(o.requester.as_str()))
             .and_then(Result::ok)
             .flatten()
-            .map(|(_, n)| n);
+            .map(|(_, n)| n)
+            .or_else(|| {
+                let of = o.author["from_name"].as_str();
+                of.filter(|_| over_matrix(&o)).map(str::to_owned)
+            });
         let request: Result<SessionRequest, _> = serde_json::from_value(json!({
             "instruction": o.instruction, "text": content["text"], "from": o.requester.as_str(),
-            "from_name": name, "obligation": o.id, "to": home, "parent": null,
+            "from_name": name, "obligation": o.id, "to": home, "parent": content["parent"],
             "report_to_topic": content["report_to_topic"].as_bool().unwrap_or(false),
         }));
         let Ok(request) = request else { continue };
@@ -768,7 +797,13 @@ fn words_of(mut body: Value, another: bool) -> Value {
 
 /// Executor: one event per logical answer to an attributed request, and one
 /// per report no answer carries. False when one is still to be written.
+#[cfg(test)]
 fn emit_answers(view: &Observation, flag: &Flag) -> bool {
+    emit_answers_as(view, flag, || None)
+}
+
+/// [`emit_answers`], with the body the conversation is now.
+fn emit_answers_as(view: &Observation, flag: &Flag, body: impl Fn() -> Option<Body>) -> bool {
     let mut all = true;
     for original in &view.originals {
         let Some(instruction) = original
@@ -833,8 +868,25 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
                 events.push((reported(r.state), format!("report:{n}"), body));
             }
         }
+        // As the body it was when it answered: what is written stays so.
+        let written = if over_matrix(&o) && !events.is_empty() {
+            let Some(Ok(written)) = flag.with(|s| s.obligation_events(&o.requester)) else {
+                all = false;
+                continue;
+            };
+            let signed = answered_as(body().as_ref());
+            for (_, _, said) in &mut events {
+                said["answered_as"] = signed.clone();
+            }
+            written.into_iter().map(|e| e.event_id).collect()
+        } else {
+            BTreeSet::new()
+        };
         for (kind, suffix, body) in events {
             let event = format!("{obligation}:{suffix}");
+            if written.contains(&event) {
+                continue;
+            }
             let r = flag.with(|s| {
                 s.register_obligation(&o, now())?;
                 s.emit(obligation, &event, kind, &body, Engine::New, now())

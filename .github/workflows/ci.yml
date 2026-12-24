@@ -643,6 +643,7 @@ jobs:
           python3 -B tests/core_journeys/j_integradora_bridge.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_integradora_bridge
       - name: The tribe's mail and requests with the general on the new core
         run: |
+          cargo build --locked -p daimon-adapter-codex
           set -o pipefail
           python3 -B tests/core_journeys/j_matrix.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_matrix
       - name: The drill of the shutdown of the old engine, and back
