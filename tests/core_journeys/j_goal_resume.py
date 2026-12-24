@@ -129,6 +129,40 @@ def paused_by_the_operator():
             wait(f'/goal {args}', lambda: goal(x)['status'] == status)
         assert ask('m3', '--restore')['state'] == 'superseded'
         assert goal(x)['status'] == 'paused' and goal(x)['paused_by']['kind'] == 'human', goal(x)
+        x.say('/goal resume', control={'command': '/goal', 'args': 'resume'})
+        wait('active again', lambda: goal(x)['status'] == 'active')
+
+        # A person's pause during the operator's is theirs, also without a
+        # resume first and in a stopped conversation: the deadline lifts nothing.
+        for ident, stopped in (('m5', False), ('m6', True)):
+            due = ask(ident, '--reason', 'a short look', '--for', '8')['until']
+            told = len(x.texts("The operator's pause is over"))
+            if stopped:
+                x.say('/stop', control={'command': '/stop', 'args': ''})
+                wait('the stop', lambda: x.texts('Stopped.'))
+            x.say('/goal pause', control={'command': '/goal', 'args': 'pause'})
+            wait('the pause is theirs', lambda: goal(x)['paused_by']['kind'] == 'human')
+            if stopped:
+                x.say('/resume', control={'command': '/resume', 'args': ''})
+                wait('the resume', lambda: not x.observe()['conversations'][0]['stopped'])
+            wait('the deadline', lambda: time.time() * 1000 > due, 20)
+            wait('it is superseded', lambda: ask(ident)['state'] == 'superseded', 10)
+            assert goal(x)['status'] == 'paused' and quiet(), goal(x)
+            assert len(x.texts("The operator's pause is over")) == told, 'told that it goes on'
+            x.say('/goal resume', control={'command': '/goal', 'args': 'resume'})
+            wait('active again', lambda: goal(x)['status'] == 'active')
+
+        # A Stop alone is not lifted either, and what is told says so.
+        ask('m7', '--reason', 'a short look', '--for', '5')
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        wait('the stop', lambda: x.observe()['conversations'][0]['stopped'])
+        wait('the deadline', lambda: x.texts('it goes on after /resume'), 20)
+        assert quiet(), 'a stopped conversation works'
+        x.say('/resume', control={'command': '/resume', 'args': ''})
+        before = len(continuations(x))
+        wait('it goes on once resumed', lambda: len(continuations(x)) > before, 20)
+        x.say('/goal pause', control={'command': '/goal', 'args': 'pause'})
+        wait('paused', lambda: goal(x)['status'] == 'paused')
         assert 'not going on' in ask('m4', *window, ok=False) and 'no pause m4' in ask('m4', ok=False)
 
 

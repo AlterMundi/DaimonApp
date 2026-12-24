@@ -194,12 +194,12 @@ fn end(
         |core, now| {
             if own {
                 core.resume_goal(now, conv, operator())?;
-                tell(
-                    core,
-                    now,
-                    conv,
-                    "The operator's pause is over: this conversation's goal goes on.".into(),
-                )?;
+                let text = if core.stopped(conv) {
+                    "The operator's pause is over. This conversation is stopped, and its goal with it: it goes on after /resume."
+                } else {
+                    "The operator's pause is over: this conversation's goal goes on."
+                };
+                tell(core, now, conv, text.into())?;
             }
             write(core, now, after)
         },

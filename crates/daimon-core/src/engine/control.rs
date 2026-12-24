@@ -1206,18 +1206,32 @@ impl Core {
                     Some(GoalStatus::Paused) => {
                         // An explicit pause during a Stop detaches the goal
                         // from that Stop: its Resume no longer resumes it.
+                        // And one somebody else paused is theirs from now on:
+                        // it does not go on when that other one lets go.
                         let mut conv = core.conversation(conversation)?;
                         let held = conv.stop.as_ref().is_some_and(|s| s.paused_goal.is_some());
+                        let theirs = (before.as_ref().and_then(|g| g.paused_by.as_ref()))
+                            .is_some_and(Author::is_human);
                         if held {
                             if let Some(stop) = conv.stop.as_mut() {
                                 stop.paused_goal = None;
                             }
                             core.put_conversation(conv);
+                        }
+                        if held || !theirs {
                             if let Some(mut g) = core.state.goals.get(conversation).cloned() {
                                 g.paused_by = Some(by.clone());
                                 g.updated_by = by.clone();
                                 g.updated_at = core.now;
+                                g.revision += 1;
+                                let (session, revision) = (g.session.clone(), g.revision);
                                 core.put_goal(g);
+                                core.emit(EventKind::GoalChanged {
+                                    conversation: conversation.clone(),
+                                    revision,
+                                    by: Some(by),
+                                });
+                                core.sync_goal(&session);
                             }
                             GoalChange::Paused
                         } else {

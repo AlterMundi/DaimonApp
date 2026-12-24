@@ -302,6 +302,52 @@ fn the_answers_say_what_happened() {
     assert_eq!(op(&mut s, HumanGoal::Resume).change, GoalChange::NoGoal);
 }
 
+/// What somebody else paused becomes the person's when they pause it too, with
+/// a revision of its own: whoever paused it first lets go of nothing. Also
+/// while the conversation is stopped, whose Resume does not lift it.
+#[test]
+fn a_persons_pause_takes_over_the_one_of_somebody_else() {
+    for (fam, stopped) in FAMILIES.into_iter().flat_map(|f| [(f, false), (f, true)]) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, sid) = paused(&dir.path().join("core.db"), fam);
+        resume(&mut s);
+        s.serve(&sid, "one step");
+        let operator = Author::Module {
+            name: "operator".into(),
+        };
+        let t = s.t();
+        s.core.pause_goal(t, &c("c1"), &operator).unwrap();
+        s.drain();
+        let theirs = s.core.goal(&c("c1")).unwrap().revision;
+        if stopped {
+            let t = s.t();
+            s.core.stop(t, &c("c1"), &human()).unwrap();
+            s.drain();
+        }
+        let pause = |s: &mut Sim| {
+            let t = s.t();
+            let r = s.core.human_goal(t, &c("c1"), HumanGoal::Pause, human());
+            s.drain();
+            r.unwrap()
+        };
+        let r = pause(&mut s);
+        assert_eq!(r.change, GoalChange::Paused, "{fam} {stopped}");
+        let g = r.goal.unwrap();
+        assert_eq!(g.paused_by, Some(human()), "{fam} {stopped}");
+        assert!(g.revision > theirs, "{fam} {stopped}");
+        assert_eq!(pause(&mut s).change, GoalChange::NotActive);
+        if stopped {
+            let t = s.t();
+            s.core.resume(t, &c("c1")).unwrap();
+            s.drain();
+        }
+        s.advance(5_000);
+        assert!(s.take_prepare(&sid).is_none(), "{fam} {stopped}");
+        let g = s.core.goal(&c("c1")).unwrap();
+        assert_eq!(g.status, GoalStatus::Paused, "{fam} {stopped}");
+    }
+}
+
 fn session(s: &mut Sim, op: ControllerOp) -> ControllerReply {
     let token = s.core.controller_token(&c("c1")).unwrap();
     let t = s.t();
