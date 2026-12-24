@@ -29,7 +29,7 @@ use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, Timestamp};
 use daimon_core::model::{
     Audience, Author, CommissionState, ConsultScope, Consultation, ConsultationState, InputKind,
-    Report, ReportState, ReturnAddress, Surface, Visibility,
+    ON_ANOTHERS_WORDS, Report, ReportState, ReturnAddress, Surface, Visibility, WordsOf,
 };
 use daimon_core::observe::{LogicalAnswer, Observation, OriginalView};
 use daimon_core::{Core, CoreError};
@@ -750,6 +750,22 @@ fn requested<'a>(view: &'a Observation, original: &OriginalView) -> Option<&'a O
     })
 }
 
+/// Whether that turn ended with its conversation acting for somebody else
+/// than the paired person.
+fn for_another(view: &Observation, turn: &str) -> bool {
+    (view.turns.iter()).any(|t| t.id.0 == turn && t.for_another)
+}
+
+/// An event's body, which says whose words it comes of when they are not the
+/// paired person's: whoever asked takes it as no ground of theirs. An earlier
+/// entry, or the old engine, does not read it.
+fn words_of(mut body: Value, another: bool) -> Value {
+    if another {
+        body["words"] = json!(WordsOf::Another);
+    }
+    body
+}
+
 /// Executor: one event per logical answer to an attributed request, and one
 /// per report no answer carries. False when one is still to be written.
 fn emit_answers(view: &Observation, flag: &Flag) -> bool {
@@ -797,7 +813,9 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
                     .filter(|r| r.turn.as_ref().is_some_and(|t| t.0 == answer.result))
                     .collect();
                 let id = original.id.as_str();
-                events.extend(event(&answer, &of, obligation, instruction, id));
+                let another = for_another(view, &answer.result);
+                let one = event(&answer, &of, obligation, instruction, id);
+                events.extend(one.map(|(kind, id, body)| (kind, id, words_of(body, another))));
                 carried.push(answer.result);
             }
         }
@@ -809,6 +827,9 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
             if due {
                 let body = json!({"text": r.line(), "report": {"state": r.state},
                     "history": format!("core:{}", original.id)});
+                let another =
+                    r.for_another || r.turn.as_ref().is_some_and(|t| for_another(view, &t.0));
+                let body = words_of(body, another);
                 events.push((reported(r.state), format!("report:{n}"), body));
             }
         }
@@ -927,7 +948,15 @@ fn receive_event(
         .map(|key| ConsultationId::new(asked_as(key).0));
     // That a request waits is told, and is no return of the commission.
     let of = cid.as_ref().filter(|_| !waits(e)).map(|cid| (cid, state));
-    let name = format!("session_result from {}", e.obligation.executor);
+    let mut name = format!("session_result from {}", e.obligation.executor);
+    if e.body["words"] == json!(WordsOf::Another) {
+        name.push_str(ON_ANOTHERS_WORDS);
+        // Before the answer is: a cut between both leaves it no better.
+        if let Some(cid) = cid.as_ref().filter(|_| why.is_none()) {
+            let by = e.obligation.executor.to_string();
+            core.answer_is_anothers(now, cid, by, e.obligation.id.clone())?;
+        }
+    }
     let dedup = format!("event:{}", e.event_id);
     let incoming = internal(e.obligation.requester.as_str(), &name, text.clone(), dedup);
     receive(core, now, incoming, of, Some(text), why)
@@ -1351,6 +1380,28 @@ mod tests {
             emitted_by: Engine::Old,
             receipt: None,
             delivered_by: None,
+        }
+    }
+
+    /// An answer made on somebody else's words says so where it is received:
+    /// as the return of what was asked, and as a result that came later.
+    #[test]
+    fn an_answer_made_on_somebody_elses_words_is_received_as_theirs() {
+        for theirs in [false, true] {
+            let (mut s, cid) = asking(daimon_core::Store::memory().unwrap());
+            for n in [1, 2] {
+                let mut e = answer(&cid, n, EventKind::Completed, "noon");
+                e.body = words_of(e.body, theirs);
+                let t = s.t();
+                receive_event(&mut s.core, t, &e, None, None).unwrap();
+            }
+            let view = s.obs();
+            assert_eq!(view.consultations[0].answered_for.is_some(), theirs);
+            let late = view.originals.iter().find_map(|o| match &o.author {
+                Author::Module { name } => Some(name.ends_with(ON_ANOTHERS_WORDS)),
+                _ => None,
+            });
+            assert_eq!(late, Some(theirs), "{:?}", view.originals);
         }
     }
 

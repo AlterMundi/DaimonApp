@@ -8,10 +8,11 @@
 
 use crate::contract::{ControllerRefusal, ControllerReply, TopicGoalChange};
 use crate::error::CoreError;
-use crate::ids::{ConversationId, OriginalId, Timestamp};
+use crate::ids::{ConsultationId, ConversationId, OriginalId, Timestamp};
 use crate::model::{
-    AttemptState, AttemptVia, Author, ConsultScope, Conversation, Goal, GoalStatus, Original,
-    PEER_MESSAGES, Phase, Report, ReportState, ReturnAddress, Turn, TurnState, Visibility, WordsOf,
+    AttemptState, AttemptVia, Author, ConsultScope, Conversation, Goal, GoalStatus,
+    ON_ANOTHERS_WORDS, Original, PEER_MESSAGES, Phase, Report, ReportState, ReturnAddress, Turn,
+    TurnState, Visibility, WordsOf,
 };
 
 use super::Core;
@@ -164,24 +165,69 @@ impl Core {
 
     /// Whose words, not the paired person's own, an original brings:
     /// another person's, what was forwarded, or what comes of a request
-    /// asked on such words, here or in the entry that asked.
+    /// asked on such words, here or in the entry that asked, or answered
+    /// after them.
     fn words_of_another(&self, o: &Original) -> Option<Author> {
         let state = &self.state;
         let written = |o: &Original| {
             let anothers = match &o.author {
                 Author::Human { .. } => !self.human_authority(o),
                 Author::Session { words, .. } => *words == Some(WordsOf::Another),
-                Author::Module { name } => name == PEER_MESSAGES,
+                Author::Module { name } => {
+                    name == PEER_MESSAGES || name.ends_with(ON_ANOTHERS_WORDS)
+                }
                 _ => false,
             };
             anothers.then(|| o.effective_author())
         };
         let asked = || {
             let c = state.consultations.get(o.consultation.as_ref()?)?;
-            c.another().cloned()
+            let answer = c.answered_for.as_ref().filter(|_| c.request != o.id);
+            c.another().or(answer).cloned()
         };
         let referred = || written(state.originals.get(o.refers_to.as_ref()?)?);
         written(o).or_else(asked).or_else(referred)
+    }
+
+    /// Whoever answers a consultation of this core acted for somebody else as
+    /// it did (`another`), so what it said is no ground of the person's.
+    pub(super) fn answered_for(&mut self, cid: &ConsultationId, another: bool) {
+        let Some(c) = self.state.consultations.get(cid).filter(|_| another) else {
+            return;
+        };
+        let (id, request) = (c.to.0.clone(), c.request.0.clone());
+        self.mark_answered(cid, id, request);
+    }
+
+    /// The same, said by the entry of the conversation asked (`by`, under the
+    /// record `request`), before the answer itself is received.
+    pub fn answer_is_anothers(
+        &mut self,
+        now: Timestamp,
+        cid: &ConsultationId,
+        by: String,
+        request: String,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.mark_answered(cid, by, request);
+            Ok(())
+        })
+    }
+
+    fn mark_answered(&mut self, cid: &ConsultationId, id: String, request: String) {
+        let c = self.state.consultations.get(cid).cloned();
+        if let Some(mut c) = c.filter(|c| c.answered_for.is_none()) {
+            c.answered_for = Some(Author::Session {
+                id,
+                name: None,
+                request,
+                parent: None,
+                depth: 0,
+                arbiter: false,
+                words: Some(WordsOf::Another),
+            });
+            self.put_consultation(c);
+        }
     }
 
     /// Whether an original brings the paired person's own words: theirs, or
@@ -286,6 +332,7 @@ impl Core {
                 text,
                 at: core.now,
                 turn: None,
+                for_another: false,
             });
             o.commission = Some(m);
             core.put_original(o);

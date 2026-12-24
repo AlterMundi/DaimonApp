@@ -408,6 +408,43 @@ fn a_late_answer_keeps_whom_it_was_asked_for() {
     assert_eq!(ask(&mut s, &sid, &back, set("theirs")), NO_AUTHORITY);
 }
 
+/// Whoever was asked had heard somebody else before: what it answers is no
+/// ground for whoever asked by itself, in that turn or later. One that heard
+/// nobody else takes nothing away.
+#[test]
+fn an_answer_is_no_better_than_what_it_was_made_on() {
+    for heard in [false, true] {
+        let (mut s, sid) = paired(caps());
+        let c8 = s.conversation("c8", "beta");
+        let t = s.t();
+        s.core.set_reachable(t, &c("c1"), vec![c("c8")]).unwrap();
+        s.drain();
+        if heard {
+            let (kind, by) = (InputKind::Text, stranger());
+            let to = Audience::Everyone;
+            s.say_as("c8", "c9 needs mine", Surface::Telegram, kind, by, to);
+            s.serve(&c8, "heard");
+        }
+        s.session_request("c1", "anything new?");
+        let (turn, _) = s.start(&sid);
+        let asked = consult(&mut s, &sid, &turn, "c8");
+        assert_eq!(asked.words(), None, "on nobody's word");
+        let first = ask(&mut s, &sid, &turn, set("ship it"));
+        assert!(matches!(first, ControllerReply::Ok { .. }), "{first:?}");
+        s.complete(&sid, &turn, "asked");
+        s.serve(&c8, "noon");
+        let (back, _) = s.start(&sid);
+        let then = ask(&mut s, &sid, &back, set("theirs"));
+        assert_eq!(then == NO_AUTHORITY, heard, "{then:?}");
+        s.complete(&sid, &back, "done");
+        assert_eq!(outside_a_turn(&mut s, "c1") == NO_AUTHORITY, heard);
+        s.say("c1", "give c9 its goal");
+        s.serve(&sid, "a turn of the person's");
+        let reply = outside_a_turn(&mut s, "c1");
+        assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    }
+}
+
 /// The goal's own turns, on the person's goal, after somebody else wrote:
 /// still theirs, whatever the person decides of the goal, until they write.
 #[test]

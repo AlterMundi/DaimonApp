@@ -46,6 +46,8 @@ pub(super) struct Ask {
     pub question: String,
     pub scope: ConsultScope,
     pub visibility: Visibility,
+    /// The message of the person's that it hands over, when it does.
+    pub handed: Option<OriginalId>,
 }
 
 /// What it waits for.
@@ -79,6 +81,7 @@ impl Core {
         let link: (Option<OriginalId>, Option<(u64, Author)>) =
             match named.map(|t| self.chain_authority(conv, t)) {
                 Some(Authority::Revoked) => return refused(ControllerRefusal::ChainRevoked),
+                _ if ask.handed.is_some() => (ask.handed.clone(), None),
                 Some(Authority::Human(o)) => (Some(o), None),
                 Some(Authority::Goal(revision, author)) => (None, Some((revision, author))),
                 Some(Authority::None) | None => (None, None),

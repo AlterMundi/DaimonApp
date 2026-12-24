@@ -99,7 +99,8 @@ MEASURES = {
     'requests': 'SELECT (SELECT count(*) FROM interaction_session_requests WHERE caller_chat = :chat AND caller_topic = :topic)'
                 ' + (SELECT count(*) FROM interaction_session_requests r JOIN interaction_instructions i'
                 f' ON i.id = r.target_instruction WHERE i.session_id IN {S})',
-    'arbiter': 'SELECT count(*) FROM arbiter_consultations WHERE caller_chat = :chat AND caller_topic = :topic',
+    'arbiter': 'SELECT count(*) FROM arbiter_consultations WHERE (caller_chat = :chat AND caller_topic = :topic)'
+               ' OR (arbiter_chat = :chat AND arbiter_topic = :topic)',
     'creation': 'SELECT count(*) FROM interaction_creations WHERE entry_chat = :chat AND entry_topic = :topic',
     'workflow': 'SELECT count(*) FROM interaction_workflows WHERE entry_chat = :chat AND entry_topic = :topic',
     'agreements': 'SELECT count(*) FROM team_tasks WHERE chat_id = :chat AND (owner_topic = :topic OR created_by_topic = :topic)',
@@ -440,6 +441,16 @@ def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door
         return door['on'] or not door['asked']
     if name.startswith('mcp:'):
         return any(name[4:] in n for n in listed(entry))
+    if name == 'arbiter':
+        # Only one that others consulted has to be one: who asks sets nothing.
+        # With no quota it is there and empty.
+        return isinstance(entry.get('arbiter'), dict) or not db.execute(
+            'SELECT count(*) FROM arbiter_consultations WHERE arbiter_chat = ? AND arbiter_topic = ?', (chat, topic)).fetchone()[0]
+    if name == 'role':
+        # Asked of who uses a row of the general's.
+        return (entry.get('role') or {}).get('name') == 'general'
+    if name == 'adapter.work-record':
+        return any(str(a).startswith('work-record=') for a in (entry.get('adapter') or {}).get('args') or [])
     value = entry
     for part in name.split('.'):
         value = value.get(part) if isinstance(value, dict) else None

@@ -2,13 +2,15 @@
 //!
 //! The count is read from the originals the arbiter keeps, never stored
 //! apart. A request over the quota is declined in the commit that receives
-//! it, with no turn, and whoever asked is told when the quota opens: asking
-//! then is what a held request does.
+//! it, with no turn and no charge, and whoever asked is told when the quota
+//! opens. The request is not kept: the arbiter rules on what stands when it
+//! is asked, so whoever asked waits and asks again then.
 
 use crate::ids::{ConversationId, OriginalId, Timestamp};
 use crate::model::{Author, CommissionState, Original, Phase, Report, ReportState, short_time};
 
 use super::Core;
+use super::turns::people_time;
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
@@ -115,13 +117,15 @@ impl Core {
         m.reports.push(Report {
             state: ReportState::Declined,
             text: format!(
-                "Not read: your quota with this arbiter is spent ({}). It opens at {}: ask again then, for example with consult and hold.seconds {}.",
+                "Not read, and not charged: your quota with this arbiter is spent ({}). It opens at {} ({}). This request is not kept: wait until then (goal_wait with seconds {}) and ask again, on what stands at that moment.",
                 quota.words(&used),
+                people_time(Timestamp(opens)),
                 short_time(Timestamp(opens)),
                 (opens - self.now.0).div_ceil(1000)
             ),
             at: self.now,
             turn: None,
+            for_another: false,
         });
         o.commission = Some(m);
         self.put_original(o);
@@ -133,7 +137,7 @@ impl Core {
                 "Request of #{} declined: its quota here is spent ({}). It opens at {}.",
                 used.name,
                 quota.words(&used),
-                short_time(Timestamp(opens))
+                people_time(Timestamp(opens))
             ),
         );
     }

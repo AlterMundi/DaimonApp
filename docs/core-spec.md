@@ -957,7 +957,7 @@ prompt (1.17); the core does not count one as told to an adapter of an older
 contract, and says it in the next turn it prepares. The `topic_goal(to,
 change)` controller call (1.21) changes another conversation's goal, on the
 person's word or by their standing grant, never for somebody else: a consultation the other
-core applies and answers with no turn. A goal a person paused stays. From 1.24
+core applies and answers with no turn. A goal a person paused stays. From 1.26
 the change may be `show`, which changes nothing and answers how the goal
 stands with its revision, or `if_revision(revision, then)`, applied only while
 the goal is at that revision; an earlier core is asked either in words. The `held_consult(to,
@@ -974,7 +974,8 @@ provider.
 1.17 `for_person` and a continuation's `note`; 1.21 `topic_goal`; 1.22
 `held_consult`; 1.23 an input's `client`; 1.24 the `compaction` capability,
 `restore_request`, `restore`, `restored` and `not_restored`; 1.25 an input's
-`quoted`. 1.18 to 1.20 are of no release.
+`quoted`; 1.26 a `topic_goal` change that shows or names a revision,
+and `hand_over` with its answer `which_message`. 1.18 to 1.20 are of no release.
 
 ### Long requests of other conversations by reference (#1802)
 

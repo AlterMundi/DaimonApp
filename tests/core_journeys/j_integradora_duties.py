@@ -287,6 +287,12 @@ def picked(x, beta):
 def voice_context(x):
     j, dialogue, generation = x.j, str(uuid.uuid4()), str(uuid.uuid4())
     posts, turns = len(x.bot.sent), len(x.observe()['turns'])
+    # Said aloud, it changes no other topic's goal: whose words they are is not known.
+    aloud = 'An idea said aloud, not work. [fixture:topic_goal=Other/pause]'
+
+    def asked_of_others():
+        return len(x.observe()['consultations']), len(x.flag_rows('SELECT 1 FROM requests'))
+    before = asked_of_others()
 
     def context(action, **more):
         return j.read('input', 'foreground', 'context', json.dumps({'action': action, 'dialogue': dialogue, **more}))['result']
@@ -308,7 +314,7 @@ def voice_context(x):
         return answer['result']['content'][0]['text']
     context('open', generation=generation, binding=x.page()['binding'])
     j.read('input', 'foreground', 'retain', json.dumps({
-        'binding': x.page()['binding'], 'id': str(uuid.uuid4()), 'dialogue_id': dialogue, 'text': 'An idea said aloud, not work.'}))
+        'binding': x.page()['binding'], 'id': str(uuid.uuid4()), 'dialogue_id': dialogue, 'text': aloud}))
     context('sync', generation=generation)
     wait('the general reads the first words', lambda: len(batches()) == 1, 60)
     first = batches()[0]
@@ -328,11 +334,12 @@ def voice_context(x):
     time.sleep(3)
     counts = {'authors': x.originals(lambda o: dialogue in o['text'])[0]['author'], 'first': [(e['role'], e['text']) for e in said],
               'second': [(e['role'], e['text']) for e in second['evidence']['content']['events']],
+              'asked_of_other_topics': [n - b for n, b in zip(asked_of_others(), before)],
               'kept': [e['role'] for e in pin['content']['events']], 'guide_for_the_voice': 'It was tried in spring.' in guidance,
               'turns': len(x.observe()['turns']) - turns, 'posted': len(x.bot.sent) - posts,
               'shown_in_app': len(x.in_app('said aloud')), 'old_native_turns': x.native_starts() - x.old_starts}
-    assert counts == {'authors': {'kind': 'module', 'name': 'return'}, 'first': [('human', 'An idea said aloud, not work.')],
-                      'second': [('assistant', 'And an answer said aloud.')], 'kept': ['human', 'assistant'],
+    assert counts == {'authors': {'kind': 'module', 'name': 'return, on somebody else\'s words'}, 'first': [('human', aloud)],
+                      'second': [('assistant', 'And an answer said aloud.')], 'asked_of_other_topics': [0, 0], 'kept': ['human', 'assistant'],
                       'guide_for_the_voice': True, 'turns': 2, 'posted': 0, 'shown_in_app': 0, 'old_native_turns': 0}, counts
     report("V a voice dialogue's words reach the general as context, are incorporated and guide the voice, unpublished", counts)
 

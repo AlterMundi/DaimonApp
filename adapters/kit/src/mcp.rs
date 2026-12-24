@@ -64,6 +64,7 @@ fn tools(record: bool) -> Value {
         { "name": "consult", "description": "Consult another conversation on behalf of the original being answered; each answer returns to this conversation as a message, and the commission stays open and checked until it is reported done or declined. End your turn after it; do not wait inside it.", "annotations": writes,
           "inputSchema": obj(json!({
               "to": { "type": "string" }, "question": { "type": "string", "description": "What you ask, in words the other side understands alone. Leave it empty to hand over the paired human's message you are answering, word for word, to the conversation that owns it." },
+              "message": { "type": "string", "description": "With no question: which message of the paired human goes there, when you are answering several. Leave it out and you are told their ids. Hand over each one only to the conversation it is for." },
               "scope": { "type": "string", "enum": ["conversation", "arbiter"] },
               "visibility": { "type": "string", "enum": ["private", "shared"] },
               "hold": { "type": "object",

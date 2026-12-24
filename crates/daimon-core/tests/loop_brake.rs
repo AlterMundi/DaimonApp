@@ -640,6 +640,7 @@ fn a_chain_of_consultations_ends_at_its_bound() {
                         assert_eq!(reason, ControllerRefusal::ConsultationChainTooLong);
                         refused += 1;
                     }
+                    ControllerReply::WhichMessage { .. } => unreachable!(),
                 }
             }
             s.complete(&sids[i], &turn, "answered");

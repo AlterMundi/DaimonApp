@@ -28,7 +28,9 @@ here; do the long work in its own topic.
 
 - `daimon`, the core's own tools. `consult` asks another topic and gets its
   answer back here (the old `session_request`); with no question it hands over
-  the human's message you are answering, word for word. `create_topic` creates a
+  the human's message you are answering, word for word. If you are answering
+  several, it lists them and you say which with `message`; the reply quotes how
+  the one that went begins. `create_topic` creates a
   topic. `register_worker` and `report` are for commissions (above). The
   `goal_*` tools handle this conversation's goal, or with `conversation` the
   goal of the topic you name (not one a person paused): `goal_get` first, then

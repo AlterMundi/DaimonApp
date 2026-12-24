@@ -855,6 +855,8 @@ impl Core {
             let Some(mut c) = self.state.consultations.get(&theirs.id).cloned() else {
                 return;
             };
+            c.answered_for = c.answered_for.or_else(|| theirs.answered_for.clone());
+            self.put_consultation(c.clone());
             let last = theirs.last_return() == Some(id);
             let text = self.return_text(theirs, id);
             let key = Some(ReturnKey::Given(id.clone()));
