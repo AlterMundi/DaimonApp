@@ -104,6 +104,8 @@ step taken out of order is refused.
 11. **Live exchange** (§2): the human writes, the daimon answers in the same
     thread remembering the previous turns, and the human can stop it and
     see it stop.
+12. **Its memory.** Add the conversation to the daimon's memory harvest, from
+    this first day ([how](core-rewrite-switch-on.md#4d-its-memory-the-harvest-from-its-first-day-1828)).
 
 ## Stops and crashes
 
