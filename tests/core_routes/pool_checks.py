@@ -158,9 +158,14 @@ def moves(p):
     (p.root / picture).write_bytes(b'a picture')
     w = p.worker(options=[*p.options(), f'attachments={p.root}'])
     native = w.opened()
-    texts(w.run('t1', 'First'))
+    texts(w.run('t1', 'First [fixture:usage=11+22]'))
     origin = p.pin(native)
+    told = json.loads((w.state / 'usage.json').read_text())['windows']
+    assert [(u['minutes'], round(u['used_percent'])) for u in told] == [(300, 11), (10080, 22)], told
     resets = p.limit(origin, 600)
+    for seat in ('s1', 's2', 's3'):
+        if seat != origin:
+            p.used(seat, 0.4)
     prepare, commit = turn('t2', 'Second [fixture:reply=Served]')
     prepare['inputs'][0]['attachments'] = [{'name': 'photo.jpg', 'media_type': 'image/jpeg', 'bytes': 9, 'digest': f'sha256:{picture}'}]
     w.send(prepare, commit)
@@ -173,6 +178,9 @@ def moves(p):
     # The seat an entry's /status tells: the slot, never the account.
     reported = json.loads((w.state / 'seat.json').read_text())
     assert reported == {'harness': 'claude', 'slot': target}, reported
+    # And how much of it is used, as another session on it was told: not of the seat it left.
+    told = json.loads((w.state / 'usage.json').read_text())['windows']
+    assert [(u['minutes'], round(u['used_percent'])) for u in told] == [(300, 40)], told
     assert len(seen(w, 'outcome')) == 2 and len(seen(w, 'prepared')) == 2, w.seen
     assert times(w, 'Second') == 2, w.history()  # the refused one, and the one that ran
     said = p.prompts(target, native)

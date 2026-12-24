@@ -21,6 +21,7 @@ mod files;
 mod halt;
 mod handover;
 mod module;
+pub mod progress;
 mod project;
 mod queue;
 mod topics;
@@ -43,7 +44,7 @@ use crate::ids::{
 };
 use crate::model::{
     Attempt, BindingState, Consultation, ConsultationState, Conversation, Delivery, DeliveryState,
-    Goal, Hold, ModuleRecord, Original, Phase, Session, TopicCreation, Turn,
+    Goal, Hold, ModuleRecord, Original, Phase, ProgressText, Session, TopicCreation, Turn,
 };
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
@@ -61,11 +62,16 @@ pub use module::{
 };
 pub use project::LOOK_MAX_MS;
 pub use queue::{Incoming, Received};
+pub use turns::people_time;
 pub use wait::{Watch, look};
 
 /// Tunables of the core. Every bound of F12 is here.
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
+    /// Whether this entry's Telegram writer keeps one progress message per
+    /// turn (#1931): it can edit a message, and take the answer out of it.
+    /// Without, each text of a running turn is a message of its own.
+    pub progress_message: bool,
     /// How long a turn may stay silent (no text, tool, acknowledgement or
     /// call from its adapter) before the core asks it to stop and, without
     /// an outcome, records it uncertain. Evidence of work starts it again.
@@ -177,6 +183,7 @@ impl Default for CoreConfig {
             outside_consult: false,
             require_binding: false,
             require_conformance: false,
+            progress_message: false,
             automatic_limit: 50,
             consult_chain_limit: 5,
             human_goal_limit: 500,
@@ -312,6 +319,8 @@ pub(crate) struct Indexes {
     pub covering: HashMap<OriginalId, BTreeSet<DeliveryId>>,
     /// Deliveries still pending.
     pub pending: BTreeSet<DeliveryId>,
+    /// Answers still to be taken out of a progress message (#1931).
+    pub moved: BTreeSet<DeliveryId>,
     /// Consultations still open: what the clock checks.
     pub asked: BTreeSet<ConsultationId>,
     /// Requests of other entries whose commission has a check date here.
@@ -385,6 +394,11 @@ impl Indexes {
         } else if !add {
             self.pending.remove(&d.id);
         }
+        if add && matches!(d.progress, Some(ProgressText::Moved { .. })) {
+            self.moved.insert(d.id.clone());
+        } else if !add {
+            self.moved.remove(&d.id);
+        }
     }
 }
 
@@ -425,7 +439,7 @@ pub(crate) struct Link {
     /// (1.13): given once that turn is committed.
     pub reseed: Option<(TurnId, crate::model::Restoration)>,
     /// The request whose answer the harness is taking, and its receipt
-    /// (1.17).
+    /// (1.19).
     pub restoring: Option<(crate::ids::RequestId, crate::model::Restoration)>,
 }
 

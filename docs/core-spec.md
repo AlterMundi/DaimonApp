@@ -934,7 +934,7 @@ or the adapter's configuration, never from the harness's ambient environment
 | Operation | Required | Meaning |
 |---|---|---|
 | `open(conversation, workspace, identity, seed?)` | yes | Create or resume the native session in that workspace; `config.outputs` (1.9) is a directory of this session alone for copies of the files its turns made; standing-identity readback (or attestation where no readback exists) is a precondition, once per session revision and not per turn; from 1.9 the configuration may carry the owner's `standing_identity` text, given to the harness while the adapter attests the name (#1605); a module (Matrix) is never a per-turn precondition, and only a body with no verified binding yet waits for its first check (F11); return `native_session` |
-| `submit(turn, originals[])` | yes | Each original names its author and, from 1.8, its `place`: equal names mean the same destination and readers; from 1.10, the `surface` where a person wrote it; from 1.13, an optional `continuity` block given before the inputs after the harness compacted its context (*Continuity after compaction* below, #1802). Two-phase: adapter sends `prepare`, Gateway records exposure, replies `commit`; only then the prompt goes to the model |
+| `submit(turn, originals[])` | yes | Each original names its author and, from 1.8, its `place`: equal names mean the same destination and readers; from 1.10, the `surface` where a person wrote it; from 1.15, who wrote what a person only forwarded, and when (`forwarded`), which the harness is told as quoted data; from 1.13, an optional `continuity` block given before the inputs after the harness compacted its context (*Continuity after compaction* below, #1802). Two-phase: adapter sends `prepare`, Gateway records exposure, replies `commit`; only then the prompt goes to the model |
 | `steer(attempt, original)` | if `steer` | Deliver into the running turn under a stable attempt id; answer `declined` (proven not sent; it stays queued), `incorporated`, or nothing (exposed, unconfirmed: never re-queued automatically, reconciled like `uncertain`) |
 | `interrupt(turn)` | yes, natively or by a proven equivalent | Stop that turn at the next safe boundary; never affects other sessions. An adapter without native interrupt proves another effective way to stop **that** turn (for example ending its worker and writing `interrupted`) in its conformance profile before it serves any conversation that promises C8 |
 | `goal_sync(goal)` | if `native_goal` | Mirror the core goal (with its revision) into the native goal; enforce a pause the harness lacks by suppressing native continuation; a continuation carrying an older revision is dropped |
@@ -947,7 +947,7 @@ or the adapter's configuration, never from the harness's ambient environment
 `silent(turn)` (1.7, optional), `steer_read(attempt)` and the `unread` flag
 of a steer's answer (1.12, optional, *Words before work* above),
 `compacted(turn?)` (1.13, optional), `halted(order, runs?, background[])` (1.15),
-`restore_request(request)` and `restored(request, bytes)` (1.17, optional). A
+`restore_request(request)` and `restored(request, bytes)` (1.19, optional). A
 completed `outcome` may carry `files` (1.9, *Files* above). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another
@@ -1029,7 +1029,7 @@ lost:
   bounded (`continuity::MAX_BYTES`, 12 KiB as the old engine's historySeed),
   and the originals of the turn itself are not repeated in it.
 - Before the record the block says what directs the work, read when it is
-  given and never kept from the start (1.17, #1914): the goal at its revision
+  given and never kept from the start (1.19, #1914): the goal at its revision
   (3,000 characters, `goal_get` has the rest); the requests of other
   conversations the running turn works on; and the owner's files of the
   conversation (`CoreConfig.direction`): its role, whose text goes too up to
@@ -1043,7 +1043,7 @@ lost:
   project still gives the whole guide.
 - `restored(request, bytes)` says that the harness took it. Without that (the
   core did not answer in 90 seconds, the hook is not there, the worker ended)
-  the mark stays and the next prompt carries the block, as before 1.17.
+  the mark stays and the next prompt carries the block, as before 1.19.
 - Each time leaves a receipt in the session (`Session.restorations`, the latest
   12): when it compacted and when it was given back, by which way (`at_once`,
   `next_prompt`), the goal's and the guide's revisions, the files with their
@@ -1067,11 +1067,16 @@ lost:
   worker, when the revision changes and after a compaction; otherwise a short
   reference to the revision and `goal_get`.
 
-### The project of the work (contract 1.16, #1914)
+### The project of the work (contract 1.18, #1914)
 
-A turn can be for a project (ADR 0012): the one its request or commission
-names, else its conversation's current one. A batch never mixes two, and a
-steer enters a running turn only when both have the same one, or both none.
+A turn can be for a project (ADR 0012): the one its request names, else its
+conversation's current one. A turn that reads what came back (a consultation's
+return, a worker's end) belongs to the work that asked: its project, and the
+revision that work had, are fixed when the request leaves
+(`Consultation.asked_for`), and neither who answers nor what it was done for
+changes them. A batch never mixes two, and a steer enters a running turn only
+when both have the same one, or both none, and what came back only when it was
+asked at the revision that turn has.
 
 - The host asks the configured source (`CoreConfig.projects`) for the guide:
   before the turn (`Effect::Look`) and when its result comes back. A result
@@ -1105,6 +1110,12 @@ steer enters a running turn only when both have the same one, or both none.
   destination, when it is not current. Deliveries are made in one module
   (`engine/door.rs`), which needs the provenance and whether the work ends
   there, and alone decides that notice.
+- A guide that the turn was not given is never `current` in its record. A turn
+  that goes on with work that left at a revision the guide has changed since
+  says so with the files (`TurnProject.began`), and the person is told, though
+  that turn was given the new guide.
+- Where the work's words are cut to be shown, the line goes whole and before
+  them. One longer than a message of its surface goes in parts, as any notice.
 - A result is delivered once, as the harness wrote it. The core never gives it
   back to be done again: whoever asked reads the line and decides (ADR 0012).
   A turn whose harness compacted says that too.
@@ -1112,9 +1123,9 @@ steer enters a running turn only when both have the same one, or both none.
   are read) is `UNVERIFIED`, never current.
 - An arbiter asked without a project says that none was named, also when it
   answered by the guide of the one it works for.
-- Work that comes back (a consultation's return, a worker's end) keeps the
-  revision it was done at; the turn that receives it is told when that is no
-  longer the guide's.
+- Work that comes back (a consultation's return, a worker's end) keeps its own
+  project and the revision it was done at. The turn that receives it is told of
+  that project apart, and when that revision is no longer the guide's.
 
 Between entries the first line of a request names its project
 (`[project: ID]`): every engine carries a request's text. An entry that does not

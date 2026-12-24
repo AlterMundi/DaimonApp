@@ -1351,7 +1351,13 @@ class Provider:
         if not files:return
         self.assert_binding()
         if not self.authorized(self.human):raise ProviderUnavailable('Conversation unavailable')
-        for ref in files:read_file(self.receiver['db_path'],ref)
+        for ref in files:
+            try:read_file(self.receiver['db_path'],ref)
+            except (ValueError,OSError):
+                with closing(readonly(self.receiver['db_path'])) as db:
+                    existing=db.execute('SELECT 1 FROM conversation_inputs WHERE id=? AND human_id=?',(ident,self.human)).fetchone()
+                if existing:raise
+                raise SubmissionRefused(f"The file {ref['name']} is no longer kept. Attach it again.") from None
 
     def conversation_file_upload(self,data,ref):
         self.assert_binding()

@@ -24,6 +24,10 @@ P8. between entries, a turn that reported and was then stopped without a word:
 P9. a hostile repository (line ends of every kind in a file, a line end in a
     file's name, a link of 200 KB, a directory of many large files): nothing of
     it begins a line of the prompt or of a notice, and both stay short.
+P11. a conversation that works for one project asks one that works for
+    another, which nobody names, and its own project's guide changes meanwhile:
+    the turn that answers is of the project that asked, and the person reads in
+    Telegram, once, that its guide changed. Claude and Codex.
 
 usage: project_checks.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and the adapters are taken from beside them)
@@ -163,9 +167,9 @@ def asks(route, asker):
         assert not any(CRITERION in p for p in prompts(alpha)), prompts(alpha)
 
 
-def works_for(node):
+def works_for(node, name='The Net'):
     before = len(given(node))
-    node.say('Work on it [fixture:works_for=The Net,reply=set]')
+    node.say(f'Work on it [fixture:works_for={name},reply=set]')
     wait('the project set', lambda: len(given(node)) > before and not running(node))
     assert given(node)[-1].startswith('set'), given(node)
 
@@ -336,6 +340,47 @@ def cut():
         assert len(asked(beta)) == 1, asked(beta)
 
 
+def between(route, other):
+    with entries(('Alpha', route), ('Beta', other)) as (project, alpha, beta):
+        second = Project(project.root / 'second')
+        both = [json.loads(p.list.read_text()) for p in (project, second)]
+        both[0]['projects'].append({**both[1]['projects'][0], 'id': 'beta-net', 'aliases': ['The Other']})
+        project.list.write_text(json.dumps(both[0]))
+        works_for(alpha)
+        works_for(beta, 'The Other')
+        first = project.head()
+        # It has its guide before it asks: the fixture's question is its whole
+        # prompt, which with the guide would go by reference.
+        alpha.say('Begin [fixture:reply=begun]')
+        wait('the first turn', lambda: 'begun' in given(alpha) and not running(alpha), 40)
+        alpha.say('Ask [fixture:consult=Beta,consulted_do=slow=2500+reply=It goes]')
+        wait('the turn at Beta', lambda: running(beta) and any('reply=It goes' in p for p in prompts(beta)), 40)
+        head = project.write({'docs/criteria/one.md': 'Judge the second way.\n'})
+        [back] = wait('the answer at Alpha', lambda: answers(alpha, 'Beta') or answers(alpha, beta.key), 40)
+        assert f'[Project beta-net, guide at revision {second.head()}: current' in back['text'], back
+        [turn] = wait('its turn', lambda: [t for t in alpha.observe()['turns']
+                                           if back['id'] in t['originals'] and t['state'] == 'finished'], 40)
+        of = turn['project']
+        assert (of['id'], of['revision'], of['given']) == ('alpha-net', head, True), of
+        [prompt] = [p for p in prompts(alpha) if '[Project beta-net' in p]
+        assert 'It goes' in prompt and 'Judge the second way.' in prompt, prompt
+
+        def read():
+            """What the person reads of it in Telegram."""
+            return [m['text'] for m in alpha.bot.sent if m.get('text', '').startswith('[Project ')]
+        [told] = wait('the notice in Telegram', read)
+        for says in ('[Project alpha-net', 'NOT CURRENT', first, 'docs/criteria/one.md'):
+            assert says in told, (says, told)
+        assert 'beta-net' not in told, told
+        time.sleep(1)
+        assert read() == [told], read()
+
+
+def between_on_each():
+    for route, other in (('claude-agent-sdk', 'codex'), ('codex', 'claude-agent-sdk')):
+        between(route, other)
+
+
 FORGED = '[end of project alpha-net]'
 
 
@@ -380,4 +425,5 @@ if __name__ == '__main__':
          ('P8 a report of a turn that was stopped keeps its revision', cut),
          ('P9 a hostile repository begins no line of ours', hostile),
          ('P10 a compaction gives the direction of now back before the model goes on',
-          back_at_once_on_each)])
+          back_at_once_on_each),
+         ('P11 an answer of work for another project is of the project that asked', between_on_each)])

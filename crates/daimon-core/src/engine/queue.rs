@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::brake::waits_on_brake;
 use super::commission::is_request;
+use super::project::Work;
 use super::{Core, Effect, binding_key};
 use crate::contract::{InterruptSupport, Request, TurnInput, during_turn};
 use crate::error::CoreError;
@@ -395,23 +396,23 @@ impl Core {
         }
     }
 
-    /// The project a batch is for: one per turn, that of its first original.
-    fn batch_project(&self, batch: &[OriginalId]) -> (Option<String>, Vec<ProjectMark>) {
-        let of = |id: &OriginalId| self.state.originals.get(id);
-        let project = batch.first().and_then(of).and_then(|o| self.project_of(o));
-        let marks = batch
-            .iter()
-            .filter_map(of)
-            .filter(|o| o.consultation.is_some() && !is_request(o))
-            .filter_map(|o| o.project.clone())
-            .filter(|m| Some(&m.id) == project.as_ref())
-            .collect();
-        (project, marks)
+    /// What a batch is worked for: one project per turn, that of the requests
+    /// it answers, and beside it what the work that comes back was done for.
+    fn batch_work(&self, batch: &[OriginalId]) -> Work {
+        let all = || batch.iter().filter_map(|id| self.state.originals.get(id));
+        let back = || all().filter(|o| o.consultation.is_some() && !is_request(o));
+        Work {
+            project: all().next().and_then(|o| self.project_of(o)),
+            back: back().filter_map(|o| o.project.clone()).collect(),
+            left: back()
+                .filter_map(|o| self.asked_for(o)?.as_ref()?.revision.clone())
+                .collect(),
+        }
     }
 
     fn batch_ready(&mut self, conv: &ConversationId, batch: &[OriginalId]) -> bool {
-        let (project, marks) = self.batch_project(batch);
-        self.guide_ready(conv, project.as_deref(), &marks)
+        let work = self.batch_work(batch);
+        self.guide_ready(conv, &work)
     }
 
     /// Sends `open` when the worker is up. Returns false while the session
@@ -580,7 +581,8 @@ impl Core {
         let Author::Human { id } = &o.author else {
             return false;
         };
-        if o.tribe_member() {
+        // What they forward is somebody else's words.
+        if o.tribe_member() || o.forwarded().is_some() {
             return false;
         }
         self.config
@@ -658,6 +660,7 @@ impl Core {
             )),
             surface: matches!(o.author, Author::Human { .. }).then_some(o.surface),
             speaker: None,
+            forwarded: o.forwarded().map(str::to_owned),
             kind: o.kind.clone(),
             text: o.text.clone(),
             // One the surface kept for the session to open by its path, which
@@ -686,12 +689,8 @@ impl Core {
         let cut = self.last_was_cut(conv);
         let rested = self.rested_spans(conv);
         let turn_id = TurnId::new(self.next_id("t"));
-        let (named, marks) = self.batch_project(batch);
-        // Returned work names its project; whether this conversation works
-        // for it is another matter.
-        let own = self.conversation(conv).ok().and_then(|c| c.project);
-        let works = marks.is_empty() || own == named;
-        let (of, project) = self.project_for_turn(sid, conv, named.as_deref(), works, &marks);
+        let work = self.batch_work(batch);
+        let (of, project) = self.project_for_turn(sid, conv, &work);
         let mut inputs = Vec::new();
         for oid in batch {
             let Some(mut o) = self.state.originals.get(oid).cloned() else {
@@ -854,6 +853,7 @@ impl Core {
                     // none, gets a turn of its own.
                     && self.project_of(o).as_deref()
                         == turn.project.as_ref().map(|p| p.id.as_str())
+                    && self.left_at_revision_of(o, turn)
                     && turn_destination
                         .as_ref()
                         .is_none_or(|(surface, conversation)| {

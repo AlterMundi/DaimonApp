@@ -463,7 +463,7 @@ fn held(s: &Sim) -> (usize, usize) {
 
 /// A text as it comes from the other engine.
 fn carried(text: &str, mark: Option<&daimon_core::model::ProjectMark>) -> Told {
-    Provenance::of(Born::Carried { mark }).tells(text)
+    Provenance::of(Born::Carried { mark, text }).tells(text)
 }
 
 fn journal_brings(s: &mut Sim, r: &daimon_core::engine::OutboundReturn) {

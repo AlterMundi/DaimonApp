@@ -12,7 +12,8 @@ use super::turns::surface_texts;
 use crate::events::EventKind;
 use crate::ids::{ConversationId, DeliveryId, OriginalId, TurnId};
 use crate::model::{
-    Audience, Delivery, DeliveryKind, DeliveryState, ResultPart, ReturnAddress, Surface, TurnFile,
+    Audience, Delivery, DeliveryKind, DeliveryState, ProgressText, ResultPart, ReturnAddress,
+    Surface, TurnFile,
 };
 use crate::provenance::Provenance;
 
@@ -62,7 +63,8 @@ impl Core {
     /// with the result, before anything is posted: each part gets its own
     /// receipt, and the originals they cover are settled only once every
     /// part is published (`publication_receipt`). A part delivered while the
-    /// turn ran takes its place in the answer and is not sent again (#1687);
+    /// turn ran takes its place in the answer and is not sent again (#1687),
+    /// save the last one when it stands in the progress message (#1931);
     /// true when one did: the whole answer may be published already, which the
     /// caller settles when every delivery of it exists.
     pub(crate) fn deliver_parts(
@@ -79,21 +81,33 @@ impl Core {
         } = *to;
         let (turn, kind) = (by.turn(), stage.kind());
         let mut said = turn.map_or_else(Vec::new, |t| self.said(t, destination, audience));
-        let pieces: Vec<(String, Option<Delivery>)> = parts
+        let last = parts.iter().rposition(|p| !p.text.trim().is_empty());
+        let on = turn.and_then(|t| self.progress_goes_on(t, covers, &said));
+        let pieces: Vec<(String, Option<Delivery>, bool, Option<u32>)> = parts
             .iter()
-            .flat_map(|p| {
+            .enumerate()
+            .flat_map(|(i, p)| {
                 let texts = surface_texts(destination.surface, &p.text);
                 let sent = said
                     .iter()
                     .position(|m| m.iter().map(|d| &d.text).eq(&texts))
                     .map_or_else(Vec::new, |i| said.remove(i));
+                let mut sent = sent;
+                let apart = Some(i) == last && self.answer_apart(&mut sent);
+                // One that only the outcome brought (the entry was down).
+                let number = on
+                    .filter(|_| last.is_some_and(|l| i < l))
+                    .and_then(|n| n.checked_add(u32::try_from(i).ok()?));
                 let sent = sent.into_iter().map(Some).chain(std::iter::repeat(None));
-                texts.into_iter().zip(sent).collect::<Vec<_>>()
+                (texts.into_iter().zip(sent))
+                    .map(|(text, sent)| (text, sent, apart, number))
+                    .collect::<Vec<_>>()
             })
             .collect();
         let n = u32::try_from(pieces.len()).unwrap_or(u32::MAX);
         let mut taken = false;
-        for (i, (text, sent)) in (0..n).zip(pieces) {
+        for (i, (text, sent, apart, number)) in (0..n).zip(pieces) {
+            let (sent, moved) = if apart { (None, sent) } else { (sent, None) };
             match sent {
                 Some(mut d) if stage == Stage::Final => {
                     d.kind = kind;
@@ -102,9 +116,14 @@ impl Core {
                     self.put_delivery(d);
                     taken = true;
                 }
-                Some(_) => {}
+                Some(d) => self.put_delivery(d),
                 None => {
-                    self.create(turn, to, (i, n), kind, text);
+                    let id = self.create(turn, to, (i, n), kind, text);
+                    if let Some(d) = moved {
+                        self.move_out(d, id);
+                    } else if let Some(number) = number {
+                        self.goes_on(&id, number);
+                    }
                 }
             }
         }
@@ -152,12 +171,14 @@ impl Core {
         to: &To<'_>,
         number: u32,
         texts: Vec<String>,
+        progress: Option<&ProgressText>,
     ) {
         let n = u32::try_from(texts.len()).unwrap_or(u32::MAX);
         for (i, text) in (0..n).zip(texts) {
             let id = self.create(by.turn(), to, (i, n), Stage::Interim.kind(), text);
             if let Some(mut d) = self.state.deliveries.get(&id).cloned() {
                 d.said = Some(number);
+                d.progress = progress.cloned();
                 self.put_delivery(d);
             }
         }
@@ -214,16 +235,28 @@ impl Core {
         if to.address.surface == Surface::Internal {
             return;
         }
+        // Told in parts where it is longer than a message: its first is known.
         let told = self.state.deliveries.values().any(|d| {
             d.turn.as_ref() == turn
                 && d.late.as_deref() == late.map(|l| l.id)
-                && d.text == warning
+                && d.kind == DeliveryKind::Notice
+                && d.part == 0
+                && !d.text.is_empty()
+                && warning.starts_with(&d.text)
                 && (d.destination.surface, &d.destination.conversation)
                     == (to.address.surface, &to.address.conversation)
                 && &d.audience == to.audience
         });
-        if !told {
-            let id = self.system_notice(turn, to, warning.to_string());
+        if told {
+            return;
+        }
+        let (address, covers) = (to.address.clone(), to.covers.to_vec());
+        for id in self.notice(None, address, covers, warning.to_string()) {
+            if let Some(mut d) = self.state.deliveries.get(&id).cloned() {
+                d.turn = turn.cloned();
+                d.audience = to.audience.clone();
+                self.put_delivery(d);
+            }
             if let Some(late) = late {
                 self.mark_late(&id, late);
             }
@@ -243,15 +276,18 @@ impl Core {
         address: ReturnAddress,
         covers: Vec<OriginalId>,
         text: String,
-    ) {
+    ) -> Vec<DeliveryId> {
         let texts = match address.surface.text_limit() {
             Some(limit) => crate::segment::segments(&text, limit),
             None => vec![text],
         };
         let parts = u32::try_from(texts.len()).unwrap_or(u32::MAX);
-        for (part, text) in (0..).zip(texts) {
-            self.notice_part(conversation, &address, &covers, text, (part, parts));
-        }
+        (0..)
+            .zip(texts)
+            .map(|(part, text)| {
+                self.notice_part(conversation, &address, &covers, text, (part, parts))
+            })
+            .collect()
     }
 
     fn notice_part(
@@ -261,7 +297,7 @@ impl Core {
         covers: &[OriginalId],
         text: String,
         (part, parts): (u32, u32),
-    ) {
+    ) -> DeliveryId {
         let id = crate::ids::DeliveryId::new(self.next_id("d"));
         let internal = address.surface == Surface::Internal;
         let audience = covers
@@ -293,13 +329,15 @@ impl Core {
             created_at: self.now,
             late: None,
             said: None,
+            progress: None,
         });
         self.emit(EventKind::Delivery {
-            delivery: id,
+            delivery: id.clone(),
             state: "pending".into(),
             by: None,
             reason: None,
         });
+        id
     }
 
     /// Makes a delivery of a turn. Deliveries are made only in this module: what
@@ -345,6 +383,7 @@ impl Core {
             created_at: self.now,
             late: None,
             said: None,
+            progress: None,
         });
         self.emit(EventKind::Delivery {
             delivery: id.clone(),

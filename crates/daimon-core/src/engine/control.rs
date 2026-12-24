@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::project::Work;
 use super::{ConformanceRecord, Core, Effect, Resume, binding_key, conformance_key};
 use crate::contract::{
     ContinuationDecision, ContinuationRefusal, ControllerOp, ControllerRefusal, ControllerReply,
@@ -19,9 +20,9 @@ use crate::ids::{
 use crate::model::{
     Author, BindingState, ConsultScope, Consultation, ConsultationState, Conversation, Delivery,
     DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold, HoldScope, InputKind,
-    InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, ProjectMark,
-    Receipts, RefusalReason, ResolveAction, ReturnAddress, Session, SessionState, Spend,
-    StopRecord, Surface, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
+    InterruptCause, InterruptReason, Obligation, ObligationState, Original, Phase, ProgressText,
+    ProjectMark, Receipts, RefusalReason, ResolveAction, ReturnAddress, Session, SessionState,
+    Spend, StopRecord, Surface, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// What a goal waits for, from its stored turns (#1823, design §10.1).
@@ -461,7 +462,9 @@ impl Core {
             "Session renewed: this conversation continues in a new native session on the same harness; the previous one is archived read-only. Reason: {reason}"
         );
         match reply {
-            Some(address) => self.notice(Some(conversation), address, Vec::new(), text),
+            Some(address) => {
+                self.notice(Some(conversation), address, Vec::new(), text);
+            }
             None => {
                 self.notice_home(conversation, Vec::new(), text);
             }
@@ -1326,8 +1329,8 @@ impl Core {
                 let turn = TurnId::new(self.next_id("t"));
                 let named = self.conversation(&session.conversation);
                 let named = named.ok().and_then(|c| c.project);
-                let (of, project) =
-                    self.project_for_turn(sid, &session.conversation, named.as_deref(), true, &[]);
+                let work = Work::of(named);
+                let (of, project) = self.project_for_turn(sid, &session.conversation, &work);
                 self.put_turn(Turn {
                     id: turn.clone(),
                     session: sid.clone(),
@@ -1653,10 +1656,11 @@ impl Core {
             return;
         }
         let named = self.conversation(conversation).ok().and_then(|c| c.project);
-        if !self.guide_ready(conversation, named.as_deref(), &[]) {
+        let work = Work::of(named);
+        if !self.guide_ready(conversation, &work) {
             return;
         }
-        let (of, project) = self.project_for_turn(sid, conversation, named.as_deref(), true, &[]);
+        let (of, project) = self.project_for_turn(sid, conversation, &work);
         let turn = TurnId::new(self.next_id("t"));
         let place = self.home_address(conversation).map(|home| {
             format!(
@@ -1676,6 +1680,7 @@ impl Core {
             place,
             surface: None,
             speaker: None,
+            forwarded: None,
             kind: InputKind::Text,
             text: wake
                 .clone()
@@ -2307,6 +2312,7 @@ impl Core {
             stopped_early: None,
             commission: None,
             project,
+            asked_for: self.work_of(&conv.id),
         });
         if let Some(h) = original {
             if let Some(mut o) = self.state.originals.get(&h).cloned() {
@@ -2795,7 +2801,10 @@ impl Core {
             return Err(CoreError::DeliveryTransition(id.clone()));
         }
         self.delivery_transition(now, id, |d, now| match d.state {
-            DeliveryState::Pending => Some(DeliveryState::Sending { since: now }),
+            DeliveryState::Pending => Some(DeliveryState::Sending {
+                since: now,
+                edits: None,
+            }),
             _ => None,
         })
     }
@@ -2864,7 +2873,7 @@ impl Core {
         }
     }
 
-    fn delivery_transition(
+    pub(crate) fn delivery_transition(
         &mut self,
         now: Timestamp,
         id: &DeliveryId,
@@ -2873,14 +2882,9 @@ impl Core {
         self.run(now, |core| {
             let mut d = delivery(core, id)?;
             let next = f(&d, core.now).ok_or_else(|| CoreError::DeliveryTransition(id.clone()))?;
-            d.state = next;
-            let name = match &d.state {
-                DeliveryState::Pending => "pending",
-                DeliveryState::Sending { .. } => "sending",
-                DeliveryState::Published { .. } => "published",
-                DeliveryState::Uncertain { .. } => "uncertain",
-                DeliveryState::Resolved { .. } => "resolved",
-            };
+            let was = std::mem::replace(&mut d.state, next);
+            settle_progress(&mut d, was, core.now);
+            let name = delivery_state(&d.state);
             core.put_delivery(d);
             core.emit(EventKind::Delivery {
                 delivery: id.clone(),
@@ -3057,4 +3061,48 @@ pub struct GoalReport {
     /// The core will continue the goal (now, after the running turn, or
     /// after the conversation's Resume).
     pub goes_on: bool,
+}
+
+/// The name of a delivery's state in its events.
+pub(crate) const fn delivery_state(state: &DeliveryState) -> &'static str {
+    match state {
+        DeliveryState::Pending => "pending",
+        DeliveryState::Sending { .. } => "sending",
+        DeliveryState::Published { .. } => "published",
+        DeliveryState::Uncertain { .. } => "uncertain",
+        DeliveryState::Resolved { .. } => "resolved",
+    }
+}
+
+/// What a progress text (#1931) becomes with its new state. One that left an
+/// edit unconfirmed may be in that message: it is written there again, or
+/// taken out if its answer has a message of its own by now. One of those that
+/// was in no edit is owed to nobody.
+pub(crate) fn settle_progress(d: &mut Delivery, was: DeliveryState, now: Timestamp) {
+    let moved = matches!(d.progress, Some(ProgressText::Moved { .. }));
+    match (&d.state, was) {
+        (
+            DeliveryState::Pending,
+            DeliveryState::Sending {
+                edits: Some(message),
+                ..
+            },
+        ) => {
+            if moved {
+                d.state = DeliveryState::Published {
+                    message: Some(message),
+                    at: now,
+                };
+            } else {
+                d.progress = Some(ProgressText::Tried { message });
+            }
+        }
+        (DeliveryState::Pending | DeliveryState::Uncertain { .. }, _) if moved => {
+            d.state = DeliveryState::Resolved {
+                action: ResolveAction::Dismissed,
+            };
+            d.progress = Some(ProgressText::Gone);
+        }
+        _ => {}
+    }
 }

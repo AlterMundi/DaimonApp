@@ -11,13 +11,14 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use super::commission::is_request;
 use super::{Core, Effect};
 use crate::contract::{AdapterEvent, ControllerReply, ProjectContext};
 use crate::error::CoreError;
 use crate::ids::{ConversationId, RequestId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    AttemptState, Author, ConsultScope, Conversation, Original, ProjectMark, ProjectState, Turn,
-    TurnProject, TurnResult,
+    AttemptState, Author, Began, ConsultScope, Conversation, Original, ProjectMark, ProjectState,
+    Turn, TurnProject, TurnResult,
 };
 use crate::project::{Guide, Look, Unknown, resolve};
 
@@ -34,12 +35,12 @@ const FILES_SHOWN: usize = 20;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Looks {
     seq: u64,
-    starts: BTreeMap<ConversationId, Start>,
+    starts: BTreeMap<(ConversationId, String), Start>,
     held: BTreeMap<SessionId, Held>,
     again: BTreeMap<SessionId, Again>,
 }
 
-/// The look a harness that compacted waits for (1.17).
+/// The look a harness that compacted waits for (1.19).
 #[derive(Debug, Clone)]
 struct Again {
     look: u64,
@@ -49,11 +50,55 @@ struct Again {
     had: Option<String>,
 }
 
-/// The look of a conversation's next turn.
+/// What a turn is worked for.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Work {
+    /// The project of the requests it answers. What comes back to it never
+    /// changes that.
+    pub project: Option<String>,
+    /// The work that comes back to it: what each was done for, at its revision.
+    pub back: Vec<ProjectMark>,
+    /// The revisions its own requests left at.
+    pub left: Vec<String>,
+}
+
+impl Work {
+    /// Work for this project, or for none, with nothing that comes back.
+    pub(crate) fn of(project: Option<String>) -> Self {
+        Self {
+            project,
+            ..Self::default()
+        }
+    }
+
+    /// The projects it is told of: its own first, then those of what comes
+    /// back.
+    fn projects(&self) -> Vec<&str> {
+        let mut all: Vec<&str> = Vec::new();
+        let back = self.back.iter().map(|m| m.id.as_str());
+        for id in self.project.as_deref().into_iter().chain(back) {
+            if !all.contains(&id) {
+                all.push(id);
+            }
+        }
+        all
+    }
+
+    /// The revisions of a project that are compared with its guide now.
+    fn since(&self, project: &str) -> Vec<String> {
+        let own = self.project.as_deref() == Some(project);
+        let back = self.back.iter().filter(|m| m.id == project);
+        let left = self.left.iter().filter(|_| own).cloned();
+        back.filter_map(|m| m.revision.clone())
+            .chain(left)
+            .collect()
+    }
+}
+
+/// The look of a conversation's next turn at one project.
 #[derive(Debug, Clone)]
 struct Start {
     look: u64,
-    project: String,
     since: Vec<String>,
     at: Timestamp,
     result: Option<Look>,
@@ -76,9 +121,57 @@ impl Core {
         resolve(self.config.projects.as_deref(), name)
     }
 
-    /// The project an original is worked for: its own, else its
-    /// conversation's.
+    /// What the work that asked was for, of an original that comes back to it.
+    /// `None`: it is no such original.
+    pub(crate) fn asked_for(&self, o: &Original) -> Option<&Option<ProjectMark>> {
+        let id = o.consultation.as_ref().filter(|_| !is_request(o))?;
+        Some(&self.state.consultations.get(id)?.asked_for)
+    }
+
+    /// Whether what comes back was asked at the revision this turn has. Else
+    /// it gets a turn of its own, which says what changed since.
+    pub(crate) fn left_at_revision_of(&self, o: &Original, turn: &Turn) -> bool {
+        let left = self
+            .asked_for(o)
+            .and_then(|p| p.as_ref()?.revision.as_ref());
+        let has = turn.project.as_ref();
+        left.is_none_or(|left| {
+            has.is_some_and(|p| {
+                p.revision.as_ref() == Some(left) || p.began.iter().any(|b| &b.revision == left)
+            })
+        })
+    }
+
+    /// The project of a conversation's work now, at the revision that work
+    /// began at: what a request that leaves now is asked for.
+    pub(crate) fn work_of(&self, conversation: &ConversationId) -> Option<ProjectMark> {
+        let conv = self.state.conversations.get(conversation)?;
+        let live = conv.session.as_ref().and_then(|s| self.live_turn(s));
+        if let Some(p) = live.and_then(|t| t.project) {
+            let began = p.began.into_iter().next().map(|b| b.revision);
+            return Some(ProjectMark {
+                id: p.id,
+                revision: began.or(p.revision),
+            });
+        }
+        let id = conv.project.clone()?;
+        let revision = self.revision_had(conv, &id);
+        Some(ProjectMark { id, revision })
+    }
+
+    /// The revision of a project's guide that a conversation's session has.
+    pub(crate) fn revision_had(&self, conv: &Conversation, project: &str) -> Option<String> {
+        let session = self.state.sessions.get(conv.session.as_ref()?)?;
+        let had = session.projects.iter().find(|p| p.id == project)?;
+        had.revision.clone()
+    }
+
+    /// The project an original is worked for: what comes back, for that of
+    /// the work that asked; a request, for its own, else its conversation's.
     pub(crate) fn project_of(&self, o: &Original) -> Option<String> {
+        if let Some(asked) = self.asked_for(o) {
+            return asked.as_ref().map(|p| p.id.clone());
+        }
         o.project.as_ref().map(|p| p.id.clone()).or_else(|| {
             self.state
                 .conversations
@@ -141,42 +234,30 @@ impl Core {
     // ---- before a turn --------------------------------------------------
 
     /// Whether the next turn of a conversation may start: at once with no
-    /// project, else once its guide was looked at. Asks for the look.
-    pub(crate) fn guide_ready(
-        &mut self,
-        conv: &ConversationId,
-        project: Option<&str>,
-        marks: &[ProjectMark],
-    ) -> bool {
-        let Some(project) = project else {
-            self.looks.starts.remove(conv);
-            return true;
-        };
+    /// project, else once the guides it is told of were looked at. Asks for
+    /// the looks.
+    pub(crate) fn guide_ready(&mut self, conv: &ConversationId, work: &Work) -> bool {
+        let projects = work.projects();
+        self.looks
+            .starts
+            .retain(|(of, id), _| of != conv || projects.contains(&id.as_str()));
         if self.config.projects.is_none() {
             return true;
         }
-        let mut since: Vec<String> = marks.iter().filter_map(|m| m.revision.clone()).collect();
-        let session = self
-            .state
-            .conversations
-            .get(conv)
-            .and_then(|c| c.session.as_ref())
-            .and_then(|s| self.state.sessions.get(s));
-        since.extend(session.and_then(|s| {
-            s.projects
-                .iter()
-                .find(|p| p.id == project)?
-                .revision
-                .clone()
-        }));
+        let mut ready = true;
+        for project in projects {
+            ready &= self.looked_at(conv, project, work.since(project));
+        }
+        ready
+    }
+
+    fn looked_at(&mut self, conv: &ConversationId, project: &str, mut since: Vec<String>) -> bool {
+        let of = self.state.conversations.get(conv);
+        since.extend(of.and_then(|c| self.revision_had(c, project)));
         since.sort();
         since.dedup();
-        if let Some(start) = self
-            .looks
-            .starts
-            .get(conv)
-            .filter(|s| s.project == project && s.since == since)
-        {
+        let key = (conv.clone(), project.to_string());
+        if let Some(start) = self.looks.starts.get(&key).filter(|s| s.since == since) {
             let bound = if start.result.is_some() {
                 LOOK_FRESH_MS
             } else {
@@ -192,10 +273,9 @@ impl Core {
         }
         let look = self.ask_look(conv, project, since.clone());
         self.looks.starts.insert(
-            conv.clone(),
+            key,
             Start {
                 look,
-                project: project.to_string(),
                 since,
                 at: self.now,
                 result: None,
@@ -206,7 +286,8 @@ impl Core {
 
     fn look_lost(&mut self, conv: &ConversationId) {
         let now = self.now;
-        if let Some(s) = self.looks.starts.get_mut(conv) {
+        let of = self.looks.starts.iter_mut();
+        for (_, s) in of.filter(|((c, _), _)| c == conv) {
             s.at = now;
             s.result = Some(Look::unverified(NO_ANSWER));
         }
@@ -225,25 +306,50 @@ impl Core {
     }
 
     /// The project of a turn that starts now, and what the harness is given
-    /// of it. `repeated`: somebody else's work comes back or is asked about
-    /// it; the guide itself goes only to a session that works for it.
+    /// of it. What the work that comes back was done for is told apart, and
+    /// never becomes the turn's.
     pub(crate) fn project_for_turn(
         &mut self,
         sid: &SessionId,
         conv: &ConversationId,
-        project: Option<&str>,
-        works: bool,
-        marks: &[ProjectMark],
+        work: &Work,
     ) -> (Option<Box<TurnProject>>, Option<Box<ProjectContext>>) {
-        let Some(project) = project else {
-            return (None, None);
-        };
-        let look = match self.looks.starts.remove(conv) {
+        let mut own = None;
+        let mut given: Option<Box<ProjectContext>> = None;
+        for project in work.projects() {
+            let works = work.project.as_deref() == Some(project);
+            let (of, context) = self.guide_for(sid, conv, project, works, work);
+            if works {
+                own = Some(Box::new(of));
+            }
+            match given.as_mut() {
+                None => given = Some(Box::new(context)),
+                Some(first) => {
+                    let told = context
+                        .status
+                        .replace('\n', &format!("\nProject {project}: "));
+                    let _ = write!(first.status, "\nProject {project}: {told}");
+                }
+            }
+        }
+        (own, given)
+    }
+
+    /// One project of a turn. The guide itself goes only to a turn that
+    /// `works` for it.
+    fn guide_for(
+        &mut self,
+        sid: &SessionId,
+        conv: &ConversationId,
+        project: &str,
+        works: bool,
+        work: &Work,
+    ) -> (TurnProject, ProjectContext) {
+        let key = (conv.clone(), project.to_string());
+        let look = match self.looks.starts.remove(&key) {
             Some(Start {
-                project: of,
-                result: Some(look),
-                ..
-            }) if of == project => look,
+                result: Some(look), ..
+            }) => look,
             _ if self.config.projects.is_none() => {
                 Look::unverified("no project registry is configured here")
             }
@@ -258,6 +364,7 @@ impl Core {
         let guide = look.guide;
         let mut status = vec![stands(guide.as_ref(), look.unverified.as_deref())];
         let (mut whole, mut same) = (false, false);
+        let mut began: Vec<Began> = Vec::new();
         if let Some(g) = &guide {
             status.extend(g.gaps.iter().map(|gap| format!("Gap: {gap}.")));
             match had.as_ref().map(|had| (had, g.changed.get(had))) {
@@ -277,10 +384,23 @@ impl Core {
                 }
                 None if works => whole = true,
                 _ => status.push(
-                    "The guide is not repeated here: this conversation does not work for it (the `project` tool sets that).".into(),
+                    "The guide is not repeated here: this turn does not work for it (the `project` tool sets that).".into(),
                 ),
             }
-            for m in marks.iter().filter_map(|m| m.revision.as_ref()) {
+            for left in work.left.iter().filter(|_| works) {
+                let files = g.changed.get(left).cloned();
+                if files.as_ref().is_none_or(|f| !f.is_empty())
+                    && !began.iter().any(|b| &b.revision == left)
+                {
+                    began.push(Began {
+                        revision: left.clone(),
+                        files,
+                    });
+                }
+            }
+            status.extend(began.iter().map(|b| format!("{}.", went_on(b))));
+            let back = work.back.iter().filter(|m| m.id == project);
+            for m in back.filter_map(|m| m.revision.as_ref()) {
                 match g.changed.get(m) {
                     Some(files) if files.is_empty() => {}
                     Some(files) => status.push(format!(
@@ -297,7 +417,7 @@ impl Core {
         let revision = guide.as_ref().map(|g| g.revision.clone());
         let brief = short(project, guide.as_ref(), look.unverified.as_deref(), &status);
         (
-            Some(Box::new(TurnProject {
+            TurnProject {
                 id: project.to_string(),
                 revision: revision.clone(),
                 unverified: look.unverified,
@@ -305,14 +425,15 @@ impl Core {
                 compacted: false,
                 subagents: None,
                 at_return: None,
-            })),
-            Some(Box::new(ProjectContext {
+                began,
+            },
+            ProjectContext {
                 id: project.to_string(),
                 revision,
                 status,
                 guide: guide.filter(|_| whole).map(|g| g.text),
                 brief,
-            })),
+            },
         )
     }
 
@@ -455,10 +576,11 @@ impl Core {
                     .conversations
                     .get(&conv)
                     .and_then(|c| c.project.clone());
-                if self.guide_ready(&conv, project.as_deref(), &[]) {
+                if self.guide_ready(&conv, &Work::of(project.clone())) {
                     return Some(event);
                 }
-                let Some(look) = self.looks.starts.get(&conv).map(|s| s.look) else {
+                let start = project.and_then(|p| self.looks.starts.get(&(conv, p)));
+                let Some(look) = start.map(|s| s.look) else {
                     return Some(event);
                 };
                 self.looks.held.insert(
@@ -557,7 +679,7 @@ impl Core {
         self.release_held(sid, "its worker ended before the guide was looked at");
         if let Some(s) = self.state.sessions.get(sid) {
             let conv = s.conversation.clone();
-            self.looks.starts.remove(&conv);
+            self.looks.starts.retain(|(of, _), _| *of != conv);
         }
     }
 
@@ -658,6 +780,10 @@ impl Core {
             (None, Some(why)) => format!("UNVERIFIED: {why}"),
             (None, None) => "UNVERIFIED: it was not looked at again at its return".into(),
         };
+        let mut began = String::new();
+        for b in &p.began {
+            let _ = write!(began, " {}.", went_on(b));
+        }
         let compacted = if p.compacted {
             " Its context was compacted while it worked."
         } else {
@@ -674,7 +800,7 @@ impl Core {
             ""
         };
         Some(format!(
-            "[Project {}{at}: {state}.{compacted}{subagents}{unnamed}]",
+            "[Project {}{at}: {state}.{began}{compacted}{subagents}{unnamed}]",
             p.id
         ))
     }
@@ -743,6 +869,9 @@ fn compared(p: &TurnProject, look: &Look) -> ProjectState {
     if let Some(why) = &look.unverified {
         return unverified(why);
     }
+    if !p.given {
+        return unverified("this turn was not given that guide");
+    }
     let files = look
         .guide
         .as_ref()
@@ -760,6 +889,18 @@ fn compared(p: &TurnProject, look: &Look) -> ProjectState {
     }
 }
 
+/// What is said of work that goes on after its guide changed.
+fn went_on(began: &Began) -> String {
+    let since = match &began.files {
+        Some(files) => format!("the guide changed since ({})", named(files)),
+        None => "that cannot be compared with this one".into(),
+    };
+    format!(
+        "NOT CURRENT when this turn began: the work it goes on with left at revision {}, and {since}",
+        began.revision
+    )
+}
+
 /// Changed files, in words.
 fn named(files: &[String]) -> String {
     let shown = files
@@ -771,5 +912,36 @@ fn named(files: &[String]) -> String {
     match files.len().saturating_sub(FILES_SHOWN) {
         0 => shown,
         more => format!("{shown} and {more} more"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A turn that was not given a guide is never current with it.
+    #[test]
+    fn a_guide_the_turn_was_not_given_is_never_current() {
+        let look = Look {
+            guide: Some(crate::project::Guide {
+                revision: "a1".into(),
+                changed: [("a1".to_string(), Vec::new())].into(),
+                ..Default::default()
+            }),
+            unverified: None,
+        };
+        let turn = |given| TurnProject {
+            id: "alpha".into(),
+            revision: Some("a1".into()),
+            unverified: None,
+            given,
+            compacted: false,
+            subagents: None,
+            at_return: None,
+            began: Vec::new(),
+        };
+        assert_eq!(compared(&turn(true), &look), ProjectState::Current);
+        let not = compared(&turn(false), &look);
+        assert!(matches!(not, ProjectState::Unverified { .. }), "{not:?}");
     }
 }

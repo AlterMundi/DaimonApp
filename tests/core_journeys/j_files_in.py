@@ -64,7 +64,7 @@ import urllib.error
 import urllib.request
 
 from harness import FakeBot, run
-from j_files import BIN, KEY, Rig, wait
+from j_files import ADAPTER, BIN, KEY, Rig, wait
 
 PNG = b'\x89PNG\r\n\x1a\n picture'
 JPEG = b'\xff\xd8\xff picture'
@@ -509,7 +509,10 @@ def rollback_check():
     """SabioAstra's review of #1850: an entry before #1844 would hand a kept
     file waiting in the queue to the harness as is. The check at rest names
     what blocks a downgrade."""
-    with In() as x:
+    # An adapter that takes nothing into a running turn: the clip waits, and
+    # is never on its way to the harness when the entry goes.
+    waits = {'program': str(pathlib.Path(ADAPTER).resolve()), 'profile': 'minimal', 'args': []}
+    with In(adapter=waits) as x:
         def check():
             p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(x.root / 'entry.json')],
                                capture_output=True, text=True, timeout=60)
@@ -527,6 +530,9 @@ def rollback_check():
         code, got = check()
         assert code == 1 and any('max_file_bytes' in b for b in got['blockers']), got
         (x.root / 'entry.json').write_text(json.dumps(config))
+        # An entry that ended between the journal's confirmation of an item and
+        # the removal of its receipt left that receipt: the next one removes it.
+        (x.root / 'entry' / 'media' / '1.json').write_text('{}')
         x.start()
         wait('its answer', lambda: [t for t in x.texts('Reply') if 'a clip' in t or 'video' in t])
         wait('settled', lambda: not list((x.root / 'entry' / 'media').iterdir()))

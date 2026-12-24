@@ -14,7 +14,9 @@ changed, and nothing in it said so (#1914, part of #1784).
 
 1. **The project is named, never guessed.** A conversation has a current
    project (the `project` tool); a consultation and external work name theirs.
-   An unknown name is refused with the known ones.
+   An unknown name is refused with the known ones. A turn belongs
+   to the request it answers: its project is fixed when the request leaves, and
+   what comes back brings its own, told apart.
 2. **The project declares its own guide**, in the form of daimon-matrix's
    project contract: `AGENTS.md`, `NORTE.md` and the relative links of
    `NORTE.md`. The host's owner only lists projects.
@@ -62,14 +64,19 @@ changed, and nothing in it said so (#1914, part of #1784).
 
 ## Consequences
 
-- In a rare case the notice that a guide changed can be missing (accepted,
-  2026-12-23). Deliveries are made in one place and work cannot leave there
-  without its provenance, but the code that hands a text over says whether it
-  is work or the core's own words. Review found authored text passed as the
-  core's words, and a cut that dropped the warning; both are fixed. A place
-  like them that nobody has found would give the work whole, without its line.
-  The turn's record (`GET /v1/observe`, its `project`) still has the revision
-  it used and how the guide stood.
+- A notice that a guide changed can still be missing (accepted by the owner,
+  2026-12-23 17:42Z). Deliveries are made in one place and work cannot leave
+  there without its provenance, but the code that hands a text over says
+  whether it is work or the core's own words, and whether the work ends there.
+  Where it says that wrong, the person gets the work without its line, and
+  nothing tells them that a line is missing. The turn's record (`GET
+  /v1/observe`, its `project`) still has the revision that turn was given and
+  how it stood. Review found five such ways out, of more than one cause, and
+  they are fixed: authored text passed as the core's words, a cut that dropped
+  the line with a project named and another with none, a line too long for one
+  message, and an answer recorded for the project of whoever was asked. Another
+  one of the kind is accepted. What is not: a turn recorded for a project it
+  did not work for, or as current with a guide it was not given.
 - A turn about a project starts after a look at its origin (seconds, bounded).
   An origin that is away delays a turn by its bound once a minute, not more.
 - Harnesses whose subagents cannot be reached (all but Claude and Codex today)

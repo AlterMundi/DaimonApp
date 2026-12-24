@@ -14,7 +14,7 @@
 //! ([`crate::direction`]); a file is a path and its digest, and its text only
 //! where it is short. The project goes beside the block, as with any turn.
 //! There are two ways to give it, and each leaves a [`Restoration`]: at once,
-//! where the harness waits for it before its model goes on (1.17), and else
+//! where the harness waits for it before its model goes on (1.19), and else
 //! with the next prompt.
 
 use std::fmt::Write as _;
@@ -595,7 +595,10 @@ fn who(o: &Original) -> String {
         return "a member of the tribe (who is not recorded; not your paired human)".into();
     }
     match &o.author {
-        Author::Human { id } => format!("human:{id}"),
+        Author::Human { id } => match o.forwarded() {
+            Some(by) => format!("human:{id}, forwarding a message of {by}"),
+            None => format!("human:{id}"),
+        },
         other => format!("{other:?}"),
     }
 }

@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use daimon_adapter_kit::Args;
+use daimon_adapter_kit::{Args, UsageWindow};
 use daimon_core::model::RefusalReason;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -75,6 +75,8 @@ pub struct Taken {
     pub moved: bool,
     /// The history the seat holds.
     pub transcript: Option<String>,
+    /// How much of the seat's plan is used.
+    pub usage: Vec<UsageWindow>,
 }
 
 /// Where Claude runs.
@@ -98,6 +100,34 @@ pub struct Pool {
     kept: PathBuf,
     /// The last turn got no seat while Claude worked: its message comes again.
     held_up: bool,
+}
+
+/// The plan's windows, as the provider and the pool name them.
+pub fn minutes(window: &str) -> Option<u64> {
+    match window {
+        "five_hour" => Some(300),
+        "seven_day" => Some(10_080),
+        _ => None,
+    }
+}
+
+/// What the pool knows of the seat's windows, from every session on it.
+fn usage(windows: &Value) -> Vec<UsageWindow> {
+    let mut all: Vec<UsageWindow> = windows
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, w)| {
+            Some(UsageWindow {
+                minutes: minutes(name)?,
+                used_percent: w["utilization"].as_f64()? * 100.0,
+                resets_at: w["resetsAt"].as_u64()?,
+                seen_at: w["observedAt"].as_u64()?,
+            })
+        })
+        .collect();
+    all.sort_by_key(|w| w.minutes);
+    all
 }
 
 /// Variables that would take Claude off the seat's own login, to a key, a
@@ -370,6 +400,7 @@ impl Pool {
         Ok(Taken {
             moved: moved || was_cut,
             transcript: answer["transcript"].as_str().map(String::from),
+            usage: usage(&answer["windows"]),
         })
     }
 

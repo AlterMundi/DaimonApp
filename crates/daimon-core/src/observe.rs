@@ -52,6 +52,10 @@ pub struct ConversationView {
     pub revision: u64,
     /// Session state name.
     pub session_state: String,
+    /// How often in a row its session did not open, in this process.
+    pub failed_opens: u32,
+    /// A worker has the session open now.
+    pub serving: bool,
     /// Stopped by the human (durable from the request on).
     pub stopped: bool,
     /// `stopping` while the interrupt is requested but not confirmed,
@@ -638,6 +642,12 @@ impl Core {
                         SessionState::Fenced { reason } => format!("fenced:{reason:?}"),
                         SessionState::Archived => "archived".into(),
                     }),
+                    failed_opens: (c.session.as_ref())
+                        .and_then(|id| self.failures.get(id))
+                        .map_or(0, |f| f.count),
+                    serving: (c.session.as_ref())
+                        .and_then(|id| self.links.get(id))
+                        .is_some_and(|l| l.opened),
                     stopped: c.stop.is_some(),
                     stop_state: c.stop.as_ref().map(|s| {
                         if s.confirmed_at.is_some() {

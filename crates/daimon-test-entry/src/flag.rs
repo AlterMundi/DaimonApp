@@ -357,6 +357,7 @@ pub(crate) fn apply_return(
         let mark = serde_json::from_value(body["project"].clone()).ok();
         let told = Provenance::of(Born::Carried {
             mark: mark.as_ref(),
+            text: &text,
         })
         .tells(&text);
         return call(handle, move |core, now| {

@@ -330,7 +330,11 @@ fn a_return_of_an_own_consultation_takes_a_person_steer() {
         .receive_consultation_return(
             t,
             &cid,
-            &Provenance::of(Born::Carried { mark: None }).tells("audit done"),
+            &Provenance::of(Born::Carried {
+                mark: None,
+                text: "",
+            })
+            .tells("audit done"),
             None,
             None,
             daimon_core::model::CommissionState::Done,

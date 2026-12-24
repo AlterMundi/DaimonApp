@@ -29,8 +29,9 @@ use super::{parsed, table_rows, text};
 /// The recorded links of late packets: (packet instruction, original
 /// instruction), where the packet's row lists the original among its
 /// originals, of the same session, and the original's `late_context`
-/// names that packet and its instruction. Anything less is no link.
-fn late_links(m1: &Value) -> Vec<(String, String)> {
+/// names that packet and its instruction, delivered as late context.
+/// Anything less is no link.
+pub(crate) fn late_links(m1: &Value) -> Vec<(String, String)> {
     let docs: BTreeMap<String, (Value, Value)> = table_rows(m1, "interaction_instructions")
         .into_iter()
         .map(|i| {
@@ -60,6 +61,7 @@ fn late_links(m1: &Value) -> Vec<(String, String)> {
             let late = &doc["late_context"];
             if *own == session
                 && docs.get(&carrier).is_some_and(|(_, s)| *s == session)
+                && late["state"] == "delivered_as_late_context"
                 && late["packet"].as_str() == Some(packet.as_str())
                 && late["instruction"].as_str() == Some(carrier.as_str())
             {

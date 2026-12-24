@@ -9,15 +9,15 @@ use std::sync::{Arc, Mutex};
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
-    AdapterEvent, ContinuationDecision, ControllerOp, ControllerReply, ProjectContext,
-    RecoveredTurn, Request, SteerAck, TurnInput,
+    AdapterEvent, Capabilities, ContinuationDecision, ControllerOp, ControllerReply,
+    ProjectContext, RecoveredTurn, Request, SteerAck, TurnInput,
 };
 use daimon_core::direction::{Direction, DirectionFile};
 use daimon_core::engine::LOOK_MAX_MS;
 use daimon_core::ids::{RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
-    Author, ConsultScope, DeliveryKind, InterruptCause, ReportState, Restoration, RestoreRoute,
-    ResultPart, Surface, TurnResult, Visibility,
+    Author, ConsultScope, DeliveryKind, InterruptCause, ProjectState, ReportState, Restoration,
+    RestoreRoute, ResultPart, Surface, TurnProject, TurnResult, Visibility,
 };
 use daimon_core::project::{Guide, KnownProject, Look, Projects};
 use daimon_core::{CoreConfig, Store};
@@ -96,7 +96,7 @@ fn sim() -> (Sim, Arc<Fake>) {
 }
 
 fn call(s: &mut Sim, sid: &SessionId, turn: Option<&TurnId>, op: ControllerOp) -> ControllerReply {
-    let call = RequestId::new("k");
+    let call = RequestId::new(format!("k{:?}", s.t()));
     let turn = turn.cloned();
     s.event(sid, AdapterEvent::ControllerCall { call, turn, op });
     match s.take_request(sid, |r| matches!(r, Request::Controller { .. })) {
@@ -601,7 +601,10 @@ fn a_guide_is_given_only_when_the_session_got_it() {
     s.serve(&two, "it goes");
     let (turn, _, project) = start(&mut s, &one);
     let project = told(project);
-    assert_eq!((project.id.as_str(), project.guide), ("alpha", None));
+    // The turn is of the project that asked; the other is told apart.
+    assert_eq!(project.id, "beta");
+    assert_eq!(project.guide, None);
+    assert!(project.status.contains("Project alpha: "), "{project:?}");
     s.complete(&one, &turn, "thanks");
     works_for(&mut s, &one, "alpha");
     let again = |s: &mut Sim| {
@@ -1048,24 +1051,29 @@ fn every_return_says_where_it_comes_from() {
 }
 
 /// What a person is shown of a blocked commission is cut, and never what is
-/// said of its guide.
+/// said of its guide, which goes before it: with a project named or without.
 #[test]
 fn a_long_word_of_a_blocked_commission_keeps_its_provenance() {
-    let (mut s, source) = sim();
-    let (one, two) = two(&mut s);
-    ask(&mut s, &one, ConsultScope::Conversation, Some("alpha"));
-    let (turn, _, _) = start(&mut s, &two);
-    source.change("alpha", &["NORTE.md"]);
-    let blocked = ControllerOp::Report {
-        commission: String::new(),
-        state: ReportState::Blocked,
-        text: "no way ".repeat(400),
-    };
-    call(&mut s, &two, Some(&turn), blocked);
-    s.complete(&two, &turn, "");
-    let shown = posts(&s, DeliveryKind::Notice).join("\n");
-    assert!(shown.contains("no way") && shown.len() < 2_000, "{shown}");
-    assert!(shown.contains("NOT CURRENT"), "{shown}");
+    for named in [Some("alpha"), None] {
+        let (mut s, source) = sim();
+        let (one, two) = two(&mut s);
+        works_for(&mut s, &two, "alpha");
+        ask(&mut s, &one, ConsultScope::Conversation, named);
+        let (turn, _, _) = start(&mut s, &two);
+        source.change("alpha", &["NORTE.md"]);
+        let blocked = ControllerOp::Report {
+            commission: String::new(),
+            state: ReportState::Blocked,
+            text: "no way ".repeat(400),
+        };
+        call(&mut s, &two, Some(&turn), blocked);
+        s.complete(&two, &turn, "");
+        let shown = posts(&s, DeliveryKind::Notice).join("\n");
+        assert!(shown.contains("no way") && shown.len() < 2_000, "{shown}");
+        let warning = shown.find("NOT CURRENT").expect("the warning");
+        assert!(Some(warning) < shown.find("no way"), "{shown}");
+        assert!(shown.contains("(NORTE.md)"), "{shown}");
+    }
 }
 
 /// Review of #1924: whoever asked says themselves that it is blocked, outside
@@ -1089,6 +1097,223 @@ fn a_blocked_word_of_whoever_asked_is_unverified() {
     assert_eq!(shown.matches(says).count(), 1, "{shown}");
     assert!(!shown.contains("revision"), "{shown}");
     s.complete(&two, &turn, "done");
+}
+
+/// So are those words cut where they are long, as any other's, and what is
+/// said of them goes whole before them.
+#[test]
+fn a_long_blocked_word_of_whoever_asked_is_cut() {
+    let (mut s, _) = sim();
+    let (one, _) = two(&mut s);
+    ask(&mut s, &one, ConsultScope::Conversation, Some("alpha"));
+    let blocked = ControllerOp::Report {
+        commission: s.obs().consultations[0].id.0.clone(),
+        state: ReportState::Blocked,
+        text: "x".repeat(12_000),
+    };
+    call(&mut s, &one, None, blocked);
+    let shown = posts(&s, DeliveryKind::Notice);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(shown[0].matches('x').count(), 1_000, "{shown:?}");
+    assert!(shown[0].find("UNVERIFIED") < shown[0].find("xxx"));
+}
+
+/// A warning longer than a message of Telegram goes in parts, whole and once.
+#[test]
+fn a_warning_longer_than_a_message_goes_in_parts() {
+    let (mut p, source, turn) = working(false);
+    let files: Vec<String> = (0..20).map(|n| format!("{n:0>200}")).collect();
+    let names: Vec<&str> = files.iter().map(String::as_str).collect();
+    source.change("alpha", &names);
+    let file = place::file_at(&p.ws().join("m.glb"), b"a model");
+    let sid = p.sid.clone();
+    p.s.outcome(&sid, &turn, place::done("done", vec![file]));
+    let mut all = p.s.obs().deliveries;
+    all.retain(|d| d.kind == DeliveryKind::Notice);
+    all.sort_by_key(|d| d.part);
+    let whole: String = all.iter().map(|d| d.text.as_str()).collect();
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all.iter().all(|d| d.text.encode_utf16().count() <= 4_096));
+    assert!(all.iter().all(|d| d.turn.as_ref() == Some(&turn)));
+    assert_eq!(whole.matches("NOT CURRENT").count(), 1, "{whole}");
+    assert!(files.iter().all(|f| whole.contains(f)), "{whole}");
+    assert!(whole.starts_with("[Project alpha") && whole.ends_with(']'));
+}
+
+/// The project of a conversation's last turn, as it was recorded.
+fn last_turn(s: &Sim, conv: &str) -> Option<TurnProject> {
+    let mut all = s.obs().turns;
+    all.retain(|t| t.conversation == c(conv));
+    all.pop().expect("a turn").project.map(|p| *p)
+}
+
+fn warnings(s: &Sim) -> Vec<String> {
+    let mut all = posts(s, DeliveryKind::Notice);
+    all.retain(|n| n.contains("[Project"));
+    all
+}
+
+/// A turn belongs to the request it answers: the project is the one of the
+/// work that asked, fixed when the request left. Whoever answers works for
+/// another one, named or not, and that is told apart. The guide of the asker
+/// changed meanwhile: the person is told, once.
+#[test]
+fn an_answer_returns_to_the_project_of_the_work_that_asked() {
+    for named in [None, Some("alpha")] {
+        for early in [true, false] {
+            let case = format!("named {named:?} early {early}");
+            let (mut s, source) = sim();
+            let (one, two) = two(&mut s);
+            works_for(&mut s, &one, "beta");
+            works_for(&mut s, &two, "alpha");
+            s.say("c1", "is beta fine?");
+            let (turn, _, _) = start(&mut s, &one);
+            let scope = ConsultScope::Conversation;
+            call(&mut s, &one, Some(&turn), consult("c2", scope, named));
+            if early {
+                source.change("beta", &["NORTE.md"]);
+            }
+            s.complete(&one, &turn, "asked");
+            if !early {
+                source.change("beta", &["NORTE.md"]);
+            }
+            // What the conversation works for later changes nothing of it.
+            works_for(&mut s, &one, "alpha");
+            s.serve(&two, "alpha says yes");
+            let (turn, inputs, context) = start(&mut s, &one);
+            let text = &inputs[0].text;
+            assert!(text.contains("[Project alpha, guide at"), "{case}: {text}");
+            let context = told(context);
+            assert_eq!(context.id, "beta", "{case}");
+            assert_eq!(context.guide.as_deref(), Some("guide of beta number 1"));
+            assert!(context.status.contains("Project alpha: "), "{case}");
+            assert_eq!(warnings(&s), Vec::<String>::new(), "{case}");
+            s.complete(&one, &turn, "beta is fine");
+            let of = last_turn(&s, "c1").expect("a project");
+            let at = (of.id.as_str(), of.revision.as_deref(), of.given);
+            assert_eq!(at, ("beta", Some("beta-1"), true), "{case}");
+            let said = warnings(&s);
+            assert_eq!(said.len(), 1, "{case}: {said:?}");
+            for says in ["[Project beta", "NOT CURRENT", "beta-0", "(NORTE.md)"] {
+                assert!(said[0].contains(says), "{case} {says}: {said:?}");
+            }
+            assert!(!said[0].contains("alpha"), "{case}: {said:?}");
+        }
+    }
+}
+
+/// Answers of two projects are read in one turn, of the project that asked:
+/// each says its own, and one that is no longer current is told so.
+#[test]
+fn a_batch_of_answers_of_two_projects_is_one_turn_of_who_asked() {
+    let source = Arc::new(Fake::default());
+    let waits = Capabilities {
+        steer: false,
+        ..caps()
+    };
+    let mut s = Sim::with(with(&source), Store::memory().unwrap(), waits);
+    let (one, two) = (s.conversation("c1", "x"), s.conversation("c2", "y"));
+    let three = s.conversation("c3", "z");
+    let t = s.t();
+    let reach = vec![c("c2"), c("c3")];
+    s.core.set_reachable(t, &c("c1"), reach).unwrap();
+    works_for(&mut s, &one, "beta");
+    s.say("c1", "ask both");
+    let (turn, _, _) = start(&mut s, &one);
+    for (to, about) in [("c2", "alpha"), ("c3", "beta")] {
+        let op = consult(to, ConsultScope::Conversation, Some(about));
+        let reply = call(&mut s, &one, Some(&turn), op);
+        assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    }
+    s.serve(&two, "alpha says yes");
+    s.serve(&three, "beta says yes");
+    source.change("alpha", &["PLAN.md"]);
+    s.complete(&one, &turn, "asked");
+    let (turn, inputs, context) = start(&mut s, &one);
+    assert_eq!(inputs.len(), 2, "{inputs:?}");
+    let context = told(context);
+    assert_eq!(context.id, "beta");
+    let stale = context.status.lines().find(|l| l.contains("NOT CURRENT"));
+    let stale = stale.expect("the stale one is told");
+    assert!(stale.starts_with("Project alpha: ") && stale.contains("PLAN.md"));
+    s.complete(&one, &turn, "both fine");
+    let of = last_turn(&s, "c1").expect("a project");
+    assert_eq!((of.id.as_str(), of.given), ("beta", true));
+    assert_eq!(of.at_return, Some(ProjectState::Current));
+    assert_eq!(warnings(&s), Vec::<String>::new());
+}
+
+/// Work with no project stays so whoever answers it, and one with a project
+/// keeps it when whoever answers has none.
+#[test]
+fn an_answer_gives_no_project_to_work_that_has_none() {
+    for (asker, executor) in [(None, Some("alpha")), (Some("beta"), None), (None, None)] {
+        let case = format!("{asker:?} asks {executor:?}");
+        let (mut s, source) = sim();
+        let (one, two) = two(&mut s);
+        for (sid, project) in [(&one, asker), (&two, executor)] {
+            if let Some(project) = project {
+                works_for(&mut s, sid, project);
+            }
+        }
+        ask(&mut s, &one, ConsultScope::Conversation, None);
+        s.serve(&two, "it goes");
+        source.change("alpha", &["NORTE.md"]);
+        s.serve(&one, "fine");
+        let of = last_turn(&s, "c1").map(|p| p.id);
+        assert_eq!(of.as_deref(), asker, "{case}");
+        assert_eq!(warnings(&s), Vec::<String>::new(), "{case}");
+    }
+}
+
+/// One question after another: the work still began at the first revision.
+#[test]
+fn work_that_asks_twice_is_told_from_where_it_began() {
+    let (mut s, source) = sim();
+    let (one, two) = two(&mut s);
+    works_for(&mut s, &one, "beta");
+    ask(&mut s, &one, ConsultScope::Conversation, None);
+    source.change("beta", &["NORTE.md"]);
+    s.serve(&two, "first");
+    let (turn, _, _) = start(&mut s, &one);
+    let again = consult("c2", ConsultScope::Conversation, None);
+    call(&mut s, &one, Some(&turn), again);
+    s.complete(&one, &turn, "one more");
+    s.serve(&two, "second");
+    s.serve(&one, "beta is fine");
+    let last = warnings(&s).pop().expect("a warning");
+    assert!(last.contains("left at revision beta-0"), "{last}");
+}
+
+/// An answer may enter the turn that runs: that turn stays of its project.
+/// One that was asked at another revision waits for a turn of its own, which
+/// tells what changed.
+#[test]
+fn an_answer_that_enters_a_running_turn_changes_nothing_of_it() {
+    for changed in [false, true] {
+        let (mut s, source) = sim();
+        let (one, two) = two(&mut s);
+        works_for(&mut s, &one, "beta");
+        works_for(&mut s, &two, "alpha");
+        ask(&mut s, &one, ConsultScope::Conversation, None);
+        if changed {
+            source.change("beta", &["NORTE.md"]);
+        }
+        s.say("c1", "meanwhile");
+        let (turn, _, _) = start(&mut s, &one);
+        s.serve(&two, "alpha says yes");
+        let steer = s.take_request(&one, |r| matches!(r, Request::Steer { .. }));
+        assert_eq!(steer.is_none(), changed, "{steer:?}");
+        s.complete(&one, &turn, "done");
+        assert_eq!(last_turn(&s, "c1").expect("a project").id, "beta");
+        if changed {
+            assert_eq!(warnings(&s), Vec::<String>::new());
+            s.serve(&one, "beta is fine");
+            let said = warnings(&s);
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].contains("left at revision beta-0"), "{said:?}");
+        }
+    }
 }
 
 /// The owner's files, as each test leaves them.

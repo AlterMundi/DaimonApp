@@ -142,6 +142,65 @@ export function sdkOptions(o, { hooks, cwd, env, spawnClaude }) {
   };
 }
 
+// A shell loop that waits holds the messages a person sends meanwhile until it
+// ends. As in the old engine's SDK turns (adapters/claude/wait-guard.mjs), such
+// a wait has at most this long, and one that was cut is refused if it is run
+// again in the same turn; in the background it is free.
+const WAIT_CAP_MS = 120_000;
+const LOOP_WAIT = /\b(?:while|until)\b[\s\S]*\bsleep\s+\d/;
+const WATCH = /\bgh\s+run\s+watch\b|\bgh\s+pr\s+checks\b[^;&|]*--watch\b|\btail\s+(?:-[A-Za-z]*f\b|--follow\b)|\bjournalctl\b[^;&|]*\s(?:-f|--follow)\b/;
+const SLEEP = /(?:^|[;&|(]\s*|\bdo\s+|\bthen\s+)sleep\s+(\d+(?:\.\d+)?)([smh]?)\b/;
+const UNIT = { '': 1, s: 1, m: 60, h: 3600 };
+
+/** Whether a Bash command line blocks on a wait rather than doing work. */
+export function blockingWait(command) {
+  if (typeof command !== 'string' || !command.trim()) return false;
+  if (LOOP_WAIT.test(command) || WATCH.test(command)) return true;
+  const sleep = SLEEP.exec(command);
+  return sleep !== null && Number(sleep[1]) * UNIT[sleep[2]] >= 30;
+}
+
+const key = command => command.trim().replace(/\s+/g, ' ');
+
+function cut(input) {
+  if (input.is_interrupt === true) return true;
+  if (Number.isFinite(input.duration_ms) && input.duration_ms >= WAIT_CAP_MS * 0.95) return true;
+  const text = JSON.stringify(input.tool_response ?? input.error ?? '');
+  return /"interrupted":true|\bTerminated\b|timed out|exit code 124\b/i.test(text);
+}
+
+/** The hooks that hold waits short; `turnEnded` lets a cut one run again.
+ * `bypass`: the permission mode asks for nothing. Only there does the guard
+ * permit the call it shortens, as Claude wants with a changed input: in
+ * another mode that would approve it, so the wait is left as it is. */
+export function waitGuard(bypass) {
+  const cutWaits = new Set();
+  const waits = ({ tool_name: name, tool_input: tool = {} }) =>
+    name === 'Bash' && tool.run_in_background !== true && blockingWait(tool.command);
+  const said = (fields) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...fields } });
+  const before = async (input) => {
+    if (!waits(input)) return {};
+    const tool = input.tool_input;
+    if (cutWaits.has(key(tool.command))) {
+      return said({ permissionDecision: 'deny',
+        permissionDecisionReason: 'This identical blocking wait was already cut in this turn. Do not run it '
+          + 'again: check the state once without waiting, run the wait with run_in_background and continue '
+          + 'with other work, or finish this reply and say what is still pending.' });
+    }
+    // Without a timeout Bash has this one already.
+    if (!bypass || (tool.timeout ?? WAIT_CAP_MS) <= WAIT_CAP_MS) return {};
+    return said({ permissionDecision: 'allow', updatedInput: { ...tool, timeout: WAIT_CAP_MS },
+      additionalContext: `Blocking waits are capped at ${WAIT_CAP_MS / 1000} seconds so queued messages are not held.` });
+  };
+  const after = async (input) => {
+    if (waits(input) && cut(input)) cutWaits.add(key(input.tool_input.command));
+    return {};
+  };
+  const on = (f) => [{ matcher: 'Bash', hooks: [f] }];
+  return { hooks: { PreToolUse: on(before), PostToolUse: on(after), PostToolUseFailure: on(after) },
+    turnEnded: () => cutWaits.clear() };
+}
+
 /** Every process as [pid, parent, group, session]. */
 function processes() {
   let pids;
@@ -289,8 +348,10 @@ async function run(o) {
     if (closed) return {};
     return new Promise((resolve) => { pending.set(id, resolve); });
   };
+  const guard = waitGuard(o.permissionMode === 'bypassPermissions');
   const hooks = {
-    PreToolUse: [{ hooks: [hook('tool')] }],
+    ...guard.hooks,
+    PreToolUse: [{ hooks: [hook('tool')] }, ...guard.hooks.PreToolUse],
     Stop: [{ hooks: [hook('stop')] }],
     UserPromptSubmit: [{ hooks: [hook('prompt')] }],
     SubagentStart: [{ hooks: [hook('subagent')] }],
@@ -344,6 +405,7 @@ async function run(o) {
     if (m.type === 'assistant' || m.type === 'stream_event') running = true;
     if (m.type === 'result') {
       running = false;
+      guard.turnEnded();
       for (const u of [m.user_message_uuid, ...(m.user_message_uuids ?? [])]) unproven.delete(u);
     }
   };
