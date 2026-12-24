@@ -1211,6 +1211,7 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/topic_rows.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" topic_rows
+          python3 -B tests/core_routes/integradora_rows.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" integradora_rows
       - name: A Stop reaches the turns that nobody gave, on the routes that serve topics
         if: matrix.part == 'stop-pool'
         run: python3 -B tests/core_routes/stop_own_turn.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter

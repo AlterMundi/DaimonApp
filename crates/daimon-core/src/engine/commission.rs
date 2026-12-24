@@ -1084,6 +1084,7 @@ impl Core {
             }),
             withdrawn: false,
             goal_change: None,
+            goal_ask: None,
         });
         self.emit(EventKind::ConsultationOpened {
             consultation: cid.clone(),

@@ -43,6 +43,8 @@ pub struct Args {
     pub env: Vec<(String, String)>,
     /// The MCP servers the owner selected (`--mcp-servers`).
     pub servers: Option<Servers>,
+    /// The project's work record (`--option work-record=PATH`).
+    pub record: Option<Box<crate::WorkRecord>>,
     /// The plugin directories the owner selected (`--plugin-dir`).
     pub plugins: Vec<PathBuf>,
     /// Only check the configuration (`--check-config`).
@@ -169,7 +171,13 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
                     tools,
                 });
             }
-            "--option" => a.options.push(pair(&value()?)?),
+            "--option" => {
+                let (key, of) = pair(&value()?)?;
+                if key == "work-record" {
+                    a.record = Some(Box::new(crate::WorkRecord::load(&PathBuf::from(&of))?));
+                }
+                a.options.push((key, of));
+            }
             "--test-faults" => a.test_faults = true,
             "--placeholder" => placeholders.push(pair(&value()?)?),
             "--mcp" => mcp = Some(PathBuf::from(value()?)),

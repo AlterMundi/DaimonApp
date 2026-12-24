@@ -267,7 +267,7 @@ fn direct_obligation(c: &Consultation, r: &Request, to: &ConversationKey) -> (Ob
         author: json!({"kind": "session_request", "consultation": c.id.as_str(), "from": from,
             "direct": true, "parent_original": r.body["parent"], "depth": c.depth,
             "arbiter": c.scope == ConsultScope::Arbiter,
-            "words": c.words(), "goal": c.goal_change}),
+            "words": c.words(), "goal": c.goal_asked()}),
         state: "open".into(),
         epoch: String::new(),
     };

@@ -121,7 +121,13 @@ impl Core {
         now: crate::ids::Timestamp,
         incoming: Incoming,
     ) -> Result<Received, CoreError> {
-        self.run(now, |core| core.receive_inner(incoming))
+        self.run(now, |core| {
+            let received = core.receive_inner(incoming)?;
+            if !received.duplicate {
+                core.arbiter_quota(&received.original);
+            }
+            Ok(received)
+        })
     }
 
     pub(crate) fn receive_inner(&mut self, incoming: Incoming) -> Result<Received, CoreError> {

@@ -130,6 +130,11 @@ pub enum WordsOf {
 /// earlier release reads the record too, and never as the paired human.
 pub const TRIBE_MEMBER: &str = "tribe-member";
 
+/// The module name of what the heartbeat brings of other people's and
+/// daimons' messages: evidence written by them, so what a conversation does
+/// on it is on another's words, never on the paired person's.
+pub const PEER_MESSAGES: &str = "heartbeat messages";
+
 impl Author {
     /// True for a human author: human originals go first.
     pub fn is_human(&self) -> bool {
@@ -1406,6 +1411,10 @@ pub struct Consultation {
     /// its core applies (`question` says it in words).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_change: Option<crate::contract::TopicGoalChange>,
+    /// The same, where it is one of 1.24 (`Show`, `IfRevision`): apart, so an
+    /// earlier release still opens this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_ask: Option<crate::contract::TopicGoalChange>,
 }
 
 impl Consultation {
@@ -1417,6 +1426,11 @@ impl Consultation {
             }
             ConsultationState::Open => self.commission.as_ref()?.returns.last(),
         }
+    }
+
+    /// What it asks of the other conversation's goal, if that is what it asks.
+    pub fn goal_asked(&self) -> Option<&crate::contract::TopicGoalChange> {
+        self.goal_change.as_ref().or(self.goal_ask.as_ref())
     }
 
     /// Where it stands.
@@ -1507,6 +1521,10 @@ pub struct Held {
     /// Which of the wait's conditions are other commissions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<After>,
+    /// Which of them, if any, is that the conversation has fewer requests
+    /// open at once than its bound (`CoreConfig::open_requests_limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<usize>,
 }
 
 /// A condition on another commission of the same conversation.

@@ -93,6 +93,8 @@ def report(name, counts):
 
 
 class Rig:
+    own = {}  # settings of the entry, for a journey that adds some
+
     def __init__(self):
         from session_requests_io import Sessions
         self.tmp = tempfile.TemporaryDirectory(prefix='core-integradora-bridge-')
@@ -141,6 +143,7 @@ class Rig:
             'ready_file': str(self.root / 'ready.json'),
             'human': '100', 'being': 'test-being', 'embodiment': 'test-body',
             'core': {'turn_deadline_ms': 20000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
+            **self.own,
         }
         (self.root / 'entry.json').write_text(json.dumps(self.config))
         self.log = open(self.root / 'entry.log', 'ab')

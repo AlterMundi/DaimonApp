@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 23,
+    minor: 24,
 };
 
 impl ContractVersion {
@@ -592,6 +592,17 @@ pub enum TopicGoalChange {
     Resume,
     /// Mark it complete.
     Clear,
+    /// Change nothing: say what it is, with its revision (1.24).
+    Show,
+    /// Only while the goal is at this revision, so nobody undoes what they
+    /// have not read (1.24). An earlier core reads no such change and is
+    /// asked it in words.
+    IfRevision {
+        /// The revision the caller read.
+        revision: u64,
+        /// The change.
+        then: Box<TopicGoalChange>,
+    },
 }
 
 /// What a held consultation waits for (1.22).

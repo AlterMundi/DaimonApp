@@ -26,7 +26,7 @@ use crate::ingress::{Item, item};
 use crate::{Config, alert_store, core_config, media};
 
 /// Settings of this release that an earlier entry refuses.
-const NEW_SETTINGS: [&str; 11] = [
+const NEW_SETTINGS: [&str; 12] = [
     "max_file_bytes",
     "incoming_max_bytes",
     "adapters",
@@ -39,6 +39,7 @@ const NEW_SETTINGS: [&str; 11] = [
     "labels_registry",
     "human_identity",
     "coordinates",
+    "arbiter",
 ];
 
 pub(crate) fn cli(args: &[String]) -> i32 {
@@ -65,7 +66,11 @@ pub(crate) fn cli(args: &[String]) -> i32 {
 }
 
 /// The same, of `core`.
-const NEW_CORE_SETTINGS: [&str; 2] = ["wait_background_grace_ms", "failure_trials_ms"];
+const NEW_CORE_SETTINGS: [&str; 3] = [
+    "wait_background_grace_ms",
+    "failure_trials_ms",
+    "open_requests_limit",
+];
 
 /// The settings of this release in a configuration, which an earlier entry
 /// refuses: each one a blocker.

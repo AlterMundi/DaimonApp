@@ -48,15 +48,24 @@ pub(super) struct Ask {
     pub visibility: Visibility,
 }
 
+/// What it waits for.
+pub(super) enum Until {
+    /// These conditions of whoever asks.
+    All(Vec<HoldCondition>),
+    /// One of the conversation's requests is answered or closed.
+    Room,
+}
+
 impl Core {
-    /// The `consult` call with a `hold`.
+    /// The `consult` call with a `hold`, or one over the bound of requests
+    /// open at once.
     pub(super) fn hold_consult(
         &mut self,
         conv: &Conversation,
         live: Option<&Turn>,
         named: Option<&Turn>,
         ask: Ask,
-        when: Vec<HoldCondition>,
+        when: Until,
         until_ms: u64,
     ) -> ControllerReply {
         let refused = |reason| ControllerReply::Refused { reason };
@@ -78,7 +87,11 @@ impl Core {
         if depth >= self.config.consult_chain_limit {
             return refused(ControllerRefusal::ConsultationChainTooLong);
         }
-        let Some((on, after)) = self.hold_conditions(conv, when) else {
+        let (conditions, room) = match when {
+            Until::All(when) => (self.hold_conditions(conv, when), None),
+            Until::Room => (Some((WakeOn::Message.into(), Vec::new())), Some(0)),
+        };
+        let Some((on, after)) = conditions else {
             return refused(ControllerRefusal::InvalidArguments);
         };
         if !(1_000..=LONGEST).contains(&until_ms) || ask.question.trim().is_empty() {
@@ -99,7 +112,11 @@ impl Core {
             c.scope = ask.scope;
             c.depth = depth;
             if let Some(m) = c.commission.as_mut() {
-                m.held = Some(Held { to: ask.to, after });
+                m.held = Some(Held {
+                    to: ask.to,
+                    after,
+                    room,
+                });
             }
             self.put_consultation(c);
         }
@@ -203,10 +220,48 @@ impl Core {
             .map(|(i, on)| match h.after.iter().find(|a| a.condition == i) {
                 Some(a) if a.any => format!("commission {} is closed", a.commission),
                 Some(a) => format!("commission {} is done", a.commission),
+                None if h.room == Some(i) => format!(
+                    "fewer than {} requests of this conversation are unanswered",
+                    self.config.open_requests_limit
+                ),
                 None => on.describe(),
             })
             .collect();
         each.join(" and ")
+    }
+
+    /// Requests of a conversation that others work on now: one that was
+    /// answered, or that the checks gave up on, takes no place while it waits
+    /// for its close.
+    fn open_requests(&self, conv: &ConversationId) -> usize {
+        let asked = |c: &&Consultation| {
+            let answered = c.commission.as_ref().is_some_and(|m| !m.returns.is_empty());
+            &c.from == conv
+                && c.to != *conv
+                && c.goal_asked().is_none()
+                && !answered
+                && c.stand() != CommissionState::Blocked
+        };
+        let open = self.state.idx.asked.iter();
+        open.filter_map(|c| self.state.consultations.get(c))
+            .filter(asked)
+            .count()
+    }
+
+    /// Those that wait only for room, the first to go first.
+    fn waits_for_room(&self, conv: &ConversationId) -> Vec<&Consultation> {
+        let open = self.state.idx.asked.iter();
+        let mut waits: Vec<&Consultation> = open
+            .filter_map(|c| self.state.consultations.get(c))
+            .filter(|c| &c.from == conv && c.held().is_some_and(|h| h.room.is_some()))
+            .collect();
+        waits.sort_by_key(|c| (c.opened_at, c.id.0.len(), &c.id));
+        waits
+    }
+
+    /// Whether one more request goes out now; those that wait go first.
+    pub(super) fn has_room(&self, conv: &ConversationId) -> bool {
+        self.open_requests(conv) + self.waits_for_room(conv).len() < self.config.open_requests_limit
     }
 
     fn prerequisite(&self, a: &After) -> Prerequisite {
@@ -236,6 +291,20 @@ impl Core {
         if c.chain_revoked {
             self.not_sent(&c.id, "this conversation was stopped while it waited");
             return false;
+        }
+        if let Some(place) = held.room
+            && self.open_requests(&c.from) < self.config.open_requests_limit
+            && self
+                .waits_for_room(&c.from)
+                .first()
+                .is_some_and(|f| f.id == c.id)
+        {
+            let waiter = Waiter::Commission(c.id.clone());
+            self.condition_met(
+                &waiter,
+                place,
+                "another request of this conversation was answered or closed",
+            );
         }
         for a in &held.after {
             if wait.met.iter().any(|(i, _)| *i == a.condition) {
