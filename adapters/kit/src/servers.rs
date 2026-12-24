@@ -93,6 +93,13 @@ impl Offer {
                 && (s.tools.is_empty() || s.tools.iter().any(|t| t == "dmk_remember"))
         })
     }
+
+    /// It gives this topic a Home publisher, named as the gate of a move reads
+    /// it (`mcp:home`, `scripts/topic_acceptance.py`).
+    pub fn publishes_home(&self) -> bool {
+        let mut given = self.servers.iter().chain(&self.theirs);
+        given.any(|s| s.name.contains("home"))
+    }
 }
 
 /// A command line and the variables `/usr/bin/env` puts before it.

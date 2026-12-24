@@ -117,6 +117,15 @@ conversation may move again with its own; a refused or aborted move uses none,
 and `acceptance`, which reads no store, cannot tell. There is no other way to move
 without a row.
 
+A Home publisher (`mcp:home`) counts as there when the entry gives this topic
+one, or when the old engine never gave it one: a move does not lose what was not
+there, and no gate gives a topic a permission it never had. "Never" is read from
+the old configuration: the Gateway's selection, the workers' profiles, the
+consoles and the grants, also expired ones. The report keeps the answer
+(`home_publisher`: `never`, `had` or `unknown`), and what could not be read is
+`unknown`, which holds the move. A session without a publisher is told so by its
+adapter at every start.
+
 One report may speak for a class. Topics that use the same capabilities, on the
 same harness, are of one class: the command computes it from the uses its report
 found in the topic's own history, and nobody names it. A handover that began

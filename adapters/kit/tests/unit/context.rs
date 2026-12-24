@@ -608,6 +608,17 @@ fn the_dmk_line_follows_the_write_route() {
     }
 }
 
+#[test]
+fn a_topic_without_a_home_publisher_is_told_so() {
+    let without = facts("codex", "app-server", "1", None);
+    assert!(block(&base(None), &without).contains(&format!("- {NO_HOME_PUBLISHER}")));
+    let with = Facts {
+        home_publisher: true,
+        ..without
+    };
+    assert!(!block(&base(None), &with).contains("Home publisher"));
+}
+
 fn git(dir: &std::path::Path, args: &[&str]) {
     let ok = std::process::Command::new("git")
         .arg("-C")

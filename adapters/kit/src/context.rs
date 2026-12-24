@@ -65,6 +65,8 @@ pub struct Facts<'a> {
     /// The owner configured the attributed DMK write route (a `dmk_curate`
     /// server giving `dmk_remember`).
     pub dmk_curate: bool,
+    /// This topic has a Home publisher, by the offer it starts with.
+    pub home_publisher: bool,
     /// The workspace's project checkout, read at open and resume
     /// ([`project`]). None: no checkout.
     pub project: Option<Project>,
@@ -88,6 +90,10 @@ pub struct Project {
 pub const DMK_CURATE: &str = "DMK: read with dmk_recall. Write durable memory only with dmk_remember (a new record) and dmk_correct (revise a record at the revision you read); they record this body as the author, so do not set an author or source yourself. Follow the DaimonMemoryKit skill for what to keep and for readback.";
 /// Without the attributed write route.
 pub const DMK_NO_WRITE: &str = "DMK: read with dmk_recall. This body cannot write memory yet: there is no attributed write route here. When something should be remembered, say so to the person instead of writing it another way.";
+
+/// Where this topic has no Home publisher: the gate lets one move without it
+/// when the old engine never gave it one, and it is told so.
+pub const NO_HOME_PUBLISHER: &str = "Home: this topic has no Home publisher, so no tool of its own here publishes to your Home or changes what is there. When somebody asks for it, say so: the owner gives a topic its publisher.";
 
 /// The git checkout the workspace is in, read from it now: its repository
 /// (the `origin` remote's `owner/name`, credentials never read out, else the
@@ -308,6 +314,9 @@ pub fn block(base: &BaseContext, facts: &Facts<'_>) -> String {
             DMK_NO_WRITE
         }
     ));
+    if !facts.home_publisher {
+        lines.push(format!("- {NO_HOME_PUBLISHER}"));
+    }
     lines.push("- Describe only the conversation history and tools actually available to you. A Matrix body identity by itself does not provide shared memories or skills.".into());
     let mut block = lines.join("\n");
     if let Some(checkpoint) = &facts.checkpoint {
@@ -419,6 +428,7 @@ impl Composer {
             skills: self.skills,
             checkpoint: self.checkpoint.clone(),
             dmk_curate: self.taken && offer.curates(),
+            home_publisher: self.taken && offer.publishes_home(),
             project: self.project.clone(),
         };
         Some(block(&base, &facts))

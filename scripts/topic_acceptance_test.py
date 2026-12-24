@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 
@@ -173,7 +174,8 @@ class Report(unittest.TestCase):
 
     def test_the_settings_are_the_entrys(self):
         off = self.make()['settings']
-        self.assertFalse(any(off.values()), off)
+        # A Home publisher that the old engine never gave it is none to set.
+        self.assertEqual({s for s, v in off.items() if v}, {'mcp:home'})
         servers = self.dir / 'mcp.json'
         servers.write_text(json.dumps({'servers': [{'name': 'home'}]}))
         self.entry.update(alerts={'general': '100:1'}, app_stream={'store': 'x'}, voice={'c': 1}, adapter={'mcp_servers': str(servers)})
@@ -233,6 +235,64 @@ class Report(unittest.TestCase):
         (said.parent / 'one' / 'subagents' / 'agent-a.jsonl').write_text(
             json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'mcp__mail__send'}]}}))
         self.assertEqual(judge('cad', 'matrix', 'daimon_drive', sessions=[said]), (['mail'], False, 0))
+
+    def test_a_topic_that_never_had_a_home_publisher_does_not_lose_one(self):
+        """`mcp:home` of 100:8 (session 1), by what the old configuration gives or gave it."""
+        ran = "INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, ?, 'one')"
+        self.db.execute(ran, ('claude',))
+        quiet, consoles, servers, grants = (self.dir / n for n in ('one.jsonl', 'topics.json', 'mcp.json', 'grants'))
+        quiet.write_text('{}')
+        consoles.write_text('{}')
+        self.entry['conversation']['harness'] = 'claude'
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+
+        def judge(*names, sessions=(quiet,), **more):
+            servers.write_text(json.dumps({'servers': [n if isinstance(n, dict) else {'name': n} for n in names]}))
+            r = self.make(sessions=sessions, **more)
+            return r['home_publisher']['old_engine'], r['settings']['mcp:home'], r['home_publisher']['by'] + r['home_publisher']['not_read']
+        self.assertEqual(judge('dmk'), ('never', True, []))
+        # What cannot be read is not "never", and a publisher in the core is enough by itself.
+        name = 'the profile of claude_foreground'
+        self.owner.write_text(json.dumps({'homePublisher': {'grants': str(grants)}}))
+        self.assertEqual(judge('dmk'), ('unknown', False, [name]))
+        self.assertEqual(judge('dmk', 'home'), ('unknown', True, [name]))
+        grants.mkdir()
+        (grants / '2.json').write_text('{}')
+        self.assertEqual(judge('dmk'), ('never', True, []))
+        self.assertEqual(judge('dmk', sessions=()), ('unknown', False, ['the claude session one, not given with --session']))
+        consoles.unlink()
+        self.assertEqual(judge('dmk'), ('unknown', False, ['the consoles of its sessions']))
+        consoles.write_text('{}')
+        # An expired grant says that it had one.
+        (grants / '1.json').write_text(json.dumps({'expires': 1}))
+        self.assertEqual(judge('dmk')[:2], ('had', False))
+        (grants / '1.json').unlink()
+        # A console of its own.
+        (self.dir / 'console.json').write_text(json.dumps({'mcpServers': {'home_publisher': {}}}))
+        consoles.write_text(json.dumps({'1': str(self.dir / 'console.json')}))
+        self.assertEqual(judge('dmk')[:2], ('had', False))
+        self.assertEqual(judge('dmk', 'home')[:2], ('had', True))
+        consoles.write_text('{}')
+        # The Gateway's grant for Codex counts, whatever ran last; that of another chat does not.
+        was = self.gateway.read_text()
+        for chat, want in ((100, ('had', False)), (101, ('never', True))):
+            self.gateway.write_text(was.replace('[codex]\n', f'[codex]\nhome_publisher = {{chat_id = {chat}, grants = "{grants}"}}\n'))
+            (grants / '8.json').write_text('{}')
+            self.assertEqual(judge('dmk')[:2], want)
+        self.gateway.write_text(was)
+        # A turn on Codex before: its own configuration counts too.
+        self.db.execute("INSERT INTO turns(id, session_id, execution_harness) VALUES(-1, 1, 'codex')")
+        self.assertEqual(judge('dmk')[:2], ('never', True))
+        (self.dir / 'codex/config.toml').write_text('[mcp_servers.home_publisher]\ncommand = "x"\n')
+        self.assertEqual(judge('dmk')[:2], ('had', False))
+        (self.dir / 'codex/config.toml').unlink()
+        self.assertEqual(judge('dmk')[:2], ('unknown', False))
+        # In the core, one with no current grant of this topic is not there.
+        for expires, there in ((time.time() + 600, True), (1, False)):
+            (grants / '8.json').write_text(json.dumps({'expires': expires}))
+            for chat in (100, 101):
+                home = {'name': 'home', 'custody': {'kind': 'home_publisher', 'chat_id': chat, 'grants': str(grants)}}
+                self.assertEqual(judge('dmk', home)[1], there and chat == 100)
 
     def test_every_claude_session_of_the_topic_is_read_or_named(self):
         """100:8: Codex, a Claude console, then the SDK worker with a new session."""

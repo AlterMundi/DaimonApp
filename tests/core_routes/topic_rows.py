@@ -613,12 +613,15 @@ def home_grants():
         home = {'name': 'home', **SERVER, 'custody': {
             'kind': 'home_publisher', 'chat_id': CHAT, 'base': 'https://home.example.org', 'grants': str(grants)}}
         for thread, state in ((8, 'configured'), (9, 'left_out')):
-            with topic('codex', lambda root: {'mcp_servers': listed(root, [home])}, thread=thread) as x:
+            with topic('codex', lambda root: {'mcp_servers': listed(root, [home])}, thread=thread, standing_identity=standing) as x:
                 x.say('Publish it')
                 wait('the answer', lambda x=x: settled(x, 'Publish it'))
                 report = json.loads((x.root / 'entry' / 'adapter' / 'mcp-servers.json').read_text())['servers']
                 assert [(s['name'], s['state']) for s in report] == [('home', state)], report
                 assert ('home' in used(x)) == (state == 'configured'), used(x)
+                # The one without it is told that it has none.
+                [native] = [json.loads(p.read_text()) for p in (x.root / 'entry' / 'adapter').glob('native-*.json')]
+                assert ('this topic has no Home publisher' in native['identity']) == (state == 'left_out'), native['identity']
                 if state == 'configured':
                     line = used(x)['home']['command']
                     assert line[-4:] == ['--base', 'https://home.example.org', '--credential', str(grant)], line

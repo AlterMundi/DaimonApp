@@ -1422,9 +1422,9 @@ WantedBy=timers.target
 ```
 
 Before it is switched on, `open_topic.py check` runs the real report for a common
-topic with the model's settings and opens nothing. A setting that it names (the
-Home publisher of `h-home-publisher`, say, which every topic uses) would refuse
-every birth: give it to the model first. The Gateway names its own store to that
+topic with the model's settings and opens nothing. A setting that it names would refuse
+every birth: give it to the model first. (A Home publisher is none of them: a
+new topic never had one, and its session is told that it has none.) The Gateway names its own store to that
 gate as it starts with `new_topic_door`, so it is started before the timer.
 
 To switch it off, first settle what waits (`open_topic.py status`): open it, or
