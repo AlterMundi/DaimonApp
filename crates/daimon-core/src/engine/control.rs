@@ -1233,6 +1233,7 @@ impl Core {
                     .is_some_and(|g| g.status == GoalStatus::Active && g.waiting.is_none())
                 && (core.resume.contains_key(conversation)
                     || goal.as_ref().and_then(|g| g.woken.as_ref()).is_some());
+            let for_another = core.acts_for(conversation, None).is_some();
             Ok(GoalReport {
                 change,
                 goal,
@@ -1242,6 +1243,7 @@ impl Core {
                 goes_on,
                 dormant,
                 away,
+                for_another,
             })
         })
     }
@@ -3186,6 +3188,9 @@ pub struct GoalReport {
     pub dormant: bool,
     /// Its session has no worker now: nothing goes on until one is back.
     pub away: bool,
+    /// Somebody else's words came last: it changes no other conversation's
+    /// goal until the person writes there.
+    pub for_another: bool,
 }
 
 /// The name of a delivery's state in its events.
