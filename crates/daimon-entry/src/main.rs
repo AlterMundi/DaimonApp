@@ -47,6 +47,7 @@ mod alerts;
 mod body;
 mod commands;
 mod deliveries;
+mod direction;
 mod door;
 mod gateway;
 mod handover;
@@ -62,6 +63,7 @@ mod pending;
 mod publication;
 mod role;
 mod rollback;
+mod sessions;
 mod settings;
 mod status;
 mod stream;
@@ -148,6 +150,15 @@ pub(crate) struct Config {
     pub being: String,
     /// The body.
     pub embodiment: String,
+    /// Written by `scripts/topic/open_topic.py` for a topic that it opens at
+    /// its birth. Only such a topic is told what it lacks (`open_at_birth`);
+    /// one set up by hand is served as it always was.
+    #[serde(default)]
+    pub opened_by_itself: bool,
+    /// What a topic opened at its birth lacks (role.rs): from this release's
+    /// catalog at each start, never configured. Empty for every other.
+    #[serde(skip)]
+    pub open_at_birth: std::collections::BTreeMap<String, String>,
     /// The owner's standing identity, given to the harness (#1605). None: it
     /// is told its name only.
     #[serde(default)]
@@ -210,6 +221,12 @@ pub(crate) struct Config {
     /// this conversation asks no other.
     #[serde(default)]
     pub ask_outside: bool,
+    /// This conversation may change the goal of others without the person's
+    /// message behind each change, as every one of theirs could with the old
+    /// engine (their standing grant of `owned_sessions`). `false` takes it
+    /// from this one: only the person's decision.
+    #[serde(default)]
+    pub coordinates: Option<bool>,
     /// The file with the secret of the operator's controls on the status
     /// port (only the entry's user can read it). None: no control is served.
     #[serde(default)]
@@ -243,6 +260,11 @@ pub(crate) struct Config {
     /// None: the app does not show this conversation's turns.
     #[serde(default)]
     pub app_stream: Option<stream::AppStream>,
+    /// The files that direct this conversation (#1914, direction.rs): given
+    /// back each time its harness compacts. None: the goal and the
+    /// record alone are.
+    #[serde(default)]
+    pub direction: Option<direction::Files>,
 }
 
 impl Config {
@@ -793,6 +815,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("renew") {
         std::process::exit(operator::cli(&args[1..]));
     }
+    if let Some(name @ ("sessions" | "bind" | "cd")) = args.first().map(String::as_str) {
+        std::process::exit(sessions::cli(name, &args[1..]));
+    }
     if args.first().map(String::as_str) == Some("switch-harness") {
         std::process::exit(switch::cli(&args[1..]));
     }
@@ -853,6 +878,11 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             .consultation_deadline_ms
             .unwrap_or(d.consultation_deadline_ms),
         outside_consult: config.ask_outside,
+        coordinates: config.coordinates.unwrap_or(d.coordinates),
+        direction: config
+            .direction
+            .clone()
+            .map(|d| Arc::new(d) as Arc<dyn daimon_core::direction::Direction>),
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
             base_context: Some(body::base_context(config)),
@@ -975,7 +1005,7 @@ fn writer_lock(
     }
 }
 
-fn run(config: Config) -> Result<(), String> {
+fn run(mut config: Config) -> Result<(), String> {
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
     let settings = Arc::new(settings::Settings::open(&config.dir)?);
     let launcher = EntryLauncher::of(&config, &settings)?;
@@ -1017,6 +1047,10 @@ fn run(config: Config) -> Result<(), String> {
             ));
         }
     };
+    if config.opened_by_itself && store.born(&key).map_err(|e| e.to_string())? {
+        config.open_at_birth =
+            daimon_engine_flag::acceptance::open_at_birth(&config.conversation.harness);
+    }
     // No valid standing identity refuses the start. Not silent: holding the
     // writer lock, and with the flag naming this engine the owner, its
     // identity episode is opened first (#1848); a blocked duplicate never
@@ -1179,9 +1213,8 @@ fn run(config: Config) -> Result<(), String> {
     let listener = TcpListener::bind(&config.status).map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     {
-        let (handle, config) = (handle.clone(), config.clone());
+        let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         let home = config.conversation.id.clone();
-        let role = config.role.clone();
         let switching = switch::Switching {
             home: home.clone(),
             harnesses,
@@ -1189,6 +1222,7 @@ fn run(config: Config) -> Result<(), String> {
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
                 operator::serve(&handle, &home, control.as_deref(), req)
+                    .or_else(|| sessions::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| deliveries::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| {
                         let told = || app_writer(&config)?.told();
@@ -1199,9 +1233,10 @@ fn run(config: Config) -> Result<(), String> {
                         let app = app.as_deref();
                         status(
                             &handle,
+                            &flag,
                             &reports,
                             standing.as_deref(),
-                            role.as_ref(),
+                            &config,
                             app,
                             req,
                         )
@@ -1244,15 +1279,24 @@ fn health(
 
 fn status(
     handle: &HostHandle,
+    flag: &Flag,
     reports: &Reports,
     standing: Option<&identity::Identity>,
-    role: Option<&role::Role>,
+    config: &Config,
     app: Option<&stream_point::Switch>,
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/health") => {
-            let mut h = health(reports, standing, role);
+            let mut h = health(reports, standing, config.role.as_ref());
+            // The switch of a topic that opens by itself (#1778), as the gate reads it.
+            h["new_topic_door"] = flag
+                .with(|s| s.new_topics(now()))
+                .and_then(Result::ok)
+                .unwrap_or_else(|| json!("the flag store could not be read"));
+            if !config.open_at_birth.is_empty() {
+                h["open_at_birth"] = json!(config.open_at_birth);
+            }
             if let Some(app) = app {
                 h["app_stream"] = app.health();
             }
@@ -1267,6 +1311,8 @@ fn status(
                 }),
                 None => json!({ "safe": false, "error": "the core did not answer" }),
             };
+            // What each compaction lost and was given back (#1914).
+            h["compactions"] = json!(call(handle, |core, _| core.compactions()));
             (200, h.to_string())
         }
         ("GET", "/v1/observe") => {

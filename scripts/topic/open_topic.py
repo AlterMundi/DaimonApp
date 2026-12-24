@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+"""Opens the entry of a Topic that was born on the new core and has none (#1778), and stops one that nobody uses.
+
+  open_topic.py tick        what a timer runs: one Topic at most, then it ends. No model, nothing stays awake
+  open_topic.py status      the Topics it opened, and what waits for one with no entry. Counts and moments only
+  open_topic.py retry N     try again one that did not open twice (N is `t` and its thread, as status names it)
+  open_topic.py check       before it is switched on: what the gate says of a common Topic with the model's settings. It opens nothing
+  open_topic.py close N     stop one by hand, if it is idle. Its state stays, and the next message opens it again
+
+The queue is state that exists already: `daimon-engine-flag STORE waiting` (the conversations of the new core with something in the journal), the
+requests one of them asked another directly, in the same store, and those that the old engine keeps in its own until the Topic takes them. A
+Topic is of the new core from its birth when a daimon creates it, and when the person opens it with the Gateway's `new_topic_door` set.
+
+What is there leaves that queue when the entry takes it, which is before the harness has it. So each opening has its own record, written before
+the first step: STATE/daimon-tTHREAD/opening.json. A tick goes on with every one that is not settled, whatever the queue says:
+
+  opening   an attempt goes on, or was cut (a restart, a time limit): the next tick takes it up. Each attempt counts from its start
+  open      it started, stays up, and the harness has not taken yet what came
+  served    the harness has it. Only now the alert closes
+  failed    it did not open twice: told, and `retry` by hand
+  closed    stopped, nobody used it. What comes next opens it again
+  gone      the person deleted the Topic
+
+While one act on a Topic goes on (an opening, an upgrade, a way back, a stop) its lock is held and no other starts: deploy-topic.sh takes the same.
+
+OFF unless its configuration exists (default ~/.config/daimon-core/open-topic.json):
+  model        the Topic (daimon-MODEL) whose files it takes: the new one runs the same release, harness, tools and settings
+  gateway      the old engine's gateway.toml, and
+  old_store    its store, read only: the requests it keeps for a Topic, and what scripts/topic_acceptance.py reads
+  drop         settings of the model that a new Topic does not get (entry.json keys), [] by default
+  memory_gb    memory that has to stay available for the rest of the machine (10), and
+  disk_gb      free disk (55)
+  idle_days    days without use after which one it opened is stopped (14)
+  ports        the first and the last port for the relays and the entries ([18840, 18999])
+  acceptance   the command of the acceptance report (scripts/topic_acceptance.py of the release)
+
+  alerts       the alerts of an entry, for when the model's cannot be read; of any entry of this host by default
+
+How many run is not a number set here: one opens while the machine has room for it, measured each time. Its memory is taken to be that of the
+Topic that uses most now, and one that runs and has not grown to that yet still has the rest kept for it; its disk, that of the largest too.
+
+One that opens again keeps its own files. It opens on the release the model runs now only if the release that wrote its state lets that one
+take it (`daimon-entry rollback-check`); otherwise on the one it ran.
+
+Before one starts, it passes the gate of a birth: the acceptance report of this release for this Topic, which stays in its directory
+(acceptance.json) with its verdict. A row of the catalog not shown yet is open at its birth and does not hold it; the Topic is told what it lacks by
+its entry, from the catalog of the release it runs. One that moved, or that the old engine served, is no birth and does not open here. deploy-topic.sh arms, starts and checks it, as it does with every other.
+
+Nothing waits in silence. When a bound does not let it open, it does not open twice, or it opens and does not answer, the person reads one plain
+sentence in the Topic, and there is one alert, which says how it is now and closes when what came was taken. One that a bound holds is tried again
+on every tick; one that failed twice, by hand. One Topic that breaks never holds the others, and there is an alert too when this itself breaks.
+"""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import pathlib
+import re
+import secrets
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import traceback
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from owed import owed  # noqa: E402
+
+HERE = pathlib.Path(__file__).resolve().parent
+HOME = pathlib.Path.home()
+STATE = HOME / '.local/state'
+UNITS = HOME / '.config/systemd/user'
+RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES', '/srv/development/debian/releases/daimon-core'))
+DEFAULTS = {'drop': [], 'memory_gb': 10, 'disk_gb': 55, 'idle_days': 14, 'ports': [18840, 18999]}
+TRIES, DAY, GB = 2, 86400, 1024 ** 3
+FALLS = 3  # one that opened and stopped so often in a day is not opened again by itself
+TAKES = 600  # seconds that one that opened may take to give the harness what came
+POSTS, AGAIN = 3, 600  # a sentence that Telegram refuses is tried so often, this far apart
+BLOCKED = 5  # deploy-topic.sh: what it ran last does not let this release take over
+SAYS = {
+    'full': ('Lo que llegó a este Topic quedó guardado. Todavía no puedo abrirlo: {es}. Se abre solo y respondo cuando se pueda; no hace falta repetirlo.',
+             'What came to this Topic is kept. I cannot open it yet: {en}. It opens by itself and I answer when it can; there is no need to repeat it.'),
+    'failed': ('Lo que llegó a este Topic quedó guardado, pero el Topic no pudo abrirse. Alguien tiene que revisarlo; no hace falta repetirlo.',
+               'What came to this Topic is kept, but the Topic could not be opened. Somebody has to look at it; there is no need to repeat it.'),
+    'stuck': ('Lo que llegó a este Topic quedó guardado, pero el Topic se abrió y todavía no responde. Alguien tiene que revisarlo; no hace falta repetirlo.',
+              'What came to this Topic is kept, but the Topic opened and does not answer yet. Somebody has to look at it; there is no need to repeat it.'),
+}
+ALARMS = {  # cause: problem code, how it is, what to do
+    'full': ('dispatch_unresolved', 'has no entry yet: {en}', 'It opens by itself when that is over. The Gateway knows a Topic only with its new_topic_door set.'),
+    'failed': ('service_unavailable', 'has no entry: it did not open twice, or it opened and stopped again and again',
+               'Look at acceptance.verdict and opening.json in its state directory, then run open_topic.py retry with its name.'),
+    'stuck': ('service_unavailable', 'opened, and its harness did not take what came to it', 'Look at its entry; its state directory has the log of its relay.'),
+}
+
+
+class Refused(Exception):
+    """It cannot open: what did not pass, for the log and `status`."""
+
+
+class Broken(Exception):
+    """This cannot work now, for any Topic."""
+
+
+def run(*args, **more):
+    return subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=more.pop('timeout', 60), **more)
+
+
+def systemctl(*args):
+    return run('systemctl', '--user', *args)
+
+
+def private(path, text):
+    """Writes a file of the owner only, whole or not at all."""
+    new = path.with_name(path.name + '.new')
+    fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as out:
+        out.write(text)
+    os.replace(new, path)
+
+
+class Host:
+    def __init__(self, conf):
+        self.conf = {**DEFAULTS, **conf}
+        self.troubles = []  # what this tick could not do, for the alert
+        self.model = STATE / f'daimon-{self.conf["model"]}'
+        self.entry = json.loads((self.model / 'entry.json').read_text())
+        found = re.fullmatch(re.escape(str(RELEASES)) + r'/([^/]+)/bin/[^/]+', self.entry['adapter']['program'])
+        if not found:
+            raise Broken(f'the model {self.conf["model"]} does not run a release of {RELEASES}')
+        self.release = found[1]
+        if (RELEASES / self.release).is_symlink():
+            raise Broken(f'the model {self.conf["model"]} runs {self.release}, which is a link: name the release')
+        self.flag = [RELEASES / self.release / 'bin/daimon-engine-flag', self.entry['flag_store']]
+        self.chat = self.entry['conversation']['id'].split(':')[0]
+        self.relay = (UNITS / f'daimon-{self.conf["model"]}-relay.service').read_text()
+
+    # ---- what is there -------------------------------------------------
+
+    def flagged(self, *args):
+        done = run(*self.flag, *args)
+        if done.returncode:
+            raise Broken(f'the flag store does not take {args[0]}: {done.stderr.strip()[-300:]}')
+        return json.loads(done.stdout)
+
+    def waiting(self):
+        out = self.flagged('waiting')
+        born = dict(self.read(self.flag[1], "SELECT c.id, c.name FROM conversations c JOIN owners o ON o.conversation = c.id"
+                                            " WHERE o.engine = 'new' AND o.revision = 0"))
+        # A request enters by the Topic's door, not by the journal. One of the new core stays in the ledger, one of the old engine with the
+        # Gateway, which sends it again. One that the Topic has taken stays open until its answer, and is not waited for.
+        kept = self.read(self.flag[1], "SELECT executor, instruction FROM obligations WHERE state = 'open' AND withdrawn_at IS NULL"
+                                       " AND json_extract(author, '$.direct')")
+        try:
+            kept += self.read(self.conf['old_store'], "SELECT DISTINCT json_extract(i.doc, '$.target.chat_id') || ':' || json_extract(i.doc, '$.target.thread_id'), i.id"
+                              " FROM interaction_session_requests c JOIN interaction_instructions i ON i.id = c.target_instruction WHERE c.phase = 'requested'")
+        except sqlite3.Error as e:
+            self.troubles.append(f'the requests that the old engine keeps cannot be read: {e}')
+        for key, instruction in kept:
+            if key in born and key not in {w['conversation'] for w in out}:
+                try:
+                    if not self.took(key, instruction):
+                        out.append({'conversation': key, 'born_here': True, 'items': 0, 'name': born[key]})
+                except sqlite3.Error as e:
+                    self.troubles.append(f'what {key.split(":")[1]} took cannot be read: {e}')
+        return out
+
+    @staticmethod
+    def read(path, sql, *args):
+        with contextlib.closing(sqlite3.connect(f'{pathlib.Path(path).as_uri()}?mode=ro', uri=True, timeout=5)) as db:
+            return db.execute(sql, args).fetchall()
+
+    def took(self, key, instruction):
+        """Whether the Topic has this request already."""
+        core = STATE / f'daimon-t{key.split(":")[1]}' / 'core/core.sqlite'
+        return core.exists() and bool(self.read(core, "SELECT 1 FROM docs WHERE kind = 'original' AND json_extract(body, '$.dedup') = ?", f'instruction:{instruction}'))
+
+    def entries(self):
+        """{conversation: directory} of every entry of this host."""
+        out = {}
+        for path in STATE.glob('daimon-*/entry.json'):
+            with contextlib.suppress(ValueError, KeyError, TypeError, OSError):
+                out[json.loads(path.read_text())['conversation']['id']] = path.parent
+        return out
+
+    def units(self):
+        """The daimon units that run or are about to."""
+        done = systemctl('list-units', '--state=active,activating,reloading', '--plain', '--no-legend', 'daimon-*.service')
+        if done.returncode:
+            raise Broken('systemctl does not say what runs')
+        return {line.split()[0].removesuffix('.service') for line in done.stdout.splitlines() if line.strip()}
+
+    def running(self):
+        """The Topics that take a place: with an entry or a relay that runs."""
+        units, entries = self.units(), {at.name for at in self.entries().values()}
+        return {u.removesuffix('-relay') for u in units if u.endswith('-relay')} | (units & entries)
+
+    def up(self, name):
+        """Whether it runs whole: its entry and its relay."""
+        return {f'daimon-{name}', f'daimon-{name}-relay'} <= self.units()
+
+    def mine(self):
+        """The Topics opened here, or tried: [(name, directory, record)]."""
+        out = []
+        for path in sorted(STATE.glob('daimon-t[0-9]*/opening.json')):
+            name = path.parent.name.removeprefix('daimon-')
+            try:
+                record = json.loads(path.read_text())
+                out.append((name, path.parent, {**new_record(record['conversation'], record['name']), **record}))
+            except (ValueError, KeyError, TypeError, OSError) as e:
+                self.troubles.append(f'opening.json of {name} cannot be read ({type(e).__name__}): that Topic is not opened')
+        return out
+
+    def used(self, name):
+        """The memory that a Topic holds: what its processes wrote, not the files the kernel keeps."""
+        total = 0
+        for unit in (name, f'{name}-relay'):
+            group = systemctl('show', '-p', 'ControlGroup', '--value', unit).stdout.strip()
+            with contextlib.suppress(OSError, StopIteration):
+                stat = pathlib.Path(f'/sys/fs/cgroup{group}/memory.stat').read_text() if group else ''
+                total += next(int(line.split()[1]) for line in stat.splitlines() if line.startswith('anon '))
+        return total
+
+    @staticmethod
+    def size(path):
+        return int(run('du', '-s', '--block-size=1', path, timeout=300).stdout.split()[0]) if path.is_dir() else 0
+
+    def full(self):
+        """Why no Topic can open now (in both languages), or None: what the machine has, less what is kept and what one more takes."""
+        disk = {'es': 'a la máquina no le queda disco para otro Topic', 'en': 'the machine has no disk left for another Topic'}
+        if (free := shutil.disk_usage(RELEASES).free) < self.conf['disk_gb'] * GB:  # known without measuring any Topic
+            return disk
+        try:
+            largest = max([0, *(self.size(at / 'core') for at in self.entries().values())])
+        except (OSError, IndexError, subprocess.SubprocessError) as e:
+            self.troubles.append(f'the disk that a Topic uses cannot be measured: {type(e).__name__}')
+            return {'es': 'no se pudo medir cuánto disco queda', 'en': 'how much disk is left could not be measured'}
+        used = [self.used(name) for name in self.running()]
+        one = max([GB, *used])
+        available = next(int(line.split()[1]) for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:')) * 1024
+        if available - sum(one - u for u in used) - one < self.conf['memory_gb'] * GB:
+            return {'es': 'a la máquina no le queda memoria para otro Topic', 'en': 'the machine has no memory left for another Topic'}
+        return disk if free - largest < self.conf['disk_gb'] * GB else None
+
+    def unknown(self, at, record):
+        """The app shows a Topic by the session that the Gateway gives it, some moments after its birth: until then an attempt would fail for that.
+        False when it is there; else why it waits, or an empty why in its first minute."""
+        chat, thread = record['conversation'].split(':')
+        if record['opened'] or 'app_stream' not in self.entry or 'app_stream' in self.conf['drop'] or self.read(
+                self.conf['old_store'], 'SELECT 1 FROM sessions WHERE chat_id = ? AND thread_id = ?', chat, thread):
+            return False
+        if not record['since']:
+            record['since'] = int(time.time())
+            self.keep(at, record)
+        return {} if time.time() - record['since'] < 60 else {'es': 'el Gateway todavía no lo conoce', 'en': 'the Gateway does not know it yet'}
+
+    # ---- its files -----------------------------------------------------
+
+    def ports(self, at):
+        used = set()
+        for path in STATE.glob('daimon-*/entry.json*'):
+            if path.parent == at:
+                continue
+            used |= {int(p) for p in re.findall(r'127\.0\.0\.1:(\d+)', path.read_text())}
+        first, last = self.conf['ports']
+        for port in range(first, last, 2):
+            if used & {port, port + 1}:
+                continue
+            with contextlib.suppress(OSError), socket.socket() as a, socket.socket() as b:
+                a.bind(('127.0.0.1', port))
+                b.bind(('127.0.0.1', port + 1))
+                return str(port), str(port + 1)
+        raise Refused('no free ports')
+
+    def stage(self, name, at, record, release):
+        """Its configuration, its list of servers and its units, beside the live ones: what deploy-topic.sh --open installs."""
+        key, title, model = record['conversation'], record['name'] or name, self.conf['model']
+        files = ['entry.json', 'mcp-servers.json', f'daimon-{name}-relay.service', f'daimon-{name}.service']
+        if record['opened'] and (at / 'entry.json').exists():
+            # It ran before: its own files, on this release. One that never did is made from the model again on each attempt.
+            text = {f: (self.unit(at, f) if f.endswith('.service') else at / f).read_text() for f in files}
+            text = {f: re.sub(re.escape(str(RELEASES)) + r'/[^/ "]+/', f'{RELEASES}/{release}/', t) for f, t in text.items()}
+        else:
+            thread, (relay, status) = key.split(':')[1], self.ports(at)
+            theirs = [self.entry['conversation']['id'].split(':')[1], *(self.entry[k].split(':')[-1].split('/')[0] for k in ('telegram', 'status'))]
+            mine = [thread, relay, status]
+            entry = {k: v for k, v in self.entry.items() if k not in ('handover', *self.conf['drop'])}
+            entry['opened_by_itself'] = True  # it is told what this release does not show yet
+            servers = self.entry['adapter'].get('mcp_servers')
+            if servers:
+                entry['adapter'] = {**entry['adapter'], 'mcp_servers': str(self.model / 'mcp-servers.json')}  # whatever its name was
+            entry['conversation'] = {'id': key, 'name': title, 'harness': self.entry['conversation']['harness']}
+            source = {'entry.json': json.dumps(entry, indent=2, ensure_ascii=False) + '\n',
+                      'mcp-servers.json': pathlib.Path(servers).read_text() if servers else '{"mcpServers": {}}\n',
+                      files[2]: self.relay, files[3]: (UNITS / f'daimon-{model}.service').read_text()}
+            text = {}
+            for f, t in source.items():
+                t = re.sub(rf'\bdaimon-{re.escape(model)}(?![A-Za-z0-9_])', f'daimon-{name}', t)
+                if f == 'entry.json':
+                    t = t.replace(f'127.0.0.1:{theirs[1]}/', f'127.0.0.1:{relay}/').replace(f'"127.0.0.1:{theirs[2]}"', f'"127.0.0.1:{status}"')
+                if f.endswith('.service'):
+                    t = re.sub(r'(?m)^Description=.*$', f'Description={"Telegram relay of " if "relay" in f else ""}Topic {name} on the new core', t)
+                    t = re.sub(re.escape(str(RELEASES)) + r'/[^/ ]+/', f'{RELEASES}/{release}/', t)
+                    t = t.replace(f'127.0.0.1:{theirs[1]} ', f'127.0.0.1:{relay} ').replace(f'--thread {theirs[0]} ', f'--thread {thread} ')
+                # Its own identity whole, or none: with another's, it would write in that one's Topic.
+                if left := [v for v, m in zip(theirs, mine) if v != m and re.search(rf'(?<!\d){v}(?!\d)', t)] + re.findall(rf'daimon-{re.escape(model)}(?![A-Za-z0-9_])', t):
+                    raise Refused(f'{f} of the model still names what is the model\'s ({len(left)})')
+                text[f] = t
+            for secret in ('relay.secret', 'control.secret'):
+                if not (at / secret).exists():
+                    private(at / secret, secrets.token_urlsafe(32) + '\n')
+            private(at / 'relay.env', f'THREAD={thread}\n')
+        (at / 'door').mkdir(mode=0o700, exist_ok=True)
+        for f, t in text.items():
+            private(at / f'{f}.next-{release}', t)
+
+    @staticmethod
+    def unit(at, f):
+        """One that was stopped keeps its units; of one that did not open, the staged ones are left."""
+        if (UNITS / f).exists():
+            return UNITS / f
+        staged = sorted(at.glob(f'{f}.next-*'), key=lambda p: p.stat().st_mtime)
+        if not staged:
+            raise Refused(f'{f} is not there, installed or staged')
+        return staged[-1]
+
+    def common(self, now=False):
+        """The report of the class of a Topic that a person opens, while the switch is on: with it valid, such a Topic is born on the new core.
+        Made again before it is over. Until this release shows all that such a Topic uses it is refused, and nothing changes."""
+        at = STATE / 'daimon-open-topic'
+        on = self.flagged('new-topics')['on']  # one that the switch refused is made again once it is on
+        try:
+            last = json.loads((at / 'common.verdict').read_text())
+            if not now and last['release'] == self.release and last.get('on') == on and last['next'] > time.time():
+                return
+        except (OSError, ValueError, KeyError):
+            pass
+        key = f'{self.chat}:{2 ** 40}'  # no Topic has this number
+        private(at / 'common-entry.json', json.dumps({**self.entry, 'conversation': {**self.entry['conversation'], 'id': key}}))
+        done = self.report(key, at / 'common-entry.json', at / 'common.json', self.release, 'common')
+        private(at / 'common.verdict', json.dumps({'release': self.release, 'on': on, 'next': int(time.time()) + DAY // 2, 'passed': done.returncode == 0,
+                                                   'said': (done.stdout + done.stderr).strip()[-40000:]}, indent=1) + '\n')
+
+    def report(self, key, entry, out, release, given_to, *more):
+        command = self.conf.get('acceptance') or [sys.executable, '-B', RELEASES / release / 'scripts/topic_acceptance.py']
+        return run(*command, key, '--for', given_to, '--entry', entry, '--flag', RELEASES / release / 'bin/daimon-engine-flag', '--store', self.conf['old_store'],
+                   '--gateway', self.conf['gateway'], '--out', out, *more, timeout=300)
+
+    def accept(self, at, key, release):
+        """The gate, for a Topic at its birth. Its report and its verdict stay."""
+        out = at / 'acceptance.json'
+        done = self.report(key, at / f'entry.json.next-{release}', out, release, 'birth')
+        private(at / 'acceptance.verdict', json.dumps({'release': release, 'at': int(time.time()), 'passed': done.returncode == 0,
+                                                       'said': (done.stdout + done.stderr).strip()[-40000:]}, indent=1) + '\n')
+        if done.returncode or not out.is_file():
+            raise Refused('the acceptance report did not pass (acceptance.verdict)')
+
+    # ---- what is said --------------------------------------------------
+
+    def tell(self, at, record, cause, why=None):
+        """One plain sentence in the Topic for each cause, and one alert that says how it is now."""
+        said = record['said'].setdefault(cause, {'posts': 0, 'next': 0, 'end': None})
+        if not said['end'] and time.time() >= said['next']:
+            es, en = (t.format(**(why or {})) for t in SAYS[cause])
+            end, wait = self.post(record['conversation'], f'{es}\n\n{en}')
+            said['end'] = end
+            if wait is None and not end:
+                said['posts'], wait = said['posts'] + 1, AGAIN
+                said['end'] = 'refused' if said['posts'] >= POSTS else None
+            said['next'] = 0 if said['end'] else int(time.time() + wait)
+        if said['end'] == 'gone':
+            record['state'] = 'gone'
+            record['alert'] = ended(record['alert'], 'The Topic does not exist any more.')
+        else:
+            code, how, action = ALARMS[cause]
+            told = {'said': 'the person was told in the Topic', 'refused': 'the person was NOT told: Telegram refuses it there'}.get(
+                said['end'], 'the person was not told yet')
+            record['alert'] = raised(self.entry.get('alerts'), record['alert'], f'topic-not-open-{at.name.removeprefix("daimon-t")}', code,
+                                     f'The new Topic {at.name.removeprefix("daimon-")} {how.format(**(why or {}))}. What came to it is kept, and {told}.',
+                                     action, 'topic_opening')
+        self.sends(at, record)
+
+    def sends(self, at, record):
+        """Keeps the record, then gives its alert: one whose answer was lost is given again as it was."""
+        self.keep(at, record)
+        if record['alert'] and not record['alert']['taken']:
+            record['alert'] = sent(self.entry.get('alerts'), record['alert'])
+            self.keep(at, record)
+
+    @staticmethod
+    def keep(at, record):
+        private(at / 'opening.json', json.dumps(record, indent=1) + '\n')
+
+    def post(self, key, text):
+        """(how it ended, seconds until it may be tried again). It ends 'said' or 'gone' (no such Topic any more). With neither it was not
+        said: seconds when it is only not now, None when Telegram refused it. One whose answer was lost counts as said: never sent twice."""
+        arg = lambda name, other=None: (m := re.search(rf'--{name} (\S+)', self.relay)) and m[1] or other  # noqa: E731
+        token = pathlib.Path(arg('token-file').replace('%h', str(HOME))).read_text().strip()
+        bot, (chat, thread) = self.entry.get('telegram_bot', 'telegram'), map(int, key.split(':'))
+        # The writes of the bot are counted together, and a limit of Telegram holds every entry.
+        if until := self.flagged('bot-write', bot):
+            return None, max(1, until / 1000 - time.time())
+        ask = urllib.request.Request(f'{arg("api", "https://api.telegram.org")}/bot{token}/sendMessage', method='POST',
+                                     data=json.dumps({'chat_id': chat, 'message_thread_id': thread, 'text': text}).encode(),
+                                     headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(ask, timeout=20):
+                return 'said', None
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            if e.code == 429:
+                try:
+                    seconds = max(1, int(json.loads(body)['parameters']['retry_after']))
+                except (ValueError, KeyError, TypeError):
+                    seconds = 60
+                self.flagged('bot-limited', bot, seconds)
+                return None, seconds
+            return ('gone' if e.code == 400 and b'thread not found' in body else None), None
+        except urllib.error.URLError as e:
+            return (None, 60) if isinstance(e.reason, (ConnectionRefusedError, socket.gaierror)) else ('said', None)
+        except OSError:
+            return 'said', None
+
+    # ---- one Topic -----------------------------------------------------
+
+    def deploy(self, *args, lock=None):
+        more = {'env': {**os.environ, 'DAIMON_CORE_RELEASES': str(RELEASES)}}
+        if lock is not None:
+            more = {'env': {**more['env'], 'DAIMON_TOPIC_LOCK_FD': str(lock)}, 'pass_fds': (lock,)}
+        return run('/bin/bash', HERE / 'deploy-topic.sh', *args, timeout=1200, **more)
+
+    def care(self, name, waits=None):
+        """One look at a Topic: goes on with its opening from wherever it is. True when it did an attempt: then this tick ends."""
+        at = STATE / f'daimon-{name}'
+        at.mkdir(mode=0o700, exist_ok=True)
+        with open(at / 'switch.lock', 'a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False  # another act on it goes on: an upgrade, a way back, or what is left of a tick that was cut
+            # Read only now: whoever had the lock may have changed all of it.
+            if (at / 'opening.json').exists():
+                record = json.loads((at / 'opening.json').read_text())
+                record = {**new_record(record['conversation'], record['name']), **record}
+            elif waits and not (at / 'entry.json').exists():
+                record = new_record(waits['conversation'], waits['name'])
+            else:
+                return False  # set up by hand: it is whoever set it up's, also when it is down
+            if record['state'] == 'gone':
+                record['alert'] = ended(record['alert'], 'The Topic does not exist any more.')
+                self.sends(at, record)
+                return False
+            if self.up(name) and record['state'] != 'opening':
+                return self.look(at, record, waits)
+            if record['state'] == 'failed':
+                self.tell(at, record, 'failed')
+                return False
+            if not (waits or record['tries'] or record['asked'] or record['state'] == 'open' or left(at)):
+                return False
+            if record['state'] in ('open', 'served'):  # it was up, and nobody stopped it here
+                record['fell'] = [*(t for t in record['fell'] if time.time() - t < DAY), int(time.time())]
+                if len(record['fell']) > FALLS:
+                    record.update(state='failed', why=f'it opened and stopped {len(record["fell"])} times in a day')
+                    self.tell(at, record, 'failed')
+                    return False
+            return self.open(name, at, record, lock.fileno())
+
+    def look(self, at, record, waits):
+        """One that runs: whether the harness has what came. Until then it is not served."""
+        if not waits and (record['state'] == 'served' or not owed(at / 'core/core.sqlite')['not_taken']):
+            if record['state'] != 'served' or record['alert'] or record['seen']:
+                record.update(state='served', tries=0, said={}, why=None, seen=0)
+                record['alert'] = ended(record['alert'], 'The new Topic has its entry, and its harness took what came to it.')
+                self.sends(at, record)
+            return False
+        if not record['seen']:
+            record['seen'] = int(time.time())
+            self.keep(at, record)
+        if time.time() - max(record['seen'], *record['opened'][-1:]) > TAKES:
+            record['state'] = 'open'
+            self.tell(at, record, 'stuck')
+        return False
+
+    def open(self, name, at, record, lock):
+        """One attempt, written before its first step: one that is cut is counted, and gone on with."""
+        runs = f'daimon-{name}' in self.units()
+        if not runs and record['tries'] >= TRIES:  # the last one was cut
+            record.update(state='failed', why=f'{record["why"] or "cut"} (an attempt was cut)')
+            self.tell(at, record, 'failed')
+            return False
+        if not runs and (why := self.unknown(at, record)) == {}:
+            return False
+        if not runs and (why := why or self.full()):
+            record.update(state='opening', why=why['en'])
+            self.tell(at, record, 'full', why)
+            return False
+        record.update(state='opening', tries=record['tries'] + 1, since=int(time.time()), release=self.release, asked=False)
+        self.keep(at, record)
+        try:
+            done = None
+            # What it ran is what it opens on when that does not let the release of now take its state.
+            for release in dict.fromkeys((self.release, was(at) or self.release)):
+                if not runs:
+                    self.stage(name, at, record, release)
+                    self.accept(at, record['conversation'], release)
+                    record['release'] = release
+                done = self.deploy(release, '--open', name, lock=lock)
+                if done.returncode != BLOCKED:
+                    break
+            if done.returncode:
+                raise Refused(f'deploy-topic.sh: {(done.stdout + done.stderr).strip()[-600:]}')
+        except (Refused, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+            record['why'] = f'{type(e).__name__}: {e}'[-900:]
+            print(f'{name}: not open ({record["tries"]} of {TRIES}): {record["why"]}')
+            if record['tries'] >= TRIES:
+                record['state'] = 'failed'
+                self.tell(at, record, 'failed')
+            else:
+                self.keep(at, record)
+            return True
+        record.update(state='open', opened=[*record['opened'], int(time.time())][-20:], tries=0, why=None)
+        self.keep(at, record)
+        print(f'{name}: open with {record["release"]}')
+        return True
+
+    def unused(self):
+        """Stops the ones nobody used for `idle_days`. The next thing that comes to one opens it again."""
+        waited, running = {w['conversation'] for w in self.waiting()}, self.running()
+        for name, at, record in self.mine():
+            if record['state'] != 'served' or f'daimon-{name}' not in running or record['conversation'] in waited:
+                continue
+            try:
+                [[last]] = self.read(at / 'core/core.sqlite', "SELECT max(max(coalesce(json_extract(body, '$.started_at'), 0), coalesce(json_extract(body, '$.state.at'), 0)))"
+                                                              " FROM docs WHERE kind = 'turn'")
+                [[goal]] = self.read(at / 'core/core.sqlite', "SELECT count(*) FROM docs WHERE kind = 'goal' AND json_extract(body, '$.status') = 'active'")
+            except sqlite3.Error as e:
+                self.troubles.append(f'when {name} was last used cannot be read ({e}); it goes on')
+                continue
+            used = max((last or 0) / 1000, *record['opened'], 0)
+            if not goal and time.time() - used >= self.conf['idle_days'] * DAY:
+                done = self.stop(name, at)
+                print(f'{name}: not used for {self.conf["idle_days"]} days: ' + ('stopped' if done.returncode == 0 else f'not stopped now. {done.stdout.strip()[-200:]}'))
+
+    def stop(self, name, at):
+        with open(at / 'switch.lock', 'a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return subprocess.CompletedProcess([], 4, f'{name}: another act on it goes on\n', '')
+            done = self.deploy(was(at) or self.release, '--close', name, lock=lock.fileno())
+            if done.returncode == 0:
+                record = json.loads((at / 'opening.json').read_text())
+                self.keep(at, {**record, 'state': 'closed'})
+            return done
+
+
+def new_record(key, title):
+    return {'conversation': key, 'name': title, 'state': 'opening', 'release': None, 'since': 0, 'tries': 0, 'asked': False, 'seen': 0, 'why': None,
+            'opened': [], 'fell': [], 'said': {}, 'alert': None}
+
+
+def left(at):
+    """What its entry, which does not run, had begun and not finished: nobody else goes on with it."""
+    owes = owed(at / 'core/core.sqlite')
+    return owes['not_taken'] + owes['turns']
+
+
+def was(at):
+    """The release that its files name: what ran it last."""
+    with contextlib.suppress(OSError, ValueError, KeyError):
+        found = re.fullmatch(re.escape(str(RELEASES)) + r'/([^/]+)/bin/[^/]+', json.loads((at / 'entry.json').read_text())['adapter']['program'])
+        return found and found[1]
+
+
+# ---- alerts --------------------------------------------------------------
+
+# The one alert of a thing is {'value': its projection, 'taken': whether the service has it}, or None. It is written before it is given.
+
+def raised(a, alert, name, code, summary, action, phase):
+    """Its alert, open and up to date. One that ended and was not given yet is given first."""
+    value, summary = alert and alert['value'], re.sub(r'[\x00-\x1f\x7f]+', ' ', summary)[:280]
+    if not a or value and (value['processing_state'] == 'resolved' or (value['problem_code'], value['summary']) == (code, summary)):
+        return alert
+    now = int(time.time())
+    if value:
+        return {'taken': False, 'value': {**value, 'revision': value['revision'] + 1, 'problem_code': code, 'summary': summary, 'action': action, 'updated_at': now}}
+    incident = f'{name}-{now}'
+    return {'taken': False, 'value': {
+        'schema': 'daimon-alerts/v1', 'producer_id': a['producer_id'], 'incident_id': incident, 'operation_id': incident, 'revision': 1,
+        'receiving_scope': a['receiving_scope'], 'phase': phase, 'resource_ref': a['resource_ref'], 'severity': 'error', 'problem_code': code,
+        'summary': summary, 'action': action, 'source_at': now, 'updated_at': now, 'processing_state': 'open', 'work_preserved': True}}
+
+
+def ended(alert, summary):
+    if not alert or alert['value']['processing_state'] == 'resolved':
+        return alert
+    value = alert['value']
+    return {'taken': False, 'value': {**value, 'revision': value['revision'] + 1, 'processing_state': 'resolved', 'updated_at': int(time.time()),
+                                      'summary': summary, 'action': 'No action is needed.'}}
+
+
+def sent(a, alert):
+    if not a or not publish(a, alert['value']):
+        return alert
+    return None if alert['value']['processing_state'] == 'resolved' else {**alert, 'taken': True}
+
+
+def publish(a, payload):
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        done = run(*a['command'], input=json.dumps(payload), timeout=30)
+        receipt = json.loads(done.stdout) if done.returncode == 0 else {}
+        return all(receipt.get(k) == payload[k] for k in ('incident_id', 'producer_id', 'revision'))
+    return False
+
+
+def broken(conf, troubles):
+    """The alert of this itself: open while a tick could not do all of its work, with the first of what it was."""
+    path = STATE / 'daimon-open-topic/trouble.json'
+    held = None
+    with contextlib.suppress(OSError, ValueError):
+        held = json.loads(path.read_text())
+    if not troubles and not held:
+        return
+    a = conf.get('alerts')
+    for entry in () if a else sorted(STATE.glob('daimon-*/entry.json'), key=lambda p: p.parent.name != f'daimon-{conf.get("model")}'):
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            if a := json.loads(entry.read_text()).get('alerts'):
+                break
+    if troubles:
+        held = raised(a, held, 'topic-opener', 'service_unavailable', f'What opens the new Topics could not do all of its work ({len(troubles)}). First: {troubles[0]}',
+                      'Run open_topic.py status. What came to a Topic is kept.', 'topic_opener')
+    else:
+        held = ended(held, 'What opens the new Topics works again.')
+    if held and not held['taken']:
+        private(path, json.dumps(held) + '\n')
+        held = sent(a, held)
+    if held:
+        private(path, json.dumps(held) + '\n')
+    else:
+        path.unlink(missing_ok=True)
+
+
+def tick(host):
+    host.flagged('opener-worked')  # the Gateway and the entries leave a new Topic to it only while it works
+    waiting = {f't{w["conversation"].split(":")[1]}': w for w in host.waiting()
+               if w['born_here'] and w['conversation'].split(':')[0] == host.chat and re.fullmatch(r'-?\d+:[1-9]\d*', w['conversation'])}
+    ours = {at.name.removeprefix('daimon-'): key for key, at in host.entries().items()}
+    units = host.units()
+
+    def unsettled(name, at, record):
+        if record['state'] in ('served', 'closed') and not record['alert']:
+            return not {f'daimon-{name}', f'daimon-{name}-relay'} <= units and left(at)
+        return record['state'] != 'gone' or record['alert']
+
+    names = [*waiting]
+    for name, at, record in host.mine():  # what waits first, the oldest first; then every opening that is not settled
+        try:
+            names += [name] if unsettled(name, at, record) else []
+        except sqlite3.Error as e:
+            host.troubles.append(f'the store of {name} cannot be read: {e}')
+    for name in dict.fromkeys(names):
+        w = waiting.get(name)
+        if w and w['conversation'] in ours.values() and ours.get(name) != w['conversation']:
+            continue  # set up by hand, under another name
+        try:
+            if host.care(name, w):
+                break
+        except Exception as e:  # noqa: BLE001 - one Topic that breaks never holds the others
+            traceback.print_exc()
+            host.troubles.append(f'{name}: {type(e).__name__}: {e}'[:300])
+    looked = STATE / 'daimon-open-topic/looked'
+    if not looked.exists() or time.time() - looked.stat().st_mtime > 3600:
+        looked.touch()
+        host.unused()
+        host.common()
+
+
+def ticks(conf):
+    """A tick, and the alert of what it could not do."""
+    host, troubles = None, []
+    try:
+        host = Host(conf)
+        tick(host)
+    except Exception as e:  # noqa: BLE001 - said in the alert, and the exit says it to systemd
+        traceback.print_exc()
+        troubles = [f'{type(e).__name__}: {e}'[:300]]
+    troubles += host.troubles if host else []
+    broken(conf, list(dict.fromkeys(troubles)))
+    return 1 if troubles else 0
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--config', type=pathlib.Path, default=HOME / '.config/daimon-core/open-topic.json')
+    p.add_argument('action', choices=('tick', 'status', 'check', 'retry', 'close'))
+    p.add_argument('name', nargs='?', help='t and the thread of the Topic')
+    a = p.parse_args()
+    if (a.action in ('retry', 'close')) != bool(a.name) or a.name and not re.fullmatch(r't[1-9]\d*', a.name):
+        p.error('retry and close take the name of one Topic: t and its thread')
+    if not a.config.exists():
+        print(f'off: {a.config} does not exist')
+        return 0
+    os.umask(0o077)
+    at, work = STATE / f'daimon-{a.name}', STATE / 'daimon-open-topic'
+    if a.action == 'status':
+        host = Host(json.loads(a.config.read_text()))
+        for name, _, r in host.mine():
+            print(json.dumps({'topic': name, 'running': host.up(name), 'opened': r['opened'][-1:], 'told': {c: s['end'] for c, s in r['said'].items()},
+                              **{k: r[k] for k in ('state', 'release', 'tries', 'why')}}))
+        waiting = [w for w in host.waiting() if not host.up(f't{w["conversation"].split(":")[1]}')]
+        print(json.dumps({'running': len(host.running()), 'waiting': waiting, 'troubles': host.troubles}))
+        return 0
+    work.mkdir(mode=0o700, exist_ok=True)
+    with open(work / 'lock', 'w') as held:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | (fcntl.LOCK_NB if a.action == 'tick' else 0))
+        except BlockingIOError:
+            return 0  # the tick before this one still opens a Topic
+        if a.action == 'tick':
+            try:
+                conf = json.loads(a.config.read_text())
+            except ValueError as e:
+                broken({}, [f'{a.config.name} cannot be read: {e}'])
+                raise
+            return ticks(conf)
+        if a.action == 'check':
+            Host(json.loads(a.config.read_text())).common(now=True)
+            print(json.loads((work / 'common.verdict').read_text())['said'])
+            return 0
+        if not (at / 'opening.json').exists():
+            sys.exit(f'{a.name} was not opened here')
+        host = Host(json.loads(a.config.read_text()))
+        if a.action == 'close':
+            done = host.stop(a.name, at)
+            print((done.stdout + done.stderr).strip())
+            return done.returncode
+        record = json.loads((at / 'opening.json').read_text())
+        # The next tick opens it: the alert stays until what came was taken.
+        host.keep(at, {**record, 'state': 'opening', 'tries': 0, 'asked': True, 'fell': [], 'said': {}})
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

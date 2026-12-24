@@ -2051,8 +2051,14 @@ impl Store {
         let target_id: i64 = tx.query_row(
             "SELECT s.id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
              WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1
-             AND (?4 OR s.codex_thread_id IS NOT NULL)",
-            params![target.chat_id, target.thread_id, human, route.is_some()],
+             AND (?4 OR s.codex_thread_id IS NOT NULL
+                  OR EXISTS(SELECT 1 FROM bot_state b WHERE b.key='engine_flag_born:'||s.chat_id||':'||s.thread_id))",
+            params![
+                target.chat_id,
+                target.thread_id,
+                human,
+                route.is_some()
+            ],
             |r| r.get(0),
         )?;
         let raw: String = tx.query_row(

@@ -7,7 +7,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{Sim, caps};
-use daimon_core::contract::{AdapterEvent, Capabilities, Request, SteerAck};
+use daimon_core::contract::{AdapterEvent, Capabilities, ContinuationDecision, Request, SteerAck};
 use daimon_core::engine::status_line::StatusEnd;
 use daimon_core::ids::{HumanId, SessionId, Timestamp, TurnId};
 use daimon_core::model::Spend;
@@ -459,13 +459,19 @@ impl Chat {
             if w.shows {
                 s.core.status_writing(now, w).unwrap();
             }
-            let id = w.message.parse().unwrap();
-            let end = match self.shown.get_mut(&id) {
-                Some(shown) => {
-                    shown.clone_from(&w.text);
+            assert!(w.text.encode_utf16().count() <= 4_096);
+            let id = w.message.as_ref().map(|m| m.parse().unwrap());
+            let end = match id {
+                None => StatusEnd::Sent(self.post(&w.text)),
+                Some(id) if !self.shown.contains_key(&id) => StatusEnd::Never,
+                Some(id) if w.text.is_empty() => {
+                    self.shown.remove(&id);
                     StatusEnd::Done
                 }
-                None => StatusEnd::Never,
+                Some(id) => {
+                    self.shown.insert(id, w.text.clone());
+                    StatusEnd::Done
+                }
             };
             s.core.status_written(now, w, end).unwrap();
         }
@@ -553,4 +559,239 @@ fn a_message_that_is_full_leaves_no_line_behind_and_a_deleted_one_gets_none() {
     s.advance(60_000);
     assert_eq!(chat.lines(&mut s), 0);
     assert_eq!(chat.all(&mut s).len(), 1);
+}
+
+fn writes(s: &mut Sim, sid: &SessionId, turn: &TurnId, text: &str) {
+    s.event(
+        sid,
+        AdapterEvent::Progress {
+            turn: turn.clone(),
+            text: text.into(),
+        },
+    );
+}
+
+/// A running turn that has completed no text.
+fn silent() -> (Sim, Chat, SessionId, TurnId) {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    (s, Chat::default(), sid, turn)
+}
+
+#[test]
+fn what_is_being_written_is_seen_below_the_texts_and_leaves_with_the_next() {
+    let (mut s, mut chat, sid, turn) = silent();
+    told(&mut s, &mut chat, &sid, &turn, &["One."]);
+    // Some harnesses say again what they completed.
+    writes(&mut s, &sid, &turn, "One.");
+    s.advance(10_000);
+    assert_eq!(chat.lines(&mut s), 1);
+    assert_eq!(chat.all(&mut s), ["One.\n\nWorking · 12 s"]);
+    writes(&mut s, &sid, &turn, "One.\n\nTwo is");
+    s.advance(29_000);
+    assert_eq!(chat.lines(&mut s), 0, "no sooner than the line");
+    s.advance(1_000);
+    assert_eq!(chat.lines(&mut s), 1);
+    assert_eq!(chat.all(&mut s), ["One.\n\nTwo is\n\nWorking · 42 s"]);
+    let owed = s.obs().deliveries.len();
+    assert_eq!(owed, 1, "what is being written is no delivery");
+    message(&mut s, &sid, &turn, 1, "Two is done.");
+    s.advance(2_000);
+    assert_eq!(chat.all(&mut s), ["One.\n\nTwo is done."]);
+    // Past the message's limit its end is what is seen.
+    writes(
+        &mut s,
+        &sid,
+        &turn,
+        &format!("{}the end", "word ".repeat(2_000)),
+    );
+    s.advance(40_000);
+    assert_eq!(chat.lines(&mut s), 1);
+    let shown = chat.all(&mut s).remove(0);
+    assert!(
+        shown.starts_with("One.\n\nTwo is done.\n\n… word "),
+        "{shown}"
+    );
+    assert!(shown.ends_with("the end\n\nWorking · 1 min"), "{shown}");
+    assert!(shown.encode_utf16().count() > 4_000);
+    // Stopped, it says no more, and only the texts stay.
+    let now = s.t();
+    (s.core.stop(now, &common::c("c1"), &common::human())).unwrap();
+    s.advance(40_000);
+    chat.lines(&mut s);
+    assert!(!chat.all(&mut s).iter().any(|t| t.contains("word")));
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::Interrupted {
+            cause: daimon_core::model::InterruptCause::Requested,
+            parts: Vec::new(),
+        },
+    );
+    chat.pass(&mut s);
+    chat.lines(&mut s);
+    assert_eq!(chat.all(&mut s)[0], "One.\n\nTwo is done.");
+}
+
+#[test]
+fn a_turn_with_no_text_yet_gets_its_message_when_it_writes() {
+    let (mut s, mut chat, sid, turn) = silent();
+    writes(&mut s, &sid, &turn, "On");
+    s.advance(9_000);
+    assert_eq!(chat.lines(&mut s), 0, "not quiet for long");
+    s.advance(1_000);
+    assert_eq!(chat.lines(&mut s), 1);
+    assert_eq!(chat.all(&mut s), ["On\n\nWorking · 10 s"]);
+    // The text takes its place, in the same message.
+    message(&mut s, &sid, &turn, 0, "One.");
+    s.advance(2_000);
+    assert_eq!(chat.all(&mut s), ["One."]);
+    assert_eq!(chat.next, 1);
+    s.outcome(&sid, &turn, completed(&["One.", "Built."]));
+    chat.lines(&mut s);
+    assert_eq!(chat.all(&mut s), ["One.", "Built."]);
+}
+
+#[test]
+fn an_answer_seen_while_it_was_written_is_there_before_that_goes() {
+    for last in [Some("The answer."), None] {
+        let (mut s, mut chat, sid, turn) = silent();
+        writes(&mut s, &sid, &turn, "The ans");
+        s.advance(10_000);
+        assert_eq!(chat.lines(&mut s), 1);
+        let answer: Vec<&str> = last.into_iter().collect();
+        s.outcome(&sid, &turn, completed(&answer));
+        if last.is_some() {
+            assert_eq!(chat.lines(&mut s), 0, "the answer first");
+        }
+        chat.pass(&mut s);
+        assert_eq!(chat.lines(&mut s), 1);
+        let shown = chat.all(&mut s);
+        assert!(!shown.iter().any(|t| t.contains("Working")), "{shown:?}");
+        assert_eq!(
+            shown.iter().filter(|t| *t == "The answer.").count(),
+            answer.len()
+        );
+        assert_eq!(chat.lines(&mut s), 0);
+    }
+}
+
+#[test]
+fn a_first_message_that_may_be_there_is_never_sent_again() {
+    let (mut s, mut chat, sid, turn) = silent();
+    writes(&mut s, &sid, &turn, "On");
+    s.advance(10_000);
+    let now = s.t();
+    let due = s.core.status_writes(Surface::Telegram, now);
+    // Proven not sent: again, no sooner than the line.
+    s.core.status_writing(now, &due[0]).unwrap();
+    s.core
+        .status_written(now, &due[0], StatusEnd::Unsent)
+        .unwrap();
+    assert_eq!(chat.lines(&mut s), 0);
+    s.advance(30_000);
+    let now = s.t();
+    let due = s.core.status_writes(Surface::Telegram, now);
+    assert_eq!(due.len(), 1);
+    // Its answer never came.
+    s.core.status_writing(now, &due[0]).unwrap();
+    s.advance(60_000);
+    writes(&mut s, &sid, &turn, "One");
+    assert_eq!(chat.lines(&mut s), 0);
+    message(&mut s, &sid, &turn, 0, "One.");
+    s.advance(2_000);
+    assert_eq!(chat.all(&mut s), ["One."]);
+}
+
+/// A Stop holds what the session writes late, for as long as it lasts: what
+/// was shown of the turn does not wait for it.
+#[test]
+fn a_late_text_that_a_stop_holds_keeps_nothing_half_written() {
+    let (mut s, mut chat, sid, turn) = silent();
+    writes(&mut s, &sid, &turn, "Half a");
+    s.advance(10_000);
+    assert_eq!(chat.lines(&mut s), 1);
+    let now = s.t();
+    (s.core.stop(now, &common::c("c1"), &common::human())).unwrap();
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::Interrupted {
+            cause: daimon_core::model::InterruptCause::Requested,
+            parts: Vec::new(),
+        },
+    );
+    s.event(
+        &sid,
+        AdapterEvent::LateText {
+            id: "late".into(),
+            turn: Some(turn.clone()),
+            text: "Late.".into(),
+        },
+    );
+    let owed = |s: &Sim| {
+        let all = s.obs().deliveries;
+        all.iter()
+            .any(|d| d.text.contains("Late.") && d.state == DeliveryState::Pending)
+    };
+    assert!(owed(&s), "the late text is held");
+    chat.lines(&mut s);
+    let shown = chat.all(&mut s);
+    assert!(!shown.iter().any(|t| t.contains("Half a")), "{shown:?}");
+    assert!(owed(&s), "and still is");
+}
+
+/// A turn that serves nobody (a goal's) writes, and a person writes to it: its
+/// draft begins no message for them before its model read theirs.
+#[test]
+fn a_draft_begins_no_message_for_who_was_not_read_yet() {
+    let mut s = sim();
+    let mut chat = Chat::default();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    chat.pass(&mut s);
+    let now = s.t();
+    (s.core)
+        .set_goal(now, &common::c("c1"), "write".into(), common::human())
+        .unwrap();
+    s.drain();
+    let goal_revision = s.obs().goals[0].revision;
+    s.event(
+        &sid,
+        AdapterEvent::ContinuationRequest {
+            request: daimon_core::ids::RequestId::new("r"),
+            goal_revision,
+        },
+    );
+    let Some(Request::Continuation {
+        decision: ContinuationDecision::Continue { turn, .. },
+        ..
+    }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+    else {
+        panic!("no continuation");
+    };
+    writes(&mut s, &sid, &turn, "Chapter one");
+    s.say("c1", "in red");
+    let Some(Request::Steer { input, .. }) =
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+    else {
+        panic!("no steer");
+    };
+    let attempt = input.attempt;
+    s.event(
+        &sid,
+        AdapterEvent::Steered {
+            attempt: attempt.clone(),
+            ack: SteerAck::Incorporated,
+            unread: true,
+        },
+    );
+    s.advance(12_000);
+    assert_eq!(chat.lines(&mut s), 0);
+    s.event(&sid, AdapterEvent::SteerRead { attempt });
+    s.advance(12_000);
+    assert_eq!(chat.lines(&mut s), 1);
 }

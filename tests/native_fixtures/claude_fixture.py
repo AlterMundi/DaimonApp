@@ -206,7 +206,11 @@ class Harness:
         self.accepted(text)
         if self.started(d):
             return self.interrupted()
-        if d.get('compact'):
+        if d.get('compact') in ('ask', 'step', 'cut', 'back'):
+            self.restore(None, d['compact'])
+        elif d.get('compact') == 'sub':
+            self.restore(str(uuid.uuid4()))
+        if d.get('compact') and d['compact'] not in ('sub', 'cut'):
             self.compacted()
         self.told_usage(d)
         marks = set()
@@ -682,6 +686,38 @@ class Sdk(Harness):
         self.emit({'type': 'system', 'subtype': 'compact_boundary', 'session_id': self.session,
                    'compact_metadata': {'trigger': 'auto', 'pre_tokens': 368000}})
 
+    def restore(self, agent, how='ask'):
+        """The SessionStart hooks of a compaction, as Claude Code runs them:
+        it waits for all of them before the model goes on."""
+        ids = [k for k, v in self.hooks.items() if v == 'SessionStart']
+        ids = {'cut': ids[:1], 'back': ids[::-1]}.get(how, ids)
+        given = {}
+
+        def ask(k):
+            self.emit({'type': 'control_request', 'request_id': f'restore-{k}-{self.n}', 'request': {
+                'subtype': 'hook_callback', 'callback_id': k, 'input': {
+                    'hook_event_name': 'SessionStart', 'source': 'compact', 'session_id': self.session,
+                    'transcript_path': str(self.transcript), 'cwd': self.cwd, **({'agent_id': agent} if agent else {})}}})
+
+        def answered(wanted):
+            while not wanted <= given.keys():
+                ev = self.events.get()
+                if ev == 'EOF':
+                    sys.exit(0)
+                rid = (ev.get('response') or {}).get('request_id') if ev.get('type') == 'control_response' else None
+                if str(rid).startswith('restore-'):
+                    given[rid.split('-')[1]] = ev['response'].get('response') or {}
+                else:
+                    self.deferred.append(ev)
+
+        self.n += 1
+        for k in ids:
+            ask(k)
+            if how == 'step':
+                answered({k})
+        answered(set(ids))
+        self.native.restored([(given[k].get('hookSpecificOutput') or {}).get('additionalContext') for k in ids])
+
     def told_usage(self, d):
         # As Claude Code 2.1 sends it far from a limit: how much is used is in
         # `unifiedWindows` alone (adapters/claude-contract/tests/samples).
@@ -942,6 +978,9 @@ class Sdk(Harness):
                         for m in matchers:
                             for cb in m.get('hookCallbackIds', []):
                                 self.hooks[cb] = event
+                    # Where it runs and which hooks it was given, for the tests.
+                    self.native.record.update(cwd=os.getcwd(), hooks=sorted(set(self.hooks.values())))
+                    self.native.save()
                     if self.seat and (slow := pathlib.Path(self.seat) / 'slow-start').exists():
                         time.sleep(float(slow.read_text()))
                     version = self.state / 'claude-version'  # a test's own, or the qualified one

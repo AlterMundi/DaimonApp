@@ -157,6 +157,12 @@ class LocalHarness(Harness):
                 continue
             self.deferred.append(ev)
 
+    def compacted(self):
+        # As localharness 0.1.24 tells it: a step of its own.
+        step = self.new_step()
+        for state in ('STATE_ACTIVE', 'STATE_ACTIVE', 'STATE_DONE'):
+            self.step_update(step, state, 'SOURCE_SYSTEM', 'TARGET_USER', 'Context compaction', compaction={})
+
     def usage(self):
         u = {'promptTokenCount': '100', 'candidatesTokenCount': '5', 'totalTokenCount': '105'}
         self.emit(usageUpdate={'agents': [{'trajectoryId': self.cid, 'usage': u}], 'total': u})
@@ -269,6 +275,7 @@ class LocalHarness(Harness):
                 return
             text = self.is_steer(ev)
             if text is not None:
+                self.native.record.setdefault('parts', []).append([sorted(p) for p in ev['parts']])
                 self.turn(text)
             # A halt or a late hook answer while idle changes nothing.
 

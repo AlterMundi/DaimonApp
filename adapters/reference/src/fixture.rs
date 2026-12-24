@@ -6,7 +6,7 @@
 //! | Directive | Behaviour |
 //! |---|---|
 //! | `reply=TEXT` | answer with TEXT; `{FILE}` in it is a `script=` directive, which whoever receives the answer follows |
-//! | `slow=MS` | answer after MS milliseconds; in a goal's objective, each continuation |
+//! | `slow=MS` | answer (or begin the `texts`) after MS milliseconds; in a goal's objective, each continuation |
 //! | `hold` | keep the turn running until interrupted; in a goal's objective, each continuation |
 //! | `parts=N` | answer in N parts |
 //! | `private=HUMAN` | add a part visible only to HUMAN |
@@ -28,6 +28,8 @@
 //! | `wait_files=PATH\|PATH` | wait for all those files (`goal_wait`) |
 //! | `script=FILE` | the directives (and text) in FILE, read when the input comes |
 //! | `consulted_script=FILE` | the consulted side follows the script FILE |
+//! | `topic_goal=TO/CHANGE` / `topic_goal=TO/set:OBJECTIVE` | change another conversation's goal (`pause`, `resume`, `clear`) |
+//! | `held=TO\|SECONDS\|CONDITION...` | consult TO once all conditions hold, or never after SECONDS: `file:PATH`, `after:COMMISSION`, `any:COMMISSION`, `time:SECONDS` |
 //! | `create_topic=NAME` | ask the core to create a topic named NAME (#1778) |
 //! | `hook_delay=MS` | the stop hook asks to continue only after MS |
 //! | `external=TEXT` | after the turn, someone types TEXT into the console |
@@ -43,6 +45,7 @@
 //! | `consulted_private=HUMAN` | the consulted side adds a part only HUMAN may see |
 //! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
 //! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
+//! | `typed` | with `texts`: while the next one is awaited, send its first half as a draft |
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
 //! | `background=MS` | report a background task of the harness as the turn ends, which ends (and is recorded as ended) MS later |
 //! | `texts=A+B` | complete each of these messages while it runs, `every` MS (100) apart, and end `linger` MS (40) after the last, which is the answer, saying that `tools` run; `A~900` is A and filling up to 900 characters |
@@ -67,8 +70,8 @@ use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, ContinuationDecision, ControllerOp,
-    ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn, Request,
-    SteerAck, TaskEnded, TurnInput, WaitCondition,
+    ControllerReply, Descriptor, GoalView, HoldCondition, IdentityCheck, ProbeResult,
+    RecoveredTurn, Request, SteerAck, TaskEnded, TopicGoalChange, TurnInput, WaitCondition,
 };
 use daimon_core::ids::{AttemptId, ConversationId, HumanId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
@@ -100,6 +103,8 @@ struct Directives {
     goal: Option<String>,
     goal_clear: bool,
     create_topic: Option<String>,
+    topic_goal: Option<String>,
+    held: Option<String>,
     workers: Vec<String>,
     report: Option<String>,
     person: Option<String>,
@@ -121,6 +126,7 @@ struct Directives {
     steer_ack_late: bool,
     draft: Option<String>,
     texts: Vec<String>,
+    typed: bool,
     every_ms: Option<u64>,
     linger_ms: Option<u64>,
     tools: Option<u32>,
@@ -168,6 +174,8 @@ fn parse(text: &str) -> Directives {
                 "wait_files" => d.wait_files = Some(value),
                 "consulted_script" => d.consulted_script = Some(value),
                 "create_topic" => d.create_topic = Some(value),
+                "topic_goal" => d.topic_goal = Some(value),
+                "held" => d.held = Some(value),
                 "hook_delay" => d.hook_delay_ms = value.parse().ok(),
                 "external" => d.external = Some(value),
                 "env_probe" => d.env_probe = true,
@@ -182,8 +190,9 @@ fn parse(text: &str) -> Directives {
                 "consulted_private" => d.consulted_private = Some(value),
                 "private_only" => d.private_only = Some(value),
                 "steer_ack_late" => d.steer_ack_late = true,
-                "draft" => d.draft = Some(value),
+                "draft" => d.draft = Some(filled(&value)),
                 "texts" => d.texts = value.split('+').map(filled).collect(),
+                "typed" => d.typed = true,
                 "every" => d.every_ms = value.parse().ok(),
                 "tools" => d.tools = value.parse().ok(),
                 "linger" => d.linger_ms = value.parse().ok(),
@@ -254,6 +263,44 @@ fn own_work(c: &Current) -> Vec<ControllerOp> {
         ops.push(ControllerOp::ForPerson {
             what: what.into(),
             why: why.into(),
+        });
+    }
+    if let Some((to, change)) = (c.directives.topic_goal.as_ref()).and_then(|g| g.split_once('/')) {
+        ops.push(ControllerOp::TopicGoal {
+            to: ConversationId::new(to),
+            change: match change.split_once(':') {
+                Some((_, objective)) => TopicGoalChange::Set {
+                    objective: objective.into(),
+                },
+                None if change == "pause" => TopicGoalChange::Pause,
+                None if change == "resume" => TopicGoalChange::Resume,
+                None => TopicGoalChange::Clear,
+            },
+        });
+    }
+    if let Some(held) = &c.directives.held {
+        let mut parts = held.split('|');
+        let to = ConversationId::new(parts.next().unwrap_or_default());
+        let ms = |s: &str| s.parse::<u64>().unwrap_or_default() * 1000;
+        let until_ms = parts.next().map_or(0, ms);
+        let when = parts
+            .filter_map(|p| p.split_once(':'))
+            .map(|(kind, of)| match kind {
+                "file" => HoldCondition::File { path: of.into() },
+                "time" => HoldCondition::Time { after_ms: ms(of) },
+                _ => HoldCondition::Commission {
+                    commission: of.into(),
+                    any: kind == "any",
+                },
+            })
+            .collect();
+        ops.push(ControllerOp::HeldConsult {
+            to,
+            question: "The held question".into(),
+            scope: ConsultScope::Conversation,
+            visibility: Visibility::Private,
+            when,
+            until_ms,
         });
     }
     if let Some(report) = &c.directives.report {
@@ -587,7 +634,8 @@ impl Fixture {
                     self.interrupt(&turn);
                 }
             }
-            Request::InterruptAtRest { .. } => {}
+            // Nor does it compact, so it asks for nothing back.
+            Request::InterruptAtRest { .. } | Request::Restore { .. } => {}
             Request::Halt { order, on } => self.halted = on.then_some(order),
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
@@ -1051,10 +1099,16 @@ impl Fixture {
         }
         let hold = c.directives.hold || !c.directives.texts.is_empty();
         let texts = c.directives.texts.len();
-        let delay = c.directives.slow_ms.unwrap_or(40);
+        let slow = c.directives.slow_ms;
+        let delay = slow.unwrap_or(40);
         self.current = Some(c);
-        if texts > 0 {
-            self.text(turn, 0);
+        match slow {
+            _ if texts == 0 => {}
+            None => self.text(turn, 0),
+            Some(ms) => self.timers.push((
+                Instant::now() + Duration::from_millis(ms),
+                Timer::Text(turn.clone(), 0),
+            )),
         }
         if !hold {
             self.timers.push((
@@ -1084,6 +1138,12 @@ impl Fixture {
                 turn: turn.clone(),
                 spend: Spend::default(),
                 tools: c.directives.tools,
+            });
+        }
+        if let Some(next) = (texts.get(number as usize + 1)).filter(|_| c.directives.typed) {
+            Self::emit(&AdapterEvent::Progress {
+                turn: turn.clone(),
+                text: next.chars().take(next.chars().count() / 2).collect(),
             });
         }
         let (after, next) = if number as usize + 1 < texts.len() {

@@ -81,6 +81,14 @@ pub(crate) enum Item {
     /// The paired human's `/rename NAME`, answered at `reply` by the
     /// Telegram writer, which makes it.
     Rename { name: String, reply: ReturnAddress },
+    /// The paired human's `/icon [EMOJI|default]`, answered the same way.
+    Icon { icon: String, reply: ReturnAddress },
+    /// The topic's name or icon, or both, as the paired human changed them in
+    /// Telegram's own interface.
+    Edited {
+        name: Option<String>,
+        icon: Option<String>,
+    },
     /// `/status`: the conversation's state, answered once at `reply`, where it
     /// was asked. It changes nothing, so it needs no sender.
     Status { reply: ReturnAddress },
@@ -501,6 +509,25 @@ fn apply(
                 .map(|_| ())
             })
         }
+        Item::Icon { icon, reply } => {
+            let settings = known.settings.clone();
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |core, now| {
+                    match commands::icon(&settings, &key, &icon, reply.clone())? {
+                        Some(refused) => core.notify(now, reply, refused).map(|_id| ()),
+                        None => Ok(()),
+                    }
+                })
+                .map(|_| ())
+            })
+        }
+        Item::Edited { name, icon } => {
+            let settings = known.settings.clone();
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |_, _| commands::edited(&settings, name, icon))
+                    .map(|_| ())
+            })
+        }
         Item::Status { reply } => {
             let (config, known) = (config.clone(), known.clone());
             call(handle, move |core, now| {
@@ -757,6 +784,12 @@ pub(crate) fn receive_request(
         None,
         format!("instruction:{}", request.instruction),
     );
+    // Its core changes the goal and shows it; the harness is asked nothing.
+    if let Some(change) = request.goal.clone() {
+        return call(handle, move |core, now| {
+            core.take_topic_goal(now, incoming, &change).map(|o| o.0)
+        });
+    }
     let home = home(config, None);
     let post = request.visible.then(|| visible(request));
     let key = format!("request:{}", request.instruction);
@@ -784,6 +817,7 @@ fn author(request: &SessionRequest) -> Author {
         parent: request.parent.clone(),
         depth: request.depth,
         arbiter: request.arbiter,
+        words: request.words,
     }
 }
 
@@ -955,6 +989,13 @@ fn command(
             },
             Err(refused) => *refused,
         },
+        ("/icon", icon) => match paired(config, author, &reply, "change this Topic's icon") {
+            Ok(_) => Item::Icon {
+                icon: icon.to_owned(),
+                reply,
+            },
+            Err(refused) => *refused,
+        },
         (new @ ("/new" | "/clear"), name) => {
             match paired(config, author, &reply, "open a new session here") {
                 Ok(author) => Item::New {
@@ -1085,26 +1126,34 @@ pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
         " The loop brake holds it: /goal resume releases it, or it goes on after your next message."
     } else if r.running {
         " It goes on when the current turn ends."
+    } else if r.goes_on && r.away {
+        " It goes on by itself once the session is open again."
     } else if r.goes_on {
         " It goes on now."
     } else {
         " It goes on after your next message."
     };
-    match r.change {
+    let said: String = match r.change {
         GoalChange::NoGoal => {
             "No goal is set. /goal OBJECTIVE sets one. Nothing was changed.".into()
         }
         GoalChange::Shown => {
             let status = match goal.map(|g| g.status) {
+                _ if r.dormant => {
+                    "active, from before goals went on by themselves here: /goal resume starts it"
+                }
                 Some(daimon_core::model::GoalStatus::Paused) => "paused",
                 _ if r.braked => "active, held by the loop brake",
+                _ if r.away && goal.is_some_and(|g| g.decided_at.is_none()) => {
+                    "active, from before goals went on by themselves here, and no session is open now: /goal resume makes sure that it goes on"
+                }
                 _ => "active",
             };
             let waiting = goal
                 .and_then(|g| g.waiting.as_ref())
                 .map(|w| format!("\n{}", w.describe()))
                 .unwrap_or_default();
-            let next = if status == "active" {
+            let next = if status == "active" && !r.dormant {
                 "/goal pause · /goal clear"
             } else {
                 "/goal resume · /goal clear"
@@ -1125,7 +1174,13 @@ pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
             "Nothing was paused: the goal is active (revision {revision}). Nothing was changed."
         ),
         GoalChange::Cleared => format!("Goal cleared at revision {revision}."),
+    };
+    if !r.for_another {
+        return said;
     }
+    format!(
+        "{said}\n\nThis conversation heard somebody other than its paired human. Until the paired human's words arrive again, in a turn with nobody else's, it changes no other topic's goal; a /goal is not enough."
+    )
 }
 
 /// Applies a `/goal` command and answers it at `reply`, in one write (the
@@ -1257,7 +1312,9 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
             // The human's commands from the app's control path, as Telegram's:
             // from the sender it names, answered where they were asked. No
             // other entry point speaks for the human.
-            Some(op @ ("resume" | "renew" | "goal" | "model" | "effort" | "rename" | "new")) => {
+            Some(
+                op @ ("resume" | "renew" | "goal" | "model" | "effort" | "rename" | "icon" | "new"),
+            ) => {
                 if e.entry != EntryPoint::Web {
                     return Item::Refused(format!(
                         "{op} from {:?}: only the human's app or Telegram asks it",
@@ -1332,9 +1389,12 @@ fn app_author(config: &Config, p: &Value) -> (Author, AuthorEvidence) {
     )
 }
 
-/// An original that says what its door said of its author.
-fn evidenced(mut incoming: Incoming, evidence: AuthorEvidence) -> Incoming {
-    incoming.envelope = Some(daimon_core::model::SurfaceEnvelope::author(evidence));
+/// An original of the app that says what its door said of its author, and what
+/// the client that sent it said of itself (`client`).
+fn evidenced(mut incoming: Incoming, evidence: AuthorEvidence, p: &Value) -> Incoming {
+    let mut envelope = daimon_core::model::SurfaceEnvelope::author(evidence);
+    envelope.client = daimon_core::model::ClientSurface::reported(&p["client"]);
+    incoming.envelope = Some(envelope);
     incoming
 }
 
@@ -1443,6 +1503,7 @@ fn web(config: &Config, p: &Value) -> Item {
             format!("web:{id}"),
         ),
         evidence,
+        p,
     );
     if p["voice"] == true {
         incoming.kind = InputKind::VoiceTranscript;
@@ -1586,6 +1647,7 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
                 let mut incoming = evidenced(
                     incoming(config, author, Surface::Web, &text, address, dedup),
                     evidence,
+                    p,
                 );
                 if !files.is_empty() {
                     incoming.kind = InputKind::File;
@@ -1623,6 +1685,9 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     let Some(update) = u["update_id"].as_i64() else {
         return Item::Refused("a Telegram update without an id".into());
     };
+    if m["forum_topic_edited"].is_object() {
+        return edited(config, m);
+    }
     let text = m["text"]
         .as_str()
         .or_else(|| m["caption"].as_str())
@@ -1667,11 +1732,10 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     if brought.is_none() && text.trim().is_empty() {
         return Item::Refused("a Telegram update with no content".into());
     }
-    let kind = match m["reply_to_message"]["text"].as_str() {
-        Some(quoted) if brought.is_none() => InputKind::QuotedReply {
-            quoted: quoted.into(),
-        },
-        _ => InputKind::Text,
+    let mut quoted = quoted(u);
+    let kind = match quoted.take_if(|_| brought.is_none()) {
+        Some(quoted) => InputKind::QuotedReply { quoted },
+        None => InputKind::Text,
     };
     let mut incoming = original(
         config,
@@ -1689,12 +1753,51 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     } else {
         AuthorEvidence::Presumed
     });
+    envelope.quoted = quoted;
     incoming.envelope = Some(envelope);
     match brought {
         // What anyone sends in this conversation's own chat and thread is
         // read (Nicolás, 2026-12-19); the old engine read only its human's.
         Some(brought) => Item::Media(Box::new(incoming), brought),
         None => Item::Original(Box::new(incoming)),
+    }
+}
+
+/// What the message replies to: as the Gateway kept it where its own fields do
+/// not say it (`quoted`: part of a text, a file), else the text, the caption
+/// or the sticker of the message replied to.
+fn quoted(u: &Value) -> Option<String> {
+    let reply = &message_of(u)["reply_to_message"];
+    let said = |v: &Value| {
+        v.as_str()
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_owned)
+    };
+    said(&u["quoted"])
+        .or_else(|| said(&reply["text"]))
+        .or_else(|| said(&reply["caption"]))
+        .or_else(|| {
+            let emoji = reply["sticker"].as_object()?.get("emoji").and_then(said);
+            Some(emoji.map_or_else(|| "[sticker]".into(), |e| format!("[sticker {e}]")))
+        })
+}
+
+/// The topic's name or icon changed. What the bot changed itself (a `/rename`,
+/// an `/icon`) comes back this way too and is nobody's doing here; anybody
+/// else's change but the paired human's is not taken either.
+fn edited(config: &Config, m: &Value) -> Item {
+    let from = &m["from"];
+    let by = from["id"].as_i64().map(|id| Author::Human {
+        id: HumanId::new(id.to_string()),
+    });
+    if from["is_bot"] == true || by.is_none_or(|by| by != human(config)) {
+        return Item::Refused("the topic was not changed by the paired human".into());
+    }
+    let edit = &m["forum_topic_edited"];
+    let name = edit["name"].as_str().filter(|n| !n.trim().is_empty());
+    Item::Edited {
+        name: name.map(str::to_string),
+        icon: edit["icon_custom_emoji_id"].as_str().map(str::to_string),
     }
 }
 

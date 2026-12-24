@@ -24,12 +24,12 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
-    Args, Backend, BackgroundTask, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc,
-    Runs, Server, SteerAnswer, Transport, UsageWindow, bridge,
+    Args, Backend, BackgroundTask, CONTROLLER, End, Handed, Kit, Native, Offer, OpenReq, Picture,
+    Proc, RESTORE_HOOK_S, Runs, Server, SteerAnswer, Transport, UsageWindow, bridge,
 };
 use daimon_core::contract::{
-    BackgroundSupport, Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal,
-    TaskEnded,
+    BackgroundSupport, Capabilities, CompactionSupport, ControllerOp, GoalView, InterruptSupport,
+    NativeGoal, TaskEnded,
 };
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::GoalStatus;
@@ -80,6 +80,18 @@ struct Codex {
     steps: u64,
     /// The trust of that hook alone (`hooks.state` of the thread).
     trust: Value,
+    /// The hook that waits after a compaction, by its token.
+    restore: Option<(String, Sender<Value>)>,
+    /// This Codex runs that hook.
+    waits: bool,
+    /// A compaction is told twice, by its item and by that hook, in either
+    /// order, and Codex may run the hooks of several after the last: how many
+    /// each of the two told alone so far.
+    noticed: usize,
+    hooked: usize,
+    /// This Codex tells a compaction as an item: its older notice of the same
+    /// one says nothing new.
+    itemized: bool,
     /// The thread was resumed, so it keeps the standing identity it has.
     resumed: bool,
     /// Where Codex keeps the thread's rollout (`thread.path`), once known.
@@ -140,7 +152,18 @@ struct OpenParams {
     conversation: ConversationId,
     identity: String,
     mcp: Vec<String>,
-    hook: String,
+    hook: Hooks,
+}
+
+/// Why a Codex that does not list the hook gives nothing back at once.
+const NO_HOOK: &str = "this Codex does not run the hook after a compaction";
+
+/// The command lines of our hooks, as given to the app-server and as it
+/// lists them.
+#[derive(Clone)]
+struct Hooks {
+    tools: String,
+    restore: String,
 }
 
 enum Pending {
@@ -554,6 +577,7 @@ impl Codex {
     fn runs_on(&mut self, proc: Option<Proc>) {
         self.proc = proc;
         self.subagents.clear();
+        (self.restore, self.noticed, self.hooked) = (None, 0, 0);
     }
 
     /// The exit of a process of the app-server was read.
@@ -762,7 +786,19 @@ impl Codex {
                     "reasoning" | "plan" => out.push(Native::Busy),
                     // Codex compacted the thread: it kept its summary and the
                     // latest user messages, none of its own answers (#1802).
-                    "contextCompaction" => out.push(Native::Compacted),
+                    "contextCompaction" => {
+                        self.itemized = true;
+                        if self.hooked > 0 {
+                            self.hooked -= 1;
+                        } else {
+                            out.push(Native::Compacted);
+                            if self.waits {
+                                self.noticed += 1;
+                            } else {
+                                out.push(Native::NotRestored(NO_HOOK));
+                            }
+                        }
+                    }
                     _ => {
                         let id = item["id"].as_str().unwrap_or_default();
                         out.push(Native::ToolEnd(id.to_string()));
@@ -804,9 +840,7 @@ impl Codex {
                     out.push(Native::Usage(told.into_iter().filter_map(window).collect()));
                 }
             }
-            // The older notice of a compaction (a second notice of the same
-            // one only marks the session again).
-            "thread/compacted" => out.push(Native::Compacted),
+            "thread/compacted" if !self.itemized => out.push(Native::Compacted),
             m if m.starts_with("item/") => out.push(Native::Busy),
             "error" if p["willRetry"] != true => self.error = Some(p["error"].clone()),
             "turn/completed" => {
@@ -891,16 +925,27 @@ impl Codex {
         let listed = kit.rpc(&mut p, "hooks/list", &json!({ "cwds": [cwd] }), START);
         self.proc = Some(p);
         let listed = listed.unwrap_or_default();
-        let ours = listed["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|d| d["hooks"].as_array())
-            .flatten()
-            .find(|h| h["command"] == json!(hook) && h["source"] == "sessionFlags");
-        self.trust = ours.map_or(Value::Null, |h| {
-            json!({ h["key"].as_str().unwrap_or_default(): { "trusted_hash": h["currentHash"] } })
-        });
+        let ours = |command: &str| {
+            listed["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d["hooks"].as_array())
+                .flatten()
+                .find(|h| h["command"] == json!(command) && h["source"] == "sessionFlags")
+                .and_then(|h| {
+                    let trusted = json!({ "trusted_hash": h["currentHash"] });
+                    Some((h["key"].as_str()?.to_string(), trusted))
+                })
+        };
+        let (tools, restore) = (ours(&hook.tools), ours(&hook.restore));
+        self.waits = restore.is_some();
+        let trusted: serde_json::Map<String, Value> = tools.into_iter().chain(restore).collect();
+        self.trust = if trusted.is_empty() {
+            Value::Null
+        } else {
+            json!(trusted)
+        };
     }
 
     /// The thread's parameters and the MCP servers they give it. With an
@@ -1039,11 +1084,25 @@ impl Codex {
         // home or its environment, on any transport (#1633).
         let mut extra: Vec<String> = vec!["-c".into(), "forced_login_method=\"chatgpt\"".into()];
         // Words before work (#1687): our hook is asked before each tool.
-        if let Some(h) = self.open_req.as_ref().map(|o| json!(o.hook).to_string()) {
-            let set = format!(
-                "hooks.PreToolUse=[{{hooks=[{{type=\"command\",command={h},timeout=3600}}]}}]"
-            );
-            extra.extend(["-c".into(), set]);
+        if let Some(h) = self.open_req.as_ref().map(|o| o.hook.clone()) {
+            // And what a compaction lost is given before the model goes on:
+            // whole, not cut as the output of a hook is by default.
+            for (event, matcher, command, timeout, more) in [
+                ("PreToolUse", "", h.tools, 3600, ""),
+                (
+                    "SessionStart",
+                    "matcher=\"compact\",",
+                    h.restore,
+                    RESTORE_HOOK_S,
+                    ",additionalContextLimit=0",
+                ),
+            ] {
+                let command = json!(command);
+                let set = format!(
+                    "hooks.{event}=[{{{matcher}hooks=[{{type=\"command\",command={command},timeout={timeout}{more}}}]}}]"
+                );
+                extra.extend(["-c".into(), set]);
+            }
         }
         let mut p = kit.spawn(&extra, cwd)?;
         kit.rpc(&mut p, "initialize", &json!({ "clientInfo": { "name": "daimon-core", "version": env!("CARGO_PKG_VERSION") }, "capabilities": { "experimentalApi": true } }), START)
@@ -1135,6 +1194,7 @@ impl Backend for Codex {
             halt: true,
             attachments: vec!["image/*".into()],
             background: Some(BackgroundSupport { wakes: false }),
+            compaction: Some(CompactionSupport { at_once: true }),
             ..Capabilities::default()
         })
     }
@@ -1146,7 +1206,10 @@ impl Backend for Codex {
             conversation: req.conversation.clone(),
             identity: req.identity.clone(),
             mcp: req.mcp.clone(),
-            hook: bridge::hook_command(&req.helper, &req.socket, "PreToolUse"),
+            hook: Hooks {
+                tools: bridge::hook_command(&req.helper, &req.socket, "PreToolUse"),
+                restore: bridge::hook_command(&req.helper, &req.socket, "SessionStart"),
+            },
         });
         self.start(kit, &ws)?;
         if let Some(thread) = &req.native {
@@ -1312,11 +1375,31 @@ impl Backend for Codex {
 
     fn hook(
         &mut self,
-        _kit: &mut Kit,
-        _event: &str,
+        kit: &mut Kit,
+        event: &str,
         input: &Value,
         reply: Sender<Value>,
     ) -> Vec<Native> {
+        if event == "SessionStart" {
+            if input["source"] != "compact" {
+                let _ = reply.send(json!({}));
+                return Vec::new();
+            }
+            let token = kit.next_id("compacted");
+            // One that nobody answered is let go.
+            if let Some((_, before)) = self.restore.replace((token.clone(), reply)) {
+                let _ = before.send(json!({}));
+            }
+            let mut out = Vec::new();
+            if self.noticed > 0 {
+                self.noticed -= 1;
+            } else {
+                self.hooked += 1;
+                out.push(Native::Compacted);
+            }
+            out.push(Native::RestoreAsk(token));
+            return out;
+        }
         let name = input["tool_name"].as_str().unwrap_or_default();
         // A subagent speaks to nobody, and these tools speak to the person.
         if !input["agent_id"].is_null()
@@ -1341,6 +1424,19 @@ impl Backend for Codex {
     fn answer_tool(&mut self, _kit: &mut Kit, token: &str, refuse: Option<&str>) {
         if let Some(reply) = self.held_tools.remove(token) {
             let _ = reply.send(json!({ "output": bridge::tool_answer(refuse) }));
+        }
+    }
+
+    fn answer_restore(&mut self, _kit: &mut Kit, token: &str, text: Option<&str>) -> Handed {
+        let Some((_, reply)) = self.restore.take_if(|(t, _)| t == token) else {
+            return Handed::Nothing("Codex no longer waits for it");
+        };
+        let output = bridge::restore_answer(text);
+        let receipt = text.map(|_| token);
+        // The hook's helper says when it passed it on.
+        match reply.send(json!({ "output": output, "receipt": receipt })) {
+            Ok(()) => Handed::Underway,
+            Err(_) => Handed::Nothing("the hook of Codex is gone"),
         }
     }
 

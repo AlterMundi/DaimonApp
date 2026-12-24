@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 17,
+    minor: 25,
 };
 
 impl ContractVersion {
@@ -120,6 +120,20 @@ pub struct Capabilities {
     /// it does not, and the session is told so when it registers a worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<BackgroundSupport>,
+    /// The adapter reports the harness's own compactions
+    /// ([`AdapterEvent::Compacted`], 1.24). Absent: it does not, and nothing
+    /// is given back after one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionSupport>,
+}
+
+/// What an adapter does about the harness's own compactions (1.24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CompactionSupport {
+    /// The harness waits after one for what the core gives back
+    /// ([`AdapterEvent::RestoreRequest`]), before the model goes on.
+    /// Otherwise the next prompt carries it.
+    pub at_once: bool,
 }
 
 /// What an adapter reports of the harness's own background work.
@@ -355,6 +369,10 @@ pub struct TurnInput {
     /// Where a person wrote it (1.10, #1611). Absent: no person did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<crate::model::Surface>,
+    /// What the client they wrote with said of itself and its device (1.23).
+    /// Absent: not known, never to be guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<Box<crate::model::ClientSurface>>,
     /// Who that person is, where the owner described the paired human
     /// ([`BaseContext::human`]). Absent: not described, or no person wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,6 +381,10 @@ pub struct TurnInput {
     /// text and files, not theirs. Absent: they wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarded: Option<String>,
+    /// What an input that carries a file replies to (1.25); a text's own quote
+    /// is in its kind. Absent: nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<String>,
     /// Input kind.
     pub kind: InputKind,
     /// Text.
@@ -542,6 +564,84 @@ pub enum ControllerOp {
         /// The topic's name.
         name: String,
     },
+    /// Change another conversation's goal (1.21). The authority is a
+    /// person's, on whose message or goal the turn stands, or the scope the
+    /// owner gave this conversation. Its core applies the change and the
+    /// outcome comes back as a consultation's answer does. An earlier core
+    /// drops the call and changes nothing.
+    TopicGoal {
+        /// The other conversation.
+        to: ConversationId,
+        /// The change.
+        change: TopicGoalChange,
+    },
+    /// Consult another conversation once every condition holds (1.22),
+    /// decided by the core with no model turn. If they do not hold in time
+    /// nothing is sent and the caller is told. A call of its own and not a
+    /// field of `Consult`, so an earlier core drops it and never sends early.
+    HeldConsult {
+        /// Target conversation.
+        to: ConversationId,
+        /// The question.
+        question: String,
+        /// Consulted side's scope.
+        scope: ConsultScope,
+        /// Agreed visibility.
+        visibility: Visibility,
+        /// All of them must hold.
+        when: Vec<HoldCondition>,
+        /// It expires after this long (milliseconds; at most 7 days).
+        until_ms: u64,
+    },
+}
+
+/// A change one conversation asks of another's goal (1.21).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum TopicGoalChange {
+    /// Set or replace it.
+    Set {
+        /// Objective.
+        objective: String,
+    },
+    /// Pause it.
+    Pause,
+    /// Resume it.
+    Resume,
+    /// Mark it complete.
+    Clear,
+}
+
+/// What a held consultation waits for (1.22).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HoldCondition {
+    /// After this long.
+    Time {
+        /// Milliseconds.
+        after_ms: u64,
+    },
+    /// A systemd unit that is no longer active.
+    Unit {
+        /// Unit name.
+        unit: String,
+        /// The user's manager.
+        #[serde(default)]
+        user: bool,
+    },
+    /// A file that appears, or changes after the call.
+    File {
+        /// Absolute path.
+        path: String,
+    },
+    /// Another commission of the caller is done.
+    Commission {
+        /// Its id.
+        commission: String,
+        /// Closed in any way is enough.
+        #[serde(default)]
+        any: bool,
+    },
 }
 
 /// What wakes a goal parked by `goal_wait`, relative to the call; the core
@@ -642,6 +742,9 @@ pub enum ControllerRefusal {
     /// longer current: the goal was replaced or cleared while the turn ran.
     /// Nothing was changed (review of #1798, round 4).
     GoalChanged,
+    /// Another conversation's goal changes only by a person's word or by the
+    /// scope the owner gave to coordinate, and the call has neither (1.21).
+    NoAuthority,
     /// No commission of this conversation, asked or served, has that id; or
     /// the turn serves none, or several, and the call names none.
     NoCommission,
@@ -753,6 +856,15 @@ pub enum Request {
         /// core's record: the last exchanges with the human, their open
         /// requests and the decisions they stated. Given before the inputs
         /// (1.13, #1802). Absent: nothing to give.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuity: Option<String>,
+    },
+    /// The answer to [`AdapterEvent::RestoreRequest`] (1.24): what the harness
+    /// lost when it compacted, given now.
+    Restore {
+        /// The request.
+        request: RequestId,
+        /// As in [`Request::Prepare`]. Absent: nothing is owed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
     },
@@ -1064,6 +1176,28 @@ pub enum AdapterEvent {
         /// The turn that ran when it happened, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<TurnId>,
+    },
+    /// The harness compacted and waits, before its model goes on, for what
+    /// the core gives back (1.24): [`Request::Restore`]. An adapter that got
+    /// no answer in its own time lets the harness go on, and the next prompt
+    /// carries it.
+    RestoreRequest {
+        /// Names the answer.
+        request: RequestId,
+    },
+    /// The harness took all of what that request was answered (1.24): said
+    /// once the last part of it was handed over, never before.
+    Restored {
+        /// The request.
+        request: RequestId,
+        /// The bytes given, frames included.
+        bytes: u64,
+    },
+    /// What the latest compaction lost was not given before the model went
+    /// on (1.24): the next prompt carries it.
+    NotRestored {
+        /// Why, in words.
+        why: String,
     },
     /// Input someone wrote directly into the native session. With an id it may
     /// be sent again after a reopen, for a core that may have missed it (1.9).

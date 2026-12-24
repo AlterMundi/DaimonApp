@@ -13,6 +13,15 @@ This script only gathers what the binary cannot know, read only:
 - the MCP servers the old engine gives the topic (its Gateway's configuration,
   and the topic's own console profile), against the list of the entry: with one
   that the entry's list lacks, `mcp_servers` is not set, and the server is named;
+- whether the old engine ever gave it a Home publisher (`home_publisher`), from
+  that same configuration and its grants, also expired ones: one it never had is
+  not lost, so `mcp:home` is then set without one in the entry. What cannot be
+  read is `unknown`, never "never";
+- whether a topic opens by itself on this host now (`new_topic_door`): what the
+  running Gateway and the opener say in the entry's flag store. As the row
+  `tg-topic-conversation` says, it is asked of a topic that is born and of one
+  that has created topics; the report has the real value, how many were created
+  and where that was counted (one it cannot count is asked), and `asked`;
 - that the release's commit passed its whole acceptance run on master;
 - the person's words: `--word ROW=MESSAGE_ID`, one message for one row. The
   message has to be in the store and written by the entry's human, not
@@ -24,13 +33,23 @@ This script only gathers what the binary cannot know, read only:
   number once. `--answers DIR/core.sqlite` reads both from a conversation of the
   new core.
 
+`--for birth` is the report of a topic that was born on the new core and has no
+entry yet. It moves nothing, so a row not shown does not refuse it; anything else
+does, and so does a flag store that says it moved, or the old engine's own store
+with anything of it, which the binary reads for itself.
+
+A report speaks for the class of its topic, which the binary computes from the
+use above, unless it is the topic's own: with `--own`, or with a `--word`.
+`--for common` keeps it as the class of a topic that a person opens now (KEY is
+one that does not exist). `--for ID` gives it to the handover ID, in progress.
+
 The binary decides, with the catalog it was built from; this prints its
 decision, which says which rows are missing and how to clear each.
 
   python3 -B scripts/topic_acceptance.py KEY --entry entry.json \\
       --flag PKG/bin/daimon-engine-flag --store OLD_STORE.sqlite3 \\
       --gateway GATEWAY.toml --out REPORT.json [--session TRANSCRIPT.jsonl] \\
-      [--replaces OLD_KEY] [--word ROW=MESSAGE_ID ...] [--record v1-acceptance-record.json]
+      [--for birth|common|HANDOVER] [--own] [--replaces OLD_KEY] [--word ROW=MESSAGE_ID ...] [--record v1-acceptance-record.json]
 """
 import argparse
 import collections
@@ -50,6 +69,9 @@ import unicodedata
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import v1_acceptance  # noqa: E402
+
+# A release carries its own, with the files of scripts/topic/release-files.txt: there is no repository there to ask.
+RECORD = v1_acceptance.ROOT / 'v1-acceptance-record.json'
 
 MEDIA = ('photo', 'document', 'video', 'audio', 'animation', 'video_note', 'sticker')
 # What each evidence counts, `:chat`, `:topic` and `:human` bound. `S` is the
@@ -162,6 +184,25 @@ def seen(db, human, chat, topic):
     return n
 
 
+def topics_created(db, human, places):
+    """How many topics were created from these, and where that is counted: the
+    old engine's record of the ones its sessions created, and the person's own
+    command. Neither is ever trimmed. What cannot be read is None, not 0."""
+    def of_person():
+        names = aliases()['topic']
+        return sum(command_of(m.get('text') or m.get('caption') or '') in names
+                   for chat in {c for c, _ in places} for thread, m, _ in messages(db, human, chat) if (chat, thread) in places)
+
+    counted = {}
+    for source, count in (('interaction_creations', lambda: sum(db.execute(MEASURES['creation'], {'chat': c, 'topic': t}).fetchone()[0] for c, t in places)),
+                          ('incoming_updates, /topic', of_person)):
+        try:
+            counted[source] = count()
+        except (sqlite3.Error, ValueError, KeyError, OSError):
+            counted[source] = None
+    return {'count': None if None in counted.values() else sum(counted.values()), 'source': counted}
+
+
 def recorded(db, chat, topic):
     """The harnesses the old engine recorded for a topic: chosen for it, or the
     one that ran its last turn (None for a turn that does not say)."""
@@ -225,6 +266,13 @@ def granted(selection, topic):
     return bool(selection) and (pathlib.Path(selection['grants']) / f'{topic}.json').is_file()
 
 
+def codex_servers():
+    """The MCP servers of this host's own Codex configuration, which every topic on Codex gets."""
+    home = pathlib.Path(os.environ.get('CODEX_HOME') or pathlib.Path.home() / '.codex')
+    native = tomllib.loads((home / 'config.toml').read_text()).get('mcp_servers', {})
+    return {n for n, server in native.items() if server.get('enabled') is not False}
+
+
 def old_servers(db, gateway, consoles, chat, topic):
     """The names of the MCP servers the old engine gives a topic, from the
     configuration its workers read. No command, path or credential is kept."""
@@ -235,9 +283,11 @@ def old_servers(db, gateway, consoles, chat, topic):
     # A turn that does not say its harness is of before there was another one.
     for family in sorted({FAMILIES.get(n or 'codex', n) for n in names}):
         if family == 'codex':
-            home = pathlib.Path(os.environ.get('CODEX_HOME') or pathlib.Path.home() / '.codex')
-            native = tomllib.loads((home / 'config.toml').read_text()).get('mcp_servers', {})
-            out |= {n for n, server in native.items() if server.get('enabled') is not False}
+            try:
+                out |= codex_servers()
+            except OSError:
+                # It ran Codex, and what it was given is not here to be read: never taken as none.
+                out.add(f'{UNKNOWN}the Codex configuration of this host')
             publisher = config['codex'].get('home_publisher')
             if publisher and publisher['chat_id'] == chat and granted(publisher, topic):
                 out.add('home_publisher')
@@ -263,6 +313,56 @@ def old_servers(db, gateway, consoles, chat, topic):
             if granted(owner.get('homePublisher') if profile is owner else None, session):
                 out.add('home_publisher')
     return out
+
+
+def publishes(name):
+    """Whether a server is a Home publisher, by its name, as `mcp:home` reads it."""
+    return 'home' in name
+
+
+def old_publisher(db, gateway, consoles, chat, topic):
+    """Whether the old engine's configuration gives, or gave, the topic a Home
+    publisher: ([where it does], [what could not be read]). Both empty is
+    "never". Read for every harness, not only its last: the Gateway's own
+    selection for Codex, the one of each worker's profile, the consoles of its
+    sessions, and the grants of each, by which a topic is opted in (one that
+    expired says that it had it). No path or credential is kept."""
+    gave, unread = [], []
+
+    def look(what, read):
+        try:
+            if read():
+                gave.append(what)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+            unread.append(what)
+
+    def grant(selection, name):
+        # A directory that is not there says nothing of the grants it had.
+        return bool(selection) and f'{name}.json' in os.listdir(selection['grants'])
+
+    config = tomllib.loads(pathlib.Path(gateway).read_text())
+    at = {'chat': chat, 'topic': topic}
+    ran = recorded(db, chat, topic) | {h for (h,) in db.execute(f'SELECT DISTINCT execution_harness FROM turns WHERE session_id IN {S}', at)}
+    ran = {FAMILIES.get(h or 'codex', h) for h in ran}
+    sessions = [s for (s,) in db.execute(f'SELECT id FROM sessions WHERE id IN {S}', at)]
+    codex = config.get('codex', {}).get('home_publisher')
+    look("the Gateway's grant for Codex", lambda: bool(codex) and codex['chat_id'] == chat and grant(codex, topic))
+    if 'codex' in ran:
+        look("the host's Codex configuration", lambda: any(map(publishes, codex_servers())))
+    for name, worker in sorted(config.get('interaction', {}).items()):
+        command = worker.get('worker_command', []) if isinstance(worker, dict) else []
+        if '--profile' in command:
+            def of_worker(command=command):
+                profile = json.loads(pathlib.Path(command[command.index('--profile') + 1]).read_text())
+                return any(map(publishes, profile.get('mcpServers') or {})) or any(grant(profile.get('homePublisher'), s) for s in sessions)
+            look(f'the profile of {name}', of_worker)
+    if 'claude' in ran or pathlib.Path(consoles).exists():
+        def of_console():
+            selected = json.loads(pathlib.Path(consoles).read_text())
+            chosen = [json.loads(pathlib.Path(p).read_text()) for s in sessions if isinstance(p := selected.get(str(s)), str)]
+            return any(publishes(n) for profile in chosen for n in profile.get('mcpServers') or {})
+        look('the consoles of its sessions', of_console)
+    return gave, unread
 
 
 def not_read(db, sessions, chat, topic):
@@ -300,7 +400,9 @@ def session_servers(path):
 
 
 def listed(entry):
-    """The names of the entry's own list of MCP servers, for its harness."""
+    """The names of the entry's own list of MCP servers, for its harness. A
+    Home publisher whose custody has no current grant of this topic is not one
+    of them: its adapter leaves it out."""
     path = entry['adapter'].get('mcp_servers')
     if not path or not pathlib.Path(path).is_file():
         return []
@@ -308,7 +410,20 @@ def listed(entry):
     if not isinstance(servers, list):
         return list(servers)
     family = FAMILIES.get(entry['conversation'].get('harness'))
-    return [s.get('name', '') for s in servers if not family or family in s.get('harnesses', [family])]
+    return [s.get('name', '') for s in servers if (not family or family in s.get('harnesses', [family])) and opted_in(s, entry)]
+
+
+def opted_in(server, entry):
+    """Whether a server's custody, when it is a Home publisher's, has a current grant of the entry's topic."""
+    custody = server.get('custody') or {}
+    if custody.get('kind') != 'home_publisher':
+        return True
+    chat, _, topic = entry['conversation']['id'].partition(':')
+    try:
+        grant = json.loads((pathlib.Path(custody['grants']) / f'{topic}.json').read_text())
+        return str(custody['chat_id']) == chat and grant['expires'] > time.time()
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def lost(old, new):
@@ -316,9 +431,13 @@ def lost(old, new):
     return sorted(n for n in old if (same := RENAMED.get(n, (n,))) and not set(same) & set(new))
 
 
-def is_set(name, entry, db, human, chat, topic, missing=()):
+def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door=None):
     if name == 'mcp_servers':
         return bool(listed(entry)) and not missing
+    if name == 'mcp:home' and publisher == 'never':
+        return True  # It loses nothing, and its session is told that it has none.
+    if name == 'new_topic_door':
+        return door['on'] or not door['asked']
     if name.startswith('mcp:'):
         return any(name[4:] in n for n in listed(entry))
     value = entry
@@ -503,7 +622,8 @@ def words(given, db, human, chat, answers=()):
     return out, told
 
 
-def make(key, entry, store, gateway, wanted, record, given=(), now=None, replaces=None, sessions=(), consoles=CONSOLES, answers=()):
+def make(key, entry, store, gateway, wanted, record, given=(), now=None, replaces=None, sessions=(), consoles=CONSOLES, answers=(), own=False,
+         given_to=None, new_topics=None):
     if entry['conversation']['id'] != key:
         raise ValueError(f'the entry configuration serves {entry["conversation"]["id"]}, not {key}')
     if not re.fullmatch(r'-?[1-9][0-9]*:(0|[1-9][0-9]*)', key):
@@ -524,8 +644,10 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
         found = [evidence(db, terms - servers, entry if place == measured[0] else None, human, *place) for place in measured]
         # Declared for a topic, or used by its session: it must have it. The rest
         # a session was offered (its account's connectors, a plugin's) is only named.
-        had, seen_there, unread = set(), {}, set()
+        had, seen_there, unread, gave, unknown = set(), {}, set(), set(), set()
         for place in measured:
+            for kept, new in zip((gave, unknown), old_publisher(db, gateway, consoles, *place), strict=True):
+                kept |= set(new)
             had |= old_servers(db, gateway, consoles, *place)
             unread |= set(not_read(db, sessions, *place))
         # Only its own transcript tells what a Claude session used beyond its
@@ -536,6 +658,16 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
                 seen_there[n] = seen_there.get(n, 0) + calls
         had |= {n for n, calls in seen_there.items() if calls and n != 'daimon'}
         missing = lost(had, listed(entry))
+        gave |= {f'its server {n}' for n in had if publishes(n) and not n.startswith(UNKNOWN)}
+        unknown |= {n.removeprefix(UNKNOWN) for n in had if n.startswith(UNKNOWN)}
+        publisher = 'had' if gave else 'unknown' if unknown else 'never'
+        # In the words of the row (tg-topic-conversation): asked of a topic that is born, and of one
+        # that has created topics; a count that cannot be read is not 0. One that only moves has its
+        # entry before it is given to the new core, by whoever moves it.
+        if not isinstance((new_topics or {}).get('on'), bool):
+            raise ValueError('the flag store of the entry does not say whether new topics open by themselves')
+        born, created = given_to in ('birth', 'common'), topics_created(db, human, measured)
+        door = {**new_topics, 'asked': born or created['count'] != 0, 'born': born, 'topics_created': created}
         let_go, told = words(given, db, human, chat, answers)
         found.append({t: sum(t[4:] in n or n.startswith(UNKNOWN) for n in had) for t in servers})
         return {
@@ -543,20 +675,27 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             'catalogue_sha256': wanted['catalogue_sha256'], 'accepted_commit': record['commit'],
             'made_at': int(time.time() * 1000) if now is None else now,
             'measured': [f'{c}:{t}' for c, t in measured], 'evidence': {t: max(f.get(t, 0) for f in found) for t in sorted(terms)},
-            'settings': {s: is_set(s, entry, db, human, chat, topic, missing)
+            'settings': {s: is_set(s, entry, db, human, chat, topic, missing, publisher, door)
                          for s in sorted({s for r in wanted['rows'] for s in r['settings']})},
+            'own': bool(own or let_go or replaces),
             'words': let_go,
             'answers': told,
+            # Whether the old engine ever gave it a Home publisher, by its configuration as it is now.
+            'home_publisher': {'old_engine': publisher, 'by': sorted(gave), 'not_read': sorted(unknown),
+                               'entry': any(map(publishes, listed(entry)))},
+            # The switch of a topic that opens by itself, as this host has it now, and whether this one uses it.
+            'new_topic_door': door,
             'mcp_servers': {'old': sorted(had), 'new': sorted(listed(entry)), 'lost': missing,
                             'sessions_not_read': sorted(what for _, what in unread),
                             'offered_unused': lost({n for n, calls in seen_there.items() if not calls} - had, listed(entry))},
         }
 
 
-def flag(binary, *args):
+def flag(binary, *args, store=None):
+    """What the binary says of `args`: (exit, document). Without `store`, of `acceptance` and them."""
     # An earlier release takes the word `acceptance` for a store's path.
     with tempfile.TemporaryDirectory() as d:
-        r = subprocess.run([str(pathlib.Path(binary).resolve()), 'acceptance', *map(str, args)], cwd=d,
+        r = subprocess.run([str(pathlib.Path(binary).resolve()), store or 'acceptance', *map(str, args)], cwd=d,
                            capture_output=True, text=True, timeout=60)
     try:
         if not r.stdout.startswith('{"') or not args and r.returncode:
@@ -566,11 +705,21 @@ def flag(binary, *args):
         raise ValueError(f'{binary} has no acceptance gate: it is of an earlier release') from None
 
 
+def judge(binary, key, report, store=None, given_to=None):
+    """The binary's judgement of a report, and what it is given to: `birth`, `common` or a handover."""
+    if not given_to:
+        return flag(binary, key, report)
+    return flag(binary, *((given_to, key) if given_to in ('birth', 'common') else ('accepted', given_to)), report, store=store)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('key')
     for name in ('--entry', '--flag', '--store', '--gateway', '--out'):
         p.add_argument(name, required=True)
+    p.add_argument('--for', dest='given_to', metavar='WHAT', help='what is judged with it, in the flag store of the entry: `birth`, a topic born on the new core whose'
+                   ' entry starts for the first time; `common`, the class of a topic that a person opens; or the id of a handover in progress')
+    p.add_argument('--own', action='store_true', help="the topic's own report: it does not speak for its class")
     p.add_argument('--replaces', metavar='KEY', help='the conversation a fresh topic takes over: its use counts too')
     p.add_argument('--word', action='append', default=[], metavar='ROW=MESSAGE_ID',
                    help='a message the person wrote for that row, or ROW=QUESTION_ID/ANSWER_ID#N: the item N of their answer'
@@ -581,14 +730,17 @@ def main():
                    help="the native Claude sessions of the topic, all of them, each with its copy in every account: a server"
                         " that one used counts too. With one not given, mcp_servers is not set")
     p.add_argument('--consoles', default=CONSOLES, help="the old engine's selection of consoles (%(default)s)")
-    p.add_argument('--record', help='the acceptance record, when it is already here (else fetched with gh)')
+    p.add_argument('--record', help='the acceptance record, when it is already here (else the one its release carries, or fetched with gh)')
     a = p.parse_args()
+    a.record = a.record or (RECORD if RECORD.is_file() else None)
     try:
         _, wanted = flag(a.flag)
         v1_acceptance.stamped(pathlib.Path(a.flag).parent, wanted['commit'])
         record = v1_acceptance.read_record(a.record, wanted['commit']) if a.record else v1_acceptance.release(wanted['commit'])
-        report = make(a.key, json.loads(pathlib.Path(a.entry).read_text()), a.store, a.gateway, wanted, record, a.word,
-                      replaces=a.replaces, sessions=a.session, consoles=a.consoles, answers=a.answers)
+        entry = json.loads(pathlib.Path(a.entry).read_text())
+        report = make(a.key, entry, a.store, a.gateway, wanted, record, a.word,
+                      replaces=a.replaces, sessions=a.session, consoles=a.consoles, answers=a.answers, own=a.own,
+                      given_to=a.given_to, new_topics=flag(a.flag, 'new-topics', store=entry['flag_store'])[1])
         if not any(n for e, n in report['evidence'].items() if not e.startswith(('command:', 'harness:', 'surface:'))):
             print(f'{" and ".join(report["measured"])}: no use in the store. If it takes over another conversation, name that one with --replaces', file=sys.stderr)
         servers = report['mcp_servers']
@@ -598,6 +750,14 @@ def main():
                   " the entry's adapter.mcp_servers, or the person lets go of mcp-per-topic", file=sys.stderr)
         if unknown:
             print(f'{a.key} may lose MCP servers this cannot read, so mcp_servers is not set: {"; ".join(unknown)}', file=sys.stderr)
+        door = report['new_topic_door']
+        print(f'{a.key}: topics created from it: {json.dumps(door["topics_created"])}. New topics open by themselves here: {door["on"]};'
+              f' {"asked" if door["asked"] else "not asked"} of it', file=sys.stderr)
+        if not report['settings'].get('new_topic_door', True):
+            print(f'{a.key} is born, or may have created topics, and they do not open by themselves on this host: {json.dumps(door)}', file=sys.stderr)
+        if (publisher := report['home_publisher'])['old_engine'] != 'never' and not publisher['entry']:
+            print(f'{a.key} had a Home publisher in the old engine ({"; ".join(publisher["by"])}) and its entry has none' if publisher['by'] else
+                  f'{a.key}: whether it had a Home publisher is not known, so mcp:home is not set: {"; ".join(publisher["not_read"])}', file=sys.stderr)
         if other := [w for w in servers['sessions_not_read'] if not w.startswith(('the claude', 'a claude'))]:
             print(f'not read, of another harness (its servers are not compared): {", ".join(other)}', file=sys.stderr)
         if servers['offered_unused']:
@@ -611,7 +771,7 @@ def main():
         if report['answers']:
             out.chmod(0o600)  # It holds the person's answers.
         out.write_text(json.dumps(report, indent=1) + '\n')
-        code, verdict = flag(a.flag, a.key, pathlib.Path(a.out).resolve())
+        code, verdict = judge(a.flag, a.key, pathlib.Path(a.out).resolve(), entry['flag_store'] if a.given_to else None, a.given_to)
     except (ValueError, KeyError, OSError, sqlite3.Error, subprocess.SubprocessError) as e:
         sys.exit(f'no report: {e}')
     if code:

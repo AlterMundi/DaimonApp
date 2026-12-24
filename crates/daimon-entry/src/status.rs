@@ -56,8 +56,17 @@ pub(crate) fn text(
         format!("Harness: {harness}"),
     ];
     lines.extend(runs_with(config, reports, harness, chosen));
-    if let Some(r) = &chosen.rename {
-        lines.push(format!("Rename to \"{}\": not settled yet", r.name));
+    if let Some(icon) = &chosen.icon {
+        lines.push(match icon.emoji.as_deref() {
+            _ if icon.id.is_empty() => "Icon: the default".to_string(),
+            Some(emoji) if !emoji.is_empty() => format!("Icon: {emoji}"),
+            _ => "Icon: a custom emoji".to_string(),
+        });
+    }
+    match &chosen.rename {
+        Some(r) if r.icon.is_some() => lines.push("Change of icon: not settled yet".into()),
+        Some(r) => lines.push(format!("Rename to \"{}\": not settled yet", r.name)),
+        None => {}
     }
     lines.extend(usage(reports.of(harness, USAGE).as_ref(), now));
     lines.push(context(reports.of(harness, CONTEXT).as_ref()));

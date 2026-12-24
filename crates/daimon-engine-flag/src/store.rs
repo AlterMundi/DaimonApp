@@ -15,11 +15,11 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-use crate::acceptance::Accepted;
+use crate::acceptance::{Accepted, InClass};
 use crate::commands::{COMMAND_WAIT_MS, take_in, waiting_in};
 use crate::handover::{Handover, Step, StopOutcome, WriterEvidence};
 use crate::journal::{Admission, EntryPoint, IngressKind, JournalEntry};
-use crate::{ConversationKey, Engine, FlagError, Owner};
+use crate::{ConversationKey, Engine, FlagError, Owner, Waiting};
 
 /// 2: `obligations.epoch` and `obligations.withdrawn_at` (review r10)
 /// migrated onto stores created before them, and the ordered
@@ -29,6 +29,10 @@ use crate::{ConversationKey, Engine, FlagError, Owner};
 /// `gateway_answers` an entry hands to the old Gateway (#1785), likewise, and
 /// the `commands` of the app with who takes them (#1922).
 const SCHEMA_VERSION: &str = "3";
+
+/// How long one act of the opener speaks for it ([`FlagStore::opener_works`]):
+/// longer than its longest one.
+const OPENER_MS: u64 = 60 * 60 * 1_000;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
         revision INTEGER NOT NULL, position INTEGER NOT NULL, changed_at INTEGER NOT NULL);
@@ -143,19 +147,21 @@ fn handover_by_id(conn: &Connection, id: &str) -> Result<Option<Handover>, FlagE
     Ok(handovers(conn, "id = ?1", &id)?.pop())
 }
 
-/// The acceptance a handover began under, as its history keeps it.
+/// The acceptance a handover began under, or was given after
+/// ([`FlagStore::accept`]), as its history keeps it.
 fn acceptance_in(conn: &Connection, h: &Handover) -> Result<Value, FlagError> {
     let events = conn
         .prepare("SELECT event FROM history WHERE conversation = ?1 ORDER BY seq")?
         .query_map(params![h.conversation.as_str()], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
+    let mut given = Value::Null;
     for e in &events {
         let mut e: Value = serde_json::from_str(e)?;
-        if e["event"] == "begun" && e["handover"] == h.id.as_str() {
-            return Ok(e["acceptance"].take());
+        if (e["event"] == "begun" || e["event"] == "accepted") && e["handover"] == h.id.as_str() {
+            given = e["acceptance"].take();
         }
     }
-    Ok(Value::Null)
+    Ok(given)
 }
 
 /// Why this acceptance does not let its conversation go to the new core: it is
@@ -217,7 +223,7 @@ fn spent(
         let mut e: Value = serde_json::from_str(&event)?;
         let id = e["handover"].as_str().unwrap_or_default().to_string();
         let used = match e["event"].as_str() {
-            Some("begun") => {
+            Some("begun" | "accepted") => {
                 begun.insert(id, e["acceptance"]["words"].take());
                 continue;
             }
@@ -413,6 +419,18 @@ impl FlagStore {
         Self::init(conn)
     }
 
+    /// The store as it is, for a reader that changes nothing in it: neither its
+    /// schema, which another release may own, nor its file. One that is not
+    /// there yet is empty.
+    pub fn read_only(path: &Path) -> Result<Self, FlagError> {
+        if !path.exists() {
+            return Self::memory();
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(10))?;
+        Ok(Self { conn })
+    }
+
     /// An in-memory store for tests.
     pub fn memory() -> Result<Self, FlagError> {
         Self::init(Connection::open_in_memory()?)
@@ -494,6 +512,222 @@ impl FlagStore {
         Ok(())
     }
 
+    /// Whoever opens the entries of the topics born here worked at `now`
+    /// (`scripts/topic/open_topic.py`, #1778).
+    pub fn opener_worked(&mut self, now: u64) -> Result<(), FlagError> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES('opener_worked_at', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether somebody opens those entries: it is switched on, and worked in
+    /// the last hour. Without it a topic with no entry is served by nobody.
+    pub fn opener_works(&self, now: u64) -> Result<bool, FlagError> {
+        let at: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'opener_worked_at'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(at
+            .and_then(|at| at.parse::<u64>().ok())
+            .is_some_and(|at| now < at.saturating_add(OPENER_MS)))
+    }
+
+    /// What the old engine runs with, its `new_topic_door`: it says so as it
+    /// starts, and only when that changed.
+    pub fn new_topic_door(&self, on: bool) -> Result<(), FlagError> {
+        if self.gateway_opens()? != on {
+            self.keep("new_topic_door", &json!(on))?;
+        }
+        Ok(())
+    }
+
+    fn gateway_opens(&self) -> Result<bool, FlagError> {
+        Ok(self.kept("new_topic_door")? == Some(Value::Bool(true)))
+    }
+
+    /// The switch of a topic that opens by itself (#1778), as it is on this
+    /// host now: `on` with both halves, the running Gateway's
+    /// `new_topic_door` and the opener's ticks. `/v1/health` shows it, and the
+    /// gate reads it for the setting `new_topic_door` of the catalog.
+    pub fn new_topics(&self, now: u64) -> Result<Value, FlagError> {
+        let (gateway, opener) = (self.gateway_opens()?, self.opener_works(now)?);
+        Ok(json!({"on": gateway && opener, "gateway": gateway, "opener": opener}))
+    }
+
+    /// Whether the conversation is the new engine's since it was created: it
+    /// has its record, never flipped, and no handover of it ever began. The
+    /// old engine may still have served one that was assigned by hand
+    /// ([`Self::old_history`]).
+    pub fn born(&self, key: &ConversationKey) -> Result<bool, FlagError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM owners WHERE conversation = ?1 AND engine = 'new' AND revision = 0)
+                AND NOT EXISTS(SELECT 1 FROM history WHERE conversation = ?1 AND json_extract(event, '$.event') = 'begun')",
+            [key.as_str()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Names the old engine's own store, for what this one cannot know. Only
+    /// the old engine writes it, as it starts.
+    pub fn name_old_store(&self, path: &Path) -> Result<(), FlagError> {
+        self.keep("old_store", &json!(path))
+    }
+
+    /// How much of the conversation the old engine served itself: its turns,
+    /// and the messages it took and did not hand to the new core. Each message
+    /// of a topic born here is journaled for its owner; that the topic was
+    /// opened, renamed or closed is no message (the old engine writes those
+    /// keys in every message, null in the others).
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be told: the old engine named no store, or it cannot be
+    /// read. Never taken as none.
+    pub fn old_history(&self, key: &ConversationKey) -> Result<u64, String> {
+        let named = self.kept("old_store").map_err(|e| e.to_string())?;
+        let path = named
+            .as_ref()
+            .and_then(Value::as_str)
+            .ok_or("the old engine has not named its store: is new_topic_door set, and was it started since?")?;
+        let (chat, thread) =
+            explicit_key(key.as_str()).ok_or_else(|| format!("{key} is no topic"))?;
+        let told = || -> Result<i64, rusqlite::Error> {
+            let old =
+                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            old.busy_timeout(std::time::Duration::from_secs(5))?;
+            old.query_row(
+                "SELECT (SELECT count(*) FROM turns WHERE session_id IN
+                          (SELECT id FROM sessions WHERE chat_id = ?1 AND thread_id = ?2))
+                      + (SELECT count(*) FROM incoming_updates
+                         WHERE status NOT IN ('journaled', 'received')
+                           AND json_extract(payload_json, '$.message.chat.id') = ?1
+                           AND json_extract(payload_json, '$.message.message_thread_id') = ?2
+                           AND NOT EXISTS(SELECT 1 FROM json_each(payload_json, '$.message')
+                                          WHERE key LIKE 'forum_topic_%' AND type <> 'null'))",
+                params![chat, thread],
+                |r| r.get(0),
+            )
+        };
+        told()
+            .map(u)
+            .map_err(|e| format!("the old engine's store cannot be read: {e}"))
+    }
+
+    /// What is kept under `key`, which only this version writes.
+    fn kept(&self, key: &str) -> Result<Option<Value>, FlagError> {
+        let text: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?;
+        Ok(text.map(|t| serde_json::from_str(&t)).transpose()?)
+    }
+
+    fn keep(&self, key: &str, value: &Value) -> Result<(), FlagError> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// The acceptance of a topic's class: the one that stands for this release,
+    /// or the one its report brings, kept from now on for every topic of it.
+    /// A class that was stopped refuses until another release.
+    pub fn class_accepted(&self, topic: InClass, now: u64) -> Result<Accepted, FlagError> {
+        let refused = |why: String| FlagError::Unaccepted(topic.id.clone(), why);
+        let here = crate::acceptance::commit();
+        let kept = self.kept(&topic.id)?.filter(|k| k["commit"] == here);
+        if let Some(why) = kept.as_ref().and_then(|k| k["stopped"].as_str()) {
+            return Err(refused(format!("moves of its class are stopped: {why}")));
+        }
+        if let Some(kept) = kept.filter(|k| over(k, now).is_none()) {
+            return Ok(serde_json::from_value(kept)?);
+        }
+        let accepted = topic.judged.map_err(refused)?;
+        self.keep(&topic.id, &serde_json::to_value(&accepted)?)?;
+        Ok(accepted)
+    }
+
+    /// Stops the moves of a class in this release, or lets them go on.
+    pub fn class_stop(&self, id: &str, why: Option<&str>) -> Result<Value, FlagError> {
+        let mut kept = self
+            .kept(id)?
+            .filter(|_| id.starts_with("class:"))
+            .ok_or_else(|| FlagError::Unaccepted(id.into(), "no such class was accepted".into()))?;
+        kept["stopped"] = json!(why);
+        self.keep(id, &kept)?;
+        Ok(kept)
+    }
+
+    /// Every class judged, with what stops it.
+    pub fn classes(&self) -> Result<Vec<Value>, FlagError> {
+        self.conn
+            .prepare("SELECT value FROM meta WHERE key LIKE 'class:%' ORDER BY key")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .map(|t| Ok(serde_json::from_str(&t?)?))
+            .collect()
+    }
+
+    /// Names the class of the common topic, one that a person opens now; none
+    /// while its report is refused.
+    pub fn common_topic(&self, class: Option<&str>) -> Result<(), FlagError> {
+        self.keep("common_topic", &json!({"class": class}))
+    }
+
+    /// Whether a common topic, one a person opens, may be born here now: the
+    /// acceptance report of its class is valid.
+    pub fn common_topic_accepted(&self, now: u64) -> Result<bool, FlagError> {
+        let class = self.kept("common_topic")?;
+        let Some(class) = class.as_ref().and_then(|c| c["class"].as_str()) else {
+            return Ok(false);
+        };
+        Ok(self
+            .kept(class)?
+            .is_some_and(|k| k["stopped"].is_null() && over(&k, now).is_none()))
+    }
+
+    /// Gives a handover that began without one its acceptance: the entry that
+    /// comes in moves nothing without it.
+    pub fn accept(&mut self, id: &str, accepted: &Accepted, now: u64) -> Result<(), FlagError> {
+        let tx = self.tx()?;
+        let h = handover_by_id(&tx, id)?.ok_or_else(|| FlagError::NoHandover(id.into()))?;
+        let acceptance = serde_json::to_value(accepted)?;
+        if let Some(why) = unfit(&tx, &h.conversation, &acceptance, now)? {
+            return Err(FlagError::Unaccepted(h.conversation.as_str().into(), why));
+        }
+        record(
+            &tx,
+            &h.conversation,
+            now,
+            &json!({"handover": h.id, "event": "accepted", "acceptance": acceptance}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The conversations the new engine owns since they were created, with
+    /// the name each was registered under.
+    pub fn born_here(&self) -> Result<Vec<(ConversationKey, String)>, FlagError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.name FROM conversations c JOIN owners o ON o.conversation = c.id
+             WHERE o.engine = 'new' AND o.revision = 0 ORDER BY c.id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((ConversationKey::new(r.get::<_, String>(0)?), r.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// The conversation of the new engine a selector names: its key
     /// (`CHAT:THREAD`) or its name, case-insensitive, with or without a
     /// leading `#`. A selector in the form of a key is only a key, never
@@ -559,6 +793,35 @@ impl FlagStore {
                 owner_in(&self.conn, &key).map(|o| (key, o))
             })
             .collect()
+    }
+
+    /// The conversations of the new engine with journal items not applied.
+    /// Only counts, the moment of the oldest and whether the conversation was
+    /// born there (never moved): what each says stays in the store.
+    pub fn waiting(&self) -> Result<Vec<Waiting>, FlagError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.conversation, o.revision, COUNT(*), MIN(j.at),
+                    (SELECT name FROM conversations c WHERE c.id = o.conversation)
+             FROM owners o JOIN journal j ON j.conversation = o.conversation AND j.applied = 0
+             WHERE o.engine = 'new' GROUP BY o.conversation ORDER BY 4",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Waiting {
+                    conversation: ConversationKey::new(r.get::<_, String>(0)?),
+                    born_here: r.get::<_, i64>(1)? == 0,
+                    items: u(r.get(2)?),
+                    since: u(r.get(3)?),
+                    name: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The handover in progress with this id, if any.
+    pub fn handover_named(&self, id: &str) -> Result<Option<Handover>, FlagError> {
+        handover_by_id(&self.conn, id)
     }
 
     /// The handover in progress for a conversation, if any.

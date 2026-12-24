@@ -1274,7 +1274,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                     "text": request.text, "client_id": request.id, "author": human,
                     "audience": serde_json::Value::Null,
                     "submit": raw, "private_host_access": private_host_access,
-                    "files": files,
+                    "files": files, "client": request.client,
                     // #1785: where the new core's answer is shown.
                     "return": super::new_core::web_return(cfg.entry(), &request.id),
                 })

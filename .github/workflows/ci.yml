@@ -182,6 +182,7 @@ jobs:
       - run: |
           set -o pipefail
           python3 -B scripts/process_lease_test.py -v 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-deploy-tool.txt" process_lease_test
+      - run: python3 -B tests/core_journeys/own_processes_test.py -v
       - name: Keep the cases that passed, for the v1 acceptance check (#1638)
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
@@ -542,8 +543,8 @@ jobs:
           for journey in stopping_io ingress_io original_delivery_io media_steer_io late_originals_io provider_quota_io routed_native_returns_io conversation_http_io session_workspace_http_io; do
             python3 -B "tests/$journey.py" "$RUNNER_TEMP/flagged-telecodex"
           done
-  # The journeys of the new core with the real old engine (M4 flips, the
-  # #Rewrite entry, the M5 driver): they build the new crates and take about
+  # The journeys of the new core with the real old engine (M4 flips, the move
+  # of a conversation, the bridge, the M5 driver): they build the new crates and take about
   # 16 minutes, which pushed text-io-conversation past its timeout; their own
   # job, as the reverse door.
   text-io-old-engine:
@@ -597,36 +598,11 @@ jobs:
           cargo build --locked -p daimon-test-entry -p daimon-adapter-reference -p daimon-engine-flag -p daimon-continuity-bridge
           set -o pipefail
           python3 -B tests/core_journeys/j_flip_old.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag target/debug/daimon-continuity-bridge 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_flip_old
-      - name: The production entry of the new core with the real old engine (#Rewrite, requirement 3)
-        run: |
-          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
-          set -o pipefail
-          python3 -B tests/core_journeys/j_rewrite_entry.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_rewrite_entry
-      - name: Signed conversation publications to the tribe from the production entry (#1829)
-        run: |
-          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
-          set -o pipefail
-          python3 -B tests/core_journeys/j_publication.py target/debug/daimon-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_publication
-      - name: A conversation the production entry serves shows in DaimonApp and the Mini App (#1827)
-        run: |
-          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
-          set -o pipefail
-          python3 -B tests/core_journeys/j_app_stream.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_app_stream
       - name: A real old-engine conversation moves in place to the production entry (held start, crash mid-import, rollback before the flip)
         run: |
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           set -o pipefail
           python3 -B tests/core_journeys/j_entry_handover.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_entry_handover
-      # The same release of DMK as in core-routes (kit).
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: AlterMundi/daimon-memory-kit
-          ref: a7b40d54200557eaaf742187581c0ef05c744cc8
-          path: daimon-memory-kit
-      - name: What the harvest gets of a conversation that moved with its history, and what it does not (#1828)
-        run: |
-          set -o pipefail
-          python3 -B tests/core_journeys/j_harvest_move.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag daimon-memory-kit 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_harvest_move
       - name: The Integradora on the new core with the old Gateway as bridge (#1785)
         run: |
           cargo build --locked -p daimon-test-entry -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
@@ -684,6 +660,92 @@ jobs:
         with:
           name: v1-ran-text-io-reverse-door
           path: ${{ runner.temp }}/v1-ran-text-io-reverse-door.txt
+          if-no-files-found: error
+  # The journeys of the production entry with the real old engine beside it
+  # (#Rewrite's entry, the app, topics that open by themselves, the harvest of
+  # a moved one): about 24 minutes, which pushed text-io-old-engine past its
+  # timeout; their own job, beside it.
+  text-io-production-entry:
+    needs: [scope, text-build]
+    if: needs.scope.outputs.text == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TELECODEX_TEST_WAIT_SCALE: "6"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Fetch the qualified receiving executable
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: telecodex-text-linux
+          path: target/release
+      - name: Verify the qualified receiving executable
+        run: |
+          chmod +x target/release/telecodex
+          (cd target/release && sha256sum --check --strict telecodex.sha256)
+          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
+      # The app reads the pictures it is sent with ffmpeg.
+      - name: Select voice dependency cache
+        id: voice-image
+        run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore voice dependency packages
+        id: voice-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/telecodex-ffmpeg-apt
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.voice-image.outputs.image }}-ffmpeg-apt-v1
+      - name: Ensure voice decoding prerequisite
+        timeout-minutes: 5
+        run: timeout 270s bash scripts/ci_media_tools.sh "$HOME/.cache/telecodex-ffmpeg-apt"
+      - name: Save voice dependency packages
+        if: steps.voice-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        continue-on-error: true
+        with:
+          path: ~/.cache/telecodex-ffmpeg-apt
+          key: ${{ steps.voice-cache.outputs.cache-primary-key }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: dashboard/requirements.lock
+      - run: python3 -m pip install -r dashboard/requirements.lock
+      - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
+      - name: The production entry of the new core with the real old engine (#Rewrite, requirement 3)
+        run: |
+          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
+          set -o pipefail
+          python3 -B tests/core_journeys/j_rewrite_entry.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_rewrite_entry
+      - name: Signed conversation publications to the tribe from the production entry (#1829)
+        run: |
+          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
+          set -o pipefail
+          python3 -B tests/core_journeys/j_publication.py target/debug/daimon-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_publication
+      - name: A conversation the production entry serves shows in DaimonApp and the Mini App (#1827)
+        run: |
+          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
+          set -o pipefail
+          python3 -B tests/core_journeys/j_app_stream.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_app_stream
+      - name: A topic born on the new core opens by itself (#1778)
+        run: |
+          command -v pstree >/dev/null || sudo apt-get install -y psmisc
+          set -o pipefail
+          python3 -B tests/core_journeys/j_topic_open.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_topic_open
+      # The same commit of DMK as in core-routes (kit).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: AlterMundi/daimon-memory-kit
+          ref: 8f1ae7c1c1d3db2c0adfa53bf65335d2510ba3dd
+          path: daimon-memory-kit
+      - name: A conversation that moved enters the harvest from its first day (#1828)
+        run: |
+          set -o pipefail
+          python3 -B tests/core_journeys/j_harvest_move.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag daimon-memory-kit 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_harvest_move
+      - name: Keep the cases that passed, for the v1 acceptance check (#1638)
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: v1-ran-text-io-production-entry
+          path: ${{ runner.temp }}/v1-ran-text-io-production-entry.txt
           if-no-files-found: error
   text-io-matrix:
     needs: [scope, text-build]
@@ -1001,7 +1063,7 @@ jobs:
           sys.exit(1 if failed else 0)
           PYTHON
   text:
-    needs: [scope, text-check, text-workers, text-build, text-io-native-returns, text-io-questions, text-io-conversation, text-io-old-engine, text-io-reverse-door, text-io-matrix, text-io-artifacts, text-io-soak-lifecycle, text-io-interaction]
+    needs: [scope, text-check, text-workers, text-build, text-io-native-returns, text-io-questions, text-io-conversation, text-io-old-engine, text-io-reverse-door, text-io-production-entry, text-io-matrix, text-io-artifacts, text-io-soak-lifecycle, text-io-interaction]
     if: always() && needs.scope.outputs.text == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -1061,6 +1123,9 @@ jobs:
           python3 -B scripts/v1_acceptance.py --summary --base-ref "$BASE_SHA"
           python3 -B scripts/v1_acceptance_test.py
           python3 -B scripts/topic_acceptance_test.py
+          python3 -B scripts/topic/open_topic_test.py
+          python3 -B scripts/topic/dedupe_backups_test.py
+          python3 -B scripts/topic/way_back_ok_test.py
           python3 -B scripts/live_probes_test.py
           python3 -B scripts/core_handoff_seed_test.py
       - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
@@ -1123,6 +1188,10 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" run_all
+      - name: What directs a conversation comes back after a compaction, through the production entry, Claude and Codex (#1914)
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/direction_checks.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" direction_checks
       - name: Conformance suite on every production adapter route (A.4, R4, M3 gate)
         run: |
           set -o pipefail
@@ -1175,7 +1244,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
-        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-engine-flag -p daimon-continuity-bridge
+        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-engine-flag -p daimon-continuity-bridge
       - name: M3 journeys, J4 Claude and Codex both ways, J8-J15 per route (M3 gate)
         if: matrix.part == 'journeys-old'
         run: |
@@ -1193,12 +1262,12 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/kit_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" kit_checks
-      # DMK's own sleep, never a copy of it: a release of theirs (v3.21.0), moved here by hand.
+      # DMK's own sleep, never a copy of it: a commit of their main (release v3.23.0 follows), moved here by hand.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         if: matrix.part == 'kit'
         with:
           repository: AlterMundi/daimon-memory-kit
-          ref: a7b40d54200557eaaf742187581c0ef05c744cc8
+          ref: 8f1ae7c1c1d3db2c0adfa53bf65335d2510ba3dd
           path: daimon-memory-kit
       - name: What a conversation of the new core lived reaches the daimon's memory (#1828)
         if: matrix.part == 'kit'
@@ -1251,7 +1320,7 @@ jobs:
   # The v1 acceptance list (#1638): every case it names passed in this run, as
   # the runners reported their cases (scripts/v1_ran.py), not as this file reads.
   v1-acceptance:
-    needs: [scope, core, core-routes, deploy-tool, text-io-old-engine, text-io-reverse-door]
+    needs: [scope, core, core-routes, deploy-tool, text-io-old-engine, text-io-reverse-door, text-io-production-entry]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1278,7 +1347,7 @@ jobs:
           TEXT: ${{ needs.scope.outputs.text }}
         run: |
           not_run=
-          if [ "$TEXT" != true ]; then not_run=j_flip_old,j_rewrite_entry,j_publication,j_app_stream,j_entry_handover,j_integradora_bridge,j_reverse_door,j_unattended_asks; fi
+          if [ "$TEXT" != true ]; then not_run=j_flip_old,j_rewrite_entry,j_publication,j_app_stream,j_entry_handover,j_integradora_bridge,j_reverse_door,j_unattended_asks,j_topic_open,j_harvest_move; fi
           python3 -B scripts/v1_acceptance.py --summary --not-run "$not_run" --record "$RUNNER_TEMP/v1-acceptance-record.json" --ran v1-ran/*/*.txt
       # What a release and a topic's move ask for (scripts/v1_acceptance.py
       # --release, scripts/topic_acceptance.py): only a complete run writes it.

@@ -35,6 +35,15 @@ pub struct BotBudget {
     pub projection_share: u64,
 }
 
+impl BotBudget {
+    /// What the bot account of a flag store may write in Telegram.
+    pub const TELEGRAM: Self = Self {
+        window_ms: 60_000,
+        capacity: 40,
+        projection_share: 24,
+    };
+}
+
 impl FlagStore {
     /// Asks for one write of `bot`'s account at `now` (milliseconds since
     /// the epoch). `None`: recorded, write now. `Some(t)`: not before `t`

@@ -284,6 +284,14 @@ K100 The adapter reports the models that the harness itself lists, for the entry
 K101 The report tool, called by the harness, opens something for the person
     and closes it; it stays in /pending when the entry starts again, and what
     they take off is told to the harness once.
+K102 A harness that waits after a compaction is given the core's answer whole
+    before its model goes on, in as many parts as it takes, tells one compaction
+    and says how much it took; with no answer, a Stop or one too long for it, it
+    goes on and says why (#1914).
+K103 A subagent that compacts is no compaction of its conversation: the core is
+    asked for nothing, and the subagent is given nothing (#1914).
+K104 Codex may run the hooks of two compactions after the second: the core is told
+    of two, not three, and gives back once (#1914).
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -307,9 +315,10 @@ import threading
 import time
 import urllib.request
 
-from routes import FIXTURE, ROUTES, adapter_args, program
+from routes import ALL_ROUTES, FIXTURE, ROUTES, adapter_args, program
 
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+import own_processes  # noqa: E402
 import run_scope  # noqa: E402
 from acceptance import gated  # noqa: E402
 
@@ -322,8 +331,8 @@ TARGET = sys.argv[1]
 
 class Worker:
     def __init__(self, route, state, harness, extra=(), stderr=subprocess.DEVNULL, before=None, env=None):
-        self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ROUTES[route][1],
-                                   '--state-dir', state, *adapter_args(route), *extra],
+        self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ALL_ROUTES[route][1],
+                                   '--state-dir', state, *adapter_args(route, target=TARGET), *extra],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env=env or {},
                                   preexec_fn=before)
         self.q = queue.Queue()
@@ -415,7 +424,7 @@ def k1():
         a.close()
         if b:
             b.close()
-        subprocess.run(['pkill', '-f', state], check=False)
+        own_processes.end(state)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -1464,7 +1473,7 @@ def k14():
                 assert (len(beats) >= 5) if alive else (len(beats) <= 3), f'{route} {text}: {len(beats)} receipts'
         finally:
             w.close()
-            subprocess.run(['pkill', '-f', state], check=False)
+            own_processes.end(state)
             shutil.rmtree(root, ignore_errors=True)
 
 
@@ -1794,7 +1803,7 @@ def left_turn(route, text, body):
             if w.p.poll() is None:
                 w.p.send_signal(signal.SIGCONT)
                 w.close()
-        subprocess.run(['pkill', '-f', state], check=False)
+        own_processes.end(state)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -2014,7 +2023,7 @@ def k24():
             for w in (a, b):
                 if w and w.p.poll() is None:
                     w.close()
-            subprocess.run(['pkill', '-f', state], check=False)
+            own_processes.end(state)
             shutil.rmtree(root, ignore_errors=True)
 
 
@@ -2219,7 +2228,7 @@ def k31_early():
             assert a.record()['early'] == [['initialize', *no], ['session/new', *no]], a.record()['early']
             a.open(native, extra)
             assert a.record()['early'] == [['initialize', *no], ['session/load', *no]], a.record()['early']
-            subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+            own_processes.end(a.state, pair='agy')
             time.sleep(0.5)
             a.run('t1', 'After its process died [fixture:asks=unlisted/other]')
             assert a.record()['early'] == [['initialize', *no], ['session/load', *no]], a.record()['early']
@@ -2235,7 +2244,7 @@ def k26():
         a.run('t1', 'Hello')
         a.w.send({'op': 'relocate', 'workspace': str(a.ws)})
         assert a.w.wait('relocated', 10), 'not relocated'
-        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        own_processes.end(a.state, pair='agy')
         time.sleep(0.5)
         a.run('t2', 'After its process died')
         a.open(native)
@@ -2253,7 +2262,7 @@ def k27():
     with Agy(chosen) as a:
         native = a.open()['native_session']
         a.run('t1', 'Hello')
-        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        own_processes.end(a.state, pair='agy')
         time.sleep(0.5)
         a.run('t2', 'After its process died')
         a.open(native, ['--option', 'model=gemini-4-neon', '--option', 'effort=low'])
@@ -2443,7 +2452,7 @@ def k28():
         assert a.w.wait('late_text', 10, a.seen), 'nothing published'
         a.submit('t2', 'Another thing')
         time.sleep(0.5)
-        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        own_processes.end(a.state, pair='agy')
         assert a.outcome('t2') == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, a.seen
         assert 'Reply' in answer(a.run('t3', 'Another thing'))[0] and a.late() == [('t1', 'Looking')], a.late()
 
@@ -2511,7 +2520,7 @@ def k28_restarted():
         a.open(native)
 
     def agent_dies(a, native):
-        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        own_processes.end(a.state, pair='agy')
         time.sleep(0.5)
 
     for then in (restart, worker_dies, agent_dies):
@@ -2888,7 +2897,7 @@ def k40():
         a.run('t1', 'Hello')
         a.w.send({'op': 'relocate', 'workspace': str(a.root)})
         assert a.w.wait('relocated', 10), 'not relocated'
-        subprocess.run(['pkill', '-f', f'muse {a.state}'], check=False)
+        own_processes.end(a.state, pair='muse')
         time.sleep(0.5)
         assert a.run('t2', 'After its process died')['result'] == 'completed', a.seen
         a.open(native)
@@ -3208,7 +3217,7 @@ def k51_restart():
     def die(a):
         a.w.p.kill()
         a.w.p.wait()
-        subprocess.run(['pkill', '-9', '-f', f'muse {a.state}'], check=False)
+        own_processes.end(a.state, pair='muse', sig=signal.SIGKILL)
 
     def close(a):
         a.w.close()
@@ -3317,7 +3326,7 @@ def k59():
             finally:
                 for w in workers:
                     w.close()
-                subprocess.run(['pkill', '-f', state], check=False)
+                own_processes.end(state)
                 shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3363,7 +3372,7 @@ def k70():
                 w.p.send_signal(signal.SIGSTOP)
                 w.p.kill()
                 w.p.wait()
-                subprocess.run(['pkill', '-KILL', '-f', str(state)], check=False)
+                own_processes.end(state, sig=signal.SIGKILL)
                 for p in state.glob('*.lost'):
                     p.rename(p.with_suffix(''))
                 w = Worker(route, str(state), 'h')
@@ -3375,7 +3384,7 @@ def k70():
             finally:
                 for w in workers:
                     w.close()
-                subprocess.run(['pkill', '-f', str(root)], check=False)
+                own_processes.end(root)
                 shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3398,7 +3407,7 @@ def gap(route, state, ws, native, tid, text, dies='die-at-save=3'):
     for request in turn(tid, text):
         w.send(request)
     assert w.p.wait(30) == 9, f'{route}: {w.p.returncode}'
-    subprocess.run(['pkill', '-f', str(state)], check=False)
+    own_processes.end(state)
     kept = [t for p in state.glob('adapter-*.json') for t in json.loads(p.read_text())['turns'] if t['turn'] == tid]
     assert [t['given'] for t in kept] == [True], f'{route}: {kept}'
     return native
@@ -3475,7 +3484,7 @@ def k77():
             finally:
                 for w in workers:
                     w.close()
-                subprocess.run(['pkill', '-f', str(root)], check=False)
+                own_processes.end(root)
                 shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3513,7 +3522,7 @@ def k79():
         finally:
             for w in workers:
                 w.close()
-            subprocess.run(['pkill', '-f', str(root)], check=False)
+            own_processes.end(root)
             shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3564,7 +3573,7 @@ fi
         finally:
             for w in workers:
                 w.close()
-            subprocess.run(['pkill', '-f', str(root)], check=False)
+            own_processes.end(root)
             shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3585,7 +3594,7 @@ def k54():
             assert words in given, f'{route}: {given}'
         finally:
             w.close()
-            subprocess.run(['pkill', '-f', state], check=False)
+            own_processes.end(state)
             shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3607,7 +3616,7 @@ def k54_resumed():
         told = json.loads(next(pathlib.Path(state).glob('native-*.json')).read_text())['told']
         assert [own(t).split('\n\n')[-1] for t in told] == ['One', 'Two', 'Three'], told
     finally:
-        subprocess.run(['pkill', '-f', state], check=False)
+        own_processes.end(state)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3659,7 +3668,7 @@ def k54_entry():
         served(lambda health, view: health['standing_identity'] == 'valid' and len(told(view)) == 2
                and own(given()) == 'I am Kit again.')
     finally:
-        subprocess.run(['pkill', '-f', str(root)], check=False)
+        own_processes.end(root)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3799,7 +3808,7 @@ def k81(route):
             if stop:
                 a.w.send({'op': 'interrupt', 'turn': tid})
             else:  # the harness dies
-                subprocess.run(['pkill', '-KILL', '-f', rf'^(\S*/)?(python|node)\S* .*{a.state}'], check=True)
+                assert own_processes.end(a.state, name=r'(python|node)\S*', sig=signal.SIGKILL)
             got = a.outcome(tid)
             assert sent(got) == [] and (stop or got['result'] != 'completed'), (how, got)
             cut = how.startswith('hold') and '=' not in how
@@ -3861,22 +3870,130 @@ def k94_inline():
         assert 'Gateway kept the whole text' not in given, given[:400]
         assert not (a.state / 'requests').exists(), 'a file was made for a harness that cannot read it'
 def k96(route):
-    with Agy((), route) as a:
+    with (Muse() if route == 'acp-muse' else Agy((), route)) as a:
         a.open()
         a.run('t1', 'Long work [fixture:compact]')
         told = [e for e in a.seen if e['event'] == 'compacted']
-        assert told and told[0].get('turn') == 't1', f'the compaction was not told with its turn: {told}'
+        assert told and told[0].get('turn') == 't1', f'the compaction was not told with its turn: {told}, of {a.seen}'
         prepare, commit = turn('t2', 'And now?')
         prepare['continuity'] = 'Last exchanges with the human:\n- human:1 wrote: Carbon plans [fixture:reply_empty]'
         a.w.send(prepare)
         a.w.send(commit)
         assert answer(a.outcome('t2')), 'a directive quoted by the record was acted on'
         given = next(t for t in history(a) if 'And now?' in t)
-        head = '[Gateway record after a compaction of your context]\nLast exchanges with the human:'
+        head = '[Gateway record, given again]\nLast exchanges with the human:'
         assert given.startswith(head), given
         assert given.index('[end of the Gateway record]') < given.index('human:1: And now?'), given
         a.run('t3', 'Plain')
         assert 'Gateway record' not in next(t for t in history(a) if 'Plain' in t)
+
+
+def wait_for(a, found, n):
+    """At least `n` of what the adapter told so far."""
+    until = time.monotonic() + 10
+    while len(found()) < n and time.monotonic() < until:
+        a.w.wait('restore_request', 0.2, a.seen)
+    assert len(found()) >= n, a.seen
+    return found()
+
+
+def k103(route):
+    with Agy((), route) as a:
+        a.open()
+        assert answer(a.run('t1', 'Work [fixture:compact=sub]'))
+        a.run('t2', 'Plain')
+        assert not [e for e in a.seen if e['event'] in ('restore_request', 'restored', 'compacted')], a.seen
+        record = json.loads(next(a.state.glob('native-*.json')).read_text())
+        assert not any(r['parts'] for r in record.get('restored', [])), record['restored']
+
+
+def k104():
+    with Agy((), 'codex') as a:
+        a.open()
+        for m in turn('t1', 'Long work [fixture:compact=twice]'):
+            a.w.send(m)
+        for n, back in enumerate(('What was lost', None), 1):
+            asks = wait_for(a, lambda: [e for e in a.seen if e['event'] == 'restore_request'], n)
+            a.w.send({'op': 'restore', 'request': asks[-1]['request'], **({'continuity': back} if back else {})})
+        assert answer(a.outcome('t1'))
+        assert len([e for e in a.seen if e['event'] == 'compacted']) == 2, a.seen
+        assert len([e for e in a.seen if e['event'] == 'restored']) == 1, a.seen
+
+
+def why_not(a):
+    return [e['why'] for e in a.seen if e['event'] == 'not_restored']
+
+
+def k102(route):
+    lost = '\n'.join(f'- human:1 wrote: line {n} of what was lost' for n in range(560))
+    for how in ('ask', 'step'):
+        with Agy((), route) as a:
+            a.open()
+            for m in turn('t1', f'Long work [fixture:compact={how}]'):
+                a.w.send(m)
+            asked = a.w.wait('restore_request', 10, a.seen)
+            assert asked, 'the harness did not ask for what it lost'
+            a.w.send({'op': 'restore', 'request': asked['request'], 'continuity': lost})
+            assert answer(a.outcome('t1'))
+            told = [e for e in a.seen if e['event'] == 'compacted']
+            assert len(told) == 1 and told[0].get('turn') == 't1', f'one compaction, told as {told}'
+            [taken] = [e for e in a.seen if e['event'] == 'restored']
+            [given] = [r['parts'] for r in json.loads(next(a.state.glob('native-*.json')).read_text())['restored']]
+            text = '\n'.join(given)
+            assert all(f'line {n} of' in text for n in range(560)), len(text)
+            assert taken['request'] == asked['request'] and taken['bytes'] > 20_000, taken
+            if route == 'codex':
+                assert len(given) == 1
+            else:
+                assert len(given) == 3 and all(len(p.encode()) < 9_800 and f'part {n} of 3' in p for n, p in enumerate(given, 1))
+            a.run('t2', 'Plain')
+    # Cut before all of it was handed over: no receipt, and the next compaction
+    # gets its own whole, also when its last hook comes first.
+    with Agy((), route) as a:
+        a.open()
+        for tid, how, word in (('t1', 'cut', 'EARLIER'), ('t2', 'back', 'LATER')):
+            for m in turn(tid, f'Long work [fixture:compact={how}]'):
+                a.w.send(m)
+            asks = wait_for(a, lambda: [e for e in a.seen if e['event'] == 'restore_request'], int(tid[1]))
+            a.w.send({'op': 'restore', 'request': asks[-1]['request'],
+                      'continuity': '\n'.join(f'- {word} {n} of what was lost' for n in range(900))})
+            assert answer(a.outcome(tid))
+            taken = [e['request'] for e in a.seen if e['event'] == 'restored']
+            assert taken == ([] if how == 'cut' else [asks[-1]['request']]), (how, taken)
+            assert len(why_not(a)) == 1 and 'the turn ended' in why_not(a)[0], why_not(a)
+        text = '\n'.join(json.loads(next(a.state.glob('native-*.json')).read_text())['restored'][-1]['parts'])
+        assert 'EARLIER' not in text and all(f'LATER {n} of' in text for n in range(900)), len(text)
+    with Agy(['--option', 'restore-wait-ms=700'], route) as a:
+        a.open()
+        a.run('t1', 'Long work [fixture:compact=ask]')  # nobody answers
+        assert not [e for e in a.seen if e['event'] == 'restored']
+        assert why_not(a) == ['the core did not answer in time'], a.seen
+        [r] = json.loads(next(a.state.glob('native-*.json')).read_text())['restored']
+        assert r['parts'] == [], r
+    if route != 'codex':  # it takes any length
+        with Agy((), route) as a:
+            a.open()
+            for m in turn('t1', 'Long work [fixture:compact=ask]'):
+                a.w.send(m)
+            asked = a.w.wait('restore_request', 10, a.seen)
+            a.w.send({'op': 'restore', 'request': asked['request'], 'continuity': 'x' * 90_000})
+            assert answer(a.outcome('t1'))
+            assert len(why_not(a)) == 1 and 'too long' in why_not(a)[0], a.seen
+            assert not [e for e in a.seen if e['event'] == 'restored']
+    # A Stop does not wait for an answer that has not come.
+    for stop in ({'op': 'interrupt', 'turn': 't1'}, {'op': 'halt', 'order': 1, 'on': True}):
+        with Agy((), route) as a:
+            a.open()
+            for m in turn('t1', 'Long work [fixture:compact=ask,slow=300]'):
+                a.w.send(m)
+            assert a.w.wait('restore_request', 10, a.seen), 'the harness did not ask for what it lost'
+            began = time.monotonic()
+            a.w.send(stop)
+            a.outcome('t1')
+            assert time.monotonic() - began < 8, 'the Stop waited for the answer'
+            assert len(why_not(a)) == 1 and 'stopped' in why_not(a)[0], why_not(a)
+            [r] = json.loads(next(a.state.glob('native-*.json')).read_text())['restored']
+            assert r['parts'] == [], r
 
 
 def k97(route):
@@ -3903,6 +4020,17 @@ def k97(route):
         a.run('t2', 'Work on [fixture:compact]')
         assert objective in go_on('c3'), 'after a compaction the objective was not given again'
         assert objective not in go_on('c4')
+        # Also after one that was given back at once, which may have cut the goal.
+        asked = a.w.wait('continuation_request', 10, a.seen)
+        a.w.send({'op': 'continuation', 'request': asked['request'], 'decision': {'decision': 'refuse', 'reason': 'busy'}})
+        for m in turn('t5', 'Work on [fixture:compact=ask]'):
+            a.w.send(m)
+        lost = a.w.wait('restore_request', 10, a.seen)
+        a.w.send({'op': 'restore', 'request': lost['request'], 'continuity': 'The goal, cut.'})
+        a.outcome('t5')
+        assert [e for e in a.seen if e['event'] == 'restored']
+        assert objective in go_on('c7'), 'a goal given back with a compaction passed for the goal itself'
+        assert objective not in go_on('c8')
         asked = a.w.wait('continuation_request', 10, a.seen)
         a.w.send({'op': 'continuation', 'request': asked['request'], 'decision': {'decision': 'refuse', 'reason': 'busy'}})
         a.w.send(goal(2, 'A new objective'))
@@ -4413,7 +4541,7 @@ def k69():
             assert got and family.replace('_', ':') in got['reason'], f'{route}: {got}'
         finally:
             w.close()
-            subprocess.run(['pkill', '-f', str(root)], check=False)
+            own_processes.end(root)
             shutil.rmtree(root, ignore_errors=True)
     # Antigravity, one adapter open: the model and its effort as `agy models`
     # names them hold before each prompt; one agy does not offer runs nothing.
@@ -4468,7 +4596,7 @@ def k69():
         assert lost and not lost.exists(), 'the lost answer never happened'
     finally:
         w.close()
-        subprocess.run(['pkill', '-f', str(root)], check=False)
+        own_processes.end(root)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -4486,7 +4614,7 @@ def k80():
             assert '--disallowedTools Artifact,ArtifactData,ArtifactComments,ArtifactCheck' in argv, f'{route}: {argv}'
         finally:
             w.close()
-            subprocess.run(['pkill', '-f', str(root)], check=False)
+            own_processes.end(root)
             shutil.rmtree(root, ignore_errors=True)
 
 
@@ -4523,7 +4651,7 @@ def k95(route, extra=()):
                 assert settings is None, argv
     finally:
         w.close()
-        subprocess.run(['pkill', '-f', str(root)], check=False)
+        own_processes.end(root)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -4699,7 +4827,12 @@ def main():
                        for r in ('codex', 'claude-sdk')),
                      ('K94 a harness that opens no file gets a long request whole', k94_inline),
                      *((f'K96 {r}: a compaction is told, and the record comes first in the next prompt',
-                        lambda r=r: k96(r)) for r in ('codex', 'claude-sdk')),
+                        lambda r=r: k96(r)) for r in ('codex', 'claude-sdk', 'acp-muse', 'agy-sdk')),
+                     *((f'K102 {r}: a harness that waits after a compaction is given what it lost, or let go',
+                        lambda r=r: k102(r)) for r in ('codex', 'claude-sdk')),
+                     *((f'K103 {r}: a subagent that compacts is no compaction of its conversation',
+                        lambda r=r: k103(r)) for r in ('codex', 'claude-sdk')),
+                     ('K104 Codex: two compactions before the hook of either are two', k104),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),

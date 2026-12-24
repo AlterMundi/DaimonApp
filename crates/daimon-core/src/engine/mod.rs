@@ -19,11 +19,14 @@ mod deadline;
 mod files;
 mod halt;
 mod handover;
+mod held;
 mod module;
 pub mod progress;
 mod queue;
 mod restart;
+mod sessions;
 pub mod status_line;
+mod topic_goal;
 mod topics;
 mod turns;
 mod wait;
@@ -58,6 +61,7 @@ pub use handover::{
     BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
     ReturnKey, WriterYield,
 };
+pub use held::HeldRequest;
 pub use module::{
     BudgetCharge, MODULE_RECORD_MAX_BYTES, ModuleCommit, ModuleCommitted, ModuleExpect,
     ModuleRefusal, ModuleSet,
@@ -105,6 +109,11 @@ pub struct CoreConfig {
     /// A consultation may name a conversation this core does not serve: the
     /// host asks it through the other engine (#1728). Off by default.
     pub outside_consult: bool,
+    /// This core's conversations may change the goal of others without the
+    /// person's message behind each change. On by default: the person's
+    /// standing grant is for every conversation of theirs, and only they
+    /// take it from one.
+    pub coordinates: bool,
     /// Sessions open only with a verified identity binding (F11).
     pub require_binding: bool,
     /// Sessions serve only with a passing conformance record (R4).
@@ -167,6 +176,9 @@ pub struct CoreConfig {
     /// ([`Core::ingress_accounted`]), so neither the human nor a Stop is
     /// overtaken by it. False (no journal): it goes on at once.
     pub ingress_gate: bool,
+    /// The owner's files that direct this conversation, given back after a
+    /// compaction.
+    pub direction: Option<std::sync::Arc<dyn crate::direction::Direction>>,
 }
 
 impl Default for CoreConfig {
@@ -181,6 +193,7 @@ impl Default for CoreConfig {
             consultation_deadline_ms: 30 * 60 * 1000,
             commission_checks: 4,
             outside_consult: false,
+            coordinates: true,
             require_binding: false,
             require_conformance: false,
             progress_message: false,
@@ -201,6 +214,7 @@ impl Default for CoreConfig {
             wait_background_grace_ms: 10 * 60 * 1000,
             wait_background_max_ms: 2 * 60 * 60 * 1000,
             ingress_gate: false,
+            direction: None,
         }
     }
 }
@@ -447,9 +461,15 @@ pub(crate) struct Link {
     pub halt: Option<Halt>,
     /// It is ended by a Stop, for what it ran by itself.
     pub stays_ended: bool,
-    /// The prepared turn that carries a continuity block, and the compaction
-    /// it repairs (1.13): given once that turn is committed.
-    pub reseed: Option<(TurnId, Timestamp)>,
+    /// The receipt of the continuity block a prepared turn carries (1.13):
+    /// given once that turn is committed.
+    pub reseed: Option<crate::model::Restoration>,
+    /// The request whose answer the harness is taking, and its receipt
+    /// (1.24).
+    pub restoring: Option<(crate::ids::RequestId, crate::model::Restoration)>,
+    /// It was started then, anew or with the session it had: its next prompt
+    /// carries the owner's files as they are when it is prepared.
+    pub began: Option<(crate::model::RestoreCause, Timestamp)>,
 }
 
 /// What a harness was asked by a Stop, and what it answered.

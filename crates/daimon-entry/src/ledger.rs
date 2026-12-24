@@ -266,7 +266,8 @@ fn direct_obligation(c: &Consultation, r: &Request, to: &ConversationKey) -> (Ob
         // five-hop limit and an arbiter's scope across entries.
         author: json!({"kind": "session_request", "consultation": c.id.as_str(), "from": from,
             "direct": true, "parent_original": r.body["parent"], "depth": c.depth,
-            "arbiter": c.scope == ConsultScope::Arbiter}),
+            "arbiter": c.scope == ConsultScope::Arbiter,
+            "words": c.words(), "goal": c.goal_change}),
         state: "open".into(),
         epoch: String::new(),
     };
@@ -1019,6 +1020,7 @@ mod tests {
             parent: None,
             depth: 0,
             arbiter: false,
+            words: None,
         }
     }
 
@@ -1266,6 +1268,7 @@ mod tests {
                     parent: None,
                     depth: 0,
                     arbiter: false,
+                    words: None,
                 },
             );
             let (turn, _) = s.start(&sid);
@@ -1593,6 +1596,17 @@ mod tests {
             (o.author["depth"].clone(), o.author["arbiter"].clone()),
             (json!(3), json!(true))
         );
+        // Asked on a stranger's words: the receiver knows.
+        assert_eq!(
+            o.author["words"],
+            json!(c.original.as_ref().map(|_| "person"))
+        );
+        c.original = None;
+        c.effective_author = Author::Human {
+            id: daimon_core::ids::HumanId::new("200"),
+        };
+        let (o, _) = direct_obligation(&c, &request_of(&c, &s.core), &to);
+        assert_eq!(o.author["words"], "another");
     }
 
     /// A progress and an answer that does not say it is the end reach whoever

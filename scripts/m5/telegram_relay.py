@@ -6,7 +6,7 @@ on loopback, adds the bot token read from a file (it never appears in a
 command line or in the core's configuration) and forwards only the writes the
 entry makes (messages, drafts and "typing"), only to the one test
 conversation, the creation of a topic in its chat (#1778) and a new name for
-the conversation's own topic (`editForumTopic`, #1825). A reaction (#1776) goes only on a message of --human in this
+the conversation's own topic, or a new icon (`editForumTopic`, #1825; the icons there are, `getForumTopicIconStickers`). A reaction (#1776) goes only on a message of --human in this
 conversation that the engine flag's journal holds for the new engine, and only
 with one of the stage emojis (or none, to take it away). A text is edited, or
 deleted, only in a message this relay sent to this conversation (#1931): it
@@ -64,9 +64,22 @@ CREATE_TOPIC = 'createForumTopic'
 CHANGES = {'editMessageText': {'chat_id', 'message_id', 'text'}, 'deleteMessage': {'chat_id', 'message_id'}}
 CREATE_TOPIC_FIELDS = {'chat_id', 'name', 'icon_color', 'icon_custom_emoji_id'}
 # The person's /rename of this conversation's own topic (#1825): only its
-# chat and thread, and only a new name.
+# chat and thread, and only a new name, or only an icon: a custom emoji's id,
+# or nothing for the default one.
 EDIT_TOPIC = 'editForumTopic'
-EDIT_TOPIC_FIELDS = {'chat_id', 'message_thread_id', 'name'}
+EDIT_TOPIC_FIELDS = {'chat_id', 'message_thread_id'}
+TOPIC_ICONS = 'getForumTopicIconStickers'
+
+
+def new_look(payload):
+    """Whether this changes the name, or the icon, and nothing else."""
+    what = set(payload) - EDIT_TOPIC_FIELDS
+    name, icon = payload.get('name'), payload.get('icon_custom_emoji_id')
+    return (what == {'name'} and isinstance(name, str) and name.strip() != '' and len(name) <= 128
+            or what == {'icon_custom_emoji_id'} and isinstance(icon, str) and len(icon) <= 64
+            and (icon == '' or icon.isascii() and icon.isdigit()))
+
+
 # The methods that upload a file, and the field that carries it.
 UPLOADS = {'sendPhoto': 'photo', 'sendVideo': 'video', 'sendAudio': 'audio', 'sendDocument': 'document'}
 # The largest file the entry is given by default (--max-download): what a local
@@ -344,12 +357,12 @@ def main():
                     note({'refused': method, 'reason': 'not a topic of this chat'})
                     return self.reply(403, {'ok': False, 'description': 'relay: not a topic of this chat'})
             elif method == EDIT_TOPIC and self.path == '/bot/' + EDIT_TOPIC:
-                name = payload.get('name') if isinstance(payload, dict) else None
                 if (not isinstance(payload, dict) or payload.get('chat_id') != a.chat
-                        or payload.get('message_thread_id') != a.thread or set(payload) - EDIT_TOPIC_FIELDS
-                        or not isinstance(name, str) or not name.strip() or len(name) > 128):
-                    note({'refused': method, 'reason': 'not a new name of this topic'})
-                    return self.reply(403, {'ok': False, 'description': 'relay: not a new name of this topic'})
+                        or payload.get('message_thread_id') != a.thread or not new_look(payload)):
+                    note({'refused': method, 'reason': 'not a new name or icon of this topic'})
+                    return self.reply(403, {'ok': False, 'description': 'relay: not a new name or icon of this topic'})
+            elif method == TOPIC_ICONS and self.path == '/bot/' + TOPIC_ICONS and payload == {}:
+                pass  # Reads what every bot may read; it names no chat.
             elif method == REACTION and self.path == '/bot/' + REACTION:
                 if not isinstance(payload, dict) or not reacts(a.journal, f'{a.chat}:{a.thread}', a.chat,
                                                                 a.thread, a.human, payload):

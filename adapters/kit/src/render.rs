@@ -17,24 +17,22 @@ pub fn input(i: &TurnInput) -> String {
 /// One input, with its place where it is told.
 fn framed(i: &TurnInput, place: Option<&str>) -> String {
     let place = place.map_or_else(String::new, |p| format!(" [{}]", p.replace('\n', " ")));
-    let from = match i.surface {
-        Some(Surface::Telegram) => " (from Telegram)",
-        Some(Surface::Web) => " (from DaimonApp web)",
-        Some(Surface::Matrix) => " (from Matrix)",
-        Some(Surface::Internal) | None => "",
+    let (how, quoted) = match &i.kind {
+        InputKind::Text => ("", i.quoted.as_ref()),
+        InputKind::QuotedReply { quoted } => ("", Some(quoted)),
+        InputKind::VoiceTranscript => (" (voice transcript)", i.quoted.as_ref()),
+        InputKind::File => (" (file)", i.quoted.as_ref()),
     };
-    let how = match &i.kind {
-        InputKind::Text => String::new(),
-        InputKind::QuotedReply { quoted } => format!(" (replying to {})", json!(quoted)),
-        InputKind::VoiceTranscript => " (voice transcript)".into(),
-        InputKind::File => " (file)".into(),
-    };
+    let replying = quoted.map_or_else(String::new, |q| format!(" (replying to {})", json!(q)));
     // Who wrote it, where the core resolved the person: by the client's
     // identifier, never guessed; "authenticated" only where the door said it
     // carried that identifier, never from the absence of a word.
     let who = match &i.speaker {
-        Some(speaker) => speaker_frame(&i.author, speaker),
-        None => format!("{}{from}", i.author),
+        Some(speaker) => speaker_frame(&i.author, speaker, &written_with(i, &speaker.client)),
+        None => match i.surface {
+            Some(Surface::Internal) | None => i.author.clone(),
+            Some(s) => format!("{} (from {})", i.author, written_with(i, s.client())),
+        },
     };
     let forwarded = i.forwarded.as_ref().map_or_else(String::new, |by| {
         format!(
@@ -42,7 +40,7 @@ fn framed(i: &TurnInput, place: Option<&str>) -> String {
             json!(by)
         )
     });
-    let mut s = format!("{who}{how}{forwarded}{place}: {}", i.text);
+    let mut s = format!("{who}{how}{replying}{forwarded}{place}: {}", i.text);
     for a in &i.attachments {
         let _ = write!(s, "\n[attachment: {a:?}]");
     }
@@ -55,10 +53,25 @@ fn framed(i: &TurnInput, place: Option<&str>) -> String {
         .replace('\n', "\n    ")
 }
 
-/// Who wrote an original, by what its door said of the author.
-fn speaker_frame(author: &str, speaker: &daimon_core::contract::Speaker) -> String {
+/// What a person wrote with: the door, the client in its own word where that
+/// says more, and its class of device or that it is not known.
+fn written_with(i: &TurnInput, door: &str) -> String {
+    let said = i.client.as_ref();
+    let door = client(door);
+    let name = match said.map(|c| client(&c.surface)) {
+        Some(own) if own != door => format!("{door} with {own}"),
+        _ => door.to_owned(),
+    };
+    match said.and_then(|c| c.device.as_ref()) {
+        Some(device) => format!("{name} on a {device}"),
+        None => format!("{name}, device not known"),
+    }
+}
+
+/// Who wrote an original, by what its door said of the author; `through` is
+/// what they wrote with.
+fn speaker_frame(author: &str, speaker: &daimon_core::contract::Speaker, through: &str) -> String {
     use daimon_core::model::AuthorEvidence;
-    let through = client(&speaker.client);
     if speaker.member {
         return format!(
             "A member of the tribe (through {through}; who wrote it is not recorded, and it is not presumed to be your paired human)"
@@ -75,7 +88,7 @@ fn speaker_frame(author: &str, speaker: &daimon_core::contract::Speaker) -> Stri
             )
         }
         (Some(AuthorEvidence::Presumed), paired) => format!(
-            "{author} (presumed to be {}: this {through} door carried no author, and nothing authenticated who wrote it)",
+            "{author} (through {through}; presumed to be {}: that door carried no author, and nothing authenticated who wrote it)",
             match (&speaker.name, paired) {
                 (Some(name), true) => format!("{name}, your paired human"),
                 (None, true) => "your paired human".to_string(),
@@ -99,7 +112,9 @@ fn speaker_frame(author: &str, speaker: &daimon_core::contract::Speaker) -> Stri
 pub fn client(name: &str) -> &str {
     match name {
         "telegram" => "Telegram",
-        "web" => "DaimonApp web",
+        "web" | "daimonapp-web" => "DaimonApp web",
+        "holodeck" => "Holodeck",
+        "deploy-canary" => "daimon-deploy canary",
         "matrix" => "Matrix",
         other => other,
     }
@@ -281,7 +296,7 @@ pub fn compacted(block: &str) -> String {
 }
 
 /// What frames the continuity block (#1802).
-pub const COMPACTED: &str = "[Gateway record after a compaction of your context]";
+pub const COMPACTED: &str = "[Gateway record, given again]";
 /// Its end.
 pub const COMPACTED_END: &str = "[end of the Gateway record]";
 

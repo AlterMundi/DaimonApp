@@ -187,6 +187,13 @@ def old_fixture():
                     send({'id': m['id'], 'result': {'turn': {'id': turn}}})
                     self.broadcast(thread, 'turn/started', {'turn': {'id': turn, 'status': 'inProgress'}})
                     return True
+                if self.routed and 'Transport provenance: ' not in text:  # written in its own topic, not routed to it
+                    thread = m['params']['threadId']
+                    turn = self.runs[thread] = f'direct-{m["id"]}-{thread}'
+                    send({'id': m['id'], 'result': {'turn': {'id': turn}}})
+                    self.broadcast(thread, 'turn/started', {'turn': {'id': turn, 'status': 'inProgress'}})
+                    self.reply(thread, turn, 'Served by the old engine.')
+                    return True
             return super().handle_extra_rpc(m, send)
 
         def reply(self, thread, turn, text):
@@ -198,7 +205,7 @@ def old_fixture():
 
 
 class Rig:
-    def __init__(self, cross_engine, door=False, app=False):
+    def __init__(self, cross_engine, door=False, app=False, flag=None, settings=None):
         self.tmp = tempfile.TemporaryDirectory(prefix='core-rewrite-entry-')
         self.root = pathlib.Path(self.tmp.name)
         self.store = self.root / 'flag.sqlite'
@@ -209,6 +216,8 @@ class Rig:
                 self.door = self.root / 'door' / 'door.sock'
                 self.door.parent.mkdir(mode=0o700)
                 fh.write(f'doors = {{ "100:8" = "{self.door}" }}\n')
+            if flag:  # more of [engine_flag], which names paths of this rig
+                fh.write(flag(self.root))
         self.proc = None
         j = self.j
         # The app's conversation has a native thread, as a served general has.
@@ -238,6 +247,7 @@ class Rig:
             'core': {'turn_deadline_ms': 20000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
             'cross_engine': cross_engine,
             'control_secret': str(control),
+            **(settings or {}),
         }
         if door:
             self.config['door'] = str(self.door)
@@ -745,6 +755,28 @@ def isolated_start(x):
     settled_by_the_operator(x, lost)
     long_answer(x)
     stop_after_unreadable_recovery(x)
+
+
+def quotes_arrive(x):
+    """2q. What a person replies to reaches the new core whole, though this
+    engine's own copy of the message keeps no file and no part of a text; a
+    first message, which Telegram says replies to the Topic's creation, quotes
+    nothing."""
+    letter = {'message_id': 900, 'caption': 'For Ana', 'document': {'file_id': 'd1', 'file_unique_id': 'd1', 'file_name': 'letter.pdf'}}
+    replies = [('the part', {'reply_to_message': {'message_id': 901, 'text': 'Red or blue, or both?'},
+                             'quote': {'text': 'or both', 'position': 13, 'is_manual': True}}, 'or both'),
+               ('the file', {'reply_to_message': letter}, '[document letter.pdf] For Ana'),
+               ('the whole', {'reply_to_message': {'message_id': 902, 'text': 'Red or blue?'}}, 'Red or blue?'),
+               ('no quote', {'reply_to_message': {'message_id': 8, 'forum_topic_created': {'name': 'Rewrite', 'icon_color': 1}}}, None)]
+    told = {}
+    for what, fields, _ in replies:
+        n = x.j.admit(f'About {what}', topic=8, message_fields=fields)
+        [o] = wait(f'{what} is an original', lambda n=n: x.originals(lambda o: o.get('dedup') == f'tg:{n}'), 30)
+        told[what] = o['kind'].get('quoted')
+        # Answered before the next, which would else join its turn.
+        wait(f'{what} is answered', lambda n=n: x.originals(lambda o: o.get('dedup') == f'tg:{n}' and o['outcome'] == 'settled'), 60)
+    assert told == {what: quoted for what, _, quoted in replies}, told
+    report('2q a quoted file and a quoted part of a text reach the new core', {'quoted': len(told) - 1})
 
 
 def settled_by_the_operator(x, lost):
@@ -1303,7 +1335,7 @@ def app_commands_hold(x):
     counts = {'reasons_name_it': sum(r.startswith(('#Beta', '#Nobody')) for r in reasons), 'answers': len(told('Status of Rewrite')),
               'goal_untouched': goal()['revision'] == revision, 'model_read': x.old_read('/status', 'entry-native') + x.harness_read('/status')}
     assert counts == {'reasons_name_it': 4, 'answers': 1, 'goal_untouched': True, 'model_read': 0}, (counts, reasons)
-    report('B2 a command goes to the name the Topic has now or nowhere', counts)
+    report('B2 a command typed in the app goes to the name the Topic has now or nowhere', counts)
 
     # B3. A page that shows another generation of the entry.
     page = app.binding
@@ -1529,6 +1561,33 @@ def app_settings(x):
     assert counts == {'answers': [1, 1, 1, 1], 'options': ['effort=low'], 'new_native_session': True,
                       'answered_in_the_app': 0, 'read_by_the_model': 0}, counts
     report('D3 the same commands typed in Telegram', counts)
+
+    # D4. The name changed in Telegram's own interface, and the bot's own echo.
+    said = len(x.bot.sent)
+    with x.j.lock:
+        for who, bot, name in ((100, False, 'PlanU'), (7, True, 'Echo')):
+            x.j.sequence += 1
+            x.j.updates.append({'update_id': x.j.sequence, 'message': {
+                'message_id': x.j.sequence, 'message_thread_id': 8, 'chat': {'id': 100, 'type': 'private'},
+                'from': {'id': who, 'is_bot': bot, 'first_name': 'Fixture'},
+                'forum_topic_edited': {'name': name, 'icon_custom_emoji_id': '1111'}}})
+    wait('the app shows that name', lambda: names() == ['PlanU'], 60)
+    time.sleep(2)
+    shown = told('/status', 'Status of PlanU (new engine)')
+    counts = {'app': names(), 'icon': 'Icon: 🚀' in shown, 'posts': len(x.bot.sent) - said,
+              'read_by_the_model': x.harness_read('PlanU')}
+    assert counts == {'app': ['PlanU'], 'icon': True, 'posts': 0, 'read_by_the_model': 0}, counts
+    report('D4 a name and an icon changed in Telegram itself reach the entry and the app', counts)
+
+    # D5. The same question typed in the Topic itself.
+    before = len(app.answers())
+    x.say('/status')
+    status = wait('/status on Telegram', lambda: x.posts('Status of PlanU (new engine)'), 60)
+    time.sleep(2)
+    counts = {'posts': len(x.posts('Status of PlanU (new engine)')), 'icon': 'Icon: 🚀' in status[0]['text'],
+              'answered_in_the_app': len(app.answers()) - before}
+    assert counts == {'posts': 1, 'icon': True, 'answered_in_the_app': 0}, counts
+    report('D5 /status typed in Telegram names the Topic as it is now', counts)
 
 
 def number(commission):
@@ -1922,6 +1981,8 @@ def main():
     x = Rig(cross_engine=False, app=True)
     try:
         app_pending(x)
+        # Here, as isolated_start's rows need the chat's writes of a minute.
+        quotes_arrive(x)
     except BaseException:
         print(x.tail())
         raise

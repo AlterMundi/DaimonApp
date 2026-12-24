@@ -62,10 +62,12 @@ usage: j_entry_alerts.py <daimon-test-entry> <daimon-reference-adapter>
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
 
+import own_processes
 from harness import run
 from j_files import ADAPTER, BIN, CHAT, KEY, Rig, breakable, wait
 
@@ -394,7 +396,7 @@ def session_does_not_open():
         x.say('Hello')
         wait('the answer', lambda: x.texts('said "Hello"'))
         (x.root / 'broken').touch()
-        subprocess.run(['pkill', '-f', f'{pathlib.Path(ADAPTER).name} .*{x.root}'], check=True)
+        assert own_processes.end(x.root, name=re.escape(pathlib.Path(ADAPTER).name))
         x.say('Anybody?')
         [opened] = wait('the incident', lambda: published(x), 30)
         assert (opened['phase'], opened['processing_state'], opened['problem_code']) == (

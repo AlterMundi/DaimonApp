@@ -2542,6 +2542,7 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
                 .store
                 .interaction_captured_media(&i.id, i.human_id)?;
             let files = super::new_core::staged_files(app, &files, visual.as_ref())?;
+            let client = app.shared.store.interaction_client_surface(&i.id, human)?;
             let route = app.shared.engine_flag.admit(
                 i.target,
                 crate::engine_flag::EntryPoint::SessionRequest,
@@ -2550,7 +2551,7 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
                 || {
                     serde_json::json!({
                         "instruction": i.id, "dedup": dedup, "text": i.text, "author": human,
-                        "files": files,
+                        "files": files, "client": client,
                         "return": super::new_core::web_return(entry, &source.event_id),
                     })
                 },
@@ -2622,7 +2623,7 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         payload
     };
     if let (Some(door), Some((_, obligation, visible))) = (door, &request) {
-        return hand_through_door(app, &i, door, obligation, *visible, payload()).await;
+        return hand_through_door(app, &i, &door, obligation, *visible, payload()).await;
     }
     let route = app.shared.engine_flag.admit(
         i.target,

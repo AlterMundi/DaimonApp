@@ -274,6 +274,29 @@ from its deadline (`consultation_deadline_ms`) on, the conversation is told that
 it is still open, and it can close it (`report`). An answer the old engine
 still gives is its result.
 
+### 4d. Its memory: the harvest from its first day (#1828)
+
+A topic that moved enters the daimon's memory harvest on the day it moves, once
+its entry has answered: one question per sleep, collected by the next sleep,
+written in the memory by hand (DMK's `consolidate --apply`). What was lived
+before the move is not harvested now: it stays in the old engine's store. It
+needs the DMK release whose changelog says that a moved Topic is asked only about
+what it lived in the new core; with an earlier one the question goes back
+to before the move and a memory can be written twice.
+
+1. In the harvest profile (`profile` in `sueno.json`), add to
+   `inventory[].entries`: `{"entry": "$ST/entry.json", "name": "NAME", "conversation": "$KEY"}`,
+   and to `transcript_roots` the native transcripts of its harness, if they are not there.
+2. In `sueno.json`, add `$ST/entry.json` to `watch.entries`, so that no sleep
+   starts while the person writes in it.
+3. `session_harvest.py status --profile PROFILE` reads the profile and changes
+   nothing. A profile it refuses holds every sleep: put the kept copy back.
+4. After the next sleep, its report (`state_dir/nights/DATE/report.md`) names the
+   topic, with the time its first question starts from: not before the move.
+
+To take it out, remove the pair from the profile (`entries`). Its answers
+stay, and its items not applied yet are held until it is there again.
+
 ## 5. Verify the requirements
 
 **1. One writer, one entry.**

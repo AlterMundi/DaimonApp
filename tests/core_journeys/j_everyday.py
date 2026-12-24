@@ -28,10 +28,12 @@ usage: j_everyday.py <daimon-test-entry> <daimon-reference-adapter>
 import contextlib
 import json
 import pathlib
+import re
 import sqlite3
 import subprocess
 import time
 
+import own_processes
 from harness import WAIT_SCALE, run
 from j_direct import pair
 from j_files import ADAPTER, Rig, breakable, wait
@@ -205,7 +207,7 @@ def told_once():
         x.say('Hello')
         wait('the answer', lambda: x.texts('said "Hello"'))
         (x.root / 'broken').touch()
-        subprocess.run(['pkill', '-f', f'{pathlib.Path(ADAPTER).name} .*{x.root}'], check=True)
+        assert own_processes.end(x.root, name=re.escape(pathlib.Path(ADAPTER).name))
         said = [f'Message {i}' for i in range(1, 6)]
         for text in said:
             x.say(text)

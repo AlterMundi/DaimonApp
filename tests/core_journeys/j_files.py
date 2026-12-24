@@ -118,9 +118,9 @@ class Rig:
         self.entry.wait(10)
         self.start()
 
-    def say(self, text=None, control=None, kind='human', **extra):
+    def say(self, text=None, control=None, kind='human', update=None, **extra):
         self.n += 1
-        update = {'update_id': self.n, 'message': {
+        update = {**(update or {}), 'update_id': self.n, 'message': {
             'message_id': self.n, 'chat': {'id': CHAT}, 'message_thread_id': self.thread, 'from': {'id': 100}, **extra}}
         if text is not None:
             update['message']['text'] = text

@@ -42,7 +42,7 @@ class DmkSleep:
             'inventory': [{'kind': 'core-entries', 'owner': BEING, 'entries': [
                 {'entry': str(entry), 'name': f'topic-{n}', 'conversation': conversation}
                 for n, (entry, conversation) in enumerate([(self.root / 'entry.json', key), *others])]}],
-            'budget': {'max_sessions_per_night': 1, 'min_completed_turns': 2, 'initial_lookback_days': 2},
+            'budget': {'max_sessions_per_night': 1, 'min_completed_turns': 2, 'initial_lookback_days': 30},
             'routing': {'dmk': {'memoryctl': str(scripts / 'memoryctl.py'), 'binding': str(self.root / 'binding.json'),
                                 'labels': str(self.root / 'labels.json'), 'pool': 'main'}}})
         self.sueno = self.write('sueno.json', {
@@ -92,6 +92,10 @@ class DmkSleep:
         """The silence is seen, and the sleep it starts does its part."""
         return self.dmk('sueno_watch.py', 'check', '--config', self.sueno), \
             self.dmk('harvest_sueno.py', 'night', '--config', self.sueno)
+
+    def report(self):
+        """What the owner reads of the last night."""
+        return max(self.root.glob('harvest/nights/*/report.md')).read_text()
 
     def keep(self, request):
         """What the owner runs in the morning: the answer is read, then written."""

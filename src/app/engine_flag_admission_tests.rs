@@ -35,6 +35,7 @@ fn flagged_app_cross(cross_engine: bool) -> (App, NamedTempFile, TempDir, FlagSt
         topics: vec!["*".into()],
         cross_engine,
         doors: Default::default(),
+        new_topic_door: None,
     }))
     .unwrap();
     for k in [A, B] {
@@ -1778,8 +1779,8 @@ async fn an_app_file_reaches_a_new_core_general_as_its_bytes() {
     .remove(0);
     for text in ["Leé esto", ""] {
         let id = uuid::Uuid::now_v7().to_string();
-        let request =
-            json!({"binding": page_binding(&app), "id": id, "text": text, "files": [file]});
+        let request = json!({"binding": page_binding(&app), "id": id, "text": text, "files": [file],
+                   "client": {"surface": "holodeck", "device": "tablet"}});
         let answer = conversation_inputs::command_input(&app, 100, &format!("submit {request}"))
             .await
             .unwrap();
@@ -1789,6 +1790,11 @@ async fn an_app_file_reaches_a_new_core_general_as_its_bytes() {
     assert_eq!(journal.len(), 2, "{journal:?}");
     for item in &journal {
         let files = item.payload["files"].as_array().unwrap();
+        // Where the person wrote and on what goes with it, as the client said.
+        assert_eq!(
+            item.payload["client"],
+            json!({"surface": "holodeck", "device": "tablet"})
+        );
         assert_eq!(files.len(), 1, "{:?}", item.payload);
         assert_eq!(files[0]["name"], "informe.pdf");
         assert_eq!(files[0]["media_type"], "application/pdf");
@@ -1800,6 +1806,76 @@ async fn an_app_file_reaches_a_new_core_general_as_its_bytes() {
         .unwrap();
         assert_eq!(staged, b"%PDF-1.4\nfixture\n%%EOF");
     }
+}
+
+/// A message for a topic of the new core, from the app's general: what the
+/// client said of itself goes with it.
+#[tokio::test]
+async fn a_message_routed_to_a_new_core_topic_says_what_it_was_written_with() {
+    let (app, _db, _dir, driver) = general_with_bee(Engine::New);
+    let said = json!({"surface": "daimonapp-web", "device": "phone"});
+    let destinations = app
+        .shared
+        .store
+        .conversation_workspace_destinations(100, A)
+        .unwrap();
+    let mut bee = destinations["items"].as_array().unwrap().iter();
+    let bee = bee.find(|v| v["audio_key"] == "100:8").unwrap()["destination"].clone();
+    let request = json!({"binding": page_binding(&app), "id": uuid::Uuid::now_v7().to_string(),
+        "text": "para vos", "client": said, "reply": bee});
+    let sent = conversation_inputs::command_input(&app, 100, &format!("submit {request}"))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if !given(&driver, B).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let [item] = &given(&driver, B)[..] else {
+        panic!("not journaled once: {sent}")
+    };
+    assert_eq!(item.entry, EntryPoint::SessionRequest);
+    assert_eq!(item.payload["client"], said, "{:?}", item.payload);
+}
+
+/// A voice capture's transcript: voice, with the device its client said.
+#[tokio::test]
+async fn a_voice_capture_for_the_new_core_says_what_it_was_spoken_into() {
+    let (app, _db, _dir, driver) = general_on(Engine::New);
+    let store = &app.shared.store;
+    let spoken = |client: Option<Value>| {
+        let id = uuid::Uuid::now_v7().to_string();
+        let binding = page_binding(&app).as_str().unwrap().to_owned();
+        let mut input = store
+            .conversation_input_capture(100, A, &binding, &id, "dicho")
+            .unwrap()
+            .0;
+        store
+            .conversation_input_record_client(
+                &mut input,
+                client.map(|c| serde_json::from_value(c).unwrap()),
+            )
+            .unwrap();
+        input.voice = Some(crate::store::ConversationVoice {
+            transcription_profile: None,
+            avatar_interrupt: None,
+            preserve_original: None,
+            audio_sha256: "b".repeat(64),
+            mime: "audio/webm".into(),
+            capture_stop: None,
+            transcription: None,
+        });
+        new_core::journal_input(&app, &input).unwrap();
+        driver.journal(&key(A)).unwrap().pop().unwrap().payload
+    };
+    let phone = spoken(Some(json!({"surface": "daimonapp-web", "device": "phone"})));
+    assert_eq!(phone["voice"], true);
+    assert_eq!(
+        phone["client"],
+        json!({"surface": "voice", "device": "phone"})
+    );
+    assert_eq!(spoken(None)["client"], json!({"surface": "voice"}));
 }
 
 /// SabioAstra r6 #1797-1: a control whose selection names no conversation
@@ -2277,6 +2353,7 @@ async fn a_submission_sent_again_keeps_its_first_conversation() {
                 topics: vec!["*".into()],
                 cross_engine: false,
                 doors: Default::default(),
+                new_topic_door: None,
             }))
             .unwrap();
         let again = submitted(&app, &id, &page, text).await.unwrap();
@@ -2517,4 +2594,185 @@ async fn a_forwarded_stop_never_aborts_a_move_nor_passes_what_waits() {
         Box::pin(telegram_ingress::run_journaled_update(&app, own)).await;
         assert!(driver.handover(&key(A)).unwrap().is_none(), "{text}");
     }
+}
+
+/// #1778: with the switch on, a topic the paired human opens belongs to the
+/// new engine before they write in it, and what they write waits in the
+/// journal. With it off, or for a topic this configuration names, nothing
+/// changes.
+#[tokio::test]
+async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch() {
+    let update = |id: i64, topic: i64, more: Value| -> crate::telegram::Update {
+        let mut message = json!({"message_id":id,"message_thread_id":topic,
+            "chat":{"id":100,"type":"private"},"from":{"id":100,"is_bot":false,"first_name":"Human"}});
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        serde_json::from_value(json!({"update_id":id,"message":message})).unwrap()
+    };
+    let created = json!({"forum_topic_created":{"name":"Garden","icon_color":123}});
+    // On with nobody to open it (no timer), it stays here too: it is served.
+    // And with no valid report of its class, it would be born with less.
+    for (on, opener, class, entry, born) in [
+        (true, true, true, false, true),
+        (true, true, true, true, false),
+        (true, true, false, false, false),
+        (true, false, true, false, false),
+        (false, true, true, false, false),
+        (false, false, false, false, false),
+    ] {
+        let (mut app, _db, dir, mut driver) = flagged_app();
+        if opener {
+            driver.opener_worked(now()).unwrap();
+        }
+        let until = if class { now() + 60_000 } else { now() - 1 };
+        let accepted = json!({"commit": "c", "report_sha256": "r", "words": {},
+            "until": until, "class": "class:goal"});
+        rusqlite::Connection::open(dir.path().join("flag.sqlite"))
+            .unwrap()
+            .execute(
+                "INSERT INTO meta VALUES('common_topic', '{\"class\":\"class:goal\"}'), ('class:goal', ?1)",
+                [accepted.to_string()],
+            )
+            .unwrap();
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        let entry_topic = if entry { 88 } else { 7 };
+        shared.config.interaction = super::tests::cold_interaction_config(
+            dir.path().join("unused.sqlite"),
+            dir.path().into(),
+            100,
+        )
+        .interaction;
+        shared.config.interaction.as_mut().unwrap().topic_id = entry_topic;
+        shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
+            store: dir.path().join("flag.sqlite"),
+            topics: vec!["*".into()],
+            cross_engine: false,
+            doors: Default::default(),
+            new_topic_door: on.then(|| "/run/t{thread}/door.sock".into()),
+        }))
+        .unwrap();
+        app.process_update(update(2000, 88, created.clone()))
+            .await
+            .unwrap();
+        let k = SessionKey::new(100, Some(88));
+        let owner = driver.owner(&key(k)).unwrap();
+        assert_eq!(
+            owner.engine == Engine::New,
+            born,
+            "{on} {opener} {class} {entry}"
+        );
+        assert!(app.shared.store.get_session(k).unwrap().is_some());
+        let named = driver.conversation_named("garden").unwrap();
+        assert_eq!(named.is_some(), born);
+        if born {
+            let route = app
+                .shared
+                .engine_flag
+                .admit(
+                    k,
+                    EntryPoint::Telegram,
+                    IngressKind::Human,
+                    "tg:2001",
+                    || json!({}),
+                )
+                .unwrap();
+            assert_eq!(route, crate::engine_flag::Route::Journaled);
+            assert_eq!(driver.waiting().unwrap().len(), 1);
+        }
+    }
+}
+
+/// #1778: a topic a conversation of the new engine created is found here by
+/// its name before anyone writes in it.
+#[tokio::test]
+async fn a_topic_the_new_engine_created_is_known_by_its_name() {
+    let (mut app, db, dir, mut driver) = flagged_app();
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.config.interaction = super::tests::cold_interaction_config(
+        dir.path().join("unused.sqlite"),
+        dir.path().into(),
+        100,
+    )
+    .interaction;
+    let k = SessionKey::new(100, Some(88));
+    driver.assign(&key(k), Engine::New, now()).unwrap();
+    driver
+        .register_conversation(&key(k), "Garden", now())
+        .unwrap();
+    for door in [None, Some("/run/t{thread}/door.sock".to_string())] {
+        let on = door.is_some();
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
+            store: dir.path().join("flag.sqlite"),
+            topics: vec!["*".into()],
+            cross_engine: false,
+            doors: Default::default(),
+            new_topic_door: door,
+        }))
+        .unwrap();
+        telegram_ingress::know_born_topics(&app).unwrap();
+        let flag = &app.shared.engine_flag;
+        // With the switch off nothing here changes: it is not known.
+        assert_eq!(flag.refuses_cross_engine(k).unwrap(), !on);
+        assert_eq!(flag.door(k).unwrap().is_some(), on);
+        // As it starts, this Gateway says for the gate what it runs with.
+        flag.name_store(db.path()).unwrap();
+        assert_eq!(driver.new_topics(now()).unwrap()["gateway"], json!(on));
+        let session = app.shared.store.get_session(k).unwrap();
+        assert_eq!(session.is_some(), on);
+        let Some(session) = session else { continue };
+        assert_eq!(session.session_title.as_deref(), Some("Garden"));
+        let profile = routing::profile(&app.shared).unwrap();
+        assert_eq!(
+            app.shared
+                .store
+                .interaction_select(&profile, "Garden")
+                .unwrap(),
+            [k]
+        );
+    }
+}
+
+/// #1778: the gate of a birth reads here what this engine served of a topic:
+/// its messages as this engine keeps them, with every key of a topic's life
+/// null in an ordinary one. Its opening, and a message handed to its owner, are
+/// none.
+#[test]
+fn what_this_engine_served_of_a_topic_is_its_history() {
+    let (app, db, _dir, driver) = flagged_app();
+    driver.name_old_store(db.path()).unwrap();
+    let k = SessionKey::new(100, Some(88));
+    let keep = |id: i64, more: Value| {
+        let mut message = json!({"message_id":id,"message_thread_id":88,
+            "chat":{"id":100,"type":"private"},"from":{"id":100,"is_bot":false,"first_name":"Human"}});
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let update = serde_json::from_value(json!({"update_id":id,"message":message})).unwrap();
+        assert!(app.shared.store.admit_update(&update).unwrap());
+    };
+    let history = || driver.old_history(&key(k)).unwrap();
+    keep(
+        1,
+        json!({"forum_topic_created":{"name":"Garden","icon_color":1}}),
+    );
+    app.shared.store.begin_update(1).unwrap();
+    keep(2, json!({"text":"for its owner"}));
+    app.shared.store.mark_update_journaled(2).unwrap();
+    assert_eq!(history(), 0);
+    keep(3, json!({"text":"served here"}));
+    app.shared.store.begin_update(3).unwrap();
+    let kept: String = rusqlite::Connection::open(db.path())
+        .unwrap()
+        .query_row(
+            "SELECT payload_json FROM incoming_updates WHERE update_id = 3",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(kept.contains("\"forum_topic_edited\":null"), "{kept}");
+    assert_eq!(history(), 1);
 }
