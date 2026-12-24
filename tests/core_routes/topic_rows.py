@@ -403,7 +403,7 @@ def offered():
         x.say('Work one')
         wait('the answer', lambda: settled(x, 'Work one'))
         lines = status(x)
-        for line in ('Context: 1% used (15 of 200000 tokens)', 'Models it offers: default, one, two, opus',
+        for line in ('Context: 1% used (15 of 200000 tokens)', 'Models it offers: default, one, two',
                      "The harness's own commands (2, not run from here): compact, context"):
             assert line in lines, (line, lines)
 

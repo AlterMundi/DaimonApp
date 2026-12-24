@@ -948,7 +948,7 @@ class Sdk(Harness):
                     self.respond(ev['request_id'], {
                         'commands': [{'name': 'compact'}, {'name': 'context'}], 'models': [
                             {'value': 'default', 'resolvedModel': 'fixture-one'}, {'value': 'one', 'resolvedModel': 'fixture-one'},
-                            {'value': 'two'}, {'value': 'opus'}],
+                            {'value': 'two'}],
                         'claude_code_version': version.read_text() if version.exists() else json.loads(SAMPLE.read_text())['claude']})
                 elif req.get('subtype') == 'interrupt':
                     self.end_agents()
