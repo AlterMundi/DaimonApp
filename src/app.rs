@@ -688,6 +688,7 @@ impl App {
         }
         .unwrap_or(0);
         let engine_flag = crate::engine_flag::EngineFlag::open(config.engine_flag.as_ref())?;
+        engine_flag.name_store(&config.db_path)?;
         Ok(Self {
             shared: Arc::new(AppShared {
                 heartbeat_loop: StdMutex::new(None),

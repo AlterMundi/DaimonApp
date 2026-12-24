@@ -2,13 +2,16 @@
 """What the acceptance report of a conversation counts, and what it refuses."""
 import contextlib
 import json
+import os
 import pathlib
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import unittest.mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import topic_acceptance as report  # noqa: E402
@@ -17,7 +20,7 @@ import v1_acceptance  # noqa: E402
 COMMIT = 'a' * 40
 SCHEMA = '''
 CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, creator_user_id INTEGER);
-CREATE TABLE incoming_updates(update_id INTEGER, payload_json TEXT, forwarded_origin_json TEXT, legacy_forward_context_json TEXT, status TEXT DEFAULT 'started');
+CREATE TABLE incoming_updates(update_id INTEGER, payload_json TEXT, forwarded_origin_json TEXT, legacy_forward_context_json TEXT);
 CREATE TABLE conversation_inputs(human_id INTEGER, session_id INTEGER, doc TEXT);
 CREATE TABLE live_context(chat INTEGER, topic INTEGER);
 CREATE TABLE interaction_matrix_inbox(entry_session INTEGER);
@@ -40,6 +43,10 @@ INSERT INTO sessions VALUES(1, 100, 8, 100), (2, 100, 9, 100);
 '''
 
 
+# Whether new topics open by themselves on a host, as `daimon-engine-flag STORE new-topics` says it.
+OFF = {'on': False, 'gateway': False, 'opener': False}
+
+
 class Report(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -59,16 +66,24 @@ class Report(unittest.TestCase):
         self.gateway, self.owner = self.dir / 'gateway.toml', self.dir / 'owner.json'
         self.gateway.write_text(f'[codex]\n[interaction.claude_foreground]\nworker_command=["n", "--profile", "{self.owner}"]\n')
         self.owner.write_text(json.dumps({'sharedDmk': {'a': 1}}))
+        # Codex's own configuration is never the one of who runs this.
+        codex = self.dir / 'codex'
+        codex.mkdir()
+        (codex / 'config.toml').write_text('')
+        home = unittest.mock.patch.dict(os.environ, CODEX_HOME=str(codex))
+        home.start()
+        self.addCleanup(home.stop)
 
     def say(self, topic=8, who=100, forwarded=None, direct=None, **message):
         self.n += 1
         message = {'message_id': self.n, 'chat': {'id': 100}, 'from': {'id': who}, 'message_thread_id': topic, **message}
-        self.db.execute('INSERT INTO incoming_updates(update_id, payload_json, forwarded_origin_json) VALUES(?, ?, ?)', (self.n, json.dumps(
+        self.db.execute('INSERT INTO incoming_updates VALUES(?, ?, ?, NULL)', (self.n, json.dumps(
             {'message': message, 'direct_human_text': not forwarded if direct is None else direct}), forwarded))
         return self.n
 
     def make(self, words=(), **more):
         self.db.commit()
+        more.setdefault('new_topics', OFF)
         return report.make('100:8', self.entry, self.store, self.gateway, self.wanted, self.record, words,
                            now=5, consoles=self.dir / 'topics.json', **more)
 
@@ -164,12 +179,13 @@ class Report(unittest.TestCase):
 
     def test_the_settings_are_the_entrys(self):
         off = self.make()['settings']
-        self.assertFalse(any(off.values()), off)
+        # A Home publisher that the old engine never gave it is none to set.
+        self.assertEqual({s for s, v in off.items() if v}, {'mcp:home', 'new_topic_door'})
         servers = self.dir / 'mcp.json'
         servers.write_text(json.dumps({'servers': [{'name': 'home'}]}))
         self.entry.update(alerts={'general': '100:1'}, app_stream={'store': 'x'}, voice={'c': 1}, adapter={'mcp_servers': str(servers)})
         on = self.make()['settings']
-        self.assertEqual({s for s, v in on.items() if v}, {'alerts', 'alerts.general', 'app_stream', 'voice', 'mcp_servers', 'mcp:home'})
+        self.assertEqual({s for s, v in on.items() if v}, {'alerts', 'alerts.general', 'app_stream', 'voice', 'mcp_servers', 'mcp:home', 'new_topic_door'})
         # The stream writes nothing for a topic with no session of the person.
         self.db.execute('UPDATE sessions SET creator_user_id = 7')
         self.assertFalse(self.make()['settings']['app_stream'])
@@ -225,6 +241,93 @@ class Report(unittest.TestCase):
             json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'mcp__mail__send'}]}}))
         self.assertEqual(judge('cad', 'matrix', 'daimon_drive', sessions=[said]), (['mail'], False, 0))
 
+    def test_the_switch_of_new_topics_is_asked_of_who_uses_it(self):
+        """`new_topic_door` of 100:8: at its birth and once it creates topics, never of one that only moves; its real value is always said."""
+        on = {'on': True, 'gateway': True, 'opener': True}
+
+        def judge(**more):
+            r = self.make(**more)
+            return r['settings']['new_topic_door'], r['new_topic_door']['on'], r['new_topic_door']['asked']
+        for to in (None, 'hv-1'):
+            self.assertEqual(judge(given_to=to), (True, False, False))
+        for to in ('birth', 'common'):
+            self.assertEqual(judge(given_to=to), (False, False, True))
+            self.assertEqual(judge(given_to=to, new_topics=on), (True, True, True))
+        created = lambda: self.make()['new_topic_door']['topics_created']  # noqa: E731
+        self.say(topic=9, text='/topic Another')
+        self.assertEqual((created(), judge()[2]), ({'count': 0, 'source': {'interaction_creations': 0, 'incoming_updates, /topic': 0}}, False))
+        # What cannot be counted is not none.
+        with unittest.mock.patch.object(report, 'aliases', side_effect=[report.aliases(), ValueError('no table')]):
+            r = self.make()['new_topic_door']
+        self.assertEqual((r['topics_created']['count'], r['asked']), (None, True))
+        # The person's command here, then one its session created.
+        self.say(text='/new_topic Garden')
+        self.assertEqual((created()['count'], judge()), (1, (False, False, True)))
+        self.db.execute("INSERT INTO interaction_creations(entry_chat, entry_topic) VALUES(100, 8)")
+        self.assertEqual((created()['count'], judge()), (2, (False, False, True)))
+        self.assertEqual(judge(new_topics=on), (True, True, True))
+        for unsaid in ({}, {'on': None}):
+            with self.assertRaisesRegex(ValueError, 'does not say'):
+                self.make(new_topics=unsaid)
+
+    def test_a_topic_that_never_had_a_home_publisher_does_not_lose_one(self):
+        """`mcp:home` of 100:8 (session 1), by what the old configuration gives or gave it."""
+        ran = "INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, ?, 'one')"
+        self.db.execute(ran, ('claude',))
+        quiet, consoles, servers, grants = (self.dir / n for n in ('one.jsonl', 'topics.json', 'mcp.json', 'grants'))
+        quiet.write_text('{}')
+        consoles.write_text('{}')
+        self.entry['conversation']['harness'] = 'claude'
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+
+        def judge(*names, sessions=(quiet,), **more):
+            servers.write_text(json.dumps({'servers': [n if isinstance(n, dict) else {'name': n} for n in names]}))
+            r = self.make(sessions=sessions, **more)
+            return r['home_publisher']['old_engine'], r['settings']['mcp:home'], r['home_publisher']['by'] + r['home_publisher']['not_read']
+        self.assertEqual(judge('dmk'), ('never', True, []))
+        # What cannot be read is not "never", and a publisher in the core is enough by itself.
+        name = 'the profile of claude_foreground'
+        self.owner.write_text(json.dumps({'homePublisher': {'grants': str(grants)}}))
+        self.assertEqual(judge('dmk'), ('unknown', False, [name]))
+        self.assertEqual(judge('dmk', 'home'), ('unknown', True, [name]))
+        grants.mkdir()
+        (grants / '2.json').write_text('{}')
+        self.assertEqual(judge('dmk'), ('never', True, []))
+        self.assertEqual(judge('dmk', sessions=()), ('unknown', False, ['the claude session one, not given with --session']))
+        consoles.unlink()
+        self.assertEqual(judge('dmk'), ('unknown', False, ['the consoles of its sessions']))
+        consoles.write_text('{}')
+        # An expired grant says that it had one.
+        (grants / '1.json').write_text(json.dumps({'expires': 1}))
+        self.assertEqual(judge('dmk')[:2], ('had', False))
+        (grants / '1.json').unlink()
+        # A console of its own.
+        (self.dir / 'console.json').write_text(json.dumps({'mcpServers': {'home_publisher': {}}}))
+        consoles.write_text(json.dumps({'1': str(self.dir / 'console.json')}))
+        self.assertEqual(judge('dmk')[:2], ('had', False))
+        self.assertEqual(judge('dmk', 'home')[:2], ('had', True))
+        consoles.write_text('{}')
+        # The Gateway's grant for Codex counts, whatever ran last; that of another chat does not.
+        was = self.gateway.read_text()
+        for chat, want in ((100, ('had', False)), (101, ('never', True))):
+            self.gateway.write_text(was.replace('[codex]\n', f'[codex]\nhome_publisher = {{chat_id = {chat}, grants = "{grants}"}}\n'))
+            (grants / '8.json').write_text('{}')
+            self.assertEqual(judge('dmk')[:2], want)
+        self.gateway.write_text(was)
+        # A turn on Codex before: its own configuration counts too.
+        self.db.execute("INSERT INTO turns(id, session_id, execution_harness) VALUES(-1, 1, 'codex')")
+        self.assertEqual(judge('dmk')[:2], ('never', True))
+        (self.dir / 'codex/config.toml').write_text('[mcp_servers.home_publisher]\ncommand = "x"\n')
+        self.assertEqual(judge('dmk')[:2], ('had', False))
+        (self.dir / 'codex/config.toml').unlink()
+        self.assertEqual(judge('dmk')[:2], ('unknown', False))
+        # In the core, one with no current grant of this topic is not there.
+        for expires, there in ((time.time() + 600, True), (1, False)):
+            (grants / '8.json').write_text(json.dumps({'expires': expires}))
+            for chat in (100, 101):
+                home = {'name': 'home', 'custody': {'kind': 'home_publisher', 'chat_id': chat, 'grants': str(grants)}}
+                self.assertEqual(judge('dmk', home)[1], there and chat == 100)
+
     def test_every_claude_session_of_the_topic_is_read_or_named(self):
         """100:8: Codex, a Claude console, then the SDK worker with a new session."""
         add = 'INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, ?, ?)'
@@ -264,6 +367,13 @@ class Report(unittest.TestCase):
         r = self.make()
         self.assertEqual((r['settings']['mcp_servers'], r['evidence']['mcp:home']), (False, 1))
         self.assertIn('antigravity', r['mcp_servers']['lost'][0])
+
+    def test_a_host_with_no_codex_configuration_cannot_say_what_codex_had(self):
+        (self.dir / 'codex/config.toml').unlink()
+        self.assertEqual(self.make()['mcp_servers']['lost'], [], 'a topic that never ran Codex is not held')
+        self.db.execute("INSERT INTO turns(session_id, execution_harness) VALUES(1, 'codex')")
+        r = self.make()
+        self.assertEqual((r['settings']['mcp_servers'], r['mcp_servers']['lost']), (False, ['unreadable: the Codex configuration of this host']))
 
     def test_a_word_is_a_message_the_person_wrote(self):
         mine, theirs = self.say(topic=9, text='x'), self.say(who=7, text='x')
@@ -401,16 +511,19 @@ class Report(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.make()
 
-    def test_what_the_old_engine_served_is_history(self):
-        self.say(topic=9, text='another topic')
-        self.say(forum_topic_created={'name': 'x'})
-        self.assertEqual(self.make()['old_history'], 0)
-        handed = self.say(text='for its owner')
-        self.assertEqual(self.make()['old_history'], 1)
-        self.db.execute("UPDATE incoming_updates SET status = 'journaled' WHERE update_id = ?", (handed,))
-        self.assertEqual((self.make()['old_history'], self.make(replaces='100:9')['old_history']), (0, 1))
-        self.db.execute("INSERT INTO turns(session_id, execution_harness) VALUES (1, 'codex')")
-        self.assertEqual(self.make()['old_history'], 1)
+    def test_a_report_with_something_of_the_topic_alone_is_its_own(self):
+        mine = self.say(text='go without it', direct=True)
+        self.assertEqual([self.make()['own'], self.make(own=True)['own'], self.make([f'cmd-status={mine}'])['own'], self.make(replaces='100:9')['own']],
+                         [False, True, True, True])
+
+    def test_what_it_is_given_to_is_the_binarys_argument(self):
+        said, real = [], report.flag
+        self.addCleanup(setattr, report, 'flag', real)
+        report.flag = lambda *a, **more: said.append((a[1:], more))
+        for to in (None, 'birth', 'common', 'hv-1'):
+            report.judge('b', 'K', 'R', 'S', to)
+        store = {'store': 'S'}
+        self.assertEqual(said, [(('K', 'R'), {}), (('birth', 'K', 'R'), store), (('common', 'K', 'R'), store), (('accepted', 'hv-1', 'R'), store)])
 
     def test_a_store_it_cannot_read_is_an_error_not_no_use(self):
         self.db.execute('DROP TABLE team_tasks')
@@ -431,10 +544,10 @@ class Report(unittest.TestCase):
         (release / 'bin').mkdir()
         (release / 'bin/daimon-entry').write_text(COMMIT)
         wanted = json.dumps({**self.wanted, 'catalogue_sha256': record['catalogue_sha256']})
-        (release / 'bin/daimon-engine-flag').write_text(f'#!/bin/sh\n# {COMMIT}\n[ $# = 1 ] && cat {self.dir}/wanted || echo \'{{"asked": "\'$2\'"}}\'\n')
+        (release / 'bin/daimon-engine-flag').write_text(f'#!/bin/sh\n# {COMMIT}\n[ "$2" = new-topics ] && echo \'{json.dumps(OFF)}\' && exit\n[ $# = 1 ] && cat {self.dir}/wanted || echo \'{{"asked": "\'$2\'"}}\'\n')
         (release / 'bin/daimon-engine-flag').chmod(0o755)
         (self.dir / 'wanted').write_text(wanted)
-        (self.dir / 'entry.json').write_text(json.dumps(self.entry))
+        (self.dir / 'entry.json').write_text(json.dumps({**self.entry, 'flag_store': str(self.dir / 'flag')}))
         (self.dir / 'tools').mkdir()
         for tool in ('sh', 'cat'):
             (self.dir / 'tools' / tool).symlink_to(shutil.which(tool))

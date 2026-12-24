@@ -979,12 +979,15 @@ impl Core {
             format!("Stopped: {}, and it did not confirm the stop. ", p.reason)
         });
         let last = o.attempts.last().and_then(|a| self.state.attempts.get(a));
-        // Others were written after it: which one is meant is not plain.
-        let which = last
-            .filter(|a| a.via == AttemptVia::Steer)
-            .map_or_else(String::new, |_| format!("\n\n{}", o.text));
+        // Others were written after it: which one is meant is not plain, and
+        // it is given whole. Otherwise its first words say what is unfinished.
+        let (what, whole) = if last.is_some_and(|a| a.via == AttemptVia::Steer) {
+            (String::new(), format!("\n\n{}", o.text))
+        } else {
+            (quoted(&o.text), String::new())
+        };
         let text = format!(
-            "{why}The work on this message was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on. Send it again if it is still needed.{which}"
+            "{why}The work on this message{what} was cut before its end, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on. If it is still needed, ask me to go on with it, or send it again.{whole}"
         );
         for piece in surface_texts(o.return_address.surface, &text) {
             self.notice(
@@ -1002,15 +1005,19 @@ impl Core {
         self.notice_home(
             &o.conversation,
             vec![o.id.clone()],
-            "The work on an item that no person wrote here was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on.".into(),
+            "The work on an item that no person wrote here was cut before its end, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on. If it is still needed, ask me to go on with it.".into(),
         )
     }
 
     fn tell_lost_step(&mut self, conversation: &crate::ids::ConversationId) {
+        let goal = self.state.goals.get(conversation);
+        let what = goal.map_or_else(String::new, |g| quoted(&g.objective));
         self.notice_home(
             conversation,
             Vec::new(),
-            "A step of the goal was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on; the goal goes on after your next message.".into(),
+            format!(
+                "A step of the goal{what} was cut before its end, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on; the goal goes on after your next message. Ask me to go on, if that is what you want."
+            ),
         );
     }
 
@@ -2090,6 +2097,20 @@ fn asked_to_stop(turn: &Turn) -> bool {
     matches!(
         turn.interrupt_requested,
         Some((_, InterruptReason::Human | InterruptReason::Hold))
+    )
+}
+
+/// The first words of what a notice is about, in one line, with a space
+/// before them; nothing for a message with no words (a picture).
+fn quoted(text: &str) -> String {
+    let line = crate::declaration::strip(text);
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return line;
+    }
+    format!(
+        " (\u{201c}{}\u{201d})",
+        crate::segment::shortened(&line, 160, "\u{2026}")
     )
 }
 

@@ -217,7 +217,8 @@ pub struct Attachment {
 /// What a surface gave with an original beyond its text and files (review
 /// crosscheck 7f), kept from ingress as received: the original can then be
 /// handed back to another engine whole, and a move that cannot do so says
-/// what it would lose. The core reads only `author`, `forwarded` and `client`.
+/// what it would lose. The core reads only `author`, `forwarded`, `quoted` and
+/// `client`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SurfaceEnvelope {
     /// The surface's kind of conversation (Telegram: `private`, `group`,
@@ -243,6 +244,10 @@ pub struct SurfaceEnvelope {
     /// files are quoted, not the author's words. Absent: not a forward.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarded: Option<String>,
+    /// What a message that carries a file replies to (a text's own quote is
+    /// its kind, [`InputKind::QuotedReply`]). Absent: nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<String>,
     /// What the client that sent it said of itself. Absent: the door carried
     /// nothing of it (Telegram never does).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -367,6 +372,7 @@ impl SurfaceEnvelope {
             raw: update.clone(),
             author: None,
             forwarded: forwarded(&update["forwarded_origin"]),
+            quoted: None,
             client: None,
         }
     }

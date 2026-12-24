@@ -24,7 +24,7 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # clear, set:OBJECTIVE; N?CHANGE only at revision N).
         # worker=LABEL|PATH registers external work whose end is the file PATH.
         'record_add', 'topic_goal', 'worker',
-        'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'env_probe', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
+        'consulted_slow', 'goal', 'goal_clear', 'goal_read', 'hook_delay', 'env_probe', 'skill', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
         'nested', 'result_only', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
         # #1680: a tool runs, silent, for the turn's whole wait; work left in
@@ -284,7 +284,7 @@ def controller(mcp_spec, d, prompt, refuses=None):
     if not mcp_spec:
         return None, None
     consulted = hook = None
-    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('env_probe') or d.get('person') or d.get('report') or d.get('record_add') or d.get('topic_goal') or d.get('worker')
+    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('goal_read') or d.get('env_probe') or d.get('person') or d.get('report') or d.get('record_add') or d.get('topic_goal') or d.get('worker')
     if not need:
         return None, None
     m = Mcp(*mcp_spec, refuses)
@@ -311,6 +311,8 @@ def controller(mcp_spec, d, prompt, refuses=None):
             m.tool('goal_set', {'objective': d['goal']})
         if d.get('goal_clear'):
             m.tool('goal_clear', {})
+        if d.get('goal_read'):
+            hook = 'goal read ' + m.tool('goal_get', {})[1]
         if d.get('person'):
             what, why = d['person'].split('/', 1)
             m.tool('report', {'state': 'blocked', 'what': what, 'text': why})
@@ -340,6 +342,18 @@ def controller(mcp_spec, d, prompt, refuses=None):
     finally:
         m.close()
     return consulted, hook
+
+
+def shared_skill(spec, name):
+    """skill=NAME: the owner's server of shared skills lists them and gives one."""
+    if not spec:
+        return 'no shared skills'
+    m = Mcp(spec['command'], spec.get('args', []))
+    try:
+        listed = m.tool('shared_skill', {})
+        return f'{listed} {m.tool("shared_skill", {"name": name})}'
+    finally:
+        m.close()
 
 
 def usage(d):

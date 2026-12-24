@@ -757,6 +757,28 @@ def isolated_start(x):
     stop_after_unreadable_recovery(x)
 
 
+def quotes_arrive(x):
+    """2q. What a person replies to reaches the new core whole, though this
+    engine's own copy of the message keeps no file and no part of a text; a
+    first message, which Telegram says replies to the Topic's creation, quotes
+    nothing."""
+    letter = {'message_id': 900, 'caption': 'For Ana', 'document': {'file_id': 'd1', 'file_unique_id': 'd1', 'file_name': 'letter.pdf'}}
+    replies = [('the part', {'reply_to_message': {'message_id': 901, 'text': 'Red or blue, or both?'},
+                             'quote': {'text': 'or both', 'position': 13, 'is_manual': True}}, 'or both'),
+               ('the file', {'reply_to_message': letter}, '[document letter.pdf] For Ana'),
+               ('the whole', {'reply_to_message': {'message_id': 902, 'text': 'Red or blue?'}}, 'Red or blue?'),
+               ('no quote', {'reply_to_message': {'message_id': 8, 'forum_topic_created': {'name': 'Rewrite', 'icon_color': 1}}}, None)]
+    told = {}
+    for what, fields, _ in replies:
+        n = x.j.admit(f'About {what}', topic=8, message_fields=fields)
+        [o] = wait(f'{what} is an original', lambda n=n: x.originals(lambda o: o.get('dedup') == f'tg:{n}'), 30)
+        told[what] = o['kind'].get('quoted')
+        # Answered before the next, which would else join its turn.
+        wait(f'{what} is answered', lambda n=n: x.originals(lambda o: o.get('dedup') == f'tg:{n}' and o['outcome'] == 'settled'), 60)
+    assert told == {what: quoted for what, _, quoted in replies}, told
+    report('2q a quoted file and a quoted part of a text reach the new core', {'quoted': len(told) - 1})
+
+
 def settled_by_the_operator(x, lost):
     def deliveries(*more):
         p = subprocess.run([ENTRY, 'deliveries', str(x.root / 'entry.json'), *more], capture_output=True, text=True, timeout=20)
@@ -1313,7 +1335,7 @@ def app_commands_hold(x):
     counts = {'reasons_name_it': sum(r.startswith(('#Beta', '#Nobody')) for r in reasons), 'answers': len(told('Status of Rewrite')),
               'goal_untouched': goal()['revision'] == revision, 'model_read': x.old_read('/status', 'entry-native') + x.harness_read('/status')}
     assert counts == {'reasons_name_it': 4, 'answers': 1, 'goal_untouched': True, 'model_read': 0}, (counts, reasons)
-    report('B2 a command goes to the name the Topic has now or nowhere', counts)
+    report('B2 a command typed in the app goes to the name the Topic has now or nowhere', counts)
 
     # B3. A page that shows another generation of the entry.
     page = app.binding
@@ -1556,6 +1578,16 @@ def app_settings(x):
               'read_by_the_model': x.harness_read('PlanU')}
     assert counts == {'app': ['PlanU'], 'icon': True, 'posts': 0, 'read_by_the_model': 0}, counts
     report('D4 a name and an icon changed in Telegram itself reach the entry and the app', counts)
+
+    # D5. The same question typed in the Topic itself.
+    before = len(app.answers())
+    x.say('/status')
+    status = wait('/status on Telegram', lambda: x.posts('Status of PlanU (new engine)'), 60)
+    time.sleep(2)
+    counts = {'posts': len(x.posts('Status of PlanU (new engine)')), 'icon': 'Icon: 🚀' in status[0]['text'],
+              'answered_in_the_app': len(app.answers()) - before}
+    assert counts == {'posts': 1, 'icon': True, 'answered_in_the_app': 0}, counts
+    report('D5 /status typed in Telegram names the Topic as it is now', counts)
 
 
 def number(commission):
@@ -1949,6 +1981,8 @@ def main():
     x = Rig(cross_engine=False, app=True)
     try:
         app_pending(x)
+        # Here, as isolated_start's rows need the chat's writes of a minute.
+        quotes_arrive(x)
     except BaseException:
         print(x.tail())
         raise

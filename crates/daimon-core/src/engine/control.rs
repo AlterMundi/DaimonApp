@@ -1775,6 +1775,7 @@ impl Core {
             client: None,
             speaker: None,
             forwarded: None,
+            quoted: None,
             kind: InputKind::Text,
             text: wake
                 .clone()

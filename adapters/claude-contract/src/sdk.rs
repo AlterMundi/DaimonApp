@@ -428,9 +428,7 @@ impl Sdk {
         }
         extra.extend(self.args.iter().cloned());
         let approved = crate::approved(offer.selected());
-        if !approved.is_empty() {
-            extra.extend(["--allowedTools".into(), approved.join(",")]);
-        }
+        extra.extend(["--allowedTools".into(), approved.join(",")]);
         let plugins = kit.plugins(&self.native);
         for directory in &plugins.directories {
             extra.extend(["--plugin-dir".into(), directory.display().to_string()]);

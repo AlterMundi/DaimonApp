@@ -674,6 +674,7 @@ mod tests {
             report_sha256: String::new(),
             words: std::collections::BTreeMap::new(),
             until: u64::MAX,
+            class: None,
         }
     }
 

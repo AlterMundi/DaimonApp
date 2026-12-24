@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 24,
+    minor: 26,
 };
 
 impl ContractVersion {
@@ -381,6 +381,10 @@ pub struct TurnInput {
     /// text and files, not theirs. Absent: they wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarded: Option<String>,
+    /// What an input that carries a file replies to (1.25); a text's own quote
+    /// is in its kind. Absent: nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<String>,
     /// Input kind.
     pub kind: InputKind,
     /// Text.
@@ -606,10 +610,10 @@ pub enum TopicGoalChange {
     Resume,
     /// Mark it complete.
     Clear,
-    /// Change nothing: say what it is, with its revision (1.24).
+    /// Change nothing: say what it is, with its revision (1.26).
     Show,
     /// Only while the goal is at this revision, so nobody undoes what they
-    /// have not read (1.24). An earlier core reads no such change and is
+    /// have not read (1.26). An earlier core reads no such change and is
     /// asked it in words.
     IfRevision {
         /// The revision the caller read.

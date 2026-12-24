@@ -34,6 +34,7 @@ The move is one-way: the entry offers no way back after the flip.
 
 usage: j_entry_handover.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
+import contextlib
 import gzip
 import json
 import os
@@ -146,6 +147,16 @@ class Rig:
     def old_answers(self):
         return sum(ANSWER in m.get('text', '') for m, _ in self.old.messages if m.get('message_thread_id') == 7)
 
+    def stop_there(self):
+        """The old engine keeps a confirmed Stop of the topic (the row its
+        store writes, `src/store/stopping.rs`): it is held from now on."""
+        target = {'key': {'chat_id': 100, 'thread_id': 7}, 'native': None, 'was_busy': False, 'before': None, 'paused': None,
+                  'phase': 'native_stopped', 'reason': 'stopped', 'resume_turn': None, 'physical': None}
+        stop = {'id': 'stop-7', 'human': 100, 'phase': 'stopped', 'scope': 'topic', 'targets': [target]}
+        with contextlib.closing(sqlite3.connect(self.old.root / 'state.sqlite', timeout=10)) as db, db:
+            db.execute("INSERT INTO stop_operations(id,human,nonce,phase,document) VALUES('stop-7',100,'stop-7','stopped',?)",
+                       (json.dumps(stop),))
+
     def replies_to(self, update):
         return [m for m, p in self.old.messages if (p.get('reply_parameters') or {}).get('message_id') == update
                 or p.get('reply_to_message_id') == update]
@@ -253,6 +264,57 @@ def move_in_place():
         x.close()
 
 
+def stopped_one_way():
+    """The topic moves under its Stop, with a message that waits: both are
+    kept across a restart, and what runs after the resume is a new native
+    session, never the old one, which nobody writes again. The topic does not
+    move back."""
+    x = Rig()
+    old = x.old
+    try:
+        old.admit('Remember the word tamarindo for later')
+        wait('the old engine answers', lambda: x.old_answers() == 1)
+        old.idle()
+        before = x.old_outcomes()[1]['contract']['native']['effective']['session']
+        x.stop_there()
+        x.r2_until('positioned')
+        waits = old.admit('It waits for the resume')
+        x.journaled(f'tg:{waits}')
+        x.start()
+
+        def view():
+            [c] = x.observe()['conversations']
+            return c
+        for when in ('after the move', 'after a restart'):
+            wait('the message is held', lambda: x.original(f'tg:{waits}')['outcome'] == 'held')
+            time.sleep(2)
+            assert view()['stopped'] and not x.harness_read('It waits'), (when, view())
+            assert x.original(f'tg:{waits}')['answers'] == 0, when
+            if when == 'after the move':
+                x.proc.kill()
+                x.proc.wait(10)
+                x.start()
+        old.admit('/resume')
+        wait('it is answered once resumed', lambda: x.original(f'tg:{waits}')['outcome'] == 'settled', 60)
+        assert x.harness_read('It waits for the resume') == 1 and x.old_answers() == 1
+        assert view()['native_session'] not in (None, before), (view()['native_session'], before)
+        [seed] = [s for s in x.seeds() if s]
+        assert f'its native session {before} is archived read-only' in seed, seed[:300]
+        # Asked to move back, the entry takes no step out: the owner stays.
+        back = x.flag('begin', KEY, 'old', 600000)
+        time.sleep(3)
+        assert x.flag('handover', KEY)['step'] == 'begun' and x.flag('owner', KEY)['engine'] == 'new'
+        x.flag('abort', back['id'], 'there is no way back')
+        last = old.admit('And it goes on here')
+        wait('it goes on in the new core', lambda: x.original(f'tg:{last}')['outcome'] == 'settled', 60)
+        assert x.old_answers() == 1, 'the old engine answered after the move'
+    except Exception:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
+
+
 def rollback_before_the_flip():
     x = Rig()
     old = x.old
@@ -329,5 +391,6 @@ def abort_not_written():
 if __name__ == '__main__':
     run([('R2 into the production entry: held start, crash mid-import, resumed, history kept, old engine refused',
           move_in_place),
+         ('A stopped topic moves stopped, goes on after a resume in a new native session, and not back', stopped_one_way),
          ('Rollback before the flip: the held entry ends, the old engine keeps the conversation', rollback_before_the_flip),
          ('An abort that cannot be written: the entry fails, the old engine takes nothing until it is', abort_not_written)])

@@ -275,6 +275,7 @@ class LocalHarness(Harness):
                 return
             text = self.is_steer(ev)
             if text is not None:
+                self.native.record.setdefault('parts', []).append([sorted(p) for p in ev['parts']])
                 self.turn(text)
             # A halt or a late hook answer while idle changes nothing.
 

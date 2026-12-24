@@ -318,6 +318,7 @@ import urllib.request
 from routes import ALL_ROUTES, FIXTURE, ROUTES, adapter_args, program
 
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+import own_processes  # noqa: E402
 import run_scope  # noqa: E402
 from acceptance import gated  # noqa: E402
 
@@ -423,7 +424,7 @@ def k1():
         a.close()
         if b:
             b.close()
-        subprocess.run(['pkill', '-f', state], check=False)
+        own_processes.end(state)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -1472,7 +1473,7 @@ def k14():
                 assert (len(beats) >= 5) if alive else (len(beats) <= 3), f'{route} {text}: {len(beats)} receipts'
         finally:
             w.close()
-            subprocess.run(['pkill', '-f', state], check=False)
+            own_processes.end(state)
             shutil.rmtree(root, ignore_errors=True)
 
 
@@ -1802,7 +1803,7 @@ def left_turn(route, text, body):
             if w.p.poll() is None:
                 w.p.send_signal(signal.SIGCONT)
                 w.close()
-        subprocess.run(['pkill', '-f', state], check=False)
+        own_processes.end(state)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -2022,7 +2023,7 @@ def k24():
             for w in (a, b):
                 if w and w.p.poll() is None:
                     w.close()
-            subprocess.run(['pkill', '-f', state], check=False)
+            own_processes.end(state)
             shutil.rmtree(root, ignore_errors=True)
 
 
@@ -2227,7 +2228,7 @@ def k31_early():
             assert a.record()['early'] == [['initialize', *no], ['session/new', *no]], a.record()['early']
             a.open(native, extra)
             assert a.record()['early'] == [['initialize', *no], ['session/load', *no]], a.record()['early']
-            subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+            own_processes.end(a.state, pair='agy')
             time.sleep(0.5)
             a.run('t1', 'After its process died [fixture:asks=unlisted/other]')
             assert a.record()['early'] == [['initialize', *no], ['session/load', *no]], a.record()['early']
@@ -2243,7 +2244,7 @@ def k26():
         a.run('t1', 'Hello')
         a.w.send({'op': 'relocate', 'workspace': str(a.ws)})
         assert a.w.wait('relocated', 10), 'not relocated'
-        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        own_processes.end(a.state, pair='agy')
         time.sleep(0.5)
         a.run('t2', 'After its process died')
         a.open(native)
@@ -2261,7 +2262,7 @@ def k27():
     with Agy(chosen) as a:
         native = a.open()['native_session']
         a.run('t1', 'Hello')
-        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        own_processes.end(a.state, pair='agy')
         time.sleep(0.5)
         a.run('t2', 'After its process died')
         a.open(native, ['--option', 'model=gemini-4-neon', '--option', 'effort=low'])
@@ -2451,7 +2452,7 @@ def k28():
         assert a.w.wait('late_text', 10, a.seen), 'nothing published'
         a.submit('t2', 'Another thing')
         time.sleep(0.5)
-        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        own_processes.end(a.state, pair='agy')
         assert a.outcome('t2') == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, a.seen
         assert 'Reply' in answer(a.run('t3', 'Another thing'))[0] and a.late() == [('t1', 'Looking')], a.late()
 
@@ -2519,7 +2520,7 @@ def k28_restarted():
         a.open(native)
 
     def agent_dies(a, native):
-        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        own_processes.end(a.state, pair='agy')
         time.sleep(0.5)
 
     for then in (restart, worker_dies, agent_dies):
@@ -2896,7 +2897,7 @@ def k40():
         a.run('t1', 'Hello')
         a.w.send({'op': 'relocate', 'workspace': str(a.root)})
         assert a.w.wait('relocated', 10), 'not relocated'
-        subprocess.run(['pkill', '-f', f'muse {a.state}'], check=False)
+        own_processes.end(a.state, pair='muse')
         time.sleep(0.5)
         assert a.run('t2', 'After its process died')['result'] == 'completed', a.seen
         a.open(native)
@@ -3216,7 +3217,7 @@ def k51_restart():
     def die(a):
         a.w.p.kill()
         a.w.p.wait()
-        subprocess.run(['pkill', '-9', '-f', f'muse {a.state}'], check=False)
+        own_processes.end(a.state, pair='muse', sig=signal.SIGKILL)
 
     def close(a):
         a.w.close()
@@ -3325,7 +3326,7 @@ def k59():
             finally:
                 for w in workers:
                     w.close()
-                subprocess.run(['pkill', '-f', state], check=False)
+                own_processes.end(state)
                 shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3371,7 +3372,7 @@ def k70():
                 w.p.send_signal(signal.SIGSTOP)
                 w.p.kill()
                 w.p.wait()
-                subprocess.run(['pkill', '-KILL', '-f', str(state)], check=False)
+                own_processes.end(state, sig=signal.SIGKILL)
                 for p in state.glob('*.lost'):
                     p.rename(p.with_suffix(''))
                 w = Worker(route, str(state), 'h')
@@ -3383,7 +3384,7 @@ def k70():
             finally:
                 for w in workers:
                     w.close()
-                subprocess.run(['pkill', '-f', str(root)], check=False)
+                own_processes.end(root)
                 shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3406,7 +3407,7 @@ def gap(route, state, ws, native, tid, text, dies='die-at-save=3'):
     for request in turn(tid, text):
         w.send(request)
     assert w.p.wait(30) == 9, f'{route}: {w.p.returncode}'
-    subprocess.run(['pkill', '-f', str(state)], check=False)
+    own_processes.end(state)
     kept = [t for p in state.glob('adapter-*.json') for t in json.loads(p.read_text())['turns'] if t['turn'] == tid]
     assert [t['given'] for t in kept] == [True], f'{route}: {kept}'
     return native
@@ -3483,7 +3484,7 @@ def k77():
             finally:
                 for w in workers:
                     w.close()
-                subprocess.run(['pkill', '-f', str(root)], check=False)
+                own_processes.end(root)
                 shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3521,7 +3522,7 @@ def k79():
         finally:
             for w in workers:
                 w.close()
-            subprocess.run(['pkill', '-f', str(root)], check=False)
+            own_processes.end(root)
             shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3572,7 +3573,7 @@ fi
         finally:
             for w in workers:
                 w.close()
-            subprocess.run(['pkill', '-f', str(root)], check=False)
+            own_processes.end(root)
             shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3593,7 +3594,7 @@ def k54():
             assert words in given, f'{route}: {given}'
         finally:
             w.close()
-            subprocess.run(['pkill', '-f', state], check=False)
+            own_processes.end(state)
             shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3615,7 +3616,7 @@ def k54_resumed():
         told = json.loads(next(pathlib.Path(state).glob('native-*.json')).read_text())['told']
         assert [own(t).split('\n\n')[-1] for t in told] == ['One', 'Two', 'Three'], told
     finally:
-        subprocess.run(['pkill', '-f', state], check=False)
+        own_processes.end(state)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3667,7 +3668,7 @@ def k54_entry():
         served(lambda health, view: health['standing_identity'] == 'valid' and len(told(view)) == 2
                and own(given()) == 'I am Kit again.')
     finally:
-        subprocess.run(['pkill', '-f', str(root)], check=False)
+        own_processes.end(root)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -3807,7 +3808,7 @@ def k81(route):
             if stop:
                 a.w.send({'op': 'interrupt', 'turn': tid})
             else:  # the harness dies
-                subprocess.run(['pkill', '-KILL', '-f', rf'^(\S*/)?(python|node)\S* .*{a.state}'], check=True)
+                assert own_processes.end(a.state, name=r'(python|node)\S*', sig=signal.SIGKILL)
             got = a.outcome(tid)
             assert sent(got) == [] and (stop or got['result'] != 'completed'), (how, got)
             cut = how.startswith('hold') and '=' not in how
@@ -3873,7 +3874,7 @@ def k96(route):
         a.open()
         a.run('t1', 'Long work [fixture:compact]')
         told = [e for e in a.seen if e['event'] == 'compacted']
-        assert told and told[0].get('turn') == 't1', f'the compaction was not told with its turn: {told}'
+        assert told and told[0].get('turn') == 't1', f'the compaction was not told with its turn: {told}, of {a.seen}'
         prepare, commit = turn('t2', 'And now?')
         prepare['continuity'] = 'Last exchanges with the human:\n- human:1 wrote: Carbon plans [fixture:reply_empty]'
         a.w.send(prepare)
@@ -4540,7 +4541,7 @@ def k69():
             assert got and family.replace('_', ':') in got['reason'], f'{route}: {got}'
         finally:
             w.close()
-            subprocess.run(['pkill', '-f', str(root)], check=False)
+            own_processes.end(root)
             shutil.rmtree(root, ignore_errors=True)
     # Antigravity, one adapter open: the model and its effort as `agy models`
     # names them hold before each prompt; one agy does not offer runs nothing.
@@ -4595,7 +4596,7 @@ def k69():
         assert lost and not lost.exists(), 'the lost answer never happened'
     finally:
         w.close()
-        subprocess.run(['pkill', '-f', str(root)], check=False)
+        own_processes.end(root)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -4613,7 +4614,7 @@ def k80():
             assert '--disallowedTools Artifact,ArtifactData,ArtifactComments,ArtifactCheck' in argv, f'{route}: {argv}'
         finally:
             w.close()
-            subprocess.run(['pkill', '-f', str(root)], check=False)
+            own_processes.end(root)
             shutil.rmtree(root, ignore_errors=True)
 
 
@@ -4650,7 +4651,7 @@ def k95(route, extra=()):
                 assert settings is None, argv
     finally:
         w.close()
-        subprocess.run(['pkill', '-f', str(root)], check=False)
+        own_processes.end(root)
         shutil.rmtree(root, ignore_errors=True)
 
 

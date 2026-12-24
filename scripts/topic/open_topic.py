@@ -4,6 +4,7 @@
   open_topic.py tick        what a timer runs: one Topic at most, then it ends. No model, nothing stays awake
   open_topic.py status      the Topics it opened, and what waits for one with no entry. Counts and moments only
   open_topic.py retry N     try again one that did not open twice (N is `t` and its thread, as status names it)
+  open_topic.py check       before it is switched on: what the gate says of a common Topic with the model's settings. It opens nothing
   open_topic.py close N     stop one by hand, if it is idle. Its state stays, and the next message opens it again
 
 The queue is state that exists already: `daimon-engine-flag STORE waiting` (the conversations of the new core with something in the journal), the
@@ -90,7 +91,7 @@ SAYS = {
               'What came to this Topic is kept, but the Topic opened and does not answer yet. Somebody has to look at it; there is no need to repeat it.'),
 }
 ALARMS = {  # cause: problem code, how it is, what to do
-    'full': ('dispatch_unresolved', 'has no entry yet: {en}', 'It opens by itself when the limit allows it.'),
+    'full': ('dispatch_unresolved', 'has no entry yet: {en}', 'It opens by itself when that is over. The Gateway knows a Topic only with its new_topic_door set.'),
     'failed': ('service_unavailable', 'has no entry: it did not open twice, or it opened and stopped again and again',
                'Look at acceptance.verdict and opening.json in its state directory, then run open_topic.py retry with its name.'),
     'stuck': ('service_unavailable', 'opened, and its harness did not take what came to it', 'Look at its entry; its state directory has the log of its relay.'),
@@ -230,14 +231,32 @@ class Host:
 
     def full(self):
         """Why no Topic can open now (in both languages), or None: what the machine has, less what is kept and what one more takes."""
+        disk = {'es': 'a la máquina no le queda disco para otro Topic', 'en': 'the machine has no disk left for another Topic'}
+        if (free := shutil.disk_usage(RELEASES).free) < self.conf['disk_gb'] * GB:  # known without measuring any Topic
+            return disk
+        try:
+            largest = max([0, *(self.size(at / 'core') for at in self.entries().values())])
+        except (OSError, IndexError, subprocess.SubprocessError) as e:
+            self.troubles.append(f'the disk that a Topic uses cannot be measured: {type(e).__name__}')
+            return {'es': 'no se pudo medir cuánto disco queda', 'en': 'how much disk is left could not be measured'}
         used = [self.used(name) for name in self.running()]
         one = max([GB, *used])
         available = next(int(line.split()[1]) for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:')) * 1024
         if available - sum(one - u for u in used) - one < self.conf['memory_gb'] * GB:
             return {'es': 'a la máquina no le queda memoria para otro Topic', 'en': 'the machine has no memory left for another Topic'}
-        if shutil.disk_usage(RELEASES).free - max([0, *(self.size(at / 'core') for at in self.entries().values())]) < self.conf['disk_gb'] * GB:
-            return {'es': 'a la máquina no le queda disco para otro Topic', 'en': 'the machine has no disk left for another Topic'}
-        return None
+        return disk if free - largest < self.conf['disk_gb'] * GB else None
+
+    def unknown(self, at, record):
+        """The app shows a Topic by the session that the Gateway gives it, some moments after its birth: until then an attempt would fail for that.
+        False when it is there; else why it waits, or an empty why in its first minute."""
+        chat, thread = record['conversation'].split(':')
+        if record['opened'] or 'app_stream' not in self.entry or 'app_stream' in self.conf['drop'] or self.read(
+                self.conf['old_store'], 'SELECT 1 FROM sessions WHERE chat_id = ? AND thread_id = ?', chat, thread):
+            return False
+        if not record['since']:
+            record['since'] = int(time.time())
+            self.keep(at, record)
+        return {} if time.time() - record['since'] < 60 else {'es': 'el Gateway todavía no lo conoce', 'en': 'the Gateway does not know it yet'}
 
     # ---- its files -----------------------------------------------------
 
@@ -309,12 +328,32 @@ class Host:
             raise Refused(f'{f} is not there, installed or staged')
         return staged[-1]
 
+    def common(self, now=False):
+        """The report of the class of a Topic that a person opens, while the switch is on: with it valid, such a Topic is born on the new core.
+        Made again before it is over. Until this release shows all that such a Topic uses it is refused, and nothing changes."""
+        at = STATE / 'daimon-open-topic'
+        on = self.flagged('new-topics')['on']  # one that the switch refused is made again once it is on
+        try:
+            last = json.loads((at / 'common.verdict').read_text())
+            if not now and last['release'] == self.release and last.get('on') == on and last['next'] > time.time():
+                return
+        except (OSError, ValueError, KeyError):
+            pass
+        key = f'{self.chat}:{2 ** 40}'  # no Topic has this number
+        private(at / 'common-entry.json', json.dumps({**self.entry, 'conversation': {**self.entry['conversation'], 'id': key}}))
+        done = self.report(key, at / 'common-entry.json', at / 'common.json', self.release, 'common')
+        private(at / 'common.verdict', json.dumps({'release': self.release, 'on': on, 'next': int(time.time()) + DAY // 2, 'passed': done.returncode == 0,
+                                                   'said': (done.stdout + done.stderr).strip()[-40000:]}, indent=1) + '\n')
+
+    def report(self, key, entry, out, release, given_to, *more):
+        command = self.conf.get('acceptance') or [sys.executable, '-B', RELEASES / release / 'scripts/topic_acceptance.py']
+        return run(*command, key, '--for', given_to, '--entry', entry, '--flag', RELEASES / release / 'bin/daimon-engine-flag', '--store', self.conf['old_store'],
+                   '--gateway', self.conf['gateway'], '--out', out, *more, timeout=300)
+
     def accept(self, at, key, release):
         """The gate, for a Topic at its birth. Its report and its verdict stay."""
-        command = self.conf.get('acceptance') or [sys.executable, '-B', RELEASES / release / 'scripts/topic_acceptance.py']
         out = at / 'acceptance.json'
-        done = run(*command, key, '--birth', '--entry', at / f'entry.json.next-{release}', '--flag', RELEASES / release / 'bin/daimon-engine-flag', '--store', self.conf['old_store'],
-                   '--gateway', self.conf['gateway'], '--out', out, timeout=300)
+        done = self.report(key, at / f'entry.json.next-{release}', out, release, 'birth')
         private(at / 'acceptance.verdict', json.dumps({'release': release, 'at': int(time.time()), 'passed': done.returncode == 0,
                                                        'said': (done.stdout + done.stderr).strip()[-40000:]}, indent=1) + '\n')
         if done.returncode or not out.is_file():
@@ -453,7 +492,9 @@ class Host:
             record.update(state='failed', why=f'{record["why"] or "cut"} (an attempt was cut)')
             self.tell(at, record, 'failed')
             return False
-        if not runs and (why := self.full()):
+        if not runs and (why := self.unknown(at, record)) == {}:
+            return False
+        if not runs and (why := why or self.full()):
             record.update(state='opening', why=why['en'])
             self.tell(at, record, 'full', why)
             return False
@@ -635,6 +676,7 @@ def tick(host):
     if not looked.exists() or time.time() - looked.stat().st_mtime > 3600:
         looked.touch()
         host.unused()
+        host.common()
 
 
 def ticks(conf):
@@ -654,7 +696,7 @@ def ticks(conf):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--config', type=pathlib.Path, default=HOME / '.config/daimon-core/open-topic.json')
-    p.add_argument('action', choices=('tick', 'status', 'retry', 'close'))
+    p.add_argument('action', choices=('tick', 'status', 'check', 'retry', 'close'))
     p.add_argument('name', nargs='?', help='t and the thread of the Topic')
     a = p.parse_args()
     if (a.action in ('retry', 'close')) != bool(a.name) or a.name and not re.fullmatch(r't[1-9]\d*', a.name):
@@ -685,6 +727,10 @@ def main():
                 broken({}, [f'{a.config.name} cannot be read: {e}'])
                 raise
             return ticks(conf)
+        if a.action == 'check':
+            Host(json.loads(a.config.read_text())).common(now=True)
+            print(json.loads((work / 'common.verdict').read_text())['said'])
+            return 0
         if not (at / 'opening.json').exists():
             sys.exit(f'{a.name} was not opened here')
         host = Host(json.loads(a.config.read_text()))

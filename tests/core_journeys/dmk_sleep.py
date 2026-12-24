@@ -42,7 +42,7 @@ class DmkSleep:
             'inventory': [{'kind': 'core-entries', 'owner': BEING, 'entries': [
                 {'entry': str(entry), 'name': f'topic-{n}', 'conversation': conversation}
                 for n, (entry, conversation) in enumerate([(self.root / 'entry.json', key), *others])]}],
-            'budget': {'max_sessions_per_night': 1, 'min_completed_turns': 2, 'initial_lookback_days': 2},
+            'budget': {'max_sessions_per_night': 1, 'min_completed_turns': 2, 'initial_lookback_days': 30},
             'routing': {'dmk': {'memoryctl': str(scripts / 'memoryctl.py'), 'binding': str(self.root / 'binding.json'),
                                 'labels': str(self.root / 'labels.json'), 'pool': 'main'}}})
         self.sueno = self.write('sueno.json', {

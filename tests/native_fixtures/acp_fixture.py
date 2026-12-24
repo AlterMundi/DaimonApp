@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, aside, compose, controller, first_work, parse, soak_mark, working
+from directives import Native, aside, compose, controller, first_work, parse, shared_skill, soak_mark, working
 
 
 class Agent:
@@ -65,7 +65,8 @@ class Agent:
         tmp.replace(self.dir / f"{self.session['id']}.json")
 
     def servers(self, p):
-        for s in p.get('mcpServers') or []:
+        self.listed = {s['name']: s for s in p.get('mcpServers') or []}
+        for s in self.listed.values():
             if s.get('name') == 'daimon':
                 self.mcp = (s['command'], s.get('args', []))
 
@@ -177,6 +178,8 @@ class Agent:
                 kept.append(ev)
         self.deferred[:0] = kept
         consulted, hook = controller(self.mcp, d, text)
+        if d.get('skill'):
+            hook = shared_skill(self.listed.get('shared_skills'), d['skill'])
         hold = bool(d.get('hold'))
         delay = float(d.get('slow') or 40) / 1000.0
         start = time.monotonic()

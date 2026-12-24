@@ -21,7 +21,7 @@ import time
 import uuid
 
 from codex_fixture import ask_server
-from directives import Native, aside, compose, controller, first_work, parse, soak_mark, working
+from directives import Native, aside, compose, controller, first_work, parse, shared_skill, soak_mark, working
 
 QUOTA = 'API error 429 Too Many Requests: Subscription quota exhausted.'
 
@@ -349,6 +349,8 @@ class Muse:
             self.item(turn, 'compaction', itemId=at, status='completed', trigger='auto', outcome='compacted',
                       tokensBefore=57028, tokensAfter=27643)
         consulted, hook = controller(self.mcp, d, text)
+        if d.get('skill'):
+            hook = shared_skill(self.servers().get('shared_skills'), d['skill'])
         steered = []
         hold = bool(d.get('hold'))
         ends = time.monotonic() + 2 if d.get('steer_silent') or d.get('steer_drop') else float('inf')

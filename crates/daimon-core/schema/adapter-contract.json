@@ -2984,7 +2984,7 @@
           "type": "object"
         },
         {
-          "description": "Change nothing: say what it is, with its revision (1.24).",
+          "description": "Change nothing: say what it is, with its revision (1.26).",
           "properties": {
             "change": {
               "const": "show",
@@ -2997,7 +2997,7 @@
           "type": "object"
         },
         {
-          "description": "Only while the goal is at this revision, so nobody undoes what they\nhave not read (1.24). An earlier core reads no such change and is\nasked it in words.",
+          "description": "Only while the goal is at this revision, so nobody undoes what they\nhave not read (1.26). An earlier core reads no such change and is\nasked it in words.",
           "properties": {
             "change": {
               "const": "if_revision",
@@ -3119,6 +3119,13 @@
         },
         "place": {
           "description": "Names where the answer goes and who may read it there (1.8, #1629):\nequal names, equal readers. Absent: not known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "quoted": {
+          "description": "What an input that carries a file replies to (1.25); a text's own quote\nis in its kind. Absent: nothing.",
           "type": [
             "string",
             "null"

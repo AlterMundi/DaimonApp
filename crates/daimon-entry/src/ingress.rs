@@ -1739,11 +1739,10 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     if brought.is_none() && text.trim().is_empty() {
         return Item::Refused("a Telegram update with no content".into());
     }
-    let kind = match m["reply_to_message"]["text"].as_str() {
-        Some(quoted) if brought.is_none() => InputKind::QuotedReply {
-            quoted: quoted.into(),
-        },
-        _ => InputKind::Text,
+    let mut quoted = quoted(u);
+    let kind = match quoted.take_if(|_| brought.is_none()) {
+        Some(quoted) => InputKind::QuotedReply { quoted },
+        None => InputKind::Text,
     };
     let mut incoming = original(
         config,
@@ -1761,6 +1760,7 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     } else {
         AuthorEvidence::Presumed
     });
+    envelope.quoted = quoted;
     incoming.envelope = Some(envelope);
     match brought {
         // What anyone sends in this conversation's own chat and thread is
@@ -1768,6 +1768,25 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         Some(brought) => Item::Media(Box::new(incoming), brought),
         None => Item::Original(Box::new(incoming)),
     }
+}
+
+/// What the message replies to: as the Gateway kept it where its own fields do
+/// not say it (`quoted`: part of a text, a file), else the text, the caption
+/// or the sticker of the message replied to.
+fn quoted(u: &Value) -> Option<String> {
+    let reply = &message_of(u)["reply_to_message"];
+    let said = |v: &Value| {
+        v.as_str()
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_owned)
+    };
+    said(&u["quoted"])
+        .or_else(|| said(&reply["text"]))
+        .or_else(|| said(&reply["caption"]))
+        .or_else(|| {
+            let emoji = reply["sticker"].as_object()?.get("emoji").and_then(said);
+            Some(emoji.map_or_else(|| "[sticker]".into(), |e| format!("[sticker {e}]")))
+        })
 }
 
 /// The topic's name or icon changed. What the bot changed itself (a `/rename`,

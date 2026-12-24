@@ -91,6 +91,7 @@ fn an_asker_is_one_author_in_one_place() {
             client: None,
             speaker: None,
             forwarded: None,
+            quoted: None,
             kind: InputKind::Text,
             text: String::new(),
             attachments: Vec::new(),

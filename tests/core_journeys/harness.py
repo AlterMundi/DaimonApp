@@ -32,6 +32,7 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import own_processes
 import run_scope
 
 # Fixtures run in this run's own process group with a per-run TMPDIR; both are
@@ -586,32 +587,11 @@ class Entry:
         """How many times the harness received an original (submit or steer)."""
         return sum(1 for r in self.native_records() for h in r['history'] if h['original'] == original_id)
 
-    def end_workers(self):
-        """Ends this entry's own workers, each by its PID: a process that runs
-        this test's adapter program with a path of this test's directory as an
-        argument. Never by a text found anywhere in a command line, which can
-        be another process that only mentions it."""
-        programs = {os.path.realpath(a['program'])
-                    for a in (self.config['adapter'], *self.config['adapters'].values())}
-        for proc in pathlib.Path('/proc').iterdir():
-            if not proc.name.isdigit():
-                continue
-            try:
-                exe = os.readlink(proc / 'exe')
-                argv = (proc / 'cmdline').read_bytes().decode(errors='replace').split('\0')
-            except OSError:
-                continue  # it ended, or it is not ours
-            if programs & {exe, *map(os.path.realpath, filter(None, argv[:3]))} and any(a.startswith(f'{self.root}/') for a in argv):
-                try:
-                    os.kill(int(proc.name), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-
     def close(self):
         self.kill()
         # What outlives the entry does not outlive the test: workers that
         # finish a turn.
-        self.end_workers()
+        own_processes.end(self.root, sig=signal.SIGKILL)
         if self.bot and self.own_bot:
             self.bot.close()
         if self.matrix:
