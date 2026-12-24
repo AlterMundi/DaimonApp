@@ -115,9 +115,11 @@ impl Core {
             .collect();
         said.sort_by_key(|d| (d.said, d.part, &d.id));
         // A text on its way writes the message itself, and the answer of a
-        // turn that ended is there before what was shown of it goes.
+        // turn that ended is there before what was shown of it goes. A late
+        // text that a Stop holds may wait for days: this does not.
         let writes = |d: &&Delivery| {
             (stands(d) || !t.is_live())
+                && !self.late_text_waits(d)
                 && matches!(
                     d.state,
                     DeliveryState::Pending | DeliveryState::Sending { .. }
@@ -170,9 +172,12 @@ impl Core {
         }
         Some(StatusWrite {
             turn: t.id.clone(),
-            to: match first {
-                Some(first) => first.destination.clone(),
-                None => self.asked_at(t, surface)?,
+            to: match (first, at) {
+                (Some(first), _) => first.destination.clone(),
+                (None, Some(_)) => self.asked_at(t, surface)?,
+                // Whose message its model has not read yet hears none of it.
+                (None, None) => (self.listeners(t).into_iter())
+                    .find_map(|(to, _, _)| (to.surface == surface).then_some(to))?,
             },
             message: at.cloned(),
             text,
@@ -184,7 +189,7 @@ impl Core {
     /// without the text it completed before, which some harnesses repeat.
     fn being_written(&self, t: &Turn, said: &[&Delivery]) -> Option<String> {
         let draft = t.progress.last().filter(|_| self.may_speak(t))?;
-        let draft = crate::declaration::strip(draft);
+        let draft = crate::declaration::draft(draft);
         let last = said.iter().filter_map(|d| d.said).max();
         let mut before: Vec<&Delivery> = said.to_vec();
         before.retain(|d| last.is_some() && d.said == last);

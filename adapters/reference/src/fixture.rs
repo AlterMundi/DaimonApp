@@ -6,7 +6,7 @@
 //! | Directive | Behaviour |
 //! |---|---|
 //! | `reply=TEXT` | answer with TEXT; `{FILE}` in it is a `script=` directive, which whoever receives the answer follows |
-//! | `slow=MS` | answer after MS milliseconds; in a goal's objective, each continuation |
+//! | `slow=MS` | answer (or begin the `texts`) after MS milliseconds; in a goal's objective, each continuation |
 //! | `hold` | keep the turn running until interrupted; in a goal's objective, each continuation |
 //! | `parts=N` | answer in N parts |
 //! | `private=HUMAN` | add a part visible only to HUMAN |
@@ -1054,10 +1054,16 @@ impl Fixture {
         }
         let hold = c.directives.hold || !c.directives.texts.is_empty();
         let texts = c.directives.texts.len();
-        let delay = c.directives.slow_ms.unwrap_or(40);
+        let slow = c.directives.slow_ms;
+        let delay = slow.unwrap_or(40);
         self.current = Some(c);
-        if texts > 0 {
-            self.text(turn, 0);
+        match slow {
+            _ if texts == 0 => {}
+            None => self.text(turn, 0),
+            Some(ms) => self.timers.push((
+                Instant::now() + Duration::from_millis(ms),
+                Timer::Text(turn.clone(), 0),
+            )),
         }
         if !hold {
             self.timers.push((

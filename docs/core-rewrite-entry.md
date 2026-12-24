@@ -1649,13 +1649,22 @@ of it: after a restart it is seen again once the harness writes more.
   turn is writing by then, the draft begins the turn's silent progress message,
   and the first text it completes takes the draft's place there. A turn that
   writes nothing gets no message.
-- **The answer:** it is sent as always, and only once it is there does what was
-  shown of it go (the message is deleted when it holds nothing else).
+- **The answer:** it is sent as always, and only then, there or uncertain, does
+  what was shown of it go (the message is deleted when it holds nothing else).
 - **A Stop, or a turn that ends without an answer:** the draft goes, the
   completed texts stay.
+- **Telegram answers that first message late:** the entry waits 25 s for its id,
+  longer than the relay waits for Telegram. A text completed meanwhile waits to
+  go into it; an answer, and all else, does not.
 - **Lost while that first message is sent** (a restart, or no answer from
   Telegram): it may be there and its id is not known, so it stays as it was and
   no other is sent for a draft. The next completed text begins a new one.
+
+**Way back** to an entry of before this: it reads the state, but it neither
+edits nor deletes a message that holds only a draft, and its next text begins
+another. So go back with no turn running and no such message left. An `/icon`
+that is still pending would reach it as a rename to an empty name, which the
+relay refuses: let it end first.
 
 Claude, Codex, Muse, Antigravity (SDK) and the ACP adapter all give drafts.
 Over ACP, Antigravity gives none while it is not proven which work of the

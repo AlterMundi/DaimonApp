@@ -179,4 +179,20 @@ mod tests {
         }
         assert!(parts.iter().all(|p| units(p) <= 4_095));
     }
+
+    #[test]
+    fn an_end_is_within_the_limit_and_cuts_no_character() {
+        for text in ["🐆", "e\u{301}", "ñandú 🐆 café ", "👩\u{200d}🔬 "].map(|t| t.repeat(3_000))
+        {
+            for limit in [40, 41, 1_000, 4_095, 4_096] {
+                let end = ending(&text, limit, "… ");
+                let rest = end.strip_prefix("… ").unwrap_or_default();
+                assert!(units(&end) <= limit && units(&end) > limit / 2, "{limit}");
+                assert!(text.ends_with(rest) && !rest.is_empty());
+                assert!(!rest.chars().next().is_some_and(attached), "{limit}");
+            }
+        }
+        assert_eq!(ending("🐆🐆", 4, "… "), "🐆🐆");
+        assert_eq!(ending(&"🐆".repeat(50), 39, "… "), "");
+    }
 }

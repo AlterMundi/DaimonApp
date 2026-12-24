@@ -122,6 +122,7 @@ class FakeBot:
         self.refuse_when = None   # predicate (method, body) -> status: refuse every time
         self.retry_after = 2
         self.drop_when = None     # predicate: publish, then close without answering
+        self.slow_when = None     # predicate -> seconds: publish, then answer that much later
         self.hold_when = None     # predicate: publish, then wait for release before closing
         self.release = threading.Event()
         self.hold_reaction_when = None  # predicate: take one reaction, and answer it only after release
@@ -192,6 +193,7 @@ class FakeBot:
                         record = dict(body, message_id=message_id, x_method=method, t=time.monotonic())
                         bot.sent.append(record)
                         drop = bool(bot.drop_when and bot.drop_when(body))
+                        slow = bot.slow_when(body) if bot.slow_when else None
                         hold = bool(bot.hold_when and bot.hold_when(body))
                         if drop:
                             bot.drop_when = None
@@ -210,6 +212,7 @@ class FakeBot:
                         except OSError:
                             pass
                         return
+                    time.sleep(slow or 0)
                     return self.reply({'ok': True, 'result': {'message_id': message_id}})
                 if method in ('editMessageText', 'deleteMessage'):
                     with bot.lock:

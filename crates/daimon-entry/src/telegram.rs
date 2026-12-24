@@ -44,6 +44,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use daimon_core::engine::progress::ProgressRemoval;
@@ -348,7 +349,9 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
     let mut icons_at: Option<Instant> = None;
     let mut reports: PendingReports<Known> = PendingReports::new();
     let mut seen = wake.seen();
+    let mut opening: Option<Opening> = None;
     loop {
+        opened(&mut opening, &mut account, &mut reports);
         // A result Telegram gave and the core has not recorded comes first:
         // only its record is retried, and nothing new is written before it.
         match record(handle, &mut reports) {
@@ -359,12 +362,15 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
             }
             None => return,
         }
-        // A text that may still prove to be the answer waits for that.
+        // A text that may still prove to be the answer waits for that, and one
+        // whose message is on its way for its id.
         let (early, pending): (Vec<_>, Vec<_>) = call(handle, |core, now| {
             (core.pending_deliveries(Surface::Telegram).into_iter())
                 .partition(|d| core.progress_waits(d, now))
         })
         .unwrap_or_default();
+        let mut pending = pending;
+        pending.retain(|d| !opening.as_ref().is_some_and(|o| o.holds(d)));
         let mut held = false;
         let mut together: BTreeSet<DeliveryId> = BTreeSet::new();
         let replies_owed = (pending.iter()).any(|d| d.progress.is_none() || !edits.wait());
@@ -491,18 +497,31 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                 }
             }
         }
-        // A name or an icon the person changed in Telegram itself.
-        followed(config, flag, settings, &mut account, &mut icons_at);
+        // A name the person changed in Telegram itself.
+        name_told(config, flag, settings);
         // A rename the person asked for (#1825), with the same send control.
         if !replies_owed
             && !held
             && let Some(r) = settings.get().rename
+            && !(looks_up(&r) && waits(icons_at))
         {
             if account.held().is_some() || !pace.reply() || !account.write(false) {
                 held = true;
             } else {
-                held |= rename(handle, config, flag, settings, &r, &mut account);
+                held |= rename(
+                    handle,
+                    config,
+                    flag,
+                    settings,
+                    &r,
+                    &mut account,
+                    &mut icons_at,
+                );
             }
+        }
+        // An icon the person changed in Telegram itself.
+        if !replies_owed && !held {
+            held |= icon_named(config, settings, &mut pace, &mut account, &mut icons_at);
         }
         // Answers that also stand in a progress message, out of it.
         if !replies_owed && !held && !edits.wait() {
@@ -535,9 +554,25 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
             })
             .unwrap_or_default();
             for w in lines {
+                if w.message.is_none() && opening.is_some() {
+                    continue;
+                }
                 if account.held().is_some() || !may_project(&mut pace, &mut account) {
                     held = true;
                     break;
+                }
+                if w.message.is_none() {
+                    let shown = w.clone();
+                    match call(handle, move |core, now| core.status_writing(now, &shown)) {
+                        Some(Ok(())) => opening = Some(Opening::send(config, w)),
+                        Some(Err(e)) => {
+                            eprintln!("daimon-entry: a status line not marked: {e}");
+                            held = true;
+                            break;
+                        }
+                        None => return,
+                    }
+                    continue;
                 }
                 match line(handle, config, w, &mut edits, &mut account, &mut reports) {
                     Some(true) => {}
@@ -565,7 +600,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                 );
             }
         }
-        let timeout = if held || !early.is_empty() {
+        let timeout = if held || !early.is_empty() || opening.is_some() {
             Duration::from_millis(100)
         } else if edits.wait() {
             Duration::from_secs(1)
@@ -605,6 +640,67 @@ impl Edits {
             Self::default()
         };
     }
+}
+
+/// How long the first message of what a turn is writing waits for its answer:
+/// longer than the relay waits for Telegram (20 s), for without its id it can
+/// be neither edited nor deleted.
+const OPENING_WAIT: Duration = Duration::from_secs(25);
+
+/// That message on its way, on a thread of its own: meanwhile the texts of its
+/// turn wait to go into it, and nothing else does.
+struct Opening {
+    w: StatusWrite,
+    answer: mpsc::Receiver<Sent>,
+}
+
+impl Opening {
+    fn send(config: &Config, w: StatusWrite) -> Self {
+        let mut body = place(&w.to);
+        body["text"] = json!(w.text);
+        body["disable_notification"] = json!(true);
+        let (tx, answer) = mpsc::channel();
+        let config = config.clone();
+        std::thread::spawn(move || {
+            let body = body.to_string();
+            let _ = tx.send(post(
+                &config,
+                "sendMessage",
+                "application/json",
+                body.as_bytes(),
+                OPENING_WAIT,
+            ));
+        });
+        Self { w, answer }
+    }
+
+    fn holds(&self, d: &Delivery) -> bool {
+        d.progress.is_some() && d.turn.as_ref() == Some(&self.w.turn)
+    }
+}
+
+/// Takes the answer of the message on its way, once there is one.
+fn opened(
+    opening: &mut Option<Opening>,
+    account: &mut Account,
+    reports: &mut PendingReports<Known>,
+) {
+    let sent = match opening.as_ref().map(|o| o.answer.try_recv()) {
+        None | Some(Err(mpsc::TryRecvError::Empty)) => return,
+        Some(Ok(sent)) => Some(sent),
+        Some(Err(mpsc::TryRecvError::Disconnected)) => None,
+    };
+    let (Some(o), Some(sent)) = (opening.take(), sent) else {
+        return;
+    };
+    limit(account, &sent);
+    let end = match (edited(&sent), new_message(&sent)) {
+        (Edited::Done, Some(message)) => StatusEnd::Sent(message),
+        (Edited::Later | Edited::Refused(_), _) => StatusEnd::Unsent,
+        // Perhaps there, and nobody can say which it is: no other is sent.
+        _ => return,
+    };
+    reports.hold(Known::Line(o.w, end));
 }
 
 /// The answer to an edit, or to a deletion, of a progress message.
@@ -798,19 +894,14 @@ fn line(
             return Some(false);
         }
     }
-    // One that holds nothing else is deleted; the first one is silent.
-    let mut body = (w.message.as_ref()).map_or_else(|| place(&w.to), |m| standing(&w.to, m));
-    let method = match &w.message {
-        Some(_) if w.text.is_empty() => "deleteMessage",
-        Some(_) => "editMessageText",
-        None => {
-            body["disable_notification"] = json!(true);
-            "sendMessage"
-        }
-    };
-    if !w.text.is_empty() {
+    // One that holds nothing else is deleted.
+    let mut body = standing(&w.to, w.message.as_deref().unwrap_or_default());
+    let method = if w.text.is_empty() {
+        "deleteMessage"
+    } else {
         body["text"] = json!(w.text);
-    }
+        "editMessageText"
+    };
     let bytes = body.to_string();
     let sent = post(
         config,
@@ -821,16 +912,6 @@ fn line(
     );
     limit(account, &sent);
     let answer = edited(&sent);
-    if w.message.is_none() {
-        let end = match (answer, new_message(&sent)) {
-            (Edited::Done, Some(message)) => StatusEnd::Sent(message),
-            (Edited::Later | Edited::Refused(_), _) => StatusEnd::Unsent,
-            // Perhaps there, and nobody can say which it is: no other is sent.
-            _ => return Some(true),
-        };
-        reports.hold(Known::Line(w, end));
-        return record(handle, reports);
-    }
     edits.answered(&answer);
     let end = match answer {
         Edited::Done => StatusEnd::Done,
@@ -944,16 +1025,16 @@ fn rename(
     settings: &Settings,
     r: &Rename,
     account: &mut Account,
+    icons_at: &mut Option<Instant>,
 ) -> bool {
     // Which icon it is, before anything is claimed: nothing changes yet.
-    let icon = match r
-        .icon
-        .as_ref()
-        .filter(|_| r.outcome.is_none() && !r.posting)
-    {
+    let icon = match r.icon.as_ref().filter(|_| looks_up(r)) {
         None => None,
         Some(asked) => match icons(config, account) {
-            Icons::Later => return true,
+            Icons::Later => {
+                *icons_at = Some(Instant::now());
+                return true;
+            }
             Icons::Refused(why) => {
                 let _ = amend(settings, &r.key, |x| {
                     x.outcome = Some(Outcome::Refused { why });
@@ -1050,10 +1131,12 @@ fn rename(
     let renamed = r.outcome == Some(Outcome::Renamed);
     let mut r = r;
     if renamed && !r.registered {
-        // The other entries of this engine ask it by its new name (#1778).
-        match flag.with(|s| {
-            s.rename_conversation(&ConversationKey::new(&config.conversation.id), &r.name)
-        }) {
+        // The other entries of this engine ask it by its new name (#1778):
+        // the one it has now, which the person may have changed since.
+        let name = settings.get().name.unwrap_or_else(|| r.name.clone());
+        match flag
+            .with(|s| s.rename_conversation(&ConversationKey::new(&config.conversation.id), &name))
+        {
             Some(Ok(())) => match amend(settings, &r.key, |x| x.registered = true) {
                 Some(next) => r = next,
                 None => return true,
@@ -1170,15 +1253,18 @@ fn icon_told(outcome: Option<&Outcome>, icon: Option<&Icon>) -> String {
 /// How long an icon that could not be looked up waits for the next try.
 const ICON_AGAIN: Duration = Duration::from_secs(60);
 
-/// What the person changed in Telegram's own interface: its name is told to
-/// the other entries and the app, and its icon looked up for `/status`.
-fn followed(
-    config: &Config,
-    flag: &Flag,
-    settings: &Settings,
-    account: &mut Account,
-    looked: &mut Option<Instant>,
-) {
+fn waits(looked: Option<Instant>) -> bool {
+    looked.is_some_and(|t| t.elapsed() < ICON_AGAIN)
+}
+
+/// Whether this one must first know which icon was asked for.
+fn looks_up(r: &Rename) -> bool {
+    r.icon.is_some() && r.outcome.is_none() && !r.posting
+}
+
+/// The name the person gave in Telegram's own interface is told to the other
+/// entries and the app.
+fn name_told(config: &Config, flag: &Flag, settings: &Settings) {
     let chosen = settings.get();
     if let Some(name) = chosen.name.filter(|_| chosen.register) {
         let key = ConversationKey::new(&config.conversation.id);
@@ -1194,15 +1280,29 @@ fn followed(
             None => {}
         }
     }
-    let Some(icon) = chosen.icon.filter(|i| i.emoji.is_none()) else {
-        return;
+}
+
+/// The icon the person gave there is looked up for `/status`. True when it
+/// must wait for its turn to ask.
+fn icon_named(
+    config: &Config,
+    settings: &Settings,
+    pace: &mut Pace,
+    account: &mut Account,
+    looked: &mut Option<Instant>,
+) -> bool {
+    let Some(icon) = settings.get().icon.filter(|i| i.emoji.is_none()) else {
+        return false;
     };
-    if account.held().is_some() || looked.is_some_and(|t| t.elapsed() < ICON_AGAIN) {
-        return;
+    if waits(*looked) {
+        return false;
+    }
+    if account.held().is_some() || !may_project(pace, account) {
+        return true;
     }
     *looked = Some(Instant::now());
     let emoji = match icons(config, account) {
-        Icons::Later => return,
+        Icons::Later => return false,
         Icons::Refused(_) => String::new(),
         Icons::Are(all) => (all.into_iter())
             .find(|i| i.id == icon.id)
@@ -1215,6 +1315,7 @@ fn followed(
             i.emoji = Some(emoji);
         }
     });
+    false
 }
 
 /// Changes the outstanding rename if it is still this one: what it is

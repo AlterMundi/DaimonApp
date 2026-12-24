@@ -7,7 +7,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{Sim, caps};
-use daimon_core::contract::{AdapterEvent, Capabilities, Request, SteerAck};
+use daimon_core::contract::{AdapterEvent, Capabilities, ContinuationDecision, Request, SteerAck};
 use daimon_core::engine::status_line::StatusEnd;
 use daimon_core::ids::{HumanId, SessionId, Timestamp, TurnId};
 use daimon_core::model::Spend;
@@ -703,4 +703,95 @@ fn a_first_message_that_may_be_there_is_never_sent_again() {
     message(&mut s, &sid, &turn, 0, "One.");
     s.advance(2_000);
     assert_eq!(chat.all(&mut s), ["One."]);
+}
+
+/// A Stop holds what the session writes late, for as long as it lasts: what
+/// was shown of the turn does not wait for it.
+#[test]
+fn a_late_text_that_a_stop_holds_keeps_nothing_half_written() {
+    let (mut s, mut chat, sid, turn) = silent();
+    writes(&mut s, &sid, &turn, "Half a");
+    s.advance(10_000);
+    assert_eq!(chat.lines(&mut s), 1);
+    let now = s.t();
+    (s.core.stop(now, &common::c("c1"), &common::human())).unwrap();
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::Interrupted {
+            cause: daimon_core::model::InterruptCause::Requested,
+            parts: Vec::new(),
+        },
+    );
+    s.event(
+        &sid,
+        AdapterEvent::LateText {
+            id: "late".into(),
+            turn: Some(turn.clone()),
+            text: "Late.".into(),
+        },
+    );
+    let owed = |s: &Sim| {
+        let all = s.obs().deliveries;
+        all.iter()
+            .any(|d| d.text.contains("Late.") && d.state == DeliveryState::Pending)
+    };
+    assert!(owed(&s), "the late text is held");
+    chat.lines(&mut s);
+    let shown = chat.all(&mut s);
+    assert!(!shown.iter().any(|t| t.contains("Half a")), "{shown:?}");
+    assert!(owed(&s), "and still is");
+}
+
+/// A turn that serves nobody (a goal's) writes, and a person writes to it: its
+/// draft begins no message for them before its model read theirs.
+#[test]
+fn a_draft_begins_no_message_for_who_was_not_read_yet() {
+    let mut s = sim();
+    let mut chat = Chat::default();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    chat.pass(&mut s);
+    let now = s.t();
+    (s.core)
+        .set_goal(now, &common::c("c1"), "write".into(), common::human())
+        .unwrap();
+    s.drain();
+    let goal_revision = s.obs().goals[0].revision;
+    s.event(
+        &sid,
+        AdapterEvent::ContinuationRequest {
+            request: daimon_core::ids::RequestId::new("r"),
+            goal_revision,
+        },
+    );
+    let Some(Request::Continuation {
+        decision: ContinuationDecision::Continue { turn, .. },
+        ..
+    }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+    else {
+        panic!("no continuation");
+    };
+    writes(&mut s, &sid, &turn, "Chapter one");
+    s.say("c1", "in red");
+    let Some(Request::Steer { input, .. }) =
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+    else {
+        panic!("no steer");
+    };
+    let attempt = input.attempt;
+    s.event(
+        &sid,
+        AdapterEvent::Steered {
+            attempt: attempt.clone(),
+            ack: SteerAck::Incorporated,
+            unread: true,
+        },
+    );
+    s.advance(12_000);
+    assert_eq!(chat.lines(&mut s), 0);
+    s.event(&sid, AdapterEvent::SteerRead { attempt });
+    s.advance(12_000);
+    assert_eq!(chat.lines(&mut s), 1);
 }
