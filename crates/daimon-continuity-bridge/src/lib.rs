@@ -275,6 +275,8 @@ fn input_outcome(input: &Map<String, Value>, proofs: &Proofs) -> &'static str {
         "journaled" => "journaled",
         "received" | "queued" | "pending" | "retained" => "queued",
         "retained_unsent" => "retained_unsent",
+        // No turn ever took it (scripts/continuity_close.py --crossing).
+        CLOSED_BY_MOVE => "closed",
         "claude_rejected" => "refused",
         "interruption" => "interrupted",
         "uncertain"
@@ -348,6 +350,7 @@ pub fn pending(m1: &Value) -> Vec<Value> {
     let kept = [
         ("interaction_instructions", "doc"),
         ("general_deliveries", "body"),
+        ("conversation_inputs", "doc"),
     ]
     .map(|(table, words)| (table, words, table_rows(m1, table)));
     let mut out: Vec<Value> = inv

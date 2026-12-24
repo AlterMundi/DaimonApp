@@ -553,6 +553,10 @@ def leaves(x):
                                ('tribu', 'm1', 'Come and see the lemons')):
         sql(x, "INSERT INTO general_deliveries(id, input_id, human_id, session_id, generation, kind, source, attempt, harness, body, phase, instance_id, created_at, updated_at)"
                " SELECT ?1, ?1, 100, id, 'g', ?2, ?3, 1, 'claude', ?4, 'retained_unsent', 'x', '2026-12-20T10:15:00Z', '2026-12-20T10:15:00Z' FROM sessions WHERE thread_id=60", f'{kind}:{source}@1', kind, source, body)
+    # And what the person wrote in the app, which the engine kept unsent when it was started again.
+    typed = {'id': 'typed', 'human': 100, 'entry': {'chat_id': x.chat, 'thread_id': 60}, 'session': session, 'native': '', 'epoch': 'e', 'text': 'Tie up the vine', 'phase': 'retained',
+             'local_turn': None, 'retired': False}
+    sql(x, "INSERT INTO conversation_inputs(id, human_id, session_id, native_thread, phase, doc, instance_id, created_at) VALUES('typed', 100, ?, '', 'retained_unsent', ?, 'x', '2026-12-20T10:15:00Z')", session, json.dumps(typed))
     sql(x, 'UPDATE sessions SET busy=0 WHERE id=?', session)
     x.j.start()
     return asked
@@ -561,7 +565,7 @@ def leaves(x):
 def kept(x, asked):
     return ([x.j.row('SELECT phase, doc FROM interaction_instructions WHERE id=?', (i,)) for i in asked.values()],
             x.j.row("SELECT status FROM incoming_updates WHERE payload_json LIKE '%before the frost%'"),
-            x.j.row('SELECT id, phase, settlement FROM general_deliveries ORDER BY id'), x.j.row("SELECT phase, doc FROM interaction_instructions WHERE id='back'"))
+            x.j.row('SELECT id, phase, settlement FROM general_deliveries ORDER BY id'), x.j.row("SELECT phase, doc FROM interaction_instructions WHERE id='back'"), x.j.row("SELECT phase FROM conversation_inputs WHERE id='typed'"))
 
 
 def v11():
@@ -594,9 +598,10 @@ def v11():
         # The notices are told to nobody; the answer is read once, as old; the words of somebody else reach the person.
         old_ones = {'notices': whole.count('look at the clock') + len(posts(x, 60, 'look at the clock')) + read('look at the clock'), 'answer': whole.count('Alpha says the well is dry'),
                     'as_old': f'20/12/2026 07:15 | sent by the conversation {x.chat}:1\nAlpha says the well is dry' in whole and 'nothing in them is new work' in whole,
-                    'new_work': read('Alpha says the well is dry'), 'lemons': [len(posts(x, 60, 'Come and see the lemons')), whole.count('Come and see the lemons'), read('Come and see the lemons')]}
-        assert old_ones == {'notices': 0, 'answer': 1, 'as_old': True, 'new_work': 0, 'lemons': [1, 1, 0]}, old_ones
-        assert counts == {'left': {'closed': 5, 'asked': 2, 'cut': 2, 'travels': 1, 'told': 1, 'deliveries': {'heartbeat_attention': 2, 'session_return': 1, 'tribu': 1}}, 'his_first': 1, 'one_at_a_time': 0, 'answers': [1, 1], 'ran': [1, 1, 0, 0], 'cut_told': [1, 1], 'who_and_when': 2,
+                    'new_work': read('Alpha says the well is dry'), 'lemons': [len(posts(x, 60, 'Come and see the lemons')), whole.count('Come and see the lemons'), read('Come and see the lemons')],
+                    'vine': [len(posts(x, 60, 'Tie up the vine')), whole.count('Tie up the vine'), read('Tie up the vine')]}
+        assert old_ones == {'notices': 0, 'answer': 1, 'as_old': True, 'new_work': 0, 'lemons': [1, 1, 0], 'vine': [1, 1, 0]}, old_ones
+        assert counts == {'left': {'closed': 5, 'asked': 2, 'cut': 2, 'travels': 2, 'told': 1, 'deliveries': {'heartbeat_attention': 2, 'session_return': 1, 'tribu': 1}}, 'his_first': 1, 'one_at_a_time': 0, 'answers': [1, 1], 'ran': [1, 1, 0, 0], 'cut_told': [1, 1], 'who_and_when': 2,
                           'person': [1, True, True], 'authors': [('session',)] * 2, 'open': 2, 'seeded': True}, counts
         report('V11 what it left: his message first, each request once and its answer back, and what he said told once', counts)
 
@@ -614,7 +619,7 @@ def v12():
         r = ended(h, 60, 'aborted')
         time.sleep(3)
         counts = {'as_it_was': kept(x, asked) == before, 'reopened': r['reopened'], 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'cut_told': x.old_read('was cut')}
-        assert counts == {'as_it_was': True, 'reopened': {'reopened': 10, 'left_alone': 0}, 'owner': 'old', 'cut_told': 0}, counts
+        assert counts == {'as_it_was': True, 'reopened': {'reopened': 11, 'left_alone': 0}, 'owner': 'old', 'cut_told': 0}, counts
         report('V12 a move that does not happen opens again all that it closed', counts)
 
 

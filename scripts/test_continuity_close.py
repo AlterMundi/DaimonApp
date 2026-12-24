@@ -338,6 +338,8 @@ def crossing():
             CREATE TABLE interaction_deliveries(id TEXT PRIMARY KEY, request_id TEXT, doc TEXT);
             CREATE TABLE incoming_updates(update_id INTEGER PRIMARY KEY, payload_json TEXT, status TEXT, turn_id INTEGER);
             CREATE TABLE general_deliveries(id TEXT PRIMARY KEY, session_id INTEGER, kind TEXT, body TEXT, phase TEXT, local_turn INTEGER, native_session TEXT, settlement TEXT);
+            CREATE TABLE conversation_inputs(id TEXT PRIMARY KEY, session_id INTEGER, phase TEXT, local_turn INTEGER, doc TEXT);
+            INSERT INTO conversation_inputs VALUES('w-said',15,'retained_unsent',NULL,'w'),('w-runs',15,'retained',2,'w'),('w-far',16,'retained_unsent',NULL,'w');
             INSERT INTO turns VALUES(1,'failed'),(2,'running');
             INSERT INTO general_deliveries VALUES('g-watch',15,'heartbeat_attention','w','retained_unsent',1,NULL,NULL),('g-alert',15,'topic_failure_alert','w','retained',NULL,NULL,NULL),
                 ('g-back',15,'session_return','w','retained_unsent',1,NULL,NULL),('g-tribu',15,'tribu','w','retained_unsent',1,NULL,'{"was":1}'),
@@ -383,11 +385,12 @@ def crossing():
         held = {'table': 'incoming_updates', 'key': 9, 'column': 'status', 'state': 'stop_held'}
         listed = [item(k, docs.get(k, plain)) for k in want if k not in ('ran', 'later', 'other', 'ended')]
         everything = lambda: (c.execute('SELECT id, phase, doc FROM interaction_instructions ORDER BY id').fetchall(), c.execute('SELECT status FROM incoming_updates').fetchall(),
-                              c.execute('SELECT id, phase, settlement FROM general_deliveries ORDER BY id').fetchall())  # noqa: E731
+                              c.execute('SELECT id, phase, settlement FROM general_deliveries ORDER BY id').fetchall(),
+                              c.execute('SELECT id, phase FROM conversation_inputs ORDER BY id').fetchall())  # noqa: E731
         delivery = lambda key, state='retained_unsent', session=15: {'table': 'general_deliveries', 'key': key, 'column': 'phase', 'state': state, 'session': session, 'doc_sha256': sha('w')}  # noqa: E731
-        listed += [delivery('g-watch'), delivery('g-alert', 'retained'), delivery('g-back'), delivery('g-tribu'), delivery('g-new')]
+        listed += [delivery('g-watch'), delivery('g-alert', 'retained'), delivery('g-back'), delivery('g-tribu'), delivery('g-new'), {**delivery('w-said'), 'table': 'conversation_inputs'}]
         before, rec = everything(), os.path.join(d, 'moved.json')
-        counted = {'closed': 9, 'asked': 1, 'cut': 5, 'travels': 2, 'told': 1,
+        counted = {'closed': 9, 'asked': 1, 'cut': 5, 'travels': 3, 'told': 1,
                    'deliveries': {'heartbeat_attention': 1, 'topic_failure_alert': 1, 'session_return': 1, 'tribu': 1, 'a kind of tomorrow': 1}}
         assert run('check', db, pending(d, *listed, held), fl)['as'] == counted and everything() == before
         assert run('close', db, pending(d, *listed, held), rec, fl, '--crossing')['as'] == counted
@@ -400,10 +403,12 @@ def crossing():
         assert {k: (p, s and json.loads(s).get('as')) for k, p, s in everything()[2]} == {
             **{k: ('closed_by_move', 'closed') for k in ('g-watch', 'g-alert', 'g-back')}, **{k: ('closed_by_move', 'travels') for k in ('g-tribu', 'g-new')},
             **{k: ('retained_unsent', None) for k in ('g-had', 'g-runs', 'g-far')}}
+        assert everything()[3] == [('w-far', 'retained_unsent'), ('w-runs', 'retained'), ('w-said', 'closed_by_move')]
         f.execute('DELETE FROM handovers')
         f.commit()
-        assert run('reopen', db, rec, fl)['reopened'] == 17 and everything() == before
-        for bad, why in ((delivery('g-had'), 'may have it'), (delivery('g-runs'), 'may have it'), (delivery('g-far', session=16), 'not of this conversation'),
+        assert run('reopen', db, rec, fl)['reopened'] == 18 and everything() == before
+        for bad, why in (({**delivery('w-runs', 'retained'), 'table': 'conversation_inputs'}, 'still running'), ({**delivery('w-far', session=16), 'table': 'conversation_inputs'}, 'not of this conversation'),
+                         ({**delivery('w-said', 'queued'), 'table': 'conversation_inputs'}, 'not closed by this act'), (delivery('g-had'), 'may have it'), (delivery('g-runs'), 'may have it'), (delivery('g-far', session=16), 'not of this conversation'),
                          (delivery('g-watch', 'retained'), 'export again'), (delivery('g-watch', 'queued'), 'not closed by this act')):
             assert why in run('check', db, pending(d, bad), fl, ok=False)['error'], bad
         # Somebody waits for the step of a workflow that runs, and it has no way across.

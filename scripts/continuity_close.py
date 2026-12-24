@@ -82,6 +82,8 @@ the old engine kept of each one:
   other kind may carry words of a person: it is never only closed, it `travels`: the
   person reads its beginning, the daimon all of it. Its phase is terminal here, and
   `settlement` says which act wrote it; `deliveries` counts them by kind;
+- what somebody wrote or said in DaimonApp (`conversation_inputs`) and never reached a
+  session `travels` the same way;
 - it started and nobody knows how it ended (it carries exposure evidence, or its
   request is open with no result): it is not repeated. `moved.as` is `cut`, and
   the Gateway tells its asker. One kept unsent is `uncertain` from here on.
@@ -107,7 +109,7 @@ CLOSABLE = {'interaction_instructions': ('id', 'phase')}
 WORKFLOW_ENDED = ('completed', 'superseded', 'withdrawn')
 # What the Gateway writes by itself, of no person (src/store/general_deliveries.rs `kind`). Its cause is watched where it is, and offered again.
 OWN_NOTICES = ('heartbeat_attention', 'topic_failure_alert', 'standing_identity_alert')
-NEVER_BEGUN = {'incoming_updates': ('stop_held',), 'general_deliveries': ('retained', 'retained_unsent')}  # what only `--crossing` closes
+NEVER_BEGUN = {'incoming_updates': ('stop_held',), **dict.fromkeys(('general_deliveries', 'conversation_inputs'), ('retained', 'retained_unsent'))}  # what only `--crossing` closes
 UNSENT = ('retained_unsent', 'queued')
 # Bindings or bookkeeping, never evidence the native session saw the original
 # (src/store/original_delivery.rs RETIRE_NEUTRAL_FIELDS).
@@ -237,6 +239,20 @@ def check_delivery(conn, item, chat, thread):
     return kind, phase, settlement
 
 
+def check_input(conn, item, chat, thread):
+    """What somebody wrote or said in DaimonApp and no turn took: its phase."""
+    key = item['key']
+    row = conn.execute('SELECT i.phase, i.doc, i.local_turn, i.session_id, s.chat_id, s.thread_id FROM conversation_inputs i '
+                       'LEFT JOIN sessions s ON s.id=i.session_id WHERE i.id=?', (key,)).fetchone()
+    if row is None or (row[0], row[3], sha(row[1])) != (item.get('state'), item.get('session'), item.get('doc_sha256')):
+        raise Refused(f'{key}: changed since the export: export again')
+    if row[4:] != (chat, thread):
+        raise Refused(f'{key}: of {row[4]}:{row[5]}, not of this conversation {chat}:{thread}')
+    if conn.execute("SELECT 1 FROM turns WHERE id=? AND status IN ('queued','running','observing')", (row[2],)).fetchone():
+        raise Refused(f'{key}: its turn {row[2]} is still running')
+    return row[0]
+
+
 def answered(conn, key):
     """Whether a result says that it was done (src/store/session_requests.rs, result_status_on): a partial one, one put off
     and one that only ended leave its asker waiting."""
@@ -363,6 +379,13 @@ def close(store, pending_path, record_path, flag_path, dry, crossing=False, chec
                                                 (item['key'],)).rowcount != 1:
                         raise Refused(f'update {item["key"]}: changed while it was being closed')
                     continue
+                if item['table'] == 'conversation_inputs':
+                    phase = check_input(conn, item, chat, thread)
+                    rows.append({'table': 'conversation_inputs', 'key': item['key'], 'previous': phase, 'as': 'travels', 'packet_of': None,
+                                 'original': item.get('original'), 'label': item.get('label'), 'line': item.get('line')})
+                    if not dry and conn.execute("UPDATE conversation_inputs SET phase='closed_by_move' WHERE id=? AND phase=?", (item['key'], phase)).rowcount != 1:
+                        raise Refused(f'{item["key"]}: changed while it was being closed')
+                    continue
                 if item['table'] == 'general_deliveries':
                     kind, phase, before = check_delivery(conn, item, chat, thread)
                     becomes = 'closed' if kind in OWN_NOTICES or kind == 'session_return' else 'travels'
@@ -448,6 +471,10 @@ def reopen(store, record_path, flag_path, dry):
                     if not now or now[0] != 'closed_by_move':
                         why[k] = 'no longer closed by the move'
                     continue
+                if row['table'] == 'conversation_inputs':
+                    if conn.execute('SELECT phase FROM conversation_inputs WHERE id=?', (k,)).fetchone() != ('closed_by_move',):
+                        why[k] = 'no longer closed by the move'
+                    continue
                 if row['table'] == 'general_deliveries':
                     now = conn.execute('SELECT phase, settlement FROM general_deliveries WHERE id=?', (k,)).fetchone()
                     if now != ('closed_by_move', row['settlement']):
@@ -479,6 +506,10 @@ def reopen(store, record_path, flag_path, dry):
                 if row['table'] == 'incoming_updates':
                     if not dry:
                         conn.execute("UPDATE incoming_updates SET status='stop_held' WHERE update_id=? AND status='closed_by_move'", (k,))
+                    continue
+                if row['table'] == 'conversation_inputs':
+                    if not dry:
+                        conn.execute("UPDATE conversation_inputs SET phase=? WHERE id=? AND phase='closed_by_move'", (row['previous'], k))
                     continue
                 if row['table'] == 'general_deliveries':
                     if not dry:

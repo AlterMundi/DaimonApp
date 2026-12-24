@@ -1802,6 +1802,7 @@ mod mapping {
             ("pending", None, false, "queued"),
             ("retained", None, false, "queued"),
             ("retained_unsent", None, false, "retained_unsent"),
+            ("closed_by_move", None, false, "interrupted"),
             ("claude_rejected", None, false, "interrupted"),
             ("interruption", None, false, "interrupted"),
             ("uncertain", None, false, "uncertain"),
@@ -2955,12 +2956,34 @@ mod mapping {
                 json!([id, kind, source, body, "closed_by_move", null, at, act]),
             );
         }
+        push(
+            &mut b,
+            "conversation_inputs",
+            json!([
+                "typed",
+                100,
+                1,
+                "n",
+                "closed_by_move",
+                null,
+                0,
+                json!({"text": "tie up the vine"}).to_string(),
+                "i",
+                "2026-12-20T10:16:00Z"
+            ]),
+        );
         stamp(&mut b);
         let left = daimon_continuity_bridge::left_behind(&b, true);
         assert!(
             left.person
+                .contains("2. 20/12/2026 07:16: «tie up the vine»\n"),
+            "{}",
+            left.person
+        );
+        assert!(
+            left.person
                 .contains("1. 20/12/2026 07:15: «come and see the lemons» (lo traía el Gateway")
-                && !left.person.contains("2. "),
+                && !left.person.contains("3. "),
             "{}",
             left.person
         );
