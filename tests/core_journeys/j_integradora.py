@@ -19,7 +19,8 @@ U. a goal the person paused in its own topic goes on when they ask the
    in a voice dialogue, a workflow's result, what comes back of an earlier
    request, another conversation, another person, or their message read in
    one turn with an answer or with the goal's work: that message is given
-   again, alone, and there it counts) it stays as they left it,
+   again, alone, and there it counts, unless they took it back, paused it
+   again or stopped that topic since) it stays as they left it,
    and so does a topic they stopped.
 P. by the person's standing grant it reads and changes another topic's goal by
    itself, only at the revision it read; without the grant, or on somebody
@@ -316,26 +317,68 @@ def the_persons_pause():
         wait('it goes on', lambda: goal(beta)['status'] == 'active', 30)
         assert 'The goal was resumed' in back(alpha, 11)
         assert goal(beta)['updated_by']['id'] == alpha.key, goal(beta)
+        # The bot writes 40 messages a minute: a notice may wait for its turn.
         wait('the topic is told', lambda: len(shown(
-            beta, '#Alpha resumed the goal of this conversation, asked by your paired human, through Telegram')) == 3)
-        wait('told to the person', lambda: answered(alpha, 'The goal was resumed'), 30)
+            beta, '#Alpha resumed the goal of this conversation, asked by your paired human, through Telegram')) == 3, 90)
+        wait('told to the person', lambda: answered(alpha, 'The goal was resumed'), 90)
         paused()
         flag_cli(flag, 'admit', alpha.key, 'old', 'web', 'human', 'web:u1', json.dumps({
             'client_id': 'u1', 'text': f'Beta may go on {resume}', 'author': 100,
             'client': {'surface': 'daimonapp-web', 'device': 'phone'},
             'return': {'surface': 'web', 'conversation': alpha.key, 'message': 'u1'}}))
         wait('it goes on again', lambda: goal(beta)['status'] == 'active', 30)
-        wait('the topic is told', lambda: len(shown(beta, 'asked by your paired human, through DaimonApp')) == 1)
+        wait('the topic is told', lambda: len(shown(beta, 'asked by your paired human, through DaimonApp')) == 1, 90)
         back(alpha, 12)
-        # A Stop is not a pause.
+        # To read the goal first costs them nothing, though its answer comes in another turn.
         paused()
+        reads = {'[report: done] Its goal is paused': '[fixture:topic_goal=Beta/resume,slow=2000]'}
+        given.write_text(json.dumps(reads))
+        alpha.say('Beta may start [fixture:topic_goal=Beta/show,reply=Looking]')
+        assert 'Its goal is paused (a person paused it)' in back(alpha, 13)
+        given.write_text(json.dumps({**reads, 'Beta may start': resume}))
+        assert refused(14)
+        wait('it goes on', lambda: goal(beta)['status'] == 'active', 40)
+        assert 'The goal was resumed' in back(alpha, 15)
+        wait('at rest', lambda: at_ease(alpha), 40)
+        # What they wrote after it goes with it: whether that takes it back is read, not guessed here.
+        paused()
+        in_a_goal_turn('Rake the leaves', 'Feed the cat')
+        assert refused(16)
+        alpha.say('No, forget it: leave Beta paused')
+        given.write_text(json.dumps({'Feed the cat': '[fixture:reply=It stays paused]'}))
+        wait('both are read', lambda: any('they also wrote' in h['text'] and h['text'].endswith('\n> No, forget it: leave Beta paused')
+             for p in (alpha.root / 'entry' / 'adapter').glob('native-*.json') for h in json.loads(p.read_text())['history']), 40)
+        over()
+        assert goal(beta)['status'] == 'paused', goal(beta)
+        # A Stop of theirs there, after they asked, ends that request, though they lift it themselves.
+        in_a_goal_turn('Mend the fence', 'Oil the hinge')
+        assert refused(17)
         command(beta, '/stop')
         wait('stopped', lambda: beta.observe()['conversations'][0]['stop_state'] == 'stopped', 30)
+        command(beta, '/resume')
+        wait('it goes on', lambda: not beta.observe()['conversations'][0]['stopped'], 30)
+        assert 'after they asked for it' in back(alpha, 18)
+        over()
+        # So does a pause, though the general was down and received both late.
+        command(beta, '/goal resume')
+        wait('it goes on', lambda: goal(beta)['status'] == 'active', 30)
+        alpha.entry.kill()
+        alpha.entry.wait(10)
+        alpha.say(f'Let Beta go on again {resume}')
+        time.sleep(.1)
+        paused()
+        alpha.start()
+        assert 'after they asked for it' in back(alpha, 19)
+        assert goal(beta)['status'] == 'paused', goal(beta)
+        # A Stop is not a pause.
+        command(beta, '/stop')
+        wait('stopped', lambda: [beta.observe()['conversations'][0][k] for k in ('stopped', 'stop_state')] == [True, 'stopped'], 30)
         before = goal(beta)
         alpha.say(f'And now let Beta go on {resume}')
-        assert 'a person stopped that conversation' in back(alpha, 13)
+        assert 'a person stopped that conversation' in back(alpha, 20)
+        wait('the topic is told of the last one', lambda: len(shown(beta, 'resumed the goal')) == 5, 90)
         time.sleep(2)
-        assert goal(beta) == before and len(shown(beta, 'resumed the goal')) == 4, goal(beta)
+        assert goal(beta) == before and len(shown(beta, 'resumed the goal')) == 5, goal(beta)
 
 
 def the_grant():

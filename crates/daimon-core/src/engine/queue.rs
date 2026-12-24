@@ -107,7 +107,10 @@ fn files_fit() -> impl FnMut(&Original) -> bool {
 }
 
 /// What the model reads after a message of a person's that is given again.
-const AGAIN: &str = "\n[core: you already had this message, in a turn that read something else too, and all it asked for was attended there except this: a goal that this person paused was not resumed, because only a message of theirs, alone, may ask for it. If this message asks to resume one, do it now with goal_resume and `conversation`, and say what came of it. If it does not, resume nothing. Do nothing else of it again.]";
+const AGAIN: &str = "\n[core: you already had this message, in a turn that read something else too, and all it asked for was attended there except this: a goal that this person paused was not resumed, because only a message of theirs, alone, may ask for it. If this message asks to resume one, call goal_resume now with `conversation` (goal_get is refused here, and not needed) and say what came of it. If it does not, resume nothing. Do nothing else of it again, with any tool.]";
+
+/// How much of what a person wrote after a message given again goes with it.
+const SINCE: usize = 16 * 1024;
 
 /// Admission order: the reception receipt, then the id. It travels with
 /// the original through a handover; the id alone does not order originals
@@ -704,6 +707,11 @@ impl Core {
             self.put_original(o);
             self.set_phase(oid, Phase::Submitting);
         }
+        if let Some(last) = inputs.last_mut()
+            && let Some(since) = self.wrote_since(batch)
+        {
+            last.text.push_str(&since);
+        }
         if cut && let Some(last) = inputs.last_mut() {
             last.text.push_str(CUT_BEFORE);
         }
@@ -904,6 +912,42 @@ impl Core {
         let again =
             |o: &OriginalId| (self.state.originals.get(o)).is_some_and(|o| o.again.is_some());
         turn.originals.iter().any(again)
+    }
+
+    /// What the person wrote in the conversation after the first of the
+    /// messages that `batch` gives again, read already or still to come: any
+    /// of it may take that message back.
+    fn wrote_since(&self, batch: &[OriginalId]) -> Option<String> {
+        let given: Vec<&Original> = (batch.iter())
+            .filter_map(|o| {
+                self.state
+                    .originals
+                    .get(self.state.originals.get(o)?.again.as_ref()?)
+            })
+            .collect();
+        let first = given.iter().copied().min_by_key(|o| admission(o))?;
+        let mut since: Vec<&Original> = (self.state.originals.values())
+            .filter(|o| o.conversation == first.conversation && o.again.is_none())
+            .filter(|o| admission(o) > admission(first) && self.human_authority(o))
+            .filter(|o| given.iter().all(|g| g.id != o.id))
+            .collect();
+        since.sort_by_key(|o| std::cmp::Reverse(admission(o)));
+        let (mut said, mut size) = (Vec::new(), 0);
+        for o in &since {
+            size += o.text.len();
+            if size > SINCE {
+                said.push("> [earlier or longer ones are left out here]".into());
+                break;
+            }
+            said.push(format!("> {}", o.text.replace('\n', "\n> ")));
+        }
+        said.reverse();
+        (!said.is_empty()).then(|| {
+            format!(
+                "\n[core: after that message they also wrote what is quoted here, oldest first. You had it already or it comes to you in its own turn: do nothing of it now. But the last word is theirs: if any of it takes back what they asked, or says otherwise of that goal, resume nothing; if it is not clear, resume nothing and ask them.]\n{}",
+                said.join("\n\n")
+            )
+        })
     }
 
     /// Whether a running turn serves an internal item answered elsewhere

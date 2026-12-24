@@ -778,6 +778,9 @@ impl Core {
                 .goals
                 .get(conversation)
                 .is_some_and(|g| g.status == GoalStatus::Active);
+            if by.is_human() {
+                core.hold_again(conversation, by);
+            }
             core.pause_goal_inner(conversation, by);
             if active {
                 // The goal this Stop paused: its Resume resumes it too.
@@ -1022,6 +1025,21 @@ impl Core {
         })
     }
 
+    /// A person pauses again, or stops, a conversation whose goal they had
+    /// paused: that pause is as of now, and no earlier word of theirs lifts
+    /// it. False when no pause of a person's is there.
+    fn hold_again(&mut self, conversation: &ConversationId, by: &Author) -> bool {
+        let g = self.state.goals.get(conversation).cloned();
+        let Some(mut g) = g.filter(Goal::paused_by_person) else {
+            return false;
+        };
+        g.paused_by = Some(by.clone());
+        g.updated_by = by.clone();
+        g.updated_at = self.now;
+        self.put_goal(g);
+        true
+    }
+
     pub(super) fn pause_goal_inner(&mut self, conversation: &ConversationId, by: &Author) {
         if let Some(mut g) = self.state.goals.get(conversation).cloned() {
             if g.status == GoalStatus::Active {
@@ -1192,15 +1210,17 @@ impl Core {
                             }
                             core.put_conversation(conv);
                         }
-                        // Said again, it is theirs and as of now: no earlier
-                        // word of theirs lifts it.
-                        if let Some(mut g) = core.state.goals.get(conversation).cloned() {
+                        // A session's pause becomes theirs.
+                        let anothers = !core.hold_again(conversation, &by);
+                        if let Some(mut g) =
+                            (core.state.goals.get(conversation).cloned()).filter(|_| anothers)
+                        {
                             g.paused_by = Some(by.clone());
                             g.updated_by = by.clone();
                             g.updated_at = core.now;
                             core.put_goal(g);
                         }
-                        if held {
+                        if held || anothers {
                             GoalChange::Paused
                         } else {
                             GoalChange::NotActive
@@ -1970,9 +1990,10 @@ impl Core {
                 return refused(ControllerRefusal::Paused);
             }
             // A message given again is for a paused goal alone: what else it
-            // asked for was done in the turn that read it first.
+            // asked for was done in the turn that read it first. Nor is that
+            // goal read before: the answer would come in another turn.
             let left = match &op {
-                ControllerOp::TopicGoal { change, .. } => change.resumes() || change.shows(),
+                ControllerOp::TopicGoal { change, .. } => change.resumes(),
                 ControllerOp::Report { .. } => true,
                 _ => false,
             };
