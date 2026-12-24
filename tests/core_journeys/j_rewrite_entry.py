@@ -1313,7 +1313,7 @@ def app_commands_hold(x):
     counts = {'reasons_name_it': sum(r.startswith(('#Beta', '#Nobody')) for r in reasons), 'answers': len(told('Status of Rewrite')),
               'goal_untouched': goal()['revision'] == revision, 'model_read': x.old_read('/status', 'entry-native') + x.harness_read('/status')}
     assert counts == {'reasons_name_it': 4, 'answers': 1, 'goal_untouched': True, 'model_read': 0}, (counts, reasons)
-    report('B2 a command goes to the name the Topic has now or nowhere', counts)
+    report('B2 a command typed in the app goes to the name the Topic has now or nowhere', counts)
 
     # B3. A page that shows another generation of the entry.
     page = app.binding
@@ -1556,6 +1556,16 @@ def app_settings(x):
               'read_by_the_model': x.harness_read('PlanU')}
     assert counts == {'app': ['PlanU'], 'icon': True, 'posts': 0, 'read_by_the_model': 0}, counts
     report('D4 a name and an icon changed in Telegram itself reach the entry and the app', counts)
+
+    # D5. The same question typed in the Topic itself.
+    before = len(app.answers())
+    x.say('/status')
+    status = wait('/status on Telegram', lambda: x.posts('Status of PlanU (new engine)'), 60)
+    time.sleep(2)
+    counts = {'posts': len(x.posts('Status of PlanU (new engine)')), 'icon': 'Icon: 🚀' in status[0]['text'],
+              'answered_in_the_app': len(app.answers()) - before}
+    assert counts == {'posts': 1, 'icon': True, 'answered_in_the_app': 0}, counts
+    report('D5 /status typed in Telegram names the Topic as it is now', counts)
 
 
 def number(commission):
