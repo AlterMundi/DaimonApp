@@ -62,6 +62,20 @@ class Case(unittest.TestCase):
         host.report = lambda *a: self.asked.append(a) or mock.Mock(returncode=1, stdout='', stderr='a row is not shown')
         return host
 
+    def test_one_that_the_app_cannot_show_yet_waits_and_is_told_after_a_minute(self):
+        store = self.state / 'old.sqlite'
+        with contextlib.closing(sqlite3.connect(store)) as db, db:
+            db.execute('CREATE TABLE sessions(chat_id INTEGER, thread_id INTEGER)')
+        at, record, host = self.at(), NEW('100:60', 'Garden'), self.host(old_store=str(store))
+        self.assertIs(host.unknown(at, record), False, 'its entry shows nothing in the app')
+        host.entry['app_stream'] = {'store': 'x'}
+        self.assertEqual(host.unknown(at, record), {})
+        record['since'] -= 61
+        self.assertIn('does not know it yet', host.unknown(at, record)['en'])
+        with contextlib.closing(sqlite3.connect(store)) as db, db:
+            db.execute('INSERT INTO sessions VALUES(100, 60)')
+        self.assertIs(host.unknown(at, record), False)
+
     def test_the_class_of_a_common_topic_is_judged_again_with_each_release_and_before_it_is_over(self):
         (self.state / 'daimon-open-topic').mkdir()
         host = self.host()

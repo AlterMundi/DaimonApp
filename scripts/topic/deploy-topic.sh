@@ -108,6 +108,8 @@ copy_core() {
 # What an entry that stopped has not finished: a turn, a message the harness did not take, an answer not published.
 owed() { python3 -I "$HERE/owed.py" $S/core/core.sqlite 2>/dev/null || echo 99; }
 if [ -n "$CLOSE" ]; then
+  # What it keeps unsent (after a Stop, say) is no work of now, but it is not stopped with it: it would be started again at once, each time.
+  [ "$(owed)" = 0 ] || { log "not closed: it has something that it did not finish"; exit 3; }
   { [ "$(busy)" = 0 ] && sleep 3 && [ "$(busy)" = 0 ]; } || { log "not closed: it is not idle"; exit 3; }
   systemctl --user stop daimon-$N daimon-$N-relay
   stopped || { log "the entry did not stop"; go_on; exit 1; }

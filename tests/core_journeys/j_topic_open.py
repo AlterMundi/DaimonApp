@@ -24,7 +24,8 @@ O3. a limit does not let one open: the person reads why in the Topic, once,
 O4. it does not open twice: one sentence, one alert, nothing lost, no unit
     left and no third try; `retry`, by hand, opens it on the release of then.
 O5. one that nobody uses is stopped and does not count; the next message opens
-    it again, with its conversation, and its old backups share their files.
+    it again, with its conversation, and its old backups share their files. One
+    that keeps a message unsent is left running, never stopped and started.
 O6. with the switch off a Topic the person opens is the old engine's, as
     always, and the tick does nothing; a request to one a daimon created is
     declined at once, from the new core and from the old engine. What a Topic
@@ -65,7 +66,9 @@ from j_rewrite_entry import ADAPTER, ENTRY, FLAG, Rig, cli, report, wait
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'dashboard'))
+sys.path.insert(0, str(REPO / 'scripts/topic'))
 from alerts_contract import validate  # noqa: E402
+from owed import owed  # noqa: E402
 
 SYSTEMCTL = r'''#!/usr/bin/env python3
 """systemctl --user, for the units of this test: it runs their ExecStart."""
@@ -546,9 +549,18 @@ def o5():
         joined = [(at / b / 'workspace/big').stat().st_nlink for b in backups[:3]]
         with contextlib.closing(rw.sqlite3.connect(h.state / 'daimon-t60/core/core.sqlite')) as db:
             [originals] = db.execute("SELECT count(*) FROM docs WHERE kind = 'original'").fetchone()
-        counts = {'opened': len(h.record('t60')['opened']), 'originals': originals, 'said_besides': len(posts(x, 60)) - 2, 'alerts': h.told(),
+        besides = len(posts(x, 60)) - 2
+        # What it keeps unsent after a Stop never makes it stop and start, time after time.
+        x.j.admit('/stop', topic=60)
+        time.sleep(2)
+        x.j.admit('Kept for later', topic=60)
+        wait('it is kept', lambda: owed(h.state / 'daimon-t60/core/core.sqlite')['not_taken'], 30)
+        pid = (h.home / 'units/daimon-t60').read_text()
+        closed = h.do('close', 't60')
+        counts = {'kept_and_left_alone': [closed.returncode, (h.home / 'units/daimon-t60').read_text() == pid and h.running('t60')],
+                  'opened': len(h.record('t60')['opened']), 'originals': originals, 'said_besides': besides, 'alerts': h.told(),
                   'backups': len(backups), 'joined': joined}
-        assert counts == {'opened': 2, 'originals': 2, 'said_besides': 0, 'alerts': [], 'backups': 4, 'joined': [2, 2, 1]}, counts
+        assert counts == {'kept_and_left_alone': [3, True], 'opened': 2, 'originals': 2, 'said_besides': 0, 'alerts': [], 'backups': 4, 'joined': [2, 2, 1]}, counts
         report('O5 one nobody uses is stopped, and opens again with the next message', counts)
 
 
@@ -707,7 +719,7 @@ def o11():
         own = pathlib.Path(h.state / 'daimon-t60/acceptance.json')
         report_of = json.loads(own.read_text())
         moved = h.home / 'moved.json'
-        moved.write_text(json.dumps({**report_of, 'conversation': f'{x.chat}:61', 'old_history': 0}))
+        moved.write_text(json.dumps({**report_of, 'conversation': f'{x.chat}:61'}))
         refused = subprocess.run([FLAG, str(x.store), 'birth', f'{x.chat}:61', str(moved)], capture_output=True, text=True, timeout=20)
         counts = {'opened_by_person': opened_by_person, 'dormant': h.record('t60')['state'], 'ran': h.running('t60'), 'verdict': verdict['passed'],
                   'why': 'the old engine served it' in verdict['said'], 'moved_opened': h.record('t61'), 'moved_gate': refused.returncode,

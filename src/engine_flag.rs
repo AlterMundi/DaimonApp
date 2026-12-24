@@ -233,6 +233,16 @@ impl EngineFlag {
         })
     }
 
+    /// Names this engine's store to the gate of the topics born on the new
+    /// engine, which reads in it that this engine never served one.
+    pub(crate) fn name_store(&self, path: &std::path::Path) -> Result<()> {
+        if self.waits_for_new_topics() {
+            let path = std::fs::canonicalize(path)?;
+            self.with(|s| s.name_old_store(&path))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn enabled(&self) -> bool {
         self.store.is_some()
     }

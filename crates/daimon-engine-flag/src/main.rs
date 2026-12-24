@@ -48,7 +48,8 @@
 //! `acceptance` alone prints what a report is made for; with KEY and REPORT it
 //! judges one and moves nothing. `birth` judges the report of a topic that was
 //! born on the new core, before its entry starts: a row not shown is open at its
-//! birth, and it refuses for one that moved or that the old engine served.
+//! birth, and it refuses for one that moved, which this store says, or that the
+//! old engine served, which it reads in the store that the old engine named here.
 //!
 //! `class` says which class the topic of a report is of and judges it for all
 //! of that class in this release; `common` does it for a topic with no history,
@@ -137,7 +138,7 @@ fn classed(
 ) -> Result<Accepted, String> {
     let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let topic = acceptance::class(key.as_str(), &report, now())?;
-    if common && topic.history {
+    if common && store.old_history(key)? > 0 {
         return Err(format!(
             "{key} is no common topic: the old engine served it"
         ));
@@ -152,6 +153,12 @@ fn birth(store: &FlagStore, key: &ConversationKey, path: &str) -> Result<Value, 
     if !store.born(key).map_err(|e| e.to_string())? {
         return Err(format!(
             "{key} was not born on the new core: it moves, with the report of a move"
+        ));
+    }
+    let served = store.old_history(key)?;
+    if served > 0 {
+        return Err(format!(
+            "{key} was not born on the new core: the old engine served it ({served}). It moves, with the report of a move"
         ));
     }
     let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;

@@ -17,7 +17,7 @@ import v1_acceptance  # noqa: E402
 COMMIT = 'a' * 40
 SCHEMA = '''
 CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, creator_user_id INTEGER);
-CREATE TABLE incoming_updates(update_id INTEGER, payload_json TEXT, forwarded_origin_json TEXT, legacy_forward_context_json TEXT, status TEXT DEFAULT 'started');
+CREATE TABLE incoming_updates(update_id INTEGER, payload_json TEXT, forwarded_origin_json TEXT, legacy_forward_context_json TEXT);
 CREATE TABLE conversation_inputs(human_id INTEGER, session_id INTEGER, doc TEXT);
 CREATE TABLE live_context(chat INTEGER, topic INTEGER);
 CREATE TABLE interaction_matrix_inbox(entry_session INTEGER);
@@ -63,7 +63,7 @@ class Report(unittest.TestCase):
     def say(self, topic=8, who=100, forwarded=None, direct=None, **message):
         self.n += 1
         message = {'message_id': self.n, 'chat': {'id': 100}, 'from': {'id': who}, 'message_thread_id': topic, **message}
-        self.db.execute('INSERT INTO incoming_updates(update_id, payload_json, forwarded_origin_json) VALUES(?, ?, ?)', (self.n, json.dumps(
+        self.db.execute('INSERT INTO incoming_updates VALUES(?, ?, ?, NULL)', (self.n, json.dumps(
             {'message': message, 'direct_human_text': not forwarded if direct is None else direct}), forwarded))
         return self.n
 
@@ -400,17 +400,6 @@ class Report(unittest.TestCase):
             change()
             with self.assertRaises(ValueError):
                 self.make()
-
-    def test_what_the_old_engine_served_is_history(self):
-        self.say(topic=9, text='another topic')
-        self.say(forum_topic_created={'name': 'x'})
-        self.assertEqual(self.make()['old_history'], 0)
-        handed = self.say(text='for its owner')
-        self.assertEqual(self.make()['old_history'], 1)
-        self.db.execute("UPDATE incoming_updates SET status = 'journaled' WHERE update_id = ?", (handed,))
-        self.assertEqual((self.make()['old_history'], self.make(replaces='100:9')['old_history']), (0, 1))
-        self.db.execute("INSERT INTO turns(session_id, execution_harness) VALUES (1, 'codex')")
-        self.assertEqual(self.make()['old_history'], 1)
 
     def test_a_report_with_something_of_the_topic_alone_is_its_own(self):
         mine = self.say(text='go without it', direct=True)

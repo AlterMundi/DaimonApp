@@ -108,10 +108,6 @@ struct Report {
     evidence: BTreeMap<String, u64>,
     /// Which entry settings are on.
     settings: BTreeMap<String, bool>,
-    /// How much of the conversation, and of the one it takes over, the old
-    /// engine served itself.
-    #[serde(default)]
-    old_history: Option<u64>,
     /// Whether it is this conversation's own, not to be told by its class.
     #[serde(default)]
     own: bool,
@@ -145,8 +141,6 @@ pub struct InClass {
     /// The class's acceptance, when no topic of it was judged yet: this
     /// report's own judgement, which asks nothing that is only this topic's.
     pub judged: Result<Accepted, String>,
-    /// Whether the old engine has anything of the topic.
-    pub history: bool,
 }
 
 const HOW: &str = "Clear a row by a production scenario that shows it (its catalog row, then a new release), \
@@ -399,15 +393,6 @@ pub struct Born {
 
 fn birth(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result<Born, String> {
     let report = read(catalog, built, key, text, now)?;
-    match report.old_history {
-        Some(0) => {}
-        Some(n) => {
-            return Err(format!(
-                "{key} was not born on the new core: the old engine served it ({n}). It moves, with the report of a move"
-            ));
-        }
-        None => return Err("the report does not say whether the old engine served it".into()),
-    }
     if !report.words.is_empty() {
         return Err("a topic at its birth loses nothing: no word lets go of a row".into());
     }
@@ -433,9 +418,9 @@ fn birth(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result<
     })
 }
 
-/// Judges a report for a topic born on the new core. That it was is the flag
-/// store's to say ([`crate::FlagStore::born`]), and the report's: with history
-/// in the old engine it is a move.
+/// Judges a report for a topic born on the new core. That it was is not the
+/// report's to say: [`crate::FlagStore::born`] and
+/// [`crate::FlagStore::old_history`] tell.
 ///
 /// # Errors
 ///
@@ -512,11 +497,7 @@ fn classed(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Resul
         class: Some(id.clone()),
         ..accepted
     });
-    Ok(InClass {
-        id,
-        judged,
-        history: report.old_history != Some(0),
-    })
+    Ok(InClass { id, judged })
 }
 
 /// The class of the topic a report is of, and what its judgement says for

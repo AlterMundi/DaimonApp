@@ -529,8 +529,8 @@ impl FlagStore {
 
     /// Whether the conversation is the new engine's since it was created: it
     /// has its record, never flipped, and no handover of it ever began. The
-    /// old engine may still have served one that was assigned by hand: its
-    /// report says so (`old_history`).
+    /// old engine may still have served one that was assigned by hand
+    /// ([`Self::old_history`]).
     pub fn born(&self, key: &ConversationKey) -> Result<bool, FlagError> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM owners WHERE conversation = ?1 AND engine = 'new' AND revision = 0)
@@ -538,6 +538,52 @@ impl FlagStore {
             [key.as_str()],
             |r| r.get(0),
         )?)
+    }
+
+    /// Names the old engine's own store, for what this one cannot know. Only
+    /// the old engine writes it, as it starts.
+    pub fn name_old_store(&self, path: &Path) -> Result<(), FlagError> {
+        self.keep("old_store", &json!(path))
+    }
+
+    /// How much of the conversation the old engine served itself: its turns,
+    /// and the messages it took and did not hand to the new core. Each message
+    /// of a topic born here is journaled for its owner; that the topic was
+    /// opened, renamed or closed is no message (the old engine writes those
+    /// keys in every message, null in the others).
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be told: the old engine named no store, or it cannot be
+    /// read. Never taken as none.
+    pub fn old_history(&self, key: &ConversationKey) -> Result<u64, String> {
+        let named = self.kept("old_store").map_err(|e| e.to_string())?;
+        let path = named
+            .as_ref()
+            .and_then(Value::as_str)
+            .ok_or("the old engine has not named its store: is new_topic_door set, and was it started since?")?;
+        let (chat, thread) =
+            explicit_key(key.as_str()).ok_or_else(|| format!("{key} is no topic"))?;
+        let told = || -> Result<i64, rusqlite::Error> {
+            let old =
+                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            old.busy_timeout(std::time::Duration::from_secs(5))?;
+            old.query_row(
+                "SELECT (SELECT count(*) FROM turns WHERE session_id IN
+                          (SELECT id FROM sessions WHERE chat_id = ?1 AND thread_id = ?2))
+                      + (SELECT count(*) FROM incoming_updates
+                         WHERE status NOT IN ('journaled', 'received')
+                           AND json_extract(payload_json, '$.message.chat.id') = ?1
+                           AND json_extract(payload_json, '$.message.message_thread_id') = ?2
+                           AND NOT EXISTS(SELECT 1 FROM json_each(payload_json, '$.message')
+                                          WHERE key LIKE 'forum_topic_%' AND type <> 'null'))",
+                params![chat, thread],
+                |r| r.get(0),
+            )
+        };
+        told()
+            .map(u)
+            .map_err(|e| format!("the old engine's store cannot be read: {e}"))
     }
 
     /// What is kept under `key`, which only this version writes.

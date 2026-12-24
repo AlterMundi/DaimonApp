@@ -535,33 +535,56 @@ fn only_a_birth_passes_with_rows_not_shown() {
     let path = dir.path().join("flag.sqlite");
     let store = path.to_str().unwrap();
     let bare = report(dir.path(), false);
-    let of = |key: &str, history: u64| {
+    let of = |key: &str| {
         let mut r: Value = serde_json::from_str(&std::fs::read_to_string(&bare).unwrap()).unwrap();
         r["conversation"] = json!(key);
-        r["old_history"] = json!(history);
-        let file = dir
-            .path()
-            .join(format!("of-{}-{history}", key.replace(':', "-")));
+        let file = dir.path().join(format!("of-{}", key.replace(':', "-")));
         std::fs::write(&file, r.to_string()).unwrap();
         file.to_str().unwrap().to_string()
     };
-    let refused = |key: &str, history: u64| {
-        let (ok, said) = cli(&[store, "birth", key, &of(key, history)]);
+    let refused = |key: &str| {
+        let (ok, said) = cli(&[store, "birth", key, &of(key)]);
         assert!(!ok, "{key}: {said}");
         let said = said["error"].as_str().unwrap().to_string();
         assert!(said.contains("not born on the new core"), "{said}");
     };
     let mut flag = FlagStore::open(&path).unwrap();
     // The old engine's, with no record of it here.
-    refused("100:20", 0);
+    refused("100:20");
     // Born here: what is not shown is said.
     flag.assign(&ConversationKey::new("100:21"), Engine::New, 1)
         .unwrap();
-    let (ok, said) = cli(&[store, "birth", "100:21", &of("100:21", 0)]);
+    // Until the old engine's own store can be read, nobody knows.
+    let birth = || cli(&[store, "birth", "100:21", &of("100:21")]);
+    assert!(
+        birth().1["error"]
+            .as_str()
+            .unwrap()
+            .contains("not named its store")
+    );
+    let old = dir.path().join("old.sqlite");
+    flag.name_old_store(&old).unwrap();
+    assert!(
+        birth().1["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be read")
+    );
+    let old = rusqlite::Connection::open(&old).unwrap();
+    old.execute_batch(
+        "CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER);
+         CREATE TABLE turns(session_id INTEGER);
+         CREATE TABLE incoming_updates(payload_json TEXT, status TEXT);
+         INSERT INTO sessions VALUES(1, 100, 21), (2, 100, 20);
+         INSERT INTO turns VALUES(2);",
+    )
+    .unwrap();
+    let (ok, said) = birth();
     assert!(ok, "{said}");
     assert!(!said["open_at_birth"].as_object().unwrap().is_empty());
     // The same record over a conversation that the old engine served.
-    refused("100:21", 2);
+    old.execute("INSERT INTO turns VALUES(1)", []).unwrap();
+    refused("100:21");
     // One that moved: the new engine has it too.
     let key = ConversationKey::new("100:22");
     let h = flag.begin(&key, Engine::New, 1, 60_000).unwrap();
@@ -575,7 +598,7 @@ fn only_a_birth_passes_with_rows_not_shown() {
     flag.flip(&h.id, || 8).unwrap();
     flag.release(&h.id, 9).unwrap();
     assert_eq!(flag.owner(&key).unwrap().engine, Engine::New);
-    refused("100:22", 0);
+    refused("100:22");
 }
 
 /// One report speaks for the topics of one class in this release, and the
