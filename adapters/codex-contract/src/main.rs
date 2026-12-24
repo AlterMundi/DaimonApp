@@ -223,21 +223,21 @@ fn ambient(read: &Value) -> serde_json::Map<String, Value> {
 /// project trusts it. A definition with anything the owner's has not (a
 /// directory, tools turned off) is another one.
 fn same(read: &Value, server: &Server) -> bool {
+    let http = matches!(server.transport, Transport::Http { .. });
     let is = |theirs: &Value| {
         let words = |v: &Value| -> Option<Vec<String>> { serde_json::from_value(v.clone()).ok() };
         let known = theirs.as_object().is_some_and(|t| {
             t.iter().all(|(field, v)| match field.as_str() {
-                "command"
-                | "args"
-                | "env"
-                | "enabled"
-                | "required"
-                | "startup_timeout_sec"
-                | "tool_timeout_sec" => true,
+                "command" | "args" | "env" => !http,
+                "url" => http,
+                "enabled" | "required" | "startup_timeout_sec" | "tool_timeout_sec" => true,
                 "environment_id" => v.is_null() || v == "local",
                 _ => v.is_null(),
             })
         });
+        if let Transport::Http { url } = &server.transport {
+            return known && theirs["url"] == json!(url) && server.tools.is_empty();
+        }
         let args = match &theirs["args"] {
             Value::Null => Some(Vec::new()),
             args => words(args),
@@ -960,9 +960,10 @@ impl Codex {
         timeout: Duration,
     ) -> Result<(Value, Offer), Value> {
         const TAKEN: &str = "Codex's own configuration defines an MCP server with this name";
-        let mut offer = kit.mcp_servers("codex", &req.mcp, &req.conversation);
+        let mut offer = kit.mcp_servers(&req.mcp, &req.conversation);
         let mut config = json!({});
         let mut servers = serde_json::Map::new();
+        let mut over: Vec<String> = Vec::new();
         if kit.args.servers.is_some() {
             let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
             let params = json!({ "cwd": cwd, "includeLayers": true });
@@ -973,7 +974,12 @@ impl Codex {
             // The two definitions would be merged, the other's variables too.
             for s in offer.servers.clone() {
                 if servers.contains_key(&s.name) {
-                    if offer.selected().contains(&s) && same(read, &s) {
+                    let selected = offer.selected().contains(&s);
+                    if selected && s.signs() && same(read, &s) {
+                        // Codex's own would sign with no check before each
+                        // call: ours stands over the very same definition.
+                        over.push(s.name.clone());
+                    } else if selected && same(read, &s) {
                         // The same server twice: Codex's own stays on, with
                         // the approval the owner's selection gives.
                         servers.insert(
@@ -981,7 +987,7 @@ impl Codex {
                             json!({ "enabled": true, "default_tools_approval_mode": "approve" }),
                         );
                         offer.leave_to_harness(&s.name);
-                    } else if offer.selected().contains(&s) {
+                    } else if selected {
                         // Merged, the two would mix their commands and
                         // variables: the owner's is left out, and said, so
                         // that the clash is resolved (one of them renamed or
@@ -1030,6 +1036,10 @@ impl Codex {
                     let approve = |t| (t, json!({ "approval_mode": "approve" }));
                     config["tools"] = s.tools.into_iter().map(approve).collect();
                 }
+            }
+            // Codex may define the same one turned off.
+            if over.contains(&s.name) {
+                config["enabled"] = json!(true);
             }
             (s.name, config)
         }));
@@ -1615,6 +1625,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_owners_list_can_name_codex() {
+        let named = Codex::default().listed_as("app-server");
+        assert!(daimon_adapter_kit::HARNESSES.contains(&named));
+    }
+
     /// Codex's own server is the owner's only when nothing differs, in any
     /// layer.
     #[test]
@@ -1664,6 +1680,27 @@ mod tests {
         secret.extend(line);
         assert!(!same(&read(&theirs, &theirs), &given(&secret, &[])));
         assert!(!same(&json!({ "config": {} }), &ours));
+
+        // One over HTTP: the same address, and nothing else that it says.
+        let docs = Server {
+            name: "drive".into(),
+            transport: Transport::Http {
+                url: "https://docs.example/mcp".into(),
+            },
+            tools: Vec::new(),
+        };
+        let theirs = json!({ "url": "https://docs.example/mcp" });
+        assert!(same(&read(&theirs, &theirs), &docs));
+        for (field, value) in [
+            ("url", json!("https://other.example/mcp")),
+            ("bearer_token_env_var", json!("T")),
+            ("command", json!("/py")),
+        ] {
+            let mut other = theirs.clone();
+            other[field] = value;
+            assert!(!same(&read(&other, &other), &docs), "{field}");
+        }
+        assert!(!same(&read(&theirs, &theirs), &ours));
     }
 
     /// A placement is recorded only once the app-server answered the

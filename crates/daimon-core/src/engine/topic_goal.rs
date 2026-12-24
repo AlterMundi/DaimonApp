@@ -8,10 +8,11 @@
 
 use crate::contract::{ControllerRefusal, ControllerReply, TopicGoalChange};
 use crate::error::CoreError;
-use crate::ids::{ConversationId, OriginalId, Timestamp};
+use crate::ids::{ConsultationId, ConversationId, OriginalId, Timestamp};
 use crate::model::{
-    AttemptState, AttemptVia, Author, ConsultScope, Conversation, GoalStatus, Original, Phase,
-    Report, ReportState, ReturnAddress, Turn, TurnState, Visibility, WordsOf,
+    AttemptState, AttemptVia, Author, ConsultScope, Conversation, Goal, GoalStatus,
+    ON_ANOTHERS_WORDS, Original, PEER_MESSAGES, PersonAsked, Phase, Report, ReportState,
+    ReturnAddress, Turn, TurnState, Visibility, WordsOf,
 };
 
 use super::Core;
@@ -31,8 +32,47 @@ impl TopicGoalChange {
             Self::Pause => "Pause",
             Self::Resume => "Resume",
             Self::Clear => "Mark complete",
+            Self::Show => {
+                return "Say what your own goal is: its objective, status and revision. Change nothing.".into();
+            }
+            Self::IfRevision { revision, then } => {
+                return format!(
+                    "Only if your own goal is at revision {revision}, and otherwise change nothing and say so: {}",
+                    then.words()
+                );
+            }
         };
         format!("{what} your own goal, unless a person paused it: then leave it and say so.")
+    }
+
+    /// The same where the person asked the general conversation for it: their
+    /// own pause is no reason to leave a goal paused.
+    fn words_for(&self, person: Option<&PersonAsked>) -> String {
+        let resumes = match self {
+            Self::IfRevision { then, .. } => **then == Self::Resume,
+            change => *change == Self::Resume,
+        };
+        match person.filter(|_| resumes) {
+            None => self.words(),
+            Some(p) => {
+                let words = self.words();
+                let end = ", unless a person paused it: then leave it and say so.";
+                format!(
+                    "{}, also if they paused it: {} asked for it. If they stopped this conversation, leave it and say so.",
+                    words.strip_suffix(end).unwrap_or(&words),
+                    p.told()
+                )
+            }
+        }
+    }
+
+    /// An objective to set that says nothing.
+    fn blank(&self) -> bool {
+        match self {
+            Self::Set { objective } => objective.trim().is_empty(),
+            Self::IfRevision { then, .. } => then.blank(),
+            _ => false,
+        }
     }
 
     fn done(&self) -> &'static str {
@@ -41,8 +81,29 @@ impl TopicGoalChange {
             Self::Pause => "paused",
             Self::Resume => "resumed",
             Self::Clear => "cleared",
+            Self::Show | Self::IfRevision { .. } => "read",
         }
     }
+}
+
+/// A goal as whoever asked for it reads it.
+fn stands(goal: Option<&Goal>) -> String {
+    let Some(g) = goal else {
+        return "It has no goal (revision 0).".into();
+    };
+    let by = match &g.updated_by {
+        Author::Human { .. } => "a person".into(),
+        Author::Session { id, name, .. } => format!("#{}", name.as_ref().unwrap_or(id)),
+        _ => "that conversation".to_string(),
+    };
+    let paused = (g.paused_by.as_ref()).is_some_and(Author::is_human);
+    format!(
+        "Its goal is {}{} at revision {}, last changed by {by}. Objective: {}",
+        format!("{:?}", g.status).to_lowercase(),
+        if paused { " (a person paused it)" } else { "" },
+        g.revision,
+        g.objective
+    )
 }
 
 impl Core {
@@ -60,9 +121,7 @@ impl Core {
         change: TopicGoalChange,
     ) -> ControllerReply {
         let refused = |reason| ControllerReply::Refused { reason };
-        let blank =
-            matches!(&change, TopicGoalChange::Set { objective } if objective.trim().is_empty());
-        if to == conv.id || blank {
+        if to == conv.id || change.blank() {
             return refused(ControllerRefusal::InvalidArguments);
         }
         let inside = self.state.conversations.contains_key(&to);
@@ -82,11 +141,13 @@ impl Core {
         if self.consult_depth(live) >= self.config.consult_chain_limit {
             return refused(ControllerRefusal::ConsultationChainTooLong);
         }
+        let person = self.person_asked(conv, named);
         if inside {
             let by = Author::Conversation {
                 id: conv.id.clone(),
             };
-            let (state, text) = self.change_topic_goal(&to, &change, by, &conv.id.0);
+            let (state, text) =
+                self.change_topic_goal(&to, &change, by, &conv.id.0, person.as_ref());
             return ControllerReply::Ok {
                 goal: (state == ReportState::Done).then(|| goal_view(self.state.goals.get(&to))),
                 consultation: None,
@@ -104,12 +165,18 @@ impl Core {
             original,
             goal,
             to,
-            change.words(),
+            change.words_for(person.as_ref()),
             ConsultScope::Conversation,
             Visibility::Shared,
         );
         if let Some(mut c) = self.state.consultations.get(&cid).cloned() {
-            c.goal_change = Some(change);
+            match change {
+                TopicGoalChange::Show | TopicGoalChange::IfRevision { .. } => {
+                    c.goal_ask = Some(change);
+                }
+                _ => c.goal_change = Some(change),
+            }
+            c.person_asked = person;
             self.put_consultation(c);
         }
         ControllerReply::Ok {
@@ -120,25 +187,90 @@ impl Core {
         }
     }
 
+    /// The paired person, where `turn` answers a message of theirs to the
+    /// general conversation (`CoreConfig::general`): their own words are among
+    /// its inputs, not what comes of an earlier request of theirs, and nobody
+    /// else's are ([`Self::acts_for`]).
+    fn person_asked(&self, conv: &Conversation, turn: Option<&Turn>) -> Option<PersonAsked> {
+        let turn = turn.filter(|_| self.config.general)?;
+        if self.acts_for(&conv.id, Some(turn)).is_some() {
+            return None;
+        }
+        let o = (turn.originals.iter().rev())
+            .filter_map(|o| self.state.originals.get(o))
+            .find(|o| self.human_authority(o))?;
+        let client = o.envelope.as_ref().and_then(|e| e.client.as_ref());
+        Some(PersonAsked {
+            name: self.speaker(o).and_then(|s| s.name),
+            through: client.map_or_else(|| o.surface.client().into(), |c| c.surface.clone()),
+        })
+    }
+
     /// Whose words, not the paired person's own, an original brings:
     /// another person's, what was forwarded, or what comes of a request
-    /// asked on such words, here or in the entry that asked.
+    /// asked on such words, here or in the entry that asked, or answered
+    /// after them.
     fn words_of_another(&self, o: &Original) -> Option<Author> {
         let state = &self.state;
         let written = |o: &Original| {
             let anothers = match &o.author {
                 Author::Human { .. } => !self.human_authority(o),
                 Author::Session { words, .. } => *words == Some(WordsOf::Another),
+                Author::Module { name } => {
+                    name == PEER_MESSAGES || name.ends_with(ON_ANOTHERS_WORDS)
+                }
                 _ => false,
             };
             anothers.then(|| o.effective_author())
         };
         let asked = || {
             let c = state.consultations.get(o.consultation.as_ref()?)?;
-            c.another().cloned()
+            let answer = c.answered_for.as_ref().filter(|_| c.request != o.id);
+            c.another().or(answer).cloned()
         };
         let referred = || written(state.originals.get(o.refers_to.as_ref()?)?);
         written(o).or_else(asked).or_else(referred)
+    }
+
+    /// Whoever answers a consultation of this core acted for somebody else as
+    /// it did (`another`), so what it said is no ground of the person's.
+    pub(super) fn answered_for(&mut self, cid: &ConsultationId, another: bool) {
+        let Some(c) = self.state.consultations.get(cid).filter(|_| another) else {
+            return;
+        };
+        let (id, request) = (c.to.0.clone(), c.request.0.clone());
+        self.mark_answered(cid, id, request);
+    }
+
+    /// The same, said by the entry of the conversation asked (`by`, under the
+    /// record `request`), before the answer itself is received.
+    pub fn answer_is_anothers(
+        &mut self,
+        now: Timestamp,
+        cid: &ConsultationId,
+        by: String,
+        request: String,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.mark_answered(cid, by, request);
+            Ok(())
+        })
+    }
+
+    fn mark_answered(&mut self, cid: &ConsultationId, id: String, request: String) {
+        let c = self.state.consultations.get(cid).cloned();
+        if let Some(mut c) = c.filter(|c| c.answered_for.is_none()) {
+            c.answered_for = Some(Author::Session {
+                id,
+                name: None,
+                request,
+                parent: None,
+                depth: 0,
+                arbiter: false,
+                words: Some(WordsOf::Another),
+            });
+            self.put_consultation(c);
+        }
     }
 
     /// Whether an original brings the paired person's own words: theirs, or
@@ -217,12 +349,14 @@ impl Core {
     /// A goal change another entry's conversation asked for (`incoming`, its
     /// request): kept as any request of a session, applied and answered with
     /// a report in the same commit, and never given to the harness. The same
-    /// request again changes nothing and finds the same record.
+    /// request again changes nothing and finds the same record. `person`: who
+    /// asked the general conversation for it, as its core read it.
     pub fn take_topic_goal(
         &mut self,
         now: Timestamp,
         incoming: Incoming,
         change: &TopicGoalChange,
+        person: Option<&PersonAsked>,
     ) -> Result<OriginalId, CoreError> {
         self.run(now, |core| {
             let (conversation, by) = (incoming.conversation.clone(), incoming.author.clone());
@@ -234,7 +368,16 @@ impl Core {
                 Author::Session { id, name, .. } => name.clone().unwrap_or_else(|| id.clone()),
                 _ => String::new(),
             };
-            let (state, text) = core.change_topic_goal(&conversation, change, by, &from);
+            // The two say the same, or neither is believed.
+            let on_theirs = matches!(
+                &by,
+                Author::Session {
+                    words: Some(WordsOf::Person),
+                    ..
+                }
+            );
+            let person = person.filter(|_| on_theirs);
+            let (state, text) = core.change_topic_goal(&conversation, change, by, &from, person);
             let mut o = core.original(&received.original)?;
             let mut m = o.commission.take().unwrap_or_default();
             m.state = state.into();
@@ -243,6 +386,7 @@ impl Core {
                 text,
                 at: core.now,
                 turn: None,
+                for_another: false,
             });
             o.commission = Some(m);
             core.put_original(o);
@@ -252,15 +396,33 @@ impl Core {
         })
     }
 
+    /// Shown in the conversation's topic, also where no person has written yet.
+    pub(super) fn notice_topic(&mut self, conversation: &ConversationId, text: String) {
+        let conv = self.state.conversations.get(conversation);
+        let surface = conv.and_then(|c| c.home_surface);
+        if !self.notice_home(conversation, Vec::new(), text.clone())
+            && let Some(surface) = surface
+        {
+            let topic = ReturnAddress {
+                surface,
+                conversation: conversation.0.clone(),
+                message: None,
+            };
+            self.notice(Some(conversation), topic, Vec::new(), text);
+        }
+    }
+
     /// Applies the change to the conversation's goal and shows it there. What
     /// holds it is the person's: a Stop, or a goal they paused, which no
-    /// other conversation resumes, replaces or ends.
+    /// other conversation resumes, replaces or ends. What they ask of the
+    /// general conversation themselves (`person`) resumes it.
     fn change_topic_goal(
         &mut self,
         conversation: &ConversationId,
         change: &TopicGoalChange,
         by: Author,
         from: &str,
+        person: Option<&PersonAsked>,
     ) -> (ReportState, String) {
         let no = |why: &str| (ReportState::Declined, format!("Nothing changed: {why}"));
         let Some(conv) = self.state.conversations.get(conversation).cloned() else {
@@ -269,19 +431,33 @@ impl Core {
         if conv.arbiter {
             return no("an arbiter has no goal.");
         }
+        let goal = self.state.goals.get(conversation).cloned();
+        match change {
+            TopicGoalChange::Show => return (ReportState::Done, stands(goal.as_ref())),
+            TopicGoalChange::IfRevision { revision, then } => {
+                if goal.as_ref().map_or(0, |g| g.revision) == *revision {
+                    return self.change_topic_goal(conversation, then, by, from, person);
+                }
+                return no(&format!(
+                    "it is not at revision {revision} any more. {}",
+                    stands(goal.as_ref())
+                ));
+            }
+            _ => {}
+        }
         if conv.stop.is_some() {
             return no("a person stopped that conversation: they write /resume in that topic.");
         }
-        let goal = self.state.goals.get(conversation).cloned();
         let status = goal.as_ref().map(|g| g.status);
-        if status == Some(GoalStatus::Paused)
+        let theirs = status == Some(GoalStatus::Paused)
             && goal
                 .as_ref()
                 .and_then(|g| g.paused_by.as_ref())
-                .is_some_and(Author::is_human)
-        {
+                .is_some_and(Author::is_human);
+        let person = person.filter(|_| theirs && *change == TopicGoalChange::Resume);
+        if theirs && person.is_none() {
             return no(
-                "a person paused that goal; only they lift it: they write /goal resume in that topic, or /goal with a new objective.",
+                "a person paused that goal; only they lift it: they ask the daimon's general conversation to resume it, in a message of their own, or in that topic they write /goal resume, or /goal with a new objective.",
             );
         }
         let open = matches!(status, Some(GoalStatus::Active | GoalStatus::Paused));
@@ -310,22 +486,12 @@ impl Core {
         let Some(g) = self.state.goals.get(conversation).cloned() else {
             return no("that conversation has no goal.");
         };
+        let asked = person.map_or_else(String::new, |p| format!(", asked by {}", p.told()));
         let shown = format!(
-            "#{from} {what} the goal of this conversation (revision {}). Objective: {}",
+            "#{from} {what} the goal of this conversation{asked} (revision {}). Objective: {}",
             g.revision, g.objective
         );
-        // Shown in its topic also where no person has written yet.
-        let surface = conv.home_surface;
-        if !self.notice_home(conversation, Vec::new(), shown.clone())
-            && let Some(surface) = surface
-        {
-            let topic = ReturnAddress {
-                surface,
-                conversation: conversation.0.clone(),
-                message: None,
-            };
-            self.notice(Some(conversation), topic, Vec::new(), shown);
-        }
+        self.notice_topic(conversation, shown);
         let mut text = format!(
             "The goal was {what} (revision {}). Objective: {}",
             g.revision, g.objective

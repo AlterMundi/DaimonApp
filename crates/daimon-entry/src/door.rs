@@ -71,6 +71,10 @@ pub(crate) struct SessionRequest {
     /// record.
     #[serde(skip)]
     pub goal: Option<TopicGoalChange>,
+    /// The person who asked the general conversation for that change, from
+    /// that same record.
+    #[serde(skip)]
+    pub person_asked: Option<daimon_core::model::PersonAsked>,
 }
 
 /// Opens the socket: mode 0600 in a directory only this user enters.
@@ -245,6 +249,9 @@ fn chained(request: &SessionRequest, author: &Value) -> SessionRequest {
             .ok()
             .flatten(),
         goal: serde_json::from_value(author["goal"].clone())
+            .ok()
+            .flatten(),
+        person_asked: serde_json::from_value(author["person_asked"].clone())
             .ok()
             .flatten(),
         ..request.clone()

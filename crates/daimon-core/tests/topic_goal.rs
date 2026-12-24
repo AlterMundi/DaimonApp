@@ -13,8 +13,8 @@ use daimon_core::engine::{HumanGoal, Incoming};
 use daimon_core::events::EventKind;
 use daimon_core::ids::{HumanId, OriginalId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    Audience, Author, ConsultScope, Consultation, GoalStatus, InputKind, Phase, Report,
-    ReportState, ReturnAddress, Surface, Visibility, WakeClass, WordsOf,
+    Audience, Author, ConsultScope, Consultation, GoalStatus, InputKind, PersonAsked, Phase,
+    Report, ReportState, ReturnAddress, Surface, Visibility, WakeClass, WordsOf,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -69,9 +69,19 @@ fn alpha() -> Author {
 
 /// The request `n` of Alpha, as this conversation's entry takes it.
 fn take(s: &mut Sim, n: u32, change: &TopicGoalChange) -> OriginalId {
+    take_from(s, n, change, alpha(), None)
+}
+
+fn take_from(
+    s: &mut Sim,
+    n: u32,
+    change: &TopicGoalChange,
+    author: Author,
+    person: Option<&PersonAsked>,
+) -> OriginalId {
     let incoming = Incoming {
         conversation: c("c1"),
-        author: alpha(),
+        author,
         surface: Surface::Internal,
         kind: InputKind::Text,
         text: change.words(),
@@ -87,7 +97,7 @@ fn take(s: &mut Sim, n: u32, change: &TopicGoalChange) -> OriginalId {
         wake: WakeClass::Evidence,
     };
     let t = s.t();
-    let o = s.core.take_topic_goal(t, incoming, change).unwrap();
+    let o = s.core.take_topic_goal(t, incoming, change, person).unwrap();
     s.drain();
     o
 }
@@ -408,6 +418,43 @@ fn a_late_answer_keeps_whom_it_was_asked_for() {
     assert_eq!(ask(&mut s, &sid, &back, set("theirs")), NO_AUTHORITY);
 }
 
+/// Whoever was asked had heard somebody else before: what it answers is no
+/// ground for whoever asked by itself, in that turn or later. One that heard
+/// nobody else takes nothing away.
+#[test]
+fn an_answer_is_no_better_than_what_it_was_made_on() {
+    for heard in [false, true] {
+        let (mut s, sid) = paired(caps());
+        let c8 = s.conversation("c8", "beta");
+        let t = s.t();
+        s.core.set_reachable(t, &c("c1"), vec![c("c8")]).unwrap();
+        s.drain();
+        if heard {
+            let (kind, by) = (InputKind::Text, stranger());
+            let to = Audience::Everyone;
+            s.say_as("c8", "c9 needs mine", Surface::Telegram, kind, by, to);
+            s.serve(&c8, "heard");
+        }
+        s.session_request("c1", "anything new?");
+        let (turn, _) = s.start(&sid);
+        let asked = consult(&mut s, &sid, &turn, "c8");
+        assert_eq!(asked.words(), None, "on nobody's word");
+        let first = ask(&mut s, &sid, &turn, set("ship it"));
+        assert!(matches!(first, ControllerReply::Ok { .. }), "{first:?}");
+        s.complete(&sid, &turn, "asked");
+        s.serve(&c8, "noon");
+        let (back, _) = s.start(&sid);
+        let then = ask(&mut s, &sid, &back, set("theirs"));
+        assert_eq!(then == NO_AUTHORITY, heard, "{then:?}");
+        s.complete(&sid, &back, "done");
+        assert_eq!(outside_a_turn(&mut s, "c1") == NO_AUTHORITY, heard);
+        s.say("c1", "give c9 its goal");
+        s.serve(&sid, "a turn of the person's");
+        let reply = outside_a_turn(&mut s, "c1");
+        assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    }
+}
+
 /// The goal's own turns, on the person's goal, after somebody else wrote:
 /// still theirs, whatever the person decides of the goal, until they write.
 #[test]
@@ -549,4 +596,105 @@ fn a_pause_no_person_made_is_lifted() {
     assert_eq!(s.core.goal(&c("c1")).unwrap().status, GoalStatus::Paused);
     let o = take(&mut s, 1, &TopicGoalChange::Resume);
     assert_eq!(report(&s, &o).state, ReportState::Done);
+}
+
+fn asked_by_ada() -> PersonAsked {
+    PersonAsked {
+        name: Some("Ada".into()),
+        through: "telegram".into(),
+    }
+}
+
+/// What the person asks of the general conversation resumes the goal they
+/// paused, and nothing else: not another change, not where they stopped the
+/// conversation, and not where the request does not say it stands on their
+/// words.
+#[test]
+fn the_persons_word_through_the_general_lifts_their_pause_only() {
+    let mut s = sim(false);
+    s.conversation("c1", "alpha");
+    person(&mut s, HumanGoal::Set("the person's".into()));
+    person(&mut s, HumanGoal::Pause);
+    let ada = asked_by_ada();
+    let theirs = |words| {
+        let mut author = alpha();
+        if let Author::Session { words: w, .. } = &mut author {
+            *w = words;
+        }
+        author
+    };
+    let on_theirs = theirs(Some(WordsOf::Person));
+    let before = s.core.goal(&c("c1")).unwrap().clone();
+    let tries = [
+        (set("another"), on_theirs.clone()),
+        (TopicGoalChange::Clear, on_theirs.clone()),
+        (TopicGoalChange::Pause, on_theirs.clone()),
+        (TopicGoalChange::Resume, theirs(None)),
+        (TopicGoalChange::Resume, theirs(Some(WordsOf::Another))),
+    ];
+    for (n, (change, author)) in (1..).zip(tries) {
+        let o = take_from(&mut s, n, &change, author, Some(&ada));
+        let said = report(&s, &o);
+        assert_eq!(said.state, ReportState::Declined, "{change:?}");
+        assert!(
+            said.text.contains("ask the daimon's general"),
+            "{}",
+            said.text
+        );
+        assert_eq!(s.core.goal(&c("c1")).unwrap(), &before, "{change:?}");
+    }
+    let revision = s.core.goal(&c("c1")).unwrap().revision;
+    let at_revision = TopicGoalChange::IfRevision {
+        revision,
+        then: Box::new(TopicGoalChange::Resume),
+    };
+    let o = take_from(&mut s, 12, &at_revision, on_theirs.clone(), Some(&ada));
+    assert_eq!(report(&s, &o).state, ReportState::Done);
+    let goal = s.core.goal(&c("c1")).unwrap();
+    assert_eq!(goal.status, GoalStatus::Active);
+    // The session that asked is its author, never the person.
+    assert_eq!(goal.updated_by, on_theirs);
+    // A Stop is not a pause.
+    person(&mut s, HumanGoal::Pause);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    let stopped = s.core.goal(&c("c1")).unwrap().clone();
+    let o = take_from(
+        &mut s,
+        11,
+        &TopicGoalChange::Resume,
+        on_theirs.clone(),
+        Some(&ada),
+    );
+    assert!(report(&s, &o).text.contains("/resume"));
+    assert_eq!(s.core.goal(&c("c1")).unwrap(), &stopped);
+}
+
+/// Only the general conversation says that the person asked, and only in the
+/// turn of a message of theirs.
+#[test]
+fn only_the_general_says_that_the_person_asked() {
+    for general in [true, false] {
+        let config = CoreConfig {
+            outside_consult: true,
+            general,
+            ..config()
+        };
+        let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "let c9 go on");
+        let (turn, _) = s.start(&sid);
+        let reply = ask(&mut s, &sid, &turn, TopicGoalChange::Resume);
+        let ControllerReply::Ok {
+            consultation: Some(cid),
+            ..
+        } = reply
+        else {
+            panic!("{reply:?}");
+        };
+        let obs = s.obs();
+        let asked = obs.consultations.iter().find(|x| x.id == cid).unwrap();
+        assert_eq!(asked.person_asked.is_some(), general, "{asked:?}");
+    }
 }

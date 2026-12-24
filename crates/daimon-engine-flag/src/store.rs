@@ -919,6 +919,15 @@ impl FlagStore {
         Ok(owned || handover_of(&self.conn, key)?.is_some())
     }
 
+    /// True when something of the conversation waits for `engine` in the
+    /// journal, reserved by it or not.
+    pub fn waits(&self, key: &ConversationKey, engine: Engine) -> Result<bool, FlagError> {
+        Ok(
+            unclaimed_in(&self.conn, key, engine)? > 0
+                || unapplied_in(&self.conn, key, engine)? > 0,
+        )
+    }
+
     /// True when any conversation has an owner record or a handover in
     /// progress.
     pub fn any_engaged(&self) -> Result<bool, FlagError> {
@@ -1420,6 +1429,22 @@ impl FlagStore {
         }
         found.sort_by_key(|e| e.seq);
         Ok(found)
+    }
+
+    /// What people wrote to a conversation, the latest first, whichever
+    /// engine took it: at most `limit`, of what the journal still keeps.
+    pub fn written_to(
+        &self,
+        key: &ConversationKey,
+        limit: u32,
+    ) -> Result<Vec<JournalEntry>, FlagError> {
+        entries(
+            &self.conn,
+            &format!(
+                "SELECT {ENTRY_COLUMNS} FROM journal WHERE conversation = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT ?3"
+            ),
+            &[&key.as_str(), &IngressKind::Human.as_str(), &limit],
+        )
     }
 
     /// The engine durably applied the item (its original is accepted, its

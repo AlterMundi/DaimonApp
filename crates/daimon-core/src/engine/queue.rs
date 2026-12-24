@@ -57,7 +57,7 @@ pub struct Received {
 
 /// What the model reads after the input of the turn that follows one that was
 /// cut: only the harness's own history, if it kept it, says how far that got.
-const CUT_BEFORE: &str = "\n[The turn before this one was cut and may be partly done. It is not repeated for you: check before you repeat anything that has effects.]";
+pub(crate) const CUT_BEFORE: &str = "\n[The turn before this one was cut and may be partly done: how far it got is not known. It is not repeated for you: check before you repeat anything that has effects.]";
 
 /// Scheduling class: human originals and consultation returns (which carry
 /// a human obligation) go first.
@@ -121,7 +121,13 @@ impl Core {
         now: crate::ids::Timestamp,
         incoming: Incoming,
     ) -> Result<Received, CoreError> {
-        self.run(now, |core| core.receive_inner(incoming))
+        self.run(now, |core| {
+            let received = core.receive_inner(incoming)?;
+            if !received.duplicate {
+                core.arbiter_quota(&received.original);
+            }
+            Ok(received)
+        })
     }
 
     pub(crate) fn receive_inner(&mut self, incoming: Incoming) -> Result<Received, CoreError> {
@@ -718,6 +724,8 @@ impl Core {
             messages: 0,
             status_line: None,
             trial,
+            for_another: false,
+            replaced_goal: None,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),

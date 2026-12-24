@@ -19,6 +19,11 @@ use serde_json::Value;
 use crate::store::{handover_of, i, owner_in};
 use crate::{ConversationKey, Engine, EventKind, FlagError, FlagStore};
 
+/// What the requester's key begins with when the request came over Matrix from
+/// another body of the being (`/we`): `matrix:` and that body. It is no
+/// conversation; the Gateway, which wrote the request, takes its events.
+pub const OVER_MATRIX: &str = "matrix:";
+
 /// A cross-session request: the requester asked, the executor runs it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Obligation {

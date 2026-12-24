@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, aside, compose, controller, first_work, parse, shared_skill, soak_mark, working
+from directives import Native, aside, compose, controller, first_work, parse, shared_skill, signed, soak_mark, working
 
 
 class Agent:
@@ -178,6 +178,7 @@ class Agent:
                 kept.append(ev)
         self.deferred[:0] = kept
         consulted, hook = controller(self.mcp, d, text)
+        hook = signed(self.listed, d, hook)
         if d.get('skill'):
             hook = shared_skill(self.listed.get('shared_skills'), d['skill'])
         hold = bool(d.get('hold'))

@@ -55,7 +55,8 @@ pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use intent::WithdrawalIntent;
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
 pub use obligation::{
-    EffectAdmission, Obligation, ObligationEvent, Request, TakenConsultation, request_content,
+    EffectAdmission, OVER_MATRIX, Obligation, ObligationEvent, Request, TakenConsultation,
+    request_content,
 };
 // The shared contract: `EventKind` is its `Disposition`, `declaration` its
 // reader, `disposition` its rule (the old engine computes the rule's four

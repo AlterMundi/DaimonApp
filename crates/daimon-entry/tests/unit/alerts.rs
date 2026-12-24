@@ -40,6 +40,7 @@ fn turn(n: u64, session: &str, at: u64, result: TurnResult) -> TurnView {
         started_at: Timestamp(at.saturating_sub(10)),
         finished_at: Some(Timestamp(at)),
         goal_revision: None,
+        for_another: false,
     }
 }
 

@@ -18,7 +18,19 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # person=WHAT/WHY opens something for the person, report=STATE:TEXT
         # says where the commission named in the prompt stands, with the tool.
         'person', 'report',
-        'consulted_slow', 'goal', 'goal_clear', 'goal_read', 'hook_delay', 'env_probe', 'skill', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
+        # record_add=TITLE records an agreement in the project's work record
+        # and the answer says what the tool said; topic_goal=TO/CHANGE is the
+        # goal tool on another conversation (CHANGE: show, pause, resume,
+        # clear, set:OBJECTIVE; N?CHANGE only at revision N).
+        # steer_goal (as topic_goal) and steer_consult=TO are called once an
+        # input was steered into the turn, and the answer says what the tool
+        # said (Claude's face only).
+        # worker=LABEL|PATH registers external work whose end is the file PATH.
+        # hand_over: with consult, no question: the person's message as it is.
+        # steer_hand=TO hands over once an input was steered into the turn and,
+        # refused, once more naming the last message it is told of.
+        'record_add', 'topic_goal', 'steer_goal', 'steer_consult', 'steer_hand', 'hand_over', 'worker',
+        'consulted_slow', 'goal', 'goal_clear', 'goal_read', 'hook_delay', 'env_probe', 'skill', 'mail', 'remember', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
         'nested', 'result_only', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
         # #1680: a tool runs, silent, for the turn's whole wait; work left in
@@ -278,7 +290,7 @@ def controller(mcp_spec, d, prompt, refuses=None):
     if not mcp_spec:
         return None, None
     consulted = hook = None
-    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('goal_read') or d.get('env_probe') or d.get('person') or d.get('report')
+    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('goal_read') or d.get('env_probe') or d.get('person') or d.get('report') or d.get('record_add') or d.get('topic_goal') or d.get('worker')
     if not need:
         return None, None
     m = Mcp(*mcp_spec, refuses)
@@ -290,7 +302,7 @@ def controller(mcp_spec, d, prompt, refuses=None):
                 q += f" [fixture:slow={d['consulted_slow']}]"
             if d.get('consulted_do'):
                 q += f" [fixture:{d['consulted_do'].replace('+', ',')}]"
-            ok, text = m.tool('consult', {'to': target, 'question': q,
+            ok, text = m.tool('consult', {'to': target, **({} if d.get('hand_over') else {'question': q}),
                                           'scope': 'arbiter' if d.get('arbiter') else 'conversation',
                                           'visibility': 'private',
                                           **({'hold': {'file': d['hold_file']}} if d.get('hold_file') else {})})
@@ -314,6 +326,14 @@ def controller(mcp_spec, d, prompt, refuses=None):
             state, _, why = d['report'].partition(':')
             named = re.search(r'commission (\S+), which is still open', prompt)
             m.tool('report', {'commission': named[1] if named else '', 'state': state, 'text': why})
+        if d.get('record_add'):
+            ok, text = m.tool('record_add', {'title': d['record_add']})
+            hook = f'record_add {"ok" if ok else "refused"}: {text}'
+        if d.get('worker'):
+            label, path = d['worker'].split('|', 1)
+            m.tool('register_worker', {'label': label, 'file': path, 'every_seconds': 10})
+        if d.get('topic_goal'):
+            topic_goal(m, d['topic_goal'])
         if d.get('env_probe'):
             ok, text = m.tool('status', {})
             try:
@@ -323,6 +343,38 @@ def controller(mcp_spec, d, prompt, refuses=None):
     finally:
         m.close()
     return consulted, hook
+
+
+def topic_goal(m, what):
+    to, change = what.split('/', 1)
+    revision, asked, then = change.partition('?')
+    change, _, objective = (then if asked else change).partition(':')
+    return m.tool('goal_get' if change == 'show' else f'goal_{change}', {
+        'conversation': to, **({'objective': objective} if objective else {}),
+        **({'if_revision': int(revision)} if asked else {})})
+
+
+def after_steer(mcp_spec, d, prompt):
+    """steer_goal and steer_consult, as the answer says them."""
+    if not (d.get('steer_goal') or d.get('steer_consult') or d.get('steer_hand')):
+        return None
+    m = Mcp(*mcp_spec)
+    try:
+        if d.get('steer_hand'):
+            hand = {'to': d['steer_hand'], 'visibility': 'shared'}
+            ok, text = m.tool('consult', hand)
+            said = f'after the steer: {"done" if ok else "refused"} {text}'
+            if not ok:
+                last = text.splitlines()[-1].split(': ', 1)[0]
+                ok, text = m.tool('consult', {**hand, 'message': last})
+                said += f'\nand then: {"done" if ok else "refused"} {text}'
+            return said
+        ok, text = topic_goal(m, d['steer_goal']) if d.get('steer_goal') else m.tool('consult', {
+            'to': d['steer_consult'], 'question': f"{strip(prompt)} [fixture:slow={d.get('consulted_slow') or 40}]",
+            'visibility': 'private'})
+        return f'after the steer: {"done" if ok else "refused"} {text}'
+    finally:
+        m.close()
 
 
 def shared_skill(spec, name):
@@ -335,6 +387,46 @@ def shared_skill(spec, name):
         return f'{listed} {m.tool("shared_skill", {"name": name})}'
     finally:
         m.close()
+
+
+def tribe_mail(spec, text, refuses):
+    """mail=TEXT: the session reads the tribe's inbox and replies TEXT to its
+    latest message, with the server of its list. `refuses(tool)` as above."""
+    if not spec:
+        return 'no tribe mail'
+    m = Mcp(spec['command'], spec.get('args', []), refuses)
+    try:
+        ok, inbox = m.tool('messaging_inbox', {'channel_id': 'tribe', 'limit': 5})
+        if not ok:
+            return f'inbox refused: {inbox}'
+        latest = json.loads(inbox)['items'][-1]
+        ok, sent = m.tool('messaging_reply', {'channel_id': 'tribe', 'received_channel_id': 'tribe', 'message_id': latest['message_id'],
+                                              'send_id': str(uuid.uuid4()), 'text': text})
+        return f'read {latest["text"]!r}, reply {"sent" if ok else "refused"}: {sent}'
+    finally:
+        m.close()
+
+
+def remember(spec, text, refuses):
+    """remember=TEXT: the session writes TEXT with the memory server of its
+    list, and the answer says what the tool said."""
+    if not spec:
+        return 'no memory writer'
+    m = Mcp(spec['command'], spec.get('args', []), refuses)
+    try:
+        ok, said = m.tool('dmk_remember', {'text': text})
+        return f'memory {"written" if ok else "refused"}: {said}'
+    finally:
+        m.close()
+
+
+def signed(servers, d, hook, refuses=None):
+    """mail and remember, with the servers this session was given."""
+    if d.get('mail'):
+        hook = tribe_mail(servers.get('matrix_chat'), d['mail'], refuses)
+    if d.get('remember'):
+        hook = '; '.join(filter(None, [hook, remember(servers.get('dmk_curate'), d['remember'], refuses)]))
+    return hook
 
 
 def usage(d):

@@ -6,6 +6,7 @@
 //! server says; its diagnostics go nowhere.
 
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -33,12 +34,18 @@ const PROTOCOL: [&str; 10] = [
 /// The harness's requests the server has not answered, by id.
 type Asked = Arc<Mutex<Vec<Value>>>;
 
+/// Whose signature the server's calls carry: the harness and the owner's list
+/// that select its Matrix body. Checked before each call, also in a session
+/// that started while it was verified.
+type SignsAs = Option<(String, PathBuf)>;
+
 /// Runs the server. `secrets`: the values it must not repeat.
 pub fn main(
     command: &[String],
     env: &[(String, String)],
     secrets: &[String],
     tools: &[String],
+    signs_as: SignsAs,
 ) -> i32 {
     let Some((program, args)) = command.split_first() else {
         eprintln!("--mcp-exec needs a command");
@@ -60,7 +67,7 @@ pub fn main(
         })
         .collect();
     hidden.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    match serve(&mut server, tools, &hidden) {
+    match serve(&mut server, tools, &hidden, signs_as) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("the MCP server cannot run: {e}");
@@ -125,7 +132,12 @@ fn say(line: &Value) -> std::io::Result<()> {
     out.flush()
 }
 
-fn serve(server: &mut Command, tools: &[String], hidden: &[&str]) -> std::io::Result<i32> {
+fn serve(
+    server: &mut Command,
+    tools: &[String],
+    hidden: &[&str],
+    signs_as: SignsAs,
+) -> std::io::Result<i32> {
     let mut child = server
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -139,7 +151,7 @@ fn serve(server: &mut Command, tools: &[String], hidden: &[&str]) -> std::io::Re
     let asked = Asked::default();
     let asking = Arc::clone(&asked);
     std::thread::spawn(move || {
-        requests(stdin, &allowed, &asking);
+        requests(stdin, &allowed, &asking, signs_as.as_ref());
         // This process ends with the server: still here, it did not stop.
         std::thread::sleep(GRACE);
         let _ = server.map(|server| server.kill());
@@ -168,13 +180,28 @@ fn serve(server: &mut Command, tools: &[String], hidden: &[&str]) -> std::io::Re
 
 /// Forwards the harness's messages until it closes its side, which then
 /// closes the server's.
-fn requests(mut server: ChildStdin, tools: &[String], asked: &Asked) {
+fn requests(
+    mut server: ChildStdin,
+    tools: &[String],
+    asked: &Asked,
+    signs_as: Option<&(String, PathBuf)>,
+) {
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
-        let sent = match admit(&line, tools) {
+        let admitted = admit(&line, tools).and_then(|message| {
+            let verdict = signs_as
+                .filter(|_| message["method"] == "tools/call")
+                .map_or(Ok(()), |(harness, list)| {
+                    crate::servers::body_of(list, harness)
+                });
+            verdict
+                .map(|()| message.clone())
+                .map_err(|why| unsigned(&message["id"], &why))
+        });
+        let sent = match admitted {
             Ok(message) => {
                 if message.get("method").is_some() && message.get("id").is_some() {
                     let mut asked = asked.lock().unwrap_or_else(PoisonError::into_inner);
@@ -188,6 +215,16 @@ fn requests(mut server: ChildStdin, tools: &[String], asked: &Asked) {
             break;
         }
     }
+}
+
+/// The answer to a call that would go out as a body that is not verified: a
+/// result the model reads.
+fn unsigned(id: &Value, why: &str) -> Value {
+    let text = format!(
+        "Not done. This session's Matrix body is not verified now ({why}), and nothing goes out signed as it: no memory is written, and no message of the tribe is read or sent. Say so to whoever needs it, with what is left undone. It works again by itself once the body is verified."
+    );
+    json!({ "jsonrpc": "2.0", "id": id,
+            "result": { "content": [{ "type": "text", "text": text }], "isError": true } })
 }
 
 /// The message to forward (as parsed here, so the server reads what was

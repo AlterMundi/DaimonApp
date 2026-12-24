@@ -723,7 +723,9 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
     '#target' selector, so no integrating model turn is needed) and is verified
     by the Gateway's own delivery status ('input delivery') plus the reply
     item in the conversation presentation. Without a target the result is
-    'not_configured', never a success. PID, socket and login checks stay
+    'not_configured', never a success. A target the new core owns is verified
+    by its production entry's answer, shown in the same presentation: it needs
+    no turn of the old engine. PID, socket and login checks stay
     diagnostics; this is the end-to-end proof."""
     receipt = {"schema": CANARY_SCHEMA, "at": now_iso()}
     target = (cfg or {}).get("target")
@@ -797,8 +799,13 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
             delivery = control("input", "delivery", instruction)
             # The newest page of the conversation presentation (the human-visible conversation surface).
             items = control("presentation", "before", NEWEST, NEWEST).get("items") or []
-            visible = any(item.get("kind") == "worker_result" and nonce in (item.get("preview") or "")
-                          for item in items)
+            replies = {item.get("kind") for item in items if nonce in (item.get("preview") or "")}
+            if "integrator_answer" in replies and not require_publication:
+                # The new core owns the target: the Gateway journaled the original for its entry
+                # and shows the entry's answer here. The old engine's delivery never settles it.
+                return {**receipt, "state": "verified", "served_by": "new_core", "reply_visible": True,
+                        "seconds": round(clock() - started, 2)}
+            visible = "worker_result" in replies
             last = {"incorporation": (delivery.get("incorporation") or {}).get("state"),
                     "publication": (delivery.get("publication") or {}).get("state"),
                     "next_action": delivery.get("next_action"), "reply_visible": visible}

@@ -41,6 +41,10 @@ pub(crate) fn waits_on_brake(o: &Original) -> bool {
 /// its incident at the same number).
 const FAILED_LIMIT: u32 = 3;
 
+/// Turns cut in a row, with none finished between them, that stop an active
+/// goal: after the first it goes on once, told that the turn was cut.
+const CUT_LIMIT: u32 = 2;
+
 /// Whether a turn that ended so failed. None: neither a failure nor a success
 /// (a stop, a hold, the quota, a busy harness). One the core cut because it
 /// showed no sign of work failed; one cut at the limit of a whole turn worked.
@@ -81,7 +85,12 @@ impl Core {
         ) {
             return;
         }
+        // Only a person ends the pause of a goal whose turns are cut: what
+        // comes by itself would send it into the same cut again.
         let person = matches!(author, Author::Human { .. } | Author::ExternalWriter { .. });
+        if !person && self.cuts_hold(conversation) {
+            return;
+        }
         let automatic = if person {
             Automatic::default()
         } else {
@@ -98,8 +107,56 @@ impl Core {
         Automatic {
             failures: c.automatic.failures.clone(),
             failing: c.automatic.failing.clone(),
+            cuts: c.automatic.cuts,
             ..automatic
         }
+    }
+
+    /// Whether the conversation is paused because its goal's turns were cut.
+    fn cuts_hold(&self, conversation: &ConversationId) -> bool {
+        (self.state.conversations.get(conversation))
+            .is_some_and(|c| c.automatic.cuts >= CUT_LIMIT && c.automatic.paused.is_some())
+    }
+
+    /// A step of the goal or a person's turn ended: one that was cut (nobody
+    /// knows how far it got) counts, and one that finished starts the count
+    /// again. What a module sent is neither: its own failures hold it. While
+    /// the goal is stopped for it nothing changes the count: a person does,
+    /// when they write. Whether an active goal stops now.
+    pub(crate) fn count_cut(&mut self, turn: &Turn, result: &TurnResult) -> bool {
+        let Some(mut c) = self.state.conversations.get(&turn.conversation).cloned() else {
+            return false;
+        };
+        let step = matches!(turn.kind, TurnKind::Continuation { .. })
+            || (turn.originals.iter())
+                .filter_map(|o| self.state.originals.get(o))
+                .any(|o| o.author.is_human());
+        let cuts = match result {
+            _ if !step || self.cuts_hold(&c.id) => return false,
+            TurnResult::Uncertain => c.automatic.cuts.saturating_add(1),
+            TurnResult::Completed { .. } => 0,
+            _ => return false,
+        };
+        if c.automatic.cuts != cuts {
+            c.automatic.cuts = cuts;
+            self.put_conversation(c);
+        }
+        cuts >= CUT_LIMIT
+            && (self.state.goals.get(&turn.conversation))
+                .is_some_and(|g| g.status == GoalStatus::Active)
+    }
+
+    /// Whether the last turn was one cut too many for a goal to go on.
+    pub(crate) fn cuts_stop(&self, conversation: &ConversationId) -> bool {
+        (self.state.conversations.get(conversation)).is_some_and(|c| c.automatic.cuts >= CUT_LIMIT)
+    }
+
+    /// Stops a goal whose turns are cut one after another, and tells it.
+    pub(crate) fn pause_cut(&mut self, conversation: &ConversationId) {
+        let reason = format!(
+            "{CUT_LIMIT} turns in a row were cut before their end, with no step of the goal finished between them"
+        );
+        self.pause_loop(conversation, &reason, false);
     }
 
     /// Whether the hold for failed turns keeps this original in the queue:
@@ -374,7 +431,7 @@ impl Core {
         let Some(conv) = self.state.conversations.get(conversation) else {
             return;
         };
-        if repeated || self.chain_spent(conv) {
+        if repeated || self.chain_spent(conv) || self.cuts_hold(conversation) {
             return;
         }
         let consult_rounds = conv.automatic.consult_rounds;

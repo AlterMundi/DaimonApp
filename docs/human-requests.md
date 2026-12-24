@@ -135,6 +135,9 @@ it does not count as active native work in health or prevent an idle upgrade.
 Later exchanges retire and relocate the card using the existing observer rules.
 Answering or cancelling the last pending item removes that attention card.
 
+A Topic of the new core has its own `/pending`, with the same uses:
+[its entry's commands](core-rewrite-entry.md).
+
 ## Two distinct lifetimes
 
 Native requests retain the existing original thread/turn/item/request IDs,

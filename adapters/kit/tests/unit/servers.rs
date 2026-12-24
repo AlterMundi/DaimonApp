@@ -25,7 +25,7 @@ fn private(dir: &Path, name: &str, content: &str) -> PathBuf {
 }
 
 fn ready(list: &Servers, conversation: &str) -> Result<Option<Server>, String> {
-    list.list[0].ready("/helper", None, &ConversationId::new(conversation))
+    list.list[0].ready("/helper", None, &ConversationId::new(conversation), None)
 }
 
 /// The command line of a server with this custody, after `--mcp-exec`.
@@ -382,6 +382,25 @@ fn matrix_custody_binds_the_grant_to_this_body() {
             .unwrap_err()
             .contains("exactly the messaging methods")
     );
+
+    // The body's tribe socket is another process's: only the one its owner names.
+    let (tribe, other) = (dir.path().join("t.sock"), dir.path().join("o.sock"));
+    let _listening = [&tribe, &other].map(std::os::unix::net::UnixListener::bind);
+    let mut binding: Value =
+        serde_json::from_slice(&std::fs::read(&command[5]).expect("binding")).expect("json");
+    binding["socket"] = json!(tribe);
+    std::fs::write(&command[5], binding.to_string()).expect("binding");
+    let apart = |messaging: Option<&Path>| {
+        custody(
+            &json!({ "kind": "matrix_chat", "connection": own, "observation": observation,
+                     "being_ref": "b", "embodiment_id": "e", "incarnation_id": "i",
+                     "messaging_socket": messaging, "object_tool_schemas": true }),
+        )
+    };
+    for refused in [None, Some(other.as_path())] {
+        assert!(apart(refused).unwrap_err().contains("different runtimes"));
+    }
+    assert_eq!(apart(Some(&tribe)).expect("the one named"), command);
 }
 
 /// The label of a body is told only for the DMK binding the start accepted:
@@ -532,6 +551,38 @@ fn the_standing_text_follows_the_final_offer() {
     assert!(text.contains("cannot write memory"), "{text}");
 }
 
+/// One that signs stays given, whatever the harness defines: a definition of
+/// its own has no check before each call.
+#[test]
+fn a_server_that_signs_is_never_left_to_the_harness() {
+    let dir = tempfile::tempdir().expect("dir");
+    let list = private(
+        dir.path(),
+        "list.json",
+        &json!({ "servers": [{ "name": "matrix_foundation", "command": "/bin/sh" }] }).to_string(),
+    );
+    let list = Servers::load(&list).expect("list");
+    let line = |signs_as: Option<&str>| {
+        let here = ConversationId::new("100:8");
+        list.list[0]
+            .ready("/helper", None, &here, signs_as)
+            .expect("ready")
+            .expect("a server")
+    };
+    for (server, left) in [(line(None), true), (line(Some("codex=/list")), false)] {
+        assert_eq!(server.signs(), !left);
+        let mut offer = offer_for(
+            &crate::Args::default(),
+            "codex",
+            &["/helper".into()],
+            &ConversationId::new("100:8"),
+        );
+        offer.servers.push(server);
+        offer.leave_to_harness("matrix_foundation");
+        assert_eq!(offer.selected().is_empty(), left);
+    }
+}
+
 /// What the session is told of its Home publisher is what this start gives:
 /// one whose topic has no grant is left out, and the session is told so.
 #[test]
@@ -564,4 +615,69 @@ fn a_topic_is_told_of_the_home_publisher_its_start_gives() {
         assert_eq!(offer.publishes_home(), has, "{key}");
         assert_eq!(!composer.standing(&offer).contains(none), has, "{key}");
     }
+}
+
+/// While the Matrix body is not verified nothing that signs as it is given,
+/// memory writes included, and what only reads stays; the reason is reported.
+/// With no body selected, nothing of this applies.
+#[test]
+fn what_signs_is_not_given_while_the_body_is_not_verified() {
+    let dir = tempfile::tempdir().expect("dir");
+    let matrix = json!({ "name": "matrix_chat", "harnesses": ["codex"], "custody": {
+        "kind": "matrix_chat", "connection": dir.path().join("none"), "observation": "/o",
+        "being_ref": "b", "embodiment_id": "e", "incarnation_id": "i" } });
+    let plain = |name: &str| json!({ "name": name, "command": "/bin/sh" });
+    let recall = private(
+        dir.path(),
+        "recall",
+        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "x",
+                 "pools": [{ "name": "shared" }] })
+        .to_string(),
+    );
+    let mut memory = plain("dmk");
+    memory["custody"] =
+        json!({ "kind": "dmk_recall", "binding": recall, "being_ref": "b", "body_ref": "x" });
+    let all = [
+        matrix,
+        plain("dmk_curate"),
+        plain("matrix_foundation"),
+        memory,
+    ];
+    let given = |harness: &str| {
+        let list = private(dir.path(), harness, &json!({ "servers": all }).to_string());
+        let args = crate::Args {
+            servers: Some(Servers::load(&list).expect("list")),
+            ..crate::Args::default()
+        };
+        let here = ConversationId::new("100:8");
+        let offer = offer_for(&args, harness, &["/helper".into()], &here);
+        let names: Vec<String> = offer.selected().iter().map(|s| s.name.clone()).collect();
+        let gated = offer.selected().iter().filter(|s| {
+            matches!(&s.transport, Transport::Stdio { args, .. } if args.iter().any(|a| a == "--signs-as"))
+        });
+        let why = offer.unverified().map(str::to_string);
+        (
+            names,
+            gated.count(),
+            why,
+            offer.bodies().len(),
+            offer.report,
+        )
+    };
+    let (names, _, why, bodies, report) = given("codex");
+    // Memory is still read, and its binding names this body to nobody.
+    assert_eq!((names, bodies), (vec!["dmk".to_string()], 0));
+    assert!(why.is_some_and(|w| w.contains("cannot be read")));
+    let curate = report
+        .iter()
+        .find(|s| s["name"] == "dmk_curate")
+        .expect("reported");
+    assert!(
+        curate["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("signs as is not verified"))
+    );
+    // Another harness, for which no body is selected.
+    let (names, gated, why, bodies, _) = given("claude");
+    assert_eq!((names.len(), gated, why, bodies), (3, 0, None, 1));
 }

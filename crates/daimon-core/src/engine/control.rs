@@ -5,7 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::held::Ask;
+use super::hand_over::Hand;
+use super::held::{Ask, Until};
 use super::{ConformanceRecord, Core, Effect, Resume, binding_key, conformance_key};
 use crate::contract::{
     ContinuationDecision, ContinuationRefusal, ControllerOp, ControllerRefusal, ControllerReply,
@@ -695,6 +696,23 @@ impl Core {
         })
     }
 
+    /// Whether the conversation is an arbiter, as its owner configures it.
+    pub fn set_arbiter(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        arbiter: bool,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let mut conv = core.conversation(conversation)?;
+            if conv.arbiter != arbiter {
+                conv.arbiter = arbiter;
+                core.put_conversation(conv);
+            }
+            Ok(())
+        })
+    }
+
     // ---- stop (C8) ------------------------------------------------------
 
     /// The human stops one conversation: its running turn is interrupted
@@ -959,6 +977,9 @@ impl Core {
             .clone()
             .ok_or_else(|| CoreError::NoHarness(conversation.clone()))?;
         let previous = self.state.goals.get(conversation).cloned();
+        if let Some(previous) = &previous {
+            self.keep_goal_of_steps(conversation, &previous.objective);
+        }
         let goal = Goal {
             conversation: conversation.clone(),
             session,
@@ -986,6 +1007,26 @@ impl Core {
         self.sync_goal(&goal.session);
         self.became_eligible(conversation, "the goal was set", None);
         Ok(view)
+    }
+
+    /// Another goal takes the place of this one: its steps whose end nobody
+    /// knows, or that still run, keep what they were for.
+    fn keep_goal_of_steps(&mut self, conversation: &ConversationId, objective: &str) {
+        let open = |t: &&Turn| {
+            let cut = matches!(
+                &t.state,
+                TurnState::Finished { result, .. } if *result == TurnResult::Uncertain
+            );
+            &t.conversation == conversation
+                && matches!(t.kind, TurnKind::Continuation { .. })
+                && t.replaced_goal.is_none()
+                && (cut || t.is_live())
+        };
+        let steps: Vec<Turn> = self.state.turns.values().filter(open).cloned().collect();
+        for mut turn in steps {
+            turn.replaced_goal = Some(objective.to_string());
+            self.put_turn(turn);
+        }
     }
 
     /// Pauses the goal. The pause is durable: it survives restart and the
@@ -1094,8 +1135,8 @@ impl Core {
     /// after a restart). A stop hook that asks first takes the wake
     /// (`native`), and the core waits a grace after a turn ends for it, so the
     /// goal goes on exactly once either way. The core's continuation still
-    /// passes the pre-continuation check: a spent brake, a step that ended
-    /// uncertain or a refusal's backoff hold it as before. A goal that
+    /// passes the pre-continuation check: a spent brake, a step kept for
+    /// reconciliation or a refusal's backoff hold it as before. A goal that
     /// `waited` is told why it had waited; any other gets the plain
     /// continuation.
     fn became_eligible(
@@ -1165,18 +1206,32 @@ impl Core {
                     Some(GoalStatus::Paused) => {
                         // An explicit pause during a Stop detaches the goal
                         // from that Stop: its Resume no longer resumes it.
+                        // And one somebody else paused is theirs from now on:
+                        // it does not go on when that other one lets go.
                         let mut conv = core.conversation(conversation)?;
                         let held = conv.stop.as_ref().is_some_and(|s| s.paused_goal.is_some());
+                        let theirs = (before.as_ref().and_then(|g| g.paused_by.as_ref()))
+                            .is_some_and(Author::is_human);
                         if held {
                             if let Some(stop) = conv.stop.as_mut() {
                                 stop.paused_goal = None;
                             }
                             core.put_conversation(conv);
+                        }
+                        if held || !theirs {
                             if let Some(mut g) = core.state.goals.get(conversation).cloned() {
                                 g.paused_by = Some(by.clone());
                                 g.updated_by = by.clone();
                                 g.updated_at = core.now;
+                                g.revision += 1;
+                                let (session, revision) = (g.session.clone(), g.revision);
                                 core.put_goal(g);
+                                core.emit(EventKind::GoalChanged {
+                                    conversation: conversation.clone(),
+                                    revision,
+                                    by: Some(by),
+                                });
+                                core.sync_goal(&session);
                             }
                             GoalChange::Paused
                         } else {
@@ -1381,9 +1436,11 @@ impl Core {
     ) {
         // With the harness's background work pending the goal waits for its
         // end instead of continuing.
+        // After a cut the goal's next turn is the core's own, which says so.
         let checked = self
             .continuation_check(sid, goal_revision)
-            .and_then(|()| self.background_check(sid));
+            .and_then(|()| self.background_check(sid))
+            .and_then(|()| self.no_cut_to_tell(sid));
         let decision = match checked {
             Ok(()) => {
                 let Some(session) = self.state.sessions.get(sid).cloned() else {
@@ -1416,6 +1473,8 @@ impl Core {
                     messages: 0,
                     status_line: None,
                     trial,
+                    for_another: false,
+                    replaced_goal: None,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -1457,6 +1516,66 @@ impl Core {
             });
         }
         self.send(sid, Request::Continuation { request, decision });
+    }
+
+    /// Whether the goal's next turn has nothing to say of a cut one.
+    fn no_cut_to_tell(&self, sid: &SessionId) -> Result<(), ContinuationRefusal> {
+        let session = self.state.sessions.get(sid);
+        if session.is_some_and(|s| self.cut_untold(&s.conversation)) {
+            return Err(ContinuationRefusal::Waiting);
+        }
+        Ok(())
+    }
+
+    /// Whether the conversation's last turn was cut, whoever asked for it, so
+    /// that the goal's next one says it: once, for that one is then the last.
+    /// A turn refused before any work and one of routine attention that ended
+    /// well are looked through: the goal was told nothing by them.
+    pub(crate) fn cut_untold(&self, conversation: &ConversationId) -> bool {
+        self.last_cut(conversation).is_some()
+    }
+
+    /// The cut turn that [`Self::cut_untold`] is about.
+    fn last_cut(&self, conversation: &ConversationId) -> Option<&Turn> {
+        let cut = |t: &Turn| match &t.state {
+            TurnState::Finished { result, .. } => match result {
+                TurnResult::Uncertain => Some(true),
+                TurnResult::RefusedBeforeWork { .. } => None,
+                _ if self.routine_only(t) => None,
+                _ => Some(false),
+            },
+            _ => None,
+        };
+        (self.state.turns.values())
+            .filter(|t| &t.conversation == conversation)
+            .filter_map(|t| Some((t, cut(t)?)))
+            .max_by_key(|(t, _)| (t.started_at, &t.id))
+            .and_then(|(t, cut)| cut.then_some(t))
+    }
+
+    /// Whether the active goal goes on with nobody writing: it does not wait,
+    /// and no stop, hold, brake or cut keeps it.
+    pub(crate) fn goal_goes_on(&self, conversation: &ConversationId) -> bool {
+        let goal = self.state.goals.get(conversation);
+        let conv = self.state.conversations.get(conversation);
+        goal.is_some_and(|g| {
+            g.status == GoalStatus::Active && g.waiting.is_none() && g.braked.is_none()
+        }) && conv.is_some_and(|c| {
+            c.stop.is_none() && c.session.as_ref().is_some_and(|s| !self.held(&c.id, s))
+        }) && !self.brake_holds(conversation)
+            && !self.cuts_stop(conversation)
+    }
+
+    /// The goals that go on by themselves here after a cut step, which an
+    /// entry from before that leaves waiting for the person's next message
+    /// (the rollback notes).
+    pub fn goals_after_a_cut_step(&self) -> Vec<ConversationId> {
+        let waits = |c: &&ConversationId| {
+            self.goal_goes_on(c)
+                && (self.last_cut(c))
+                    .is_some_and(|t| matches!(t.kind, TurnKind::Continuation { .. }))
+        };
+        self.state.goals.keys().filter(waits).cloned().collect()
     }
 
     // ---- goal resume ----------------------------------------------------
@@ -1513,9 +1632,10 @@ impl Core {
     }
 
     /// What the stored turns of a conversation say of resuming its goal.
-    /// `None` when the goal's last step is uncertain or kept for
-    /// reconciliation: the core said it does not repeat it, and the goal
-    /// goes on after the human's next message. Otherwise when the resume is
+    /// `None` when the goal's last step is kept for reconciliation: the core
+    /// said it does not repeat it, and the goal goes on after the human's next
+    /// message. One that was cut is not repeated either: the goal goes on in a
+    /// new turn that says so ([`Self::cut_untold`]). Otherwise when the resume is
     /// due and how many continuations were refused before work in a row: a
     /// refusal's reset, or its backoff, holds across restarts.
     pub(crate) fn resume_record(&self, conversation: &ConversationId) -> Option<(Timestamp, u32)> {
@@ -1635,8 +1755,7 @@ impl Core {
                 }
                 TurnState::Finished {
                     result:
-                        TurnResult::Uncertain
-                        | TurnResult::Interrupted {
+                        TurnResult::Interrupted {
                             cause: InterruptCause::QuotaAfterWork { .. },
                             ..
                         },
@@ -1699,8 +1818,8 @@ impl Core {
         if native_wake && hooked && hook_due {
             return;
         }
-        // A step that ended uncertain or under reconciliation since it was
-        // armed (a recovered turn, say) waits for a human.
+        // A step that ended under reconciliation since it was armed (a
+        // recovered turn, say) waits for a human.
         if self.resume_record(conversation).is_none() {
             self.resume.remove(conversation);
             return;
@@ -1765,6 +1884,9 @@ impl Core {
                 .unwrap_or_else(|| continuation_prompt(&goal.objective)),
             attachments: Vec::new(),
         };
+        if self.cut_untold(conversation) {
+            input.text.push_str(super::queue::CUT_BEFORE);
+        }
         if let Some(note) = self.taken_off_note(conversation, &turn) {
             input.text.push_str(&note);
         }
@@ -1793,6 +1915,8 @@ impl Core {
             messages: 0,
             status_line: None,
             trial,
+            for_another: false,
+            replaced_goal: None,
         });
         if self.wake_binds(conversation) {
             self.wake_carried(conversation, &turn);
@@ -2091,50 +2215,31 @@ impl Core {
                 scope,
                 visibility,
             } => {
-                // A conversation this core does not serve is asked through the
-                // other engine, which decides (#1728).
-                let outside =
-                    self.config.outside_consult && !self.state.conversations.contains_key(&to);
-                if !outside
-                    && (!conv.reachable.contains(&to)
-                        || !self.state.conversations.contains_key(&to))
-                {
-                    return refused(ControllerRefusal::Unreachable);
+                if question.trim().is_empty() {
+                    return refused(ControllerRefusal::InvalidArguments);
                 }
-                let (original, goal) = match named.map(|t| self.chain_authority(&conv, t)) {
-                    Some(Authority::Revoked) => {
-                        return refused(ControllerRefusal::ChainRevoked);
-                    }
-                    // No human authority is needed to consult (Nicolás,
-                    // 2026-12-19): a turn of a session request or of a
-                    // core's message consults too.
-                    Some(Authority::None) | None => (None, None),
-                    Some(Authority::Human(o)) => (Some(o), None),
-                    Some(Authority::Goal(revision, author)) => (None, Some((revision, author))),
-                };
-                // An outside consultation names the human original the turn
-                // stands on when it has one; it is published without one
-                // too (#1728, the gate removed on 2026-12-19).
-                if self.consult_depth(live.as_ref()) >= self.config.consult_chain_limit {
-                    return refused(ControllerRefusal::ConsultationChainTooLong);
-                }
-                // The loop brake charges the turn that runs; a call made while
-                // none runs is refused once a bound is spent.
-                if live.is_none() && self.loop_braked(&conv) {
-                    self.pause_spent(&conv.id);
-                    return refused(ControllerRefusal::Paused);
-                }
-                let cid = self.open_consultation(
-                    &conv,
-                    live.as_ref(),
-                    original,
-                    goal,
+                let ask = Ask {
                     to,
                     question,
                     scope,
                     visibility,
-                );
-                ok(None, Some(cid))
+                    handed: None,
+                };
+                self.send_consult(&conv, live.as_ref(), named, ask)
+            }
+            ControllerOp::HandOver {
+                to,
+                message,
+                scope,
+                visibility,
+            } => {
+                let hand = Hand {
+                    to,
+                    message,
+                    scope,
+                    visibility,
+                };
+                self.hand_over(&conv, live.as_ref(), named, hand)
             }
             ControllerOp::Worker {
                 label,
@@ -2179,7 +2284,9 @@ impl Core {
                     question,
                     scope,
                     visibility,
+                    handed: None,
                 };
+                let when = Until::All(when);
                 self.hold_consult(&conv, live.as_ref(), named, ask, when, until_ms)
             }
         }
@@ -2381,6 +2488,10 @@ impl Core {
             commission: None,
             withdrawn: false,
             goal_change: None,
+            goal_ask: None,
+            person_asked: None,
+            handed: None,
+            answered_for: None,
         };
         // Outside this core (#1728) the request is the other engine's to keep.
         if self.state.conversations.contains_key(&c.to) {
@@ -2909,6 +3020,65 @@ impl Core {
             .collect();
         out.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
         out
+    }
+
+    /// How the notice begins that this delivery is, or is a later part of:
+    /// the parts of one are made together, in order.
+    #[must_use]
+    pub fn notice_begins<'a>(&'a self, d: &'a Delivery) -> &'a str {
+        let same = |x: &&Delivery| {
+            x.part == 0
+                && x.id < d.id
+                && (x.created_at, x.parts) == (d.created_at, d.parts)
+                && x.destination == d.destination
+        };
+        let first = (d.part > 0)
+            .then(|| self.notices(d.destination.surface).filter(same))
+            .and_then(|all| all.max_by(|a, b| a.id.cmp(&b.id)));
+        &first.unwrap_or(d).text
+    }
+
+    /// The notices of the core's own (no turn wrote them) made since then for
+    /// a conversation's own place on a surface, newest first.
+    #[must_use]
+    pub fn notices_here(
+        &self,
+        conv: &ConversationId,
+        surface: Surface,
+        since: Timestamp,
+    ) -> Vec<&Delivery> {
+        let mut here: Vec<&Delivery> = self
+            .notices(surface)
+            .filter(|d| d.destination.conversation == conv.0 && d.created_at >= since)
+            .collect();
+        here.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        here
+    }
+
+    /// Whether this person wrote in the conversation on that surface after
+    /// that message of it, by the surface's own numbers.
+    #[must_use]
+    pub fn wrote_after(
+        &self,
+        conv: &ConversationId,
+        (surface, person): (Surface, &Author),
+        message: i64,
+    ) -> bool {
+        self.state.originals.values().any(|o| {
+            let at = o.return_address.message.as_ref();
+            &o.conversation == conv
+                && o.surface == surface
+                && &o.author == person
+                && at
+                    .and_then(|m| m.parse().ok())
+                    .is_some_and(|m: i64| m > message)
+        })
+    }
+
+    fn notices(&self, surface: Surface) -> impl Iterator<Item = &Delivery> {
+        self.state.deliveries.values().filter(move |d| {
+            d.destination.surface == surface && d.kind == DeliveryKind::Notice && d.turn.is_none()
+        })
     }
 
     /// Records that a delivery is being handed to the surface. Must be

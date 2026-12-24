@@ -12,6 +12,8 @@
 //!   tries on, later each time): its turns never begin, so none fails. A
 //!   worker that opens it ends the episode, nothing else: the count starts
 //!   again with the entry;
+//! - `matrix_body`: the binding of the body the conversation signs as is not
+//!   verified (binding.rs); the conversation goes on;
 //! - `identity`: the session is fenced as `IdentityRefused`, or the owner's
 //!   standing identity file is not valid (the last valid revision is
 //!   served), or there is no valid revision and the entry refuses to start
@@ -133,6 +135,7 @@ pub(crate) enum Kind {
     Identity,
     LoopBrake,
     GoalRecovery,
+    MatrixBody,
 }
 
 impl Kind {
@@ -144,6 +147,7 @@ impl Kind {
             Kind::Identity => "identity",
             Kind::LoopBrake => "loop_brake",
             Kind::GoalRecovery => "goal_recovery",
+            Kind::MatrixBody => "matrix_body",
         }
     }
 }
@@ -466,7 +470,7 @@ fn newest_failure(obs: &Observation, conversation: &str) -> Option<u64> {
 
 fn problem_code(kind: Kind, reason: &str) -> &'static str {
     match kind {
-        Kind::Identity => "authentication_failed",
+        Kind::Identity | Kind::MatrixBody => "authentication_failed",
         _ if reason.contains("quota") => "quota_exhausted",
         Kind::GoalRecovery => "provider_error",
         _ => "dispatch_unresolved",
@@ -490,6 +494,10 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         Kind::Identity => (
             format!("The new-core topic {name} cannot use its identity ({reason})."),
             "Inspect the session's identity binding or the owner's standing identity file; the last valid revision, if any, is served.".into(),
+        ),
+        Kind::MatrixBody => (
+            format!("The Matrix body of the new-core topic {name} is not verified: {reason}. Its conversation goes on; it writes no memory and neither reads nor sends the tribe's messages."),
+            "Inspect the body's messaging grant and its Matrix runtime (the matrix_chat custody of the topic's MCP list). The topic checks it again every few seconds and comes back by itself; no restart is needed.".into(),
         ),
         Kind::LoopBrake => (
             format!("The loop brake paused the new-core topic {name} or its goal (repetition or spend without progress)."),
@@ -1025,6 +1033,12 @@ pub(crate) fn run(
         if let Some(why) = version(harness.as_ref(), &next, on.as_deref()) {
             found.insert(Kind::HarnessVersion, why);
         }
+        // With no report since the adapter started, an open episode stays.
+        let body = match crate::binding::read(reports) {
+            Some(body) => body.unverified,
+            None => (next.active.get(&Kind::MatrixBody)).and_then(|open| open.reason.clone()),
+        };
+        found.extend(body.map(|why| (Kind::MatrixBody, why)));
         decide(a, &topic, &mut next, &found, newest, at);
         if let (Some(open), Some(report)) = (next.active.get_mut(&Kind::HarnessVersion), harness) {
             open.harness = report["harness"].as_str().map(str::to_string);

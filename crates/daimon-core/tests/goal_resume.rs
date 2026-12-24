@@ -11,7 +11,7 @@ use std::path::Path;
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
     AdapterEvent, Capabilities, ContinuationDecision, ContinuationRefusal, ControllerOp,
-    ControllerReply, Request, TurnInput, continuation_prompt,
+    ControllerReply, Request, TurnInput, WaitCondition, continuation_prompt,
 };
 use daimon_core::engine::{GoalChange, HumanGoal};
 use daimon_core::events::EventKind;
@@ -593,8 +593,8 @@ fn a_pause_and_a_stop_end_the_core_s_own_loop() {
     assert!(resumed(&mut s, &sid).is_none(), "stopped");
 }
 
-/// Only a completed turn is followed: a quota waits for its reset, and what
-/// ended with no known outcome waits for a person.
+/// Only a completed turn is followed as it was: a quota waits for its reset,
+/// and after a cut the goal waits for a new worker and is told of it.
 #[test]
 fn a_turn_that_did_not_complete_is_not_followed_by_the_goal() {
     let dir = tempfile::tempdir().unwrap();
@@ -615,7 +615,13 @@ fn a_turn_that_did_not_complete_is_not_followed_by_the_goal() {
     let (turn, _) = s.start(&sid);
     s.outcome(&sid, &turn, TurnResult::Uncertain);
     s.advance(600_000);
-    assert!(resumed(&mut s, &sid).is_none(), "how it ended is not known");
+    assert!(
+        resumed(&mut s, &sid).is_none(),
+        "the native turn may still run"
+    );
+    s.exit(&sid);
+    s.boot(&sid);
+    after_a_cut(&mut s, &sid);
 }
 
 /// Prepared and committed: the resume turn runs.
@@ -683,33 +689,245 @@ fn a_goal_changed_before_commit_withdraws_the_resume() {
     assert_eq!(state_of(&s, &turn), "withdrawn");
 }
 
-/// A committed resume whose outcome is uncertain waits for a human, as the
-/// core says: not after its worker is replaced, nor after a restart.
+/// The notices that begin so, or say so.
+fn told(s: &Sim, words: &str) -> usize {
+    let all = s.obs().deliveries;
+    all.iter().filter(|d| d.text.contains(words)).count()
+}
+
+/// The worker that may still run the cut turn is replaced.
+fn replaced(s: &mut Sim, sid: &SessionId) {
+    s.exit(sid);
+    s.boot(sid);
+}
+
+/// The goal's one turn after a cut: a new input of the core's that says it.
+fn after_a_cut(s: &mut Sim, sid: &SessionId) -> TurnId {
+    s.advance(5_000);
+    let (turn, input) = resumed(s, sid).expect("the goal goes on");
+    assert!(input.text.starts_with(&continuation_prompt("write")));
+    assert!(input.text.contains("was cut") && input.text.contains("check before"));
+    assert_eq!(input.author, "core");
+    commit(s, sid, &turn);
+    turn
+}
+
+/// [`restart`] with the bounds of the loop brake far away.
+fn reopened(s: Sim, path: &Path, sid: &SessionId) -> Sim {
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(path, config(), caps(), now);
+    s.boot(sid);
+    s
+}
+
+/// One rule after a cut, whoever asked for the turn (2026-12-24):
+/// nothing is repeated, the person is told, and the goal goes on once in a new
+/// turn that says so. A second cut with no step finished stops it, told once;
+/// nothing but a person lets it go on.
 #[test]
-fn an_uncertain_resume_waits_for_a_human() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("core.db");
-    let (s, sid) = with_goal(&path);
-    let mut s = restart(s, &path, &sid);
-    let (turn, _) = resumed(&mut s, &sid).unwrap();
-    commit(&mut s, &sid, &turn);
-    s.outcome(&sid, &turn, TurnResult::Uncertain);
-    let told = s
-        .obs()
-        .deliveries
-        .iter()
-        .any(|d| d.text.contains("after your next message"));
-    assert!(told, "the core says it waits");
-    s.exit(&sid);
-    s.boot(&sid);
-    s.advance(5_000);
-    assert!(resumed(&mut s, &sid).is_none(), "not after a new worker");
-    let mut s = restart(s, &path, &sid);
-    s.advance(5_000);
-    assert!(resumed(&mut s, &sid).is_none(), "not after a restart");
-    // A human writes: the conversation goes on.
-    s.say("c1", "go on");
-    assert!(s.take_prepare(&sid).is_some());
+fn a_cut_turn_is_followed_once_and_two_in_a_row_stop_the_goal() {
+    for (step, crash) in [(true, false), (true, true), (false, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let (s, sid) = with_goal(&path);
+        let mut s = reopened(s, &path, &sid);
+        let (mut turn, _) = resumed(&mut s, &sid).unwrap();
+        commit(&mut s, &sid, &turn);
+        if !step {
+            s.complete(&sid, &turn, "a step");
+            s.say("c1", "Paint the hull");
+            (turn, _) = s.start(&sid);
+        }
+        let cut = |mut s: Sim, turn: &TurnId| {
+            if crash {
+                reopened(s, &path, &sid)
+            } else {
+                s.outcome(&sid, turn, TurnResult::Uncertain);
+                assert!(resumed(&mut s, &sid).is_none(), "beside the native turn");
+                replaced(&mut s, &sid);
+                s
+            }
+        };
+        let mut s = cut(s, &turn);
+        assert_eq!((told(&s, "cannot confirm"), told(&s, "Paused: ")), (1, 0));
+        assert_eq!(told(&s, "The goal goes on by itself"), usize::from(step));
+        // A finished step: the next one is as always, and the count begins anew.
+        turn = after_a_cut(&mut s, &sid);
+        s.complete(&sid, &turn, "checked, and went on");
+        let turn = ask(&mut s, &sid).expect("its own hook goes on");
+        let mut s = cut(s, &turn);
+        let turn = after_a_cut(&mut s, &sid);
+        // The second in a row.
+        let mut s = cut(s, &turn);
+        let stopped = |s: &mut Sim, when: &str| {
+            s.advance(600_000);
+            assert!(resumed(s, &sid).is_none(), "{when}");
+            assert_eq!(told(s, "Paused: 2 turns in a row were cut"), 1, "{when}");
+            assert_eq!(told(s, "cannot confirm"), 3, "{when}");
+            assert_eq!(told(s, "The goal goes on by itself"), 1 + usize::from(step));
+        };
+        stopped(&mut s, "after two cuts");
+        assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+        routine_turn(&mut s, &sid);
+        s.module("c1", "[watch] the disk is full");
+        s.serve(&sid, "seen");
+        stopped(&mut s, "after what came by itself");
+        let mut s = reopened(s, &path, &sid);
+        stopped(&mut s, "after a restart");
+        s.say("c1", "go on");
+        s.serve(&sid, "Yes");
+        assert!(ask(&mut s, &sid).is_ok(), "a person lets it go on");
+    }
+}
+
+/// What happens to the goal during the step that is then cut.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    Replaced,
+    ClearedAndSet,
+    Waits,
+    Paused,
+    Stopped,
+}
+
+/// The notice names the goal that the cut step was for, not the one that took
+/// its place, and says that a goal goes on by itself only when it does; the
+/// rollback notes name that goal, and only while it is so.
+#[test]
+fn the_notice_of_a_cut_step_names_its_goal_and_promises_only_what_happens() {
+    use Meanwhile as M;
+    let all = [
+        M::Nothing,
+        M::Replaced,
+        M::ClearedAndSet,
+        M::Waits,
+        M::Paused,
+        M::Stopped,
+    ];
+    for (what, crash) in all.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+        let case = format!("{what:?}, crash {crash}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let (s, sid) = with_goal(&path);
+        let mut s = reopened(s, &path, &sid);
+        let (turn, _) = resumed(&mut s, &sid).unwrap();
+        commit(&mut s, &sid, &turn);
+        let t = s.t();
+        let set = |s: &mut Sim| {
+            let t = s.t();
+            (s.core.set_goal(t, &c("c1"), "paint".into(), human())).unwrap();
+        };
+        match what {
+            M::Nothing => {}
+            M::Replaced => set(&mut s),
+            M::ClearedAndSet => {
+                let token = s.core.controller_token(&c("c1")).unwrap();
+                let op = ControllerOp::GoalClear;
+                s.core.controller(t, &token, op).unwrap();
+                set(&mut s);
+            }
+            M::Waits => {
+                let token = s.core.controller_token(&c("c1")).unwrap();
+                let op = ControllerOp::GoalWait {
+                    reason: "the CI runs".into(),
+                    on: WaitCondition::Message,
+                    deadline_ms: None,
+                    every_ms: None,
+                };
+                let reply = s.core.controller(t, &token, op).unwrap();
+                assert!(s.obs().goals[0].waiting.is_some(), "{case}: {reply:?}");
+            }
+            M::Paused => {
+                s.core.pause_goal(t, &c("c1"), &human()).unwrap();
+            }
+            M::Stopped => s.core.stop(t, &c("c1"), &human()).unwrap(),
+        }
+        s.drain();
+        let mut s = if crash {
+            reopened(s, &path, &sid)
+        } else {
+            s.outcome(&sid, &turn, TurnResult::Uncertain);
+            replaced(&mut s, &sid);
+            s
+        };
+        let new = matches!(what, M::Replaced | M::ClearedAndSet);
+        let goes_on = new || what == M::Nothing;
+        // A crash is how a turn that was asked to stop ends: the Stop tells it.
+        let lost = usize::from((what, crash) != (M::Stopped, true));
+        assert_eq!(told(&s, "cannot confirm"), lost, "{case}");
+        assert_eq!(told(&s, "paint"), 0, "{case}: not the goal set since");
+        let named = "A step of the goal (\u{201c}write\u{201d}) was cut";
+        assert_eq!(told(&s, named), lost, "{case}: {:?}", s.obs().deliveries);
+        assert_eq!(
+            told(&s, "goes on by itself"),
+            usize::from(goes_on),
+            "{case}"
+        );
+        assert_eq!(
+            told(&s, "The goal set since goes"),
+            usize::from(new),
+            "{case}"
+        );
+        let noted = s.core.goals_after_a_cut_step();
+        assert_eq!(noted.len(), usize::from(goes_on), "{case}");
+        s.advance(5_000);
+        let next = resumed(&mut s, &sid);
+        assert_eq!(next.is_some(), goes_on, "{case}: the notice kept its word");
+        if let Some((turn, input)) = next {
+            let goal = if new { "paint" } else { "write" };
+            assert!(input.text.starts_with(&continuation_prompt(goal)), "{case}");
+            commit(&mut s, &sid, &turn);
+            s.complete(&sid, &turn, "checked");
+            assert!(s.core.goals_after_a_cut_step().is_empty(), "{case}");
+        }
+    }
+}
+
+/// A stop hook that asks after a cut would go on with nothing said: the core's
+/// own turn comes first, also when routine attention ran in between.
+#[test]
+fn no_hook_goes_on_past_a_cut_that_was_not_told() {
+    for routine in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let (s, sid) = with_goal(&path);
+        let mut s = reopened(s, &path, &sid);
+        let (turn, _) = resumed(&mut s, &sid).unwrap();
+        commit(&mut s, &sid, &turn);
+        s.outcome(&sid, &turn, TurnResult::Uncertain);
+        if routine {
+            s.routine("c1", "[attention] incidents changed");
+        }
+        s.exit(&sid);
+        s.boot(&sid);
+        if routine {
+            let (turn, inputs) = s.start(&sid);
+            assert!(inputs[0].text.contains("was cut"), "{inputs:?}");
+            let goal_revision = s.obs().goals[0].revision;
+            s.complete(&sid, &turn, "noted");
+            let request = RequestId::new("r");
+            s.event(
+                &sid,
+                AdapterEvent::ContinuationRequest {
+                    request,
+                    goal_revision,
+                },
+            );
+            let granted = s.take_request(&sid, |r| {
+                matches!(
+                    r,
+                    Request::Continuation {
+                        decision: ContinuationDecision::Continue { .. },
+                        ..
+                    }
+                )
+            });
+            assert!(granted.is_none(), "{granted:?}");
+        }
+        after_a_cut(&mut s, &sid);
+    }
 }
 
 /// A resume cut by the quota after work started is kept for
@@ -775,18 +993,16 @@ fn a_quota_reset_survives_a_restart_and_a_new_worker() {
 
 // ---- routine attention preserves the goal's wait (#1823, design §10.1) ----
 
-/// The three ways a goal waits after a resume.
+/// The ways a goal waits after a resume.
 #[derive(Clone, Copy, Debug)]
 enum Wait {
-    /// Its step ended uncertain: it waits for the human.
-    Uncertain,
     /// The quota cut it after work: kept for reconciliation.
     QuotaAfterWork,
     /// The provider refused it before work, with a reset an hour away.
     Reset,
 }
 
-const WAITS: [Wait; 3] = [Wait::Uncertain, Wait::QuotaAfterWork, Wait::Reset];
+const WAITS: [Wait; 2] = [Wait::QuotaAfterWork, Wait::Reset];
 
 /// A goal resumed after a restart whose resume ended in `wait`.
 fn waiting(path: &Path, wait: Wait) -> (Sim, SessionId) {
@@ -794,10 +1010,6 @@ fn waiting(path: &Path, wait: Wait) -> (Sim, SessionId) {
     let mut s = restart(s, path, &sid);
     let (turn, _) = resumed(&mut s, &sid).unwrap();
     match wait {
-        Wait::Uncertain => {
-            commit(&mut s, &sid, &turn);
-            s.outcome(&sid, &turn, TurnResult::Uncertain);
-        }
         Wait::QuotaAfterWork => {
             commit(&mut s, &sid, &turn);
             s.outcome(
@@ -822,8 +1034,6 @@ fn waiting(path: &Path, wait: Wait) -> (Sim, SessionId) {
         }
     }
     if !matches!(wait, Wait::Reset) {
-        // The worker that left a step uncertain is replaced (as in
-        // `an_uncertain_resume_waits_for_a_human`).
         s.exit(&sid);
         s.boot(&sid);
     }

@@ -48,10 +48,17 @@ O11. the mark of a birth is not lent. With the switch on and no accepted class,
 O12. a release is replaced with a turn at work: deploy-topic.sh waits, the entry
     and the turn are not touched, its answer is sent once by the entry that had
     it, and only then the next release starts, which goes on.
+O13. the old engine is switched off, in the order of the host: Topics open on
+    the new core before; the general moves in the same stop of the Gateway that
+    sets the switch; the old consoles are closed after, and not before. The
+    general answers and hands a message to a Topic, a Topic opened before and one
+    opened after answer, what is written to one the old engine still has is kept
+    and told, and no native turn starts. The consoles are stand-ins.
 
 usage: j_topic_open.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
 import contextlib
+import io
 import json
 import os
 import pathlib
@@ -788,8 +795,86 @@ def o12():
         report('O12 a release is replaced with a turn at work: it waits, and the turn is answered once', counts)
 
 
+def o13():
+    sys.path.insert(0, str(REPO / 'scripts'))
+    import old_engine_close as closing
+    from old_engine_close_test import Host as Consoles
+    with host() as (x, h):
+        j = x.j
+        person_opens(x, 60, 'Garden')
+        ask(x, h, 60, 'open before the switch')
+        j.answer(7, 'The seeded work is done.')
+        j.idle()
+        [(alpha,)] = j.row('SELECT id FROM sessions WHERE thread_id=7')
+        consoles = Consoles(x.root / 'consoles')
+        state = consoles.state(str(alpha))
+        state.mkdir(parents=True)
+        transcript = x.root / 'claude-alpha.jsonl'
+        transcript.write_text(json.dumps({'type': 'user', 'sessionId': 'claude-alpha'}) + '\n')
+        (x.root / 'claude-alpha' / 'subagents').mkdir(parents=True)
+        (state / 'native-session').write_text('claude-alpha')
+        (state / 'transcript-path').write_text(str(transcript))
+        consoles.live.append(str(alpha))
+
+        def close(record):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = closing.main(['close', str(j.config), '--consoles', '1', '--goals', '0', '--record', str(x.root / record)], consoles)
+            return code, json.loads(out.getvalue())
+        early, refused = close('early.json')
+        assert early == 1 and 'old_engine_off' in refused['error'] and consoles.live, refused
+
+        # One stop of the Gateway: the general is the new core's, and the switch.
+        j.stop()
+        general = f'{x.chat}:1'
+        assert cli(x.store, 'assign', general, 'new')['engine'] == 'new'
+        door = x.root / 'general-door' / 'door.sock'
+        door.parent.mkdir(mode=0o700)
+        text = j.config.read_text()
+        assert text.count('cross_engine = true\n') == 1 and text.count('doors = { ') == 1
+        j.config.write_text(text.replace('cross_engine = true\n', 'cross_engine = true\nold_engine_off = true\n')
+                            .replace('doors = { ', f'doors = {{ "{general}" = "{door}", '))
+        before = len(j.rpc)
+        ready = x.root / 'general-ready.json'
+        own = {k: v for k, v in x.config.items() if k != 'control_secret'}
+        (x.root / 'general.json').write_text(json.dumps({
+            **own, 'dir': str(x.root / 'general'), 'door': str(door), 'ready_file': str(ready), 'role': {'name': 'general'},
+            'conversation': {'id': general, 'name': 'Integradora', 'harness': 'reference'}}))
+        entry = x.spawn(x.root / 'general.json')
+        try:
+            wait('the general is served', lambda: entry.poll() is None and ready.exists() and ready.read_text().strip(), 30)
+            j.start()
+            j.wait_control_socket(j.socket)
+            code, closed = close('closed.json')
+            assert code == 0 and not consoles.live, closed
+
+            j.admit('Who is there? [fixture:reply=the general is here]', topic=1)
+            wait('the general answers', lambda: posts(x, 1, 'the general is here'), 60)
+            j.admit('Water the beds [fixture:consult=Garden,hand_over]', topic=1)
+            wait('the Topic is given it', lambda: posts(x, 60, 'Request from #Integradora'), 60)
+            wait('and the general its answer', lambda: posts(x, 1, 'Garden'), 60)
+            j.admit('And you? [fixture:reply=still here]', topic=60)
+            wait('the Topic opened before answers', lambda: posts(x, 60, 'still here'), 60)
+            person_opens(x, 61, 'Orchard')
+            ask(x, h, 61, 'open after the switch')
+            j.admit('Is Alpha there?', topic=7)
+            kept = lambda: [m for m, _ in list(j.messages) if m.get('message_thread_id') == 7 and 'nothing is working on it yet' in m.get('text', '')]  # noqa: E731
+            wait('it is told that it waits', kept, 30)
+            time.sleep(3)
+            with j.lock:
+                native = [r['method'] for r in j.rpc[before:] if r.get('method') in ('turn/start', 'turn/startBoundedIfIdle', 'turn/steer', 'review/start')]
+            counts = {'consoles_closed': closed['consoles_closed'], 'refused_before': early, 'kept_and_told': len(kept()),
+                      'waits': len([e for e in cli(x.store, 'journal', x.alpha) if 'Is Alpha there?' in json.dumps(e)]),
+                      'native_turns': len(native)}
+            assert counts['consoles_closed'] == 1 and counts['kept_and_told'] == counts['waits'] == 1 and not native, counts
+        finally:
+            entry.terminate()
+            entry.wait(30)
+        report('O13 the old engine is switched off: the general moves with the switch, Topics open and answer, its consoles close', counts)
+
+
 if __name__ == '__main__':
     only = sys.argv[5:]
-    for name, case in (('O1', o1), ('O2', o2), ('O3', o3), ('O4', o4), ('O5', o5), ('O6', o6), ('O7', o7), ('O8', o8), ('O9', o9), ('O10', o10), ('O11', o11), ('O12', o12)):
+    for name, case in (('O1', o1), ('O2', o2), ('O3', o3), ('O4', o4), ('O5', o5), ('O6', o6), ('O7', o7), ('O8', o8), ('O9', o9), ('O10', o10), ('O11', o11), ('O12', o12), ('O13', o13)):
         if not only or name in only:
             case()

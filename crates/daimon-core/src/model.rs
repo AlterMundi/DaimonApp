@@ -130,6 +130,15 @@ pub enum WordsOf {
 /// earlier release reads the record too, and never as the paired human.
 pub const TRIBE_MEMBER: &str = "tribe-member";
 
+/// The module name of what the heartbeat brings of other people's and
+/// daimons' messages: evidence written by them, so what a conversation does
+/// on it is on another's words, never on the paired person's.
+pub const PEER_MESSAGES: &str = "heartbeat messages";
+
+/// The end of the name of a module whose words come of somebody else's, not
+/// the paired person's.
+pub const ON_ANOTHERS_WORDS: &str = ", on somebody else's words";
+
 impl Author {
     /// True for a human author: human originals go first.
     pub fn is_human(&self) -> bool {
@@ -826,6 +835,14 @@ pub struct Turn {
     /// (#1833): what it left cut is told when the hold ends.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trial: bool,
+    /// As it ended, the conversation acted for somebody else than the paired
+    /// person ([`crate::engine::Core`]'s `acts_for`): so does its answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_another: bool,
+    /// The objective this step of the goal was for, once another goal took its
+    /// place while nobody knew how the step ended: a notice names this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_goal: Option<String>,
 }
 
 /// The last line of a turn's progress message: state, time and tools (#1931).
@@ -1356,6 +1373,15 @@ pub struct Consultation {
     /// too or since: who. What comes of it is no ground of the person's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub also_for: Option<Author>,
+    /// The message of the person's that it hands over word for word, to go
+    /// once to each conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed: Option<OriginalId>,
+    /// Whoever answered had heard somebody else, not the paired person, in
+    /// that turn or since the person wrote there: an answer is no better
+    /// ground than what it was made on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_for: Option<Author>,
     /// Where the return goes.
     pub return_to: ConversationId,
     /// Agreed visibility.
@@ -1416,6 +1442,40 @@ pub struct Consultation {
     /// its core applies (`question` says it in words).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_change: Option<crate::contract::TopicGoalChange>,
+    /// The same, where it is one of 1.26 (`Show`, `IfRevision`): apart, so an
+    /// earlier release still opens this record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_ask: Option<crate::contract::TopicGoalChange>,
+    /// The paired person asked for that change in a message of theirs to the
+    /// daimon's general conversation: only then does it lift their pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_asked: Option<PersonAsked>,
+}
+
+/// Who asked the general conversation for something, and through where, for
+/// the conversation it is done in to say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PersonAsked {
+    /// The paired person's name, where the owner gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The client they wrote from (`telegram`, `daimonapp-web`, `holodeck`).
+    pub through: String,
+}
+
+impl PersonAsked {
+    /// As a topic shows it: `Ada, through Telegram`.
+    #[must_use]
+    pub fn told(&self) -> String {
+        let who = self.name.as_deref().unwrap_or("your paired human");
+        let through = match self.through.as_str() {
+            "telegram" => "Telegram",
+            "web" | "daimonapp-web" => "DaimonApp",
+            "holodeck" => "Holodeck",
+            other => other,
+        };
+        format!("{who}, through {through}")
+    }
 }
 
 impl Consultation {
@@ -1427,6 +1487,11 @@ impl Consultation {
             }
             ConsultationState::Open => self.commission.as_ref()?.returns.last(),
         }
+    }
+
+    /// What it asks of the other conversation's goal, if that is what it asks.
+    pub fn goal_asked(&self) -> Option<&crate::contract::TopicGoalChange> {
+        self.goal_change.as_ref().or(self.goal_ask.as_ref())
     }
 
     /// Where it stands.
@@ -1517,6 +1582,10 @@ pub struct Held {
     /// Which of the wait's conditions are other commissions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<After>,
+    /// Which of them, if any, is that the conversation has fewer requests
+    /// open at once than its bound (`CoreConfig::open_requests_limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<usize>,
 }
 
 /// A condition on another commission of the same conversation.
@@ -1618,6 +1687,10 @@ pub struct Report {
     /// with that turn's answer, as one result. Absent: it went by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<TurnId>,
+    /// Said while the conversation acted for somebody else than the paired
+    /// person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub for_another: bool,
 }
 
 impl Report {
@@ -1672,6 +1745,7 @@ impl Consultation {
             && matches!(
                 self.effective_author,
                 Author::Human { .. }
+                    | Author::Module { .. }
                     | Author::Session {
                         words: Some(WordsOf::Another),
                         ..
@@ -2309,6 +2383,11 @@ pub struct Automatic {
     /// other.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failing: Option<LoopPause>,
+    /// Steps of the goal and turns of a person in a row that were cut, with
+    /// none finished since: how far they got is not known. At the second an
+    /// active goal stops.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cuts: u32,
     /// What the last continuation that ran no tool said, reduced to its
     /// letters: one that says the same again made no progress.
     #[serde(skip_serializing_if = "Option::is_none")]

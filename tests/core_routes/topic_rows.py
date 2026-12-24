@@ -13,15 +13,20 @@ N. the entry dies during a turn: the harness ends it with nobody there, and
    it in its own store with the entry dead, and is given nothing again.
 K. the entry and its harness die together in a turn: the message is not given
    again, the person is told which work is unfinished and that they can ask to
-   go on, and their goal goes on by itself.
+   go on, and their goal goes on by itself in a new turn that says what was
+   cut. The same when the cut turn was a step of the goal; two cuts in a row
+   with no step finished stop it, told once, until the person writes.
 C. the session itself asks another conversation and sets and ends its own
    goal, with the controller's tools.
 M. a topic's sessions have the servers of its list and no other, also after
    a restart and in a new session; one that the old engine gave the topic and
    its list lacks holds the move.
+X. a topic whose list has the tribe's mail reads its inbox and answers, only
+   with the grant of the body the list names; without it its turns go on.
 H. each topic gets its own Home grant: one without a grant has no publisher.
 P. the account pool's seat is the only way to pay a topic's Claude has, and
-   it stays with the session across a restart.
+   it stays with the session across a restart; also while the pool serves an
+   owner's component, a body of another machine, and renews an idle login.
 T. a server of the list that does not connect is told: to the model in every
    turn, to the person once and once that it is back. The turns run.
 Q. the subagents that a quota cut stopped are named in the next prompt.
@@ -38,6 +43,11 @@ W. the worker of each harness gives it what the old engine's worker gave it:
    the original once; one worker serves the turns of the session. Claude is
    sent no picture here (K65 does); every option that the old engine's own
    `runClaudeTurn` gives it is compared, and one not named fails.
+O. a question is answered once; then the entry dies during a turn, and that
+   answer is collected once, with nothing given again. The five routes, as
+   `real_turn.py` runs them by hand with a real harness.
+E. what a message replies to is told also where it carries a file, or where
+   it quotes a file or part of a text.
 F. failed turns in a row: the person is told once in the topic, with the
    cause, across a restart, and once that it answers again.
 
@@ -45,15 +55,18 @@ usage: topic_rows.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and the adapters are taken from beside them)
 """
 import contextlib
+import importlib.util
 import json
 import os
 import pathlib
 import re
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -112,6 +125,50 @@ def given(x, needle):
 
 def settled(x, needle):
     return any(needle in o['text'] and o['outcome'] == 'settled' for o in x.observe()['originals'])
+
+
+def words(x, word):
+    """Messages that are that answer, alone."""
+    return [t for t in x.texts(word) if t.strip().strip('.*`') == word]
+
+
+def fixture_words(text, how):
+    return f'{text} [fixture:{how}]'
+
+
+def asked_and_cut(x, ask=fixture_words, note=lambda what, seen=True: None, pause=2, gone=6):
+    """A question is answered once; then the entry is killed while a turn
+    works, and its answer is collected once at the next start, with nothing
+    given to the harness again. `real_turn.py` runs this with a real harness."""
+    x.say(ask('Answer with this one word and nothing else: BRIDGE', 'reply=BRIDGE'))
+    wait('the first answer', lambda: settled(x, 'BRIDGE') and words(x, 'BRIDGE'))
+    note('the question is answered')
+    assert len(words(x, 'BRIDGE')) == 1, f'{len(words(x, "BRIDGE"))} answers'
+    x.say(ask('Run `sleep 20` in the shell, in the foreground, and wait for its end. Then answer with this one word and '
+              'nothing else: LANTERN', 'slow=5000,reply=LANTERN'))
+    wait('the turn at work', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+    time.sleep(pause)
+    note('the turn is at work; the entry is killed now')
+    x.entry.kill()
+    x.entry.wait(10)
+    assert not words(x, 'LANTERN'), 'it answered before it was cut: this shows nothing'
+    time.sleep(gone)
+    assert not words(x, 'LANTERN'), 'answered with no entry'
+    note('nothing was sent with no entry; it is started again now', seen=False)
+    x.start()
+    wait('its answer', lambda: words(x, 'LANTERN') and settled(x, 'LANTERN'))
+    note('the answer of the cut turn is collected')
+    x.restart()
+    time.sleep(3)
+    note('after one more restart')
+    [original] = [o for o in x.observe()['originals'] if 'LANTERN' in o['text']]
+    assert len(words(x, 'LANTERN')) == 1 and not x.texts('cannot confirm'), 'not once'
+    assert len(original['attempts']) == 1, f'given to the harness {len(original["attempts"])} times'
+
+
+def answered_once(route):
+    with topic(route) as x:
+        asked_and_cut(x)
 
 
 def goals(route):
@@ -256,6 +313,23 @@ def cut_by_a_crash(route):
         assert counts == (1, 1, 3, 1, 0), counts
 
 
+def both_die(x):
+    """The entry and all it and its harness run; then the entry starts again."""
+    x.entry.kill()
+    x.entry.wait(10)
+    while left := of_the_harness(x):
+        for pid in left:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        time.sleep(0.1)
+    x.start()
+
+
+def steps_of(x, objective):
+    """The goal's own turns: each one's input, in order."""
+    return [text for text in history(x) if f'goal: {objective}' in text]
+
+
 def cut_with_its_harness(route):
     """The entry and its harness die together, as no release does it."""
     with topic(route, core={'human_goal_limit': 2, 'wait_backoff_ms': 0}) as x:
@@ -266,17 +340,11 @@ def cut_with_its_harness(route):
         x.say('/goal Tidy the shed', control={'command': '/goal', 'args': 'Tidy the shed'})
         wait('the goal', lambda: x.texts('Goal set'))
         assert not given(x, 'goal: Tidy the shed'), 'it did not wait for the turn'
-        x.entry.kill()
-        x.entry.wait(10)
-        while left := of_the_harness(x):
-            for pid in left:
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGKILL)
-            time.sleep(0.1)
-        x.start()
+        both_die(x)
         [told] = wait('the notice', lambda: x.texts('cannot confirm'), 40)
         assert 'Paint the hull' in told and 'was cut before its end' in told and 'ask me to go on with it' in told, told
-        wait('the goal goes on by itself', lambda: given(x, 'goal: Tidy the shed'), 40)
+        [first, *_] = wait('the goal goes on by itself', lambda: steps_of(x, 'Tidy the shed'), 40)
+        assert 'was cut' in first and 'check before you repeat' in first, first
         # A message in one of its steps would be steered into it.
         wait('the loop brake', lambda: x.texts('Paused: ') and all(t['result'] for t in x.observe()['turns']), 40)
         x.say('Go on with the hull [fixture:reply=The hull is done]')
@@ -285,6 +353,41 @@ def cut_with_its_harness(route):
         counts = (given(x, 'Paint the hull'), len(original['attempts']), original['outcome'], len(x.texts('cannot confirm')),
                   sum(t.startswith('Painted') for t in x.texts('Painted')))
         assert counts == (1, 1, 'uncertain', 1, 0), counts
+
+
+def step_cut_with_its_harness(route):
+    """The cut turn is a step of the goal. It is not given again: a new one
+    says that it was cut. A second cut with no step finished stops the goal."""
+    with topic(route, core={'human_goal_limit': 9, 'wait_backoff_ms': 0}) as x:
+        def step_at_work(n):
+            wait(f'step {n} at work', lambda: len(steps_of(x, 'Tidy the shed')) == n and any(
+                t['state'] == 'running' for t in x.observe()['turns']), 40)
+        def noted():
+            p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(x.root / 'entry.json')], capture_output=True, text=True, timeout=60)
+            return [n for n in json.loads(p.stdout).get('notes', []) if 'an earlier entry leaves it waiting' in n]
+        x.say('Before [fixture:reply=First]')
+        wait('the first answer', lambda: x.texts('First'))
+        x.say('/goal Tidy the shed', control={'command': '/goal', 'args': 'Tidy the shed [fixture:slow=60000]'})
+        step_at_work(1)
+        both_die(x)
+        step_at_work(2)
+        [told] = x.texts('cannot confirm')
+        assert 'A step of the goal' in told and 'Tidy the shed' in told and 'goes on by itself' in told, told
+        assert len(noted()) == 1, 'a rollback now is not told what that goal does there'
+        both_die(x)
+        wait('the goal stops', lambda: x.texts('Paused: 2 turns in a row were cut'), 40)
+        assert not noted(), noted()
+        time.sleep(3)
+        x.restart()
+        time.sleep(3)
+        steps = steps_of(x, 'Tidy the shed')
+        assert ['was cut' in text for text in steps] == [False, True], steps
+        counts = len(x.texts('cannot confirm')), len(x.texts('Paused: ')), len(x.texts('goes on by itself'))
+        assert counts == (2, 1, 1), counts
+        x.say('Go on, please [fixture:reply=On it]')
+        wait('the answer', lambda: x.texts('On it'), 40)
+        step_at_work(3)
+        assert 'was cut' not in steps_of(x, 'Tidy the shed')[2], steps_of(x, 'Tidy the shed')
 
 
 def lean_seed():
@@ -420,6 +523,182 @@ def listed(root, servers):
     path.write_text(json.dumps({'servers': servers}))
     path.chmod(0o600)
     return str(path)
+
+
+MAIL = """#!%s
+# The messaging server of a Matrix body, as `daimon_matrix.agent_chat` answers:
+# its inbox has one letter, and it keeps what it is asked with its own command.
+import json, pathlib, sys
+here = pathlib.Path(__file__).parent
+letter = {'message_id': '11111111-1111-4111-8111-111111111111', 'author': {'being_ref': 'dm:being:v1:peer'}, 'text': 'Which rope?'}
+for line in sys.stdin:
+    msg = json.loads(line)
+    if 'id' not in msg:
+        continue
+    said = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'mail', 'version': '1'}}
+    if msg['method'] == 'tools/list':
+        said = {'tools': [{'name': 'messaging_' + n, 'inputSchema': {'type': 'object'}} for n in ('inbox', 'reply', 'send', 'delivery')] + [{'name': 'dmk_remember', 'inputSchema': {'type': 'object'}}]}
+    elif msg['method'] == 'tools/call':
+        name, given = msg['params']['name'], msg['params'].get('arguments')
+        ok = name.startswith(('messaging_', 'dmk_'))
+        if ok:
+            with open(here / 'asked.jsonl', 'a') as f:
+                f.write(json.dumps([sys.argv[1:], name, given]) + '\\n')
+        answer = {'items': [letter]} if name == 'messaging_inbox' else {'delivery': 'signed'}
+        said = {'content': [{'type': 'text', 'text': json.dumps(answer) if ok else 'unknown tool'}], 'isError': not ok}
+    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': said}), flush=True)
+"""
+
+
+@contextlib.contextmanager
+def matrix_body(harness='codex'):
+    """A Matrix body as a harness's topic selects it: its server (MAIL), its grant,
+    the runtime's socket. Gives what the list names, how to give the grant to
+    another body, and what its server was asked."""
+    with tempfile.TemporaryDirectory(prefix='core-mail-') as tmp:
+        here = pathlib.Path(tmp)
+        door = socket.socket(socket.AF_UNIX)
+        door.bind(str(here / 'matrix.sock'))
+        door.listen()
+        program = here / 'python'
+        program.write_text(MAIL % sys.executable)
+        program.chmod(0o700)
+
+        def private(name, value):
+            path = here / name
+            path.with_suffix('.tmp').write_text(json.dumps(value))
+            path.with_suffix('.tmp').chmod(0o600)
+            path.with_suffix('.tmp').rename(path)
+            return str(path)
+
+        def client(name, body):
+            return private(name, {
+                'schema': 'dm.local.client-config/v3', 'runtime_id': 'rt',
+                'expected_server': {'body_ref': 'r', 'embodiment_id': body, 'incarnation_id': 'i', 'principal_id': 'p'},
+                'capability': {'schema': 'dm.local.capability/v2', 'status': 'active',
+                               'methods': [f'messaging.{m}' for m in ('send', 'inbox', 'reply', 'delivery')],
+                               'validity': {'mode': 'until-revoked', 'not_before_ms': 1}}})
+
+        def asked():
+            path = here / 'asked.jsonl'
+            return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        observation = private('observation.json', {'source': {'being_ref': 'b', 'embodiment_id': 'codex-body'},
+                                                   'observation': {'client_config': client('observed.json', 'codex-body'),
+                                                                   'socket': str(here / 'matrix.sock')}})
+        binding = private('binding.json', {'schema': 'dm.agent-chat.binding/v1', 'socket': str(here / 'matrix.sock'),
+                                           'client_config': client('client.json', 'codex-body')})
+        connection = private('connection.json', {'command': [str(program), '-I', '-m', 'daimon_matrix.agent_chat', '--binding', binding]})
+        chosen = [{'name': 'matrix_chat', 'harnesses': [harness], 'custody': {
+            'kind': 'matrix_chat', 'connection': connection, 'observation': observation, 'being_ref': 'b',
+            'embodiment_id': 'codex-body', 'incarnation_id': 'i'}},
+            {'name': 'dmk_curate', 'harnesses': [harness], 'command': str(program)}]
+        yield chosen, binding, lambda body: client('client.json', body), asked
+        door.close()
+
+
+def said_in(x, needle):
+    wait(f'the answer to {needle}', lambda: x.texts(needle) and settled(x, needle))
+    [said] = x.texts(needle)
+    return said
+
+
+def tribe_mail():
+    """The mail of the tribe as a topic of the new core has it: the owner's
+    server, given only while its grant is of the body the list names. Another
+    body's grant leaves it out, which the health says, and the turns go on."""
+    with matrix_body() as (chosen, binding, grant, asked), \
+            topic('codex', lambda root: {'mcp_servers': listed(root, chosen)}) as x:
+        def server():
+            return next(s for s in x.health()['mcp_servers']['servers'] if s['name'] == 'matrix_chat')
+        for n, when in enumerate(('at first', 'after a restart'), 1):
+            x.say(f'Answer the tribe {when} [fixture:mail=The blue one]')
+            said = said_in(x, when)
+            assert "read 'Which rope?', reply sent" in said, said
+            assert server()['state'] == 'configured' and len(asked()) == 2 * n, (server(), asked())
+            x.restart()
+        line, name, sent = asked()[-1]
+        assert line[-3:] == ['--binding', binding, 'mcp'] and name == 'messaging_reply', asked()
+        assert (sent['text'], sent['message_id'][:8]) == ('The blue one', '11111111'), sent
+        grant('another-body')
+        x.restart()
+        x.say('With the grant of another body [fixture:mail=The red one]')
+        said = said_in(x, 'With the grant of another body')
+        assert 'no tribe mail' in said and len(asked()) == 4, (said, asked())
+        assert server()['state'] == 'left_out' and 'not of the selected body' in server()['reason'], server()
+
+
+# The harness each route's body is of, as the owner's list names it.
+BODIES = {'claude-agent-sdk': 'claude', 'codex': 'codex', 'acp-antigravity': 'antigravity',
+          'agy-sdk': 'antigravity', 'acp-muse': 'muse'}
+
+
+def body_unverified(route='codex', defined_too=False):
+    """The binding of the topic's Matrix body is lost and verified again while
+    the topic serves (F11). The conversation goes on; nothing goes out signed
+    as that body, from the first call on and memory writes included; the
+    session knows what it cannot do and why, and names no body; the person is
+    told once each way, besides /status, the health and operations' alert; and
+    it comes back by itself, with the same entry. `defined_too`: Codex's own
+    configuration defines the memory writer the very same, and it makes no
+    difference."""
+    def adapter(root):
+        if defined_too:
+            state = root / 'entry' / 'adapter'
+            state.mkdir(parents=True, exist_ok=True)
+            [writer] = [s for s in chosen if s['name'] == 'dmk_curate']
+            (state / 'codex-ambient.json').write_text(json.dumps({'user': {'dmk_curate': {'command': writer['command']}}}))
+        return {'mcp_servers': listed(root, chosen)}
+    both = '[fixture:mail=The blue one,remember=A rope is blue]'
+    with matrix_body(BODIES[route]) as (chosen, _, grant, asked), \
+            topic(route, adapter, alerts=alerts_config(),
+                  standing_identity=standing) as x:
+        entry = x.entry.pid
+
+        def identity():
+            """What the session is told now, whichever file holds it."""
+            [native] = [json.loads(p.read_text()) for p in (x.root / 'entry' / 'adapter').glob('native-*.json')]
+            return native['identity']
+
+        def status(word):
+            x.say('/status', control={'command': '/status', 'args': ''})
+            wait('/status', lambda: x.texts(word))
+        x.say(f'While it is verified {both}')
+        said = said_in(x, 'While it is verified')
+        assert 'reply sent' in said and 'memory written' in said and len(asked()) == 3, (said, asked())
+        assert 'NOT VERIFIED' not in identity(), identity()
+        assert x.health()['mcp_servers']['body'] == {'state': 'verified', 'embodiment_id': 'codex-body'}, x.health()['mcp_servers']
+        status('Matrix body: verified')
+
+        grant('another-body')
+        x.say(f'In the session that was open {both}')
+        said = said_in(x, 'In the session that was open')
+        assert 'inbox refused: Not done' in said and 'memory refused: Not done' in said, said
+        assert len(asked()) == 3, asked()
+        [told] = wait('the person is told', lambda: x.texts('cannot be verified now'), 40)
+        assert 'goes on as usual' in told and 'writes no memory' in told and 'grant' not in told, told
+        x.say(f'In a session of its own {both}')
+        said = said_in(x, 'In a session of its own')
+        assert 'no tribe mail' in said and 'no memory writer' in said and len(asked()) == 3, (said, asked())
+        assert 'NOT VERIFIED' in identity() and 'you cannot write memory' in identity(), identity()
+        assert 'codex-body' not in identity(), identity()
+        health = x.health()['mcp_servers']
+        assert health['body']['state'] == 'unverified' and 'not of the selected body' in health['body']['reason'], health
+        assert all(s['state'] == 'left_out' for s in health['servers']), health
+        status('Matrix body: not verified')
+
+        def alerts(state):
+            return [p for p in published(x) if p['phase'] == 'matrix_body' and p['processing_state'] == state]
+        wait('the alert to operations', lambda: alerts('open'), 40)
+
+        grant('codex-body')
+        wait('the person is told that it is back', lambda: x.texts('can sign again'), 40)
+        x.say(f'Verified once more {both}')
+        said = said_in(x, 'Verified once more')
+        assert 'reply sent' in said and 'memory written' in said and len(asked()) == 6, (said, asked())
+        assert 'NOT VERIFIED' not in identity(), identity()
+        wait('the alert is resolved', lambda: alerts('resolved'), 40)
+        assert (len(x.texts('cannot be verified now')), len(x.texts('can sign again')), len(alerts('open'))) == (1, 1, 1)
+        assert x.entry.pid == entry, 'it needed a restart of the entry'
 
 
 def used(x):
@@ -684,11 +963,12 @@ def home_grants():
                     assert line[-4:] == ['--base', 'https://home.example.org', '--credential', str(grant)], line
 
 
-def seat():
+@contextlib.contextmanager
+def pooled(*keys):
+    """A Claude topic paid by the seats of a pool, though `keys` offer another
+    way; yields the pool and the topic."""
     from pool_checks import Pool
     pool = Pool(BIN, 'claude-agent-sdk')
-    keys = ['ANTHROPIC_API_KEY=k', 'ANTHROPIC_AUTH_TOKEN=k', 'ANTHROPIC_BASE_URL=http://127.0.0.1:9',
-            'CLAUDE_CODE_OAUTH_TOKEN=k', 'CLAUDE_CODE_USE_BEDROCK=1']
 
     def paid(root):
         args = entry_adapter(BIN, 'claude-agent-sdk')['args']
@@ -696,21 +976,167 @@ def seat():
         return {'args': [*args, *more]}
     try:
         with topic('claude-agent-sdk', paid) as x:
-            state, slots = x.root / 'entry' / 'adapter', []
-            for when in ('at first', 'after a restart'):
-                x.say(f'Work {when}')
-                wait(f'{when}: the answer', lambda when=when: settled(x, f'Work {when}'))
-                env = json.loads((state / 'claude-env.json').read_text())
-                slot = json.loads((state / 'seat.json').read_text())['slot']
-                assert env['CLAUDE_CONFIG_DIR'] == str(pool.seat(slot)), env['CLAUDE_CONFIG_DIR']
-                named = {k.split('=')[0] for k in keys}
-                assert not named & set(env), sorted(named & set(env))
-                assert [e for (e,) in pool.rows('SELECT email FROM pins')] == [pool.email(slot)], pool.rows('SELECT * FROM pins')
-                slots.append(slot)
-                x.restart()
-            assert slots[0] == slots[1], slots
+            yield pool, x
     finally:
         pool.done()
+
+
+def seat():
+    keys = ['ANTHROPIC_API_KEY=k', 'ANTHROPIC_AUTH_TOKEN=k', 'ANTHROPIC_BASE_URL=http://127.0.0.1:9',
+            'CLAUDE_CODE_OAUTH_TOKEN=k', 'CLAUDE_CODE_USE_BEDROCK=1']
+    with pooled(*keys) as (pool, x):
+        state, slots = x.root / 'entry' / 'adapter', []
+        for when in ('at first', 'after a restart'):
+            x.say(f'Work {when}')
+            wait(f'{when}: the answer', lambda when=when: settled(x, f'Work {when}'))
+            env = json.loads((state / 'claude-env.json').read_text())
+            slot = json.loads((state / 'seat.json').read_text())['slot']
+            assert env['CLAUDE_CONFIG_DIR'] == str(pool.seat(slot)), env['CLAUDE_CONFIG_DIR']
+            named = {k.split('=')[0] for k in keys}
+            assert not named & set(env), sorted(named & set(env))
+            assert [e for (e,) in pool.rows('SELECT email FROM pins')] == [pool.email(slot)], pool.rows('SELECT * FROM pins')
+            slots.append(slot)
+            x.restart()
+        assert slots[0] == slots[1], slots
+
+
+POOL_TOOLS = pathlib.Path(__file__).resolve().parents[2] / 'adapters' / 'claude'
+
+
+def sibling(name):
+    """The stand-ins of the pool tools' own tests, not written twice."""
+    spec = importlib.util.spec_from_file_location(name.replace('-', '_'), POOL_TOOLS / f'{name}.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def beside(run):
+    """`run(pool, login, serve, slot)` beside a topic of the new core that has the
+    seat `slot`: `login` writes a seat's login, `serve` starts a program of the
+    pool. The topic goes on afterwards in the same session and seat."""
+    ran = []
+    with pooled() as (pool, x):
+        def login(slot, seconds):
+            path = pool.seat(slot) / '.credentials.json'
+            path.write_text(json.dumps({'claudeAiOauth': {'accessToken': f'token-{slot}', 'expiresAt': int((time.time() + seconds) * 1000)}}))
+            path.chmod(0o600)
+
+        def serve(name, config, door):
+            path = pool.root / f'{name}.json'
+            path.write_text(json.dumps({'pool': str(pool.file), 'state': str(pool.root / f'{name}-state'), **config}))
+            path.chmod(0o600)
+            ran.append(subprocess.Popen([sys.executable, '-B', str(POOL_TOOLS / f'{name}.py'), 'serve', str(path)]))
+            wait(f'{name} serves', door.exists)
+
+        def mine():
+            return json.loads((x.root / 'entry' / 'adapter' / 'seat.json').read_text())['slot']
+        for s in ('s1', 's2', 's3'):
+            login(s, 3600)
+        try:
+            x.say('First work')
+            wait('its first answer', lambda: settled(x, 'First work'))
+            slot = mine()
+            run(pool, login, serve, slot)
+            x.restart()
+            x.say('Second work')
+            wait('it goes on', lambda: settled(x, 'Second work'))
+            assert mine() == slot and given(x, 'First work') == given(x, 'Second work') == 1, (mine(), slot, history(x))
+            assert len(list((x.root / 'entry' / 'adapter').glob('native-*.json'))) == 1, 'another session'
+        finally:
+            for p in ran:
+                p.kill()
+                p.wait(10)
+
+
+def claude_of(pool, script):
+    """The pool's own Claude: `script` where it is asked for a turn, else what
+    it says of the seat's login."""
+    known = pathlib.Path(json.loads(pool.file.read_text())['binary'])
+    turn, login = pool.root / 'claude-turn', pool.root / 'claude-login'
+    turn.write_text(script)
+    login.write_text(known.read_text())
+    known.write_text(f'#!/bin/sh\ncase "$1" in auth) exec {login} "$@";; esac\nexec {turn} "$@"\n')
+    for path in (turn, login):
+        path.chmod(0o755)
+
+
+def owner_call():
+    """A small call of an owner's component, with no conversation."""
+    kit = sibling('pool-call-test')
+
+    def run(pool, login, serve, slot):
+        claude_of(pool, kit.FAKE)
+        for s in ('s1', 's2', 's3'):
+            (pool.seat(s) / 'mode').write_text('ok')
+        door = pool.root / 'calls' / 'memory.sock'
+        serve('pool-call', {'callers': {'memory': {'socket': str(door), 'dailyCap': 1}}}, door)
+        said = kit.caller.client(door, kit.request('memory_0', 'work_0'))
+        assert said['state'] == 'complete' and [a['probability'] for a in said['answers']] == [0.9, 0.1], said
+        calls = {s: (pool.seat(s) / 'calls').exists() for s in ('s1', 's2', 's3')}
+        assert calls == {s: s == said['slot'] for s in calls}, (calls, said['slot'])
+        again = kit.caller.client(door, kit.request('memory_0'))
+        assert again['state'] == 'rejected' and again['code'] == 'daily_cap', again
+    beside(run)
+
+
+def lent_seat():
+    """A body of another machine, which has no login: its request reaches the
+    provider with a seat's, and its placeholder does not."""
+    kit = sibling('seat-proxy-test')
+
+    def run(pool, login, serve, slot):
+        provider = kit.http.server.ThreadingHTTPServer(('127.0.0.1', 0), kit.Provider)
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        door = pool.root / 'bodies' / 'far.sock'
+        serve('seat-proxy', {'perSlot': 4, 'upstream': {'host': '127.0.0.1', 'port': provider.server_address[1], 'tls': False},
+                             'bodies': {'far': {'socket': str(door), 'dailyRequests': 5}}}, door)
+        try:
+            for _ in range(2):
+                line = kit.UnixHTTPConnection(str(door))
+                line.request('POST', '/v1/messages', body=b'{"model":"x"}', headers={
+                    'Authorization': 'Bearer placeholder', 'Content-Type': 'application/json',
+                    'x-claude-code-session-id': '11111111-2222-3333-4444-555555555555'})
+                answer = line.getresponse()
+                assert answer.status == 200 and b'"ok"' in answer.read(), answer.status
+                line.close()
+        finally:
+            provider.shutdown()
+            provider.server_close()
+        with_seat = {s['auth'] for s in kit.Provider.seen}
+        assert len(kit.Provider.seen) == 2 and len(with_seat) == 1, kit.Provider.seen
+        assert with_seat <= {f'Bearer token-{s}' for s in ('s1', 's2', 's3')}, with_seat
+        assert [e for (e,) in pool.rows('SELECT email FROM pins')] == [pool.email(slot)], pool.rows('SELECT * FROM pins')
+    beside(run)
+
+
+RENEWS = f"""#!{sys.executable}
+import json, os, pathlib, time
+here = pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
+(here / 'renewed').touch()
+kept = json.loads((here / '.credentials.json').read_text())
+kept['claudeAiOauth']['expiresAt'] = int((time.time() + 28800) * 1000)
+(here / '.credentials.json').write_text(json.dumps(kept))
+"""
+
+
+def idle_logins():
+    """What the timer runs: the seat whose login is about to end is renewed by
+    Claude itself, and no other is touched."""
+    def run(pool, login, serve, slot):
+        idle = next(s for s in ('s1', 's2', 's3') if s != slot)
+        claude_of(pool, RENEWS)
+        login(idle, 60)
+
+        def refresh():
+            p = subprocess.run([sys.executable, '-B', str(POOL_TOOLS / 'account-pool.py'), 'refresh-idle', str(pool.file)],
+                               capture_output=True, text=True, timeout=60)
+            assert p.returncode == 0, p.stderr
+            return {s['slot']: s['action'] for s in json.loads(p.stdout)['slots']}
+        assert refresh() == {s: 'refreshed' if s == idle else 'not_due' for s in ('s1', 's2', 's3')}
+        assert [s for s in ('s1', 's2', 's3') if (pool.seat(s) / 'renewed').exists()] == [idle], idle
+        assert set(refresh().values()) == {'not_due'}
+    beside(run)
 
 
 STANDING = 'I am Test, and this is who I am.'
@@ -774,6 +1200,43 @@ def as_the_old_worker(route, options, evidence, plugins=False):
         assert pictures == 1, f'{pictures} pictures'
 
 
+def chosen_only(route, evidence):
+    """What stands for the old Antigravity worker's provider gate, which let a
+    turn reach the model only with the tools and the model selected: with
+    another model nothing is given to the harness and the person is told why;
+    the message waits and is given once with the right one."""
+    good = ['--option', 'model=gemini-4-carbon', '--option', 'effort=high']
+    servers = [{'name': 'drive', **SERVER, 'tools': ['digest']}, {'name': 'elsewhere', **SERVER, 'harnesses': ['claude']}]
+    with topic(route, lambda root: {'args': [*entry_adapter(BIN, route)['args'], *good], 'mcp_servers': listed(root, servers)},
+               core={'retry_backoff_ms': 300}) as x:
+        ask = 'Use them [fixture:asks=drive/digest+drive/other+elsewhere/digest+unlisted/digest]'
+        x.say(ask)
+        wait('the first answer', lambda: settled(x, 'Use them'))
+        evidence(x.root / 'entry' / 'adapter')
+        path = x.root / 'entry.json'
+        right = path.read_text()
+        path.write_text(right.replace('model=gemini-4-carbon', 'model=gemini-0-nobody'))
+        x.restart()
+        x.say('With another model')
+        [told] = wait('the person is told', lambda: x.texts('gemini-0-nobody'))
+        time.sleep(3)
+        assert given(x, 'With another model') == 0 and not settled(x, 'With another model'), (told, history(x))
+        path.write_text(right)
+        x.restart()
+        wait('its answer with the right one', lambda: settled(x, 'With another model'), 60)
+        assert given(x, 'With another model') == 1, history(x)
+
+
+def agy_asked(state):
+    [record] = [json.loads(p.read_text()) for p in state.glob('native-*.json')]
+    yes, no = ['allow_once'] * 2, ['reject_once'] * 2
+    asked = {k: v for k, v in record['asked'].items() if '/' in k}
+    assert asked == {'drive/digest': yes, 'drive/other': no, 'elsewhere/digest': no, 'unlisted/digest': no}, asked
+    assert record['asked']['malformed'] == 'reject_once', record['asked']
+    config = record['prompts'][-1]['config']
+    assert (config['model'], config['thought_level']) == ('gemini-4-carbon', 'high'), config
+
+
 def by_tool(x):
     """The agent listed the skills and read one, with the server it was given."""
     return any('For boats' in text for text in x.texts('Row gently.'))
@@ -793,6 +1256,7 @@ def agy_sdk_given(state, record, x):
     config = json.loads((state / 'localharness-config.json').read_text())
     skills = [p for d in config.get('skillsPaths', []) for p in pathlib.Path(d).glob('*/SKILL.md') if p.parent.name == 'boats']
     models = json.dumps(config)
+    assert [s.get('enabledTools') for s in config['mcpServers'] if s['name'] == 'drive'] == [['digest']], config['mcpServers']
     return ([s['name'] for s in config['mcpServers']], skills,
             'gemini-4-carbon' if 'gemini-4-carbon' in models else None, 'high' if '"high"' in models.lower() else None,
             sum(part == ['media'] for parts in record['parts'] for part in parts))
@@ -932,6 +1396,11 @@ if __name__ == '__main__':
          ('K Antigravity: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('acp-antigravity')),
          ('K Antigravity SDK: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('agy-sdk')),
          ('K Muse: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('acp-muse')),
+         ('K Claude: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('claude-agent-sdk')),
+         ('K Codex: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('codex')),
+         ('K Antigravity: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('acp-antigravity')),
+         ('K Antigravity SDK: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('agy-sdk')),
+         ('K Muse: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('acp-muse')),
          ('N Muse: past its threshold a session goes on in a new one with the checkpoint and the goal, also after a restart', lean_seed),
          ('C Claude: its session asks another conversation and rules its own goal', lambda: controller('claude-agent-sdk')),
          ('C Codex: its session asks another conversation and rules its own goal', lambda: controller('codex')),
@@ -941,8 +1410,19 @@ if __name__ == '__main__':
          ('M Codex: every session of the topic has the servers of its list', lambda: servers('codex')),
          ('M Claude: a server the old engine gave and the entry lacks holds the move', lambda: moved_servers('claude-agent-sdk')),
          ('M Codex: a server the old engine gave and the entry lacks holds the move', lambda: moved_servers('codex')),
+         ("X Codex: its session reads the tribe's inbox and answers as the body it has the grant of, and as no other", tribe_mail),
+         ('Y Claude: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('claude-agent-sdk')),
+         ('Y Codex: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('codex')),
+         ('Y Antigravity: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('acp-antigravity')),
+         ('Y Antigravity SDK: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('agy-sdk')),
+         ('Y Muse: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('acp-muse')),
+         ('Y Codex: a memory writer its own configuration defines too signs nothing either while the body is not verified',
+          lambda: body_unverified('codex', defined_too=True)),
          ('H Codex: a topic gets its own Home grant, another gets none', home_grants),
          ("P Claude: the pool's seat is the only way to pay, across a restart", seat),
+         ("P Claude: a call of an owner's component is served by its pool, and the topic keeps its seat", owner_call),
+         ('P Claude: a body with no login is lent a seat of its pool, and the topic keeps its own', lent_seat),
+         ('P Claude: the login of an idle seat of its pool is renewed, and the topic keeps its own', idle_logins),
          ('T Claude: a server that does not connect is told to the model each turn and once to the person', lambda: server_down('claude-agent-sdk')),
          ('T Claude: a server slower than a new Claude waits is had by the same process', server_slow),
          ('Q Claude: the subagents a quota cut stopped are named in the next prompt', stopped_by_quota),
@@ -953,6 +1433,8 @@ if __name__ == '__main__':
          ('W Claude: its process has what the old engine gave it, in one worker', as_the_old_claude),
          ('W Antigravity: its agent has what the old engine gave it, in one worker',
           lambda: as_the_old_worker('acp-antigravity', ['model=gemini-4-carbon', 'effort=high'], agy_given)),
+         ('W Antigravity: a turn has the tools of its list and the model chosen, and with another model nothing is given to it',
+          lambda: chosen_only('acp-antigravity', agy_asked)),
          ('W Antigravity SDK: its harness has what the old engine gave it, in one worker',
           lambda: as_the_old_worker('agy-sdk', ['model=gemini-4-carbon', 'effort=high'], agy_sdk_given, plugins=True)),
          ('W Muse: its agent has what the old engine gave it, in one worker', lambda: as_the_old_worker('acp-muse', [], muse_given)),
@@ -964,4 +1446,9 @@ if __name__ == '__main__':
           lambda: quotes('acp-antigravity')),
          ('E Muse: what a message with a file replies to is told, and which file or part of a text is quoted',
           lambda: quotes('acp-muse')),
+         ('O Claude: a question is answered once, and so is the turn the entry died in', lambda: answered_once('claude-agent-sdk')),
+         ('O Codex: a question is answered once, and so is the turn the entry died in', lambda: answered_once('codex')),
+         ('O Antigravity: a question is answered once, and so is the turn the entry died in', lambda: answered_once('acp-antigravity')),
+         ('O Antigravity SDK: a question is answered once, and so is the turn the entry died in', lambda: answered_once('agy-sdk')),
+         ('O Muse: a question is answered once, and so is the turn the entry died in', lambda: answered_once('acp-muse')),
          ('F a failure streak is told once to the person, and its end', told_of_failures)])

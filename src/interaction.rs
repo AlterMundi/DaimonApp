@@ -339,6 +339,9 @@ pub struct InteractionConfig {
     pub antigravity_matrix_foreground: Option<ForegroundConfig>,
     /// Owner-only durable visibility publication; never a model signing API.
     pub matrix_publication: Option<crate::store::PublicationConfig>,
+    /// The `publication_socket` of the entry of the new core that serves the
+    /// integrating entry: while the new core owns it, that entry publishes.
+    pub matrix_publication_socket: Option<std::path::PathBuf>,
     /// One owner-selected incoming channel; no automatic reader is enabled.
     pub matrix_inbox_channel: Option<String>,
     /// Model-free mailbox reading and distribution, at most once per minute.
@@ -549,9 +552,23 @@ pub struct ForegroundConfig {
     /// native session seeded with the topic checkpoint instead of resending
     /// the whole history. The previous session is kept as history.
     pub lean_resume_tokens: Option<u64>,
+    /// `/we` (Claude, Goose, Antigravity): the conversation of the new core
+    /// that is this body, as `CHAT:THREAD`. A signed request to the body is
+    /// run by it as a commission of the sender, and its answer goes back
+    /// signed. None: the old engine's worker runs it, while that engine is on.
+    pub new_core_conversation: Option<String>,
 }
 
 impl ForegroundConfig {
+    /// The conversation of the new core that is this body.
+    pub(crate) fn new_core_key(&self) -> Option<SessionKey> {
+        let (chat, thread) = self.new_core_conversation.as_deref()?.split_once(':')?;
+        Some(SessionKey::new(
+            chat.parse().ok()?,
+            Some(thread.parse().ok()?),
+        ))
+    }
+
     pub(crate) fn supports_attributed_handoffs(&self, engine: ForegroundEngine) -> bool {
         engine.attributed_handoff_text_limit(self.agy_cli).is_some()
             && (engine != ForegroundEngine::Goose
@@ -958,6 +975,17 @@ impl InteractionConfig {
                 "Arbiter topics must be distinct work topics, never the integrating entry"
             );
         }
+        anyhow::ensure!(
+            [
+                &self.muse_foreground,
+                &self.qwen_foreground,
+                &self.minimax_foreground,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|worker| worker.new_core_conversation.is_none()),
+            "new_core_conversation is for the bodies `/we` can ask: Claude, Goose and Antigravity"
+        );
         if self.observer_model.as_ref().is_some_and(|v| {
             v.is_empty() || v.len() > 128 || v.chars().any(|c| c.is_control() || c.is_whitespace())
         }) || self.observer_reasoning_effort.as_deref().is_some_and(|v| {
@@ -994,6 +1022,11 @@ impl InteractionConfig {
         if let Some(publication) = &self.matrix_publication {
             publication.validate()?;
         }
+        if let Some(socket) = &self.matrix_publication_socket
+            && (self.matrix_publication.is_none() || !socket.is_absolute())
+        {
+            bail!("matrix_publication_socket is an absolute path, beside matrix_publication");
+        }
         for foreground in [
             &self.claude_foreground,
             &self.goose_foreground,
@@ -1021,6 +1054,15 @@ impl InteractionConfig {
                 || !cfg!(unix)
             {
                 bail!("Invalid explicit native foreground configuration");
+            }
+            if let Some(named) = &foreground.new_core_conversation {
+                anyhow::ensure!(
+                    foreground
+                        .new_core_key()
+                        .is_some_and(|k| k != self.entry()
+                            && format!("{}:{}", k.chat_id, k.thread_id) == *named),
+                    "new_core_conversation is another conversation than the integrating one, as CHAT:THREAD"
+                );
             }
         }
         if [
@@ -2076,6 +2118,7 @@ mod tests {
             matrix_inbox_channel: None,
             matrix_mailbox_observation: None,
             matrix_publication: None,
+            matrix_publication_socket: None,
             targets: vec![
                 Target {
                     name: "Nexus".into(),

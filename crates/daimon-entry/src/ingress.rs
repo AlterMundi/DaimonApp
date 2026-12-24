@@ -17,7 +17,8 @@ use daimon_core::engine::{GoalChange, GoalReport, HumanGoal, Incoming};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConversationId, HumanId};
 use daimon_core::model::{
-    Audience, Author, AuthorEvidence, InputKind, ReturnAddress, Surface, WakeClass,
+    Audience, Author, AuthorEvidence, InputKind, ON_ANOTHERS_WORDS, PEER_MESSAGES, ReturnAddress,
+    Surface, WakeClass,
 };
 use daimon_engine_flag::{
     ConversationKey, Engine, EntryPoint, FlagError, FlagStore, IngressKind, JournalEntry,
@@ -27,6 +28,7 @@ use serde_json::Value;
 use crate::commands::{self, Choose};
 use crate::door::SessionRequest;
 use crate::media::{self, Brought, Media};
+use crate::pending::Ask;
 use crate::settings::Settings;
 use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, pending, status};
 
@@ -90,14 +92,16 @@ pub(crate) enum Item {
         icon: Option<String>,
     },
     /// `/status`: the conversation's state, answered once at `reply`, where it
-    /// was asked. It changes nothing, so it needs no sender.
-    Status { reply: ReturnAddress },
-    /// The paired human's `/pending`: what waits for them here (pending.rs),
-    /// answered once at `reply`. It changes nothing.
-    Pending { reply: ReturnAddress },
-    /// The paired human's `/pending done N`: that one is taken off their list,
-    /// with no turn of the model, and the answer goes to `reply`.
-    PendingDone { item: String, reply: ReturnAddress },
+    /// was asked. It changes nothing, so it needs no sender; what waits for
+    /// the paired human is told to them alone (`own`).
+    Status { own: bool, reply: ReturnAddress },
+    /// The paired human's `/pending`, typed or by its buttons (pending.rs),
+    /// answered once at `reply`.
+    Pending { ask: Ask, reply: ReturnAddress },
+    /// The paired human's message that replies to one of a bot that names
+    /// this one: its answer while it waits for them; else an original as any
+    /// other.
+    Reply(Box<Incoming>, String),
     /// A notice to this address, once; nothing else changes.
     Tell(ReturnAddress, String),
     /// The person's interruption of the turn that ran when they asked (at
@@ -280,7 +284,7 @@ pub(crate) fn run(
         if drained && whole {
             accounted(handle, config, flag);
         }
-        ledger::pass(handle, config, flag, &mut read);
+        ledger::pass(handle, config, flag, &known.reports, &mut read);
         restart_for_settings(handle, config, &known.settings);
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -435,9 +439,33 @@ fn apply(
         }
         Item::Media(..) => return false,
         Item::Request(request) => receive_request(handle, config, &request).map(|r| r.map(|_| ())),
-        Item::Original(incoming) => call(handle, move |core, now| {
-            core.receive(now, *incoming).map(|_| ())
-        }),
+        Item::Original(incoming) => {
+            // A plain text of the person in the Topic may be the answer they
+            // were asked for with a button of `/pending`.
+            let quotes = |i: &Incoming| {
+                (i.envelope.as_ref()).is_some_and(|e| e.quoted.is_some() || e.forwarded.is_some())
+            };
+            let person = human(config);
+            let plain = e.entry == EntryPoint::Telegram
+                && incoming.author == person
+                && incoming.kind == InputKind::Text
+                && !quotes(&incoming);
+            call(handle, move |core, now| {
+                let asked = if plain {
+                    pending::asked_for(core, now, &conv, &incoming)?
+                } else {
+                    None
+                };
+                match asked {
+                    Some(item) => core
+                        .apply_once(now, &key, |core, now| {
+                            pending::reply(core, now, &conv, &item, *incoming)
+                        })
+                        .map(|_| ()),
+                    None => core.receive(now, *incoming).map(|_| ()),
+                }
+            })
+        }
         Item::Tell(address, text) => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| core.notify(now, address, text))
                 .map(|_| ())
@@ -528,31 +556,57 @@ fn apply(
                     .map(|_| ())
             })
         }
-        Item::Status { reply } => {
+        Item::Status { own, reply } => {
             let (config, known) = (config.clone(), known.clone());
             call(handle, move |core, now| {
                 core.apply_once(now, &key, |core, now| {
-                    let text =
+                    let mut text =
                         status::text(core, now, &config, &known.reports, &known.settings.get());
+                    if let Some(waits) = own.then(|| pending::count(core, &conv)).flatten() {
+                        // Under its title: the app shows how a long one begins.
+                        text = text.replacen("\n\n", &format!("\n\n{waits}\n"), 1);
+                    }
                     core.notify(now, reply, text)
                 })
                 .map(|_| ())
             })
         }
-        Item::Pending { reply } => {
+        Item::Pending { ask, reply } => {
             let (config, known) = (config.clone(), known.clone());
+            let incoming = |text: &str| {
+                let (by, at) = (human(&config), reply.surface);
+                let mut incoming = incoming(&config, by, at, text, reply.clone(), key.clone());
+                incoming.envelope = Some(daimon_core::model::SurfaceEnvelope::author(
+                    AuthorEvidence::Carried,
+                ));
+                incoming
+            };
+            let answer = match &ask {
+                Ask::Answer(_, text) => Some(incoming(text)),
+                _ => None,
+            };
             call(handle, move |core, now| {
                 core.apply_once(now, &key, |core, now| {
-                    let text = pending::text(core, &config, &known.settings.get(), &reply);
-                    core.notify(now, reply, text)
+                    if let (Ask::Answer(item, _), Some(answer)) = (&ask, answer)
+                        && let Some(told) = pending::answer(core, now, &conv, item, answer)?
+                    {
+                        // In the app what the daimon says to it is its answer.
+                        return if reply.surface == Surface::Telegram {
+                            core.notify(now, reply, told)
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    let chosen = known.settings.get();
+                    let told = pending::told(core, now, &config, &chosen, &ask, &reply)?;
+                    core.notify(now, reply, told)
                 })
                 .map(|_| ())
             })
         }
-        Item::PendingDone { item, reply } => call(handle, move |core, now| {
+        Item::Reply(incoming, item) => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| {
-                let text = pending::done(core, now, &conv, &item)?;
-                core.notify(now, reply, text)
+                pending::reply(core, now, &conv, &item, *incoming)
             })
             .map(|_| ())
         }),
@@ -663,6 +717,9 @@ pub(crate) fn apply_control(
     core.apply_once(now, key, |core, now| {
         let already = op == "stop" && core.stop_confirmed(conv);
         control(core, now, conv, op, author, evidence)?;
+        if op == "stop" {
+            pending::stopped(core, now)?;
+        }
         if let Some(reply) = asked.filter(|_| already) {
             core.apply_once(now, &told_key(key), |core, now| {
                 // "Stopped. …" as "Already stopped. …".
@@ -786,8 +843,10 @@ pub(crate) fn receive_request(
     );
     // Its core changes the goal and shows it; the harness is asked nothing.
     if let Some(change) = request.goal.clone() {
+        let person = request.person_asked.clone();
         return call(handle, move |core, now| {
-            core.take_topic_goal(now, incoming, &change).map(|o| o.0)
+            core.take_topic_goal(now, incoming, &change, person.as_ref())
+                .map(|o| o.0)
         });
     }
     let home = home(config, None);
@@ -836,6 +895,15 @@ pub(crate) fn home(config: &Config, message: Option<i64>) -> ReturnAddress {
         surface: Surface::Telegram,
         conversation: config.conversation.id.clone(),
         message: message.map(|m| m.to_string()),
+    }
+}
+
+/// The Telegram home of the served conversation, by its id.
+pub(crate) fn home_of(conv: &ConversationId) -> ReturnAddress {
+    ReturnAddress {
+        surface: Surface::Telegram,
+        conversation: conv.0.clone(),
+        message: None,
     }
 }
 
@@ -973,10 +1041,16 @@ fn command(
         ("/resume", "") => resume_command(config, author, reply),
         ("/renew", args) => renew(config, args, author, reply),
         ("/goal", args) => goal_command(config, args, author, reply),
-        ("/status", "") => Item::Status { reply },
+        ("/status", "") => Item::Status {
+            own: author.is_some_and(|a| a == human(config)),
+            reply,
+        },
         ("/pending", args) => {
             match paired(config, author, &reply, "ask what waits for them here") {
-                Ok(_) => pending_command(args, reply),
+                Ok(_) => match pending::ask(args) {
+                    Ok(ask) => Item::Pending { ask, reply },
+                    Err(how) => Item::Tell(reply, how),
+                },
                 Err(refused) => *refused,
             }
         }
@@ -1023,23 +1097,6 @@ fn paired(
         let text = format!("Only the paired human can {what}. Nothing was changed.");
         Box::new(Item::Tell(reply.clone(), text))
     })
-}
-
-/// `/pending`, or `/pending done N`.
-fn pending_command(args: &str, reply: ReturnAddress) -> Item {
-    let words: Vec<&str> = args.split_whitespace().collect();
-    match words[..] {
-        [] => Item::Pending { reply },
-        [done, item] if done.eq_ignore_ascii_case("done") => Item::PendingDone {
-            item: item.trim_start_matches('#').to_owned(),
-            reply,
-        },
-        _ => Item::Tell(
-            reply,
-            "Nothing was changed. /pending lists what waits for you; /pending done NUMBER takes that one off."
-                .into(),
-        ),
-    }
 }
 
 /// `/model` or `/effort`: without arguments what it is now, for anyone;
@@ -1554,7 +1611,14 @@ fn heartbeat(config: &Config, p: &Value, text: &str) -> Item {
     let mut batch = incoming(
         config,
         Author::Module {
-            name: "heartbeat".into(),
+            // Its messaging lane brings what others wrote (the one point
+            // where the items of a Matrix inbox enter): never anybody's
+            // authority here.
+            name: if p["heartbeat"]["lane"] == "messaging" {
+                PEER_MESSAGES.into()
+            } else {
+                "heartbeat".into()
+            },
         },
         Surface::Internal,
         text,
@@ -1592,10 +1656,15 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
         let module = match (p["module"].as_str(), entry) {
             (Some("alerts"), _) => "alerts",
             (Some(HARVEST), EntryPoint::OwnerSocket) => HARVEST,
-            _ => "return",
+            _ => "",
         };
+        // What no module of ours signs (what was said in a voice dialogue, a
+        // workflow's result, an inbox) may be anybody's words.
         let author = Author::Module {
-            name: module.into(),
+            name: match module {
+                "" => format!("return{ON_ANOTHERS_WORDS}"),
+                known => known.into(),
+            },
         };
         // A journaled alert, mailbox or heartbeat return is routine
         // attention (#1823, design §9.3): it runs as its own turn, and never
@@ -1674,8 +1743,49 @@ fn album(u: &Value) -> bool {
     m["media_group_id"].is_string() && m["from"]["is_bot"] != true && media::brought(m).is_some()
 }
 
+/// A button pressed in this conversation's own topic. Those of `/pending`
+/// carry the command they stand for, from whoever pressed them; of the old
+/// engine's, the ones of its list open the one there is now.
+fn pressed(config: &Config, q: &Value) -> Item {
+    let m = &q["message"];
+    let at = (m["chat"]["id"].as_i64(), m["message_thread_id"].as_i64());
+    let home = config.conversation.telegram();
+    // Without a Topic, it is the one whose journal it is in: the Gateway read
+    // it from the button.
+    if home.is_none_or(|(c, t)| (at.0, at.1.unwrap_or(t)) != (Some(c), t)) {
+        return Item::Refused("a button of another chat or thread".into());
+    }
+    let by = q["from"]["id"].as_i64().map(|id| Author::Human {
+        id: HumanId::new(id.to_string()),
+    });
+    let reply = self::home(config, m["message_id"].as_i64());
+    let data = q["data"].as_str().unwrap_or_default();
+    let carried = pending::pressed(data);
+    // The Topic the button itself says, whatever the press or its journal do.
+    if let Some((_, Some(topic))) = carried
+        && home.is_none_or(|(_, t)| topic != t.to_string())
+    {
+        return Item::Refused("a button of another chat or thread".into());
+    }
+    let args = match (carried, data.split(':').next()) {
+        (Some((args, _)), _) => args,
+        (None, Some("qpending" | "qpage")) => "",
+        (None, Some("qhistory")) => "history",
+        (None, Some("hp" | "q" | "qopen")) => {
+            let text = "That button is of the old list. Nothing was changed; /pending shows what waits for you now.\nEse botón es de la lista vieja. No se cambió nada; /pending muestra lo que te espera ahora.";
+            return Item::Tell(reply, text.into());
+        }
+        _ => return Item::Tell(reply, unavailable_text("This button")),
+    };
+    command(config, pending::COMMAND, args, by, reply)
+        .unwrap_or_else(|| Item::Refused("a button with no command".into()))
+}
+
 /// A Telegram update journaled by the old engine for this conversation.
 fn telegram(config: &Config, u: &Value, control: bool) -> Item {
+    if u["callback_query"].is_object() {
+        return pressed(config, &u["callback_query"]);
+    }
     let m = message_of(u);
     let home = config.conversation.telegram();
     let at = (m["chat"]["id"].as_i64(), m["message_thread_id"].as_i64());
@@ -1732,6 +1842,7 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     if brought.is_none() && text.trim().is_empty() {
         return Item::Refused("a Telegram update with no content".into());
     }
+    let paired = author == human(config);
     let mut quoted = quoted(u);
     let kind = match quoted.take_if(|_| brought.is_none()) {
         Some(quoted) => InputKind::QuotedReply { quoted },
@@ -1759,8 +1870,21 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         // What anyone sends in this conversation's own chat and thread is
         // read (Nicolás, 2026-12-19); the old engine read only its human's.
         Some(brought) => Item::Media(Box::new(incoming), brought),
-        None => Item::Original(Box::new(incoming)),
+        None => match answers(m).filter(|_| paired && !forwarded) {
+            Some(item) => Item::Reply(Box::new(incoming), item),
+            None => Item::Original(Box::new(incoming)),
+        },
     }
+}
+
+/// The one that waits, or waited, for the person which the message of a bot
+/// that this one replies to names.
+fn answers(m: &Value) -> Option<String> {
+    let to = &m["reply_to_message"];
+    let text = to["text"]
+        .as_str()
+        .filter(|_| to["from"]["is_bot"] == true)?;
+    pending::view(text)?.item()
 }
 
 /// What the message replies to: as the Gateway kept it where its own fields do

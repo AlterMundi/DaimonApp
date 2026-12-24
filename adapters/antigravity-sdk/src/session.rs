@@ -270,7 +270,7 @@ impl Session {
             }
         };
         let (controller, conversation) = self.mcp.clone().ok_or("the session is not open")?;
-        let offer = kit.mcp_servers("antigravity", &controller, &conversation);
+        let offer = kit.mcp_servers(&controller, &conversation);
         let plugins = kit.plugins(&self.native);
         let skills = Self::skills(kit, &plugins.directories);
         self.model = Self::option(kit, "model")

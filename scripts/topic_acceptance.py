@@ -99,7 +99,8 @@ MEASURES = {
     'requests': 'SELECT (SELECT count(*) FROM interaction_session_requests WHERE caller_chat = :chat AND caller_topic = :topic)'
                 ' + (SELECT count(*) FROM interaction_session_requests r JOIN interaction_instructions i'
                 f' ON i.id = r.target_instruction WHERE i.session_id IN {S})',
-    'arbiter': 'SELECT count(*) FROM arbiter_consultations WHERE caller_chat = :chat AND caller_topic = :topic',
+    'arbiter': 'SELECT count(*) FROM arbiter_consultations WHERE (caller_chat = :chat AND caller_topic = :topic)'
+               ' OR (arbiter_chat = :chat AND arbiter_topic = :topic)',
     'creation': 'SELECT count(*) FROM interaction_creations WHERE entry_chat = :chat AND entry_topic = :topic',
     'workflow': 'SELECT count(*) FROM interaction_workflows WHERE entry_chat = :chat AND entry_topic = :topic',
     'agreements': 'SELECT count(*) FROM team_tasks WHERE chat_id = :chat AND (owner_topic = :topic OR created_by_topic = :topic)',
@@ -433,7 +434,11 @@ def lost(old, new):
     return sorted(n for n in old if (same := RENAMED.get(n, (n,))) and not set(same) & set(new))
 
 
-def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door=None):
+def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door=None, gateway=None):
+    if name.startswith('gateway.'):
+        # Of the Gateway, not of the entry: in its `[interaction]`, or for one of its bodies.
+        config = tomllib.loads(pathlib.Path(gateway).read_text()).get('interaction') or {}
+        return any(t.get(name[8:]) for t in (config, *config.values()) if isinstance(t, dict))
     if name == 'mcp_servers':
         return bool(listed(entry)) and not missing
     if name == 'mcp:home' and publisher == 'never':
@@ -442,6 +447,16 @@ def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door
         return door['on'] or not door['asked']
     if name.startswith('mcp:'):
         return any(name[4:] in n for n in listed(entry))
+    if name == 'arbiter':
+        # Only one that others consulted has to be one: who asks sets nothing.
+        # With no quota it is there and empty.
+        return isinstance(entry.get('arbiter'), dict) or not db.execute(
+            'SELECT count(*) FROM arbiter_consultations WHERE arbiter_chat = ? AND arbiter_topic = ?', (chat, topic)).fetchone()[0]
+    if name == 'role':
+        # Asked of who uses a row of the general's.
+        return (entry.get('role') or {}).get('name') == 'general'
+    if name == 'adapter.work-record':
+        return any(str(a).startswith('work-record=') for a in (entry.get('adapter') or {}).get('args') or [])
     value = entry
     for part in name.split('.'):
         value = value.get(part) if isinstance(value, dict) else None
@@ -677,7 +692,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             'catalogue_sha256': wanted['catalogue_sha256'], 'accepted_commit': record['commit'],
             'made_at': int(time.time() * 1000) if now is None else now,
             'measured': [f'{c}:{t}' for c, t in measured], 'evidence': {t: max(f.get(t, 0) for f in found) for t in sorted(terms)},
-            'settings': {s: is_set(s, entry, db, human, chat, topic, missing, publisher, door)
+            'settings': {s: is_set(s, entry, db, human, chat, topic, missing, publisher, door, gateway)
                          for s in sorted({s for r in wanted['rows'] for s in r['settings']})},
             'own': bool(own or let_go or replaces),
             'words': let_go,

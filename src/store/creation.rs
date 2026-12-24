@@ -2055,6 +2055,7 @@ mod tests {
             matrix_inbox_channel: None,
             matrix_mailbox_observation: None,
             matrix_publication: None,
+            matrix_publication_socket: None,
             targets: vec![Target {
                 name: "Selected".into(),
                 topic_id: 2,
@@ -2163,6 +2164,7 @@ mod tests {
             matrix_inbox_channel: None,
             matrix_mailbox_observation: None,
             matrix_publication: None,
+            matrix_publication_socket: None,
             targets: vec![Target {
                 name: "Explicit".into(),
                 topic_id: 10,
@@ -2833,6 +2835,7 @@ mod tests {
             matrix_inbox_channel: None,
             matrix_mailbox_observation: None,
             matrix_publication: None,
+            matrix_publication_socket: None,
             targets: vec![Target {
                 name: "Alpha".into(),
                 topic_id: 7,

@@ -101,7 +101,7 @@ pub fn mcp_config(
     conversation: &ConversationId,
     native: &str,
 ) -> Result<Offer, String> {
-    let offer = kit.mcp_servers("claude", controller, conversation);
+    let offer = kit.mcp_servers(controller, conversation);
     let servers: serde_json::Map<_, _> = offer
         .servers
         .iter()
@@ -360,6 +360,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_owners_list_can_name_every_profile() {
+        for profile in ["sdk", "agent-sdk"] {
+            let named = Claude::default().listed_as(profile);
+            assert!(daimon_adapter_kit::HARNESSES.contains(&named), "{profile}");
+        }
+    }
 
     /// A person's effort is checked before the entry keeps it (#1846).
     #[test]

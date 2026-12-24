@@ -625,7 +625,13 @@ impl App {
             .with_shared_app_server(config.codex.shared_app_server)
             .with_session_profiles(config.codex.session_profiles.clone())
             .with_home_publisher(config.codex.home_publisher.clone())
-            .with_standing_identity(config.identity_prompt.clone());
+            .with_standing_identity(config.identity_prompt.clone())
+            .with_turns_refused(
+                config
+                    .engine_flag
+                    .as_ref()
+                    .is_some_and(|flag| flag.old_engine_off),
+            );
         for profile in &config.codex.session_profiles {
             let adoption: Result<()> = async {
                 let Some(session) = store.get_session(profile.key())? else {
@@ -2692,12 +2698,13 @@ impl App {
                     });
                 }
                 BridgeCommand::Unsupported { command } => {
-                    self.send_status(
-                        message.chat.id,
-                        message.message_thread_id,
-                        &format!("{command} is not applicable in Telegram."),
-                    )
-                    .await?;
+                    let text = match command.as_str() {
+                        "/resume" => "This topic is still on the former engine, which has no /resume. /stop resume lets retained work go on.".to_owned(),
+                        "/renew" => "This topic is still on the former engine, which has no /renew. /new opens a new session here.".to_owned(),
+                        _ => format!("{command} is not applicable in Telegram."),
+                    };
+                    self.send_status(message.chat.id, message.message_thread_id, &text)
+                        .await?;
                 }
             },
         }
@@ -3706,7 +3713,12 @@ impl App {
         } else {
             stopping::input_epoch(&self.shared, request.session_key)?
         };
-        let handle = self.worker_for(request.session_key).await?;
+        // Attaching to a native turn that already runs starts none.
+        let handle = if goal.as_ref().is_some_and(|g| g.attach_turn.is_some()) {
+            self.worker_for_start(request.session_key, None).await?
+        } else {
+            self.worker_for(request.session_key).await?
+        };
         let queued_media = !request.attachments.is_empty()
             && handle
                 .cancel
@@ -3934,6 +3946,10 @@ impl App {
     }
 
     async fn worker_for(&self, key: SessionKey) -> Result<SessionWorkerHandle> {
+        anyhow::ensure!(
+            !self.shared.engine_flag.old_engine_off(),
+            "The old engine is switched off: this Gateway starts no turn"
+        );
         self.worker_for_start(key, None).await
     }
 
@@ -4023,6 +4039,16 @@ impl App {
                     shared: shared.clone(),
                     workers,
                 };
+                // Switched off: nothing left on a recovered turn's queue starts
+                // another one. Its retained original stays as it is.
+                if shared.engine_flag.old_engine_off()
+                    && turn.goal.as_ref().is_none_or(|g| g.attach_turn.is_none())
+                {
+                    if let Some(id) = turn.interaction.as_deref() {
+                        routing::release_unstarted(&app, key, id, turn.request.from_user_id, &tx);
+                    }
+                    continue;
+                }
                 if let Some(id) = turn.interaction.as_deref()
                     && shared
                         .store

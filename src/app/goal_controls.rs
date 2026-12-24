@@ -334,6 +334,10 @@ pub(super) async fn activate_control(
         .as_str()
         .context("Retained goal attempt unavailable")?
         .to_owned();
+    if app.shared.engine_flag.old_engine_off() {
+        app.shared.store.goal_control_finish(human, entry, id, &attempt, "known_unsent", &json!({"error":"The old engine is switched off; no goal mutation submitted","automatic_retry":false}))?;
+        return app.shared.store.goal_control_read(human, entry, id);
+    }
     let admission_attempt = attempt.clone();
     let shared = app.shared.clone();
     let selected = id.to_owned();

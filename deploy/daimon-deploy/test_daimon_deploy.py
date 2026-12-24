@@ -590,6 +590,11 @@ if args[:2] in (["presentation", "list"], ["presentation", "before"]):
         data["polls"] = data.get("polls", 0) + 1
         if mode != "slow" or data["polls"] > 3:
             items.append({"kind": "worker_result", "preview": "Canary reply " + data["nonce"]})
+    if data.get("nonce") and mode in ("new_core", "new_core_silent"):
+        # The person's own original is an item too: never a reply.
+        items.append({"kind": "conversation", "preview": "#Canary " + data["nonce"]})
+        if mode == "new_core":
+            items.append({"kind": "integrator_answer", "preview": "Canary reply " + data["nonce"]})
     result = {"binding": "b" * 64, "items": items}
 elif args[:2] == ["input", "submit"]:
     body = json.loads(args[2])
@@ -618,7 +623,7 @@ elif args[:2] == ["input", "submit"]:
     routing = None if mode == "unrouted" else {"instruction": "i-1", "label": "Canary", "phase": "queued"}
     result = {"id": body["id"], "phase": "routed" if routing else "retained_unsent", "routing": routing}
 elif args[:2] == ["input", "delivery"]:
-    result = {"incorporation": {"state": "verified"}, "next_action": "publish_pending_reply",
+    result = {"incorporation": {"state": "cancelled" if mode.startswith("new_core") else "verified"}, "next_action": "publish_pending_reply",
               "publication": {"state": "published" if mode == "published" else "pending"}}
 state.write_text(json.dumps(data))
 print(json.dumps({"ok": True, "result": result}))
@@ -655,6 +660,20 @@ class Canary(unittest.TestCase):
             self.assertTrue(result["reply_visible"])
             self.assertEqual((result["incorporation"], result["instruction"]), ("verified", "i-1"))
             self.assertTrue(result["nonce"].startswith("canary-"))
+
+    def test_a_target_of_the_new_core_is_verified_by_its_entrys_answer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, profile = self.fake(tmp, "new_core")
+            clock, sleep = self.clock()
+            result = dd.canary(binary, profile, {"target": "Canary"}, clock=clock, sleep=sleep)
+            self.assertEqual((result["state"], result["served_by"]), ("verified", "new_core"), result)
+        for mode, more in (("new_core_silent", {}), ("new_core", {"require_publication": True})):
+            with tempfile.TemporaryDirectory() as tmp:
+                binary, profile = self.fake(tmp, mode)
+                clock, sleep = self.clock()
+                result = dd.canary(binary, profile, {"target": "Canary", "timeout_seconds": 6, **more},
+                                   clock=clock, sleep=sleep)
+                self.assertEqual(result["state"], "failed", result)
 
     def test_the_original_is_marked_as_the_deploy_canary_and_an_older_release_still_verifies(self):
         with tempfile.TemporaryDirectory() as tmp:

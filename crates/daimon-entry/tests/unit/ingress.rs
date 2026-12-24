@@ -967,7 +967,7 @@ fn a_harvest_question_is_the_harvests_routine_and_internal() {
         assert_eq!(
             o.author,
             Author::Module {
-                name: "return".into()
+                name: "return, on somebody else's words".into()
             },
             "{other:?}"
         );
@@ -987,7 +987,7 @@ fn a_harvest_question_is_the_harvests_routine_and_internal() {
     assert_eq!(
         o.author,
         Author::Module {
-            name: "return".into()
+            name: "return, on somebody else's words".into()
         }
     );
     assert_eq!(o.wake, WakeClass::Evidence);
@@ -1534,7 +1534,7 @@ fn a_command_is_the_same_on_telegram_and_in_the_app() {
         );
         item(&c, &e)
     };
-    let at = |reply| Item::Status { reply };
+    let at = |reply| Item::Status { own: true, reply };
     // As the Gateway journals one typed with this Topic selected.
     let recognized = |name: &str, args: &str| {
         let p = json!({"op": "command", "command": name, "args": args, "author": 100,
@@ -1640,11 +1640,11 @@ fn only_the_paired_human_changes_model_name_or_session() {
         assert!(matches!(is("/pending", ""), Item::Pending { .. }));
         for args in ["done 7", "Done  #7"] {
             assert!(
-                matches!(is("/pending", args), Item::PendingDone { item, .. } if item == "7"),
+                matches!(is("/pending", args), Item::Pending { ask: Ask::Done(item), .. } if item == "7"),
                 "door {n} {args}"
             );
         }
-        for args in ["done", "7", "done 7 8", "cancel 7"] {
+        for args in ["done", "all", "done 7 8", "cancel"] {
             assert!(
                 matches!(is("/pending", args), Item::Tell(_, t) if t.starts_with("Nothing was changed.")),
                 "door {n} {args}"
@@ -1653,6 +1653,7 @@ fn only_the_paired_human_changes_model_name_or_session() {
         for (name, args) in [
             ("/pending", ""),
             ("/pending", "done 7"),
+            ("/pending", "answer 7 yes"),
             ("/model", "m-2"),
             ("/think", "high"),
             ("/rename", "x"),
@@ -1669,6 +1670,101 @@ fn only_the_paired_human_changes_model_name_or_session() {
             door(json!(999), "/model", ""),
             Item::Choose { .. }
         ));
+    }
+}
+
+/// A button is the command it carries, from whoever pressed it, in this
+/// Topic alone; those of the old engine's list open the new one or say so.
+#[test]
+fn a_button_is_its_command_from_whoever_pressed_it() {
+    let c = config();
+    let press = |data: &str, who: i64, thread: i64| {
+        let u = json!({"update_id": 9, "callback_query": {"id": "1", "from": {"id": who}, "data": data,
+            "message": {"message_id": 50, "chat": {"id": 100}, "message_thread_id": thread,
+                        "from": {"id": 7, "is_bot": true}, "text": "x"}}});
+        item(&c, &entry(EntryPoint::Telegram, IngressKind::Control, u))
+    };
+    for (data, asked) in [
+        ("/pending", Ask::List(1)),
+        ("/pending c-e0000000042", Ask::Show("c-e0000000042".into())),
+        (
+            "/pending done c-e0000000042",
+            Ask::Done("c-e0000000042".into()),
+        ),
+        ("qpending", Ask::List(1)),
+        (
+            "/pending done c-e0000000042 @8",
+            Ask::Done("c-e0000000042".into()),
+        ),
+        ("/pending history @8", Ask::History(1)),
+        ("/pending @8", Ask::List(1)),
+        ("qpage:50", Ask::List(1)),
+        ("qhistory:0", Ask::History(1)),
+    ] {
+        let Item::Pending { ask, reply } = press(data, 100, 8) else {
+            panic!("{data}");
+        };
+        assert_eq!(
+            (ask, reply.message.as_deref()),
+            (asked, Some("50")),
+            "{data}"
+        );
+        assert!(
+            matches!(press(data, 999, 8), Item::Tell(_, t) if t.starts_with("Only the paired human can")),
+            "{data}"
+        );
+        assert!(matches!(press(data, 100, 9), Item::Refused(_)), "{data}");
+    }
+    // Telegram may not say the Topic of an old message; the journal does.
+    let u = json!({"update_id": 9, "callback_query": {"id": "1", "from": {"id": 100}, "data": "/pending @8",
+        "message": {"message_id": 50, "chat": {"id": 100}, "date": 0}}});
+    let old = item(&c, &entry(EntryPoint::Telegram, IngressKind::Control, u));
+    assert!(matches!(old, Item::Pending { .. }), "{old:?}");
+    // A button of another Topic does nothing here, wherever its press was kept.
+    for topic in [json!(8), serde_json::Value::Null] {
+        let u = json!({"update_id": 9, "callback_query": {"id": "1", "from": {"id": 100},
+            "data": "/pending done c-e0000000042 @9",
+            "message": {"message_id": 50, "chat": {"id": 100}, "message_thread_id": topic, "date": 0}}});
+        let other = item(&c, &entry(EntryPoint::Telegram, IngressKind::Control, u));
+        assert!(matches!(other, Item::Refused(_)), "{other:?}");
+    }
+    for data in ["hp:0123:done", "q:0123:0:1", "qopen:0123"] {
+        assert!(
+            matches!(press(data, 100, 8), Item::Tell(_, t) if t.starts_with("That button is of the old list"))
+        );
+    }
+    assert!(
+        matches!(press("approve:1", 100, 8), Item::Tell(_, t) if t.contains("is not available"))
+    );
+}
+
+/// Only the paired human's own text that replies to a message of a bot where
+/// one that waits is shown may be its answer.
+#[test]
+fn a_reply_to_one_that_waits_may_be_its_answer() {
+    let c = config();
+    let says = |who: i64, bot: bool, to: &str, forwarded: bool| {
+        let mut u = raw_update("yes");
+        u["message"]["from"]["id"] = json!(who);
+        u["message"]["reply_to_message"] =
+            json!({"message_id": 40, "from": {"id": 7, "is_bot": bot}, "text": to});
+        if forwarded {
+            u["forwarded_origin"] =
+                json!({"type": "hidden_user", "sender_user_name": "z", "date": 1});
+        }
+        item(&c, &entry(EntryPoint::Telegram, IngressKind::Human, u))
+    };
+    let shown = "Blocked: commission c-e0000000042, «pay»: it expires";
+    let reply = |i: &Item| matches!(i, Item::Reply(_, of) if of == "c-e0000000042");
+    assert!(reply(&says(100, true, shown, false)));
+    for other in [
+        says(999, true, shown, false),
+        says(100, false, shown, false),
+        says(100, true, "Hello", false),
+        says(100, true, "Waiting for you in Rewrite: 1", false),
+        says(100, true, shown, true),
+    ] {
+        assert!(matches!(other, Item::Original(_)), "{other:?}");
     }
 }
 
