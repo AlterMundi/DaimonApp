@@ -2731,6 +2731,71 @@ mod mapping {
         }
     }
 
+    /// The voices of before the move: one with neither sound nor words keeps
+    /// its date and its mark; one with its sound says how long it is and is
+    /// kept; one answered whose sound was already gone is named apart.
+    #[test]
+    fn a_voice_lost_before_the_move_travels_with_its_mark_and_is_told_by_its_date() {
+        let mut b = base();
+        let mut capture = |id: &str, phase: &str, turn: Value, words: &str, at: i64| {
+            let doc = json!({"id": id, "text": words, "voice": {"audio_sha256": id, "preserve_original": true}});
+            push(
+                &mut b,
+                "conversation_inputs",
+                json!([id, 100, 1, "n", phase, turn, 0, doc.to_string(), "i", at]),
+            );
+        };
+        let at = 1_797_085_806;
+        capture("gone", "foreground_captured", json!(null), "", at);
+        capture("here", "preparation_unconfirmed", json!(null), "", at + 60);
+        capture(
+            "said",
+            "foreground",
+            json!(null),
+            "prune the lemon tree",
+            at + 120,
+        );
+        capture("other", "foreground", json!(1), "nothing to tell", at + 180);
+        let missing = |id: &str| json!({"item": "voice_clip", "ref": id, "sha256": id, "missing_since_before": "2026-12-24T13:55:00Z"});
+        b["absent"] = json!([missing("gone"), missing("said")]);
+        // One second of 8 kHz, 16 bits, and a half more.
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\0\0\0\0".to_vec();
+        wav.resize(44 + 24_000, 0);
+        let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &wav);
+        b["files"] = json!({"voice/here": {"sha256": "here", "bytes": wav.len(), "data": data}});
+        stamp(&mut b);
+        assert!(daimon_continuity_bridge::pending(&b).is_empty());
+        let left = daimon_continuity_bridge::left_behind(&b, true);
+        let (list, apart) = left.person.split_once("Aparte").unwrap();
+        assert!(
+            list.contains("12/12/2026 11:30: audio — se perdió antes de la mudanza")
+                && list.contains("audio, 0:02 — nunca se pasó a texto; el sonido está guardado")
+                && !list.contains("[A voice note"),
+            "{list}"
+        );
+        assert!(
+            apart.contains("audio, «prune the lemon tree»") && !list.contains("lemon"),
+            "{apart}"
+        );
+        assert!(!left.person.contains("nothing to tell"));
+        assert_eq!(left.sounds["here"], wav);
+        assert_eq!(left.sounds.len(), 1);
+        assert!(left.daimon.contains("Its sound: the file here"));
+        let core = old_to_core(&b, &target()).unwrap();
+        let mark = core.docs["original"]["o-web-gone"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            mark.contains("no audio nor text since before this conversation moved")
+                && mark.contains("2026-12-24T13:55:00Z"),
+            "{mark}"
+        );
+        assert_eq!(
+            core.docs["original"]["o-web-said"]["text"],
+            "prune the lemon tree"
+        );
+    }
+
     /// The closing message: a person's Telegram message closed unanswered
     /// first, with its words; each person's request that did not end well
     /// (Córdoba time, who, one line, plainly); sessions and modules counted,

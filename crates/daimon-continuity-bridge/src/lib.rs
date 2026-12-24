@@ -1535,7 +1535,7 @@ fn carry_more(
             entry.label.author(),
             Surface::Web,
             kind,
-            text(doc.get("text")),
+            entry.text.clone(),
             files,
             ReturnAddress {
                 surface: Surface::Web,

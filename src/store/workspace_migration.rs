@@ -236,7 +236,9 @@ impl Store {
     }
 
     /// Whether the topic of this human has a session here and nothing of it
-    /// runs or is held: only then it moves to the new core at its message.
+    /// runs or is held: only then it moves to the new core at its message. A
+    /// voice that is still being written down runs, though no turn has it: its
+    /// words would come after the move, to an engine that does not have it.
     pub(crate) fn topic_at_rest(&self, key: SessionKey, human: i64) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let session: Option<i64> = conn
@@ -246,7 +248,17 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        session.map_or(Ok(false), |id| idle_on(&conn, key, id))
+        let Some(id) = session else {
+            return Ok(false);
+        };
+        let listening: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_voice_inputs v JOIN incoming_updates u USING(update_id)
+                            WHERE v.session_id=?1 AND u.status IN ('queued','processing'))
+                 OR EXISTS(SELECT 1 FROM conversation_inputs WHERE session_id=?1 AND phase='preparing')",
+            [id],
+            |r| r.get(0),
+        )?;
+        Ok(!listening && idle_on(&conn, key, id)?)
     }
 
     /// The recorded migration and its current readback, if the ID is known for

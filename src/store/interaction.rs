@@ -1475,6 +1475,36 @@ impl Store {
         Ok(true)
     }
 
+    /// This engine took back from the flag journal what
+    /// [`Self::interaction_journaled_for_new_core`] had settled: it is queued
+    /// again. Whether it was so settled.
+    pub(crate) fn interaction_back_from_journal(&self, id: &str) -> Result<bool> {
+        use crate::interaction::{Instruction, TransportPhase};
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let row: Option<String> = tx
+            .query_row(
+                "SELECT doc FROM interaction_instructions WHERE id=?1 AND phase='cancelled'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(doc) = row else {
+            return Ok(false);
+        };
+        let mut instruction: Instruction = serde_json::from_str(&doc)?;
+        if instruction.new_core_journal.take().is_none() {
+            return Ok(false);
+        }
+        instruction.phase = TransportPhase::Queued;
+        tx.execute(
+            "UPDATE interaction_instructions SET phase='queued',doc=?2 WHERE id=?1",
+            params![id, serde_json::to_string(&instruction)?],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// An original routed to a topic the new core owns is in the flag
     /// journal under `journal` (#1785): it is settled here (`cancelled`,
     /// with the journal receipt), so queue recovery never admits it again.

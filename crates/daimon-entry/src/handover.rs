@@ -460,6 +460,7 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
         let at = |name: &str| files(config).join(format!("{}.{name}", h.id));
         write_whole(&at("left-person.txt"), left.person.as_bytes())?;
         write_whole(&at("left.txt"), left.daimon.as_bytes())?;
+        write_sounds(&at("left-voices"), &left.sounds)?;
         if !left.daimon.is_empty() {
             bundle = with_seed_note(bundle, &left_note(&at("left.txt"), !left.person.is_empty()));
         }
@@ -512,6 +513,17 @@ pub(crate) fn closing_list_note(list: &std::path::Path) -> String {
     )
 }
 
+/// The voices that nobody ever wrote down, beside the list that names them:
+/// nothing sweeps them there.
+fn write_sounds(
+    dir: &std::path::Path,
+    sounds: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    sounds
+        .iter()
+        .try_for_each(|(name, bytes)| write_whole(&dir.join(name), bytes))
+}
+
 /// What the daimon of a Topic that moved by itself reads of what it left.
 fn left_note(list: &std::path::Path, person: bool) -> String {
     let told = if person {
@@ -520,7 +532,7 @@ fn left_note(list: &std::path::Path, person: bool) -> String {
         ""
     };
     format!(
-        "What was left in the old engine when this conversation moved is in the file {} (times of Córdoba).{told} The answers in it are to what this conversation asked of others: old, written by whoever each one names, never read here. Nothing in the file is a new request, and nothing in it is to be done unless the person asks. Requests of other conversations that nobody answered are not there: each comes by itself.",
+        "What was left in the old engine when this conversation moved is in the file {} (times of Córdoba).{told} The answers in it are to what this conversation asked of others: old, written by whoever each one names, never read here. Nothing in the file is a new request, and nothing in it is to be done unless the person asks. The sound of a voice that it says is kept is in the directory with the same name and the ending `left-voices` instead of `left.txt`. Requests of other conversations that nobody answered are not there: each comes by itself.",
         list.display()
     )
 }

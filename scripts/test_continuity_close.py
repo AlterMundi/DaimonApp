@@ -335,7 +335,7 @@ def crossing():
             CREATE TABLE bot_state(key TEXT PRIMARY KEY, value TEXT);
             CREATE TABLE interaction_session_authors(input_id TEXT PRIMARY KEY, doc TEXT);
             CREATE TABLE interaction_workflows(id TEXT PRIMARY KEY, phase TEXT);
-            CREATE TABLE interaction_deliveries(id TEXT PRIMARY KEY, request_id TEXT);
+            CREATE TABLE interaction_deliveries(id TEXT PRIMARY KEY, request_id TEXT, doc TEXT);
             CREATE TABLE incoming_updates(update_id INTEGER PRIMARY KEY, payload_json TEXT, status TEXT, turn_id INTEGER);
             INSERT INTO bot_state VALUES('stop_admission_epoch:1','now');
             INSERT INTO interaction_workflows VALUES('w-old','withdrawn'),('w-live','active');
@@ -363,25 +363,31 @@ def crossing():
         put('step', plain, workflow='w-old')
         put('ran', '{"text":"x","phase":"uncertain","native_turn":"t"}', 'uncertain', request='r-ran')
         put('answered', '{"text":"x","phase":"accepted"}', 'accepted', request='r-answered')
-        c.execute("INSERT INTO interaction_deliveries VALUES('d','answered')")
+        # A result that is not of a request done leaves its asker waiting: one put off, one that covers another, one that only ended.
+        for key, result in (('answered', {'declared': True, 'covered': ['answered'], 'completed': True}), ('later', {'declared': True, 'covered': ['later'], 'completed': False}),
+                            ('other', {'declared': True, 'covered': ['x'], 'completed': True}), ('ended', {'internal': True, 'completed': False})):
+            if key != 'answered':
+                put(key, '{"text":"x","phase":"accepted"}', 'accepted', request=f'r-{key}')
+                want[key] = 'cut'
+            c.execute('INSERT INTO interaction_deliveries VALUES(?,?,?)', (f'd-{key}', key, json.dumps({'id': f'd-{key}', **result})))
         c.execute('INSERT INTO incoming_updates VALUES(9,?,?,NULL)', (json.dumps({'message': {'chat': {'id': 100}, 'message_thread_id': 7}}), 'stop_held'))
         c.commit()
         docs = {'sent': sent, 'moved': moved}
         held = {'table': 'incoming_updates', 'key': 9, 'column': 'status', 'state': 'stop_held'}
-        listed = [item(k, docs.get(k, plain)) for k in want if k != 'ran']
+        listed = [item(k, docs.get(k, plain)) for k in want if k not in ('ran', 'later', 'other', 'ended')]
         everything = lambda: (c.execute('SELECT id, phase, doc FROM interaction_instructions ORDER BY id').fetchall(), c.execute('SELECT status FROM incoming_updates').fetchall())  # noqa: E731
         before, rec = everything(), os.path.join(d, 'moved.json')
-        counted = {'closed': 6, 'asked': 1, 'cut': 2}
+        counted = {'closed': 6, 'asked': 1, 'cut': 5, 'told': 1}
         assert run('check', db, pending(d, *listed, held), fl)['as'] == counted and everything() == before
         assert run('close', db, pending(d, *listed, held), rec, fl, '--crossing')['as'] == counted
         now = {k: (p, json.loads(doc)) for k, p, doc in everything()[0]}
         for key, became in want.items():
             phase, doc = now[key]
-            assert (phase == 'uncertain') == (became == 'cut') and doc.get('moved', {}).get('as', 'closed') == became, (key, phase, doc)
+            assert (phase == 'uncertain') == (key in ('sent', 'ran')) and doc.get('moved', {}).get('as', 'closed') == became, (key, phase, doc)
         assert everything()[1] == [('closed_by_move',)] and now['answered'][0] == 'accepted' and 'moved' not in now['answered'][1]
         f.execute('DELETE FROM handovers')
         f.commit()
-        assert run('reopen', db, rec, fl)['reopened'] == 9 and everything() == before
+        assert run('reopen', db, rec, fl)['reopened'] == 12 and everything() == before
         # Somebody waits for the step of a workflow that runs, and it has no way across.
         put('live', plain, workflow='w-live')
         c.commit()

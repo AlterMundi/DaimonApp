@@ -200,8 +200,8 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             value(Ok(accepted?))
         }
         "classes" => value(store.classes()),
-        "class-stop" => value(store.class_stop(arg(args, 1)?, Some(arg(args, 2)?))),
-        "class-go" => value(store.class_stop(arg(args, 1)?, None)),
+        "class-stop" => value(store.class_stop(arg(args, 1)?, Some(arg(args, 2)?), t)),
+        "class-go" => value(store.class_stop(arg(args, 1)?, None, t)),
         "accepted" => {
             let id = arg(args, 1)?;
             let path = arg(args, 2)?;
@@ -244,6 +244,15 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             value(store.may_move(&keys, until))
         }
         "moves" => value(store.moves_by_message()),
+        // The mover again, on each of its ticks: whether the old engine is
+        // switched off, and what this person said that waits for it.
+        "held" => {
+            let human = arg(args, 1)?.parse().map_err(|_| "HUMAN is no number")?;
+            store.mover_looked(t).map_err(|e| e.to_string())?;
+            let off = store.is_off().map_err(|e| e.to_string())?;
+            let held = if off { store.held(human) } else { Ok(Vec::new()) };
+            Ok(json!({"off": off, "held": held.map_err(|e| e.to_string())?}))
+        }
         "renew" => value(store.renew(arg(args, 1)?, t, num(args, 2)?)),
         "at-rest" => value(store.at_rest(arg(args, 1)?, t)),
         "writer" => {
