@@ -1373,6 +1373,11 @@ impl Consultation {
     pub fn wait(&self) -> Option<&Wait> {
         self.commission.as_ref()?.wait.as_ref()
     }
+
+    /// What it asks once its wait is over, while it is held.
+    pub fn held(&self) -> Option<&Held> {
+        self.commission.as_ref()?.held.as_ref()
+    }
 }
 
 /// Work handed over and not forgotten: what a consultation records beyond its
@@ -1428,6 +1433,32 @@ pub struct Commission {
     /// The person took it off their list by themselves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_off: Option<TakenOff>,
+    /// What is asked once its wait is over, while it is held (its question is
+    /// the consultation's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
+}
+
+/// A request not sent yet, which waits for its conditions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Held {
+    /// The conversation it is for.
+    pub to: ConversationId,
+    /// Which of the wait's conditions are other commissions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<After>,
+}
+
+/// A condition on another commission of the same conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct After {
+    /// Its place in the wait.
+    pub condition: usize,
+    /// The commission.
+    pub commission: ConsultationId,
+    /// Closed in any way is enough; otherwise it must be done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any: bool,
 }
 
 /// The person closed a blocked commission alone. The conversation learns of

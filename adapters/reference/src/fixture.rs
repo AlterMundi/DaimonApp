@@ -28,6 +28,7 @@
 //! | `wait_files=PATH\|PATH` | wait for all those files (`goal_wait`) |
 //! | `script=FILE` | the directives (and text) in FILE, read when the input comes |
 //! | `consulted_script=FILE` | the consulted side follows the script FILE |
+//! | `held=TO\|SECONDS\|CONDITION...` | consult TO once all conditions hold, or never after SECONDS: `file:PATH`, `after:COMMISSION`, `any:COMMISSION`, `time:SECONDS` |
 //! | `create_topic=NAME` | ask the core to create a topic named NAME (#1778) |
 //! | `hook_delay=MS` | the stop hook asks to continue only after MS |
 //! | `external=TEXT` | after the turn, someone types TEXT into the console |
@@ -67,8 +68,8 @@ use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, ContinuationDecision, ControllerOp,
-    ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn, Request,
-    SteerAck, TaskEnded, TurnInput, WaitCondition,
+    ControllerReply, Descriptor, GoalView, HoldCondition, IdentityCheck, ProbeResult,
+    RecoveredTurn, Request, SteerAck, TaskEnded, TurnInput, WaitCondition,
 };
 use daimon_core::ids::{AttemptId, ConversationId, HumanId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
@@ -100,6 +101,7 @@ struct Directives {
     goal: Option<String>,
     goal_clear: bool,
     create_topic: Option<String>,
+    held: Option<String>,
     workers: Vec<String>,
     report: Option<String>,
     person: Option<String>,
@@ -168,6 +170,7 @@ fn parse(text: &str) -> Directives {
                 "wait_files" => d.wait_files = Some(value),
                 "consulted_script" => d.consulted_script = Some(value),
                 "create_topic" => d.create_topic = Some(value),
+                "held" => d.held = Some(value),
                 "hook_delay" => d.hook_delay_ms = value.parse().ok(),
                 "external" => d.external = Some(value),
                 "env_probe" => d.env_probe = true,
@@ -254,6 +257,31 @@ fn own_work(c: &Current) -> Vec<ControllerOp> {
         ops.push(ControllerOp::ForPerson {
             what: what.into(),
             why: why.into(),
+        });
+    }
+    if let Some(held) = &c.directives.held {
+        let mut parts = held.split('|');
+        let to = ConversationId::new(parts.next().unwrap_or_default());
+        let ms = |s: &str| s.parse::<u64>().unwrap_or_default() * 1000;
+        let until_ms = parts.next().map_or(0, ms);
+        let when = parts
+            .filter_map(|p| p.split_once(':'))
+            .map(|(kind, of)| match kind {
+                "file" => HoldCondition::File { path: of.into() },
+                "time" => HoldCondition::Time { after_ms: ms(of) },
+                _ => HoldCondition::Commission {
+                    commission: of.into(),
+                    any: kind == "any",
+                },
+            })
+            .collect();
+        ops.push(ControllerOp::HeldConsult {
+            to,
+            question: "The held question".into(),
+            scope: ConsultScope::Conversation,
+            visibility: Visibility::Private,
+            when,
+            until_ms,
         });
     }
     if let Some(report) = &c.directives.report {

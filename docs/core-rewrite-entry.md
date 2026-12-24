@@ -1909,6 +1909,24 @@ somebody closes it.
   reminded of it; a Stop does not end it. The daimon closes it with `report`,
   or the person with `/pending done NUMBER`. It is in the observation's
   `consultations` (`from` = `to`, no `wait`), closed ones too.
+- **A held request** (contract 1.22) is `consult` with `hold`: what must hold
+  before it is sent (`seconds`, `unit`, `file`, `after` other commissions of
+  its own, all of them together) and `expires_seconds`, at most
+  7 days, and 7 days where none is given. `/pending` lists it, with what it
+  waits for and when it expires. Until
+  then it is a commission of the conversation to itself, with the same wait
+  and checker as a worker's; then the same commission becomes the request, in
+  one commit, once, with no turn of whoever asked, under the authority it was
+  asked with. Where it cannot be sent (it expired, a commission it follows
+  ended `declined` and `after_any` was not given, a person stopped the
+  conversation) nothing is asked and the conversation is told once, also
+  across a restart. `report` with `declined` withdraws it. An earlier release
+  would keep it and never send it, so `rollback-check` names it. The old
+  engine's conditions on the target's `capacity` and on its being `idle`, and
+  the operator's release or cancel of a hold, are not here (of its 12 holds in
+  1,852 requests none used the first two): a request to a
+  busy topic waits for its next turn, and one its quota refused is kept and
+  tried again. Journey `tests/core_journeys/j_held.py`.
 - **Who may say it.** Whoever serves it (`report`, `<daimon-result>`), and
   whoever asked: `report` with `done` or `declined` settles one's own
   commission without waiting for anybody.

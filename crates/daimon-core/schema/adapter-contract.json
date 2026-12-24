@@ -1447,6 +1447,54 @@
             "name"
           ],
           "type": "object"
+        },
+        {
+          "description": "Consult another conversation once every condition holds (1.22),\ndecided by the core with no model turn. If they do not hold in time\nnothing is sent and the caller is told. A call of its own and not a\nfield of `Consult`, so an earlier core drops it and never sends early.",
+          "properties": {
+            "op": {
+              "const": "held_consult",
+              "type": "string"
+            },
+            "question": {
+              "description": "The question.",
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/ConsultScope",
+              "description": "Consulted side's scope."
+            },
+            "to": {
+              "$ref": "#/$defs/ConversationId",
+              "description": "Target conversation."
+            },
+            "until_ms": {
+              "description": "It expires after this long (milliseconds; at most 7 days).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "visibility": {
+              "$ref": "#/$defs/Visibility",
+              "description": "Agreed visibility."
+            },
+            "when": {
+              "description": "All of them must hold.",
+              "items": {
+                "$ref": "#/$defs/HoldCondition"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "op",
+            "to",
+            "question",
+            "scope",
+            "visibility",
+            "when",
+            "until_ms"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1707,6 +1755,95 @@
         "revision"
       ],
       "type": "object"
+    },
+    "HoldCondition": {
+      "description": "What a held consultation waits for (1.22).",
+      "oneOf": [
+        {
+          "description": "After this long.",
+          "properties": {
+            "after_ms": {
+              "description": "Milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "after_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A systemd unit that is no longer active.",
+          "properties": {
+            "kind": {
+              "const": "unit",
+              "type": "string"
+            },
+            "unit": {
+              "description": "Unit name.",
+              "type": "string"
+            },
+            "user": {
+              "default": false,
+              "description": "The user's manager.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "unit"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A file that appears, or changes after the call.",
+          "properties": {
+            "kind": {
+              "const": "file",
+              "type": "string"
+            },
+            "path": {
+              "description": "Absolute path.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Another commission of the caller is done.",
+          "properties": {
+            "any": {
+              "default": false,
+              "description": "Closed in any way is enough.",
+              "type": "boolean"
+            },
+            "commission": {
+              "description": "Its id.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "commission",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "commission"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "HumanId": {
       "description": "A human participant as known to the transport that admitted them.",

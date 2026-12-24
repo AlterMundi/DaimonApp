@@ -952,7 +952,10 @@ of a steer's answer (1.12, optional, *Words before work* above),
 `for_person(what, why)` controller call opens a commission that waits for the
 person, and an allowed continuation may carry a `note` for the end of its
 prompt (1.17); the core does not count one as told to an adapter of an older
-contract, and says it in the next turn it prepares. A
+contract, and says it in the next turn it prepares. The `held_consult(to,
+question, when[], until_ms)` controller call (1.22) is a consultation the core
+sends once every condition holds, with no model turn, or never: it expires,
+and whoever asked is told once. A
 completed `outcome` may carry `files` (1.9, *Files* above). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another
