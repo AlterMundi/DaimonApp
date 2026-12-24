@@ -500,8 +500,9 @@ def tribe_mail():
             client('client.json', 'another-body')
             x.restart()
             x.say('With the grant of another body [fixture:mail=The red one]')
-            wait('its turn goes on', lambda: settled(x, 'With the grant of another body'))
-            assert x.texts('no tribe mail') and len(asked()) == 4, asked()
+            wait('its turn goes on', lambda: x.texts('With the grant of another body') and settled(x, 'With the grant of another body'))
+            [said] = x.texts('With the grant of another body')
+            assert 'no tribe mail' in said and len(asked()) == 4, (said, asked())
             assert server()['state'] == 'left_out' and 'not of the selected body' in server()['reason'], server()
         door.close()
 
