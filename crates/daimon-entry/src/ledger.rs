@@ -1388,12 +1388,14 @@ mod tests {
     #[test]
     fn an_answer_made_on_somebody_elses_words_is_received_as_theirs() {
         for theirs in [false, true] {
-            let (mut s, cid) = asking(daimon_core::Store::memory().unwrap());
+            let memory = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+            let (mut s, cid) = asking(memory);
             for n in [1, 2] {
                 let mut e = answer(&cid, n, EventKind::Completed, "noon");
                 e.body = words_of(e.body, theirs);
                 let t = s.t();
-                receive_event(&mut s.core, t, &e, None, None).unwrap();
+                let taken = receive_event(&mut s.core, t, &e, None, None);
+                assert!(taken.is_ok(), "{taken:?}");
             }
             let view = s.obs();
             assert_eq!(view.consultations[0].answered_for.is_some(), theirs);
