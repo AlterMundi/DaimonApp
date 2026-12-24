@@ -377,6 +377,9 @@ pub(crate) struct Tunables {
     /// The loop brake's bounds (#1636): turns nobody outside asked for, and
     /// continuations of a person's goal.
     automatic_limit: Option<u32>,
+    /// How long after each failed turn a conversation held for its failed
+    /// turns tries one thing that waits; the last one is repeated.
+    failure_trials_ms: Option<Vec<u64>>,
     human_goal_limit: Option<u32>,
 }
 
@@ -627,6 +630,12 @@ impl Reports {
             .flatten()
     }
 
+    /// What the adapter started last reported in `file`, since it was started.
+    pub fn latest(&self, file: &str) -> Option<serde_json::Value> {
+        let (harness, since, adapter) = self.running()?;
+        Self::read(&adapter.state.join(file), &harness, since)
+    }
+
     /// Adds to the health what the adapter started last reported.
     fn add(&self, health: &mut serde_json::Value) {
         let running = self.running();
@@ -639,11 +648,10 @@ impl Reports {
             ("plugins", "plugins.json", expected(|a| a.plugins)),
             // Only an adapter whose harness lists its skills writes it.
             ("skills", "skills.json", false),
+            // Only one whose harness says it: its version and the qualified one.
+            ("harness", "harness.json", false),
         ] {
-            let report = running
-                .as_ref()
-                .and_then(|(harness, since, a)| Self::read(&a.state.join(file), harness, *since));
-            if let Some(report) = report {
+            if let Some(report) = self.latest(file) {
                 health[field] = report;
             } else if expected {
                 health[field] = json!("not reported by the adapter");
@@ -839,6 +847,7 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             .wait_background_grace_ms
             .unwrap_or(d.wait_background_grace_ms),
         automatic_limit: t.automatic_limit.unwrap_or(d.automatic_limit),
+        failure_trials_ms: (t.failure_trials_ms.clone()).unwrap_or(d.failure_trials_ms),
         human_goal_limit: t.human_goal_limit.unwrap_or(d.human_goal_limit),
         consultation_deadline_ms: t
             .consultation_deadline_ms
@@ -1110,14 +1119,23 @@ fn run(config: Config) -> Result<(), String> {
     }
     if let Some(a) = config.alerts.clone() {
         let state = alert_store::load(&config)?;
-        let (handle, config, flag, identity) = (
+        let (handle, config, flag, identity, reports) = (
             handle.clone(),
             config.clone(),
             flag.clone(),
             standing.clone(),
+            reports.clone(),
         );
         std::thread::spawn(move || {
-            alerts::run(&handle, &config, &a, &flag, identity.as_ref(), state);
+            alerts::run(
+                &handle,
+                &config,
+                &a,
+                &flag,
+                identity.as_ref(),
+                &reports,
+                state,
+            );
         });
     }
     if let Some(app) = app.clone() {

@@ -280,6 +280,9 @@ impl Core {
                 self.publication_receipt(oid);
             }
         }
+        if !notices.is_empty() && self.owes_cut(turn) {
+            return;
+        }
         for ((_, _, audience, _), (address, covers)) in notices {
             let wrote = !written(&audience).is_empty();
             self.create_delivery(

@@ -6,13 +6,24 @@
 //! whatever they ran. One that works meets only a backstop, far away for a
 //! goal a human set. The pause has its reason stored and shown, and nothing
 //! queued is dropped.
+//!
+//! A conversation whose automatic turns fail in a row is held too (#1833),
+//! or each would spend on the same failure. Then what
+//! comes by itself waits (its goal, a module's rounds and events, returns, the
+//! requests of other entries), and a person's message or a completed turn lets
+//! it go on. So that a failure that ended by itself needs no person, one thing
+//! that waits is tried now and then (`CoreConfig::failure_trials_ms`): if it
+//! completes, the rest goes on. A trial passes no other brake, Stop, hold or
+//! pause. The two holds are apart: neither hides the other, nor is lifted with
+//! it, save by a person, who lifts both. The quota is no such failure: its own
+//! wait ends with its reset, and a trial that meets it waits for that.
 
 use super::Core;
 use crate::events::EventKind;
-use crate::ids::{ConversationId, OriginalId, TurnId};
+use crate::ids::{ConversationId, OriginalId, Timestamp, TurnId};
 use crate::model::{
-    Author, Automatic, Brake, Conversation, GoalStatus, LoopPause, Original, Turn, TurnKind,
-    TurnResult,
+    Author, Automatic, Brake, Conversation, Failures, GoalStatus, InterruptReason, LoopPause,
+    Original, Phase, RefusalReason, TimeOver, Turn, TurnKind, TurnResult, short_time,
 };
 
 /// The return of a consultation, in the consulting conversation's queue.
@@ -24,6 +35,38 @@ pub(crate) fn is_return(o: &Original) -> bool {
 /// something from outside goes on.
 pub(crate) fn waits_on_brake(o: &Original) -> bool {
     is_return(o) || matches!(o.author, Author::Session { .. })
+}
+
+/// Failed turns in a row that pause a conversation (the alerts client opens
+/// its incident at the same number).
+const FAILED_LIMIT: u32 = 3;
+
+/// Whether a turn that ended so failed. None: neither a failure nor a success
+/// (a stop, a hold, the quota, a busy harness). One the core cut because it
+/// showed no sign of work failed; one cut at the limit of a whole turn worked.
+fn failed(turn: &Turn, result: &TurnResult) -> Option<bool> {
+    match result {
+        TurnResult::Completed { .. } => Some(false),
+        TurnResult::RefusedBeforeWork {
+            reason: RefusalReason::Quota | RefusalReason::Busy,
+            ..
+        } => None,
+        TurnResult::RefusedBeforeWork { .. } | TurnResult::Uncertain => Some(true),
+        TurnResult::Interrupted { .. } => {
+            let deadline = matches!(
+                turn.interrupt_requested,
+                Some((_, InterruptReason::Deadline))
+            );
+            (deadline && turn.clock.over == Some(TimeOver::Silence)).then_some(true)
+        }
+    }
+}
+
+/// What a turn that ended did to the hold for failed turns.
+pub(crate) enum HoldChange {
+    None,
+    Begins(String),
+    Ends(LoopPause),
 }
 
 impl Core {
@@ -38,7 +81,277 @@ impl Core {
         ) {
             return;
         }
-        self.set_automatic(conversation, Automatic::default());
+        let person = matches!(author, Author::Human { .. } | Author::ExternalWriter { .. });
+        let automatic = if person {
+            Automatic::default()
+        } else {
+            self.with_failures(conversation, Automatic::default())
+        };
+        self.set_automatic(conversation, automatic);
+    }
+
+    /// A count that starts again and keeps what the failed turns left.
+    fn with_failures(&self, conversation: &ConversationId, automatic: Automatic) -> Automatic {
+        let Some(c) = self.state.conversations.get(conversation) else {
+            return automatic;
+        };
+        Automatic {
+            failures: c.automatic.failures.clone(),
+            failing: c.automatic.failing.clone(),
+            ..automatic
+        }
+    }
+
+    /// Whether the hold for failed turns keeps this original in the queue:
+    /// what the loop brake keeps, and a module's rounds and events, which
+    /// that lets through. A question of a conversation of this same core is
+    /// served, as there.
+    pub(crate) fn waits_on_failures(&self, o: &Original) -> bool {
+        (waits_on_brake(o) || matches!(o.author, Author::Module { .. }))
+            && (self.state.conversations.get(&o.conversation))
+                .is_some_and(|c| c.automatic.failing.is_some())
+    }
+
+    /// A turn ended: the hold for failed turns begins with the last of a
+    /// streak and ends with a success. A turn that carried a person's message
+    /// begins the streak anew, however it ends: they see it, and may try
+    /// again.
+    pub(crate) fn count_failure(&mut self, turn: &Turn, result: &TurnResult) -> HoldChange {
+        let person = (turn.originals.iter())
+            .filter_map(|o| self.state.originals.get(o))
+            .any(|o| matches!(o.author, Author::Human { .. }));
+        let Some(mut c) = self.state.conversations.get(&turn.conversation).cloned() else {
+            return HoldChange::None;
+        };
+        let was = c.automatic.clone();
+        let outcome = failed(turn, result);
+        match outcome {
+            Some(false) => {
+                c.automatic.failures = Failures::default();
+                c.automatic.failing = None;
+            }
+            _ if person => c.automatic.failures.count = 0,
+            Some(true) => c.automatic.failures.count += 1,
+            None => {}
+        }
+        let begins = c.automatic.failures.count >= FAILED_LIMIT && c.automatic.failing.is_none();
+        let reason = format!("{FAILED_LIMIT} automatic turns in a row failed");
+        if begins {
+            c.automatic.failing = Some(LoopPause {
+                reason: reason.clone(),
+                at: self.now,
+                stalled: false,
+            });
+        }
+        // The next trial comes later after each failure. A trial that says
+        // nothing (a busy harness, a stop, a whole turn's limit) is followed
+        // after the same wait, and one that met the quota at its reset. Any
+        // other turn that says nothing leaves the time as it was.
+        if c.automatic.failing.is_some() {
+            let reset = match result {
+                TurnResult::RefusedBeforeWork {
+                    reason: RefusalReason::Quota,
+                    reset,
+                } => reset.filter(|at| *at > self.now),
+                _ => None,
+            };
+            if reset.is_some() {
+                c.automatic.failures.retry_at = reset;
+            } else if outcome.is_some() || turn.trial {
+                c.automatic.failures.retry_at = self.next_trial(c.automatic.failures.count);
+            }
+        }
+        let lifted = was
+            .failing
+            .clone()
+            .filter(|_| c.automatic.failing.is_none());
+        if c.automatic != was {
+            self.put_conversation(c);
+        }
+        if lifted.is_some() {
+            // No stop hook is left to ask for the goal's next step.
+            self.arm_resume(&turn.conversation);
+        }
+        match lifted {
+            Some(hold) => HoldChange::Ends(hold),
+            None if begins => HoldChange::Begins(reason),
+            None => HoldChange::None,
+        }
+    }
+
+    /// When the next trial is, after so many failures in a row.
+    fn next_trial(&self, failures: u32) -> Option<Timestamp> {
+        let waits = &self.config.failure_trials_ms;
+        let step = failures.saturating_sub(FAILED_LIMIT) as usize;
+        let wait = waits.get(step).or(waits.last())?;
+        Some(self.now.plus(*wait))
+    }
+
+    /// Tells the hold's begin or end, once what the turn left is settled.
+    pub(crate) fn tell_hold(&mut self, conversation: &ConversationId, change: HoldChange) {
+        match change {
+            HoldChange::None => {}
+            HoldChange::Begins(reason) => {
+                let trial = (self.state.conversations.get(conversation))
+                    .map_or(String::new(), |c| self.trial_told(c));
+                self.tell_pause(conversation, &reason, &format!(" Meanwhile {trial}."));
+            }
+            HoldChange::Ends(hold) => {
+                let told = self.forget_untold(conversation, &hold);
+                let mut text =
+                    String::from("Going on again: a turn completed, and what waited goes on.");
+                if self.goal_unknown(conversation) {
+                    text.push_str(" The goal goes on after your next message: how its last step ended is not known.");
+                }
+                if told {
+                    self.tell_cuts(conversation, &text);
+                }
+            }
+        }
+    }
+
+    /// Whether the begin of this hold was told; if not, it is not told any
+    /// more once it ended.
+    fn forget_untold(&mut self, conversation: &ConversationId, hold: &LoopPause) -> bool {
+        if let Some(mut c) = self.state.conversations.get(conversation).cloned()
+            && c.untold_pause.as_ref() == Some(&hold.reason)
+        {
+            c.untold_pause = None;
+            self.put_conversation(c);
+            return false;
+        }
+        true
+    }
+
+    /// Whether the notice of what this turn left cut is not given now: it is a
+    /// trial of a hold that lasts. It is owed from here on, once for the turn,
+    /// whatever ends the hold ([`Self::tell_cuts`]).
+    pub(crate) fn owes_cut(&mut self, turn: &Turn) -> bool {
+        let conversation = self.state.conversations.get(&turn.conversation);
+        let Some(mut c) = conversation
+            .filter(|c| turn.trial && c.automatic.failing.is_some())
+            .cloned()
+        else {
+            return false;
+        };
+        if !c.untold_cuts.contains(&turn.id) {
+            c.untold_cuts.push(turn.id.clone());
+            self.put_conversation(c);
+        }
+        true
+    }
+
+    /// Tells what silent trials left cut, after `text`: the one place that
+    /// does, and that forgets it, once it was told. `false`: nowhere yet.
+    fn tell_cuts(&mut self, conversation: &ConversationId, text: &str) -> bool {
+        let owed = (self.state.conversations.get(conversation)).map_or(0, |c| c.untold_cuts.len());
+        let cut = match owed {
+            0 => String::new(),
+            n => format!(
+                " Tried meanwhile and cut: {n}. I cannot confirm how far that got, and I do not repeat it by myself."
+            ),
+        };
+        let told = self.notice_home(conversation, Vec::new(), format!("{text}{cut}"));
+        if told
+            && owed > 0
+            && let Some(mut c) = self.state.conversations.get(conversation).cloned()
+        {
+            c.untold_cuts.clear();
+            self.put_conversation(c);
+        }
+        told
+    }
+
+    /// The hold is over, however it ended, and what its trials left cut is
+    /// still owed: told as soon as there is where. A copy that does not serve
+    /// tells nothing, and where nobody wrote yet it is not looked for again
+    /// until a person does.
+    pub(crate) fn settle_cuts(&mut self, conversation: &ConversationId) {
+        let owed = (self.state.conversations.get(conversation))
+            .is_some_and(|c| !c.untold_cuts.is_empty() && c.automatic.failing.is_none());
+        if owed
+            && !self.nowhere.contains(conversation)
+            && self.handover_holds(conversation).is_empty()
+            && !self.tell_cuts(
+                conversation,
+                "The conversation was held after failed turns, and goes on.",
+            )
+        {
+            self.nowhere.insert(conversation.clone());
+        }
+    }
+
+    fn goal_unknown(&self, conversation: &ConversationId) -> bool {
+        (self.state.goals.get(conversation)).is_some_and(|g| g.status == GoalStatus::Active)
+            && self.resume_record(conversation).is_none()
+    }
+
+    /// What a conversation held for its failed turns tries by itself and
+    /// when, or why nothing, as a person reads it.
+    pub(crate) fn trial_told(&self, c: &Conversation) -> String {
+        let Some(at) = c.automatic.failures.retry_at else {
+            return "nothing is tried by itself".into();
+        };
+        if (c.session.as_ref()).is_some_and(|sid| self.held(&c.id, sid)) {
+            return "nothing is tried while another hold stands".into();
+        }
+        let when = |ready: Timestamp| match at.max(ready) {
+            at if at > self.now => format!("at {}", short_time(at)),
+            _ => "as soon as it can".into(),
+        };
+        // The queue goes first, whatever the goal does.
+        let waiting: Vec<(&Original, Timestamp)> = (self.state.originals.values())
+            .filter(|o| o.conversation == c.id)
+            .filter_map(|o| match o.phase {
+                Phase::Queued => Some((o, self.now)),
+                Phase::RetainedUnsent { retry_at, .. } => Some((o, retry_at)),
+                _ => None,
+            })
+            .collect();
+        let free = waiting.iter().filter(|(o, _)| !self.waits_for_input(o));
+        if let Some(ready) = free.map(|(_, at)| *at).min() {
+            return format!("it tries one thing that waits {}", when(ready));
+        }
+        let goal = self.state.goals.get(&c.id);
+        let active = goal.is_some_and(|g| g.status == GoalStatus::Active);
+        let braked = self.loop_holds(c) || goal.is_some_and(|g| g.braked.is_some());
+        if braked && (active || !waiting.is_empty()) {
+            return "nothing is tried: the loop brake holds what waits".into();
+        }
+        if goal.is_some_and(|g| g.status == GoalStatus::Paused) {
+            return "nothing is tried: its goal is paused (/goal resume)".into();
+        }
+        let parked = goal.is_some_and(|g| g.waiting.is_some());
+        match self.resume_record(&c.id) {
+            None if active => {
+                "nothing is tried: its goal waits for your message, for how its last step ended is not known".into()
+            }
+            Some((ready, _)) if active && !parked => {
+                format!("it tries its goal's next step {}", when(ready))
+            }
+            _ => format!("nothing waits, and the next thing that comes is tried {}", when(self.now)),
+        }
+    }
+
+    /// Whether a conversation held for its failed turns tries one thing now.
+    pub(crate) fn trial_due(&self, c: &Conversation) -> bool {
+        let at = c.automatic.failures.retry_at;
+        c.automatic.failing.is_some() && at.is_some_and(|at| at <= self.now)
+    }
+
+    /// A turn starts: if a trial was due, it is this one. The next is set at
+    /// once, so that one follows however this one ends, also withdrawn before
+    /// it began.
+    pub(crate) fn trial_starts(&mut self, conversation: &ConversationId) -> bool {
+        let Some(mut c) = self.state.conversations.get(conversation).cloned() else {
+            return false;
+        };
+        let due = self.trial_due(&c);
+        if due {
+            c.automatic.failures.retry_at = self.next_trial(c.automatic.failures.count);
+            self.put_conversation(c);
+        }
+        due
     }
 
     /// A consultation returned. A new answer is a new result, so
@@ -65,13 +378,12 @@ impl Core {
             return;
         }
         let consult_rounds = conv.automatic.consult_rounds;
-        self.set_automatic(
-            conversation,
-            Automatic {
-                consult_rounds,
-                ..Automatic::default()
-            },
-        );
+        let automatic = Automatic {
+            consult_rounds,
+            ..Automatic::default()
+        };
+        let automatic = self.with_failures(conversation, automatic);
+        self.set_automatic(conversation, automatic);
     }
 
     /// Writes a count with no pause, and lifts the goal's brake with it.
@@ -269,6 +581,11 @@ impl Core {
 
     /// No further continuation until something new arrives.
     pub(crate) fn loop_braked(&self, conv: &Conversation) -> bool {
+        conv.automatic.failing.is_some() && !self.trial_due(conv) || self.loop_holds(conv)
+    }
+
+    /// The loop brake alone, without the hold for failed turns.
+    fn loop_holds(&self, conv: &Conversation) -> bool {
         conv.automatic.paused.is_some()
             || self.stalled(conv).is_some()
             || self.spent(conv).is_some()
@@ -319,6 +636,11 @@ impl Core {
             });
             self.put_goal(g);
         }
+        self.tell_pause(conversation, reason, "");
+    }
+
+    /// Shows a pause at the conversation's home, and records it.
+    fn tell_pause(&mut self, conversation: &ConversationId, reason: &str, or: &str) {
         self.emit(EventKind::ContinuationDecided {
             conversation: conversation.clone(),
             decision: format!("braked: {reason}"),
@@ -326,7 +648,7 @@ impl Core {
         let told = self.notice_home(
             conversation,
             Vec::new(),
-            format!("Paused: {reason}. Nothing queued is lost and no goal is marked complete; send any message to go on."),
+            format!("Paused: {reason}. Nothing queued is lost and no goal is marked complete; send any message to go on.{or}"),
         );
         if !told && let Some(mut c) = self.state.conversations.get(conversation).cloned() {
             c.untold_pause = Some(reason.to_string());
@@ -350,5 +672,81 @@ impl Core {
         ) {
             self.put_conversation(c);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::{Core, CoreConfig, Incoming, NewConversation};
+    use crate::ids::{ConversationId, HumanId, Timestamp, TurnId};
+    use crate::model::{
+        Audience, Author, Embodiment, InputKind, ReturnAddress, Surface, WakeClass,
+    };
+    use crate::store::Store;
+
+    /// What is owed where nobody wrote is looked for once, and not at every
+    /// operation, until a person's message arrives.
+    #[test]
+    fn a_count_with_nowhere_to_go_is_looked_for_again_only_when_a_person_writes() {
+        let at = |n: u64| Timestamp(1_000 + n);
+        let store = Store::memory().unwrap_or_else(|e| panic!("{e}"));
+        let mut core =
+            Core::open(store, CoreConfig::default(), at(0)).unwrap_or_else(|e| panic!("{e}"));
+        let id = ConversationId::new("c1");
+        let new = NewConversation {
+            id: id.clone(),
+            owner: "test".into(),
+            participants: vec![HumanId::new("100")],
+            workspace: "/w".into(),
+            embodiment: Embodiment {
+                being: "b".into(),
+                embodiment: "e".into(),
+            },
+            arbiter: false,
+        };
+        assert!(core.create_conversation(at(1), new).is_ok());
+        let owe = |core: &mut Core| {
+            let mut c = core.state.conversations[&id].clone();
+            c.untold_cuts = vec![TurnId::new("t1")];
+            core.put_conversation(c);
+        };
+        let owed = |core: &Core| core.state.conversations[&id].untold_cuts.len();
+        let write = |core: &mut Core, n, author| {
+            let message = Incoming {
+                conversation: id.clone(),
+                author,
+                surface: Surface::Telegram,
+                kind: InputKind::Text,
+                text: "hello".into(),
+                attachments: Vec::new(),
+                return_address: ReturnAddress {
+                    surface: Surface::Telegram,
+                    conversation: "7".into(),
+                    message: None,
+                },
+                audience: Audience::Everyone,
+                dedup: Some(format!("m{n}")),
+                envelope: None,
+                wake: WakeClass::Evidence,
+            };
+            assert!(core.receive(at(n), message).is_ok());
+        };
+        owe(&mut core);
+        assert!(core.tick(at(2)).is_ok());
+        assert!(core.nowhere.contains(&id), "looked for once");
+        write(&mut core, 3, Author::Module { name: "ci".into() });
+        assert!(core.nowhere.contains(&id) && owed(&core) == 1);
+        let person = || Author::Human {
+            id: HumanId::new("100"),
+        };
+        write(&mut core, 4, person());
+        assert!(!core.nowhere.contains(&id) && owed(&core) == 0, "told");
+        // Marked so, it is not looked for, though there is a place now.
+        owe(&mut core);
+        core.nowhere.insert(id.clone());
+        assert!(core.tick(at(5)).is_ok());
+        assert_eq!(owed(&core), 1, "looked for with no word of a person");
+        write(&mut core, 6, person());
+        assert_eq!(owed(&core), 0);
     }
 }

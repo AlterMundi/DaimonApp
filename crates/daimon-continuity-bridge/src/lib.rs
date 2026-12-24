@@ -598,6 +598,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             automatic: daimon_core::model::Automatic::default(),
             untold_pause: None,
             kept_texts: Vec::new(),
+            untold_cuts: Vec::new(),
             arbiter: false,
             // The entry sets it at every start (#1779 review).
             home_surface: None,

@@ -221,6 +221,7 @@ impl Core {
         for id in ids {
             self.halt(&id);
             self.confirm_stop(&id);
+            self.settle_cuts(&id);
             self.pump_conversation(&id);
         }
     }
@@ -366,6 +367,9 @@ impl Core {
         let separate = !self.link(&sid).caps().part_audiences;
         let batch = self.next_batch(&conv.id, separate);
         if batch.is_empty() {
+            if self.trial_due(&conv) && !self.resume.contains_key(id) {
+                self.arm_resume(id);
+            }
             self.resume_goal_turn(&conv.id, &sid);
         } else {
             self.start_turn(&sid, &conv.id, &batch);
@@ -467,7 +471,7 @@ impl Core {
 
     /// A return, or a request of another engine's conversation, kept in the
     /// queue by the loop brake (#1636, #1694).
-    fn waits_for_input(&self, o: &Original) -> bool {
+    pub(crate) fn waits_for_input(&self, o: &Original) -> bool {
         waits_on_brake(o)
             && self
                 .state
@@ -485,6 +489,14 @@ impl Core {
             .filter(|o| !self.waits_for_input(o))
             .collect();
         queued.sort_by(|a, b| admission(a).cmp(&admission(b)));
+        // Held for its failed turns: nothing of these, or the first when a
+        // trial is due.
+        let trial = queued.first().map(|o| o.id.clone());
+        queued.retain(|o| !self.waits_on_failures(o));
+        if queued.is_empty() {
+            let due = (self.state.conversations.get(conv)).is_some_and(|c| self.trial_due(c));
+            return trial.filter(|_| due).into_iter().collect();
+        }
         if separate {
             let lead = queued
                 .iter()
@@ -640,6 +652,7 @@ impl Core {
         if !(routine && timed) {
             self.resume.remove(conv);
         }
+        let trial = self.trial_starts(conv);
         let cut = self.last_was_cut(conv);
         let rested = self.rested_spans(conv);
         let turn_id = TurnId::new(self.next_id("t"));
@@ -700,6 +713,7 @@ impl Core {
             heard: Vec::new(),
             messages: 0,
             status_line: None,
+            trial,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),
@@ -805,6 +819,7 @@ impl Core {
                     && o.phase == Phase::Queued
                     && first_class(o)
                     && !self.waits_for_input(o)
+                    && !self.waits_on_failures(o)
                     && o.audience == turn_audience
                     && !self.answered_elsewhere(turn, o)
                     && turn_destination

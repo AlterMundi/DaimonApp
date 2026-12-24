@@ -2145,6 +2145,12 @@ class Agy:
     def watch(self, seconds):
         self.w.wait('never', seconds, self.seen)
 
+    def until(self, what, fn):
+        end = time.time() + 20
+        while not fn():
+            assert time.time() < end, f'not {what}: {self.seen}'
+            time.sleep(0.02)
+
     def late(self):
         return [(e.get('turn'), e['text']) for e in self.seen if e['event'] == 'late_text']
 
@@ -2272,14 +2278,21 @@ def k87():
     for steps in (0, 1, 2):
         for empty in (False, True):
             with Agy() as a:
+                a.extra = ['--env', f'HOME={a.root}']
+                hold = a.root / 'hold-work'
+                hold.touch()  # it works until the test has the ack, however slow the machine is
                 a.open()
-                more = (f',step_words={steps}' if steps else '') + (',reply_empty' if empty else '')
-                a.submit('t1', f'Job [fixture:slow=1500{more}]')
-                a.watch(0.4)  # at work; it accepts only with its first text
-                a.w.send(steer('t1', 'a-s', 'Include the cost please'))
-                a.watch(0.3)
                 case = (steps, empty)
+                more = [f'step_words={steps}'] * bool(steps) + ['reply_empty'] * empty
+                a.submit('t1', f'Job [fixture:{",".join(more)}]' if more else 'Job')
+                a.until('at work', (a.root / 'at-work').exists)
+                if steps:  # it accepts only with its first text
+                    assert a.w.wait('accepted', 20, a.seen), (case, a.seen)
+                a.w.send(steer('t1', 'a-s', 'Include the cost please'))
+                a.w.wait('steered', 20, a.seen)
                 assert steered(a, 'a-s') == ['declined'], (case, a.seen)
+                assert not [e for e in a.seen if e['event'] == 'outcome'], (case, a.seen)
+                hold.unlink()
                 got = a.outcome('t1')
                 said = [p for p in answer(got) if p.startswith('Understood')]
                 assert len(said) == steps and bool(answer(got)) == (steps > 0 or not empty), (case, got)
@@ -2647,12 +2660,6 @@ class Accounts(Agy):
         yield lambda: self.until(f'{name} at {what}', (self.home(name) / f'at-{what}').exists)
         self.watch(0.3)  # what was sent meanwhile has arrived
         hold.unlink()
-
-    def until(self, what, fn):
-        end = time.time() + 10
-        while not fn():
-            assert time.time() < end, f'not {what}: {self.seen}'
-            time.sleep(0.02)
 
     def limit(self, name, **error):
         (self.home(name) / 'limit').write_text(json.dumps(error or {'code': -32000, 'message': 'You have exhausted your quota on this model.'}))

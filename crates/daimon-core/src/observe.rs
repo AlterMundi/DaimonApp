@@ -74,6 +74,16 @@ pub struct ConversationView {
     /// Paused by the loop brake, with its reason, until a human message or
     /// a new external result (#1636).
     pub loop_paused: Option<LoopPause>,
+    /// Held for its failed automatic turns, until a person writes or a turn
+    /// completes (#1833).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failures_held: Option<LoopPause>,
+    /// When one thing that waits is tried while held so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failures_retry_at: Option<Timestamp>,
+    /// What is tried by itself while held so and when, or why nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failures_trial: Option<String>,
     /// Its goal waits: `goal waiting: <reason>, wakes on <condition>`, so
     /// the human sees the state without the model saying anything.
     pub goal_waiting: Option<String>,
@@ -636,6 +646,9 @@ impl Core {
                     identity: session.and_then(|s| s.identity.clone()),
                     external_writes: session.is_some_and(|s| s.external_writes),
                     loop_paused: c.automatic.paused.clone(),
+                    failures_held: c.automatic.failing.clone(),
+                    failures_retry_at: c.automatic.failures.retry_at,
+                    failures_trial: (c.automatic.failing.as_ref()).map(|_| self.trial_told(c)),
                     goal_waiting: s
                         .goals
                         .get(&c.id)

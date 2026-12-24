@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 use daimon_core::ids::{ConversationId, Timestamp};
 use serde_json::json;
 
-use super::text;
+use super::{held_words, text};
 use crate::settings::{Choice, Chosen};
 use crate::{Config, EntryLauncher, Reports};
 
@@ -76,6 +76,29 @@ fn the_status_says_what_runs_and_what_waits() {
     for line in ["Model: one-2", "Effort: high", "Seat: seat-3"] {
         assert!(has(&told, line), "{line}\n{told}");
     }
+    assert!(has(&told, "Context: the harness has told none"), "{told}");
+    write(
+        "context.json",
+        json!({"harness": "h", "used": 50_001, "window": 200_000}),
+    );
+    let offers = |version: &str| {
+        json!({"harness": "h", "version": version, "qualified": "2",
+               "models": ["big", "small"], "commands": ["compact", "context"]})
+    };
+    write("harness.json", offers("2"));
+    let told = text(&core, Timestamp(2_000), &c, &reports, &chosen);
+    for line in [
+        "Context: 26% used (50001 of 200000 tokens)",
+        "Models it offers: big, small",
+        "The harness's own commands (2, not run from here): compact, context",
+    ] {
+        assert!(has(&told, line), "{line}\n{told}");
+    }
+    assert!(!told.contains("Harness version"), "{told}");
+    write("harness.json", offers("3"));
+    let told = text(&core, Timestamp(2_000), &c, &reports, &chosen);
+    let line = "Harness version: 3, not the qualified one (2)";
+    assert!(has(&told, line), "{told}");
     let told = text(&core, Timestamp(2_000), &c, &started(&c, "other"), &chosen);
     assert!(has(&told, "Model: family:one"), "another's report: {told}");
 
@@ -187,4 +210,14 @@ fn the_status_of_the_longest_goal_fits_a_message() {
         assert!(parts.iter().all(|t| t.encode_utf16().count() <= 4_096));
         assert!(parts.concat().contains(&objective), "{letter}");
     }
+}
+
+#[test]
+fn both_holds_are_shown() {
+    let nothing = "nothing is tried: the loop brake holds what waits";
+    assert_eq!(
+        held_words(Timestamp(0), Some(nothing), true),
+        "held after failed turns since 1970-01-01T00:00:00Z, until your next message; nothing is tried: the loop brake holds what waits; the loop brake holds it too"
+    );
+    assert!(!held_words(Timestamp(0), Some("it tries"), false).contains("loop brake"));
 }

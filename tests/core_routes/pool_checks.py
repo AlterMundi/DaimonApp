@@ -27,6 +27,7 @@ from harness import TOPIC, Entry  # noqa: E402
 from routes import adapter_args, entry_adapter, program  # noqa: E402
 
 BROKER = str(pathlib.Path(__file__).resolve().parents[2] / 'adapters' / 'claude' / 'account-pool.py')
+MCP_SERVER = str(pathlib.Path(__file__).resolve().parents[1] / 'native_fixtures' / 'mcp_server.py')
 # What `claude auth status` says of a seat: its `account` file is its login.
 CLAUDE = '''#!/bin/sh
 read -r who < "$CLAUDE_CONFIG_DIR/account" || exit 1
@@ -191,6 +192,71 @@ def moves(p):
     assert p.rows('SELECT resets FROM limits WHERE email=?', p.email(origin)) == [(resets,)]
     # Nothing of the accounts reaches the core.
     assert '@private.example' not in json.dumps(w.seen), w.seen
+
+
+def moves_with_servers(p):
+    """The Claude on the other seat connects its MCP servers anew: the prompt
+    waits for the slow one as in any new Claude, and names the one that is
+    missing there."""
+    down = p.root / 'down'
+    chosen = p.root / 'mcp-list.json'
+    chosen.write_text(json.dumps({'servers': [
+        {'name': name, 'command': sys.executable, 'args': [MCP_SERVER, *more]}
+        for name, more in (('drive', ('--slow', '3')), ('notes', ('--down', str(down))))]}))
+    chosen.chmod(0o600)
+    w = p.worker(extra=['--mcp-servers', str(chosen)])
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    origin = p.pin(native)
+    p.limit(origin, 600)
+    down.touch()
+    assert texts(w.run('t2', 'Second [fixture:reply=Served]')) == ['Served']
+    waited = time.time() - (w.state / 'claude.pid').stat().st_mtime
+    assert p.pin(native) != origin, 'it did not move'
+    assert waited > 2.5, f'the prompt went {waited:.1f} s after its Claude began'
+    refused, served = [h for h in w.history() if 'Second' in h]
+    line = 'were not connected when this message was sent: notes.'
+    assert (line in refused, line in served) == (False, True), (refused, served)
+
+
+HANGS = '''
+import sys, time
+def say(what):
+    open(sys.argv[1], 'a').write(f'{what} {time.time()}\\n')
+say('start')
+for line in sys.stdin:
+    pass
+say('end')
+'''
+
+
+def trial_ends(p):
+    """A server that Claude gave up and that hangs is tried beside the turns:
+    a Stop ends the trial, and so does the next Claude before it begins."""
+    down, log, chosen = p.root / 'down', p.root / 'trials', p.root / 'mcp-list.json'
+    down.touch()
+    chosen.write_text(json.dumps({'servers': [
+        {'name': 'notes', 'command': sys.executable, 'args': ['-c', HANGS, str(log), '--down', str(down)]}]}))
+    chosen.chmod(0o600)
+
+    def said():
+        return [line.split() for line in log.read_text().splitlines()] if log.exists() else []
+    w = p.worker(extra=['--mcp-servers', str(chosen)])
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    assert not said(), 'tried for a new Claude'
+    w.send(*turn('t2', 'Second [fixture:slow=9000]'))
+    until('the prompt did not arrive', lambda: times(w, 'Second'), 15)
+    assert [what for what, _ in said()] == ['start'], said()
+    w.send({'op': 'interrupt', 'turn': 't2'})
+    assert w.wait('outcome', 10, turn='t2')['result']['result'] == 'interrupted'
+    until('the Stop left the trial', lambda: len(said()) == 2, 4)
+    texts(w.run('t3', 'Third'))
+    until('it is not tried again', lambda: len(said()) == 3)
+    p.limit(p.pin(native), 600)
+    texts(w.run('t4', 'Fourth'))
+    assert [what for what, _ in said()] == ['start', 'end'] * 2, said()
+    assert float(said()[3][1]) < (w.state / 'claude.pid').stat().st_mtime, 'two of it could run'
 
 
 def after_left_work(p):
@@ -1301,6 +1367,8 @@ def through_the_core(p):
 
 CHECKS = [
     ('a turn refused before work runs once on another seat', moves),
+    ('a moved turn waits for its MCP servers, and is told the missing', moves_with_servers),
+    ('a trial of a server ends with a Stop and before the next Claude', trial_ends),
     ('a prompt behind work left by the last worker is served, and moves (#1921)', after_left_work),
     ('the Claude of a moved turn does not outlive its worker', worker_dies),
     ('every seat is tried before the turn is refused', every_seat),

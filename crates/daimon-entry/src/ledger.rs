@@ -1115,7 +1115,7 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("{e}"));
             s.drain();
-            let answer = |s: &sim::Sim| stop_answer(&s.core, &conv, false, &reply);
+            let answer = |s: &sim::Sim| stop_answer(&s.core, &conv, &reply);
             // Not confirmed: the app is not told "Stopped".
             assert_eq!(answer(&s).is_err(), in_app);
             halted(&mut s, &sid, None);

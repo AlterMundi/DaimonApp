@@ -100,6 +100,11 @@ pub(crate) fn archived_seed(previous: &Session) -> String {
     }
 }
 
+/// The key that records that the item of `key` renewed its session.
+pub(crate) fn renewed_key(key: &str) -> String {
+    format!("{key}:renewed")
+}
+
 /// The reason a human's `/renew` gives: theirs, or that they asked for it.
 pub fn human_renew_reason(reason: &str) -> String {
     match reason.trim() {
@@ -141,6 +146,7 @@ impl Core {
                 automatic: crate::model::Automatic::default(),
                 untold_pause: None,
                 kept_texts: Vec::new(),
+                untold_cuts: Vec::new(),
                 home_surface: None,
                 told_closed: false,
             });
@@ -492,14 +498,23 @@ impl Core {
         by: Author,
         reason: &str,
         reply: ReturnAddress,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         let reason = human_renew_reason(reason);
         self.run(now, |core| {
             match core.renew_told(conversation, by, reason, None, Some(reply.clone())) {
-                Ok(_) => Ok(()),
-                Err(e) => core.tell_not_renewed(now, conversation, reply, e),
+                Ok(_) => Ok(true),
+                Err(e) => core
+                    .tell_not_renewed(now, conversation, reply, e)
+                    .map(|()| false),
             }
         })
+    }
+
+    /// Whether the item of this key renewed its session
+    /// ([`crate::host::Host::renew_or_tell`]), recorded with the renewal: what
+    /// else the item asked for is still owed after a crash.
+    pub fn renewed_by(&self, key: &str) -> Result<bool, CoreError> {
+        self.applied(&renewed_key(key))
     }
 
     /// Tells the human, at `reply`, why their `/renew` changed nothing,
@@ -1343,6 +1358,7 @@ impl Core {
                 self.resume.remove(&session.conversation);
                 self.native_took_wake(&session.conversation, goal_revision);
                 let turn = TurnId::new(self.next_id("t"));
+                let trial = self.trial_starts(&session.conversation);
                 self.put_turn(Turn {
                     id: turn.clone(),
                     session: sid.clone(),
@@ -1364,6 +1380,7 @@ impl Core {
                     heard: Vec::new(),
                     messages: 0,
                     status_line: None,
+                    trial,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -1449,7 +1466,7 @@ impl Core {
     /// goes on after the human's next message. Otherwise when the resume is
     /// due and how many continuations were refused before work in a row: a
     /// refusal's reset, or its backoff, holds across restarts.
-    fn resume_record(&self, conversation: &ConversationId) -> Option<(Timestamp, u32)> {
+    pub(crate) fn resume_record(&self, conversation: &ConversationId) -> Option<(Timestamp, u32)> {
         match self.history_wait(conversation) {
             HistoryWait::Human => None,
             HistoryWait::Retry { due, refused, .. } => Some((due, refused)),
@@ -1704,6 +1721,7 @@ impl Core {
         if let Some(note) = self.taken_off_note(conversation, &turn) {
             input.text.push_str(&note);
         }
+        let trial = self.trial_starts(conversation);
         self.put_turn(Turn {
             id: turn.clone(),
             session: sid.clone(),
@@ -1727,6 +1745,7 @@ impl Core {
             heard: Vec::new(),
             messages: 0,
             status_line: None,
+            trial,
         });
         if self.wake_binds(conversation) {
             self.wake_carried(conversation, &turn);

@@ -86,6 +86,9 @@ fn conv(session: &str, session_state: &str) -> ConversationView {
         identity: None,
         external_writes: false,
         loop_paused: None,
+        failures_held: None,
+        failures_retry_at: None,
+        failures_trial: None,
         goal_waiting: None,
         kept_texts: Vec::new(),
         compacted: None,
@@ -1011,4 +1014,112 @@ fn a_refused_start_keeps_and_delivers_what_is_owed_to_the_general() {
         state.active.keys().copied().collect::<Vec<_>>(),
         [Kind::Identity, Kind::LoopBrake]
     );
+}
+
+/// #1989 review: the core holds a conversation after three failures however
+/// slowly they came; the incident follows the hold, not the hour.
+#[test]
+fn a_hold_for_slow_failures_is_an_incident_until_a_turn_completes() {
+    let mut state = State::default();
+    let t0 = 10 * 3_600_000;
+    let mut o = obs(
+        S1,
+        (0..3)
+            .map(|n| turn(n + 1, S1, t0 + n * 40 * MIN, refused()))
+            .collect(),
+    );
+    let now = t0 + 81 * MIN;
+    assert!(step(&mut state, &o, now).is_empty());
+    o.conversations[0].failures_held = Some(daimon_core::model::LoopPause {
+        reason: "3 automatic turns in a row failed".into(),
+        at: Timestamp(t0 + 80 * MIN),
+        stalled: false,
+    });
+    assert_eq!(
+        step(&mut state, &o, now).keys().collect::<Vec<_>>(),
+        [&Kind::TopicTurns]
+    );
+    // It lasts while held, and past it until a turn completes.
+    assert_eq!(step(&mut state, &o, now + 600 * MIN).len(), 1);
+    o.conversations[0].failures_held = None;
+    assert_eq!(step(&mut state, &o, now + 601 * MIN).len(), 1);
+    o.turns.push(turn(4, S1, now + 602 * MIN, completed()));
+    assert!(step(&mut state, &o, now + 603 * MIN).is_empty());
+}
+
+/// Another version opens one episode, says what to do to operations and ends
+/// when they match; with no report since a restart it stays as it is.
+#[test]
+fn a_version_that_is_not_qualified_is_one_episode() {
+    let report =
+        |v: &str| json!({ "version": v, "qualified": "2", "requalify": "Record it again." });
+    let mut state = State::default();
+    let mut at = 1_000;
+    let mut look = |state: &mut State, r: Option<&Value>| {
+        at += 1_000;
+        let found = version(r, state, None).map(|why| (Kind::HarnessVersion, why));
+        decide(
+            &alerts(),
+            &topic(),
+            state,
+            &found.into_iter().collect(),
+            None,
+            at,
+        );
+        state.outbox.len()
+    };
+    assert_eq!(look(&mut state, None), 0);
+    assert_eq!(look(&mut state, Some(&report("2"))), 0);
+    assert_eq!(look(&mut state, Some(&report("3"))), 1);
+    assert_eq!(look(&mut state, Some(&report("4"))), 1);
+    assert_eq!(look(&mut state, None), 1);
+    let open = &state.outbox[0].payload;
+    let summary = open["summary"].as_str().unwrap_or_default();
+    assert!(summary.contains("3 runs, 2 is qualified"), "{open}");
+    assert_eq!(open["action"], "Record it again.");
+    assert_eq!(person(&state, None), None);
+    // The conversation moved to another harness, which reports none: it ends.
+    let mut moved = state.clone();
+    for open in moved.active.values_mut() {
+        open.harness = Some("one".into());
+    }
+    assert!(version(None, &moved, Some("one")).is_some() && version(None, &moved, None).is_some());
+    assert_eq!(version(None, &moved, Some("other")), None);
+    assert_eq!(look(&mut state, Some(&report("2"))), 2);
+    assert!(state.active.is_empty());
+}
+
+/// The person is told of each server once, and once that it is back; a
+/// harness that does not say what connected tells nothing.
+#[test]
+fn the_person_is_told_once_of_a_missing_server_and_once_that_it_is_back() {
+    let report = |of: &[(&str, Option<bool>)]| {
+        let one = |(name, has): &(&str, Option<bool>)| match has {
+            Some(has) => json!({ "name": name, "state": "configured", "connected": has }),
+            None => json!({ "name": name, "state": "configured" }),
+        };
+        json!({ "servers": of.iter().map(one).collect::<Vec<_>>() })
+    };
+    assert_eq!(servers(&Value::Null, None), None);
+    let own = json!({ "servers": [], "core": [{ "name": "daimon", "connected": false }] });
+    assert_eq!(servers(&own, None).unwrap_or_default().0, "daimon");
+    assert_eq!(servers(&report(&[("a", None)]), Some("a")), None);
+    let down = report(&[("a", Some(false)), ("b", Some(true))]);
+    let (told, text) = servers(&down, None).unwrap_or_default();
+    assert!(
+        told == "a" && text.contains("did not connect: a."),
+        "{text}"
+    );
+    assert_eq!(servers(&down, Some(&told)), None);
+    let other = report(&[("a", Some(true)), ("b", Some(false))]);
+    let (told, text) = servers(&other, Some(&told)).unwrap_or_default();
+    assert!(
+        told == "b" && text.contains("did not connect: b."),
+        "{text}"
+    );
+    assert!(text.contains("Connected again: a."), "{text}");
+    let up = report(&[("a", Some(true)), ("b", Some(true))]);
+    let (told, text) = servers(&up, Some(&told)).unwrap_or_default();
+    assert!(told.is_empty() && text == "Connected again: b.", "{text}");
+    assert_eq!(servers(&up, Some(&told)), None);
 }

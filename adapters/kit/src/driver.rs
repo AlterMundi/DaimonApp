@@ -233,6 +233,14 @@ pub enum Native {
     /// How much of the account's usage windows is used, as the harness hears
     /// it from its provider (an entry's `/status`).
     Usage(Vec<UsageWindow>),
+    /// How many tokens of its context window the session uses, as the harness
+    /// told at the end of a turn (an entry's `/status`).
+    Context {
+        /// What the last message of the model read and wrote.
+        used: u64,
+        /// The window of that model.
+        window: u64,
+    },
     /// The harness changed its own goal (a model tool): the session's
     /// controller call for it.
     Controller(ControllerOp),
@@ -402,12 +410,21 @@ pub trait Backend {
         let _ = reply.send(json!({}));
         Vec::new()
     }
-    /// Whether the process that holds a stop hook may take the continuation
-    /// granted there: false where the session's account is another one now,
-    /// or cannot be told. What can take long is done here, before the kit
-    /// handles what came meanwhile and gives the continuation.
-    fn continues_here(&mut self, _kit: &mut Kit) -> bool {
+    /// Where the continuation granted at a stop hook goes. What can take
+    /// long is done here, before the kit handles what came meanwhile and
+    /// gives the continuation.
+    fn continues(&mut self, _kit: &mut Kit) -> Continues {
+        Continues::AtTheHook
+    }
+    /// The hook let the native turn end: waits for its end, which is nobody's
+    /// in the core, so that the process takes a prompt. False: it ended.
+    fn native_turn_over(&mut self, _kit: &mut Kit) -> bool {
         true
+    }
+    /// What the harness can say of what a quota cut stopped, for the next
+    /// prompt: it follows the kit's own note of it. Empty: nothing.
+    fn after_quota(&self) -> String {
+        String::new()
     }
     /// Answers a stop hook: continue with `prompt`, or let the turn end.
     fn answer_stop(&mut self, _kit: &mut Kit, _token: &str, _prompt: Option<&str>) {}
@@ -503,6 +520,9 @@ pub struct Kit {
     /// The MCP offer an open told the body block from, for the harness to
     /// start with that same result (taken once).
     pub(crate) prepared: std::sync::Mutex<Option<crate::servers::Offer>>,
+    /// The servers the harness says that it has not connected now
+    /// ([`Kit::mcp_connected`]): each prompt tells the model.
+    pub not_connected: Vec<String>,
     /// The session's standing text but the offer ([`Kit::standing_for`]).
     pub(crate) composer: Option<crate::context::Composer>,
     /// The latest reading of each usage window.
@@ -771,14 +791,26 @@ impl Kit {
     }
 }
 
+/// Where a continuation goes ([`Backend::continues`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Continues {
+    /// It is the answer to the stop hook.
+    AtTheHook,
+    /// It is the next prompt of the same process, whose native turn ends:
+    /// what is new in the harness since that turn began is only for the next.
+    NextNativeTurn,
+    /// The process ends: the session's account is another one now, or cannot
+    /// be told.
+    NewProcess,
+}
+
 /// How the harness gets a prompt that follows a wait.
 enum Due {
     /// As a prompt, in the process that was brought for it.
     Submit,
-    /// As the answer to this stop hook, where the process that holds it may
-    /// take it (`here`); or else in a new process, after the hook let the
-    /// native turn end ([`Backend::continues_here`]).
-    Hook(String, bool),
+    /// As the answer to this stop hook, or after the hook let the native turn
+    /// end.
+    Hook(String, Continues),
 }
 
 pub(crate) struct Active {
@@ -1037,6 +1069,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         version: String::new(),
         from_person: false,
         prepared: std::sync::Mutex::new(None),
+        not_connected: Vec::new(),
         composer: None,
         usage: Vec::new(),
     };
@@ -1943,7 +1976,10 @@ impl<B: Backend> Driver<B> {
         self.b.attach(&mut self.kit, inputs)?;
         let seed = self.seed.clone().filter(|_| !self.journal.taken());
         let previous = self.journal.turns.last().and_then(|t| t.outcome.as_ref());
-        let note = crate::context::note(previous, inputs);
+        let note = crate::context::note(previous, inputs).map(|note| match note {
+            crate::context::QUOTA_BOUNDARY => format!("{note}{}", self.b.after_quota()),
+            note => note.to_string(),
+        });
         let (at, continuity) = (Timestamp::now().rfc3339(), continuity.map(String::from));
         Ok(render::Content::Turn {
             seed,
@@ -1968,7 +2004,10 @@ impl<B: Backend> Driver<B> {
             identity: identity.as_deref(),
             base: served.as_ref(),
         };
-        let (text, pictures) = render::compose(&a.content, &a.inputs, &to);
+        let (mut text, pictures) = render::compose(&a.content, &a.inputs, &to);
+        if let Some(missing) = render::not_connected(&self.kit.not_connected) {
+            text.insert_str(0, &missing);
+        }
         self.b.show(&text, pictures, !first)?;
         Ok(text)
     }
@@ -2443,6 +2482,10 @@ impl<B: Backend> Driver<B> {
                 Kit::emit(&AdapterEvent::Compacted { turn });
             }
             Native::Usage(windows) => self.kit.used(windows),
+            Native::Context { used, window } => {
+                let report = json!({ "used": used, "window": window });
+                self.kit.report("context.json", &report);
+            }
             Native::Controller(op) => {
                 let call = RequestId::new(self.kit.next_id("native"));
                 let turn = self
@@ -2530,7 +2573,7 @@ impl<B: Backend> Driver<B> {
             goal.revision == revision && goal.status == Some(GoalStatus::Active)
         });
         let end = match due {
-            Due::Hook(token, here) if current && here => {
+            Due::Hook(token, Continues::AtTheHook) if current => {
                 a.echoed = true; // the answer is all that it needs
                 let prompt = self.composed(false);
                 self.b
@@ -2539,19 +2582,23 @@ impl<B: Backend> Driver<B> {
                 eprintln!("the continuation cannot be composed: {e}");
                 End::Unavailable
             }
-            Due::Hook(token, _) => {
-                // The native turn ends; a continuation goes on in a new
-                // process, on the account the session has now.
+            Due::Hook(token, to) => {
+                // The native turn ends; a continuation goes on in the next
+                // one, or in a new process, on the account the session has now.
                 self.b.answer_stop(&mut self.kit, &token, None);
                 if !current {
                     return self.native(Native::Ended(End::Unavailable));
                 }
-                self.b.kill(&mut self.kit);
-                if let Err(e) = self.b.revive(&mut self.kit) {
-                    eprintln!("the continuation has no harness: {e}");
-                    self.kit.withdraw_reports();
-                    let end = self.no_account();
-                    return self.native(Native::Ended(end));
+                let stays =
+                    to == Continues::NextNativeTurn && self.b.native_turn_over(&mut self.kit);
+                if !stays {
+                    self.b.kill(&mut self.kit);
+                    if let Err(e) = self.b.revive(&mut self.kit) {
+                        eprintln!("the continuation has no harness: {e}");
+                        self.kit.withdraw_reports();
+                        let end = self.no_account();
+                        return self.native(Native::Ended(end));
+                    }
                 }
                 // Bringing the process authorizes nothing: the prompt is due
                 // again, given once what came meanwhile is handled.
@@ -2895,10 +2942,10 @@ impl<B: Backend> Driver<B> {
                     });
                     return;
                 }
-                let here = self.b.continues_here(&mut self.kit);
+                let to = self.b.continues(&mut self.kit);
                 if let Some(a) = self.turn.as_mut() {
                     a.echoed = false;
-                    a.due = Some(Due::Hook(token, here));
+                    a.due = Some(Due::Hook(token, to));
                 }
             }
             ContinuationDecision::Refuse { .. } => self.b.answer_stop(&mut self.kit, &token, None),

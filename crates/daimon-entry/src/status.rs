@@ -2,7 +2,8 @@
 //! Telegram and in the app (the ingress' one command path).
 //!
 //! What the harness runs with (its model, its effort, its seat of a pool, how
-//! much of its account's limits is left) is what the adapter reported since it
+//! much of its account's limits is left, how much of its context it uses, what
+//! it offers) is what the adapter reported since it
 //! was last started; before its first turn, the configured model and effort.
 
 use daimon_core::Core;
@@ -24,6 +25,11 @@ const MODEL: &str = "model.json";
 const SEAT: &str = "seat.json";
 /// The usage windows of the account it runs on, as its provider told them.
 const USAGE: &str = "usage.json";
+/// The version of the harness that runs, the qualified one, and the models and
+/// commands it offers.
+const HARNESS: &str = "harness.json";
+/// How much of its context the session uses.
+const CONTEXT: &str = "context.json";
 /// A reading older than this, in seconds, is shown with its age.
 const FRESH: u64 = 300;
 
@@ -54,6 +60,8 @@ pub(crate) fn text(
         lines.push(format!("Rename to \"{}\": not settled yet", r.name));
     }
     lines.extend(usage(reports.of(harness, USAGE).as_ref(), now));
+    lines.push(context(reports.of(harness, CONTEXT).as_ref()));
+    lines.extend(offered(reports.of(harness, HARNESS).as_ref()));
 
     let turn = seen.turns.iter().find(|t| {
         t.conversation == id && matches!(t.state.as_str(), "preparing" | "running" | "recovering")
@@ -73,6 +81,11 @@ pub(crate) fn text(
                 m => format!("{doing}, for {m} min"),
             }
         }
+        (Some(c), _) if let Some(held) = &c.failures_held => held_words(
+            held.at,
+            c.failures_trial.as_deref(),
+            c.loop_paused.is_some(),
+        ),
         (Some(c), _) if c.loop_paused.is_some() => {
             "held by the loop brake until your next message".into()
         }
@@ -101,6 +114,21 @@ pub(crate) fn text(
         lines.push(format!("Session: {session} (revision {})", c.revision));
     }
     lines.join("\n")
+}
+
+/// A conversation held for its failed turns: since when, what it tries by
+/// itself, and whether the loop brake holds it as well.
+fn held_words(since: Timestamp, trial: Option<&str>, braked: bool) -> String {
+    let since: String = since.rfc3339().chars().take(19).collect();
+    let mut words = format!("held after failed turns since {since}Z, until your next message");
+    for more in trial
+        .into_iter()
+        .chain(braked.then_some("the loop brake holds it too"))
+    {
+        words.push_str("; ");
+        words.push_str(more);
+    }
+    words
 }
 
 /// The model, the effort and the seat the harness runs with.
@@ -132,6 +160,54 @@ fn runs_with(config: &Config, reports: &Reports, harness: &str, chosen: &Chosen)
             lines.push("Seat: none taken since its worker started".into());
         }
         None => {}
+    }
+    lines
+}
+
+/// The two versions, when another than the qualified one runs.
+pub(crate) fn other_version(reported: &Value) -> Option<(&str, &str)> {
+    let said = |key: &str| reported[key].as_str();
+    let (version, qualified) = (said("version")?, said("qualified")?);
+    (version != qualified).then_some((version, qualified))
+}
+
+/// How much of its context the session used at the end of its last turn.
+fn context(reported: Option<&Value>) -> String {
+    let of = |key: &str| reported.and_then(|r| r[key].as_u64());
+    let (Some(used), Some(window)) = (of("used"), of("window").filter(|w| *w > 0)) else {
+        return "Context: the harness has told none".into();
+    };
+    // Rounded up: what is used is never told as less than it is.
+    let percent = used.saturating_mul(100).div_ceil(window);
+    format!("Context: {percent}% used ({used} of {window} tokens)")
+}
+
+/// What the harness said of itself as it started.
+fn offered(reported: Option<&Value>) -> Vec<String> {
+    let Some(said) = reported else {
+        return Vec::new();
+    };
+    let names = |key: &str| -> Vec<&str> {
+        let all = said[key].as_array().into_iter().flatten();
+        all.filter_map(Value::as_str).collect()
+    };
+    let (models, commands) = (names("models"), names("commands"));
+    let mut lines = Vec::new();
+    if let Some((version, qualified)) = other_version(said) {
+        lines.push(format!(
+            "Harness version: {version}, not the qualified one ({qualified})"
+        ));
+    }
+    if !models.is_empty() {
+        let all = shortened(&models.join(", "), SHOWN / 2, "… [cut]");
+        lines.push(format!("Models it offers: {all}"));
+    }
+    if !commands.is_empty() {
+        let all = shortened(&commands.join(", "), SHOWN, "… [cut]");
+        let n = commands.len();
+        lines.push(format!(
+            "The harness's own commands ({n}, not run from here): {all}"
+        ));
     }
     lines
 }

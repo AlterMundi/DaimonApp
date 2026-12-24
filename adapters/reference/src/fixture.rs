@@ -10,6 +10,7 @@
 //! | `hold` | keep the turn running until interrupted; in a goal's objective, each continuation |
 //! | `parts=N` | answer in N parts |
 //! | `private=HUMAN` | add a part visible only to HUMAN |
+//! | `fail` | end the turn with an unknown outcome |
 //! | `quota_once` | refuse before work with a quota reset, the first time |
 //! | `busy_once` | refuse before work as busy, the first time |
 //! | `quota_after_work` | accept, do work, then run out of quota |
@@ -86,6 +87,7 @@ struct Directives {
     hold: bool,
     parts: u32,
     private: Option<String>,
+    fail: bool,
     quota_once: bool,
     busy_once: bool,
     quota_after_work: bool,
@@ -147,6 +149,7 @@ fn parse(text: &str) -> Directives {
                 "hold" => d.hold = true,
                 "parts" => d.parts = value.parse().unwrap_or(1),
                 "private" => d.private = Some(value),
+                "fail" => d.fail = true,
                 "quota_once" => d.quota_once = true,
                 "busy_once" => d.busy_once = true,
                 "quota_after_work" => d.quota_after_work = true,
@@ -930,6 +933,16 @@ impl Fixture {
             });
             c.lost = true;
             self.current = Some(c);
+            return;
+        }
+        if c.directives.fail {
+            self.record_outcome(turn, &TurnResult::Uncertain);
+            Self::emit(&AdapterEvent::Outcome {
+                turn: turn.clone(),
+                result: TurnResult::Uncertain,
+                ran_tool: Some(true),
+                stopped_early: None,
+            });
             return;
         }
         if c.directives.quota_after_work && self.once("quota_after_work", &first) {

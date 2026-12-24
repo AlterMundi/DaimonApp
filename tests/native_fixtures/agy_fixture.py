@@ -22,7 +22,7 @@ VALUES = {'model': ['gemini-4-neon', 'gemini-4-carbon'], 'thought_level': ['medi
 
 
 def held(what):
-    """Waits while the test holds this step of the account (a file in HOME)."""
+    """Waits while the test holds this step of the account or of a turn (a file in HOME)."""
     hold = pathlib.Path(os.environ.get('HOME', '/nowhere')) / f'hold-{what}'
     while hold.exists():
         hold.with_name(f'at-{what}').touch()
@@ -146,6 +146,7 @@ class Agy(Agent):
         super().update(**u)
 
     def at_work(self, d):
+        held('work')
         tool = 'bg-' + uuid.uuid4().hex[:8]
         if d.get('background'):
             self.update(sessionUpdate='tool_call', toolCallId=tool, name='schedule', title='schedule', status='completed',

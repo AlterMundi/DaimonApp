@@ -1038,6 +1038,84 @@ async fn a_new_core_answer_is_shown_in_the_app_once_with_a_receipt() {
     );
 }
 
+/// Review of #1922, 3: a command's own answer that arrives once the command
+/// was read as unconfirmed, and before the app is told so. The app shows the
+/// notice and then the answer, as the notice says, each once.
+#[tokio::test]
+async fn an_answer_that_arrives_while_its_command_is_told_unconfirmed_follows_it() {
+    let (mut app, _db, _dir, mut driver) = flagged_app();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(json!({"human_id": 100, "chat_id": 100, "topic_id": 1})).unwrap(),
+    );
+    let entry = super::routing::profile(&app.shared).unwrap().entry();
+    app.shared
+        .store
+        .ensure_session(entry, 100, &app.shared.session_defaults)
+        .unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "native-entry")
+        .unwrap();
+    // Taken and started by its entry, which did not confirm it in time.
+    let asked = now() - daimon_engine_flag::COMMAND_WAIT_MS - 1_000;
+    driver.assign(&key(B), Engine::New, asked - 1).unwrap();
+    driver.register_entry(&key(B), "Bee", asked).unwrap();
+    let at = key(entry).as_str().to_owned();
+    let command =
+        json!({"command": "/status", "client_id": "in-9", "return": {"conversation": at}});
+    driver.admit_command(&key(B), "c", &command, asked).unwrap();
+    let taken = driver
+        .claim_conversation(Engine::New, &key(B), asked, 50)
+        .unwrap();
+    assert!(driver.start_command(taken[0].seq, false, asked).unwrap());
+    let closed = app.shared.engine_flag.closed_commands().unwrap();
+    assert!(closed.len() == 1 && closed[0].uncertain, "{closed:?}");
+    let answer = daimon_engine_flag::GatewayDelivery {
+        id: "e-d9".into(),
+        conversation: key(B),
+        surface: "web".into(),
+        destination: at,
+        message: Some("in-9".into()),
+        text: "the answer".into(),
+        part: 0,
+        parts: 1,
+        receipt: None,
+        file: None,
+    };
+    driver.hand_to_gateway(&answer, now()).unwrap();
+    new_core::answer_closed(&app, &closed);
+    for _ in 0..2 {
+        new_core::show_answers(&app);
+        new_core::answer_closed_commands(&app);
+    }
+    let page = app
+        .shared
+        .store
+        .interaction_presentation_page_publications(100, entry, 0, 0, None, None, None, None, false)
+        .unwrap();
+    let mut shown: Vec<(i64, &str)> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "integrator_answer")
+        .map(|i| {
+            (
+                i["sequence"].as_i64().unwrap(),
+                i["preview"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    shown.sort_unstable();
+    assert_eq!(shown.len(), 2, "{page}");
+    assert!(
+        shown[0]
+            .1
+            .contains("/status: its result is not confirmed yet"),
+        "{page}"
+    );
+    assert!(shown[1].1.ends_with("the answer"), "{page}");
+}
+
 /// SabioAstra r3 #1797-4: a new-core answer's file reaches the app as the
 /// file itself: its staged bytes are retained in the app's artifact store and
 /// registered on the answer, once, before the receipt.

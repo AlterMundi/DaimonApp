@@ -50,6 +50,7 @@ use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
 
 pub use commission::Blocked;
+pub(crate) use control::renewed_key;
 pub use control::{
     ControllerToken, GoalChange, GoalReport, HumanGoal, NewConversation, human_renew_reason,
 };
@@ -112,6 +113,11 @@ pub struct CoreConfig {
     /// new external result, before it pauses (the loop brake, #1636):
     /// continuations of a goal no human set, and rounds of consultations.
     pub automatic_limit: u32,
+    /// How long after each failed turn a conversation held for its failed
+    /// automatic turns (#1833) tries one thing that waits, the last wait
+    /// repeated: a failure that ends by itself needs no person to go on.
+    /// Empty: only a person does.
+    pub failure_trials_ms: Vec<u64>,
     /// Consultations in one chain, each opened while serving the one before
     /// (#1679). The next one is refused; the questions are still answered.
     pub consult_chain_limit: u32,
@@ -179,6 +185,7 @@ impl Default for CoreConfig {
             require_conformance: false,
             progress_message: false,
             automatic_limit: 50,
+            failure_trials_ms: [30, 60, 120, 360].map(|m| m * 60 * 1000).into(),
             consult_chain_limit: 5,
             human_goal_limit: 500,
             idle_limit: 5,
@@ -499,14 +506,6 @@ pub(crate) struct Resume {
     pub turn: Option<TurnId>,
 }
 
-/// A session that does not open (#1665).
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Failures {
-    pub count: u32,
-    /// When it is tried again, with a new worker.
-    pub retry_at: Option<Timestamp>,
-}
-
 impl Link {
     pub fn caps(&self) -> Capabilities {
         self.descriptor
@@ -522,8 +521,11 @@ pub struct Core {
     store: Store,
     pub(crate) config: CoreConfig,
     pub(crate) links: BTreeMap<SessionId, Link>,
+    /// The conversations that owe a count of cut trials and have nowhere to
+    /// tell it, until a person's message arrives (not stored).
+    pub(crate) nowhere: BTreeSet<ConversationId>,
     /// The sessions that did not open, and how often in a row (not stored).
-    pub(crate) failures: BTreeMap<SessionId, Failures>,
+    pub(crate) failures: BTreeMap<SessionId, crate::model::Failures>,
     /// How many tools each live turn runs, by its adapter's last word (not
     /// stored: a worker that opens says it again).
     pub(crate) tools: BTreeMap<TurnId, u32>,
@@ -741,6 +743,7 @@ impl Core {
             store,
             config,
             links: BTreeMap::new(),
+            nowhere: BTreeSet::new(),
             failures: BTreeMap::new(),
             tools: BTreeMap::new(),
             to_take_out: BTreeSet::new(),
@@ -1025,6 +1028,9 @@ impl Core {
     /// import restores history, which wakes no goal (#1823 review).
     pub(crate) fn store_original(&mut self, v: Original) {
         self.dirty.insert(("original", v.id.0.clone()));
+        if v.author.is_human() {
+            self.nowhere.remove(&v.conversation);
+        }
         if let Some(key) = &v.dedup {
             self.state
                 .dedup

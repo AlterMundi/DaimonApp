@@ -125,6 +125,8 @@ export function query({ prompt, options }) {
       if (!Array.isArray(x?.still_queued)) return undefined;
       return { still_queued: x.still_queued, ...(Array.isArray(x.cancelled) ? { cancelled: x.cancelled } : {}) };
     },
+    mcpServerStatus: async () => (await control({ subtype: 'mcp_status' })).mcpServers,
+    reconnectMcpServer: async (serverName) => { await control({ subtype: 'mcp_reconnect', serverName }); },
     async* [Symbol.asyncIterator]() {
       for (;;) {
         if (messages.length) { yield messages.shift(); continue; }

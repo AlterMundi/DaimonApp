@@ -15,6 +15,12 @@ M. a topic's sessions have the servers of its list and no other, also after
 H. each topic gets its own Home grant: one without a grant has no publisher.
 P. the account pool's seat is the only way to pay a topic's Claude has, and
    it stays with the session across a restart.
+T. a server of the list that does not connect is told: to the model in every
+   turn, to the person once and once that it is back. The turns run.
+Q. the subagents that a quota cut stopped are named in the next prompt.
+V. another version of the harness than the qualified one: one alert to
+   operations, both in /status and health, and its end when they match.
+S. /status tells the context used, and the models and commands offered.
 F. failed turns in a row: the person is told once in the topic, with the
    cause, across a restart, and once that it answers again.
 
@@ -26,9 +32,11 @@ import json
 import os
 import pathlib
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
 from harness import FakeBot, run  # noqa: E402
@@ -53,6 +61,10 @@ class Topic(Rig):
     def start(self, program=None):
         super().start(program)
         production(self.entry)
+
+    def health(self):
+        with urllib.request.urlopen(self.status + '/v1/health', timeout=10) as r:
+            return json.load(r)
 
 
 def topic(route, adapter=None, **config):
@@ -255,6 +267,147 @@ def moved_servers(route):
             assert not topic_acceptance.lost(had, used(x)), used(x)
 
 
+def server_down(route):
+    core = {'automatic_limit': 99, 'human_goal_limit': 99, 'wait_backoff_ms': 0}
+    with tempfile.TemporaryDirectory(prefix='core-down-') as tmp:
+        down = pathlib.Path(tmp) / 'down'
+        down.touch()
+        chosen = [{'name': 'drive', **SERVER}, {'name': 'notes', **SERVER, 'args': [MCP_SERVER, '--down', str(down)]}]
+        with topic(route, lambda root: {'mcp_servers': listed(root, chosen)}, core=core, alerts=alerts_config()) as x:
+            x.flag('assign', f'{CHAT}:7', 'old')
+            line = 'were not connected when this message was sent: notes.'
+
+            def turn(text):
+                x.say(text)
+                wait(f'{text}: the answer', lambda: settled(x, text))
+                [prompt] = [t for t in history(x) if text in t]
+                states = {s['name']: (s['state'], s.get('connected')) for s in x.health()['mcp_servers']['servers']}
+                assert states['drive'] == ('configured', True), states
+                return prompt.count(line), states['notes']
+            assert turn('Work one') == (1, ('configured', False)), history(x)
+            [told] = wait('the person is told', lambda: x.texts('which did not connect'), 30)
+            assert 'did not connect: notes.' in told, told
+            assert turn('Work two') == (1, ('configured', False)), history(x)
+            x.restart()
+            assert turn('Work three') == (1, ('configured', False)), history(x)
+            # A goal's continuations are turns too.
+            goal = 'Polish it [fixture:slow=500]'
+            x.say(f'/goal {goal}', control={'command': '/goal', 'args': goal})
+            wait('two continuations', lambda: given(x, 'Continue working on the goal') > 1)
+            went_on = [t for t in history(x) if 'Continue working on the goal' in t]
+            assert all(t.count(line) == 1 for t in went_on), went_on
+            assert len(x.texts('which did not connect')) == 1, 'told again'
+            down.unlink()
+            # The same process connects it: with no new session and no restart.
+            wait('it is back', lambda: x.texts('Connected again: notes.'), 30)
+            x.say('/goal clear', control={'command': '/goal', 'args': 'clear'})
+            wait('the goal is over', lambda: x.texts('Goal cleared'))
+            assert turn('Work four') == (0, ('configured', True)), history(x)
+            time.sleep(6)
+            assert (len(x.texts('which did not connect')), len(x.texts('Connected again'))) == (1, 1), 'told again'
+
+
+def server_slow():
+    """One that needs more than a new Claude gets: the turns go without it and
+    the process that is connecting it is never replaced."""
+    core = {'automatic_limit': 99, 'human_goal_limit': 99, 'wait_backoff_ms': 0}
+    slow = {'name': 'notes', **SERVER, 'args': [MCP_SERVER, '--slow', '26']}
+    with topic('claude-agent-sdk', lambda root: {'mcp_servers': listed(root, [slow])}, core=core, alerts=alerts_config()) as x:
+        x.flag('assign', f'{CHAT}:7', 'old')
+        line, pids = 'were not connected when this message was sent: notes.', set()
+
+        def went_on():
+            got = [line in t for t in history(x) if 'Continue working on the goal' in t]
+            if got:
+                pids.add((x.root / 'entry' / 'adapter' / 'claude.pid').read_text())
+            return got
+        goal = 'Polish it [fixture:slow=700]'
+        x.say(f'/goal {goal}', control={'command': '/goal', 'args': goal})
+        wait('continuations with it', lambda: went_on().count(False) > 2, 60)
+        got = went_on()
+        assert got[0] and got == sorted(got, reverse=True), got
+        assert len(pids) == 1, f'the process was replaced: {pids}'
+        wait('the person knows both', lambda: x.texts('Connected again: notes.'), 30)
+        assert (len(x.texts('did not connect: notes.')), len(x.texts('Connected again'))) == (1, 1)
+
+
+def stopped_by_quota():
+    with topic('claude-agent-sdk') as x:
+        x.say('Work one')
+        wait('the answer', lambda: settled(x, 'Work one'))
+        [native] = (x.root / 'entry' / 'adapter').glob('native-*.json')
+        session = native.stem.removeprefix('native-')
+        [transcript] = x.root.glob(f'**/{session}.jsonl')
+        agents = transcript.with_suffix('') / 'subagents'
+        agents.mkdir(parents=True)
+        cut = {'type': 'assistant', 'error': 'rate_limit'}
+        for name, rows in (('a1cut2', [{'type': 'assistant'}, cut]), ('b1went3', [cut, {'type': 'assistant'}]), ('c1cut4', [cut])):
+            (agents / f'agent-{name}.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            time.sleep(0.05)
+        x.say('Work two')
+        wait('the answer', lambda: settled(x, 'Work two'))
+        assert not given(x, 'a1cut2'), 'named with no cut'
+        x.say('Work three [fixture:quota_after_work]')
+        wait('the notice of the cut', lambda: x.texts('nothing is sent again automatically'))
+        x.say('Work four')
+        wait('the answer', lambda: settled(x, 'Work four'))
+        [prompt] = [t for t in history(x) if 'Work four' in t]
+        assert 'stopped at that boundary: c1cut4, a1cut2. Resume' in prompt, prompt
+
+
+def status(x):
+    before = len(x.texts('Status of'))
+    x.say('/status', control={'command': '/status', 'args': ''})
+    return wait('its status', lambda: x.texts('Status of')[before:])[0].splitlines()
+
+
+def another_version():
+    with topic('claude-agent-sdk', alerts=alerts_config()) as x:
+        x.flag('assign', f'{CHAT}:7', 'old')
+        state = x.root / 'entry' / 'adapter'
+        x.say('Work one')
+        wait('the answer', lambda: settled(x, 'Work one'))
+        qualified = x.health()['harness']['qualified']
+        assert x.health()['harness']['version'] == qualified and not any('Harness version' in line for line in status(x))
+        (state / 'claude-version').write_text('9.9.9')
+        x.restart()
+        x.say('Work two')  # The turn runs.
+        wait('the answer', lambda: settled(x, 'Work two'))
+        [opened] = wait('the alert', lambda: published(x), 30)
+        assert (opened['phase'], opened['processing_state']) == ('harness_version', 'open'), opened
+        assert '9.9.9' in opened['summary'] and qualified in opened['summary'] and 'claude_tasks_real.py' in opened['action'], opened
+        assert x.health()['harness']['version'] == '9.9.9', x.health()['harness']
+        assert f'Harness version: 9.9.9, not the qualified one ({qualified})' in status(x), status(x)
+        x.restart()
+        x.say('Work three')
+        wait('the answer', lambda: settled(x, 'Work three'))
+        time.sleep(6)
+        assert len(published(x)) == 1, 'an alert for each start'
+        # It is no reason not to go back to an earlier entry.
+        x.entry.kill()
+        x.entry.wait(10)
+        p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(x.root / 'entry.json')], capture_output=True, text=True, timeout=60)
+        assert json.loads(p.stdout) == {'ok': True, 'blockers': []}, p.stdout
+        assert 'harness_version' not in (x.root / 'entry' / 'alerts.json').read_text()
+        (state / 'claude-version').unlink()
+        x.restart()
+        x.say('Work four')
+        wait('its end', lambda: len(published(x)) == 2, 30)
+        assert published(x)[1]['processing_state'] == 'resolved', published(x)
+        assert not x.texts('9.9.9') or all('Status of' in t for t in x.texts('9.9.9')), 'the person was told'
+
+
+def offered():
+    with topic('claude-agent-sdk') as x:
+        assert 'Context: the harness has told none' in status(x)
+        x.say('Work one')
+        wait('the answer', lambda: settled(x, 'Work one'))
+        lines = status(x)
+        for line in ('Context: 1% used (15 of 200000 tokens)', 'Models it offers: default, one, two',
+                     "The harness's own commands (2, not run from here): compact, context"):
+            assert line in lines, (line, lines)
+
+
 @contextlib.contextmanager
 def codex_home(path):
     was = os.environ.get('CODEX_HOME')
@@ -358,4 +511,9 @@ if __name__ == '__main__':
          ('M Codex: a server the old engine gave and the entry lacks holds the move', lambda: moved_servers('codex')),
          ('H Codex: a topic gets its own Home grant, another gets none', home_grants),
          ("P Claude: the pool's seat is the only way to pay, across a restart", seat),
+         ('T Claude: a server that does not connect is told to the model each turn and once to the person', lambda: server_down('claude-agent-sdk')),
+         ('T Claude: a server slower than a new Claude waits is had by the same process', server_slow),
+         ('Q Claude: the subagents a quota cut stopped are named in the next prompt', stopped_by_quota),
+         ('V Claude: another version than the qualified one is one alert, and shows in /status and health', another_version),
+         ('S Claude: /status tells the context used, the models and the commands', offered),
          ('F a failure streak is told once to the person, and its end', told_of_failures)])

@@ -64,7 +64,7 @@ pub(crate) enum Item {
         op: HumanGoal,
         reply: ReturnAddress,
     },
-    /// The paired human's `/new [NAME]` (also `/clear`): the renewal of `/renew`, and the
+    /// The paired human's `/new [NAME]` (also `/clear`, which takes no name): the renewal of `/renew`, and the
     /// topic's new name once it is renewed (the author verified at ingress).
     New {
         author: Author,
@@ -457,21 +457,20 @@ fn apply(
         } => {
             let settings = known.settings.clone();
             handle.call(move |host: &mut daimon_core::host::Host| {
-                let revision = |host: &daimon_core::host::Host| {
-                    let seen = host.core.observe().conversations;
-                    seen.iter().find(|c| c.id == conv).map(|c| c.revision)
-                };
-                let before = revision(host);
                 let reason = "a new session was asked for (/new)";
                 host.renew_or_tell(&key, &conv, author, reason, reply.clone())?;
-                if name.is_empty() || revision(host) == before {
+                // What the core recorded, not what this pass saw: an entry
+                // lost after the renewal still owes the rename.
+                if name.is_empty() || !host.core.renewed_by(&key)? {
                     return Ok(());
                 }
-                let Some(busy) = commands::rename(&settings, &key, &name, reply.clone())? else {
-                    return Ok(());
-                };
                 let now = host.now();
-                host.core.notify(now, reply, busy).map(|_id| ())
+                let named = format!("{key}:named");
+                host.core
+                    .apply_once(now, &named, |core, now| {
+                        rename_or_tell(core, now, &settings, &key, &name, reply)
+                    })
+                    .map(|_| ())
             })
         }
         Item::Choose { what, args, reply } => {
@@ -496,11 +495,8 @@ fn apply(
         Item::Rename { name, reply } => {
             let settings = known.settings.clone();
             call(handle, move |core, now| {
-                core.apply_once(now, &key.clone(), |core, now| {
-                    match commands::rename(&settings, &key, &name, reply.clone())? {
-                        Some(refused) => core.notify(now, reply, refused).map(|_id| ()),
-                        None => Ok(()),
-                    }
+                core.apply_once(now, &key, |core, now| {
+                    rename_or_tell(core, now, &settings, &key, &name, reply)
                 })
                 .map(|_| ())
             })
@@ -547,18 +543,16 @@ fn apply(
                 }
                 _ => asked_in_app(config, e),
             };
-            let (stop, told, to) = (op == "stop", format!("{key}:told"), conv.clone());
+            let stop = op == "stop";
+            let (at, to, reply) = (key.clone(), conv.clone(), asked.clone());
             let done = call(handle, move |core, now| {
-                let already = core.stop_confirmed(&conv);
-                core.apply_once(now, &key, |core, now| {
-                    control(core, now, &conv, &op, &author, evidence).map(|()| already)
-                })
+                apply_control(core, now, &at, &to, &op, &author, evidence, reply)
             });
             match (done, asked) {
-                (Some(Ok(already)), Some(reply)) if stop => {
-                    tell_stop(handle, &told, &to, already == Some(true), &reply)
+                (Some(Ok(())), Some(reply)) if stop => {
+                    tell_stop(handle, &told_key(&key), &conv, &reply)
                 }
-                (done, _) => done.map(|done| done.map(|_| ())),
+                (done, _) => done,
             }
         }
         Item::Interrupt(at) => call(handle, move |core, now| {
@@ -595,6 +589,22 @@ fn apply(
     settled(e.seq, result)
 }
 
+/// Asks for the topic's new name ([`commands::rename`]); when it is not taken,
+/// whoever asked is told why.
+fn rename_or_tell(
+    core: &mut daimon_core::Core,
+    now: daimon_core::ids::Timestamp,
+    settings: &Settings,
+    key: &str,
+    name: &str,
+    reply: ReturnAddress,
+) -> Result<(), CoreError> {
+    match commands::rename(settings, key, name, reply.clone())? {
+        Some(refused) => core.notify(now, reply, refused).map(|_id| ()),
+        None => Ok(()),
+    }
+}
+
 /// Whether the conversation's own notices, which the core sends to the
 /// surface of its latest message, reach this address.
 fn told_at_home(core: &daimon_core::Core, conv: &ConversationId, reply: &ReturnAddress) -> bool {
@@ -602,21 +612,53 @@ fn told_at_home(core: &daimon_core::Core, conv: &ConversationId, reply: &ReturnA
         .is_some_and(|h| (h.surface, &h.conversation) == (reply.surface, &reply.conversation))
 }
 
-/// What whoever asked a Stop is told at `reply`, beside what the core tells at
-/// the conversation's home. `Ok(None)`: nothing, the core tells it there.
-/// `Err`: it is not confirmed; what to say if it is not soon.
+/// The key under which the answer to a Stop is given once.
+fn told_key(key: &str) -> String {
+    format!("{key}:told")
+}
+
+/// Applies a control, once (`key`). A Stop of a conversation already stopped
+/// is answered at `asked` in the same write: only here is it known that it
+/// was, and the core does not tell it again, so an entry lost right after it
+/// would leave it without an answer (review of #1922, 1). Any other Stop is
+/// answered by [`tell_stop`], which finds what to say again after a crash.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_control(
+    core: &mut daimon_core::Core,
+    now: daimon_core::ids::Timestamp,
+    key: &str,
+    conv: &ConversationId,
+    op: &str,
+    author: &Author,
+    evidence: AuthorEvidence,
+    asked: Option<ReturnAddress>,
+) -> Result<(), CoreError> {
+    core.apply_once(now, key, |core, now| {
+        let already = op == "stop" && core.stop_confirmed(conv);
+        control(core, now, conv, op, author, evidence)?;
+        if let Some(reply) = asked.filter(|_| already) {
+            core.apply_once(now, &told_key(key), |core, now| {
+                // "Stopped. …" as "Already stopped. …".
+                let words = core.stopped_words(conv);
+                let rest = words.strip_prefix('S').unwrap_or(&words);
+                core.notify(now, reply, format!("Already s{rest}"))
+            })?;
+        }
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+/// What whoever asked a Stop that was not confirmed yet is told at `reply`,
+/// beside what the core tells at the conversation's home. `Ok(None)`:
+/// nothing, the core tells it there. `Err`: it is still not confirmed; what
+/// to say if it is not soon.
 pub(crate) fn stop_answer(
     core: &daimon_core::Core,
     conv: &ConversationId,
-    already: bool,
     reply: &ReturnAddress,
 ) -> Result<Option<String>, &'static str> {
-    if already {
-        // "Stopped. …" as "Already stopped. …".
-        let words = core.stopped_words(conv);
-        let rest = words.strip_prefix('S').unwrap_or(&words);
-        Ok(Some(format!("Already s{rest}")))
-    } else if told_at_home(core, conv, reply) {
+    if told_at_home(core, conv, reply) {
         Ok(None)
     } else if core.stop_confirmed(conv) {
         Ok(Some(core.stopped_words(conv)))
@@ -631,7 +673,6 @@ fn tell_stop(
     handle: &HostHandle,
     key: &str,
     conv: &ConversationId,
-    already: bool,
     reply: &ReturnAddress,
 ) -> Option<Result<(), CoreError>> {
     let mut tries = 10;
@@ -639,7 +680,10 @@ fn tell_stop(
         tries -= 1;
         let (key, conv, reply) = (key.to_owned(), conv.clone(), reply.clone());
         let told = call(handle, move |core, now| {
-            let text = match stop_answer(core, &conv, already, &reply) {
+            if core.applied(&key)? {
+                return Ok(true);
+            }
+            let text = match stop_answer(core, &conv, &reply) {
                 Err(_) if tries > 0 => return Ok(false),
                 Err(stopping) => Some(stopping.to_owned()),
                 Ok(text) => text,
@@ -911,11 +955,12 @@ fn command(
             },
             Err(refused) => *refused,
         },
-        ("/new" | "/clear", name) => {
+        (new @ ("/new" | "/clear"), name) => {
             match paired(config, author, &reply, "open a new session here") {
                 Ok(author) => Item::New {
                     author,
-                    name: name.to_owned(),
+                    // Text after `/clear` names nothing, as in the old engine.
+                    name: if new == "/new" { name } else { "" }.to_owned(),
                     reply,
                 },
                 Err(refused) => *refused,

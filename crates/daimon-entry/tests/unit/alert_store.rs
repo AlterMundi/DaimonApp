@@ -43,15 +43,19 @@ fn a_new_kind_is_never_where_an_earlier_entry_reads() {
     // As a build from before the second file left it.
     let all = [
         "goal_recovery",
+        "harness_version",
         "identity",
         "loop_brake",
         "session_start",
         "topic_turns",
     ];
+    let new = ["harness_version", "session_start"]
+        .map(String::from)
+        .to_vec();
     put(dir.path(), "alerts.json", &state(&all));
-    assert_eq!(misplaced(&config), Ok(vec!["session_start".to_string()]));
+    assert_eq!(misplaced(&config), Ok(new.clone()));
     let read = load(&config).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!((read.active.len(), read.outbox.len()), (5, 5));
+    assert_eq!((read.active.len(), read.outbox.len()), (6, 6));
     assert_eq!(save(&config, &read), Ok(()));
     assert_eq!(misplaced(&config), Ok(Vec::new()));
     let old = ["goal_recovery", "identity", "loop_brake", "topic_turns"].map(String::from);
@@ -59,14 +63,13 @@ fn a_new_kind_is_never_where_an_earlier_entry_reads() {
         kinds(dir.path(), "alerts.json"),
         (old.to_vec(), old.to_vec())
     );
-    let new = vec!["session_start".to_string()];
     assert_eq!(kinds(dir.path(), "alerts-later.json"), (new.clone(), new));
     let again = load(&config).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!((&again.active, again.outbox.len()), (&read.active, 5));
+    assert_eq!((&again.active, again.outbox.len()), (&read.active, 6));
     // It ended between the two writes: nothing is owed twice.
     put(dir.path(), "alerts.json", &state(&all));
     let again = load(&config).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(again.outbox.len(), 5);
+    assert_eq!(again.outbox.len(), 6);
 }
 
 /// What only a later entry knows does not keep this one from starting: it is
