@@ -51,6 +51,8 @@ C18. another one opened, or a Stop also after its Resume, ends the wait for
     the next text; the same one opened again does not.
 C19. /status tells the paired human how many wait for them in this topic, with
     a button that opens its list; nothing of it when none does, or to another.
+C20. a text that answers and a Stop behind it, both while the entry is down: it
+    is that answer, read after the Resume; a text after the Stop is not.
 
 usage: j_entry_commands.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -656,6 +658,37 @@ def the_wait_ends():
         assert w.state('Pay C') == still
 
 
+def answered_then_stopped():
+    with Rig() as x:
+        w = Waiting(x, 'Pay A', 'Pay C')
+        # The answer and then the Stop, both while the entry is down: it is that answer, and the daimon reads it after the Resume.
+        asks = w.asked('Pay A')
+        w.acknowledged()
+        x.entry.kill()
+        x.entry.wait(10)
+        w.says('It is paid s1')
+        command(x, '/stop')
+        x.start()
+        shown(x, 'Your answer reached the daimon: ', asks)
+        wait('stopped', lambda: topic(x)['stop_state'] == 'stopped')
+        assert w.state('Pay A') == ('returned', 'done') and not received(x, 'It is paid s1')
+        command(x, '/resume')
+        wait('the daimon reads it', lambda: received(x, 'It is paid s1'))
+        assert quoting(x, 'It is paid s1').startswith(f'Commission {w.ident["Pay A"]}')
+        # The Stop first, and then a text: that one ends the wait.
+        w.asked('Pay C')
+        w.acknowledged()
+        x.entry.kill()
+        x.entry.wait(10)
+        command(x, '/stop')
+        w.says('Go on s2')
+        x.start()
+        wait('stopped', lambda: topic(x)['stop_state'] == 'stopped')
+        command(x, '/resume')
+        w.reads('Go on s2')
+        assert w.state('Pay C') == ('open', 'blocked')
+
+
 def counted():
     with Rig() as x:
         line = 'Te esperan · Waiting for you: '
@@ -792,4 +825,5 @@ if __name__ == '__main__':
          ('C16 a text written before its question was in the chat is not the answer', not_the_answer),
          ('C17 a reply answers what it replies to, never the one asked for last', the_right_one),
          ('C18 another one opened, or a Stop, ends the wait for the next text', the_wait_ends),
-         ('C19 /status says how many wait for the person, with the button of the list', counted)])
+         ('C19 /status says how many wait for the person, with the button of the list', counted),
+         ('C20 a text that waited with a Stop behind it is still the answer it was asked for', answered_then_stopped)])

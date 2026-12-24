@@ -157,7 +157,7 @@ pub(crate) fn run(
         // Only this conversation's items: another conversation owned by the
         // new engine belongs to its own entry.
         let key = ConversationKey::new(&config.conversation.id);
-        let (items, drained) = match flag.with(|s| gather(s, &key)) {
+        let (items, drained, rest) = match flag.with(|s| gather(s, &key)) {
             Some(Ok(got)) => got,
             failed => {
                 // The reserved items could not be read: nothing is claimed or
@@ -183,6 +183,8 @@ pub(crate) fn run(
             .map(|(e, _)| e.seq)
             .collect();
         let mut asked = asked.into_iter();
+        // What waits behind this pass, for a Stop among it.
+        let rest: Vec<_> = rest.iter().map(|e| (e, item(config, e))).collect();
         // Whether every item of the pass was applied (none waits, as a
         // voice being written down does).
         let mut whole = true;
@@ -250,20 +252,13 @@ pub(crate) fn run(
                 };
                 checked = got;
             }
-            // What comes before a Stop of the same pass (all of it waited for
+            // What comes before a Stop that waits too (all of it waited for
             // this entry) begins no turn just to be cut and never answered:
             // that Stop is applied first, and this waits for the Resume. When
-            // the loop gets to the Stop, it is applied already.
+            // the loop gets to the Stop, only what it ends is left to do.
             if begins(&what)
-                && let Some((stop, op)) = next_stop(asked.as_slice())
-                && !apply(
-                    handle,
-                    config,
-                    known,
-                    stop,
-                    op.clone(),
-                    commands::Checked::Needless,
-                )
+                && let Some((stop, op)) = next_stop(asked.as_slice().iter().chain(&rest))
+                && !settled(stop.seq, give_control(handle, config, stop, op))
             {
                 whole = false;
                 break;
@@ -320,15 +315,17 @@ fn begins(what: &Item) -> bool {
 }
 
 /// The Stop among the items that follow, unless a Resume comes before it.
-fn next_stop<'a>(later: &'a [(&'a JournalEntry, Item)]) -> Option<&'a (&'a JournalEntry, Item)> {
-    later
-        .iter()
-        .find(|(_, i)| match i {
-            Item::Resume { .. } => true,
-            Item::Control(op) => op == "stop",
-            _ => false,
-        })
-        .filter(|(_, i)| matches!(i, Item::Control(_)))
+fn next_stop<'a>(
+    later: impl Iterator<Item = &'a (&'a JournalEntry, Item)>,
+) -> Option<(&'a JournalEntry, &'a str)> {
+    for (e, what) in later {
+        match what {
+            Item::Resume { .. } => return None,
+            Item::Control(op) if op == "stop" => return Some((e, op)),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A model or an effort the person chose reaches the harness: its worker
@@ -403,12 +400,12 @@ fn item_key(e: &JournalEntry) -> String {
 /// may be a Stop that a later item must not overtake (review r4, item 1). A
 /// failed fresh claim reserves nothing (one transaction): the reserved items
 /// go on alone.
-/// The items of a pass, and whether its claim took every fresh item there
-/// was (the journal is drained up to now).
+/// The items of a pass, whether its claim took every fresh item there was (the
+/// journal is drained up to now), and else what waits behind them.
 fn gather(
     s: &mut FlagStore,
     key: &ConversationKey,
-) -> Result<(Vec<JournalEntry>, bool), FlagError> {
+) -> Result<(Vec<JournalEntry>, bool, Vec<JournalEntry>), FlagError> {
     const CLAIM: usize = 50;
     let mut items = s.unapplied_conversation(Engine::New, key)?;
     let drained = match s.claim_conversation(Engine::New, key, now(), CLAIM) {
@@ -422,7 +419,13 @@ fn gather(
             false
         }
     };
-    Ok((items, drained))
+    let mut rest = Vec::new();
+    if !drained {
+        let last = items.iter().map(|e| e.seq).max();
+        rest = s.waiting_conversation(Engine::New, key)?;
+        rest.retain(|e| Some(e.seq) > last);
+    }
+    Ok((items, drained, rest))
 }
 
 /// Whether a core call's outcome settles its item: applied, or refused for
@@ -657,26 +660,15 @@ fn apply(
             })
             .map(|_| ())
         }),
-        Item::Control(op) => {
-            let (author, evidence) = who_gave(config, e);
-            let asked = match e.entry {
-                EntryPoint::Telegram => {
-                    Some(home(config, message_of(&e.payload)["message_id"].as_i64()))
-                }
-                _ => asked_in_app(config, e),
-            };
-            let stop = op == "stop";
-            let (at, to, reply) = (key.clone(), conv.clone(), asked.clone());
-            let done = call(handle, move |core, now| {
-                apply_control(core, now, &at, &to, &op, &author, evidence, reply)
-            });
-            match (done, asked) {
-                (Some(Ok(())), Some(reply)) if stop => {
-                    tell_stop(handle, &told_key(&key), &conv, &reply)
-                }
-                (done, _) => done,
-            }
-        }
+        Item::Control(op) => match give_control(handle, config, e, &op) {
+            Some(Ok(())) if op == "stop" => call(handle, move |core, now| {
+                // Here, not where the Stop is given: an answer written before
+                // it still is one, when the Stop went ahead of it.
+                core.apply_once(now, &format!("{key}:ends"), pending::stopped)
+                    .map(|_| ())
+            }),
+            done => done,
+        },
         Item::Interrupt(at) => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| {
                 core.interrupt_turn(now, &conv, daimon_core::ids::Timestamp(at))
@@ -739,6 +731,31 @@ fn told_key(key: &str) -> String {
     format!("{key}:told")
 }
 
+/// Gives a control of the journal to the core, once, and tells who asked.
+fn give_control(
+    handle: &HostHandle,
+    config: &Config,
+    e: &JournalEntry,
+    op: &str,
+) -> Option<Result<(), CoreError>> {
+    let key = item_key(e);
+    let conv = ConversationId::new(&config.conversation.id);
+    let (author, evidence) = who_gave(config, e);
+    let asked = match e.entry {
+        EntryPoint::Telegram => Some(home(config, message_of(&e.payload)["message_id"].as_i64())),
+        _ => asked_in_app(config, e),
+    };
+    let (at, to, reply) = (key.clone(), conv.clone(), asked.clone());
+    let (what, stop) = (op.to_owned(), op == "stop");
+    let done = call(handle, move |core, now| {
+        apply_control(core, now, &at, &to, &what, &author, evidence, reply)
+    });
+    match (done, asked) {
+        (Some(Ok(())), Some(reply)) if stop => tell_stop(handle, &told_key(&key), &conv, &reply),
+        (done, _) => done,
+    }
+}
+
 /// Applies a control, once (`key`). A Stop of a conversation already stopped
 /// is answered at `asked` in the same write: only here is it known that it
 /// was, and the core does not tell it again, so an entry lost right after it
@@ -758,9 +775,6 @@ pub(crate) fn apply_control(
     core.apply_once(now, key, |core, now| {
         let already = op == "stop" && core.stop_confirmed(conv);
         control(core, now, conv, op, author, evidence)?;
-        if op == "stop" {
-            pending::stopped(core, now)?;
-        }
         if let Some(reply) = asked.filter(|_| already) {
             core.apply_once(now, &told_key(key), |core, now| {
                 // "Stopped. …" as "Already stopped. …".

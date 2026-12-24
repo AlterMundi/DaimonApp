@@ -82,7 +82,8 @@ P. "pará", "stop", "basta" and "frená", recognized by the Gateway, each
    goes before them: none begins a turn just to be cut and never answered.
    They are answered once after /resume, whether it waits there too or comes
    later, also when the Stop is a phrase. A message after the Stop waits as
-   ever. One whose turn had begun before the entry went down ends as it did,
+   ever. The Stop is found also behind more messages than the entry takes at a
+   time. One whose turn had begun before the entry went down ends as it did,
    and is not given again.
 
 Rows with coordination on:
@@ -961,16 +962,16 @@ def stop_behind_messages(x):
     def phases(name):
         return [o['phase']['phase'] for o in x.originals(lambda o: o['text'].startswith(f'{name} {ns}'))]
 
-    def waiting(name, *after):
-        """Six messages and what follows them, all while the entry is down. The first one's turn would last."""
+    def waiting(name, *after, many=6):
+        """Some messages and what follows them, all while the entry is down. The first one's turn would last."""
         x.kill()
-        for n in range(6):
+        for n in range(many):
             x.say(f'{name} {ns} part {n}' + (f' [fixture:slow=4000,reply=answer to {name} {ns}]' if n == 0 else ''))
         for text in after:
             x.say(text)
             time.sleep(0.2)
         with contextlib.closing(sqlite3.connect(x.store)) as db:
-            wait('they are journaled', lambda: db.execute('SELECT count(*) FROM journal WHERE conversation=? AND applied=0', (x.rewrite,)).fetchone()[0] == 6 + len(after), 30)
+            wait('they are journaled', lambda: db.execute('SELECT count(*) FROM journal WHERE conversation=? AND applied=0', (x.rewrite,)).fetchone()[0] == many + len(after), 60)
         x.start()
 
     def answered(name):
@@ -987,6 +988,9 @@ def stop_behind_messages(x):
         x.say('/resume')
         counts[name] = [*kept, answered(name)]
         wait('and the one after the Stop', lambda name=name: phases(f'after {name}') == ['answered'], 60)
+    # More of them than an entry takes at a time.
+    waiting('many', '/stop', '/resume', many=56)
+    counts['many'] = answered('many')
     x.say(f'begun {ns} [fixture:slow=60000,reply=answer to begun {ns}]')
     wait('its turn runs', lambda: x.harness_read(f'begun {ns}') == 1, 30)
     x.kill()
@@ -1005,7 +1009,7 @@ def stop_behind_messages(x):
     # Cut, or what its harness had ended meanwhile: never given again.
     counts['begun'] = [phases('begun')[0] in ('answered', 'interrupted', 'uncertain'), x.harness_read(f'begun {ns}'), len(x.posts(f'answer to begun {ns}')) <= 1]
     each = [['queued'], ['queued'], 0, [6, 1, 1]]
-    assert counts == {'resumed': [6, 1, 1], 'stopped': each, 'phrase': each, 'begun': [True, 1, True]}, counts
+    assert counts == {'resumed': [6, 1, 1], 'stopped': each, 'phrase': each, 'many': [56, 1, 1], 'begun': [True, 1, True]}, counts
     report('7 a Stop behind messages that wait for the entry goes before them, and each is answered once after /resume', counts)
 
 

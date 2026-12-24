@@ -618,9 +618,32 @@ fn reserved_items_come_before_fresh_ones() {
     }
     let reserved = s.claim_conversation(Engine::New, &key, 3, 2);
     assert_eq!(reserved.map(|r| r.len()).ok(), Some(2));
-    let (items, _) = gather(&mut s, &key).unwrap_or_else(|e| panic!("{e}"));
+    let (items, drained, rest) = gather(&mut s, &key).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(items.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3]);
     assert_eq!(item(&config(), &items[1]), Item::Control("stop".into()));
+    assert!(drained && rest.is_empty());
+    // More than it takes at a time: what is behind is seen, and not claimed.
+    for n in 4..=60 {
+        let mut u = update(if n == 60 { "/stop" } else { "more" });
+        u["update_id"] = json!(n);
+        let kind = if n == 60 {
+            IngressKind::Control
+        } else {
+            IngressKind::Human
+        };
+        let dedup = format!("tg:{n}");
+        s.admit(&key, Engine::Old, EntryPoint::Telegram, kind, &dedup, &u, 2)
+            .unwrap_or_else(|e| panic!("journaled: {e}"));
+    }
+    let (items, drained, rest) = gather(&mut s, &key).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((items.len(), drained, rest.len()), (53, false, 7));
+    let what: Vec<_> = rest.iter().map(|e| (e, item(&config(), e))).collect();
+    assert_eq!(
+        next_stop(what.iter()).map(|(e, op)| (e.seq, op)),
+        Some((60, "stop"))
+    );
+    let next = s.claim_conversation(Engine::New, &key, 3, 50);
+    assert_eq!(next.map(|n| n.len()).ok(), Some(7));
 }
 
 fn telegram_renew(args: &str, from: Option<i64>) -> Item {
