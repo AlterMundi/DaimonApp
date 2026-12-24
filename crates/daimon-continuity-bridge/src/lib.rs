@@ -606,6 +606,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             // The entry sets it at every start (#1779 review).
             home_surface: None,
             project: None,
+            told_closed: false,
         },
     )?;
     // The topic's durable stop decides whether it is stopped (crosscheck 7a
@@ -729,6 +730,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
         StopRecord {
             confirmed_at: (text(s.get("phase")) == "stopped").then_some(at),
             by: human_author(s.get("human")),
+            evidence: None,
             at,
             said: false,
             resume: None,
@@ -1670,6 +1672,7 @@ fn carry_more(
             commission: None,
             project: None,
             asked_for: None,
+            withdrawn: false,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),

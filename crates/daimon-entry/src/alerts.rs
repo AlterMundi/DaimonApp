@@ -51,12 +51,11 @@
 //! messages and the way out, and one all-clear when it ends (the old
 //! guard's notice, #1900). None of the others is sent to the human here.
 //!
-//! State: `alerts.json` in the entry's directory (written whole, then
-//! renamed into place).
+//! State: `alerts.json` and `alerts-later.json` in the entry's directory
+//! ([`crate::alert_store`]).
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -68,6 +67,7 @@ use daimon_engine_flag::{ConversationKey, EntryPoint, IngressKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::alert_store::{self, load, save};
 use crate::identity::Identity;
 use crate::{Config, Flag, call, now};
 
@@ -187,7 +187,8 @@ impl Stage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Pending {
     pub incident: String,
-    pub kind: Kind,
+    /// The name of its [`Kind`], or of one that only a later entry knows.
+    pub kind: String,
     pub stage: Stage,
     /// The projection.
     pub payload: Value,
@@ -221,7 +222,7 @@ pub(crate) struct GoalChain {
     pub since_ms: u64,
 }
 
-/// What the client keeps (`alerts.json`), written before anything of it is
+/// What the client keeps ([`crate::alert_store`]), written before anything of it is
 /// delivered.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct State {
@@ -238,6 +239,9 @@ pub(crate) struct State {
     /// The active goal's chain of failed continuations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalChain>,
+    /// The episodes of kinds that only a later entry knows, as it left them.
+    #[serde(skip)]
+    pub unknown: BTreeMap<String, Value>,
 }
 
 /// A failure the conversation is in now: its kind and a bounded reason class.
@@ -599,7 +603,7 @@ fn pending(
     });
     Pending {
         incident: incident.to_string(),
-        kind,
+        kind: kind.name().to_string(),
         stage,
         to: general.map(str::to_string),
         told: notice.is_none(),
@@ -870,42 +874,6 @@ pub(crate) fn deliver(
     }
 }
 
-fn path(config: &Config) -> PathBuf {
-    config.dir.join("alerts.json")
-}
-
-/// Reads the state; none yet is the default. A file that cannot be read
-/// refuses the start (an open incident is never forgotten).
-pub(crate) fn load(config: &Config) -> Result<State, String> {
-    let path = path(config);
-    match std::fs::read(&path) {
-        Ok(b) => {
-            serde_json::from_slice(&b).map_err(|e| format!("alerts state {}: {e}", path.display()))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
-        Err(e) => Err(format!("alerts state {}: {e}", path.display())),
-    }
-}
-
-/// Writes the state whole: the new file is synced, renamed into place, and
-/// its directory synced, so a power loss keeps the old or the new one.
-fn save(config: &Config, state: &State) -> Result<(), String> {
-    let path = path(config);
-    let new = path.with_extension("json.new");
-    let body = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
-    let write = || -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&new)?;
-        f.write_all(&body)?;
-        f.sync_all()?;
-        std::fs::rename(&new, &path)?;
-        if let Some(dir) = path.parent() {
-            std::fs::File::open(dir)?.sync_all()?;
-        }
-        Ok(())
-    };
-    write().map_err(|e| e.to_string())
-}
-
 /// The client's loop, for the life of the entry. A decision is written
 /// before it is delivered: while it cannot be written nothing is delivered,
 /// and the write is tried again.
@@ -939,7 +907,7 @@ pub(crate) fn run(
             general.unwrap_or("none")
         );
     }
-    let mut dirty = false;
+    let mut dirty = alert_store::misplaced(config).is_ok_and(|kinds| !kinds.is_empty());
     loop {
         let invalid = identity.and_then(|i| i.invalid());
         let (conv, mut next) = (id.clone(), state.clone());

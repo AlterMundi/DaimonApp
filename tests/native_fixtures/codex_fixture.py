@@ -225,6 +225,8 @@ class AppServer:
                 self.ok(msg, {'data': [{'cwd': self.cwd, 'hooks': hooks, 'warnings': [], 'errors': []}]})
             elif method == 'thread/inject_items':
                 self.injected(msg)
+            elif method == 'model/list':
+                self.ok(msg, {'data': [{'id': m, 'model': m, 'hidden': m == 'two'} for m in ('one', 'two')], 'nextCursor': None})
             elif method == 'skills/list':
                 skills = [{'name': 'fixture-skill', 'description': 'd', 'scope': 'user', 'enabled': True, 'path': '/s', 'pluginId': None}]
                 self.ok(msg, {'data': [{'cwd': cwd, 'skills': skills, 'errors': []} for cwd in p['cwds']]})
@@ -289,6 +291,7 @@ class AppServer:
                             self.native.record['told'].append(entry['value'])
                 self.images(p)
                 self.native.record.setdefault('models', []).append(p.get('model'))
+                self.native.record.setdefault('efforts', []).append(p.get('effort'))
                 text = ''.join(i.get('text', '') for i in p.get('input', []))
                 tid = str(uuid.uuid4())
                 late, self.late = self.late, None

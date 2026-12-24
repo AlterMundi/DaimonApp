@@ -334,11 +334,55 @@ pub(super) fn answer_closed_commands(app: &App) {
     }
 }
 
+/// Takes the names persons gave conversations of the new core: the app lists
+/// and selects a Topic by the name this engine's store has.
+pub(super) fn take_renames(app: &App) {
+    let taken = app.shared.engine_flag.renames().and_then(|renames| {
+        for (conversation, name) in renames {
+            let key =
+                super::telegram_ingress::conversation_key(&conversation).context("Not a Topic")?;
+            app.shared.store.set_explicit_session_title(key, &name)?;
+            app.shared.store.observe_topic(
+                key,
+                Some(&name),
+                None,
+                None,
+                json!({"kind": "rename_receipt", "source": "new_core"}),
+            )?;
+            app.shared.engine_flag.rename_taken(&conversation, &name)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = taken {
+        tracing::warn!("A Topic's new name is not taken yet: {error:#}");
+    }
+}
+
 /// Shows in the app, where it was asked, this Gateway's own answer to what
 /// the app journaled; once per item.
 pub(super) fn answer_in_app(
     app: &App,
     item: &daimon_engine_flag::JournalEntry,
+    text: String,
+) -> Result<()> {
+    answer_at(
+        app,
+        &format!("item-{}", item.seq),
+        &item.conversation,
+        item.payload["return"]["conversation"].as_str(),
+        item.payload["client_id"].as_str(),
+        text,
+    )
+}
+
+/// Shows an answer of `conversation` in the app, once per `id`: at the app
+/// conversation given, else at the general's, to the message `client`.
+pub(super) fn answer_at(
+    app: &App,
+    id: &str,
+    conversation: &daimon_engine_flag::ConversationKey,
+    at: Option<&str>,
+    client: Option<&str>,
     text: String,
 ) -> Result<()> {
     let cfg = app
@@ -348,16 +392,16 @@ pub(super) fn answer_in_app(
         .as_ref()
         .context("Missing integrating entry")?;
     let entry = cfg.entry();
-    let destination = item.payload["return"]["conversation"].as_str().map_or_else(
+    let destination = at.map_or_else(
         || format!("{}:{}", entry.chat_id, entry.thread_id),
         str::to_owned,
     );
     let answer = daimon_engine_flag::GatewayDelivery {
-        id: format!("item-{}", item.seq),
-        conversation: item.conversation.clone(),
+        id: id.to_owned(),
+        conversation: conversation.clone(),
         surface: "web".into(),
         destination,
-        message: item.payload["client_id"].as_str().map(str::to_owned),
+        message: client.map(str::to_owned),
         text,
         part: 0,
         parts: 1,

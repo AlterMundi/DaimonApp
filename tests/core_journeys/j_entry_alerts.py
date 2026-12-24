@@ -43,11 +43,17 @@ A10. a session that does not open (its adapter does not start), with
     messages waiting: one incident and the general told once, also across a
     restart of the entry while it lasts; the first worker that opens it
     resolves both, and the messages are answered.
+A12. that incident, open and not yet accepted, does not keep an earlier entry
+    from taking the conversation back: `alerts.json` holds nothing it does not
+    know, `rollback-check` lets it go and names what is owed, the earlier entry
+    serves and leaves that as it is, and this release then delivers it, and
+    its end. With EARLIER_ENTRY=PATH a real earlier daimon-entry does it.
 
 usage: j_entry_alerts.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
 """
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -393,6 +399,41 @@ def session_does_not_open():
         assert '· resolved]' in ended[0]['payload']['text'] and len(ended) == 1, ended
 
 
+def way_back():
+    # One that does not know `session_start`, where there is one.
+    earlier = os.environ.get('EARLIER_ENTRY')
+    with Rig(alerts=alerts_config(), adapter=breakable, core={'retry_backoff_ms': 400}) as x:
+        x.flag('assign', GENERAL, 'old')
+        (x.root / 'broken').touch()
+        (x.root / 'refuse').touch()
+        x.restart()
+        x.say('Anybody?')
+        [opened] = {json.dumps(p) for p in wait('the incident is offered', lambda: published(x), 30)}
+        opened = json.loads(opened)
+        assert opened['phase'] == 'session_start', opened
+        x.entry.kill()
+        x.entry.wait(10)
+        known, later = (x.root / 'entry' / n for n in ('alerts.json', 'alerts-later.json'))
+        kept = later.read_bytes()
+        assert 'session_start' not in known.read_text() and list(json.loads(kept)['active']) == ['session_start'], known.read_text()
+        p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(x.root / 'entry.json')], capture_output=True, text=True, timeout=60)
+        got = json.loads(p.stdout)
+        assert (p.returncode, got['ok'], got['blockers']) == (0, True, []) and opened['incident_id'] in got['notes'][0], got
+        x.start(earlier)
+        (x.root / 'broken').unlink()
+        wait('the message that waited is answered', lambda: x.texts('Anybody?'), 30)
+        time.sleep(6)
+        offered = len(published(x))
+        assert not earlier or (later.read_bytes() == kept and offered == len(published(x))), later.read_text()
+        (x.root / 'refuse').unlink()
+        x.restart()
+        wait('resolved', lambda: published(x)[-1]['processing_state'] == 'resolved', 30)
+        stages = [(p['incident_id'], p['processing_state']) for p in published(x)[offered:]]
+        assert stages[-2:] == [(opened['incident_id'], 'open'), (opened['incident_id'], 'resolved')], stages
+        [first, ended] = wait('the general hears both', lambda: len(journal(x, GENERAL)) == 2 and journal(x, GENERAL), 30)
+        assert '· open]' in first['payload']['text'] and '· resolved]' in ended['payload']['text'], (first, ended)
+
+
 if __name__ == '__main__':
     run([('A1 a failure streak opens and resolves one incident; the general is told each stage', streak),
          ('A2 a refused open is offered again unchanged; no resolution before it; restarts open nothing', refused_then_accepted),
@@ -404,4 +445,5 @@ if __name__ == '__main__':
          ('A11 an identity no longer valid: it goes on, all are told once, and once when valid', identity_kept),
          ('A8 a duplicate blocked by the writer lock leaves the producer alone', blocked_duplicate),
          ('A9 an incident keeps its general across a configuration change', destination_kept),
-         ('A10 a session that does not open is one incident, told to the general, until one opens', session_does_not_open)])
+         ('A10 a session that does not open is one incident, told to the general, until one opens', session_does_not_open),
+         ('A12 an alert that an earlier entry does not know never blocks the way back to it', way_back)])

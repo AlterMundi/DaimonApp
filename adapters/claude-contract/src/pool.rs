@@ -103,11 +103,34 @@ pub struct Pool {
 }
 
 /// The plan's windows, as the provider and the pool name them.
-pub fn minutes(window: &str) -> Option<u64> {
+fn minutes(window: &str) -> Option<u64> {
     match window {
         "five_hour" => Some(300),
         "seven_day" => Some(10_080),
         _ => None,
+    }
+}
+
+/// How much of a window is used, in percent: all of it where it was refused
+/// without saying.
+fn used(window: &Value) -> Option<f64> {
+    let used = window["utilization"].as_f64().map(|u| u * 100.0);
+    used.or((window["status"] == "rejected").then_some(100.0))
+}
+
+/// The plan's windows a `rate_limit_event` tells of. It says how much of each
+/// is used in `unifiedWindows`, and in its own fields only near a limit; an
+/// earlier version had those fields alone.
+pub fn told(info: &Value) -> Vec<UsageWindow> {
+    let of =
+        |name: &str, w: &Value| UsageWindow::now(minutes(name), used(w), w["resetsAt"].as_u64());
+    match info["unifiedWindows"].as_object() {
+        Some(all) => all.iter().filter_map(|(name, w)| of(name, w)).collect(),
+        None => (info["rateLimitType"]
+            .as_str()
+            .and_then(|name| of(name, info)))
+        .into_iter()
+        .collect(),
     }
 }
 
@@ -120,7 +143,7 @@ fn usage(windows: &Value) -> Vec<UsageWindow> {
         .filter_map(|(name, w)| {
             Some(UsageWindow {
                 minutes: minutes(name)?,
-                used_percent: w["utilization"].as_f64()? * 100.0,
+                used_percent: used(w),
                 resets_at: w["resetsAt"].as_u64()?,
                 seen_at: w["observedAt"].as_u64()?,
             })

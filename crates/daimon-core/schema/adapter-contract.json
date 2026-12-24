@@ -290,6 +290,15 @@
               "$ref": "#/$defs/Spend",
               "description": "Spend so far."
             },
+            "tools": {
+              "description": "How many tools run now, for a person to see (1.16, optional).\nAbsent: the adapter does not say, and what it said stands.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "turn": {
               "$ref": "#/$defs/TurnId",
               "description": "Turn."
@@ -1165,6 +1174,13 @@
               "const": "continue",
               "type": "string"
             },
+            "note": {
+              "description": "What the core says beside the goal, given last in the prompt\n(1.17). Absent: nothing to say.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "project": {
               "anyOf": [
                 {
@@ -1527,6 +1543,29 @@
           "required": [
             "op",
             "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Something waits for the person (1.17): a commission of this\nconversation, blocked from the start and shown to them. `Report`\ncloses it; so can the person, alone.",
+          "properties": {
+            "op": {
+              "const": "for_person",
+              "type": "string"
+            },
+            "what": {
+              "description": "What they are asked to do, decide or give access to.",
+              "type": "string"
+            },
+            "why": {
+              "description": "What is blocked until then, and why.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "what",
+            "why"
           ],
           "type": "object"
         },

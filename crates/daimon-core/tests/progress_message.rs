@@ -8,8 +8,12 @@ use std::collections::BTreeMap;
 
 use common::{Sim, caps};
 use daimon_core::contract::{AdapterEvent, Capabilities, Request, SteerAck};
-use daimon_core::ids::{SessionId, Timestamp, TurnId};
-use daimon_core::model::{DeliveryState, ResultPart, Surface, TurnResult};
+use daimon_core::engine::status_line::StatusEnd;
+use daimon_core::ids::{HumanId, SessionId, Timestamp, TurnId};
+use daimon_core::model::Spend;
+use daimon_core::model::{
+    Author, Delivery, DeliveryState, ProgressText, ResolveAction, ResultPart, Surface, TurnResult,
+};
 use daimon_core::{CoreConfig, Store};
 
 fn plain() -> Capabilities {
@@ -22,6 +26,7 @@ fn plain() -> Capabilities {
 fn config() -> CoreConfig {
     CoreConfig {
         progress_message: true,
+        turn_deadline_ms: 600_000,
         ..common::config()
     }
 }
@@ -204,6 +209,33 @@ fn an_answer_shown_early_is_never_missing_from_the_chat() {
         assert_eq!(chat.all(&mut s), expected);
         assert_eq!(s.outcome_of(&o), "settled");
         assert!(s.core.progress_removals(Surface::Telegram).is_empty());
+    }
+}
+
+#[test]
+fn a_person_who_settles_an_answer_that_may_be_lost_ends_its_removal() {
+    for action in [ResolveAction::Settled, ResolveAction::Dismissed] {
+        let (mut s, mut chat) = (sim(), Chat::default());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "build it");
+        let (turn, _) = s.start(&sid);
+        told(&mut s, &mut chat, &sid, &turn, &["One.", "Built."]);
+        s.outcome(&sid, &turn, completed(&["One.", "Built."]));
+        let now = s.t();
+        let id = s.core.pending_deliveries(Surface::Telegram)[0].id.clone();
+        s.core.delivery_sending(now, &id).unwrap();
+        s.core.delivery_unacknowledged(now, &id).unwrap();
+        let lost = s.obs().deliveries.into_iter().find(|d| d.id == id).unwrap();
+        let attempt = lost.state.attempt().unwrap().clone();
+        let by = Author::Human {
+            id: HumanId::new("100"),
+        };
+        s.core
+            .resolve_delivery(now, (&id, &attempt), action, by, "seen".into())
+            .unwrap();
+        assert_eq!(chat.all(&mut s), ["One.\n\nBuilt."]);
+        let moved = |d: &Delivery| matches!(d.progress, Some(ProgressText::Moved { .. }));
+        assert!(!s.core.observe().deliveries.iter().any(moved));
     }
 }
 
@@ -416,4 +448,109 @@ fn a_message_that_takes_no_edit_is_followed_by_a_new_one() {
     assert_eq!(chat.all(&mut s), ["One.", "Two.\n\nThree."]);
     s.outcome(&sid, &turn, completed(&["One.", "Two.", "Three."]));
     assert_eq!(chat.all(&mut s), ["One.", "Two.", "Three."]);
+}
+
+impl Chat {
+    /// One pass for the status lines.
+    fn lines(&mut self, s: &mut Sim) -> usize {
+        let now = s.t();
+        let due = s.core.status_writes(Surface::Telegram, now);
+        for w in &due {
+            if w.shows {
+                s.core.status_writing(now, w).unwrap();
+            }
+            let id = w.message.parse().unwrap();
+            let end = match self.shown.get_mut(&id) {
+                Some(shown) => {
+                    shown.clone_from(&w.text);
+                    StatusEnd::Done
+                }
+                None => StatusEnd::Never,
+            };
+            s.core.status_written(now, w, end).unwrap();
+        }
+        due.len()
+    }
+}
+
+fn works(s: &mut Sim, sid: &SessionId, turn: &TurnId, tools: Option<u32>) {
+    s.event(
+        sid,
+        AdapterEvent::Work {
+            turn: turn.clone(),
+            spend: Spend::default(),
+            tools,
+        },
+    );
+}
+
+#[test]
+fn a_quiet_turn_has_a_last_line_that_goes_with_the_next_text_and_with_the_turn() {
+    let (mut s, mut chat) = (sim(), Chat::default());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    // No progress message yet: no line, however long it takes.
+    s.advance(20_000);
+    assert_eq!(chat.lines(&mut s), 0);
+    told(&mut s, &mut chat, &sid, &turn, &["One."]);
+    works(&mut s, &sid, &turn, Some(2));
+    s.advance(9_000);
+    assert_eq!(chat.lines(&mut s), 0, "not quiet for long");
+    s.advance(1_000);
+    assert_eq!(chat.lines(&mut s), 1);
+    assert_eq!(
+        chat.all(&mut s),
+        ["One.\n\nWorking · 32 s · 2 tools running"]
+    );
+    s.advance(29_000);
+    assert_eq!(chat.lines(&mut s), 0, "seldom");
+    // An event without a number leaves the last one; one tool ends.
+    works(&mut s, &sid, &turn, None);
+    s.advance(1_000);
+    assert_eq!(chat.lines(&mut s), 1);
+    assert_eq!(
+        chat.all(&mut s),
+        ["One.\n\nWorking · 1 min · 2 tools running"]
+    );
+    // A text takes its place, and another comes after the quiet and the pause.
+    message(&mut s, &sid, &turn, 1, "Two.");
+    s.advance(2_000);
+    chat.pass(&mut s);
+    assert_eq!(chat.all(&mut s), ["One.\n\nTwo."]);
+    works(&mut s, &sid, &turn, Some(0));
+    s.advance(12_000);
+    assert_eq!(chat.lines(&mut s), 0, "seldom, also with a new text");
+    s.advance(20_000);
+    assert_eq!(chat.lines(&mut s), 1);
+    assert_eq!(chat.all(&mut s), ["One.\n\nTwo.\n\nWorking · 1 min"]);
+    s.outcome(&sid, &turn, completed(&["One.", "Two.", "Built."]));
+    chat.pass(&mut s);
+    chat.lines(&mut s);
+    assert_eq!(chat.all(&mut s), ["One.\n\nTwo.", "Built."]);
+    assert_eq!(chat.lines(&mut s), 0);
+}
+
+#[test]
+fn a_message_that_is_full_leaves_no_line_behind_and_a_deleted_one_gets_none() {
+    let (mut s, mut chat) = (sim(), Chat::default());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    let long = "x".repeat(4_000);
+    told(&mut s, &mut chat, &sid, &turn, &[&long]);
+    s.advance(10_000);
+    assert_eq!(chat.lines(&mut s), 1);
+    message(&mut s, &sid, &turn, 1, &"y".repeat(200));
+    s.advance(2_000);
+    chat.pass(&mut s);
+    assert_eq!(chat.lines(&mut s), 1, "out of the one before");
+    assert_eq!(chat.all(&mut s), [long, "y".repeat(200)]);
+    // A person deletes the message: the line brings nothing back.
+    chat.shown.remove(&2);
+    s.advance(60_000);
+    assert_eq!(chat.lines(&mut s), 1);
+    s.advance(60_000);
+    assert_eq!(chat.lines(&mut s), 0);
+    assert_eq!(chat.all(&mut s).len(), 1);
 }

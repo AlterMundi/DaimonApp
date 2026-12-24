@@ -91,7 +91,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 
 from harness import run
-from j_files import BIN, CHAT, THREAD, Rig, wait
+from j_files import BIN, CHAT, THREAD, Rig, kept, wait
 
 HUMAN = 100
 RENDER = """const [module,name]=process.argv.slice(1);const render=require(module)[name];
@@ -758,6 +758,7 @@ def never_input():
         x.say('Show it there too [fixture:reply=Shown in both]')
         wait('the answer in the stream', lambda: any(
             (e['doc'] or {}).get('phase') == 'answered' for e in g.mine()))
+        kept(x)
         shown = g.mine()
         assert {'original', 'reply'} <= {e['kind'] for e in shown}, kinds(shown)
         x.restart()

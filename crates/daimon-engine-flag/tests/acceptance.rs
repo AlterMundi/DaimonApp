@@ -300,6 +300,26 @@ fn used_up<T: std::fmt::Debug>(got: Result<T, FlagError>) {
     }
 }
 
+/// A numbered answer is used up alone; the message as a whole goes with it.
+#[test]
+fn a_numbered_answer_lets_go_of_one_row_of_one_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = FlagStore::open(&dir.path().join("flag.sqlite")).unwrap();
+    let mut go = |key: &str, word: &str| {
+        let accepted = letting_go(&[("tg-poll-ingress", word)]);
+        s.assign_with(
+            &ConversationKey::new(key),
+            Engine::New,
+            || 8,
+            Some(&accepted),
+        )
+    };
+    go("100:8", "telegram:5/7#1").unwrap();
+    used_up(go("100:9", "telegram:5/7#1"));
+    used_up(go("100:9", "telegram:7"));
+    go("100:9", "telegram:5/7#2").unwrap();
+}
+
 /// One message let a topic go without a row: no other topic and no other row
 /// goes with it, whichever way either of them moves.
 #[test]

@@ -682,11 +682,14 @@ class Sdk(Harness):
         self.native.restored([(given[k].get('hookSpecificOutput') or {}).get('additionalContext') for k in ids])
 
     def told_usage(self, d):
-        # One event for each window.
-        for minutes, used, resets in usage(d):
+        # As Claude Code 2.1 sends it far from a limit: how much is used is in
+        # `unifiedWindows` alone (adapters/claude-contract/tests/samples).
+        windows = {{300: 'five_hour', 10080: 'seven_day'}[minutes]: {
+            'utilization': used / 100, 'resetsAt': resets, 'status': 'allowed'} for minutes, used, resets in usage(d)}
+        for name, w in list(windows.items())[:1]:
             self.emit({'type': 'rate_limit_event', 'session_id': self.session, 'rate_limit_info': {
-                'status': 'allowed', 'rateLimitType': {300: 'five_hour', 10080: 'seven_day'}[minutes],
-                'utilization': used / 100, 'resetsAt': resets}})
+                'status': 'allowed', 'resetsAt': w['resetsAt'], 'rateLimitType': name, 'overageStatus': 'rejected',
+                'overageDisabledReason': 'org_level_disabled', 'isUsingOverage': False, 'unifiedWindows': windows}})
 
     def state_changed(self, state):
         """As Claude Code 2.1.354 tells whoever asks for it: `running` from the
@@ -940,7 +943,9 @@ class Sdk(Harness):
                                 self.hooks[cb] = event
                     if self.seat and (slow := pathlib.Path(self.seat) / 'slow-start').exists():
                         time.sleep(float(slow.read_text()))
-                    self.respond(ev['request_id'], {'commands': []})
+                    self.respond(ev['request_id'], {'commands': [], 'models': [
+                        {'value': 'default', 'resolvedModel': 'fixture-one'}, {'value': 'one', 'resolvedModel': 'fixture-one'},
+                        {'value': 'two'}]})
                 elif req.get('subtype') == 'interrupt':
                     self.end_agents()
                     self.receipt(ev)

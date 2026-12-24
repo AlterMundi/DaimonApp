@@ -842,6 +842,22 @@ pub struct Turn {
     /// written once, so every reader of the result is told the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_line: Option<crate::provenance::Statement>,
+    /// The status line of its progress message (#1931).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_line: Option<StatusLine>,
+}
+
+/// The last line of a turn's progress message: state, time and tools (#1931).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StatusLine {
+    /// When it was last written.
+    pub at: Timestamp,
+    /// The message that may hold it now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// A message that is gone, or takes no edit: it gets none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub never: Option<String>,
 }
 
 /// The moments a turn's time is measured from, on the listened clock.
@@ -1413,6 +1429,11 @@ pub struct Consultation {
     /// Absent: that work had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_for: Option<ProjectMark>,
+    /// Whoever asked withdrew it, by its own word: what still comes for it is
+    /// not given. Written with that word and never cleared. One closed with
+    /// `declined` before a withdrawal existed was only closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
 }
 
 impl Consultation {
@@ -1433,14 +1454,6 @@ impl Consultation {
             (None, ConsultationState::Returned { .. }) => CommissionState::Done,
             (None, _) => CommissionState::Asked,
         }
-    }
-
-    /// Whether whoever asked withdrew it, for one asked outside this core: a
-    /// `declined` of whoever serves it comes as a return, never as a report.
-    pub fn withdrawn(&self) -> bool {
-        let last = self.commission.as_ref().and_then(|m| m.reports.last());
-        self.state != ConsultationState::Open
-            && last.is_some_and(|r| r.state == ReportState::Declined)
     }
 
     /// The external work or the condition it waits for, when nobody was
@@ -1504,6 +1517,20 @@ pub struct Commission {
     /// the harness does it first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<TaskEnd>,
+    /// The person took it off their list by themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_off: Option<TakenOff>,
+}
+
+/// The person closed a blocked commission alone. The conversation learns of
+/// it with its next turn, and is not woken for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TakenOff {
+    /// When.
+    pub at: Timestamp,
+    /// The turn that carried the word. One that never did its work did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<TurnId>,
 }
 
 /// Where a commission stands.
@@ -2037,6 +2064,9 @@ pub struct RestoredFile {
 pub struct StopRecord {
     /// Who stopped it.
     pub by: Author,
+    /// What the door said of `by`, when it said anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<AuthorEvidence>,
     /// When the stop was requested; from then on it is durable and nothing
     /// new starts.
     pub at: Timestamp,
@@ -2118,6 +2148,11 @@ pub struct Conversation {
     /// The project it works for unless an original names another (#1914).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Its human was told that its session does not open, and not yet that one
+    /// opened (#1900). Of the conversation, not of one session or one run of
+    /// the entry: a renewed session, or the next start, may be what ends it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told_closed: bool,
 }
 
 /// A text a native session wrote outside any turn, kept until the request

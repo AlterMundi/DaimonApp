@@ -1147,7 +1147,14 @@ fn goal_commands_are_answered_once_with_what_they_did() {
                 resume_and_tell_goal(core, now, &conv, &author, reply)
             }),
             Item::Control(op) => core.apply_once(now, key, |core, now| {
-                control(core, now, &conv, &op, &crate::human(&c))
+                control(
+                    core,
+                    now,
+                    &conv,
+                    &op,
+                    &crate::human(&c),
+                    AuthorEvidence::Carried,
+                )
             }),
             other => panic!("{other:?}"),
         }
@@ -1215,8 +1222,15 @@ fn a_stop_is_told_once_where_it_was_asked() {
             for (now, start) in [(3, "Stopped. "), (4, "Already stopped. ")] {
                 let before = core.observe().deliveries.len();
                 let already = core.stop_confirmed(&conv);
-                control(&mut core, Timestamp(now), &conv, "stop", &crate::human(&c))
-                    .unwrap_or_else(|e| panic!("{e}"));
+                control(
+                    &mut core,
+                    Timestamp(now),
+                    &conv,
+                    "stop",
+                    &crate::human(&c),
+                    AuthorEvidence::Carried,
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
                 match stop_answer(&core, &conv, already, asked) {
                     Ok(Some(text)) => {
                         let told = core.notify(Timestamp(now), asked.clone(), text);
@@ -1499,6 +1513,84 @@ fn a_command_is_the_same_on_telegram_and_in_the_app() {
     assert!(matches!(item(&c, &e), Item::Refused(_)));
 }
 
+/// `/model`, `/effort` (also `/think`), `/rename` and `/new` (also
+/// `/clear`) change the conversation only for its paired human, whatever surface they come from,
+/// and `/pending` tells what waits for them to them alone;
+/// anyone may see the model. Each is the same command on Telegram, typed in
+/// the app and with this Topic selected there.
+#[test]
+fn only_the_paired_human_changes_model_name_or_session() {
+    type Door<'a> = &'a dyn Fn(Value, &str, &str) -> Item;
+    let c = config();
+    let web = |author: Value, name: &str, args: &str| {
+        let p = json!({"op": "command", "command": name, "args": args, "author": author,
+                       "client_id": "a1", "return": {"surface": "web", "conversation": "100:1", "message": "a1"}});
+        item(&c, &entry(EntryPoint::Web, IngressKind::Control, p))
+    };
+    let typed = |author: Value, name: &str, args: &str| {
+        let p = json!({"text": format!("{name} {args}"), "author": author, "client_id": "a2"});
+        item(&c, &entry(EntryPoint::Web, IngressKind::Human, p))
+    };
+    let telegram = |author: Value, name: &str, args: &str| {
+        let control = json!({"command": name, "args": args});
+        let mut u = recognized_update(&format!("{name} {args}"), control);
+        u["message"]["from"]["id"] = author;
+        item(&c, &entry(EntryPoint::Telegram, IngressKind::Control, u))
+    };
+    let doors: [Door; 3] = [&web, &typed, &telegram];
+    for (n, door) in doors.iter().enumerate() {
+        let is = |name: &str, args: &str| door(json!(100), name, args);
+        assert!(matches!(is("/model", "m-2"),
+            Item::Choose { what: Choose::Model, args, .. } if args == "m-2"));
+        for name in ["/effort", "/think"] {
+            assert!(matches!(
+                is(name, "high"),
+                Item::Choose {
+                    what: Choose::Effort,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(is("/rename", "Plan B"), Item::Rename { name, .. } if name == "Plan B"));
+        for new in ["/new", "/clear"] {
+            assert!(matches!(is(new, "Plan B"), Item::New { name, .. } if name == "Plan B"));
+            assert!(matches!(is(new, ""), Item::New { name, .. } if name.is_empty()));
+        }
+        assert!(matches!(is("/pending", ""), Item::Pending { .. }));
+        for args in ["done 7", "Done  #7"] {
+            assert!(
+                matches!(is("/pending", args), Item::PendingDone { item, .. } if item == "7"),
+                "door {n} {args}"
+            );
+        }
+        for args in ["done", "7", "done 7 8", "cancel 7"] {
+            assert!(
+                matches!(is("/pending", args), Item::Tell(_, t) if t.starts_with("Nothing was changed.")),
+                "door {n} {args}"
+            );
+        }
+        for (name, args) in [
+            ("/pending", ""),
+            ("/pending", "done 7"),
+            ("/model", "m-2"),
+            ("/think", "high"),
+            ("/rename", "x"),
+            ("/new", ""),
+            ("/clear", ""),
+        ] {
+            let got = door(json!(999), name, args);
+            assert!(
+                matches!(&got, Item::Tell(_, t) if t.starts_with("Only the paired human can")),
+                "door {n} {name}: {got:?}"
+            );
+        }
+        assert!(matches!(
+            door(json!(999), "/model", ""),
+            Item::Choose { .. }
+        ));
+    }
+}
+
 /// #1922 review, 4: what a person typed is echoed shortened, and a request's
 /// post counts Telegram's units, so either fits one message.
 #[test]
@@ -1507,6 +1599,52 @@ fn an_echoed_text_fits_a_message() {
     assert_eq!(asked("/fork", ""), "The command /fork");
     let long = unavailable_text(&asked("/fork", &"🐆 ñ ".repeat(8_000)));
     assert!(units(&long) < 500 && long.contains('…'), "{long}");
+}
+
+/// A Stop is recorded as given by the sender its door carried. A door that
+/// names nobody still stops, and the record says that its author is presumed.
+#[test]
+fn a_stop_names_who_gave_it_or_says_it_is_presumed() {
+    let c = config();
+    let from = |door, payload| {
+        let e = entry(door, IngressKind::Control, payload);
+        assert_eq!(item(&c, &e), Item::Control("stop".into()));
+        who_gave(&c, &e)
+    };
+    let person = |id: &str| Author::Human {
+        id: HumanId::new(id),
+    };
+    let mut other = update("/stop");
+    other["message"]["from"]["id"] = json!(200);
+    let mut nobody = update("/stop");
+    nobody["message"]["from"] = Value::Null;
+    let web = json!({"op": "stop", "author": 100});
+    let socket = json!({"op": "stop", "command": "topics interrupt-turn"});
+    for (door, payload, who) in [
+        (
+            EntryPoint::Telegram,
+            update("/stop"),
+            ("100", AuthorEvidence::Carried),
+        ),
+        (
+            EntryPoint::Telegram,
+            other,
+            ("200", AuthorEvidence::Carried),
+        ),
+        (
+            EntryPoint::Telegram,
+            nobody,
+            ("100", AuthorEvidence::Presumed),
+        ),
+        (EntryPoint::Web, web, ("100", AuthorEvidence::Carried)),
+        (
+            EntryPoint::OwnerSocket,
+            socket,
+            ("100", AuthorEvidence::Presumed),
+        ),
+    ] {
+        assert_eq!(from(door, payload), (person(who.0), who.1));
+    }
 }
 
 /// What a person forwards is quoted: it is told with who wrote it, with its

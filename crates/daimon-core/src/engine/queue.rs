@@ -318,10 +318,13 @@ impl Core {
         let resume = stop.resume.take_if(|_| rests);
         stop.said |= !rests;
         stop.confirmed_at = rests.then_some(self.now);
+        let (by, evidence) = (Some(stop.by.clone()), stop.evidence);
         self.put_conversation(conv);
         self.emit(EventKind::StopChanged {
             conversation: id.clone(),
             stopped: true,
+            by,
+            evidence,
         });
         if !rests {
             return; // Nothing the human does not know.
@@ -381,7 +384,7 @@ impl Core {
             self.resume.remove(id);
             return;
         }
-        if self.held(&conv.id, &sid) {
+        if self.held(&conv.id, &sid) || self.restart_due(id, &sid) {
             return;
         }
         if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
@@ -722,6 +725,11 @@ impl Core {
         if cut && let Some(last) = inputs.last_mut() {
             last.text.push_str(CUT_BEFORE);
         }
+        if let Some(last) = inputs.last_mut()
+            && let Some(note) = self.taken_off_note(conv, &turn_id)
+        {
+            last.text.push_str(&note);
+        }
         self.put_turn(Turn {
             id: turn_id.clone(),
             session: sid.clone(),
@@ -744,6 +752,7 @@ impl Core {
             messages: 0,
             project: of,
             project_line: None,
+            status_line: None,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),

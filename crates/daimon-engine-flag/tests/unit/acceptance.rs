@@ -133,6 +133,55 @@ fn a_word_lets_go_of_its_row_only_and_never_in_bulk() {
     assert_eq!(both.map(|a| a.words.len()), Ok(2));
 }
 
+/// Two numbered answers of one message are two words; the whole message and
+/// one of them, or one of them to another question, are the same one.
+#[test]
+fn a_numbered_answer_is_one_word() {
+    let c = catalog(&[
+        &row("x", "— | telegram: missing | missing | always | — | —"),
+        &row("y", "— | telegram: missing | missing | always | — | —"),
+    ]);
+    let judged = |c: &str, x: &str, y: &str| judge(c, |r| r["words"] = json!({"x": x, "y": y}));
+    assert!(judged(&c, "telegram:5/7#1", "telegram:5/7#2").is_ok());
+    for (x, y) in [
+        ("telegram:5/7#1", "telegram:5/7#1"),
+        ("telegram:5/7#1", "telegram:6/7#1"),
+        ("telegram:7", "telegram:5/7#1"),
+        ("telegram:5/7#1", "telegram:7"),
+    ] {
+        assert!(
+            refusal(judged(&c, x, y)).contains("more than one row"),
+            "{x} {y}"
+        );
+    }
+    for bad in [
+        "telegram:7#1",
+        "telegram:5/7",
+        "telegram:5/7#0",
+        "telegram:5/7#",
+        "telegram:05/7#1",
+    ] {
+        assert!(
+            refusal(judged(&c, "telegram:9", bad)).contains("cites no message"),
+            "{bad}"
+        );
+    }
+    for (cited, free) in [
+        ("telegram:7", false),
+        ("telegram:5/7#1", false),
+        ("telegram:5/7#3", true),
+    ] {
+        let listed = catalog(&[
+            &c,
+            &format!(
+                "| z | s | o | drop | P | core | — | — | — | — | — | — | 2026-12-23 {cited} class |"
+            ),
+        ]);
+        let got = judged(&listed, "telegram:5/7#1", "telegram:5/7#2");
+        assert_eq!(got.is_ok(), free, "{cited}: {got:?}");
+    }
+}
+
 /// No row carries the word for a move: it is given at the move, in a message
 /// the catalog cites nowhere, the row's own decision included.
 #[test]
