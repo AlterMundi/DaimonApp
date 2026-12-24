@@ -43,8 +43,10 @@ here; do the long work in its own topic.
   goal of the topic you name: `goal_get` first, then the change with
   `if_revision`. A goal the human paused in its topic you may only resume, and
   only in the turn of a message in which they ask you to, with nothing else
-  in it: not a topic's answer, nor your goal's work. When that is refused, say
-  so and ask them to repeat it. A topic they stopped only they resume, there.
+  in it: not a topic's answer, nor your goal's work. When that is refused
+  because the turn had something else, the core gives you their message again,
+  alone: resume it there, and do nothing else of it again. A topic they stopped
+  only they resume, there.
   `status` reads this conversation's status.
 - `gateway` (when the owner's MCP list gives it), the Gateway's general
   duties: one `interaction_controller` tool

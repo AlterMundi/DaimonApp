@@ -588,6 +588,10 @@ pub struct Original {
     /// entry's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commission: Option<Commission>,
+    /// The person's message this one is again: given alone, because it asked
+    /// for what only a turn of theirs alone may do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<OriginalId>,
 }
 
 /// The wake class of an original (#1823, heartbeat design §9.3, §10.1).
@@ -1446,6 +1450,11 @@ pub struct Consultation {
     /// daimon's general conversation: only then does it lift their pause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_asked: Option<PersonAsked>,
+    /// The messages of the paired person in the turn that asked to resume a
+    /// goal, where it read something else too: if only that refuses it, they
+    /// are given again, alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_turn: Vec<OriginalId>,
 }
 
 /// Who asked the general conversation for something, and through where, for
@@ -1457,6 +1466,9 @@ pub struct PersonAsked {
     pub name: Option<String>,
     /// The client they wrote from (`telegram`, `daimonapp-web`, `holodeck`).
     pub through: String,
+    /// When they wrote it: a pause of theirs that came later holds.
+    #[serde(default)]
+    pub at: Timestamp,
 }
 
 impl PersonAsked {
@@ -1687,6 +1699,10 @@ pub struct Report {
     /// person.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub for_another: bool,
+    /// Declined because a person paused that goal then, and nobody but them
+    /// may ask to resume it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_paused_at: Option<Timestamp>,
 }
 
 impl Report {

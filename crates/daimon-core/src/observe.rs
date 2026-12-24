@@ -152,6 +152,9 @@ pub struct OriginalView {
     /// The commission of a request of another entry served here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commission: Option<Commission>,
+    /// The person's message this one gives again, alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<OriginalId>,
 }
 
 /// One turn's answer to one original, as authored: its parts in order, all
@@ -761,6 +764,7 @@ impl Core {
                     receipts: o.receipts.clone(),
                     dedup: o.dedup.clone(),
                     commission: o.commission.clone(),
+                    again: o.again.clone(),
                 }
             })
             .collect();

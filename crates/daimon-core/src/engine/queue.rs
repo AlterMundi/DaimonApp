@@ -106,6 +106,9 @@ fn files_fit() -> impl FnMut(&Original) -> bool {
     }
 }
 
+/// What the model reads after a message of a person's that is given again.
+const AGAIN: &str = "\n[core: you already had this message, in a turn that read something else too, and all it asked for was attended there except this: a goal that this person paused was not resumed, because only a message of theirs, alone, may ask for it. If this message asks to resume one, do it now with goal_resume and `conversation`, and say what came of it. If it does not, resume nothing. Do nothing else of it again.]";
+
 /// Admission order: the reception receipt, then the id. It travels with
 /// the original through a handover; the id alone does not order originals
 /// admitted under different id spaces (core-spec §5.1, M4).
@@ -182,6 +185,7 @@ impl Core {
             dedup: incoming.dedup,
             envelope: incoming.envelope,
             commission: None,
+            again: None,
         };
         self.put_original(original);
         self.emit(EventKind::OriginalReceived {
@@ -533,7 +537,10 @@ impl Core {
         class
             .iter()
             .filter(|o| {
-                o.audience == lead.audience && destination(o) == destination(lead) && !alone(o)
+                o.audience == lead.audience
+                    && destination(o) == destination(lead)
+                    && !alone(o)
+                    && o.again.is_some() == lead.again.is_some()
             })
             .take_while(|o| fits(o))
             .map(|o| o.id.clone())
@@ -686,6 +693,9 @@ impl Core {
             if o.author.is_human() && rested.iter().any(|(from, to)| *from <= at && at <= *to) {
                 input.text = during_turn(&input.text);
             }
+            if o.again.is_some() {
+                input.text.push_str(AGAIN);
+            }
             if let Some(note) = self.commission_note(&o) {
                 input.text.push_str(&note);
             }
@@ -788,6 +798,10 @@ impl Core {
         if turn.interrupt_requested.is_some() {
             return;
         }
+        // Nor into one that gives a person's message again, alone.
+        if self.gives_again(turn) {
+            return;
+        }
         // Only originals for the turn's own audience are steered into it.
         let lead = turn
             .originals
@@ -826,6 +840,7 @@ impl Core {
                 &o.conversation == conv
                     && o.phase == Phase::Queued
                     && first_class(o)
+                    && o.again.is_none()
                     && !self.waits_for_input(o)
                     && !self.waits_on_failures(o)
                     && o.audience == turn_audience
@@ -881,6 +896,14 @@ impl Core {
                 },
             );
         }
+    }
+
+    /// Whether a turn gives a person's message again, only for them to resume
+    /// a goal they paused.
+    pub(super) fn gives_again(&self, turn: &Turn) -> bool {
+        let again =
+            |o: &OriginalId| (self.state.originals.get(o)).is_some_and(|o| o.again.is_some());
+        turn.originals.iter().any(again)
     }
 
     /// Whether a running turn serves an internal item answered elsewhere

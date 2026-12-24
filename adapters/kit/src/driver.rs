@@ -3342,7 +3342,7 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
         }
         R::NotDeclared => "This harness's adapter does not offer controller tools.",
         R::OutOfScope => {
-            "An arbiter answers once, with no goal and no forwarding: answer in this turn; the goal tools work in this conversation's other turns."
+            "An arbiter answers once, with no goal and no forwarding: answer in this turn; the goal tools work in this conversation's other turns. In the turn that gives a person's message again, only the goal it asks to resume is left: do nothing else of it."
         }
         R::Unreachable => {
             "That conversation is not reachable from this one: consult one it can reach."

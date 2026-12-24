@@ -29,6 +29,7 @@ mod restart;
 mod sessions;
 pub mod status_line;
 mod topic_goal;
+pub use topic_goal::GIVEN_AGAIN;
 mod topics;
 mod turns;
 mod wait;

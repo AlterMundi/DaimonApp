@@ -790,6 +790,7 @@ impl Core {
             }
             // What it asked for and was not started yet never starts.
             core.withdraw_topics(conversation);
+            core.drop_given_again(conversation);
             // A check out for its goal's wait is part of what may still run.
             core.cancel_checks(conversation);
             if let Some(t) = core.live_turn_of(conversation) {
@@ -1190,12 +1191,16 @@ impl Core {
                                 stop.paused_goal = None;
                             }
                             core.put_conversation(conv);
-                            if let Some(mut g) = core.state.goals.get(conversation).cloned() {
-                                g.paused_by = Some(by.clone());
-                                g.updated_by = by.clone();
-                                g.updated_at = core.now;
-                                core.put_goal(g);
-                            }
+                        }
+                        // Said again, it is theirs and as of now: no earlier
+                        // word of theirs lifts it.
+                        if let Some(mut g) = core.state.goals.get(conversation).cloned() {
+                            g.paused_by = Some(by.clone());
+                            g.updated_by = by.clone();
+                            g.updated_at = core.now;
+                            core.put_goal(g);
+                        }
+                        if held {
                             GoalChange::Paused
                         } else {
                             GoalChange::NotActive
@@ -1964,6 +1969,16 @@ impl Core {
             if conv.stop.is_some() {
                 return refused(ControllerRefusal::Paused);
             }
+            // A message given again is for a paused goal alone: what else it
+            // asked for was done in the turn that read it first.
+            let left = match &op {
+                ControllerOp::TopicGoal { change, .. } => change.resumes() || change.shows(),
+                ControllerOp::Report { .. } => true,
+                _ => false,
+            };
+            if !left && live.as_ref().is_some_and(|t| self.gives_again(t)) {
+                return refused(ControllerRefusal::OutOfScope);
+            }
         }
         // A continuation works for the goal revision it was opened for, as
         // Prepared checks (review of #1798, round 4): once the goal was
@@ -2329,6 +2344,7 @@ impl Core {
             dedup: None,
             envelope: None,
             commission: None,
+            again: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: c.request.clone(),
@@ -2386,6 +2402,7 @@ impl Core {
             goal_change: None,
             goal_ask: None,
             person_asked: None,
+            shared_turn: Vec::new(),
             handed: None,
             answered_for: None,
         };
@@ -3083,6 +3100,7 @@ impl Core {
             dedup,
             envelope: None,
             commission: None,
+            again: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: id,

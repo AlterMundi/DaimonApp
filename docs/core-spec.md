@@ -959,7 +959,8 @@ change)` controller call (1.21) changes another conversation's goal, on the
 person's word or by their standing grant, never for somebody else: a consultation the other
 core applies and answers with no turn. A goal a person paused stays, except
 that the daimon's general conversation resumes it in the turn of a message in
-which the person asks for it, with nothing else in that turn. From 1.26
+which the person asks for it, with nothing else in that turn; one
+that shared its turn is given again, once and alone, for that. From 1.26
 the change may be `show`, which changes nothing and answers how the goal
 stands with its revision, or `if_revision(revision, then)`, applied only while
 the goal is at that revision; an earlier core is asked either in words. The `held_consult(to,

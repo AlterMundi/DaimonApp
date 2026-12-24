@@ -126,7 +126,8 @@ impl Core {
             at: self.now,
             turn: None,
             for_another: false,
-        });
+            person_paused_at: None,
+});
         o.commission = Some(m);
         self.put_original(o);
         self.release_obligation(request);
