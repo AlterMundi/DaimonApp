@@ -905,6 +905,8 @@ def v22():
         shut = lambda: posts(x, 61, 'I could not open this Topic')  # noqa: E731
         wait('the one moved by hand is told', shut, 120)
         wait('and who does it', lambda: x.harness_read('Nobody but you opens it') == 1, 60)
+        x.j.admit('Not yet', topic=60)
+        wait('it is told that it opens', lambda: gateway(x, 60, 'I am opening it'), 30)
         x.j.admit('/stop', topic=60)
         wait('the Stop is told', lambda: gateway(x, 60, 'I do not open this Topic'), 60)
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
@@ -915,8 +917,8 @@ def v22():
         time.sleep(5)
         counts = {'by_hand': [len(shut()), 'writing again does not open it' in shut()[0], 'If you write again' in shut()[0]], 'stopped': len(gateway(x, 60, 'This Topic is stopped')),
                   'opening': len(gateway(x, 60, 'I am opening it')), 'answers': len(posts(x, 60, 'the word is tamarind')), 'old_turns': turns(x, since)}
-        # The sentence of /resume is only there if it was still asleep then.
-        assert counts == {'by_hand': [1, True, False], 'stopped': 1, 'opening': counts['opening'], 'answers': 1, 'old_turns': 0} and counts['opening'] <= 1, counts
+        # That of the first one, and that of /resume if it was still asleep then.
+        assert counts == {'by_hand': [1, True, False], 'stopped': 1, 'opening': counts['opening'], 'answers': 1, 'old_turns': 0} and counts['opening'] in (1, 2), counts
         report('V22 with the old engine off, what is said of one moved by hand and of one stopped is what happens', counts)
 
 
