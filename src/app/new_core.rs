@@ -408,9 +408,9 @@ pub(super) fn asleep_text(
     if opens {
         if stop {
             return Some(if spanish {
-                "Listo: no abro este Topic. Lo que escribiste queda guardado, y se abre cuando vuelvas a escribir."
+                "Listo: no abro este Topic. Lo que escribiste queda guardado. Para seguir, mandá /resume y lo abro."
             } else {
-                "Done: I do not open this Topic. What you wrote is kept, and it opens when you write again."
+                "Done: I do not open this Topic. What you wrote is kept. To go on, send /resume and I open it."
             });
         }
         let id = crate::engine_flag::key(k);

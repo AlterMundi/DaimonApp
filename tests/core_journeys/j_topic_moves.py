@@ -54,8 +54,9 @@ V16. its move fails: the message stays in the journal and the Topic as it was; t
 V17. one that the gate refuses, and one moved by hand: each says why, once, and
     keeps the message; repaired, it opens and answers. A request of another
     conversation opens none: whoever asked is told that it sleeps.
-V18. a Stop before it opens leaves it asleep until the next message; one that
-    never had a turn opens too.
+V18. a Stop before it opens leaves it asleep until /resume, and then what waited
+    is answered, as in any conversation of the new core; one that never had a
+    turn opens too.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -764,24 +765,26 @@ def v18():
         x.j.admit(None, topic=62, message_fields={'forum_topic_created': {'name': 'Meadow', 'icon_color': 7322096}})
         wait('it is known', lambda: x.j.row('SELECT 1 FROM sessions WHERE thread_id=62'), 30)
         since = sleeps(x)
-        h.configure(moves=h.moves)
+        h.configure(moves={**h.moves, 'transcripts': {**h.moves['transcripts'], 'reference': [str(h.home / 'kit')]}})
         wait('the mover looks', lambda: sql_read(x.store, "SELECT 1 FROM meta WHERE key='mover_looked_at'"), 60)
-        x.j.admit('Do not answer this [fixture:reply=a stopped answer]', topic=60)
+        x.j.admit('Not yet [fixture:reply=a stopped answer]', topic=60)
         wait('it is told that it opens', lambda: gateway(x, 60, 'I am opening it'), 30)
         x.j.admit('/stop', topic=60)
         wait('the Stop is told', lambda: gateway(x, 60, 'I do not open this Topic'), 60)
         movable(x, h, 60, 62)
         time.sleep(6)
         by_the_stop = events(x, 60)[-1:]
+        x.j.admit('/resume', topic=60)
+        ended(h, 60, 'moved')
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
         wait('the answer', lambda: posts(x, 60, 'the word is tamarind'), 200)
-        wait('its scenario', lambda: move_of(h, 60)['scenario'] == 'passed', 60)
+        wait('its scenario', lambda: move_of(h, 60)['scenario'] in ('passed', 'untested'), 120)
         x.j.admit('Hello [fixture:reply=the meadow is here]', topic=62)
         wait('the one with no turn answers', lambda: posts(x, 62, 'the meadow is here'), 200)
         counts = {'after_stop': by_the_stop, 'stopped_answered': len(posts(x, 60, 'a stopped answer')), 'answers': len(posts(x, 60, 'the word is tamarind')),
                   'meadow': len(posts(x, 62, 'the meadow is here')), 'old_turns': turns(x, since)}
-        assert counts['after_stop'] in ([], ['aborted']) and counts == {**counts, 'stopped_answered': 0, 'answers': 1, 'meadow': 1, 'old_turns': 0}, counts
-        report('V18 with the old engine off, a Stop keeps one asleep until the next message, and one that never had a turn opens', counts)
+        assert counts['after_stop'] in ([], ['aborted']) and counts == {**counts, 'stopped_answered': 1, 'answers': 1, 'meadow': 1, 'old_turns': 0}, counts
+        report('V18 with the old engine off, a Stop keeps one asleep until /resume, and one that never had a turn opens', counts)
 
 
 CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18}

@@ -1548,7 +1548,8 @@ that it could not be opened, why in plain words, and that the message is kept; `
 gets a turn. It is tried again by itself after each of `moves.retries`, at the
 person's next message, and when its class is given `class-go`. One that the gate refuses,
 or that is moved by hand, says the same, and is measured again at the next message
-or after half an hour. A Stop leaves it asleep until the next message. What another
+or after half an hour. A Stop leaves it asleep: `/resume` opens it and what waited is
+answered; opened by another message it is stopped, as any conversation of the new core. What another
 conversation asks of it does not open it: whoever asked is told that it sleeps, and the
 request is handed over once it is open. One that never ran a turn opens with its history and the
 harness chosen for it. If whoever moves the topics does not run, the message waits and

@@ -440,6 +440,8 @@ class Moves:
     def like(self, harness):
         """The Topic whose settings it gets."""
         name = self.conf['models'].get(harness)
+        if not name and self.off and harness == self.host.entry['conversation']['harness']:
+            name = self.host.conf['model']  # one that never had a turn, as a new one opens
         if not name:
             raise Stays(f'no Topic is named as the model of one of {harness} (moves.models)')
         model = self.t.Model(name)
