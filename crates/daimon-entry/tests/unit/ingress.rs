@@ -1836,7 +1836,9 @@ fn a_stop_of_a_stopped_conversation_is_answered_once_after_a_crash() {
             let before = stops(&first);
             e.seq = 3;
             let (next, settled) = cut_and_recovered(&c, first, &known, &e, cut);
-            cuts += usize::from(!settled);
+            if !home {
+                cuts += usize::from(!settled);
+            }
             let told = stops(&next);
             assert_eq!(
                 told.len(),
@@ -1862,7 +1864,9 @@ fn a_stop_of_a_stopped_conversation_is_answered_once_after_a_crash() {
             let _ = std::fs::remove_dir_all(&c.dir);
         }
     }
-    assert!(cuts >= 4, "the storage failed in the command: {cuts}");
+    // With a message waiting the core writes by itself too, and may take the
+    // failure: only those of the conversation nobody wrote in are counted.
+    assert!(cuts >= 2, "the storage failed in the command: {cuts}");
 }
 
 /// The same for `/new NAME`: the name is not lost between the renewal and
