@@ -1946,6 +1946,13 @@ pub struct Session {
     /// adapter told it: named in the seed of the session that follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
+    /// Where it worked last, kept once archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// The session it took the conversation back from (`Core::bind_session`),
+    /// until a prompt carried what happened meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_after: Option<SessionId>,
 }
 
 /// A conversation stop requested by the human (C8).

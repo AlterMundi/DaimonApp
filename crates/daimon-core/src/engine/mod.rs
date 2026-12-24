@@ -24,6 +24,7 @@ mod module;
 pub mod progress;
 mod queue;
 mod restart;
+mod sessions;
 pub mod status_line;
 mod topic_goal;
 mod topics;

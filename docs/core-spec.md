@@ -42,7 +42,7 @@ item is not merged; a step that keeps all of them may delete anything else.
 |---|---|---|
 | C1 | **Each daimon stays itself** | Identity, keys, signed bindings, Tribe membership, standing identity per body, its memory (DMK) untouched |
 | C2 | **Each conversation stays the same place** | Same id from the human's side (Telegram topic, web, Matrix), its full history readable, its workspace, its paired human, its checkpoint |
-| C3 | **The native thread of thought continues** | The current native session resumes; when it cannot (harness change, incompatible store), the new session starts from a continuity seed and the old one is archived read-only, never deleted |
+| C3 | **The native thread of thought continues** | The current native session resumes; when it cannot (harness change, incompatible store), the new session starts from a continuity seed and the old one is archived read-only, never deleted. An archived session never resumes by itself: only an explicit `bind` of the operator, with no turn in flight and no goal set, brings it back |
 | C4 | **No human word is lost silently or answered twice** | Every received original keeps its receipts; an `uncertain` one is told to the human, never replayed automatically, and holds nothing back: nobody has to settle it |
 | C5 | **Work in flight is carried, not dropped** | At cutover a conversation is at rest, or its running turn finishes first; queued and retained originals move with it; goals keep objective, status and authorship |
 | C6 | **Beings can still reach each other** | Who can address whom (Tribe, mailbox, A2A, session requests) is the same set, or wider only by an explicit human decision |
