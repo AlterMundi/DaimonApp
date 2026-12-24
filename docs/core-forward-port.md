@@ -161,7 +161,7 @@ issue). Rows from #1560 on are added by each change's own PR (gate).
 | `90ba5aad` | #2008 | The general hands the person's message to a Topic once, by whichever name it asked for, and can pause, resume and complete the goal of another Topic, also between the two engines | ported | The entry has the same operations through its tools and its Gateway door. Shown by `tests/core_routes/integradora_rows.py` and the `j_integradora` journeys | #2008 |
 | `b039468f` | #2008 | `/pending` with the items of the Topics of the new core, their buttons and their history, in Telegram and in the app; `/status` says how many wait | ported | The entry keeps the items and answers the command and its buttons. Shown by `tests/core_journeys/j_entry_commands.py` | #2008 |
 | `62c945c3` | #2008 | The command menu of the chat offers what the new core answers | covered | The menu is the bot's; the entry already answers each command that it now offers |  |
-| `d952f776` | follow-up of #2008 | The deliveries of a request have an index, and the carries that a Stop holds are read by a range of their key, not by a pattern over the whole table | n/a | Two reads of the old engine's own store, with the same answer; the core's stores have their own indexes, made in the same change |  |
+| `d952f776` | #2009 | The deliveries of a request have an index, and the carries that a Stop holds are read by a range of their key, not by a pattern over the whole table | n/a | Two reads of the old engine's own store, with the same answer; the core's stores have their own indexes, made in the same change |  |
 
 Not listed (the rewrite's own crates, scripts and docs only): #1533 (M2),
 #1536 (M3), #1537 (M5 test move), #1545 (M5 re-run). Also not listed: #1553
