@@ -1236,12 +1236,6 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" run_all
-      - name: The same journeys with the engine flag set to the new engine on every entry point (M4 gate)
-        env:
-          CORE_JOURNEY_ENGINE: new
-        run: |
-          set -o pipefail
-          python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core.txt" run_all
       - name: What directs a conversation comes back after a compaction, through the production entry, Claude and Codex (#1914)
         run: |
           set -o pipefail
@@ -1275,7 +1269,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [journeys-old, journeys-new, kit, stop-pool, agent-sdk, soak]
+        part: [journeys-old, journeys-new, parity-new, kit, stop-pool, agent-sdk, soak]
     env:
       CARGO_INCREMENTAL: "0"
       # Journeys share a four-CPU runner; waits return as soon as their
@@ -1311,6 +1305,13 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/journeys.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" journeys
+      - name: The parity journeys of `core` with the engine flag set to the new engine on every entry point (M4 gate)
+        if: matrix.part == 'parity-new'
+        env:
+          CORE_JOURNEY_ENGINE: new
+        run: |
+          set -o pipefail
+          python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" run_all
       - name: Kit exclusivity and journal failure checks (M3 review M3-4)
         if: matrix.part == 'kit'
         run: |
