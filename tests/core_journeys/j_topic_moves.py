@@ -41,6 +41,8 @@ V12. the same, and the move does not happen: all of it is as it was.
 V13. the switch goes off with one half way: its goal, what was closed and its
     enrolment are as they were, and the message has its answer. With `only`
     no other Topic had leave.
+V14. a message that comes while a voice is still being written down moves
+    nothing; the Stop of the app ends a move like one written in the Topic.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -588,10 +590,44 @@ def v13():
         counts = {'only': leave == {f'{x.chat}:60'}, 'was_off': off, 'goal': active(), 'goal_left': r['goal_left'], 'rows': kept(x, asked) == before, 'memory': now == [json.loads(t) for t in h.kept],
                   'units': sorted(p.name for p in h.units.glob('daimon-t60*')), 'answers': old(x, 60), 'told': len(posts(x, 60, 'no se pudo')), 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine']}
         assert counts == {'only': True, 'was_off': (None, True), 'goal': ('Plant every tree', 'active'), 'goal_left': 'as it was', 'rows': True, 'memory': True, 'units': [], 'answers': 2, 'told': 1, 'owner': 'old'}, counts
-        report('V13 switched off with one half way: it is undone whole, and with `only` no other one has leave', counts)
+        report('V13 switched off with one half way: it is undone whole, and with moves.only no other one has leave', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13}
+def v14():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        topic(x, 61, 'Orchard')
+        h.configure(moves=h.moves)
+        movable(x, h, 60, 61)
+        # A voice is still being written down, with no turn, when the next message comes. This rig's harness takes the sound itself: the row is
+        # what the engine writes for the others (src/store/routing.rs, voice_begin), and what its end leaves.
+        sql(x, "INSERT INTO incoming_updates(update_id, payload_json, status, instance_id, updated_at) SELECT 900000, '{}', 'queued', instance_id, updated_at FROM incoming_updates LIMIT 1")
+        sql(x, "INSERT INTO interaction_voice_inputs(update_id, human_id, session_id, phase, instance_id) SELECT 900000, 100, s.id, 'preparing', u.instance_id"
+               " FROM sessions s, incoming_updates u WHERE s.thread_id=60 LIMIT 1")
+        x.j.admit('And this one?', topic=60)
+        wait('the old engine answers', lambda: old(x, 60) == 2, 60)
+        waited = events(x, 60)
+        sql(x, "UPDATE incoming_updates SET status='handled' WHERE update_id=900000")
+        movable(x, h, 60)
+        x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
+        wait('and with it written, it moves', lambda: posts(x, 60, 'the word is tamarind'), 150)
+        wait('its scenario', lambda: move_of(h, 60)['scenario'] == 'passed', 60)
+        # The Stop of the app is of the turn that it shows, and ends a move like one written here.
+        movable(x, h, 61)
+        slow(h, 25)
+        [(turn,)] = x.j.row('SELECT max(t.id) FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.thread_id=61')
+        x.j.admit('Which word?', topic=61)
+        wait('it moves', lambda: 'entry' in [s for s, _ in move_of(h, 61)['steps']], 90)
+        done = subprocess.run([OLD, '--control', str(x.j.config), 'topics', 'interrupt-turn', '61', str(turn)], capture_output=True, text=True, timeout=30)
+        r = ended(h, 61, 'aborted')
+        time.sleep(8)
+        counts = {'while_it_listens': waited, 'app_stop': done.returncode, 'by_the_stop': next(m['reason'] for m in cli(x.store, 'moves') if m['id'] == r['id']), 'owner': cli(x.store, 'owner', f'{x.chat}:61')['engine'], 'told': posts(x, 61), 'answers': old(x, 61),
+                  'units': sorted(p.name for p in h.units.glob('daimon-t61*'))}
+        assert counts == {'while_it_listens': [], 'app_stop': 0, 'by_the_stop': 'human stop', 'owner': 'old', 'told': [], 'answers': 2, 'units': []}, counts
+        report('V14 none moves while a voice is written down, and the Stop of the app ends a move', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14}
 
 
 def alone(name):

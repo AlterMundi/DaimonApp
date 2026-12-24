@@ -31,6 +31,10 @@ bundle):
     engine's own retirement rule);
   - a preserved clip found in the media-retention archive under its digest
     (`--media-archive DIR`);
+  - a clip that was already missing when somebody measured it, before the move,
+    by an exact list of captures and digests with its date
+    (`--already-missing FILE`); it says `missing_since_before`, and a clip that
+    is missing and is not in the list is a loss;
   - artifact bytes, which live in the configured artifact store and are
     carried as links and digests;
 - `inconclusive`: reads that failed for another reason than a missing file,

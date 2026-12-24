@@ -87,12 +87,14 @@ impl Core {
     }
 
     /// The digests of the files that originals not settled yet still carry,
-    /// those a human may still send again included.
+    /// those a human may still send again included; and those of the voice
+    /// notes that nobody wrote down, for good: the sound is all that is left
+    /// of what was said (the old engine lost 22 like that, 2026-11-05).
     #[must_use]
     pub fn attached(&self) -> BTreeSet<String> {
         let originals = self.state.originals.values();
         originals
-            .filter(|o| awaited(&o.phase))
+            .filter(|o| awaited(&o.phase) || unheard(o))
             .flat_map(|o| o.attachments.iter().map(|a| a.digest.clone()))
             .collect()
     }
@@ -507,6 +509,12 @@ fn plain(name: &str) -> String {
 /// Whether an original may still run: by an automatic step, or by the human's
 /// explicit decision to send one that ended uncertain, in reconciliation or
 /// unanswered again (`Core::resolve`). Its files are needed until then.
+/// A voice note that came with no words written down: a surface brings one
+/// that was as a voice transcript, and names the sound `voice.ogg`.
+fn unheard(o: &Original) -> bool {
+    o.kind == crate::model::InputKind::File && o.attachments.iter().any(|a| a.name == "voice.ogg")
+}
+
 fn awaited(phase: &Phase) -> bool {
     !matches!(
         phase,

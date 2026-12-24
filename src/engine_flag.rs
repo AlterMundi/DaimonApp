@@ -1198,7 +1198,10 @@ mod tests {
         let hour = Duration::from_secs(3600);
         assert!(f.door_took("i2", hour) && !f.door_overdue("i2", hour));
         assert!(f.door_overdue("i2", Duration::ZERO) && !f.door_overdue("i2", Duration::ZERO));
-        assert!(!f.door_overdue("i1", Duration::ZERO), "its door has not taken it");
+        assert!(
+            !f.door_overdue("i1", Duration::ZERO),
+            "its door has not taken it"
+        );
     }
 
     /// #1778: a topic born on the new engine is asked through the door its

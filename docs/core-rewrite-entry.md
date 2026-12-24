@@ -1533,14 +1533,29 @@ Its class is the state the old engine kept, never a guess:
 | In the old engine | What becomes of it |
 |---|---|
 | Never started, and nobody waits for it | closed there, readable, not run. The person's own words, also a voice that a Stop held, are told to them once, in one message, a line each: the date in Córdoba and how they begin, or how long the sound is; old, not run. The whole text on request; nothing is taken up by itself. The answers the topic asked for and never read go to its daimon, whole and attributed, in `handover/ID.left.txt`, which its seed names |
-| Never started, and another conversation waits for it | it crosses once, under its own obligation (`cross_moved`, `src/app/routing.rs`): one at a time in each topic, with who asked it and when, and "check first whether it is still needed". "No longer needed, because ..." is an answer, and closes it. The next one goes when the new core gave its word on this one, or after six hours without any. The answer goes back through the ledger to its asker, in either engine |
-| It started, and how it ended is not known | it is not repeated. It travels as history, and whoever asked is told that it was cut and that it is not known whether it was done |
+| Never started, and another conversation waits for it | it crosses once, under its own obligation (`cross_moved`, `src/app/routing.rs`): one at a time in each topic, with who asked it and when, and "check first whether it is still needed". "No longer needed, because ..." is an answer, and closes it. The next one goes when the new core gave its word on this one, or after six hours without any (the Gateway logs it, and that one stays open). The answer goes back through the ledger to its asker, in either engine |
+| It started, and how it ended is not known; also with a partial or unconfirmed result | it is not repeated. It travels as history, and whoever asked is told that it was cut and that it is not known whether it was done: one message for all that one conversation had asked of that topic, the last one first |
 | A turn at work, or a step of a workflow that still runs | the topic waits: it does not move |
 
 What crosses is of its session, never the person's word: it does not lift the brake of the
 accounts. The message that moved the topic is answered first; its goal and what it left are
 told after that answer. The Gateway has to be one that hands these over (`prepare-r2` says
 `crosses`): with an older one no topic moves.
+
+**Voices that the old store lost.** What a topic already lacked before it moves does not stop
+it, and what it lacks now and did not then does. `moves.media_archive` is the directory where the
+media retention keeps, by digest, the clips that left the store; `moves.missing` is the exact list
+of the ones that nobody has, by digest and with its date, as `move_dry.py --missing LIST` measured
+it. Each one travels with that said in its place, so that nobody reads it later as a new loss, and
+the person reads it once with the rest: its date, and that neither sound nor words are left. One
+whose words were never written down keeps its sound in `handover/ID.left-voices`; one that has its
+words but no copy of its sound is named apart. The new core lets no voice note go that nobody wrote
+down (`Core::attached`).
+
+**The first ones.** With `moves.only`, no topic outside that list moves, whatever the others say.
+Only words, a file or a voice of the person begin a move: a rename, an icon or a pin do not, and
+none begins while a voice is still being written down. Switching `moves` off with one half way
+undoes it whole: each move keeps the settings it began with.
 
 The general and the arbiters move only when `allow` names them. There is no way back after the
 flip. Journey `tests/core_journeys/j_topic_moves.py`.
