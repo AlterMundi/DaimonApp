@@ -1213,9 +1213,8 @@ fn run(mut config: Config) -> Result<(), String> {
     let listener = TcpListener::bind(&config.status).map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     {
-        let (handle, config) = (handle.clone(), config.clone());
+        let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         let home = config.conversation.id.clone();
-        let role = config.role.clone();
         let switching = switch::Switching {
             home: home.clone(),
             harnesses,
@@ -1234,11 +1233,11 @@ fn run(mut config: Config) -> Result<(), String> {
                         let app = app.as_deref();
                         status(
                             &handle,
+                            &flag,
                             &reports,
                             standing.as_deref(),
-                            role.as_ref(),
+                            &config,
                             app,
-                            &config.open_at_birth,
                             req,
                         )
                     })
@@ -1280,18 +1279,23 @@ fn health(
 
 fn status(
     handle: &HostHandle,
+    flag: &Flag,
     reports: &Reports,
     standing: Option<&identity::Identity>,
-    role: Option<&role::Role>,
+    config: &Config,
     app: Option<&stream_point::Switch>,
-    open_at_birth: &std::collections::BTreeMap<String, String>,
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/health") => {
-            let mut h = health(reports, standing, role);
-            if !open_at_birth.is_empty() {
-                h["open_at_birth"] = json!(open_at_birth);
+            let mut h = health(reports, standing, config.role.as_ref());
+            // The switch of a topic that opens by itself (#1778), as the gate reads it.
+            h["new_topic_door"] = flag
+                .with(|s| s.new_topics(now()))
+                .and_then(Result::ok)
+                .unwrap_or_else(|| json!("the flag store could not be read"));
+            if !config.open_at_birth.is_empty() {
+                h["open_at_birth"] = json!(config.open_at_birth);
             }
             if let Some(app) = app {
                 h["app_stream"] = app.health();

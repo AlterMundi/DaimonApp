@@ -43,6 +43,10 @@ INSERT INTO sessions VALUES(1, 100, 8, 100), (2, 100, 9, 100);
 '''
 
 
+# Whether new topics open by themselves on a host, as `daimon-engine-flag STORE new-topics` says it.
+OFF = {'on': False, 'gateway': False, 'opener': False}
+
+
 class Report(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -79,6 +83,7 @@ class Report(unittest.TestCase):
 
     def make(self, words=(), **more):
         self.db.commit()
+        more.setdefault('new_topics', OFF)
         return report.make('100:8', self.entry, self.store, self.gateway, self.wanted, self.record, words,
                            now=5, consoles=self.dir / 'topics.json', **more)
 
@@ -175,12 +180,12 @@ class Report(unittest.TestCase):
     def test_the_settings_are_the_entrys(self):
         off = self.make()['settings']
         # A Home publisher that the old engine never gave it is none to set.
-        self.assertEqual({s for s, v in off.items() if v}, {'mcp:home'})
+        self.assertEqual({s for s, v in off.items() if v}, {'mcp:home', 'new_topic_door'})
         servers = self.dir / 'mcp.json'
         servers.write_text(json.dumps({'servers': [{'name': 'home'}]}))
         self.entry.update(alerts={'general': '100:1'}, app_stream={'store': 'x'}, voice={'c': 1}, adapter={'mcp_servers': str(servers)})
         on = self.make()['settings']
-        self.assertEqual({s for s, v in on.items() if v}, {'alerts', 'alerts.general', 'app_stream', 'voice', 'mcp_servers', 'mcp:home'})
+        self.assertEqual({s for s, v in on.items() if v}, {'alerts', 'alerts.general', 'app_stream', 'voice', 'mcp_servers', 'mcp:home', 'new_topic_door'})
         # The stream writes nothing for a topic with no session of the person.
         self.db.execute('UPDATE sessions SET creator_user_id = 7')
         self.assertFalse(self.make()['settings']['app_stream'])
@@ -235,6 +240,35 @@ class Report(unittest.TestCase):
         (said.parent / 'one' / 'subagents' / 'agent-a.jsonl').write_text(
             json.dumps({'message': {'content': [{'type': 'tool_use', 'name': 'mcp__mail__send'}]}}))
         self.assertEqual(judge('cad', 'matrix', 'daimon_drive', sessions=[said]), (['mail'], False, 0))
+
+    def test_the_switch_of_new_topics_is_asked_of_who_uses_it(self):
+        """`new_topic_door` of 100:8: at its birth and once it creates topics, never of one that only moves; its real value is always said."""
+        on = {'on': True, 'gateway': True, 'opener': True}
+
+        def judge(**more):
+            r = self.make(**more)
+            return r['settings']['new_topic_door'], r['new_topic_door']['on'], r['new_topic_door']['asked']
+        for to in (None, 'hv-1'):
+            self.assertEqual(judge(given_to=to), (True, False, False))
+        for to in ('birth', 'common'):
+            self.assertEqual(judge(given_to=to), (False, False, True))
+            self.assertEqual(judge(given_to=to, new_topics=on), (True, True, True))
+        created = lambda: self.make()['new_topic_door']['topics_created']  # noqa: E731
+        self.say(topic=9, text='/topic Another')
+        self.assertEqual((created(), judge()[2]), ({'count': 0, 'source': {'interaction_creations': 0, 'incoming_updates, /topic': 0}}, False))
+        # What cannot be counted is not none.
+        with unittest.mock.patch.object(report, 'aliases', side_effect=[report.aliases(), ValueError('no table')]):
+            r = self.make()['new_topic_door']
+        self.assertEqual((r['topics_created']['count'], r['asked']), (None, True))
+        # The person's command here, then one its session created.
+        self.say(text='/new_topic Garden')
+        self.assertEqual((created()['count'], judge()), (1, (False, False, True)))
+        self.db.execute("INSERT INTO interaction_creations(entry_chat, entry_topic) VALUES(100, 8)")
+        self.assertEqual((created()['count'], judge()), (2, (False, False, True)))
+        self.assertEqual(judge(new_topics=on), (True, True, True))
+        for unsaid in ({}, {'on': None}):
+            with self.assertRaisesRegex(ValueError, 'does not say'):
+                self.make(new_topics=unsaid)
 
     def test_a_topic_that_never_had_a_home_publisher_does_not_lose_one(self):
         """`mcp:home` of 100:8 (session 1), by what the old configuration gives or gave it."""
@@ -510,10 +544,10 @@ class Report(unittest.TestCase):
         (release / 'bin').mkdir()
         (release / 'bin/daimon-entry').write_text(COMMIT)
         wanted = json.dumps({**self.wanted, 'catalogue_sha256': record['catalogue_sha256']})
-        (release / 'bin/daimon-engine-flag').write_text(f'#!/bin/sh\n# {COMMIT}\n[ $# = 1 ] && cat {self.dir}/wanted || echo \'{{"asked": "\'$2\'"}}\'\n')
+        (release / 'bin/daimon-engine-flag').write_text(f'#!/bin/sh\n# {COMMIT}\n[ "$2" = new-topics ] && echo \'{json.dumps(OFF)}\' && exit\n[ $# = 1 ] && cat {self.dir}/wanted || echo \'{{"asked": "\'$2\'"}}\'\n')
         (release / 'bin/daimon-engine-flag').chmod(0o755)
         (self.dir / 'wanted').write_text(wanted)
-        (self.dir / 'entry.json').write_text(json.dumps(self.entry))
+        (self.dir / 'entry.json').write_text(json.dumps({**self.entry, 'flag_store': str(self.dir / 'flag')}))
         (self.dir / 'tools').mkdir()
         for tool in ('sh', 'cat'):
             (self.dir / 'tools' / tool).symlink_to(shutil.which(tool))

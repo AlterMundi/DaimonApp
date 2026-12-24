@@ -14,7 +14,8 @@ yet, and without it they are the old engine's. topic-unfinished.py, which reads
 the transcripts of real harnesses, is a stub.
 
 O1. a person opens a Topic and writes: they are answered in it. The Topic is
-    told what it does not have yet, and its health says the same.
+    told what it does not have yet, and its health says the same. The gate of
+    its birth reads that the switch is on here, as its health shows it.
 O2. a daimon creates a Topic and asks it something at once, by its name: that
     alone opens it, and the answer comes back. A conversation of the old engine
     does the same with another: the sender is told that it waits, the Topic
@@ -29,8 +30,8 @@ O5. one that nobody uses is stopped and does not count; the next message opens
 O6. with the switch off a Topic the person opens is the old engine's, as
     always, and the tick does nothing; a request to one a daimon created is
     declined at once, from the new core and from the old engine. What a Topic
-    that was set up by hand is told, and its health, are what they were. The binaries of
-    before this change, given to this case, print the same line.
+    that was set up by hand is told is what it was, and its health says that
+    the switch is off.
 O7. its harness does not stay up: the entry has taken the message from the
     queue when it is stopped, and it is tried again, told, and served by `retry`.
 O8. the host stops in the middle of an opening, with its files and units half
@@ -147,8 +148,11 @@ with open(pathlib.Path(__file__).parent / 'asked', 'a') as out:
     out.write(key + '\\n')
 wanted, entry = gate.flag(at('--flag'))[1], json.loads(pathlib.Path(at('--entry')).read_text())
 passed = {{**wanted, 'commit': '0' * 40}}
-report = gate.make(key, entry, at('--store'), at('--gateway'), passed, passed)
-report.update(commit=wanted['commit'], accepted_commit=wanted['commit'], settings=dict.fromkeys(report['settings'], True))
+report = gate.make(key, entry, at('--store'), at('--gateway'), passed, passed, given_to=at('--for'),
+                   new_topics=gate.flag(at('--flag'), 'new-topics', store=entry['flag_store'])[1])
+# The switch is the host's own; the rest of what the model has is not of this journey.
+real = {{'new_topic_door': report['settings']['new_topic_door']}}
+report.update(commit=wanted['commit'], accepted_commit=wanted['commit'], settings={{**dict.fromkeys(report['settings'], True), **real}})
 pathlib.Path(at('--out')).write_text(json.dumps(report))
 code, said = gate.judge(at('--flag'), key, at('--out'), entry['flag_store'], at('--for'))
 print(json.dumps(said))
@@ -430,9 +434,12 @@ def o1():
         entry = json.loads((h.state / 'daimon-t60/entry.json').read_text())
         status = json.loads((h.state / 'daimon-t60/ready.json').read_text())['status']
         with urllib.request.urlopen(f'http://{status}/v1/health', timeout=10) as answer:
-            lacks = json.load(answer)['open_at_birth']
+            health = json.load(answer)
+        lacks, switch = health['open_at_birth'], json.loads((h.state / 'daimon-t60/acceptance.json').read_text())['new_topic_door']
+        assert health['new_topic_door'] == {'on': True, 'gateway': True, 'opener': True}, health['new_topic_door']
+        assert {k: switch[k] for k in ('on', 'gateway', 'opener', 'born', 'asked')} == {**health['new_topic_door'], 'born': True, 'asked': True}, switch
         given = pathlib.Path(f'{program}.told').read_text()
-        assert 'tg-topic-conversation' in lacks and 'What this topic may not have yet' in given and all(f'- {row}: ' in given for row in lacks), lacks
+        assert lacks and 'tg-topic-conversation' not in lacks and 'What this topic may not have yet' in given and all(f'- {row}: ' in given for row in lacks), lacks
         assert set(json.loads(verdict['said'])['open_at_birth']) <= set(lacks), verdict
         counts = {'opened': len(r['opened']), 'tries': r['tries'], 'gate': h.asked.read_text().split(), 'verdict': verdict['passed'],
                   'report_kept': (h.state / 'daimon-t60/acceptance.json').exists(), 'said_besides': len(posts(x, 60)) - 1,
@@ -575,7 +582,8 @@ def o6():
         ok, refused = x.j.tool(7, 'session_request', {'parent_instruction': x.j.instructions(7)[0][0], 'request_id': 'first-work',
                                                       'selector': 'Workshop', 'text': 'Work for the new room.'})
         with urllib.request.urlopen(f'{x.status}/v1/health', timeout=10) as answer:
-            told_lacks = 'open_at_birth' in json.load(answer)
+            health = json.load(answer)
+            told_lacks, switch = 'open_at_birth' in health, health['new_topic_door']
         given = {text for line in (h.home / 'adapter.told').read_text().splitlines() for text in identities(json.loads(line))}
         same = given == {'I am the daimon of this test.\n\n' + (REPO / 'adapters/roles/topic.md').read_text().rstrip()}
         x.say('Go on [fixture:consult=Workshop]')
@@ -587,8 +595,8 @@ def o6():
             [names] = db.execute('SELECT count(*) FROM conversations WHERE id = ?', (f'{x.chat}:{thread}',)).fetchone()
         counts = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'opened': h.record('t60'), 'tick': sorted({s.split(':')[0] for s in h.said}),
                   'old_asks': {k: refused.get(k) for k in ('kind', 'admitted', 'candidates', 'reason')}, 'new_asks': len(notice) == 1, 'ledger': ledger(x, thread),
-                  'named': names, 'said_in_it': posts(x, thread), 'told_as_always': same, 'health_lists_lacks': told_lacks}
-        assert counts == {'told_as_always': True, 'health_lists_lacks': False, 'owner': 'old', 'opened': None, 'tick': ['off'], 'new_asks': True, 'ledger': 0, 'named': 0,
+                  'named': names, 'said_in_it': posts(x, thread), 'told_as_always': same, 'health_lists_lacks': told_lacks, 'switch': switch['on'] or switch['gateway']}
+        assert counts == {'told_as_always': True, 'health_lists_lacks': False, 'switch': False, 'owner': 'old', 'opened': None, 'tick': ['off'], 'new_asks': True, 'ledger': 0, 'named': 0,
                           'said_in_it': [], 'old_asks': {'kind': 'clarification_required', 'admitted': False, 'candidates': [], 'reason': None}}, counts
         report('O6 with the switch off nothing changes', counts)
 

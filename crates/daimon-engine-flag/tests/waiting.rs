@@ -58,6 +58,59 @@ fn only_what_waits_for_the_new_engine_is_counted_and_nothing_said_is_shown() {
     assert_eq!(s.born_here().unwrap(), [(born, "Garden".to_string())]);
 }
 
+/// The switch is on with both halves, the running Gateway's and the opener's,
+/// and what nobody said is off.
+#[test]
+fn the_switch_of_new_topics_is_what_both_halves_say() {
+    let mut s = FlagStore::memory().unwrap();
+    let says = |s: &FlagStore, now| {
+        let v = s.new_topics(now).unwrap();
+        ["on", "gateway", "opener"].map(|k| v[k].as_bool().unwrap())
+    };
+    s.new_topic_door(false).unwrap();
+    assert_eq!(says(&s, 5), [false, false, false]);
+    s.opener_worked(5).unwrap();
+    assert_eq!(says(&s, 6), [false, false, true]);
+    s.new_topic_door(true).unwrap();
+    assert_eq!(says(&s, 6), [true, true, true]);
+    assert_eq!(says(&s, 5 + 60 * 60 * 1_000), [false, true, false]);
+    // A Gateway that starts without it says so.
+    s.new_topic_door(false).unwrap();
+    assert_eq!(says(&s, 6), [false, false, true]);
+}
+
+/// A report is made of the live store before its release is installed: the
+/// question changes nothing in it, and makes none.
+#[test]
+fn asking_for_the_switch_leaves_the_store_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let ask = || {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"))
+            .arg(&path)
+            .arg("new-topics")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let off = "{\"gateway\":false,\"on\":false,\"opener\":false}\n";
+    assert_eq!(ask(), off);
+    assert!(!path.exists());
+    // As an earlier release left it.
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        .unwrap();
+    assert_eq!(ask(), off);
+    let tables: i64 = old
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'table'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 1);
+}
+
 /// A topic with no entry is served only where somebody opens them: said by the
 /// opener itself, for an hour.
 #[test]

@@ -54,12 +54,13 @@ class Case(unittest.TestCase):
             'conversation': {'id': '100:77001', 'name': 'Model', 'harness': 'claude', 'seed_file': f'{model}/seed.md'},
             'flag_store': f'{home}/flag.sqlite', 'telegram': 'http://127.0.0.1:18801/bot', 'status': '127.0.0.1:18802',
             'door': f'{model}/door/door.sock'}
-        self.model, self.asked = model, []
+        self.model, self.asked, self.on = model, [], True
 
     def host(self, **conf):
         (self.model / 'entry.json').write_text(json.dumps(self.entry))
         host = open_topic.Host({'model': 'model', 'drop': ['only_model'], 'old_store': 's', 'gateway': 'g', **conf})
         host.report = lambda *a: self.asked.append(a) or mock.Mock(returncode=1, stdout='', stderr='a row is not shown')
+        host.flagged = lambda *a: {'on': self.on} if a == ('new-topics',) else open_topic.Host.flagged(host, *a)
         return host
 
     def test_one_that_the_app_cannot_show_yet_waits_and_is_told_after_a_minute(self):
@@ -89,6 +90,13 @@ class Case(unittest.TestCase):
         verdict.write_text(json.dumps({**json.loads(verdict.read_text()), 'next': 1}))
         host.common()
         self.assertEqual(len(self.asked), 3)
+        # The one of `check`, made while the switch was off, does not stand once it is on.
+        self.on = False
+        host.common(now=True)
+        self.on = True
+        host.common()
+        host.common()
+        self.assertEqual(len(self.asked), 5)
 
     def at(self, name='t60'):
         at = self.state / f'daimon-{name}'
@@ -198,7 +206,7 @@ class Case(unittest.TestCase):
             return False
         with mock.patch.object(host, 'waiting', return_value=[{'conversation': k, 'born_here': True, 'since': 1, 'name': 'x'} for k in waiting]), \
                 mock.patch.object(host, 'units', return_value=set(units)), mock.patch.object(host, 'open', side_effect=opens), \
-                mock.patch.object(host, 'flagged'), mock.patch.object(host, 'unused'), contextlib.redirect_stderr(io.StringIO()):
+                mock.patch.object(host, 'flagged', return_value={'on': True}), mock.patch.object(host, 'unused'), contextlib.redirect_stderr(io.StringIO()):
             open_topic.tick(host)
         return opened
 

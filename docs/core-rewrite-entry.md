@@ -1421,10 +1421,18 @@ AccuracySec=1s
 WantedBy=timers.target
 ```
 
+Whether it is on, with each half, is in every entry's `/v1/health`
+(`new_topic_door`) and in `daimon-engine-flag STORE new-topics`: what the running
+Gateway said as it started and whether the opener worked in the last hour, not
+what a file says. The gate of a birth reads the same.
+
 Before it is switched on, `open_topic.py check` runs the real report for a common
 topic with the model's settings and opens nothing. A setting that it names would refuse
 every birth: give it to the model first. (A Home publisher is none of them: a
-new topic never had one, and its session is told that it has none.) The Gateway names its own store to that
+new topic never had one, and its session is told that it has none.) That the
+switch itself, `new_topic_door`, is still off is named too, and is expected
+then: the first tick makes the report again. Right after it is switched on, run
+the scenario of the class live: a daimon creates a topic and gives it work. The Gateway names its own store to that
 gate as it starts with `new_topic_door`, so it is started before the timer.
 
 To switch it off, first settle what waits (`open_topic.py status`): open it, or

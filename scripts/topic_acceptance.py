@@ -17,6 +17,11 @@ This script only gathers what the binary cannot know, read only:
   that same configuration and its grants, also expired ones: one it never had is
   not lost, so `mcp:home` is then set without one in the entry. What cannot be
   read is `unknown`, never "never";
+- whether a topic opens by itself on this host now (`new_topic_door`): what the
+  running Gateway and the opener say in the entry's flag store. As the row
+  `tg-topic-conversation` says, it is asked of a topic that is born and of one
+  that has created topics; the report has the real value, how many were created
+  and where that was counted (one it cannot count is asked), and `asked`;
 - that the release's commit passed its whole acceptance run on master;
 - the person's words: `--word ROW=MESSAGE_ID`, one message for one row. The
   message has to be in the store and written by the entry's human, not
@@ -177,6 +182,25 @@ def seen(db, human, chat, topic):
     first = collections.Counter(i for i, _ in answers).most_common(1)
     n['kind:quote'] = sum(said or i != first[0][0] for i, said in answers)
     return n
+
+
+def topics_created(db, human, places):
+    """How many topics were created from these, and where that is counted: the
+    old engine's record of the ones its sessions created, and the person's own
+    command. Neither is ever trimmed. What cannot be read is None, not 0."""
+    def of_person():
+        names = aliases()['topic']
+        return sum(command_of(m.get('text') or m.get('caption') or '') in names
+                   for chat in {c for c, _ in places} for thread, m, _ in messages(db, human, chat) if (chat, thread) in places)
+
+    counted = {}
+    for source, count in (('interaction_creations', lambda: sum(db.execute(MEASURES['creation'], {'chat': c, 'topic': t}).fetchone()[0] for c, t in places)),
+                          ('incoming_updates, /topic', of_person)):
+        try:
+            counted[source] = count()
+        except (sqlite3.Error, ValueError, KeyError, OSError):
+            counted[source] = None
+    return {'count': None if None in counted.values() else sum(counted.values()), 'source': counted}
 
 
 def recorded(db, chat, topic):
@@ -407,11 +431,13 @@ def lost(old, new):
     return sorted(n for n in old if (same := RENAMED.get(n, (n,))) and not set(same) & set(new))
 
 
-def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None):
+def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door=None):
     if name == 'mcp_servers':
         return bool(listed(entry)) and not missing
     if name == 'mcp:home' and publisher == 'never':
         return True  # It loses nothing, and its session is told that it has none.
+    if name == 'new_topic_door':
+        return door['on'] or not door['asked']
     if name.startswith('mcp:'):
         return any(name[4:] in n for n in listed(entry))
     value = entry
@@ -596,7 +622,8 @@ def words(given, db, human, chat, answers=()):
     return out, told
 
 
-def make(key, entry, store, gateway, wanted, record, given=(), now=None, replaces=None, sessions=(), consoles=CONSOLES, answers=(), own=False):
+def make(key, entry, store, gateway, wanted, record, given=(), now=None, replaces=None, sessions=(), consoles=CONSOLES, answers=(), own=False,
+         given_to=None, new_topics=None):
     if entry['conversation']['id'] != key:
         raise ValueError(f'the entry configuration serves {entry["conversation"]["id"]}, not {key}')
     if not re.fullmatch(r'-?[1-9][0-9]*:(0|[1-9][0-9]*)', key):
@@ -634,6 +661,13 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
         gave |= {f'its server {n}' for n in had if publishes(n) and not n.startswith(UNKNOWN)}
         unknown |= {n.removeprefix(UNKNOWN) for n in had if n.startswith(UNKNOWN)}
         publisher = 'had' if gave else 'unknown' if unknown else 'never'
+        # In the words of the row (tg-topic-conversation): asked of a topic that is born, and of one
+        # that has created topics; a count that cannot be read is not 0. One that only moves has its
+        # entry before it is given to the new core, by whoever moves it.
+        if not isinstance((new_topics or {}).get('on'), bool):
+            raise ValueError('the flag store of the entry does not say whether new topics open by themselves')
+        born, created = given_to in ('birth', 'common'), topics_created(db, human, measured)
+        door = {**new_topics, 'asked': born or created['count'] != 0, 'born': born, 'topics_created': created}
         let_go, told = words(given, db, human, chat, answers)
         found.append({t: sum(t[4:] in n or n.startswith(UNKNOWN) for n in had) for t in servers})
         return {
@@ -641,7 +675,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             'catalogue_sha256': wanted['catalogue_sha256'], 'accepted_commit': record['commit'],
             'made_at': int(time.time() * 1000) if now is None else now,
             'measured': [f'{c}:{t}' for c, t in measured], 'evidence': {t: max(f.get(t, 0) for f in found) for t in sorted(terms)},
-            'settings': {s: is_set(s, entry, db, human, chat, topic, missing, publisher)
+            'settings': {s: is_set(s, entry, db, human, chat, topic, missing, publisher, door)
                          for s in sorted({s for r in wanted['rows'] for s in r['settings']})},
             'own': bool(own or let_go or replaces),
             'words': let_go,
@@ -649,6 +683,8 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             # Whether the old engine ever gave it a Home publisher, by its configuration as it is now.
             'home_publisher': {'old_engine': publisher, 'by': sorted(gave), 'not_read': sorted(unknown),
                                'entry': any(map(publishes, listed(entry)))},
+            # The switch of a topic that opens by itself, as this host has it now, and whether this one uses it.
+            'new_topic_door': door,
             'mcp_servers': {'old': sorted(had), 'new': sorted(listed(entry)), 'lost': missing,
                             'sessions_not_read': sorted(what for _, what in unread),
                             'offered_unused': lost({n for n, calls in seen_there.items() if not calls} - had, listed(entry))},
@@ -703,7 +739,8 @@ def main():
         record = v1_acceptance.read_record(a.record, wanted['commit']) if a.record else v1_acceptance.release(wanted['commit'])
         entry = json.loads(pathlib.Path(a.entry).read_text())
         report = make(a.key, entry, a.store, a.gateway, wanted, record, a.word,
-                      replaces=a.replaces, sessions=a.session, consoles=a.consoles, answers=a.answers, own=a.own)
+                      replaces=a.replaces, sessions=a.session, consoles=a.consoles, answers=a.answers, own=a.own,
+                      given_to=a.given_to, new_topics=flag(a.flag, 'new-topics', store=entry['flag_store'])[1])
         if not any(n for e, n in report['evidence'].items() if not e.startswith(('command:', 'harness:', 'surface:'))):
             print(f'{" and ".join(report["measured"])}: no use in the store. If it takes over another conversation, name that one with --replaces', file=sys.stderr)
         servers = report['mcp_servers']
@@ -713,6 +750,11 @@ def main():
                   " the entry's adapter.mcp_servers, or the person lets go of mcp-per-topic", file=sys.stderr)
         if unknown:
             print(f'{a.key} may lose MCP servers this cannot read, so mcp_servers is not set: {"; ".join(unknown)}', file=sys.stderr)
+        door = report['new_topic_door']
+        print(f'{a.key}: topics created from it: {json.dumps(door["topics_created"])}. New topics open by themselves here: {door["on"]};'
+              f' {"asked" if door["asked"] else "not asked"} of it', file=sys.stderr)
+        if not report['settings'].get('new_topic_door', True):
+            print(f'{a.key} is born, or may have created topics, and they do not open by themselves on this host: {json.dumps(door)}', file=sys.stderr)
         if (publisher := report['home_publisher'])['old_engine'] != 'never' and not publisher['entry']:
             print(f'{a.key} had a Home publisher in the old engine ({"; ".join(publisher["by"])}) and its entry has none' if publisher['by'] else
                   f'{a.key}: whether it had a Home publisher is not known, so mcp:home is not set: {"; ".join(publisher["not_read"])}', file=sys.stderr)
