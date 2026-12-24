@@ -1446,6 +1446,36 @@ pub struct Consultation {
     /// earlier release still opens this record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_ask: Option<crate::contract::TopicGoalChange>,
+    /// The paired person asked for that change in a message of theirs to the
+    /// daimon's general conversation: only then does it lift their pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_asked: Option<PersonAsked>,
+}
+
+/// Who asked the general conversation for something, and through where, for
+/// the conversation it is done in to say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PersonAsked {
+    /// The paired person's name, where the owner gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The client they wrote from (`telegram`, `daimonapp-web`, `holodeck`).
+    pub through: String,
+}
+
+impl PersonAsked {
+    /// As a topic shows it: `Ada, through Telegram`.
+    #[must_use]
+    pub fn told(&self) -> String {
+        let who = self.name.as_deref().unwrap_or("your paired human");
+        let through = match self.through.as_str() {
+            "telegram" => "Telegram",
+            "web" | "daimonapp-web" => "DaimonApp",
+            "holodeck" => "Holodeck",
+            other => other,
+        };
+        format!("{who}, through {through}")
+    }
 }
 
 impl Consultation {

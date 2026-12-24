@@ -117,6 +117,10 @@ pub struct CoreConfig {
     /// standing grant is for every conversation of theirs, and only they
     /// take it from one.
     pub coordinates: bool,
+    /// This core serves the daimon's general conversation: what the paired
+    /// person asks in a message of theirs there may also resume a goal they
+    /// paused in its own topic. Off by default.
+    pub general: bool,
     /// Requests one conversation has open at once with others: the next one
     /// waits, in order, and is sent by itself when one closes.
     pub open_requests_limit: usize,
@@ -202,6 +206,7 @@ impl Default for CoreConfig {
             commission_checks: 4,
             outside_consult: false,
             coordinates: true,
+            general: false,
             open_requests_limit: 20,
             arbiter_quota: ArbiterQuota::default(),
             require_binding: false,

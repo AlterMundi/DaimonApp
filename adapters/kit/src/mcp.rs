@@ -20,7 +20,7 @@ fn tools(record: bool) -> Value {
     // tools (Codex, refused under `never`) runs these without asking.
     let reads = json!({ "readOnlyHint": true, "openWorldHint": false });
     let writes = json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false });
-    let other = json!({ "type": "string", "description": "Another conversation, by name, whose goal to change instead of yours. You are recorded as who changed it and your paired human sees it there; not in a turn that serves somebody else. What came of it returns as a message. A goal a person paused stays as they left it." });
+    let other = json!({ "type": "string", "description": "Another conversation, by name, whose goal to change instead of yours. You are recorded as who changed it and your paired human sees it there; not in a turn that serves somebody else. What came of it returns as a message. A goal a person paused stays as they left it; only the general conversation resumes it, in the turn of a message in which the person asks for it." });
     let revision = json!({ "type": "integer", "minimum": 0, "description": "With `conversation`: change it only if its goal is still at the revision you read with goal_get; otherwise nothing changes and you are told how it stands." });
     let mut all = json!([
         { "name": "goal_get", "description": "Read this conversation's goal (objective, revision, status), or another's with `conversation`: that one returns as a message.", "annotations": reads,
@@ -61,9 +61,9 @@ fn tools(record: bool) -> Value {
               "what": { "type": "string", "maxLength": 120, "description": "Only to open something for the person: one line they understand alone." },
               "state": { "type": "string", "enum": ["progress", "done", "blocked", "declined"] },
               "text": { "type": "string", "description": "The result, what is missing or why not, in words whoever asked understands alone." } }), &["state"]) },
-        { "name": "consult", "description": "Consult another conversation on behalf of the original being answered; each answer returns to this conversation as a message, and the commission stays open and checked until it is reported done or declined. End your turn after it; do not wait inside it.", "annotations": writes,
+        { "name": "consult", "description": "Consult another conversation on behalf of the original being answered, in one of two ways. The paired human's whole message is for that one conversation: leave `question` empty and it is handed over word for word, as theirs. Only a part of it is, several conversations each have a part, you add something that one cannot know, or you ask for yourself: write the `question`. Each answer returns to this conversation as a message, and the commission stays open and checked until it is reported done or declined. End your turn after it; do not wait inside it.", "annotations": writes,
           "inputSchema": obj(json!({
-              "to": { "type": "string" }, "question": { "type": "string", "description": "What you ask, in words the other side understands alone. Leave it empty to hand over the paired human's message you are answering, word for word, to the conversation that owns it." },
+              "to": { "type": "string" }, "question": { "type": "string", "description": "What you ask, in words the other side understands alone. If it comes from a message of the paired human, quote their words for it and keep what you add apart. Do not write again a message that is all for that conversation: leave this empty to hand it over, word for word." },
               "message": { "type": "string", "description": "With no question: which message of the paired human goes there, when you are answering several. Leave it out and you are told their ids. Hand over each one only to the conversation it is for." },
               "scope": { "type": "string", "enum": ["conversation", "arbiter"] },
               "visibility": { "type": "string", "enum": ["private", "shared"] },

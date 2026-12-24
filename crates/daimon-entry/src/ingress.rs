@@ -787,8 +787,10 @@ pub(crate) fn receive_request(
     );
     // Its core changes the goal and shows it; the harness is asked nothing.
     if let Some(change) = request.goal.clone() {
+        let person = request.person_asked.clone();
         return call(handle, move |core, now| {
-            core.take_topic_goal(now, incoming, &change).map(|o| o.0)
+            core.take_topic_goal(now, incoming, &change, person.as_ref())
+                .map(|o| o.0)
         });
     }
     let home = home(config, None);
