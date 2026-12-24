@@ -637,9 +637,13 @@ fn a_class_is_what_its_topics_use() {
     });
     assert!(outside.unwrap_err().contains("outside its class"));
     assert!(of("100:34", &["goal"], &|r| r["own"] = json!(true)).is_err());
-    // Today's catalog shows not every row: the class is refused as a move is,
+    // A report that is refused for a row refuses its class as it does a move,
     // and nothing of it is kept.
-    assert!(flag.class_accepted(one, now()).is_err());
+    let lacking = |topic: InClass| InClass {
+        judged: Err("it uses a row that nothing shows".into()),
+        ..topic
+    };
+    assert!(flag.class_accepted(lacking(one), now()).is_err());
     assert_eq!(flag.classes().unwrap(), Vec::<Value>::new());
 
     // Once one topic of it was accepted, the others of the class are told by
@@ -662,7 +666,7 @@ fn a_class_is_what_its_topics_use() {
         ("r1", "r1")
     );
     assert_eq!(second.class.as_deref(), Some(id.as_str()));
-    assert!(flag.class_accepted(other, now()).is_err());
+    assert!(flag.class_accepted(lacking(other), now()).is_err());
     // It is the common topic's class: a person's topic may be born here while
     // it holds and nothing stops it.
     assert!(!flag.common_topic_accepted(now()).unwrap());
