@@ -779,6 +779,24 @@ def quotes_arrive(x):
     report('2q a quoted file and a quoted part of a text reach the new core', {'quoted': len(told) - 1})
 
 
+def menu_is_set(x):
+    """2m. The Gateway, at each start, gives Telegram the menu of commands,
+    with those of it that a Topic of the new core answers. (It has no
+    /resume, /renew nor /effort yet, and it has others that only a Topic of the
+    old engine takes.)"""
+    served = {'status', 'goal', 'stop', 'model', 'new', 'clear', 'rename', 'icon', 'pending'}
+    x.j.stop()
+    x.j.command_menu = None
+    x.j.start()
+    menu = wait('the menu', lambda: x.j.command_menu, 60)
+    names = [c['command'] for c in menu]
+    assert served <= set(names) and len(names) == len(set(names)) and all(c['description'] for c in menu), (served - set(names), names)
+    before = len(x.posts('Status of Rewrite'))
+    x.say('/status')
+    wait('a command of the menu is answered', lambda: len(x.posts('Status of Rewrite')) == before + 1, 60)
+    report('2m the command menu is set at each start', {'commands': len(names), 'missing': 0})
+
+
 def settled_by_the_operator(x, lost):
     def deliveries(*more):
         p = subprocess.run([ENTRY, 'deliveries', str(x.root / 'entry.json'), *more], capture_output=True, text=True, timeout=20)
@@ -1983,6 +2001,7 @@ def main():
         app_pending(x)
         # Here, as isolated_start's rows need the chat's writes of a minute.
         quotes_arrive(x)
+        menu_is_set(x)
     except BaseException:
         print(x.tail())
         raise

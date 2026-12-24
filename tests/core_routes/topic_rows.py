@@ -19,7 +19,8 @@ X. a topic whose list has the tribe's mail reads its inbox and answers, only
    with the grant of the body the list names; without it its turns go on.
 H. each topic gets its own Home grant: one without a grant has no publisher.
 P. the account pool's seat is the only way to pay a topic's Claude has, and
-   it stays with the session across a restart.
+   it stays with the session across a restart; also while the pool serves an
+   owner's component, a body of another machine, and renews an idle login.
 T. a server of the list that does not connect is told: to the model in every
    turn, to the person once and once that it is back. The turns run.
 Q. the subagents that a quota cut stopped are named in the next prompt.
@@ -48,6 +49,7 @@ usage: topic_rows.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and the adapters are taken from beside them)
 """
 import contextlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -56,6 +58,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -762,11 +765,12 @@ def home_grants():
                     assert line[-4:] == ['--base', 'https://home.example.org', '--credential', str(grant)], line
 
 
-def seat():
+@contextlib.contextmanager
+def pooled(*keys):
+    """A Claude topic paid by the seats of a pool, though `keys` offer another
+    way; yields the pool and the topic."""
     from pool_checks import Pool
     pool = Pool(BIN, 'claude-agent-sdk')
-    keys = ['ANTHROPIC_API_KEY=k', 'ANTHROPIC_AUTH_TOKEN=k', 'ANTHROPIC_BASE_URL=http://127.0.0.1:9',
-            'CLAUDE_CODE_OAUTH_TOKEN=k', 'CLAUDE_CODE_USE_BEDROCK=1']
 
     def paid(root):
         args = entry_adapter(BIN, 'claude-agent-sdk')['args']
@@ -774,21 +778,167 @@ def seat():
         return {'args': [*args, *more]}
     try:
         with topic('claude-agent-sdk', paid) as x:
-            state, slots = x.root / 'entry' / 'adapter', []
-            for when in ('at first', 'after a restart'):
-                x.say(f'Work {when}')
-                wait(f'{when}: the answer', lambda when=when: settled(x, f'Work {when}'))
-                env = json.loads((state / 'claude-env.json').read_text())
-                slot = json.loads((state / 'seat.json').read_text())['slot']
-                assert env['CLAUDE_CONFIG_DIR'] == str(pool.seat(slot)), env['CLAUDE_CONFIG_DIR']
-                named = {k.split('=')[0] for k in keys}
-                assert not named & set(env), sorted(named & set(env))
-                assert [e for (e,) in pool.rows('SELECT email FROM pins')] == [pool.email(slot)], pool.rows('SELECT * FROM pins')
-                slots.append(slot)
-                x.restart()
-            assert slots[0] == slots[1], slots
+            yield pool, x
     finally:
         pool.done()
+
+
+def seat():
+    keys = ['ANTHROPIC_API_KEY=k', 'ANTHROPIC_AUTH_TOKEN=k', 'ANTHROPIC_BASE_URL=http://127.0.0.1:9',
+            'CLAUDE_CODE_OAUTH_TOKEN=k', 'CLAUDE_CODE_USE_BEDROCK=1']
+    with pooled(*keys) as (pool, x):
+        state, slots = x.root / 'entry' / 'adapter', []
+        for when in ('at first', 'after a restart'):
+            x.say(f'Work {when}')
+            wait(f'{when}: the answer', lambda when=when: settled(x, f'Work {when}'))
+            env = json.loads((state / 'claude-env.json').read_text())
+            slot = json.loads((state / 'seat.json').read_text())['slot']
+            assert env['CLAUDE_CONFIG_DIR'] == str(pool.seat(slot)), env['CLAUDE_CONFIG_DIR']
+            named = {k.split('=')[0] for k in keys}
+            assert not named & set(env), sorted(named & set(env))
+            assert [e for (e,) in pool.rows('SELECT email FROM pins')] == [pool.email(slot)], pool.rows('SELECT * FROM pins')
+            slots.append(slot)
+            x.restart()
+        assert slots[0] == slots[1], slots
+
+
+POOL_TOOLS = pathlib.Path(__file__).resolve().parents[2] / 'adapters' / 'claude'
+
+
+def sibling(name):
+    """The stand-ins of the pool tools' own tests, not written twice."""
+    spec = importlib.util.spec_from_file_location(name.replace('-', '_'), POOL_TOOLS / f'{name}.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def beside(run):
+    """`run(pool, login, serve, slot)` beside a topic of the new core that has the
+    seat `slot`: `login` writes a seat's login, `serve` starts a program of the
+    pool. The topic goes on afterwards in the same session and seat."""
+    ran = []
+    with pooled() as (pool, x):
+        def login(slot, seconds):
+            path = pool.seat(slot) / '.credentials.json'
+            path.write_text(json.dumps({'claudeAiOauth': {'accessToken': f'token-{slot}', 'expiresAt': int((time.time() + seconds) * 1000)}}))
+            path.chmod(0o600)
+
+        def serve(name, config, door):
+            path = pool.root / f'{name}.json'
+            path.write_text(json.dumps({'pool': str(pool.file), 'state': str(pool.root / f'{name}-state'), **config}))
+            path.chmod(0o600)
+            ran.append(subprocess.Popen([sys.executable, '-B', str(POOL_TOOLS / f'{name}.py'), 'serve', str(path)]))
+            wait(f'{name} serves', door.exists)
+
+        def mine():
+            return json.loads((x.root / 'entry' / 'adapter' / 'seat.json').read_text())['slot']
+        for s in ('s1', 's2', 's3'):
+            login(s, 3600)
+        try:
+            x.say('First work')
+            wait('its first answer', lambda: settled(x, 'First work'))
+            slot = mine()
+            run(pool, login, serve, slot)
+            x.restart()
+            x.say('Second work')
+            wait('it goes on', lambda: settled(x, 'Second work'))
+            assert mine() == slot and given(x, 'First work') == given(x, 'Second work') == 1, (mine(), slot, history(x))
+            assert len(list((x.root / 'entry' / 'adapter').glob('native-*.json'))) == 1, 'another session'
+        finally:
+            for p in ran:
+                p.kill()
+                p.wait(10)
+
+
+def claude_of(pool, script):
+    """The pool's own Claude: `script` where it is asked for a turn, else what
+    it says of the seat's login."""
+    known = pathlib.Path(json.loads(pool.file.read_text())['binary'])
+    turn, login = pool.root / 'claude-turn', pool.root / 'claude-login'
+    turn.write_text(script)
+    login.write_text(known.read_text())
+    known.write_text(f'#!/bin/sh\ncase "$1" in auth) exec {login} "$@";; esac\nexec {turn} "$@"\n')
+    for path in (turn, login):
+        path.chmod(0o755)
+
+
+def owner_call():
+    """A small call of an owner's component, with no conversation."""
+    kit = sibling('pool-call-test')
+
+    def run(pool, login, serve, slot):
+        claude_of(pool, kit.FAKE)
+        for s in ('s1', 's2', 's3'):
+            (pool.seat(s) / 'mode').write_text('ok')
+        door = pool.root / 'calls' / 'memory.sock'
+        serve('pool-call', {'callers': {'memory': {'socket': str(door), 'dailyCap': 1}}}, door)
+        said = kit.caller.client(door, kit.request('memory_0', 'work_0'))
+        assert said['state'] == 'complete' and [a['probability'] for a in said['answers']] == [0.9, 0.1], said
+        calls = {s: (pool.seat(s) / 'calls').exists() for s in ('s1', 's2', 's3')}
+        assert calls == {s: s == said['slot'] for s in calls}, (calls, said['slot'])
+        again = kit.caller.client(door, kit.request('memory_0'))
+        assert again['state'] == 'rejected' and again['code'] == 'daily_cap', again
+    beside(run)
+
+
+def lent_seat():
+    """A body of another machine, which has no login: its request reaches the
+    provider with a seat's, and its placeholder does not."""
+    kit = sibling('seat-proxy-test')
+
+    def run(pool, login, serve, slot):
+        provider = kit.http.server.ThreadingHTTPServer(('127.0.0.1', 0), kit.Provider)
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        door = pool.root / 'bodies' / 'far.sock'
+        serve('seat-proxy', {'perSlot': 4, 'upstream': {'host': '127.0.0.1', 'port': provider.server_address[1], 'tls': False},
+                             'bodies': {'far': {'socket': str(door), 'dailyRequests': 5}}}, door)
+        try:
+            for _ in range(2):
+                line = kit.UnixHTTPConnection(str(door))
+                line.request('POST', '/v1/messages', body=b'{"model":"x"}', headers={
+                    'Authorization': 'Bearer placeholder', 'Content-Type': 'application/json',
+                    'x-claude-code-session-id': '11111111-2222-3333-4444-555555555555'})
+                answer = line.getresponse()
+                assert answer.status == 200 and b'"ok"' in answer.read(), answer.status
+                line.close()
+        finally:
+            provider.shutdown()
+            provider.server_close()
+        with_seat = {s['auth'] for s in kit.Provider.seen}
+        assert len(kit.Provider.seen) == 2 and len(with_seat) == 1, kit.Provider.seen
+        assert with_seat <= {f'Bearer token-{s}' for s in ('s1', 's2', 's3')}, with_seat
+        assert [e for (e,) in pool.rows('SELECT email FROM pins')] == [pool.email(slot)], pool.rows('SELECT * FROM pins')
+    beside(run)
+
+
+RENEWS = f"""#!{sys.executable}
+import json, os, pathlib, time
+here = pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
+(here / 'renewed').touch()
+kept = json.loads((here / '.credentials.json').read_text())
+kept['claudeAiOauth']['expiresAt'] = int((time.time() + 28800) * 1000)
+(here / '.credentials.json').write_text(json.dumps(kept))
+"""
+
+
+def idle_logins():
+    """What the timer runs: the seat whose login is about to end is renewed by
+    Claude itself, and no other is touched."""
+    def run(pool, login, serve, slot):
+        idle = next(s for s in ('s1', 's2', 's3') if s != slot)
+        claude_of(pool, RENEWS)
+        login(idle, 60)
+
+        def refresh():
+            p = subprocess.run([sys.executable, '-B', str(POOL_TOOLS / 'account-pool.py'), 'refresh-idle', str(pool.file)],
+                               capture_output=True, text=True, timeout=60)
+            assert p.returncode == 0, p.stderr
+            return {s['slot']: s['action'] for s in json.loads(p.stdout)['slots']}
+        assert refresh() == {s: 'refreshed' if s == idle else 'not_due' for s in ('s1', 's2', 's3')}
+        assert [s for s in ('s1', 's2', 's3') if (pool.seat(s) / 'renewed').exists()] == [idle], idle
+        assert set(refresh().values()) == {'not_due'}
+    beside(run)
 
 
 STANDING = 'I am Test, and this is who I am.'
@@ -1054,6 +1204,9 @@ if __name__ == '__main__':
          ("X Codex: its session reads the tribe's inbox and answers as the body it has the grant of, and as no other", tribe_mail),
          ('H Codex: a topic gets its own Home grant, another gets none', home_grants),
          ("P Claude: the pool's seat is the only way to pay, across a restart", seat),
+         ("P Claude: a call of an owner's component is served by its pool, and the topic keeps its seat", owner_call),
+         ('P Claude: a body with no login is lent a seat of its pool, and the topic keeps its own', lent_seat),
+         ('P Claude: the login of an idle seat of its pool is renewed, and the topic keeps its own', idle_logins),
          ('T Claude: a server that does not connect is told to the model each turn and once to the person', lambda: server_down('claude-agent-sdk')),
          ('T Claude: a server slower than a new Claude waits is had by the same process', server_slow),
          ('Q Claude: the subagents a quota cut stopped are named in the next prompt', stopped_by_quota),
