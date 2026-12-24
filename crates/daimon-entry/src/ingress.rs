@@ -457,21 +457,20 @@ fn apply(
         } => {
             let settings = known.settings.clone();
             handle.call(move |host: &mut daimon_core::host::Host| {
-                let revision = |host: &daimon_core::host::Host| {
-                    let seen = host.core.observe().conversations;
-                    seen.iter().find(|c| c.id == conv).map(|c| c.revision)
-                };
-                let before = revision(host);
                 let reason = "a new session was asked for (/new)";
                 host.renew_or_tell(&key, &conv, author, reason, reply.clone())?;
-                if name.is_empty() || revision(host) == before {
+                // What the core recorded, not what this pass saw: an entry
+                // lost after the renewal still owes the rename.
+                if name.is_empty() || !host.core.renewed_by(&key)? {
                     return Ok(());
                 }
-                let Some(busy) = commands::rename(&settings, &key, &name, reply.clone())? else {
-                    return Ok(());
-                };
                 let now = host.now();
-                host.core.notify(now, reply, busy).map(|_id| ())
+                let named = format!("{key}:named");
+                host.core
+                    .apply_once(now, &named, |core, now| {
+                        rename_or_tell(core, now, &settings, &key, &name, reply)
+                    })
+                    .map(|_| ())
             })
         }
         Item::Choose { what, args, reply } => {
@@ -496,11 +495,8 @@ fn apply(
         Item::Rename { name, reply } => {
             let settings = known.settings.clone();
             call(handle, move |core, now| {
-                core.apply_once(now, &key.clone(), |core, now| {
-                    match commands::rename(&settings, &key, &name, reply.clone())? {
-                        Some(refused) => core.notify(now, reply, refused).map(|_id| ()),
-                        None => Ok(()),
-                    }
+                core.apply_once(now, &key, |core, now| {
+                    rename_or_tell(core, now, &settings, &key, &name, reply)
                 })
                 .map(|_| ())
             })
@@ -591,6 +587,22 @@ fn apply(
         None => result,
     };
     settled(e.seq, result)
+}
+
+/// Asks for the topic's new name ([`commands::rename`]); when it is not taken,
+/// whoever asked is told why.
+fn rename_or_tell(
+    core: &mut daimon_core::Core,
+    now: daimon_core::ids::Timestamp,
+    settings: &Settings,
+    key: &str,
+    name: &str,
+    reply: ReturnAddress,
+) -> Result<(), CoreError> {
+    match commands::rename(settings, key, name, reply.clone())? {
+        Some(refused) => core.notify(now, reply, refused).map(|_id| ()),
+        None => Ok(()),
+    }
 }
 
 /// Whether the conversation's own notices, which the core sends to the

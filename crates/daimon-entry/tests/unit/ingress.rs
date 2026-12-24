@@ -1864,3 +1864,72 @@ fn a_stop_of_a_stopped_conversation_is_answered_once_after_a_crash() {
     }
     assert!(cuts >= 4, "the storage failed in the command: {cuts}");
 }
+
+/// The same for `/new NAME`: the name is not lost between the renewal and
+/// the rename, and neither is done twice.
+#[test]
+fn the_name_of_a_new_session_is_not_lost_in_a_crash() {
+    let mut cuts = 0;
+    for busy in [false, true] {
+        for cut in 0..4 {
+            let c = kept_config("new-cut");
+            let settings = Settings::open(&c.dir).unwrap_or_else(|e| panic!("{e}"));
+            if busy {
+                let said = commands::rename(&settings, "journal:0", "Other", home(&c, None));
+                assert!(matches!(said, Ok(None)), "{said:?}");
+            }
+            let known = known(&c, settings);
+            let e = entry(
+                EntryPoint::Telegram,
+                IngressKind::Control,
+                update("/new Plan B"),
+            );
+            let (next, settled) = cut_and_recovered(&c, Started::new(&c), &known, &e, cut);
+            cuts += usize::from(!settled);
+            for _ in 0..2 {
+                let told = next.told();
+                let said = |start: &str| told.iter().filter(|t| t.starts_with(start)).count();
+                let wanted = if busy { "Other" } else { "Plan B" };
+                let kept = known.settings.get().rename.map(|r| r.name);
+                assert_eq!(kept.as_deref(), Some(wanted), "cut {cut}: {told:?}");
+                assert_eq!(said("Session renewed"), 1, "cut {cut}: {told:?}");
+                assert_eq!(
+                    said("Not renamed"),
+                    usize::from(busy),
+                    "cut {cut}: {told:?}"
+                );
+                let checked = commands::Checked::Needless;
+                assert!(apply(&next.handle, &c, &known, &e, item(&c, &e), checked));
+            }
+            drop(next);
+            let _ = std::fs::remove_dir_all(&c.dir);
+        }
+    }
+    assert!(cuts >= 2, "the storage failed in the command: {cuts}");
+    // The settings cannot be written until later: the name waits for them.
+    let c = kept_config("new-late");
+    let kept = c.dir.join("later");
+    let settings = Settings::open(&kept).unwrap_or_else(|e| panic!("{e}"));
+    let known = known(&c, settings);
+    let e = entry(
+        EntryPoint::Telegram,
+        IngressKind::Control,
+        update("/new Plan B"),
+    );
+    let only = Started::new(&c);
+    let checked = || commands::Checked::Needless;
+    assert!(!apply(
+        &only.handle,
+        &c,
+        &known,
+        &e,
+        item(&c, &e),
+        checked()
+    ));
+    std::fs::create_dir_all(&kept).unwrap_or_else(|e| panic!("{e}"));
+    assert!(apply(&only.handle, &c, &known, &e, item(&c, &e), checked()));
+    let name = known.settings.get().rename.map(|r| r.name);
+    assert_eq!(name.as_deref(), Some("Plan B"));
+    drop(only);
+    let _ = std::fs::remove_dir_all(&c.dir);
+}

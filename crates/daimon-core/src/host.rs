@@ -571,7 +571,10 @@ impl Host {
         let told = self
             .core
             .apply_once(now, key, |core, now| {
-                core.renew_or_tell(now, conversation, by, reason, reply)
+                if core.renew_or_tell(now, conversation, by, reason, reply)? {
+                    core.apply_once(now, &crate::engine::renewed_key(key), |_, _| Ok(()))?;
+                }
+                Ok(())
             })
             .map(|_| ());
         self.apply();
