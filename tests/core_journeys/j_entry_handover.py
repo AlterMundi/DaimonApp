@@ -333,7 +333,7 @@ def rollback_before_the_flip():
         wait('the held entry ends', lambda: x.proc.poll() is not None, 30)
         assert x.proc.returncode == 0 and 'not serving' in x.tail(), x.tail()
         wait('the old engine answers the held message', lambda: x.old_answers() == 2, 60)
-        assert x.old_outcomes()[0].get(f'telegram:{u2}') == 'settled'
+        wait('and it is settled', lambda: x.old_outcomes()[0].get(f'telegram:{u2}') == 'settled', 30)  # its answer is seen a moment before
         assert not (x.root / 'entry' / 'adapter').exists() or not x.seeds(), 'the new core started a session'
         x.spawn()
         wait('a restarted entry refuses', lambda: x.proc.poll() is not None, 30)
@@ -380,7 +380,7 @@ def abort_not_written():
         wait('the next start ends it', lambda: x.proc.poll() is not None, 30)
         assert x.proc.returncode == 0 and 'not serving' in x.tail() and x.flag('handover', KEY) is None, x.tail()
         wait('the old engine answers the held message', lambda: x.old_answers() == 2, 60)
-        assert x.old_outcomes()[0].get(f'telegram:{u2}') == 'settled'
+        wait('and it is settled', lambda: x.old_outcomes()[0].get(f'telegram:{u2}') == 'settled', 30)  # its answer is seen a moment before
     except Exception:
         print(x.tail())
         raise

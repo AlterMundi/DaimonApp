@@ -48,6 +48,16 @@ daimon-gateway --control CONFIG arbiter usage 50
 
 The argument bounds the rows (1–200, newest first).
 
+## On the new core
+
+An entry with `arbiter` in its configuration
+([core-rewrite-entry.md](core-rewrite-entry.md)) answers once, asks nobody and
+has no goal, and counts what each conversation asks per UTC day and week. It
+differs in one thing: a request over the quota is not held here. It is declined
+at once, with no turn, and the answer says when the quota opens, so whoever
+asked can hold it until then (`consult` with `hold.seconds`). The other owner
+limits and the token log are the old engine's.
+
 ## Subagents on a cheaper model
 
 An arbiter may use native subagents, on a cheaper model than its own:

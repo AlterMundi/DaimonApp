@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 25,
+    minor: 26,
 };
 
 impl ContractVersion {
@@ -521,6 +521,21 @@ pub enum ControllerOp {
         /// Agreed visibility.
         visibility: Visibility,
     },
+    /// Hand a message of the paired human over to another conversation, word
+    /// for word (1.26). A call of its own: an earlier core drops it, and never
+    /// sends another message than the one meant.
+    HandOver {
+        /// The conversation that gets it.
+        to: ConversationId,
+        /// Which message, by the id [`ControllerReply::WhichMessage`] gave.
+        /// Absent: the only one of theirs in the turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        /// Its scope.
+        scope: ConsultScope,
+        /// Agreed visibility.
+        visibility: Visibility,
+    },
     /// Register external work the session started (a CLI worker, a build, a
     /// job): a commission to a worker of its own. Its end comes back as a
     /// result, with a goal or without one, also after a restart.
@@ -610,6 +625,17 @@ pub enum TopicGoalChange {
     Resume,
     /// Mark it complete.
     Clear,
+    /// Change nothing: say what it is, with its revision (1.26).
+    Show,
+    /// Only while the goal is at this revision, so nobody undoes what they
+    /// have not read (1.26). An earlier core reads no such change and is
+    /// asked it in words.
+    IfRevision {
+        /// The revision the caller read.
+        revision: u64,
+        /// The change.
+        then: Box<TopicGoalChange>,
+    },
 }
 
 /// What a held consultation waits for (1.22).
@@ -704,6 +730,25 @@ pub enum ControllerReply {
         /// Why.
         reason: ControllerRefusal,
     },
+    /// Refused: the call hands over a message of the person's and does not say
+    /// which one, or names none of these (1.26).
+    WhichMessage {
+        /// Those it can name.
+        messages: Vec<PersonMessage>,
+    },
+}
+
+/// A message of the paired human that a session can hand over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PersonMessage {
+    /// Its id.
+    pub id: String,
+    /// How it begins.
+    pub begins: String,
+    /// It is no message of this turn, but the one that the answer read in it
+    /// was asked for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier: bool,
 }
 
 /// Why a controller call was refused.
@@ -748,6 +793,10 @@ pub enum ControllerRefusal {
     /// No commission of this conversation, asked or served, has that id; or
     /// the turn serves none, or several, and the call names none.
     NoCommission,
+    /// Only its writer may see the message, so it is not handed over (1.26).
+    PrivateMessage,
+    /// The message has no text to hand over: files, or a sticker (1.26).
+    NoText,
 }
 
 /// How the harness answered a steer.

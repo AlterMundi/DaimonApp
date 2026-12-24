@@ -486,6 +486,7 @@ fn admit_selected_with_origin_on(
         codex_successor_reservation: None,
         owner_retirement: None,
         new_core_journal: None,
+        moved: None,
     };
     tx.execute("INSERT OR IGNORE INTO interaction_sources(id,human_id,update_id,channel,event_id,origin_chat,origin_thread,origin_message,doc,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,source.human_id,source.update_id,source.channel,source.event_id,source.origin.chat_id,source.origin.thread_id,source.origin.message_id,raw_source,now_string()])?;
     tx.execute("INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id) VALUES(?1,?2,?3,?4,'queued',?5,?6)",params![instruction.id,instruction.input_id,session,sequence,serde_json::to_string(&instruction)?,instance])?;
@@ -1468,6 +1469,36 @@ impl Store {
         instruction.phase = TransportPhase::Cancelled;
         tx.execute(
             "UPDATE interaction_instructions SET phase='cancelled',doc=?2 WHERE id=?1",
+            params![id, serde_json::to_string(&instruction)?],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// This engine took back from the flag journal what
+    /// [`Self::interaction_journaled_for_new_core`] had settled: it is queued
+    /// again. Whether it was so settled.
+    pub(crate) fn interaction_back_from_journal(&self, id: &str) -> Result<bool> {
+        use crate::interaction::{Instruction, TransportPhase};
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let row: Option<String> = tx
+            .query_row(
+                "SELECT doc FROM interaction_instructions WHERE id=?1 AND phase='cancelled'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(doc) = row else {
+            return Ok(false);
+        };
+        let mut instruction: Instruction = serde_json::from_str(&doc)?;
+        if instruction.new_core_journal.take().is_none() {
+            return Ok(false);
+        }
+        instruction.phase = TransportPhase::Queued;
+        tx.execute(
+            "UPDATE interaction_instructions SET phase='queued',doc=?2 WHERE id=?1",
             params![id, serde_json::to_string(&instruction)?],
         )?;
         tx.commit()?;

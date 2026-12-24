@@ -235,7 +235,7 @@ def receiving_general():
         [a] = wait('the alert is taken', lambda: kept(new['text']), 30)
         [b] = wait('the old alert is taken', lambda: kept(old['text']), 30)
         assert a['author'] == {'kind': 'module', 'name': 'alerts'}, a
-        assert b['author'] == {'kind': 'module', 'name': 'return'}, b
+        assert b['author'] == {'kind': 'module', 'name': 'return, on somebody else\'s words'}, b
         time.sleep(3)
         after = next(h for h in x.observe()['goals'] if h['conversation'] == g['conversation'])
         assert after.get('braked'), f'an alert lifted the goal brake: {after}'

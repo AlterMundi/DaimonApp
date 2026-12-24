@@ -44,6 +44,7 @@ pub use goals::{
 /// write. This is distinct from a lost acknowledgment after transmission.
 #[derive(Debug)]
 pub struct NativeInputNotSubmitted;
+const OLD_ENGINE_OFF: &str = "The old engine is switched off: this Gateway starts no turn";
 impl std::fmt::Display for NativeInputNotSubmitted {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("native input was not submitted")
@@ -77,6 +78,8 @@ impl std::error::Error for NativeFreshExecutionRequired {}
 pub struct CodexRunner {
     binary: PathBuf,
     shared_app_server: bool,
+    /// The old engine is switched off: turns already running are only read.
+    turns_refused: bool,
     bounded_turn: Option<BoundedTurn>,
     goal_activation: Option<GoalActivation>,
     client_message_id: Option<String>,
@@ -1143,6 +1146,7 @@ impl CodexRunner {
         Self {
             binary,
             shared_app_server: false,
+            turns_refused: false,
             bounded_turn: None,
             goal_activation: None,
             client_message_id: None,
@@ -1155,6 +1159,11 @@ impl CodexRunner {
             standing_identity: None,
             home_publisher: None,
         }
+    }
+    /// Starts no turn: only observes, collects and interrupts.
+    pub fn with_turns_refused(mut self, refused: bool) -> Self {
+        self.turns_refused = refused;
+        self
     }
     /// Owner-selected per-topic Home publisher registration.
     pub fn with_home_publisher(
@@ -1546,6 +1555,9 @@ impl CodexRunner {
         instructions: &str,
         effort: Option<&str>,
     ) -> Result<(String, Vec<usize>)> {
+        if self.turns_refused {
+            return Err(anyhow!(NativeInputNotSubmitted).context(OLD_ENGINE_OFF));
+        }
         let last_index = context.len().checked_sub(1).context("empty source")?;
         let mut resolved = session.clone();
         resolved.model = crate::model_registry::resolve_opt(session.model.as_deref())?;
@@ -1820,6 +1832,14 @@ impl CodexRunner {
         F: FnMut(CodexEvent) -> Fut,
         Fut: std::future::Future<Output = Result<CodexEventOutcome>>,
     {
+        if self.turns_refused
+            && self
+                .goal_activation
+                .as_ref()
+                .is_none_or(|a| a.attach_turn.is_none())
+        {
+            return Err(anyhow!(NativeInputNotSubmitted).context(OLD_ENGINE_OFF));
+        }
         // Collecting an already-running turn must retain its actual model.
         // The selected profile applies at the next new-turn boundary.
         let profile = if self

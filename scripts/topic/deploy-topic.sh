@@ -1,6 +1,7 @@
 #!/bin/bash
 # deploy-topic.sh REL N              install release REL's staged config (entry.json.next-REL, <MCP>.next-REL) for Topic N
 #                                    at its first idle moment; paths name REL directly (pinned, `current` untouched)
+#                                    On a Topic that runs REL already: only its new config. The way back to before REL stays as it was
 # deploy-topic.sh REL --rollback N   put Topic N back on what it ran before REL (binary and config together)
 # deploy-topic.sh REL --open N       start Topic N, which does not run: a new one, or one that --close stopped. Installs its staged config and
 #                                    its two staged units (UNIT.next-REL), all in its state directory. If it does not come back open, it is
@@ -149,13 +150,15 @@ else
       put $S/entry.json.next-$REL $S/entry.json; } || {
       log "not opened: a file could not be written"; rm -f $U/daimon-$N.service $U/daimon-$N-relay.service; systemctl --user daemon-reload; exit 1; }
   else
-    copy_core && save_files before-$REL || { log "NOT installed: it goes on as it was"; go_on; exit 1; }
+    # A second install of REL (another list or setting): what it replaces is REL's own, and is only for a start that fails.
+    BACK=before-$REL; grep -qF "$R/$REL/bin/" $S/entry.json && BACK=again-$REL
+    copy_core && save_files $BACK || { log "NOT installed: it goes on as it was"; go_on; exit 1; }
     log "install $REL, paths -> $TARGET (goal=$goal)"
     { put $S/entry.json.next-$REL $S/entry.json && put $S/$MCP.next-$REL $S/$MCP && chmod 0600 $S/entry.json $S/$MCP &&
       sed -i -E "s#[^ =]+/bin/daimon-entry#$R/$TARGET/bin/daimon-entry#" $U/daimon-$N.service &&
       sed -i -E "s#[^ =]+/scripts/telegram_relay\.py#$R/$TARGET/scripts/telegram_relay.py#" $U/daimon-$N-relay.service &&
       grep -qF "$R/$TARGET/bin/daimon-entry" $U/daimon-$N.service && [ "$(relay_release)" = "$(basename "$(readlink -f $R/$TARGET)")" ]; } || {
-      log "NOT installed: a file could not be written; it goes on as it was"; back_files before-$REL; systemctl --user daemon-reload; go_on; exit 1; }
+      log "NOT installed: a file could not be written; it goes on as it was"; back_files $BACK; systemctl --user daemon-reload; go_on; exit 1; }
   fi
 fi
 systemctl --user daemon-reload
@@ -178,11 +181,11 @@ if [ "$st" != open ] && [ -z "$ROLL" ]; then
   log "FAIL: session=$st; restoring the previous entry.json, $MCP and unit"
   systemctl --user stop daimon-$N daimon-$N-relay
   stopped || { log "the entry did not stop; nothing restored"; exit 1; }
-  way_back_ok || {
+  [ "$BACK" = again-$REL ] || way_back_ok || {   # the same release takes over what it wrote
     log "NOT restored: $REL is started again as it was; it needs a look now. Settle what is above, then --rollback, or WAY_BACK_ACCEPTED=\"reason\""
     start_relay $REL; systemctl --user start daimon-$N; exit 1; }
   cp -a $S/entry.json $S/entry.json.failed-$REL
-  back_files before-$REL || { log "NOT restored: a file could not be written; it is stopped and needs a look now"; exit 1; }
+  back_files $BACK || { log "NOT restored: a file could not be written; it is stopped and needs a look now"; exit 1; }
   systemctl --user daemon-reload
   go_on
   st=unknown; for i in $(seq 1 30); do sleep 3; st=$(state); [ "$st" = open ] && break; done

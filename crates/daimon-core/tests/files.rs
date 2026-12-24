@@ -469,6 +469,57 @@ fn a_kept_file_of_an_uncertain_original_waits_for_the_human() {
     assert!(p.s.core.attached().is_empty());
 }
 
+/// A voice original is never let go without its text: one that nobody wrote
+/// down keeps its sound after it settles; one with its transcript, and any
+/// other file, do not hold theirs.
+#[test]
+fn a_voice_that_nobody_wrote_down_keeps_its_sound_for_good() {
+    for (name, kind, kept) in [
+        ("voice.ogg", InputKind::File, true),
+        ("voice.ogg", InputKind::VoiceTranscript, false),
+        ("song.ogg", InputKind::File, false),
+    ] {
+        let mut p = place();
+        let sid = p.sid.clone();
+        let t = p.s.t();
+        let incoming = daimon_core::engine::Incoming {
+            conversation: c("a"),
+            author: human(),
+            surface: Surface::Telegram,
+            kind,
+            text: "[kept at /w/incoming]".into(),
+            attachments: vec![daimon_core::model::Attachment {
+                name: name.into(),
+                media_type: "audio/ogg".into(),
+                bytes: 9000,
+                digest: "sha256:1".into(),
+                kept_at: Some("/w/incoming/1.ogg".into()),
+            }],
+            return_address: daimon_core::model::ReturnAddress {
+                surface: Surface::Telegram,
+                conversation: "a".into(),
+                message: None,
+            },
+            audience: Audience::Everyone,
+            dedup: None,
+            envelope: None,
+            wake: daimon_core::model::WakeClass::Evidence,
+        };
+        let sent = p.s.core.receive(t, incoming).unwrap().original;
+        p.s.drain();
+        assert!(p.s.core.attached().contains("sha256:1"));
+        let (turn, _) = p.s.start(&sid);
+        p.s.outcome(&sid, &turn, daimon_core::model::TurnResult::Uncertain);
+        p.s.drain();
+        let t = p.s.t();
+        let dismissed = daimon_core::model::ResolveAction::Dismissed;
+        p.s.core.resolve(t, &sent, dismissed).unwrap();
+        p.s.drain();
+        assert!(p.s.core.kept_waiting().is_empty(), "settled");
+        assert_eq!(p.s.core.attached().contains("sha256:1"), kept, "{name}");
+    }
+}
+
 #[test]
 fn a_harness_takes_the_files_it_declares() {
     let kinds = |kinds: &[&str]| {

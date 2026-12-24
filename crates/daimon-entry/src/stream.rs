@@ -199,6 +199,11 @@ pub(crate) fn rows(
         }
         let at = o.receipts.reception.0;
         received.insert(o.id.clone(), at);
+        // The same message given again: they wrote it once.
+        if o.again.is_some() {
+            seen_turns.extend(o.attempts.iter().map(|a| a.turn.clone()));
+            continue;
+        }
         let update = o
             .dedup
             .as_deref()

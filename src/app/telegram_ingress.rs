@@ -2,7 +2,7 @@
 use super::*;
 use crate::engine_flag::{EntryPoint, IngressKind, Route};
 use crate::{
-    commands::default_bot_commands,
+    commands::{default_bot_commands, new_core_bot_commands},
     store::TelegramUpdateAdmission,
     tele_daimon::{
         self, GATEWAY_CLIENT_API, GatewayClientOffer, GatewayClientReply, GatewayClientRequest,
@@ -55,6 +55,11 @@ pub(super) async fn connect(
 
 impl App {
     fn telegram_menu(&self) -> Vec<crate::telegram::BotCommand> {
+        match self.shared.engine_flag.new_core_serves() {
+            Ok(true) => return new_core_bot_commands(),
+            Ok(false) => {}
+            Err(error) => tracing::warn!("Who serves is not known for the menu: {error:#}"),
+        }
         let mut menu = default_bot_commands();
         if self.shared.config.nexus.is_some() {
             menu.push(crate::telegram::BotCommand {
@@ -187,6 +192,15 @@ fn rollout_holdable(update: &Update) -> bool {
     }) && typed_text(update).is_none_or(|text| !text.trim_start().starts_with('/'))
 }
 
+/// Words, a file or a voice: what somebody is to answer. A rename, an icon, a
+/// pin and the other notices of Telegram, and a lone sticker, move no Topic.
+fn says_something(update: &Update) -> bool {
+    update.message.as_ref().is_some_and(|m| {
+        let words = |t: &Option<String>| t.as_deref().is_some_and(|t| !t.trim().is_empty());
+        words(&m.text) || words(&m.caption) || m.has_own_attachment() && m.sticker.is_none()
+    })
+}
+
 /// The text a command or a Stop is read from. What a person forwards is
 /// quoted: it commands nothing, whatever it says (#1930).
 fn typed_text(update: &Update) -> Option<&str> {
@@ -292,6 +306,11 @@ pub(super) async fn engine_flag_pass(app: &App) {
         if let Err(error) = know_born_topics(app) {
             tracing::warn!("Topics of the new engine not known yet: {error:#}");
         }
+        if app.shared.engine_flag.old_engine_off()
+            && let Err(error) = open_asleep(app)
+        {
+            tracing::warn!("The topics that sleep wait: {error:#}");
+        }
         super::session_requests::of_new_engine(app).await;
         super::session_requests::answer_new_engine(app);
         if let Err(error) = app
@@ -302,6 +321,8 @@ pub(super) async fn engine_flag_pass(app: &App) {
             tracing::warn!("Cross-session withdrawals not reconciled yet: {error:#}");
         }
         deliver_obligation_events(app).await;
+        // `/we`: what conversations of the new core run as a body.
+        super::matrix::commission::settle(app);
         // #1785: answers new-core conversations owe in the app.
         super::new_core::show_answers(app);
         // #1922: the commands of the app no entry takes any more.
@@ -349,6 +370,7 @@ pub(super) async fn engine_flag_pass(app: &App) {
                 continue;
             }
             let seq = item.seq;
+            let mut again = None;
             // True when the effect is durable here, or the item is refused
             // for good; a transient failure leaves it reserved and
             // unconfirmed, applied again on the next pass.
@@ -571,6 +593,29 @@ pub(super) async fn engine_flag_pass(app: &App) {
                         }
                     }
                 }
+                // What the person wrote in the app to this topic, journaled
+                // while this engine was switched off or a move of it was under
+                // way: its own again.
+                EntryPoint::SessionRequest
+                    if item.payload["instruction"].is_string()
+                        && item.payload["obligation"].is_null() =>
+                {
+                    let id = item.payload["instruction"].as_str().unwrap_or_default();
+                    match app.shared.store.interaction_back_from_journal(id) {
+                        Ok(back) => {
+                            let human = item.payload["author"].as_i64();
+                            again = human.filter(|_| back).map(|h| (id.to_owned(), h));
+                            true
+                        }
+                        Err(error) => {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Journaled instruction not taken back yet: {error:#}"
+                            );
+                            false
+                        }
+                    }
+                }
                 // Instructions, this engine's own returns and alerts stay
                 // retained in its store, which retries them.
                 _ => true,
@@ -581,6 +626,11 @@ pub(super) async fn engine_flag_pass(app: &App) {
             }
             if let Err(error) = app.shared.engine_flag.ack(seq) {
                 tracing::warn!(seq, "Engine flag journal item not confirmed: {error:#}");
+            }
+            if let Some((id, human)) = again
+                && let Err(error) = Box::pin(routing::dispatch(app, &id, human)).await
+            {
+                tracing::warn!(seq, "What came back from the journal waits: {error:#}");
             }
         }
     }
@@ -609,6 +659,11 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
         chat_id: message.chat.id,
         thread_id: message.message_thread_id.unwrap_or(0),
     };
+    // Opening a Topic is no turn: switched off too, this engine records it and
+    // gives it to the new one. Kept in the journal, nobody would open it.
+    if message.forum_topic_created.is_some() && flag.asleep(key)? {
+        return Ok(Route::Here(None));
+    }
     let text = typed_text(update);
     let command =
         text.and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()));
@@ -639,7 +694,100 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
     } else {
         IngressKind::Control
     };
+    // Switched off, it is journaled first, and moves its topic from there
+    // (`open_asleep`): the same way whatever it came by, and again after a
+    // move that failed.
+    if kind == IngressKind::Human
+        && !flag.old_engine_off()
+        && says_something(update)
+        && moves(app, key, update)?
+    {
+        tracing::info!(
+            chat = key.chat_id,
+            thread = key.thread_id,
+            "This topic moves to the new core by its message"
+        );
+    }
     flag.admit(key, EntryPoint::Telegram, kind, &dedup, payload)
+}
+
+/// Tells an allowed person that what they sent waits: this engine owns the
+/// conversation and is switched off (`old_engine_off`).
+async fn say_asleep(app: &App, update: &Update) {
+    let (from, message) = match (&update.callback_query, &update.message) {
+        (Some(callback), _) => (Some(&callback.from), callback.message.as_ref()),
+        // Not Telegram's own service messages (a Topic created or renamed).
+        (None, Some(message)) if message.text.is_some() || message.has_own_attachment() => {
+            (message.from.as_ref(), Some(message))
+        }
+        _ => return,
+    };
+    let (Some(from), Some(message)) = (from.filter(|from| !from.is_bot), message) else {
+        return;
+    };
+    let key = SessionKey::new(message.chat.id, message.message_thread_id);
+    let shared = &app.shared;
+    if !shared.engine_flag.asleep(key).unwrap_or(false)
+        || !matches!(shared.store.get_user(from.id), Ok(Some(user)) if user.allowed)
+    {
+        return;
+    }
+    let stop =
+        stops(app, update) || typed_text(update).is_some_and(crate::stop_phrase::is_stop_order);
+    let Some(text) = super::new_core::asleep_text(app, key, from.id, stop) else {
+        return;
+    };
+    if let Err(error) = app
+        .send_plain_status(message.chat.id, message.message_thread_id, text)
+        .await
+    {
+        tracing::warn!("Could not say that the old engine is off: {error:#}");
+    }
+}
+
+/// Begins the move of a topic whose paired human just wrote in it, when it
+/// may move and nothing of it runs here. The message is then kept in the
+/// journal like any other of a handover: the new core answers it, or this
+/// engine when the move does not end well.
+fn moves(app: &App, key: SessionKey, update: &Update) -> Result<bool> {
+    let shared = &app.shared;
+    let human = update.message.as_ref().and_then(|m| m.from.as_ref());
+    let Some(cfg) = shared.config.interaction.as_ref().filter(|cfg| {
+        cfg.chat_id == key.chat_id
+            && key.thread_id > 0
+            && human.is_some_and(|h| h.id == cfg.human_id)
+    }) else {
+        return Ok(false);
+    };
+    shared
+        .engine_flag
+        .moves_by_message(key, || shared.store.topic_at_rest(key, cfg.human_id))
+}
+
+/// With this engine switched off: begins the move of each topic where the
+/// paired human wrote, when whoever moves them gave it leave and nothing of it
+/// runs here. What they wrote waits in the journal, and stays there if the move
+/// fails.
+fn open_asleep(app: &App) -> Result<()> {
+    let shared = &app.shared;
+    let Some(cfg) = shared.config.interaction.as_ref() else {
+        return Ok(());
+    };
+    for held in shared.engine_flag.held(cfg.human_id)? {
+        let key = conversation_key(held.conversation.as_str());
+        let Some(key) = key.filter(|k| k.chat_id == cfg.chat_id && k.thread_id > 0) else {
+            continue;
+        };
+        let at_rest = || shared.store.topic_at_rest(key, cfg.human_id);
+        if shared.engine_flag.moves_by_message(key, at_rest)? {
+            tracing::info!(
+                chat = key.chat_id,
+                thread = key.thread_id,
+                "This topic slept, and opens on the new core by what the person wrote"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A topic born on the new engine has no session here, and DaimonApp and the
@@ -714,6 +862,14 @@ pub(super) async fn run_journaled_update(app: &App, update: Update) {
             if let Err(error) = app.shared.store.mark_update_journaled(update.update_id) {
                 tracing::error!("Could not record a journaled Telegram update: {error:#}");
             }
+            // The press is kept: Telegram stops showing it as under way. What
+            // came of it is the owning engine's to say, as a message.
+            if let Some(pressed) = &update.callback_query
+                && let Err(error) = app.shared.telegram.answer_callback_query(&pressed.id).await
+            {
+                tracing::warn!("Could not acknowledge a journaled button: {error:#}");
+            }
+            say_asleep(app, &update).await;
             return;
         }
         Err(error) => {
@@ -1318,6 +1474,12 @@ impl TelegramGateway {
                 "Topicless Telegram message routed to the general conversation"
             );
         }
+        if place_press(&mut update) {
+            tracing::info!(
+                update_id = update.update_id,
+                "A press without its topic was placed by its button"
+            );
+        }
         let admission = self.app.shared.store.admit_telegram_update(&update)?;
         let next_offset = self.next_offset().await?;
         if admission != TelegramUpdateAdmission::Dispatch {
@@ -1403,9 +1565,31 @@ fn route_topicless_to_general(
     true
 }
 
+/// Telegram may tell of a press on an old message without the topic it is in.
+/// The buttons of the new core's `/pending` carry it (` @THREAD`).
+fn place_press(update: &mut Update) -> bool {
+    let Some(callback) = update.callback_query.as_mut() else {
+        return false;
+    };
+    let Some(message) = callback.message.as_mut() else {
+        return false;
+    };
+    let carried = callback
+        .data
+        .as_deref()
+        .filter(|data| data.starts_with("/pending"))
+        .and_then(|data| data.rsplit_once(" @")?.1.parse::<i64>().ok())
+        .filter(|thread| *thread > 0);
+    if message.message_thread_id.unwrap_or(0) != 0 || carried.is_none() {
+        return false;
+    }
+    message.message_thread_id = carried;
+    true
+}
+
 #[cfg(test)]
 mod topicless_tests {
-    use super::route_topicless_to_general;
+    use super::{place_press, route_topicless_to_general};
     use crate::telegram::Update;
     use serde_json::json;
 
@@ -1428,6 +1612,32 @@ mod topicless_tests {
 
     fn thread(update: &Update) -> Option<i64> {
         update.message.as_ref().unwrap().message_thread_id
+    }
+
+    /// As Telegram gives a message its bot cannot open any more.
+    #[test]
+    fn a_press_without_its_topic_is_placed_by_its_button() {
+        let press = |data: &str, thread: Option<i64>| {
+            let mut message =
+                json!({"message_id": 9, "chat": {"id": 100, "type": "private"}, "date": 0});
+            if let Some(thread) = thread {
+                message["message_thread_id"] = json!(thread);
+            }
+            let from = json!({"id": 7, "is_bot": false, "first_name": "Human"});
+            let mut update: Update =
+                serde_json::from_value(json!({"update_id": 1, "callback_query": {
+                "id": "1", "from": from, "message": message, "data": data}}))
+                .unwrap();
+            let placed = place_press(&mut update);
+            let message = update.callback_query.unwrap().message.unwrap();
+            (placed, message.message_thread_id)
+        };
+        assert_eq!(press("/pending done c-e42 @8", None), (true, Some(8)));
+        assert_eq!(press("/pending @8", Some(0)), (true, Some(8)));
+        assert_eq!(press("/pending done c-e42 @8", Some(9)), (false, Some(9)));
+        for data in ["/pending done c-e42", "/pending @x", "qpending", "q:1 @8"] {
+            assert_eq!(press(data, None), (false, None), "{data}");
+        }
     }
 
     #[test]

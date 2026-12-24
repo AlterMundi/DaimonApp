@@ -43,6 +43,8 @@ pub struct Args {
     pub env: Vec<(String, String)>,
     /// The MCP servers the owner selected (`--mcp-servers`).
     pub servers: Option<Servers>,
+    /// The project's work record (`--option work-record=PATH`).
+    pub record: Option<Box<crate::WorkRecord>>,
     /// The plugin directories the owner selected (`--plugin-dir`).
     pub plugins: Vec<PathBuf>,
     /// Only check the configuration (`--check-config`).
@@ -95,6 +97,9 @@ pub enum Mode {
         secrets: Vec<String>,
         /// Its allowed tools; all when empty.
         tools: Vec<String>,
+        /// The harness and the owner's list that select the Matrix body it
+        /// signs as.
+        signs_as: Option<(String, PathBuf)>,
     },
     /// A hook helper.
     Hook {
@@ -131,6 +136,7 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
     let mut hook = None;
     let mut tools = Vec::new();
     let mut secrets = Vec::new();
+    let mut signs_as = None;
     while let Some(arg) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -161,15 +167,25 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
             }
             "--check-config" => a.check = true,
             "--tool" => tools.push(value()?),
+            "--signs-as" => {
+                signs_as = Some(pair(&value()?).map(|(h, list)| (h, PathBuf::from(list)))?);
+            }
             "--mcp-exec" => {
                 return Ok(Mode::McpExec {
                     command: it.cloned().collect(),
                     env: a.env,
                     secrets,
                     tools,
+                    signs_as,
                 });
             }
-            "--option" => a.options.push(pair(&value()?)?),
+            "--option" => {
+                let (key, of) = pair(&value()?)?;
+                if key == "work-record" {
+                    a.record = Some(Box::new(crate::WorkRecord::load(&PathBuf::from(&of))?));
+                }
+                a.options.push((key, of));
+            }
             "--test-faults" => a.test_faults = true,
             "--placeholder" => placeholders.push(pair(&value()?)?),
             "--mcp" => mcp = Some(PathBuf::from(value()?)),

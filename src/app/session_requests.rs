@@ -1371,6 +1371,19 @@ fn notice(
                  again by itself. Do not send it again."
             ),
         )),
+        (State::Queued, None)
+            if seen >= patience.ended && flag.asleep(standing.target.target).unwrap_or(false) =>
+        {
+            Some((
+                false,
+                "asleep",
+                "That topic sleeps: the engine that served it is switched off, and it opens on \
+                 the new one when the person writes in it. A request does not wake it. Yours is \
+                 kept and given to it then: do not send it again. If it cannot wait, tell the \
+                 person, or withdraw it."
+                    .to_string(),
+            ))
+        }
         // Seen here a while too: a restart sends again what a door had taken.
         (State::Queued, None) if queued >= patience.queued && seen >= patience.ended => Some((
             false,

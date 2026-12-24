@@ -79,6 +79,10 @@ pub enum Custody {
         embodiment_id: String,
         /// Its incarnation.
         incarnation_id: String,
+        /// The body's tribe socket, when it is not beside the socket it is
+        /// observed on: another process of the same runtime serves it.
+        #[serde(default)]
+        messaging_socket: Option<PathBuf>,
         /// Tool schemas as plain objects, for the harnesses that need them.
         #[serde(default)]
         object_tool_schemas: bool,
@@ -180,8 +184,15 @@ impl Custody {
             Self::MatrixChat {
                 connection,
                 observation,
+                messaging_socket,
                 ..
-            } => (vec![connection, observation], &[]),
+            } => (
+                [connection, observation]
+                    .into_iter()
+                    .chain(messaging_socket)
+                    .collect(),
+                &[],
+            ),
             Self::GatewayController { config, .. } => (vec![config], &["--new-core-mcp"]),
         };
         require(
@@ -277,11 +288,13 @@ impl Custody {
                 being_ref,
                 embodiment_id,
                 incarnation_id,
+                messaging_socket,
                 object_tool_schemas,
             } => {
                 let mut line = matrix(
                     connection,
                     observation,
+                    messaging_socket.as_deref(),
                     [being_ref, embodiment_id, incarnation_id],
                 )?;
                 line.push("mcp".into());
@@ -346,6 +359,7 @@ fn home(v: &Value) -> Result<(), String> {
 fn matrix(
     connection: &Path,
     observation: &Path,
+    elsewhere: Option<&Path>,
     [being_ref, embodiment_id, incarnation_id]: [&String; 3],
 ) -> Result<Vec<String>, String> {
     const CONNECTION: &str = "the Matrix messaging connection is malformed";
@@ -383,7 +397,9 @@ fn matrix(
     let standalone_tribe = observing.file_name().is_some_and(|n| n == "matrix.sock")
         && messaging == observing.with_file_name("tribe.sock");
     require(
-        messaging == observing || standalone_tribe,
+        messaging == observing
+            || standalone_tribe
+            || elsewhere.is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|p| p == messaging)),
         "Matrix messaging and identity observation are on different runtimes",
     )?;
 

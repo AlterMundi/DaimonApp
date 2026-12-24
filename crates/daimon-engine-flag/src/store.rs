@@ -165,7 +165,7 @@ fn acceptance_in(conn: &Connection, h: &Handover) -> Result<Value, FlagError> {
 }
 
 /// Why this acceptance does not let its conversation go to the new core: it is
-/// over, its key is another spelling of a topic's, or a word of it let another
+/// over, the class that it is of was stopped, its key is another spelling of a topic's, or a word of it let another
 /// loss go already. Asked by whoever changes
 /// the owner, in that same transaction.
 fn unfit(
@@ -177,7 +177,26 @@ fn unfit(
     if let Some(why) = over(accepted, now) {
         return Ok(Some(why));
     }
+    // One stopped after this conversation was accepted by it, too.
+    if let Some(class) = accepted["class"].as_str()
+        && let Some(kept) = kept_in(conn, class)?
+        && kept["commit"] == accepted["commit"]
+        && let Some(why) = kept["stopped"].as_str()
+    {
+        return Ok(Some(stopped(why)));
+    }
     spent(conn, key, accepted)
+}
+
+fn stopped(why: &str) -> String {
+    format!("moves of its class are stopped: {why}")
+}
+
+fn kept_in(conn: &Connection, key: &str) -> Result<Option<Value>, FlagError> {
+    let text: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .optional()?;
+    Ok(text.map(|t| serde_json::from_str(&t)).transpose()?)
 }
 
 fn words(accepted: &Value) -> Option<&serde_json::Map<String, Value>> {
@@ -280,6 +299,132 @@ fn put_handover(tx: &Transaction<'_>, h: &Handover) -> Result<(), FlagError> {
         ],
     )?;
     Ok(())
+}
+
+/// What `meta` calls the leave of a conversation to move
+/// ([`FlagStore::may_move`]).
+const MAY_MOVE: &str = "may_move:";
+
+/// For how long one look of whoever moves the topics speaks for it
+/// ([`FlagStore::mover_looks`]): longer than one move and one measure.
+const MOVER_MS: u64 = 20 * 60 * 1_000;
+
+/// The words of a person that wait for an engine that is switched off
+/// ([`FlagStore::held`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Held {
+    /// The conversation.
+    pub conversation: ConversationKey,
+    /// How many messages of theirs wait.
+    pub items: u64,
+    /// The first of them.
+    pub since: u64,
+    /// The one before the last, when there is one.
+    pub before: Option<u64>,
+    /// They stopped the conversation before it and did not say `/resume`
+    /// since: it is not answered until they do.
+    pub stopped: bool,
+    /// The last of them: its position, when it came and its id.
+    pub seq: u64,
+    /// When the last one came.
+    pub at: u64,
+    /// The transport's id of the last one.
+    pub dedup: String,
+}
+
+/// Whether an item is a Stop of a person.
+fn stops(e: &JournalEntry) -> bool {
+    let p = &e.payload;
+    let c = &p["x_control"];
+    p["op"] == "stop"
+        || c["stop_phrase"] == true
+        || matches!(c["command"].as_str(), Some("/stop" | "/interrupt"))
+            && c["args"].as_str().is_none_or(|a| a.trim() != "status")
+}
+
+/// Whether an item takes a Stop back.
+fn resumes(e: &JournalEntry) -> bool {
+    let p = &e.payload;
+    p["x_control"]["command"] == "/resume"
+        || [&p["text"], &p["message"]["text"]]
+            .iter()
+            .any(|t| t.as_str().is_some_and(|t| t.trim() == "/resume"))
+}
+
+/// Whether an item is something that this person says and somebody is to
+/// answer: words, a file, a voice or a command, in the conversation or from
+/// the app. A rename, an icon, a pressed button, a lone sticker, another
+/// member's message and what a conversation asks are not.
+fn says(e: &JournalEntry, human: i64) -> bool {
+    let p = &e.payload;
+    let words = |v: &Value| v.as_str().is_some_and(|t| !t.trim().is_empty());
+    match e.entry {
+        EntryPoint::Telegram => {
+            let m = &p["message"];
+            let brought = |k: &str| match &m[k] {
+                Value::Array(all) => !all.is_empty(),
+                one => one.is_object(),
+            };
+            m["from"]["id"].as_i64() == Some(human)
+                && (words(&m["text"])
+                    || words(&m["caption"])
+                    || ["photo", "document", "audio", "voice", "video"]
+                        .into_iter()
+                        .any(brought))
+        }
+        EntryPoint::Web | EntryPoint::SessionRequest => {
+            p["author"].as_i64() == Some(human)
+                && p["obligation"].is_null()
+                && p["op"].is_null()
+                && (words(&p["text"]) || p["files"].as_array().is_some_and(|f| !f.is_empty()))
+        }
+        _ => false,
+    }
+}
+
+fn forget_moves(tx: &Transaction<'_>) -> Result<(), FlagError> {
+    tx.execute(
+        "DELETE FROM meta WHERE substr(key, 1, ?1) = ?2",
+        params![i(MAY_MOVE.len() as u64), MAY_MOVE],
+    )?;
+    Ok(())
+}
+
+/// Writes the handover and its `begun`; the caller checked that it may.
+#[allow(clippy::too_many_arguments)]
+fn begin_in(
+    tx: &Transaction<'_>,
+    key: &ConversationKey,
+    owner: &Owner,
+    to: Engine,
+    now: u64,
+    lease_ms: u64,
+    accepted: Option<&Accepted>,
+    by: &str,
+) -> Result<Handover, FlagError> {
+    let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
+    let h = Handover {
+        id: format!("hv-{}-{}-{}", owner.revision + 1, now, n + 1),
+        conversation: key.clone(),
+        from: owner.engine,
+        to,
+        expected_revision: owner.revision,
+        step: Step::Begun,
+        position: None,
+        bundle: None,
+        writer: None,
+        lease_until: now.saturating_add(lease_ms),
+        started_at: now,
+    };
+    put_handover(tx, &h)?;
+    record(
+        tx,
+        key,
+        now,
+        &json!({"handover": h.id, "event": "begun", "from": h.from.as_str(), "to": to.as_str(),
+                "revision": owner.revision, "acceptance": accepted, "by": by}),
+    )?;
+    Ok(h)
 }
 
 fn record(
@@ -513,8 +658,9 @@ impl FlagStore {
     }
 
     /// Whoever opens the entries of the topics born here worked at `now`
-    /// (`scripts/topic/open_topic.py`, #1778).
+    /// (`scripts/topic/open_topic.py`, #1778), with the release of this binary.
     pub fn opener_worked(&mut self, now: u64) -> Result<(), FlagError> {
+        self.keep("opener_commit", &json!(crate::acceptance::commit()))?;
         self.conn.execute(
             "INSERT INTO meta(key, value) VALUES('opener_worked_at', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -622,11 +768,7 @@ impl FlagStore {
 
     /// What is kept under `key`, which only this version writes.
     fn kept(&self, key: &str) -> Result<Option<Value>, FlagError> {
-        let text: Option<String> = self
-            .conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
-            .optional()?;
-        Ok(text.map(|t| serde_json::from_str(&t)).transpose()?)
+        kept_in(&self.conn, key)
     }
 
     fn keep(&self, key: &str, value: &Value) -> Result<(), FlagError> {
@@ -646,23 +788,33 @@ impl FlagStore {
         let here = crate::acceptance::commit();
         let kept = self.kept(&topic.id)?.filter(|k| k["commit"] == here);
         if let Some(why) = kept.as_ref().and_then(|k| k["stopped"].as_str()) {
-            return Err(refused(format!("moves of its class are stopped: {why}")));
+            return Err(refused(stopped(why)));
         }
-        if let Some(kept) = kept.filter(|k| over(k, now).is_none()) {
-            return Ok(serde_json::from_value(kept)?);
-        }
-        let accepted = topic.judged.map_err(refused)?;
-        self.keep(&topic.id, &serde_json::to_value(&accepted)?)?;
-        Ok(accepted)
+        let accepted = if let Some(kept) = kept.filter(|k| over(k, now).is_none()) {
+            serde_json::from_value(kept)?
+        } else {
+            let accepted = topic.judged.map_err(refused)?;
+            self.keep(&topic.id, &serde_json::to_value(&accepted)?)?;
+            accepted
+        };
+        // Whose report judged the class, and which one put this topic in it.
+        Ok(Accepted {
+            topic_report_sha256: Some(topic.report_sha256),
+            ..accepted
+        })
     }
 
-    /// Stops the moves of a class in this release, or lets them go on.
-    pub fn class_stop(&self, id: &str, why: Option<&str>) -> Result<Value, FlagError> {
+    /// Stops the moves of a class in this release, or lets them go on: what of
+    /// it failed before `now` is then tried again.
+    pub fn class_stop(&self, id: &str, why: Option<&str>, now: u64) -> Result<Value, FlagError> {
         let mut kept = self
             .kept(id)?
             .filter(|_| id.starts_with("class:"))
             .ok_or_else(|| FlagError::Unaccepted(id.into(), "no such class was accepted".into()))?;
         kept["stopped"] = json!(why);
+        if why.is_none() {
+            kept["went"] = json!(now);
+        }
         self.keep(id, &kept)?;
         Ok(kept)
     }
@@ -683,7 +835,9 @@ impl FlagStore {
     }
 
     /// Whether a common topic, one a person opens, may be born here now: the
-    /// acceptance report of its class is valid.
+    /// acceptance report of its class is valid, and is of the release that the
+    /// opener runs now. After another one is installed none is born until the
+    /// class is judged again with it.
     pub fn common_topic_accepted(&self, now: u64) -> Result<bool, FlagError> {
         let class = self.kept("common_topic")?;
         let Some(class) = class.as_ref().and_then(|c| c["class"].as_str()) else {
@@ -691,6 +845,11 @@ impl FlagStore {
         };
         Ok(self
             .kept(class)?
+            .filter(|k| k["commit"].is_string())
+            .filter(|k| {
+                self.kept("opener_commit")
+                    .is_ok_and(|c| c.as_ref() == Some(&k["commit"]))
+            })
             .is_some_and(|k| k["stopped"].is_null() && over(&k, now).is_none()))
     }
 
@@ -839,6 +998,15 @@ impl FlagStore {
             |r| r.get(0),
         )?;
         Ok(owned || handover_of(&self.conn, key)?.is_some())
+    }
+
+    /// True when something of the conversation waits for `engine` in the
+    /// journal, reserved by it or not.
+    pub fn waits(&self, key: &ConversationKey, engine: Engine) -> Result<bool, FlagError> {
+        Ok(
+            unclaimed_in(&self.conn, key, engine)? > 0
+                || unapplied_in(&self.conn, key, engine)? > 0,
+        )
     }
 
     /// True when any conversation has an owner record or a handover in
@@ -1344,6 +1512,22 @@ impl FlagStore {
         Ok(found)
     }
 
+    /// What people wrote to a conversation, the latest first, whichever
+    /// engine took it: at most `limit`, of what the journal still keeps.
+    pub fn written_to(
+        &self,
+        key: &ConversationKey,
+        limit: u32,
+    ) -> Result<Vec<JournalEntry>, FlagError> {
+        entries(
+            &self.conn,
+            &format!(
+                "SELECT {ENTRY_COLUMNS} FROM journal WHERE conversation = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT ?3"
+            ),
+            &[&key.as_str(), &IngressKind::Human.as_str(), &limit],
+        )
+    }
+
     /// The engine durably applied the item (its original is accepted, its
     /// control done).
     pub fn ack(&mut self, engine: Engine, seq: u64) -> Result<(), FlagError> {
@@ -1483,30 +1667,196 @@ impl FlagStore {
         {
             return Err(FlagError::Unaccepted(key.as_str().into(), why));
         }
-        let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
-        let h = Handover {
-            id: format!("hv-{}-{}-{}", owner.revision + 1, now, n + 1),
-            conversation: key.clone(),
-            from: owner.engine,
-            to,
-            expected_revision: owner.revision,
-            step: Step::Begun,
-            position: None,
-            bundle: None,
-            writer: None,
-            lease_until: now.saturating_add(lease_ms),
-            started_at: now,
-        };
-        put_handover(&tx, &h)?;
-        record(
-            &tx,
-            key,
-            now,
-            &json!({"handover": h.id, "event": "begun", "from": h.from.as_str(), "to": to.as_str(),
-                    "revision": owner.revision, "acceptance": accepted}),
-        )?;
+        let h = begin_in(&tx, key, &owner, to, now, lease_ms, accepted, "hand")?;
         tx.commit()?;
         Ok(h)
+    }
+
+    /// Lets each of these conversations move at its next message, until
+    /// `until`, and no other: whoever moves them
+    /// (`scripts/topic/open_topic.py`) measured them and says it again while
+    /// it works, so its end is theirs too.
+    pub fn may_move(&mut self, keys: &[ConversationKey], until: u64) -> Result<(), FlagError> {
+        let tx = self.tx()?;
+        forget_moves(&tx)?;
+        for key in keys {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                params![format!("{MAY_MOVE}{key}"), until.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Says whether the old engine is switched off here. Only the old engine
+    /// writes it, as it starts.
+    pub fn old_engine_off(&self, off: bool) -> Result<(), FlagError> {
+        if self.is_off()? != off {
+            self.keep("old_engine_off", &json!(off))?;
+        }
+        Ok(())
+    }
+
+    /// Whether the old engine is switched off here.
+    pub fn is_off(&self) -> Result<bool, FlagError> {
+        Ok(self.kept("old_engine_off")? == Some(Value::Bool(true)))
+    }
+
+    /// Whoever moves the topics to the new engine looked at what waits.
+    pub fn mover_looked(&self, now: u64) -> Result<(), FlagError> {
+        self.keep("mover_looked_at", &json!(now))
+    }
+
+    /// Whether what waits for the old engine is looked at by whoever moves its
+    /// topics.
+    pub fn mover_looks(&self, now: u64) -> Result<bool, FlagError> {
+        Ok(self.mover_until()?.is_some_and(|until| now < until))
+    }
+
+    /// Until when its last look spoke for it. `None`: it never looked.
+    pub fn mover_until(&self) -> Result<Option<u64>, FlagError> {
+        Ok(self
+            .kept("mover_looked_at")?
+            .and_then(|at| at.as_u64())
+            .map(|at| at.saturating_add(MOVER_MS)))
+    }
+
+    /// What this person said to conversations of the old engine that it has not
+    /// taken, the oldest first: one line for each conversation. What they said
+    /// before a Stop of theirs counts no more.
+    pub fn held(&self, human: i64) -> Result<Vec<Held>, FlagError> {
+        let waiting = entries(
+            &self.conn,
+            &format!(
+                "SELECT {ENTRY_COLUMNS} FROM journal j
+                 WHERE COALESCE((SELECT engine FROM owners o WHERE o.conversation = j.conversation), 'old') = 'old'
+                   AND j.applied = 0
+                   AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = 'old'), 0)
+                 ORDER BY j.seq"
+            ),
+            &[],
+        )?;
+        let mut out: std::collections::BTreeMap<String, Held> = std::collections::BTreeMap::new();
+        let mut stopped = std::collections::BTreeSet::new();
+        for e in waiting {
+            let key = e.conversation.as_str();
+            if stops(&e) {
+                out.remove(key);
+                stopped.insert(key.to_owned());
+            } else if says(&e, human) {
+                // What was said while it was stopped is answered from here on.
+                if resumes(&e) && stopped.remove(key) {
+                    out.remove(key);
+                }
+                let last = out.get(key);
+                let held = Held {
+                    conversation: e.conversation.clone(),
+                    items: last.map_or(0, |h| h.items) + 1,
+                    since: last.map_or(e.at, |h| h.since),
+                    before: last.map(|h| h.at),
+                    stopped: stopped.contains(key),
+                    seq: e.seq,
+                    at: e.at,
+                    dedup: e.dedup,
+                };
+                out.insert(held.conversation.as_str().to_owned(), held);
+            }
+        }
+        let mut out: Vec<_> = out.into_values().collect();
+        out.sort_by_key(|h| h.since);
+        Ok(out)
+    }
+
+    /// Whether the conversation may move at a message of now.
+    pub fn moves_now(&self, key: &ConversationKey, now: u64) -> Result<bool, FlagError> {
+        Ok(self
+            .kept(&format!("{MAY_MOVE}{key}"))?
+            .and_then(|until| until.as_u64())
+            .is_some_and(|until| now < until))
+    }
+
+    /// Begins the move of a conversation to the new engine by the message that
+    /// just came, which the caller then admits: it is journaled, and the
+    /// engine that owns the conversation in the end takes it, once. `None`:
+    /// it does not move now, and nothing changed. Only one that may
+    /// ([`Self::may_move`]) and is at rest here. One move takes the leave of
+    /// every other: the next waits until this one is known to have gone well.
+    /// It has no acceptance yet, and does not flip without it. With the old
+    /// engine switched off the message waits in the journal already, maybe
+    /// with others: they move with it.
+    pub fn begin_by_message(
+        &mut self,
+        key: &ConversationKey,
+        now: u64,
+        lease_ms: u64,
+    ) -> Result<Option<Handover>, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let until = kept_in(&tx, &format!("{MAY_MOVE}{key}"))?.and_then(|v| v.as_u64());
+        let owner = owner_in(&tx, key)?;
+        let off = kept_in(&tx, "old_engine_off")? == Some(Value::Bool(true));
+        let quiet = if off {
+            handover_of(&tx, key)?.is_none() && unapplied_in(&tx, key, Engine::Old)? == 0
+        } else {
+            quiet_in(&tx, key, Engine::Old)?
+        };
+        if until.is_none_or(|until| now >= until)
+            || owner.engine == Engine::New
+            || !quiet
+            || pending_direct(&tx, key)? > 0
+            || crate::intent::stop_open(&tx, key)?
+        {
+            return Ok(None);
+        }
+        forget_moves(&tx)?;
+        let h = begin_in(
+            &tx,
+            key,
+            &owner,
+            Engine::New,
+            now,
+            lease_ms,
+            None,
+            "message",
+        )?;
+        tx.commit()?;
+        Ok(Some(h))
+    }
+
+    /// The last move of each conversation that a message began: its handover
+    /// and how it is, a step in progress, `released` (it moved) or `aborted`,
+    /// with the reason. Never the message.
+    pub fn moves_by_message(&self) -> Result<Vec<Value>, FlagError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT conversation, at, event FROM history b
+             WHERE json_extract(event, '$.event') = 'begun' AND json_extract(event, '$.by') = 'message'
+               AND seq = (SELECT MAX(seq) FROM history l WHERE l.conversation = b.conversation
+                          AND json_extract(l.event, '$.event') = 'begun')
+             ORDER BY seq",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, u(r.get(1)?), r.get::<_, String>(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::new();
+        for (conversation, at, event) in rows {
+            let id = serde_json::from_str::<Value>(&event)?["handover"].take();
+            let key = ConversationKey::new(conversation);
+            let mut doc = json!({"conversation": key, "id": id, "at": at});
+            if let Some(h) = handover_of(&self.conn, &key)? {
+                doc["state"] = json!(h.step.as_str());
+            } else {
+                let last = self.history(&key)?.into_iter().rev().find(|e| {
+                    e["handover"] == id && (e["event"] == "aborted" || e["event"] == "released")
+                });
+                doc["state"] = last.as_ref().map_or(Value::Null, |e| e["event"].clone());
+                doc["reason"] = last.map_or(Value::Null, |mut e| e["reason"].take());
+            }
+            out.push(doc);
+        }
+        Ok(out)
     }
 
     /// Renews the handover's lease.

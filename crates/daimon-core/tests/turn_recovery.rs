@@ -378,8 +378,8 @@ fn the_conversation_goes_on_after_its_worker_died_in_a_turn() {
 
 /// The core and its harness die together in a turn on a person's message: they
 /// are told what is unfinished and what they can ask. The message is not given
-/// again, and their goal, which that turn was no step of, goes on by itself.
-/// A step of the goal cut that way waits for them instead.
+/// again, and their goal goes on by itself, told of the cut, whether that turn
+/// was a step of it or not.
 #[test]
 fn what_a_forced_end_left_unfinished_is_named_and_the_goal_goes_on() {
     for step in [false, true] {
@@ -412,14 +412,17 @@ fn what_a_forced_end_left_unfinished_is_named_and_the_goal_goes_on() {
             "message (\u{201c}Paint the hull well"
         };
         assert!(told[0].contains(named), "{told:?}");
-        assert!(told[0].contains("sk me to go on"), "{told:?}");
+        let next = if step {
+            "The goal goes on by itself"
+        } else {
+            "ask me to go on with it"
+        };
+        assert!(told[0].contains(next), "{told:?}");
         assert!(told[0].chars().count() < 600, "{told:?}");
-        let next = s.take_prepare(&sid);
-        assert_eq!(next.is_some(), !step, "{next:?}");
-        if let Some((_, inputs)) = next {
-            assert!(inputs[0].text.contains("the report"), "{inputs:?}");
-            assert!(!inputs[0].text.contains("Paint"), "{inputs:?}");
-        }
+        let (_, inputs) = s.take_prepare(&sid).expect("the goal goes on");
+        let text = &inputs[0].text;
+        assert!(text.contains("the report") && text.contains("was cut"));
+        assert!(!text.contains("Paint"), "{text}");
     }
 }
 

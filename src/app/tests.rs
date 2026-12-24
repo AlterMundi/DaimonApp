@@ -4973,6 +4973,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
             json!({}),
             original,
             None,
+            None,
         )
         .unwrap()
         .unwrap();

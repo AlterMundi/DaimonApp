@@ -55,6 +55,7 @@ import argparse
 import collections
 import contextlib
 import json
+import mmap
 import os
 import pathlib
 import re
@@ -99,7 +100,8 @@ MEASURES = {
     'requests': 'SELECT (SELECT count(*) FROM interaction_session_requests WHERE caller_chat = :chat AND caller_topic = :topic)'
                 ' + (SELECT count(*) FROM interaction_session_requests r JOIN interaction_instructions i'
                 f' ON i.id = r.target_instruction WHERE i.session_id IN {S})',
-    'arbiter': 'SELECT count(*) FROM arbiter_consultations WHERE caller_chat = :chat AND caller_topic = :topic',
+    'arbiter': 'SELECT count(*) FROM arbiter_consultations WHERE (caller_chat = :chat AND caller_topic = :topic)'
+               ' OR (arbiter_chat = :chat AND arbiter_topic = :topic)',
     'creation': 'SELECT count(*) FROM interaction_creations WHERE entry_chat = :chat AND entry_topic = :topic',
     'workflow': 'SELECT count(*) FROM interaction_workflows WHERE entry_chat = :chat AND entry_topic = :topic',
     'agreements': 'SELECT count(*) FROM team_tasks WHERE chat_id = :chat AND (owner_topic = :topic OR created_by_topic = :topic)',
@@ -248,8 +250,10 @@ def evidence(db, terms, entry, human, chat, topic):
 
 # The old engine's MCP servers with another name in an entry's list. The core
 # itself gives the controller (`gateway`); the body's status, a server of its
-# own there, is a tool of the foundation's.
+# own there, is a tool of the foundation's. Codex's own `matrix` is another
+# one: it carries the messages of the tribe, and only `matrix_chat` does.
 RENAMED = {'gateway': None, 'hmk': ('hmk', 'dmk', 'dmk_recall'), 'matrix': ('matrix', 'matrix_foundation'),
+           'matrix (messages)': ('matrix_chat',),
            'home_publisher': ('home_publisher', 'home'), 'hmk (writing)': ('dmk_curate',)}
 # The fields of a worker's profile that give a server, with its name. The old
 # engine's two Claude workers and its Muse one name them alike.
@@ -270,7 +274,7 @@ def codex_servers():
     """The MCP servers of this host's own Codex configuration, which every topic on Codex gets."""
     home = pathlib.Path(os.environ.get('CODEX_HOME') or pathlib.Path.home() / '.codex')
     native = tomllib.loads((home / 'config.toml').read_text()).get('mcp_servers', {})
-    return {n for n, server in native.items() if server.get('enabled') is not False}
+    return {'matrix (messages)' if n == 'matrix' else n for n, server in native.items() if server.get('enabled') is not False}
 
 
 def old_servers(db, gateway, consoles, chat, topic):
@@ -380,14 +384,26 @@ def not_read(db, sessions, chat, topic):
     return out
 
 
+def naming(path, word):
+    """The lines of a file with `word`, without reading the others as text: a long Topic has gigabytes of transcripts."""
+    with open(path, 'rb') as f:
+        if not os.fstat(f.fileno()).st_size:
+            return
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as whole:
+            at = whole.find(word)
+            while at >= 0:
+                end = whole.find(b'\n', at)
+                end = len(whole) if end < 0 else end
+                yield whole[whole.rfind(b'\n', 0, at) + 1:end]
+                at = whole.find(word, end)
+
+
 def session_servers(path):
     """{server: calls} of a Claude session's own transcript and its subagents':
     every MCP server it was ever offered. Names only."""
     out, name, path = {}, re.compile(r'mcp__(.+?)__'), pathlib.Path(path)
     for file in (path, *sorted((path.with_suffix('') / 'subagents').glob('**/*.jsonl'))):
-        for line in file.read_text().splitlines():
-            if '"mcp__' not in line:
-                continue
+        for line in naming(file, b'"mcp__'):
             said = json.loads(line)
             offered = (said.get('attachment') or {}).get('addedNames') or []
             content = (said.get('message') or {}).get('content')
@@ -431,7 +447,11 @@ def lost(old, new):
     return sorted(n for n in old if (same := RENAMED.get(n, (n,))) and not set(same) & set(new))
 
 
-def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door=None):
+def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door=None, gateway=None):
+    if name.startswith('gateway.'):
+        # Of the Gateway, not of the entry: in its `[interaction]`, or for one of its bodies.
+        config = tomllib.loads(pathlib.Path(gateway).read_text()).get('interaction') or {}
+        return any(t.get(name[8:]) for t in (config, *config.values()) if isinstance(t, dict))
     if name == 'mcp_servers':
         return bool(listed(entry)) and not missing
     if name == 'mcp:home' and publisher == 'never':
@@ -440,6 +460,16 @@ def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door
         return door['on'] or not door['asked']
     if name.startswith('mcp:'):
         return any(name[4:] in n for n in listed(entry))
+    if name == 'arbiter':
+        # Only one that others consulted has to be one: who asks sets nothing.
+        # With no quota it is there and empty.
+        return isinstance(entry.get('arbiter'), dict) or not db.execute(
+            'SELECT count(*) FROM arbiter_consultations WHERE arbiter_chat = ? AND arbiter_topic = ?', (chat, topic)).fetchone()[0]
+    if name == 'role':
+        # Asked of who uses a row of the general's.
+        return (entry.get('role') or {}).get('name') == 'general'
+    if name == 'adapter.work-record':
+        return any(str(a).startswith('work-record=') for a in (entry.get('adapter') or {}).get('args') or [])
     value = entry
     for part in name.split('.'):
         value = value.get(part) if isinstance(value, dict) else None
@@ -675,7 +705,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             'catalogue_sha256': wanted['catalogue_sha256'], 'accepted_commit': record['commit'],
             'made_at': int(time.time() * 1000) if now is None else now,
             'measured': [f'{c}:{t}' for c, t in measured], 'evidence': {t: max(f.get(t, 0) for f in found) for t in sorted(terms)},
-            'settings': {s: is_set(s, entry, db, human, chat, topic, missing, publisher, door)
+            'settings': {s: is_set(s, entry, db, human, chat, topic, missing, publisher, door, gateway)
                          for s in sorted({s for r in wanted['rows'] for s in r['settings']})},
             'own': bool(own or let_go or replaces),
             'words': let_go,

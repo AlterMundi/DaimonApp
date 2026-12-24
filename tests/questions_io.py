@@ -204,6 +204,8 @@ class Journey:
                     owner.delivery_reply.wait(timeout=10)
                 if method == 'sendChatAction' and hasattr(owner, 'before_send_chat_action_reply'):
                     owner.before_send_chat_action_reply(payload)
+                if method == 'setMyCommands':
+                    owner.command_menu = payload['commands']
                 if method in ('getMe', 'setMyCommands') and hasattr(owner, 'before_telegram_startup_reply'):
                     owner.before_telegram_startup_reply(method)
                 response = {'ok': True, 'result': result}

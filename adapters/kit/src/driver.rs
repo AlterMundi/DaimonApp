@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
-    ControllerOp, ControllerReply, Descriptor, GoalView, HoldCondition, IdentityCheck, ProbeResult,
-    RecoveredTurn, Request, SteerAck, TaskEnded, TopicGoalChange, TurnInput, WaitCondition,
+    ControllerOp, ControllerReply, Descriptor, GoalView, HoldCondition, IdentityCheck,
+    PersonMessage, ProbeResult, RecoveredTurn, Request, SteerAck, TaskEnded, TopicGoalChange,
+    TurnInput, WaitCondition,
 };
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
@@ -313,6 +314,11 @@ pub struct OpenReq {
 pub trait Backend {
     /// Harness name (informative).
     fn harness(&self) -> &'static str;
+    /// The profile's name in the owner's list ([`crate::HARNESSES`]) and for
+    /// the labels: the kit asks for it here, once, for every use.
+    fn listed_as(&self, _profile: &str) -> &'static str {
+        self.harness()
+    }
     /// The capabilities of a profile, or `None` for an unknown profile.
     fn capabilities(&self, profile: &str) -> Option<Capabilities>;
     /// The profile's harness runs the owner's MCP servers (#1630) and, with
@@ -533,6 +539,8 @@ mod usage_tests;
 pub struct Kit {
     /// The adapter's configuration.
     pub args: Args,
+    /// The harness's name in the owner's list ([`Backend::listed_as`]).
+    pub(crate) listed_as: &'static str,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     backlog: VecDeque<Msg>,
@@ -556,6 +564,10 @@ pub struct Kit {
     /// The servers the harness says that it has not connected now
     /// ([`Kit::mcp_connected`]): each prompt tells the model.
     pub not_connected: Vec<String>,
+    /// When the Matrix body was last checked, and how many looks in a row were
+    /// against it ([`Kit::watch_body`]).
+    pub(crate) body_look: Option<Instant>,
+    pub(crate) body_against: u32,
     /// The session's standing text but the offer ([`Kit::standing_for`]).
     pub(crate) composer: Option<crate::context::Composer>,
     /// The latest reading of each usage window.
@@ -1053,7 +1065,8 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             env,
             secrets,
             tools,
-        }) => launch::main(&command, &env, &secrets, &tools),
+            signs_as,
+        }) => launch::main(&command, &env, &secrets, &tools, signs_as),
         Ok(Mode::Hook { socket, event }) => bridge::hook_main(&socket, &event),
         Ok(Mode::Supervise(program)) => crate::child::supervise(&program),
         Ok(Mode::Adapter(args))
@@ -1061,6 +1074,17 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
         {
             eprintln!(
                 "profile {} takes no MCP server list: its harness is not proven to start only the listed servers",
+                args.profile
+            );
+            2
+        }
+        // A name no list can hold would select nothing, and watch no body.
+        Ok(Mode::Adapter(args))
+            if args.servers.is_some()
+                && !crate::HARNESSES.contains(&backend.listed_as(&args.profile)) =>
+        {
+            eprintln!(
+                "profile {} has no name in the owner's list of MCP servers",
                 args.profile
             );
             2
@@ -1113,6 +1137,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
     let mut kit = Kit {
         wanted_model: args.option("model").map(String::from),
         native_home: None,
+        listed_as: b.listed_as(&args.profile),
         args,
         tx: tx.clone(),
         rx,
@@ -1124,6 +1149,8 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         from_person: false,
         prepared: std::sync::Mutex::new(None),
         not_connected: Vec::new(),
+        body_look: None,
+        body_against: 0,
         composer: None,
         usage: Vec::new(),
     };
@@ -1298,6 +1325,21 @@ fn consult(args: &Value) -> Result<ControllerOp, String> {
         Visibility::Private
     };
     let hold = &args["hold"];
+    let message = Some(s("message")).filter(|m| !m.trim().is_empty());
+    if question.trim().is_empty() || message.is_some() {
+        if !question.trim().is_empty() {
+            return Err("a message handed over goes as it is: give message or question, not both. Nothing was asked".into());
+        }
+        if !hold.is_null() {
+            return Err("a message handed over is not held: ask with a question of yours, or without hold. Nothing was asked".into());
+        }
+        return Ok(ControllerOp::HandOver {
+            to,
+            message,
+            scope,
+            visibility,
+        });
+    }
     if hold.is_null() {
         return Ok(ControllerOp::Consult {
             to,
@@ -1366,6 +1408,20 @@ fn consult(args: &Value) -> Result<ControllerOp, String> {
     })
 }
 
+/// The messages a hand-over can name, as the session reads them.
+fn which(messages: &[PersonMessage]) -> String {
+    let mut text = "refused: say which message of the paired human goes there. Nothing was sent. Call consult again with message set to one of these ids, once for each that is for that conversation:".to_string();
+    for m in messages {
+        let earlier = if m.earlier {
+            " (not of this turn: what this answer was asked for)"
+        } else {
+            ""
+        };
+        let _ = write!(text, "\n{}: «{}»{earlier}", m.id, m.begins);
+    }
+    text
+}
+
 /// The `register_worker` tool's arguments as a controller call.
 fn register_worker(args: &Value) -> Result<ControllerOp, String> {
     let on = conditions(args)?;
@@ -1394,7 +1450,15 @@ fn topic_goal(tool: &str, args: &Value) -> Option<ControllerOp> {
         "goal_pause" => TopicGoalChange::Pause,
         "goal_resume" => TopicGoalChange::Resume,
         "goal_clear" => TopicGoalChange::Clear,
+        "goal_get" => TopicGoalChange::Show,
         _ => return None,
+    };
+    let change = match args["if_revision"].as_u64() {
+        Some(revision) if change != TopicGoalChange::Show => TopicGoalChange::IfRevision {
+            revision,
+            then: Box::new(change),
+        },
+        _ => change,
     };
     Some(ControllerOp::TopicGoal {
         to: ConversationId::new(to),
@@ -1538,6 +1602,7 @@ impl<B: Backend> Driver<B> {
             }
             self.flush_progress(false);
             self.alive(None);
+            self.kit.watch_body();
         }
     }
 
@@ -1808,6 +1873,7 @@ impl<B: Backend> Driver<B> {
                         ControllerReply::Refused { reason } => {
                             (false, format!("refused: {reason:?}. {}", way_out(*reason)))
                         }
+                        ControllerReply::WhichMessage { messages } => (false, which(messages)),
                     };
                     let _ = tx.send(json!({ "ok": ok, "text": text }));
                 }
@@ -1870,6 +1936,10 @@ impl<B: Backend> Driver<B> {
             .unwrap_or_default();
         req.helper.clone_from(&exe);
         req.mcp = vec![exe, "--mcp".into(), req.socket.display().to_string()];
+        if self.kit.args.record.is_some() {
+            req.mcp.push("--placeholder".into());
+            req.mcp.push(format!("{}=on", crate::mcp::RECORD));
+        }
         for (k, v) in &config.placeholders {
             req.mcp.push("--placeholder".into());
             req.mcp.push(format!("{k}={v}"));
@@ -1892,9 +1962,7 @@ impl<B: Backend> Driver<B> {
         // for a DMK binding they accepted, and the DMK write line only for a
         // curation route they give; the harness then starts with this same
         // offer.
-        let offer = self
-            .kit
-            .mcp_servers(self.b.harness(), &req.mcp, &req.conversation);
+        let offer = self.kit.mcp_servers(&req.mcp, &req.conversation);
         let taken = self.b.takes_mcp_servers(&self.kit.args.profile);
         let servers = self.kit.args.servers.as_ref();
         let mut composer = crate::context::Composer {
@@ -1904,7 +1972,7 @@ impl<B: Backend> Driver<B> {
                 .clone()
                 .unwrap_or_else(|| self.identity.clone()),
             base: self.config.base_context.clone(),
-            harness: self.b.harness().into(),
+            harness: self.kit.listed_as.into(),
             profile: self.kit.args.profile.clone(),
             version: self.kit.version.clone(),
             model: self.kit.args.option("model").map(String::from),
@@ -2202,6 +2270,12 @@ impl<B: Backend> Driver<B> {
             crate::context::QUOTA_BOUNDARY => format!("{note}{}", self.b.after_quota()),
             note => note.to_string(),
         });
+        let folder = Path::new(&self.journal.workspace);
+        let agreed = (self.kit.args.record.as_ref()).and_then(|r| r.shown(folder, inputs));
+        let note = match (note, agreed) {
+            (Some(note), Some(agreed)) => Some(format!("{note}\n\n{agreed}")),
+            (note, agreed) => note.or(agreed),
+        };
         let (at, continuity) = (Timestamp::now().rfc3339(), continuity.map(String::from));
         Ok(render::Content::Turn {
             seed,
@@ -2222,7 +2296,7 @@ impl<B: Backend> Driver<B> {
             (!self.journal.taken() && self.b.identity_in_prompt()).then(|| self.standing());
         let served = self.kit.served();
         let to = render::Receiver {
-            harness: self.b.harness(),
+            harness: self.kit.listed_as,
             identity: identity.as_deref(),
             base: served.as_ref(),
         };
@@ -3217,6 +3291,23 @@ impl<B: Backend> Driver<B> {
                     let _ = reply.send(json!({ "ok": true, "text": "reachable" }));
                     return;
                 }
+                // The project's own record, not the core's: apart, as it may
+                // take a while.
+                "record_add" => {
+                    let Some(record) = self.kit.args.record.clone() else {
+                        let _ = reply.send(
+                            json!({ "ok": false, "text": "no work record is configured here" }),
+                        );
+                        return;
+                    };
+                    let (folder, args) = (PathBuf::from(&self.journal.workspace), args.clone());
+                    let actor = self.identity.clone();
+                    std::thread::spawn(move || {
+                        let (ok, text) = record.add(&folder, &actor, &args);
+                        let _ = reply.send(json!({ "ok": ok, "text": text }));
+                    });
+                    return;
+                }
                 "goal_get" => ControllerOp::GoalGet,
                 "goal_set" => ControllerOp::GoalSet {
                     objective: s("objective"),
@@ -3276,7 +3367,7 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
         }
         R::NotDeclared => "This harness's adapter does not offer controller tools.",
         R::OutOfScope => {
-            "An arbiter answers once, with no goal and no forwarding: answer in this turn; the goal tools work in this conversation's other turns."
+            "An arbiter answers once, with no goal and no forwarding: answer in this turn; the goal tools work in this conversation's other turns. In the turn that gives a person's message again, only the goal it asks to resume is left: goal_resume at once, with no goal_get, and nothing else of it."
         }
         R::Unreachable => {
             "That conversation is not reachable from this one: consult one it can reach."
@@ -3293,6 +3384,12 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
             "You can tell them: \"I did not change that goal, because this conversation is not acting on my paired human's words alone; their next message here, in a turn with nobody else's, clears it.\""
         }
         R::InvalidArguments => "Fix the arguments and call again.",
+        R::PrivateMessage => {
+            "Only the person who wrote that message may see it, so no other conversation gets it. Answer it here, or ask them to write for everyone what is to go there."
+        }
+        R::NoText => {
+            "That message has no text to hand over. Call consult with a question of yours that says what is asked, and which files it is about and where they are."
+        }
         R::NoGoal => {
             "There is no active goal: goal_set sets one (goal_resume resumes a paused one). Without a goal, goal_wait needs a condition or deadline_seconds."
         }
@@ -3307,11 +3404,13 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
 
 #[cfg(test)]
 mod tests {
-    use daimon_core::contract::{ControllerOp, HoldCondition, TopicGoalChange, WaitCondition};
+    use daimon_core::contract::{
+        ControllerOp, HoldCondition, PersonMessage, TopicGoalChange, WaitCondition,
+    };
     use daimon_core::ids::ConversationId;
     use serde_json::json;
 
-    use super::{HOLD_LONGEST_MS, consult, goal_wait, register_worker, report, topic_goal};
+    use super::{HOLD_LONGEST_MS, consult, goal_wait, register_worker, report, topic_goal, which};
 
     #[test]
     fn a_goal_tool_is_anothers_only_when_it_names_it() {
@@ -3345,6 +3444,41 @@ mod tests {
         assert!(said.contains("I did not change that goal"), "{said}");
         assert!(said.contains("next message here") && said.contains("clears it"));
         assert_eq!(said.matches('.').count(), 1, "{said}");
+    }
+
+    #[test]
+    fn a_message_is_handed_over_only_as_it_is() {
+        for (args, wanted) in [
+            (json!({ "to": "Beta" }), None),
+            (
+                json!({ "to": "Beta", "question": " ", "message": "o1" }),
+                Some("o1"),
+            ),
+        ] {
+            let Ok(ControllerOp::HandOver { to, message, .. }) = consult(&args) else {
+                panic!("{args}")
+            };
+            assert_eq!((to.as_str(), message.as_deref()), ("Beta", wanted));
+        }
+        for args in [
+            json!({ "to": "Beta", "question": "go", "message": "o1" }),
+            json!({ "to": "Beta", "message": "o1", "hold": { "seconds": 5 } }),
+            json!({ "to": "Beta", "hold": { "seconds": 5 } }),
+        ] {
+            let why = consult(&args).unwrap_err();
+            assert!(why.ends_with("Nothing was asked"), "{args}: {why}");
+        }
+        let list = which(&[PersonMessage {
+            id: "o1".into(),
+            begins: "Beta, repair".into(),
+            earlier: true,
+        }]);
+        assert!(
+            list.ends_with(
+                "\no1: «Beta, repair» (not of this turn: what this answer was asked for)"
+            ),
+            "{list}"
+        );
     }
 
     #[test]

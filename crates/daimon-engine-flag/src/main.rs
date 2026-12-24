@@ -27,6 +27,8 @@
 //! daimon-engine-flag STORE obligations KEY
 //! daimon-engine-flag STORE begin KEY old LEASE_MS
 //! daimon-engine-flag STORE begin KEY new LEASE_MS REPORT
+//! daimon-engine-flag STORE may-move SECONDS [KEY...]
+//! daimon-engine-flag STORE moves
 //! daimon-engine-flag STORE renew ID LEASE_MS
 //! daimon-engine-flag STORE at-rest ID
 //! daimon-engine-flag STORE writer ID none|not-declared|EVIDENCE
@@ -39,6 +41,7 @@
 //! daimon-engine-flag STORE abort ID REASON
 //! daimon-engine-flag STORE stop KEY
 //! daimon-engine-flag STORE admit KEY old|new ENTRY human|return|control DEDUP PAYLOAD_JSON
+//! daimon-engine-flag STORE alert KEY DEDUP TEXT
 //! daimon-engine-flag STORE recover
 //! ```
 //!
@@ -57,6 +60,10 @@
 //! the class of one that a person opens. `accepted` gives a handover that began
 //! without a report its acceptance: that of the topic's class, or, with a report
 //! of its own (`--own`), the topic's alone.
+//!
+//! `alert` gives a conversation something to act on, as the alerts module's
+//! message: it waits in the journal of whichever engine owns it and begins a
+//! turn there. The same DEDUP is given once.
 
 #![forbid(unsafe_code)]
 
@@ -193,8 +200,8 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             value(Ok(accepted?))
         }
         "classes" => value(store.classes()),
-        "class-stop" => value(store.class_stop(arg(args, 1)?, Some(arg(args, 2)?))),
-        "class-go" => value(store.class_stop(arg(args, 1)?, None)),
+        "class-stop" => value(store.class_stop(arg(args, 1)?, Some(arg(args, 2)?), t)),
+        "class-go" => value(store.class_stop(arg(args, 1)?, None, t)),
         "accepted" => {
             let id = arg(args, 1)?;
             let path = arg(args, 2)?;
@@ -227,6 +234,24 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             let lease = num(args, 3)?;
             let accepted = gate(&key()?, to, args, 4)?;
             value(store.begin_with(&key()?, to, t, lease, accepted.as_ref()))
+        }
+        // The mover (scripts/topic/open_topic.py): the conversations of the old
+        // engine that move at their next message for so long, and no other;
+        // and what became of the moves that began so.
+        "may-move" => {
+            let until = t.saturating_add(num(args, 1)?.saturating_mul(1_000));
+            let keys: Vec<_> = args[2..].iter().map(ConversationKey::new).collect();
+            value(store.may_move(&keys, until))
+        }
+        "moves" => value(store.moves_by_message()),
+        // The mover again, on each of its ticks: whether the old engine is
+        // switched off, and what this person said that waits for it.
+        "held" => {
+            let human = arg(args, 1)?.parse().map_err(|_| "HUMAN is no number")?;
+            store.mover_looked(t).map_err(|e| e.to_string())?;
+            let off = store.is_off().map_err(|e| e.to_string())?;
+            let held = if off { store.held(human) } else { Ok(Vec::new()) };
+            Ok(json!({"off": off, "held": held.map_err(|e| e.to_string())?}))
         }
         "renew" => value(store.renew(arg(args, 1)?, t, num(args, 2)?)),
         "at-rest" => value(store.at_rest(arg(args, 1)?, t)),
@@ -262,6 +287,14 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             let payload: Value = serde_json::from_str(arg(args, 6)?).map_err(|e| e.to_string())?;
             value(store.admit(&key()?, receiving, entry, kind, arg(args, 5)?, &payload, t))
         }
+        "alert" => value(store.journal_for_owner(
+            &key()?,
+            daimon_engine_flag::EntryPoint::Alert,
+            daimon_engine_flag::IngressKind::Return,
+            arg(args, 2)?,
+            &json!({"module": "alerts", "kind": "alert", "dedup": arg(args, 2)?, "text": arg(args, 3)?}),
+            t,
+        )),
         "recover" => value(store.recover(t)),
         other => Err(format!("unknown command {other}")),
     }

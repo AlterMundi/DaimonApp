@@ -1802,6 +1802,7 @@ mod mapping {
             ("pending", None, false, "queued"),
             ("retained", None, false, "queued"),
             ("retained_unsent", None, false, "retained_unsent"),
+            ("closed_by_move", None, false, "interrupted"),
             ("claude_rejected", None, false, "interrupted"),
             ("interruption", None, false, "interrupted"),
             ("uncertain", None, false, "uncertain"),
@@ -2231,6 +2232,7 @@ mod mapping {
             ("queued", None, "queued"),
             ("pending", None, "queued"),
             ("retained", None, "queued"),
+            ("closed_by_move", Some(1), "interrupted"),
             ("uncertain", None, "uncertain"),
             ("sending", None, "uncertain"),
             ("submitting", None, "uncertain"),
@@ -2731,10 +2733,271 @@ mod mapping {
         }
     }
 
+    /// The voices of before the move: one with neither sound nor words keeps
+    /// its date and its mark; one with its sound says how long it is and is
+    /// kept; one answered whose sound was already gone is named apart.
+    #[test]
+    fn a_voice_lost_before_the_move_travels_with_its_mark_and_is_told_by_its_date() {
+        let mut b = base();
+        let mut capture = |id: &str, phase: &str, turn: Value, words: &str, at: i64| {
+            let doc = json!({"id": id, "text": words, "voice": {"audio_sha256": id, "preserve_original": true}});
+            push(
+                &mut b,
+                "conversation_inputs",
+                json!([id, 100, 1, "n", phase, turn, 0, doc.to_string(), "i", at]),
+            );
+        };
+        let at = 1_797_085_806;
+        capture("gone", "foreground_captured", json!(null), "", at);
+        capture("here", "preparation_unconfirmed", json!(null), "", at + 60);
+        capture(
+            "said",
+            "foreground",
+            json!(null),
+            "prune the lemon tree",
+            at + 120,
+        );
+        capture("other", "foreground", json!(1), "nothing to tell", at + 180);
+        let missing = |id: &str| json!({"item": "voice_clip", "ref": id, "sha256": id, "missing_since_before": "2026-12-24T13:55:00Z"});
+        b["absent"] = json!([missing("gone"), missing("said")]);
+        // One second of 8 kHz, 16 bits, and a half more.
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\0\0\0\0".to_vec();
+        wav.resize(44 + 24_000, 0);
+        let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &wav);
+        b["files"] = json!({"voice/here": {"sha256": "here", "bytes": wav.len(), "data": data}});
+        stamp(&mut b);
+        assert!(daimon_continuity_bridge::pending(&b).is_empty());
+        let left = daimon_continuity_bridge::left_behind(&b, true);
+        let (list, apart) = left.person.split_once("Aparte").unwrap();
+        assert!(
+            list.contains("12/12/2026 11:30: audio — se perdió antes de la mudanza")
+                && list.contains("audio, 0:02 — nunca se pasó a texto; el sonido está guardado")
+                && !list.contains("[A voice note"),
+            "{list}"
+        );
+        assert!(
+            apart.contains("audio, «prune the lemon tree»") && !list.contains("lemon"),
+            "{apart}"
+        );
+        assert!(!left.person.contains("nothing to tell"));
+        assert_eq!(left.sounds["here"], wav);
+        assert_eq!(left.sounds.len(), 1);
+        assert!(left.daimon.contains("Its sound: the file here"));
+        let core = old_to_core(&b, &target()).unwrap();
+        let mark = core.docs["original"]["o-web-gone"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            mark.contains("no audio nor text since before this conversation moved")
+                && mark.contains("2026-12-24T13:55:00Z"),
+            "{mark}"
+        );
+        assert_eq!(
+            core.docs["original"]["o-web-said"]["text"],
+            "prune the lemon tree"
+        );
+    }
+
     /// The closing message: a person's Telegram message closed unanswered
     /// first, with its words; each person's request that did not end well
     /// (Córdoba time, who, one line, plainly); sessions and modules counted,
     /// listed apart. "cerrados", never "entregados".
+    /// What a Topic that moves by itself left: the person reads a line of each
+    /// of their own words, and its daimon has the whole and the answers it
+    /// never read. A request that crosses is no original, and what somebody
+    /// had moved elsewhere is named to nobody.
+    #[test]
+    fn what_a_topic_left_is_told_once_and_a_request_that_crosses_is_no_original() {
+        let mut b = base();
+        let at = "2026-12-20T10:15:00Z";
+        let long = format!("prune the lemon tree {}", "before the frost ".repeat(9));
+        let mut said = |id: &str, channel: &str, update: Option<i64>, phase: &str, doc: Value| {
+            push(
+                &mut b,
+                "interaction_sources",
+                json!([id, 100, null, channel, "e", 100, 7, update, "{}", at]),
+            );
+            push(
+                &mut b,
+                "interaction_instructions",
+                json!([format!("i-{id}"), id, 1, 1, phase, doc.to_string(), "i"]),
+            );
+        };
+        let closed = |doc: Value| serde_json::from_str::<Value>(&closed_doc(doc)).unwrap();
+        let mut words = told(100, 100, None);
+        words["text"] = json!(long);
+        said(
+            "a",
+            "telegram:1",
+            Some(ID),
+            "cancelled",
+            closed(words.clone()),
+        );
+        words["text"] = json!("in the other Topic now");
+        words["late_context"] = json!({"moved_to": "100:9", "reason": "r"});
+        said("b", "telegram:1", Some(ID + 1), "cancelled", closed(words));
+        let answer = json!({"text": "there are nine trees"});
+        said(
+            "c",
+            "local-session-result",
+            None,
+            "cancelled",
+            closed(answer),
+        );
+        let crosses = json!({"text": "count them", "moved": {"as": "asked", "act": "x", "at": at}});
+        said("d", "local-session", None, "cancelled", crosses);
+        // A voice note with no words, which a Stop held.
+        let mut v: Value = serde_json::from_str(&update(ID + 2, "")).unwrap();
+        v["message"].as_object_mut().unwrap().remove("text");
+        v["message"]["voice"] = json!({"file_id": "v", "duration": 102});
+        v["message"]["date"] = json!(1_797_085_806);
+        push(
+            &mut b,
+            "incoming_updates",
+            json!([ID + 2, v.to_string(), "closed_by_move", "i", "t", null]),
+        );
+        stamp(&mut b);
+        assert!(daimon_continuity_bridge::pending(&b).is_empty());
+        let left = daimon_continuity_bridge::left_behind(&b, true);
+        let lines: Vec<&str> = left.person.lines().collect();
+        assert!(lines[0].contains("viejo, no ejecutado"), "{lines:?}");
+        assert!(
+            left.person.contains("12/12/2026 11:30: audio, 1:42")
+                && left
+                    .person
+                    .contains("20/12/2026 07:15: «prune the lemon tree")
+                && left.person.contains('…')
+                && !left.person.contains(long.trim()),
+            "{}",
+            left.person
+        );
+        assert!(!left.person.contains("nine trees") && !left.person.contains("the other Topic"));
+        assert!(
+            left.daimon.contains(long.trim()) && left.daimon.contains("there are nine trees"),
+            "{}",
+            left.daimon
+        );
+        assert!(!left.daimon.contains("the other Topic") && !left.daimon.contains("count them"));
+        let core = old_to_core(&b, &target()).unwrap();
+        assert!(!core.docs["original"].contains_key("o-instr-i-d"));
+        assert!(core.docs["original"].contains_key("o-instr-i-c"));
+    }
+
+    /// A delivery of the Gateway that never arrived: its own notice is told to
+    /// nobody; the return of a session is read once, with its date and who sent
+    /// it, though its instruction is here too; one that may carry words of a
+    /// person is told to them.
+    #[test]
+    fn a_delivery_that_never_arrived_is_read_as_old_by_whom_it_was_for() {
+        let mut b = base();
+        let columns = &mut b["tables"]["general_deliveries"]["columns"];
+        columns.as_array_mut().unwrap().push(json!("settlement"));
+        let at = "2026-12-20T10:15:00Z";
+        push(
+            &mut b,
+            "interaction_session_authors",
+            json!([
+                "n-r",
+                json!({"kind": "session_result", "session": {"chat_id": 100, "thread_id": 9}})
+                    .to_string()
+            ]),
+        );
+        push(
+            &mut b,
+            "interaction_sources",
+            json!([
+                "n-r",
+                100,
+                null,
+                "local-session-result",
+                "e",
+                100,
+                7,
+                null,
+                "{}",
+                at
+            ]),
+        );
+        push(
+            &mut b,
+            "interaction_instructions",
+            json!([
+                "r",
+                "n-r",
+                1,
+                1,
+                "cancelled",
+                closed_doc(json!({"text": "there are nine trees"})),
+                "i"
+            ]),
+        );
+        for (id, kind, source, body, how) in [
+            (
+                "w",
+                "heartbeat_attention",
+                "h",
+                "look at the clock",
+                "closed",
+            ),
+            (
+                "r1",
+                "session_return",
+                "r",
+                "there are nine trees",
+                "closed",
+            ),
+            ("r2", "session_return", "gone", "the well is dry", "closed"),
+            ("p", "tribu", "m", "come and see the lemons", "travels"),
+        ] {
+            let act = json!({"act": "a", "as": how}).to_string();
+            push(
+                &mut b,
+                "general_deliveries",
+                json!([id, kind, source, body, "closed_by_move", null, at, act]),
+            );
+        }
+        push(
+            &mut b,
+            "conversation_inputs",
+            json!([
+                "typed",
+                100,
+                1,
+                "n",
+                "closed_by_move",
+                null,
+                0,
+                json!({"text": "tie up the vine"}).to_string(),
+                "i",
+                "2026-12-20T10:16:00Z"
+            ]),
+        );
+        stamp(&mut b);
+        let left = daimon_continuity_bridge::left_behind(&b, true);
+        assert!(
+            left.person
+                .contains("2. 20/12/2026 07:16: «tie up the vine»\n"),
+            "{}",
+            left.person
+        );
+        assert!(
+            left.person
+                .contains("1. 20/12/2026 07:15: «come and see the lemons» (lo traía el Gateway")
+                && !left.person.contains("3. "),
+            "{}",
+            left.person
+        );
+        let (his, answers) = left.daimon.split_once("# Answers").unwrap();
+        assert!(his.contains("| tribu | never run\ncome and see the lemons"));
+        assert_eq!(answers.matches("nine trees").count(), 1, "{answers}");
+        assert!(
+            answers.contains(
+                "20/12/2026 07:15 | sent by the conversation 100:9\nthere are nine trees"
+            )
+        );
+        assert!(answers.contains("the well is dry") && !left.daimon.contains("the clock"));
+    }
+
     #[test]
     fn the_closing_message_says_what_did_not_end_well() {
         let mut b = base();

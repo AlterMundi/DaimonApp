@@ -41,7 +41,7 @@ use sha2::{Digest, Sha256};
 
 mod closing;
 mod inventory;
-pub use closing::{Closing, closing_message};
+pub use closing::{Closing, Left, closing_message, left_behind};
 use inventory::recorded_human;
 pub use inventory::{CLOSED_BY_MOVE, Entry, Inventory, Label, Row, inventory};
 
@@ -220,6 +220,9 @@ fn instruction_outcome(i: &Map<String, Value>, proofs: &Proofs) -> &'static str 
         // The closing act's form: the old engine's own owner retirement,
         // with the move's kind (scripts/continuity_close.py).
         "cancelled" if doc["owner_retirement"]["kind"] == CLOSED_BY_MOVE => "closed",
+        // Somebody waits for it: the Gateway hands it to the new engine
+        // after the flip, under its own obligation. It is no original yet.
+        "cancelled" if doc["moved"]["as"] == "asked" => "journaled",
         "cancelled" if !doc["new_core_journal"].is_null() => "journaled",
         "cancelled" => "interrupted",
         "rejected" => "refused",
@@ -244,6 +247,7 @@ fn update_outcome(u: &Map<String, Value>, proofs: &Proofs) -> &'static str {
         "handled" => proven(proofs.source_of_update.contains_key(&update)),
         "journaled" => "journaled",
         "stop_held" => "held",
+        CLOSED_BY_MOVE => "closed",
         "received" | "queued" => "queued",
         "processing" | "answering" | "started" | "steering" | "undetermined" => "uncertain",
         _ => "unrepresented",
@@ -271,6 +275,8 @@ fn input_outcome(input: &Map<String, Value>, proofs: &Proofs) -> &'static str {
         "journaled" => "journaled",
         "received" | "queued" | "pending" | "retained" => "queued",
         "retained_unsent" => "retained_unsent",
+        // No turn ever took it (scripts/continuity_close.py --crossing).
+        CLOSED_BY_MOVE => "closed",
         "claude_rejected" => "refused",
         "interruption" => "interrupted",
         "uncertain"
@@ -341,18 +347,22 @@ pub fn census(m1: &Value) -> BTreeMap<String, usize> {
 #[must_use]
 pub fn pending(m1: &Value) -> Vec<Value> {
     let inv = inventory(m1);
-    let instructions = table_rows(m1, "interaction_instructions");
+    let kept = [
+        ("interaction_instructions", "doc"),
+        ("general_deliveries", "body"),
+        ("conversation_inputs", "doc"),
+    ]
+    .map(|(table, words)| (table, words, table_rows(m1, table)));
     let mut out: Vec<Value> = inv
         .pending()
         .into_iter()
         .map(|(id, e)| {
             // The row as exported, so the closing act closes exactly it: its
-            // session and the SHA-256 of its document.
-            let row = (e.row.table == "interaction_instructions")
-                .then(|| instructions.iter().find(|i| i.get("id") == Some(&e.row.key)))
-                .flatten();
-            let session = row.and_then(|i| i.get("session_id")).cloned().unwrap_or(Value::Null);
-            let doc = row.and_then(|i| i.get("doc")).and_then(Value::as_str).map_or(Value::Null, |d| {
+            // session and the SHA-256 of its document (of a delivery, its words).
+            let row = kept.iter().find(|(table, ..)| *table == e.row.table).and_then(
+                |(_, words, rows)| Some((*words, rows.iter().find(|r| r.get("id") == Some(&e.row.key))?)));
+            let session = row.and_then(|(_, r)| r.get("session_id")).cloned().unwrap_or(Value::Null);
+            let doc = row.and_then(|(words, r)| r.get(words)).and_then(Value::as_str).map_or(Value::Null, |d| {
                 Value::String(format!("{:x}", Sha256::digest(d.as_bytes())))
             });
             json!({"original": id, "origin": e.origin, "table": e.row.table,
@@ -377,6 +387,8 @@ fn general_outcome(g: &Map<String, Value>, proofs: &Proofs) -> &'static str {
     match g.get("phase").and_then(Value::as_str).unwrap_or_default() {
         "delivered" => proven(proofs.completed(g.get("local_turn"))),
         "retained_unsent" => "retained_unsent",
+        // No native session ever had it (scripts/continuity_close.py --crossing).
+        CLOSED_BY_MOVE => "closed",
         "received" | "queued" | "pending" | "retained" => "queued",
         "uncertain" | "sending" | "submitting" => "uncertain",
         _ => "unrepresented",
@@ -720,6 +732,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             wake: daimon_core::model::WakeClass::Evidence,
             dedup: Some(format!("tg:{update}")),
             envelope: Some(SurfaceEnvelope::telegram(&payload)),
+            again: None,
             commission: None,
         };
         put(&mut docs, "original", &id.0, &o)?;
@@ -1479,6 +1492,7 @@ fn original(
         wake: daimon_core::model::WakeClass::Evidence,
         dedup: Some(dedup),
         envelope: None,
+        again: None,
         commission: None,
     })
 }
@@ -1529,7 +1543,7 @@ fn carry_more(
             entry.label.author(),
             Surface::Web,
             kind,
-            text(doc.get("text")),
+            entry.text.clone(),
             files,
             ReturnAddress {
                 surface: Surface::Web,
@@ -1675,7 +1689,12 @@ fn carry_more(
             commission: None,
             withdrawn: false,
             goal_change: None,
+            goal_ask: None,
+            person_asked: None,
+            shared_turn: Vec::new(),
+            handed: None,
             also_for: None,
+            answered_for: None,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),

@@ -11,6 +11,7 @@
 //! An operation that fails leaves the state as it was committed: the core
 //! reloads from the store and drops the pending effects.
 
+mod arbiter;
 mod brake;
 mod commission;
 pub mod continuity;
@@ -18,6 +19,7 @@ mod control;
 mod deadline;
 mod files;
 mod halt;
+mod hand_over;
 mod handover;
 mod held;
 mod module;
@@ -27,6 +29,7 @@ mod restart;
 mod sessions;
 pub mod status_line;
 mod topic_goal;
+pub use topic_goal::GIVEN_AGAIN;
 mod topics;
 mod turns;
 mod wait;
@@ -52,7 +55,8 @@ use crate::model::{
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
 
-pub use commission::Blocked;
+pub use arbiter::{ArbiterQuota, ArbiterUse};
+pub use commission::{Blocked, Ended, Settled};
 pub(crate) use control::renewed_key;
 pub use control::{
     ControllerToken, GoalChange, GoalReport, HumanGoal, NewConversation, human_renew_reason,
@@ -114,6 +118,15 @@ pub struct CoreConfig {
     /// standing grant is for every conversation of theirs, and only they
     /// take it from one.
     pub coordinates: bool,
+    /// This core serves the daimon's general conversation: what the paired
+    /// person asks in a message of theirs there may also resume a goal they
+    /// paused in its own topic. Off by default.
+    pub general: bool,
+    /// Requests one conversation has open at once with others: the next one
+    /// waits, in order, and is sent by itself when one closes.
+    pub open_requests_limit: usize,
+    /// What each conversation may ask of an arbiter here (`c-arbiter`).
+    pub arbiter_quota: ArbiterQuota,
     /// Sessions open only with a verified identity binding (F11).
     pub require_binding: bool,
     /// Sessions serve only with a passing conformance record (R4).
@@ -194,6 +207,9 @@ impl Default for CoreConfig {
             commission_checks: 4,
             outside_consult: false,
             coordinates: true,
+            general: false,
+            open_requests_limit: 20,
+            arbiter_quota: ArbiterQuota::default(),
             require_binding: false,
             require_conformance: false,
             progress_message: false,

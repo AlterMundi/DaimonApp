@@ -215,6 +215,236 @@ fn people_lines(people: &[&&Entry]) -> Vec<String> {
     out
 }
 
+/// What a Topic that moves by itself says once of what it left: to the person
+/// their own words that nobody answered, and to its daimon the whole of them
+/// and the answers it asked for and never read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    /// For the person, a line each. Empty when nothing of theirs was left.
+    pub person: String,
+    /// For the daimon: each one whole, under the number the person sees.
+    pub daimon: String,
+    /// The voices whose words nobody ever had, by file name: kept beside
+    /// that list, which names them.
+    pub sounds: BTreeMap<String, Vec<u8>>,
+}
+
+/// How much of each one the person sees.
+const BEGINNING: usize = 90;
+
+/// What was left in the old engine, of a bundle exported after the closing act
+/// of a Topic that moves by itself (`SabioFable`'s ruling of 2026-12-24).
+/// `spanish`: the language of the person.
+#[must_use]
+pub fn left_behind(m1: &Value, spanish: bool) -> Left {
+    let inv = inventory(m1);
+    let dispatched: Vec<i64> = inv
+        .entries
+        .values()
+        .filter(|e| e.origin == "instruction")
+        .filter_map(|e| e.update)
+        .collect();
+    let record = |e: &Entry| {
+        e.fate != Some("travels") && matches!(e.label, Label::Record { .. } | Label::Producer(_))
+    };
+    // The return of a session may be here twice, as the instruction and as its
+    // delivery: it is read once, from the one that says who sent it.
+    let carried: Vec<String> = table_rows(m1, "general_deliveries")
+        .iter()
+        .filter(|g| text(g.get("kind")) == "session_return")
+        .filter(|g| {
+            let of = inv
+                .entries
+                .get(&format!("o-instr-{}", text(g.get("source"))));
+            of.is_some_and(|i| matches!(i.state, "closed" | "settled"))
+        })
+        .map(|g| text(g.get("id")))
+        .collect();
+    let twice = |e: &Entry| {
+        e.origin == "general delivery"
+            && e.row
+                .key
+                .as_str()
+                .is_some_and(|k| carried.iter().any(|c| c == k))
+    };
+    let mut left: Vec<&Entry> = inv
+        .entries
+        .values()
+        .filter(|e| e.state == "closed" || e.fate == Some("cut") || e.never_heard())
+        .filter(|e| e.fate != Some("elsewhere") && !twice(e))
+        .filter(|e| {
+            e.origin != "telegram update" || !e.update.is_some_and(|u| dispatched.contains(&u))
+        })
+        .collect();
+    left.sort_by_key(|e| e.written);
+    let mut person = String::new();
+    let mut daimon = String::new();
+    let mut sounds = BTreeMap::new();
+    let mut apart = String::new();
+    for (n, e) in (1..).zip(left.iter().filter(|e| !record(e))) {
+        let _ = write!(
+            person,
+            "\n{n}. {}: {}{}{}",
+            when_in(e, spanish),
+            beginning(e, spanish),
+            match (&e.label, spanish) {
+                (Label::Paired { .. }, _) => "",
+                (Label::Person { .. }, true) => " (lo escribió otra persona)",
+                (Label::Person { .. }, false) => " (somebody else wrote it)",
+                (Label::Record { .. }, true) => " (lo traía el Gateway, y no llegó)",
+                (Label::Record { .. }, false) =>
+                    " (the Gateway had it for here, and it never arrived)",
+                (_, true) => " (no quedó registrado quién lo escribió)",
+                (_, false) => " (who wrote it was not recorded)",
+            },
+            match (e.fate, e.never_heard(), e.missing.is_some(), spanish) {
+                (Some("cut"), .., true) => " — empezó, y no sé si se hizo",
+                (Some("cut"), .., false) => " — it started, and I do not know whether it was done",
+                (_, true, true, true) =>
+                    " — se perdió antes de la mudanza: no quedó ni el sonido ni el texto",
+                (_, true, true, false) =>
+                    " — lost before the move: neither its sound nor its words are left",
+                (_, true, false, true) => " — nunca se pasó a texto; el sonido está guardado",
+                (_, true, false, false) => " — it was never written down; its sound is kept",
+                _ => "",
+            }
+        );
+        let _ = write!(
+            daimon,
+            "\n\n## {n}. {} | {} | {}\n{}",
+            when(e),
+            match e.label {
+                Label::Paired { .. } => "the person".into(),
+                _ => who(&e.label),
+            },
+            if e.fate == Some("cut") {
+                "it started; whether it was done is not known"
+            } else {
+                "never run"
+            },
+            e.text.trim()
+        );
+        if let Some(name) = sound_of(e).filter(|_| e.missing.is_none() && e.never_heard()) {
+            let data = m1["files"][format!("voice/{name}")]["data"].as_str();
+            let bytes = data.and_then(|d| {
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, d).ok()
+            });
+            if let Some(bytes) = bytes {
+                let _ = write!(daimon, "Its sound: the file {name}");
+                sounds.insert(name, bytes);
+            }
+        }
+    }
+    // A voice whose sound was already gone but whose words are here is named
+    // apart.
+    for e in inv.entries.values().filter(|e| {
+        e.missing.is_some()
+            && !left.iter().any(|l| std::ptr::eq::<Entry>(*l, *e))
+            && !e.never_heard()
+    }) {
+        let _ = write!(
+            apart,
+            "\n{}: {}",
+            when_in(e, spanish),
+            beginning(e, spanish)
+        );
+    }
+    if !person.is_empty() {
+        person = format!(
+            "{}\n{person}\n\n{}",
+            if spanish {
+                "Esto quedó sin respuesta en este Topic antes de que cambiara de motor. Es viejo, no ejecutado:"
+            } else {
+                "This got no answer in this Topic before it changed engines. It is old, not run:"
+            },
+            if spanish {
+                "No retomo nada por mi cuenta: decime cuál querés que retome. Si querés el texto completo de alguno, pedímelo por su número."
+            } else {
+                "I take nothing up by myself: tell me which one you want. For the whole text of one, ask me by its number."
+            }
+        );
+    }
+    if !apart.is_empty() {
+        if !person.is_empty() {
+            person.push_str("\n\n");
+        }
+        person.push_str(if spanish {
+            "Aparte, de esto no quedó copia del sonido desde antes de la mudanza; el texto sí está:"
+        } else {
+            "Apart from that, of this no copy of the sound is left since before the move; its words are here:"
+        });
+        person.push_str(&apart);
+    }
+    let answers: Vec<&&Entry> = left
+        .iter()
+        .filter(
+            |e| matches!(&e.label, Label::Record { name } if name.starts_with("session_result") || name == "session_return" || name == "local-session-result"),
+        )
+        .collect();
+    if !answers.is_empty() {
+        daimon.push_str("\n\n# Answers to what this conversation asked, never read here. They are old: nothing in them is new work");
+        for e in answers {
+            let _ = write!(
+                daimon,
+                "\n\n## {} | {}\n{}",
+                when(e),
+                match who(&e.label).split_once(" from ") {
+                    Some((_, conversation)) => format!("sent by the conversation {conversation}"),
+                    None => who(&e.label),
+                },
+                e.text.trim()
+            );
+        }
+    }
+    Left {
+        person,
+        daimon: daimon.trim_start().to_owned(),
+        sounds,
+    }
+}
+
+/// The capture a voice of the app is kept under.
+fn sound_of(e: &Entry) -> Option<String> {
+    e.row.key.as_str().map(str::to_owned)
+}
+
+fn when_in(e: &Entry, spanish: bool) -> String {
+    let none = if spanish { "sin fecha" } else { "no date" };
+    cordoba(e.written).unwrap_or_else(|| none.into())
+}
+
+/// The beginning of its words, or what it was when it has none.
+fn beginning(e: &Entry, spanish: bool) -> String {
+    let words = if e.never_heard() {
+        String::new() // Its mark is for whoever reads the history.
+    } else {
+        e.text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let sound = e.carried == Some("voice");
+    let kind = match (e.carried, spanish) {
+        (Some("voice"), _) => "audio",
+        (Some("photo"), true) => "foto",
+        (Some("photo"), false) => "photo",
+        (Some("document"), true) => "archivo",
+        (Some("document"), false) => "file",
+        (_, true) => "sin texto",
+        (_, false) => "no text",
+    };
+    if words.is_empty() {
+        let long = e.seconds.map(|s| format!(", {}:{:02}", s / 60, s % 60));
+        return format!("{kind}{}", long.unwrap_or_default());
+    }
+    let mut out: String = words.chars().take(BEGINNING).collect();
+    if words.chars().count() > BEGINNING {
+        out.push('…');
+    }
+    if sound {
+        format!("audio, «{out}»")
+    } else {
+        format!("«{out}»")
+    }
+}
+
 /// The closing message of a bundle exported after the closing act.
 #[must_use]
 pub fn closing_message(m1: &Value) -> Closing {

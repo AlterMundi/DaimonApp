@@ -1220,6 +1220,21 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         };
         return own_command(app, human, cfg, &request, target, &command).await;
     }
+    // The person writes to the Claude body, which is a conversation of the new
+    // core: signed over Matrix, and never the general's, on either engine.
+    let signed = matches!(request.target, Some(InputTarget::Claude))
+        && cfg
+            .claude_foreground
+            .as_ref()
+            .is_some_and(|claude| claude.new_core_conversation.is_some());
+    // With the old engine off, or the general on the new core, no general of
+    // this engine reads `#Topic ...` to send it on: the Gateway routes it, as
+    // it does a selection, with no model.
+    let selects = selects
+        || (!retained
+            && control.is_none()
+            && !matches!(request.target, Some(InputTarget::Claude))
+            && super::routing::picked_for_gateway(app, cfg.entry(), &request.text)?);
     let control_item = |op: &str| {
         serde_json::json!({
             "op": op, "client_id": request.id, "author": human,
@@ -1227,7 +1242,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             "return": super::new_core::web_return(cfg.entry(), &request.id),
         })
     };
-    let route = if retained {
+    let route = if retained || (signed && control.is_none()) {
         crate::engine_flag::Route::Here(None)
     } else if control == Some("resume") {
         flag.admit(
@@ -1282,6 +1297,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
         )?
     };
     if route == crate::engine_flag::Route::Journaled {
+        super::new_core::say_asleep(app, target, &request.id, None);
         return Ok(journaled_receipt(app, human, cfg, &request, None));
     }
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);
@@ -1307,7 +1323,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             .claude_foreground
             .as_ref()
             .context("Claude is unavailable")?;
-        if receiver.interaction_direct {
+        if receiver.interaction_direct && !signed {
             anyhow::ensure!(
                 private_host_access,
                 "Claude requires the paired Interaction actor"
@@ -1356,6 +1372,7 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             .interaction_origin
             .as_ref()
             .context("Claude is unavailable")?;
+        super::matrix::commission::runs_in(app, receiver)?;
         let (input, fresh) = {
             let _ingress = app.shared.conversation_ingress.lock().await;
             let (mut input, fresh) = app.shared.store.conversation_private_matrix_capture(
@@ -1381,7 +1398,10 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
                 let result =
                     boxed(|| super::matrix::submit_claude_original(&app, &cfg, &input, &origin))
                         .await;
-                if result.is_err() {
+                if let Err(error) = &result {
+                    if signed {
+                        super::matrix::commission::not_taken(&app, &input, error);
+                    }
                     tracing::warn!(input_id = %input.id,
                         "Private Claude input ended before authenticated reply readback");
                 }
@@ -1541,6 +1561,10 @@ async fn own_command(
     let command = command.trim_end();
     // Held as any effect here is, so that no handover rests under it.
     let route = flag.try_direct(target)?;
+    anyhow::ensure!(
+        !flag.asleep(target)?,
+        "The engine that served this conversation is switched off: {command} was not taken and nothing was changed"
+    );
     anyhow::ensure!(
         matches!(route, crate::engine_flag::Route::Here(_)),
         "The conversation is moving between engines now: {command} was not taken and nothing was changed. Send it again in a moment"
@@ -1935,6 +1959,9 @@ async fn admit_general_released(app: &App, input: &ConversationInput) {
 /// An original that cannot be scheduled is finished known unsent.
 pub(super) async fn admit_portable(app: &App, input: &ConversationInput) -> Result<()> {
     let store = &app.shared.store;
+    if app.shared.engine_flag.old_engine_off() {
+        return Ok(());
+    }
     if input.phase == "retained" && store.queue_portable_turn(input)? {
         let scheduled = app
             .worker_for(input.entry)
@@ -2146,6 +2173,10 @@ async fn apply_route(
 /// general's quota continuation). Same path as its first admission.
 pub(super) async fn resume_portable(app: &App, input: &ConversationInput) -> Result<()> {
     let store = &app.shared.store;
+    anyhow::ensure!(
+        !app.shared.engine_flag.old_engine_off(),
+        "The old engine is switched off: the input stays retained"
+    );
     if !store.queue_portable_turn(input)? {
         return Ok(());
     }

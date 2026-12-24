@@ -618,9 +618,32 @@ fn reserved_items_come_before_fresh_ones() {
     }
     let reserved = s.claim_conversation(Engine::New, &key, 3, 2);
     assert_eq!(reserved.map(|r| r.len()).ok(), Some(2));
-    let (items, _) = gather(&mut s, &key).unwrap_or_else(|e| panic!("{e}"));
+    let (items, drained, rest) = gather(&mut s, &key).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(items.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3]);
     assert_eq!(item(&config(), &items[1]), Item::Control("stop".into()));
+    assert!(drained && rest.is_empty());
+    // More than it takes at a time: what is behind is seen, and not claimed.
+    for n in 4..=60 {
+        let mut u = update(if n == 60 { "/stop" } else { "more" });
+        u["update_id"] = json!(n);
+        let kind = if n == 60 {
+            IngressKind::Control
+        } else {
+            IngressKind::Human
+        };
+        let dedup = format!("tg:{n}");
+        s.admit(&key, Engine::Old, EntryPoint::Telegram, kind, &dedup, &u, 2)
+            .unwrap_or_else(|e| panic!("journaled: {e}"));
+    }
+    let (items, drained, rest) = gather(&mut s, &key).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((items.len(), drained, rest.len()), (53, false, 7));
+    let what: Vec<_> = rest.iter().map(|e| (e, item(&config(), e))).collect();
+    assert_eq!(
+        next_stop(what.iter()).map(|(e, op)| (e.seq, op)),
+        Some((60, "stop"))
+    );
+    let next = s.claim_conversation(Engine::New, &key, 3, 50);
+    assert_eq!(next.map(|n| n.len()).ok(), Some(7));
 }
 
 fn telegram_renew(args: &str, from: Option<i64>) -> Item {
@@ -967,7 +990,7 @@ fn a_harvest_question_is_the_harvests_routine_and_internal() {
         assert_eq!(
             o.author,
             Author::Module {
-                name: "return".into()
+                name: "return, on somebody else's words".into()
             },
             "{other:?}"
         );
@@ -987,7 +1010,7 @@ fn a_harvest_question_is_the_harvests_routine_and_internal() {
     assert_eq!(
         o.author,
         Author::Module {
-            name: "return".into()
+            name: "return, on somebody else's words".into()
         }
     );
     assert_eq!(o.wake, WakeClass::Evidence);
@@ -1534,7 +1557,7 @@ fn a_command_is_the_same_on_telegram_and_in_the_app() {
         );
         item(&c, &e)
     };
-    let at = |reply| Item::Status { reply };
+    let at = |reply| Item::Status { own: true, reply };
     // As the Gateway journals one typed with this Topic selected.
     let recognized = |name: &str, args: &str| {
         let p = json!({"op": "command", "command": name, "args": args, "author": 100,
@@ -1640,11 +1663,11 @@ fn only_the_paired_human_changes_model_name_or_session() {
         assert!(matches!(is("/pending", ""), Item::Pending { .. }));
         for args in ["done 7", "Done  #7"] {
             assert!(
-                matches!(is("/pending", args), Item::PendingDone { item, .. } if item == "7"),
+                matches!(is("/pending", args), Item::Pending { ask: Ask::Done(item), .. } if item == "7"),
                 "door {n} {args}"
             );
         }
-        for args in ["done", "7", "done 7 8", "cancel 7"] {
+        for args in ["done", "all", "done 7 8", "cancel"] {
             assert!(
                 matches!(is("/pending", args), Item::Tell(_, t) if t.starts_with("Nothing was changed.")),
                 "door {n} {args}"
@@ -1653,6 +1676,7 @@ fn only_the_paired_human_changes_model_name_or_session() {
         for (name, args) in [
             ("/pending", ""),
             ("/pending", "done 7"),
+            ("/pending", "answer 7 yes"),
             ("/model", "m-2"),
             ("/think", "high"),
             ("/rename", "x"),
@@ -1669,6 +1693,127 @@ fn only_the_paired_human_changes_model_name_or_session() {
             door(json!(999), "/model", ""),
             Item::Choose { .. }
         ));
+    }
+}
+
+/// A button is the command it carries, from whoever pressed it, in this
+/// Topic alone; those of the old engine's list open the new one or say so.
+#[test]
+fn a_button_is_its_command_from_whoever_pressed_it() {
+    let c = config();
+    let press = |data: &str, who: i64, thread: i64| {
+        let u = json!({"update_id": 9, "callback_query": {"id": "1", "from": {"id": who}, "data": data,
+            "message": {"message_id": 50, "chat": {"id": 100}, "message_thread_id": thread,
+                        "from": {"id": 7, "is_bot": true}, "text": "x"}}});
+        item(&c, &entry(EntryPoint::Telegram, IngressKind::Control, u))
+    };
+    for (data, asked) in [
+        ("/pending", Ask::List(1)),
+        ("/pending c-e0000000042", Ask::Show("c-e0000000042".into())),
+        (
+            "/pending done c-e0000000042",
+            Ask::Done("c-e0000000042".into()),
+        ),
+        ("qpending", Ask::List(1)),
+        (
+            "/pending done c-e0000000042 @8",
+            Ask::Done("c-e0000000042".into()),
+        ),
+        ("/pending history @8", Ask::History(1)),
+        ("/pending @8", Ask::List(1)),
+        ("qpage:50", Ask::List(1)),
+        ("qhistory:0", Ask::History(1)),
+    ] {
+        let Item::Pending { ask, reply } = press(data, 100, 8) else {
+            panic!("{data}");
+        };
+        assert_eq!(
+            (ask, reply.message.as_deref()),
+            (asked, Some("50")),
+            "{data}"
+        );
+        assert!(
+            matches!(press(data, 999, 8), Item::Tell(_, t) if t.starts_with("Only the paired human can")),
+            "{data}"
+        );
+        assert!(matches!(press(data, 100, 9), Item::Refused(_)), "{data}");
+    }
+    // Telegram may not say the Topic of an old message; the journal does.
+    let u = json!({"update_id": 9, "callback_query": {"id": "1", "from": {"id": 100}, "data": "/pending @8",
+        "message": {"message_id": 50, "chat": {"id": 100}, "date": 0}}});
+    let old = item(&c, &entry(EntryPoint::Telegram, IngressKind::Control, u));
+    assert!(matches!(old, Item::Pending { .. }), "{old:?}");
+    // A button of another Topic does nothing here, wherever its press was kept.
+    for topic in [json!(8), serde_json::Value::Null] {
+        let u = json!({"update_id": 9, "callback_query": {"id": "1", "from": {"id": 100},
+            "data": "/pending done c-e0000000042 @9",
+            "message": {"message_id": 50, "chat": {"id": 100}, "message_thread_id": topic, "date": 0}}});
+        let other = item(&c, &entry(EntryPoint::Telegram, IngressKind::Control, u));
+        assert!(matches!(other, Item::Refused(_)), "{other:?}");
+    }
+    for data in ["hp:0123:done", "q:0123:0:1", "qopen:0123"] {
+        assert!(
+            matches!(press(data, 100, 8), Item::Tell(_, t) if t.starts_with("That button is of the old list"))
+        );
+    }
+    assert!(
+        matches!(press("approve:1", 100, 8), Item::Tell(_, t) if t.contains("is not available"))
+    );
+}
+
+/// Only the paired human's own text that replies to a message of a bot where
+/// one that waits is shown may be its answer.
+#[test]
+fn a_reply_to_one_that_waits_may_be_its_answer() {
+    let c = config();
+    let says = |who: i64, bot: bool, to: &str, forwarded: bool| {
+        let mut u = raw_update("yes");
+        u["message"]["from"]["id"] = json!(who);
+        u["message"]["reply_to_message"] =
+            json!({"message_id": 40, "from": {"id": 7, "is_bot": bot}, "text": to});
+        if forwarded {
+            u["forwarded_origin"] =
+                json!({"type": "hidden_user", "sender_user_name": "z", "date": 1});
+        }
+        item(&c, &entry(EntryPoint::Telegram, IngressKind::Human, u))
+    };
+    let shown = "Blocked: commission c-e0000000042, «pay»: it expires";
+    let reply = |i: &Item| matches!(i, Item::Reply(_, of) if of == "c-e0000000042");
+    assert!(reply(&says(100, true, shown, false)));
+    for other in [
+        says(999, true, shown, false),
+        says(100, false, shown, false),
+        says(100, true, "Hello", false),
+        says(100, true, "Waiting for you in Rewrite: 1", false),
+        says(100, true, shown, true),
+    ] {
+        assert!(matches!(other, Item::Original(_)), "{other:?}");
+    }
+}
+
+/// A message of the person's counts from when the door took it, whichever way
+/// it goes: as any other, with a file, or as the answer to one that waits.
+#[test]
+fn a_message_counts_from_when_the_door_took_it() {
+    let c = config();
+    let shown = "Blocked: commission c-e0000000042, «pay»: it expires";
+    let mut answer = raw_update("yes");
+    answer["message"]["reply_to_message"] =
+        json!({"message_id": 40, "from": {"id": 7, "is_bot": true}, "text": shown});
+    let mut file = raw_update("");
+    file["message"]["document"] = json!({"file_id": "f", "file_unique_id": "u", "file_size": 3});
+    for (way, u) in [
+        ("any", raw_update("yes")),
+        ("answer", answer),
+        ("file", file),
+    ] {
+        let e = entry(EntryPoint::Telegram, IngressKind::Human, u);
+        let (Item::Original(i) | Item::Reply(i, _) | Item::Media(i, _)) = dated(item(&c, &e), 42)
+        else {
+            panic!("{way}: not a message");
+        };
+        let taken = i.envelope.and_then(|e| e.taken_at);
+        assert_eq!(taken, Some(daimon_core::ids::Timestamp(42)), "{way}");
     }
 }
 

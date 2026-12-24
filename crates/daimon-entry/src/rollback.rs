@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use daimon_core::ids::Timestamp;
-use daimon_core::model::ConsultationState;
+use daimon_core::model::{ConsultationState, Phase};
 use daimon_core::{Core, Store};
 use serde_json::{Value, json};
 
@@ -26,7 +26,7 @@ use crate::ingress::{Item, item};
 use crate::{Config, alert_store, core_config, media};
 
 /// Settings of this release that an earlier entry refuses.
-const NEW_SETTINGS: [&str; 13] = [
+const NEW_SETTINGS: [&str; 14] = [
     "max_file_bytes",
     "incoming_max_bytes",
     "adapters",
@@ -39,6 +39,7 @@ const NEW_SETTINGS: [&str; 13] = [
     "labels_registry",
     "human_identity",
     "coordinates",
+    "arbiter",
     "direction",
     // A topic that opened by itself (#1778).
     "opened_by_itself",
@@ -68,7 +69,11 @@ pub(crate) fn cli(args: &[String]) -> i32 {
 }
 
 /// The same, of `core`.
-const NEW_CORE_SETTINGS: [&str; 2] = ["wait_background_grace_ms", "failure_trials_ms"];
+const NEW_CORE_SETTINGS: [&str; 3] = [
+    "wait_background_grace_ms",
+    "failure_trials_ms",
+    "open_requests_limit",
+];
 
 /// The settings of this release in a configuration, which an earlier entry
 /// refuses: each one a blocker.
@@ -90,10 +95,16 @@ fn configuration(path: &Path) -> Result<(Value, Config), String> {
 }
 
 /// What does not block, and is to be known: the alerts still owed that an
-/// entry from before `alerts-later.json` does not deliver.
+/// entry from before `alerts-later.json` does not deliver, and a goal that
+/// one from before the rule of a cut step leaves waiting.
 fn notes(path: &Path) -> Result<Vec<String>, String> {
     let (_, config) = configuration(path)?;
     let waiting = alert_store::waiting(&config)?;
+    let goals = core_view(&config, &[])?.after_a_cut.into_iter().map(|id| {
+        format!(
+            "the goal of {id} goes on by itself after a step that was cut, as its person was told: an earlier entry leaves it waiting until somebody writes there"
+        )
+    });
     Ok(waiting
         .into_iter()
         .map(|p| {
@@ -102,6 +113,7 @@ fn notes(path: &Path) -> Result<Vec<String>, String> {
                 p.incident, p.stage
             )
         })
+        .chain(goals)
         .collect())
 }
 
@@ -123,14 +135,16 @@ pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
         }
     }
     let keys: Vec<String> = waiting.iter().map(|seq| format!("journal:{seq}")).collect();
-    let (kept, applied, bound, held) = core_view(&config, &keys)?;
+    let CoreView {
+        kept,
+        applied,
+        bound,
+        held,
+        ..
+    } = core_view(&config, &keys)?;
     // An earlier entry reads it as a wait of the conversation, and never
     // sends it.
-    for id in held {
-        blockers.push(format!(
-            "commission {id} is a request held until its conditions: let it be sent or expire, or have the conversation withdraw it (`report` with declined)"
-        ));
-    }
+    blockers.extend(held);
     // An earlier entry runs one adapter, for `conversation.harness`: a
     // conversation switched to another harness would have every worker
     // refused there.
@@ -389,20 +403,32 @@ fn journal_media(config: &Config) -> Result<Vec<u64>, String> {
     })
 }
 
-/// The originals not settled that carry a kept file, and whether the core
-/// applied each of these journal items, read from a snapshot of the store. A log
-/// without its store is an error.
-/// What the core holds: originals with a kept file, whether each journal key
-/// was applied, the conversation's bound harness, and its held requests.
-type CoreView = (Vec<String>, Vec<bool>, Option<String>, Vec<String>);
+/// What the core holds.
+#[derive(Default)]
+struct CoreView {
+    /// The originals not settled that carry a kept file.
+    kept: Vec<String>,
+    /// Whether each journal key was applied.
+    applied: Vec<bool>,
+    /// The conversation's bound harness.
+    bound: Option<String>,
+    /// Its held requests, and what else an earlier entry would misread.
+    held: Vec<String>,
+    /// The conversations whose goal is to go on after a cut step.
+    after_a_cut: Vec<String>,
+}
 
+/// Read from a snapshot of the store. A log without its store is an error.
 fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
     let store = config.dir.join("core.sqlite");
     if !there(&store)? {
         if there(&config.dir.join("core.sqlite-wal"))? {
             return Err(format!("{}: a log without its store", store.display()));
         }
-        return Ok((Vec::new(), vec![false; keys.len()], None, Vec::new()));
+        return Ok(CoreView {
+            applied: vec![false; keys.len()],
+            ..CoreView::default()
+        });
     }
     snapshot(&store, CORE, false, |copy| {
         let store = Store::open(copy).map_err(|e| e.to_string())?;
@@ -424,12 +450,49 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             .into_iter()
             .find(|c| c.id == home)
             .and_then(|c| c.harness);
-        let held = (core.observe().consultations.iter())
+        let mut held: Vec<String> = (core.observe().consultations.iter())
             .filter(|c| c.held().is_some() && c.state == ConsultationState::Open)
-            .map(|c| c.id.0.clone())
+            .map(|c| format!(
+                "commission {} is a request held until its conditions: let it be sent or expire, or have the conversation withdraw it (`report` with declined)",
+                c.id
+            ))
             .collect();
+        // An earlier entry takes it for a new message, and does all of it again.
+        // One in a turn too: what the harness did not take goes back to the queue.
+        held.extend(
+            (core.observe().originals.iter())
+                .filter(|o| o.again.is_some())
+                .filter(|o| {
+                    matches!(
+                        o.phase,
+                        Phase::Queued
+                            | Phase::Submitting
+                            | Phase::Accepted
+                            | Phase::RetainedUnsent { .. }
+                    )
+                })
+                .map(|o| {
+                    format!(
+                        "message {} is given again to resume a goal: start this release and let that turn end, or /stop the conversation, which drops it while it waits",
+                        o.id
+                    )
+                }),
+        );
+        // An earlier entry would never let that goal go on.
+        if let Some(id) = crate::maintenance::open(&core).map_err(|e| e.to_string())? {
+            held.push(format!(
+                "the operator's pause {id} of the goal is not over: wait for it or end it (`daimon-entry goal-pause --id {id} --restore`)"
+            ));
+        }
         let applied = applied.collect::<Result<_, _>>()?;
-        Ok((kept.collect(), applied, bound, held))
+        let after_a_cut = core.goals_after_a_cut_step().into_iter().map(|id| id.0);
+        Ok(CoreView {
+            kept: kept.collect(),
+            applied,
+            bound,
+            held,
+            after_a_cut: after_a_cut.collect(),
+        })
     })
 }
 

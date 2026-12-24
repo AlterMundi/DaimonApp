@@ -381,6 +381,93 @@ pub(super) fn answer_in_app(
     )
 }
 
+/// How long after one message of theirs a person is told again that their
+/// topic is being opened.
+const OPENING_SAID_MS: u64 = 10 * 60 * 1_000;
+
+/// What a person is told of a message to a conversation of the switched-off
+/// old engine (`old_engine_off`): kept, not running, and when it will. Where
+/// its topics open by themselves on the new one, that this one is being opened,
+/// once for the messages that come together.
+pub(super) fn asleep_text(
+    app: &App,
+    k: SessionKey,
+    human: i64,
+    stop: bool,
+) -> Option<&'static str> {
+    let shared = &app.shared;
+    let flag = &shared.engine_flag;
+    let spanish = super::silence::spanish(shared);
+    let opens = flag.opens_asleep().unwrap_or(false)
+        && k.thread_id > 0
+        && shared
+            .config
+            .interaction
+            .as_ref()
+            .is_some_and(|cfg| cfg.human_id == human && cfg.chat_id == k.chat_id);
+    if opens {
+        if stop {
+            return Some(if spanish {
+                "Listo: no abro este Topic. Lo que escribiste queda guardado. Para seguir, mandá /resume y lo abro."
+            } else {
+                "Done: I do not open this Topic. What you wrote is kept. To go on, send /resume and I open it."
+            });
+        }
+        let id = crate::engine_flag::key(k);
+        let held = flag.held(human).unwrap_or_default();
+        if let Some(held) = held.iter().find(|h| h.conversation == id) {
+            let together = |before| held.at.saturating_sub(before) < OPENING_SAID_MS;
+            if held.before.is_some_and(together) {
+                return None;
+            }
+            if held.stopped {
+                return Some(if spanish {
+                    "Este Topic está detenido. Tu mensaje está guardado y no se contesta hasta que mandes /resume. No hace falta reenviarlo."
+                } else {
+                    "This Topic is stopped. Your message is kept and is not answered until you send /resume. You need not send it again."
+                });
+            }
+            return Some(if spanish {
+                "Este Topic estaba dormido y lo estoy abriendo en el motor nuevo. Tu mensaje está guardado y te contesto acá cuando abra; puede tardar unos minutos. No hace falta reenviarlo."
+            } else {
+                "This Topic was asleep and I am opening it on the new engine. Your message is kept and I answer you here when it opens; it can take some minutes. You need not send it again."
+            });
+        }
+    }
+    Some(if spanish {
+        "Tu mensaje quedó guardado, pero todavía no lo atiende nadie: el motor que atendía esta conversación está apagado. Se atenderá, en orden, cuando la conversación pase al motor nuevo o ese vuelva a encenderse. No hace falta reenviarlo."
+    } else {
+        "Your message is saved, but nothing is working on it yet: the engine that served this conversation is switched off. It will be handled, in order, when the conversation moves to the new engine or that one is switched on again. You need not send it again."
+    })
+}
+
+/// Says it in the app, once per message. Never undoes the message's journal
+/// entry: a failure is only logged.
+pub(super) fn say_asleep(app: &App, k: SessionKey, client: &str, at: Option<SessionKey>) {
+    let cfg = app.shared.config.interaction.as_ref();
+    let Some(human) = cfg.map(|cfg| cfg.human_id) else {
+        return;
+    };
+    if !app.shared.engine_flag.asleep(k).unwrap_or(false) {
+        return;
+    }
+    let Some(text) = asleep_text(app, k, human, false) else {
+        return;
+    };
+    let at = at.map(|at| format!("{}:{}", at.chat_id, at.thread_id));
+    let said = answer_at(
+        app,
+        &format!("asleep-{client}"),
+        &crate::engine_flag::key(k),
+        at.as_deref(),
+        Some(client),
+        text.to_owned(),
+    );
+    if let Err(error) = said {
+        tracing::warn!("Could not say that the old engine is off: {error:#}");
+    }
+}
+
 /// Shows an answer of `conversation` in the app, once per `id`: at the app
 /// conversation given, else at the general's, to the message `client`.
 pub(super) fn answer_at(

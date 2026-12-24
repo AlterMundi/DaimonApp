@@ -28,6 +28,8 @@ const USAGE: &str = "usage.json";
 /// The version of the harness that runs, the qualified one, and the models and
 /// commands it offers.
 const HARNESS: &str = "harness.json";
+/// What its first line begins with.
+pub(crate) const BEGINS: &str = "Status of ";
 /// How much of its context the session uses.
 const CONTEXT: &str = "context.json";
 /// A reading older than this, in seconds, is shown with its age.
@@ -49,7 +51,7 @@ pub(crate) fn text(
         .unwrap_or(&config.conversation.harness);
     let mut lines = vec![
         format!(
-            "Status of {} (new engine)",
+            "{BEGINS}{} (new engine)",
             chosen.name.as_deref().unwrap_or(&config.conversation.name)
         ),
         String::new(),
@@ -71,6 +73,13 @@ pub(crate) fn text(
     lines.extend(usage(reports.of(harness, USAGE).as_ref(), now));
     lines.push(context(reports.of(harness, CONTEXT).as_ref()));
     lines.extend(offered(reports.of(harness, HARNESS).as_ref()));
+    lines.extend(crate::binding::read(reports).map(|b| match b.unverified {
+        None => "Matrix body: verified".into(),
+        Some(why) => format!(
+            "Matrix body: not verified, so no memory is written and the tribe's messages are neither read nor sent. Reason: {}",
+            shortened(&why, SHOWN / 2, "… [cut]")
+        ),
+    }));
 
     let turn = seen.turns.iter().find(|t| {
         t.conversation == id && matches!(t.state.as_str(), "preparing" | "running" | "recovering")
@@ -108,6 +117,21 @@ pub(crate) fn text(
         .count();
     if waiting > 0 {
         lines.push(format!("Messages waiting: {waiting}"));
+    }
+
+    if config.arbiter.is_some() {
+        let quota = crate::core_config(config).arbiter_quota;
+        let usage = core.arbiter_usage(&id);
+        let used = (usage.iter()).map(|(_, u)| format!("#{}: {}", u.name, quota.words(u)));
+        let used: Vec<String> = used.collect();
+        lines.push(format!(
+            "Arbiter, requests by who asked: {}",
+            if used.is_empty() {
+                "none this week".into()
+            } else {
+                used.join("; ")
+            }
+        ));
     }
 
     let objective = |g: &Goal| shortened(&g.objective, SHOWN, "… [cut: /goal shows it whole]");

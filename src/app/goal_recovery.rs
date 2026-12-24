@@ -27,6 +27,7 @@ pub(super) async fn run(app: App) {
     {
         return;
     }
+    let mut unopened = None;
     let mut hold_capacity = super::session_requests::HoldCapacityCache::default();
     let mut muse_capacity = super::execution_status::WorkerCapacityCache::default();
     let mut agy_capacity = super::execution_status::WorkerCapacityCache::default();
@@ -71,16 +72,19 @@ pub(super) async fn run(app: App) {
         {
             tracing::warn!("Local holds remain pending");
         }
-        if super::goals::dispatch_gateway_goals(&app).await.is_err() {
+        // Switched off, nothing here continues by itself: it stays pending.
+        let off = app.shared.engine_flag.old_engine_off();
+        if !off && super::goals::dispatch_gateway_goals(&app).await.is_err() {
             tracing::warn!("Gateway goal continuations remain pending");
         }
-        if super::rollout_continuation::run_due(&app).await.is_err() {
+        if !off && super::rollout_continuation::run_due(&app).await.is_err() {
             tracing::warn!("Rollout continuations remain pending; no original replayed");
         }
-        if claude_enabled && recover_claude_quota(&app).await.is_err() {
+        if !off && claude_enabled && recover_claude_quota(&app).await.is_err() {
             tracing::warn!("Claude quota continuation remains pending");
         }
-        if muse_enabled
+        if !off
+            && muse_enabled
             && recover_portable_quota(
                 &app,
                 crate::interaction::ForegroundEngine::Muse,
@@ -91,7 +95,8 @@ pub(super) async fn run(app: App) {
         {
             tracing::warn!("Muse quota continuation remains pending; no original replayed");
         }
-        if agy_enabled
+        if !off
+            && agy_enabled
             && recover_portable_quota(
                 &app,
                 crate::interaction::ForegroundEngine::Antigravity,
@@ -102,7 +107,7 @@ pub(super) async fn run(app: App) {
         {
             tracing::warn!("Antigravity quota continuation remains pending; no original replayed");
         }
-        if codex_enabled && tick(&app, settings.batch_size).await.is_err() {
+        if !off && codex_enabled && tick(&app, settings.batch_size).await.is_err() {
             tracing::warn!(
                 "Shared goal recovery observation remains pending; no uncertain work replayed"
             );
@@ -119,6 +124,13 @@ pub(super) async fn run(app: App) {
             }
             // Repeatedly failing topics raise one incident and tell the human once.
             tell_failing_topics(&app, human, settings.alerts.as_ref());
+            // With the old engine off: nobody opens the topics that wait.
+            if super::unopened::run(&app, human, settings.alerts.as_ref(), &mut unopened)
+                .await
+                .is_err()
+            {
+                tracing::warn!("What waits with nobody to open it is not told yet");
+            }
             // The daimon itself is told in its general conversation.
             if super::topic_failure_alerts::run(&app, human).await.is_err() {
                 tracing::warn!("Topic failure alerts to the general remain pending");

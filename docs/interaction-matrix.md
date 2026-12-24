@@ -23,6 +23,52 @@ the actual authenticated HTTP original, owner socket, private signed Matrix
 transfer, Claude CLI against the loopback provider, and reply readback after
 Gateway restart. It sends no Telegram requests and invokes no Codex RPC.
 
+### A body that is a conversation of the new core
+
+`interaction.claude_foreground`, `goose_foreground` and
+`antigravity_matrix_foreground` (or `antigravity_foreground`) take
+`new_core_conversation = "CHAT:THREAD"`: the conversation of the new core that is
+that body. It cannot be the integrating entry. With it, both entrances of `/we`
+(a message of the app with that body as its target, and
+`matrix claude|goose|antigravity run SELECTION` on the owner socket) give the
+authenticated original to that conversation as a commission of its author,
+through the engine flag's journal, and no turn of the old engine runs:
+
+- What the person wrote is signed and sent as before, and the commission carries
+  that instruction. A message the operator picked keeps its own author: the
+  operator routed it and did not write it. The same original runs once, also
+  across a restart of the Gateway.
+- The answer is signed as that body only if the conversation's own Matrix
+  binding names that body and is verified when it answers. It is delivered with
+  the recipient's receipt and shown where the person wrote.
+- Otherwise the answer is kept unsigned (`result_retained`, `body_unverified`)
+  and whoever asked is told that this body cannot sign today, why, and what it
+  answered: the person in the app, another body in its thread, signed by the
+  Gateway's own body (`interaction_origin`).
+- The person's message returns at once and is followed in the app. The
+  operator's `run` waits up to 30 minutes and may be repeated; `interrupt`
+  withdraws a commission, also one at work: what it still answers is signed by
+  nobody, and whoever asked is not told.
+- An answer that says it is blocked is its answer, and goes back signed. One
+  that says it goes on is given to whoever asked, and the commission stays open.
+- When its turn is stopped, its quota runs out or it ends with no answer, or
+  how it ended is not known, whoever asked is told once and the commission is
+  over (`result_retained`, with `stopped`, `quota_after_work`, `no_answer` or
+  `end_unknown`). At most 64 may be open at a time.
+- One that said it is blocked stays its conversation's. When what blocked it is
+  solved, the later answer goes to whoever asked too, signed, in the same thread;
+  in the app, under the person's message. `interrupt` withdraws it until then.
+- One that was stopped, or ended with no answer, is closed: whoever asked was told
+  to ask again if it is still needed, and a later `report` on it is refused, with
+  the reason, to the conversation that makes it.
+- What a Matrix host does not take, because it refuses or is away, is tried
+  again, at most every five minutes and also after a restart, under one identity,
+  so it arrives once. `status` says `owed` meanwhile. `interrupt` of a commission
+  that is over drops what was still to be told.
+
+With no conversation named, or one the new core does not own, while the old
+engine is off, the request is refused before anything is sent, and says so.
+
 ## Portable Conversation publication
 
 The optional `interaction.matrix_publication` configuration adds a typed,
@@ -63,6 +109,19 @@ body before the backend signs it. Exact duplicate requests recover the same
 proof; changed content, binding, owner, audience or signing key refuses. Missing
 acknowledgment requires inspecting that identity, never reauthoring speech.
 Existing Stop and maintenance admission fences apply to fresh publication.
+
+### With the integrating entry on the new core
+
+`interaction.matrix_publication_socket` is the absolute path of the
+`publication_socket` of the entry that serves the integrating entry. While the
+new core owns that conversation, the commands above are answered by that entry,
+over that socket, and the Matrix bodies go on calling the Gateway's: the socket
+their signed installation names does not change. A publication this store already
+holds, and the missing parts of its group, are still inspected, confirmed,
+repeated and completed here, and `retire`
+retires here too. If the entry does not answer, the command fails and the body
+asks again; nothing is committed here instead. Without the setting this store
+goes on serving them.
 
 ### Maintenance writer hold
 

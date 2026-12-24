@@ -101,7 +101,9 @@ class Goals(Journey):
                         threading.Thread(target=late_snapshot,daemon=True).start();continue
                     send({'id':ident,'result':{'goal':copy.deepcopy(self.goals.get(p['threadId']))}})
                 elif method=='thread/goal/clear':
-                    goal=self.goals.pop(p['threadId'],None);send({'id':ident,'result':{'cleared':goal is not None}})
+                    goal=self.goals.pop(p['threadId'],None)
+                    if getattr(self,'clear_cut',0):self.clear_cut-=1;send({'id':ident,'error':{'code':-32000,'message':'cut after the clear'}});continue
+                    send({'id':ident,'result':{'cleared':goal is not None}})
                     self.broadcast(p['threadId'],'thread/goal/cleared',{})
                 elif method=='thread/goal/set':
                     t=p['threadId'];g=self.goals.get(t)

@@ -88,6 +88,14 @@ pub struct EngineFlagConfig {
     /// #1694). Session requests go through it, with `cross_engine` on or off.
     #[serde(default)]
     pub doors: BTreeMap<String, PathBuf>,
+    /// The old engine switched off (read at start; false, the default, is
+    /// exactly as before). This Gateway stays door, producer and host of the
+    /// app, and starts no native turn. What arrives for a conversation this
+    /// engine owns waits in the journal, in order, and the person is told;
+    /// the new core takes it after a handover, or this engine once it is on
+    /// again.
+    #[serde(default)]
+    pub old_engine_off: bool,
     /// The door of a topic born on the new engine that `doors` does not name:
     /// a path with `{thread}`, where `scripts/topic/open_topic.py` puts it
     /// (#1778). A request to one with no entry yet waits for it, and its
@@ -109,6 +117,10 @@ pub(crate) enum Handed {
 
 /// A request the door did not take is sent again this often.
 const DOOR_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a move that a message began waits for whoever goes on with it.
+/// After it, this engine takes the message.
+const MOVE_LEASE_MS: u64 = 180_000;
 
 /// Where an entry point hands an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,9 +146,13 @@ pub(crate) struct EngineFlag {
     /// `EngineFlagConfig::store`: beside it, the files the new core hands to
     /// this Gateway (daimon_engine_flag::gateway_files).
     path: Option<PathBuf>,
+    /// `EngineFlagConfig::old_engine_off`.
+    off: bool,
     /// The instructions this process sent through a door. A restart sends
     /// the open ones once more, and the door finds the same originals.
     handed: Mutex<BTreeMap<String, (Handed, Instant)>>,
+    /// Those that crossed with their Topic and whose wait ended with no word.
+    overdue: Mutex<std::collections::BTreeSet<String>>,
     /// Since when this process sees each request of the new engine wait as
     /// it does ([`EngineFlag::waits_since`]).
     waits: Mutex<BTreeMap<String, (String, Instant)>>,
@@ -192,7 +208,9 @@ impl EngineFlag {
             doors: BTreeMap::new(),
             new_topic_door: None,
             path: None,
+            off: false,
             handed: Mutex::default(),
+            overdue: Mutex::default(),
             waits: Mutex::default(),
             untaken: Mutex::default(),
             looked: Mutex::default(),
@@ -225,7 +243,9 @@ impl EngineFlag {
             doors: config.doors.clone(),
             new_topic_door: config.new_topic_door.clone(),
             path: Some(config.store.clone()),
+            off: config.old_engine_off,
             handed: Mutex::default(),
+            overdue: Mutex::default(),
             waits: Mutex::default(),
             untaken: Mutex::default(),
             looked: Mutex::default(),
@@ -238,7 +258,10 @@ impl EngineFlag {
     pub(crate) fn name_store(&self, path: &std::path::Path) -> Result<()> {
         let on = self.waits_for_new_topics();
         // What this Gateway runs with, for the gate and the entries' health.
-        self.with(|s| s.new_topic_door(on))?;
+        self.with(|s| {
+            s.new_topic_door(on)
+                .and_then(|()| s.old_engine_off(self.off))
+        })?;
         if on {
             let path = std::fs::canonicalize(path)?;
             self.with(|s| s.name_old_store(&path))?;
@@ -248,6 +271,24 @@ impl EngineFlag {
 
     pub(crate) fn enabled(&self) -> bool {
         self.store.is_some()
+    }
+
+    /// The old engine is switched off here (`old_engine_off`): no native turn.
+    pub(crate) fn old_engine_off(&self) -> bool {
+        self.off
+    }
+
+    /// The conversation is this engine's and this engine is switched off:
+    /// what arrives for it waits, and the person is told so.
+    pub(crate) fn asleep(&self, k: SessionKey) -> Result<bool> {
+        Ok(self.off && !self.foreign(k)?)
+    }
+
+    /// The new core serves here: a conversation of it at least, or this
+    /// engine is switched off.
+    pub(crate) fn new_core_serves(&self) -> Result<bool> {
+        let owners = self.with(|s| s.owners())?.unwrap_or_default();
+        Ok(self.off || owners.iter().any(|(_, o)| o.engine == Engine::New))
     }
 
     /// Whether requests across engines are taken (`cross_engine`).
@@ -289,13 +330,16 @@ impl EngineFlag {
         if owner.engine == Engine::Old {
             return Ok(None);
         }
-        // One that moved here has its own entry, with a door or with none.
+        // One moved by hand has its own entry, with a door or with none; one
+        // that moved by itself has the directory of its door there.
         Ok(named.cloned().or_else(|| {
-            let born = self
+            let door: PathBuf = self
                 .new_topic_door
-                .as_ref()
-                .filter(|_| owner.revision == 0)?;
-            Some(born.replace("{thread}", &k.thread_id.to_string()).into())
+                .as_ref()?
+                .replace("{thread}", &k.thread_id.to_string())
+                .into();
+            (owner.revision == 0 || door.parent().is_some_and(std::path::Path::is_dir))
+                .then_some(door)
         }))
     }
 
@@ -354,6 +398,35 @@ impl EngineFlag {
         })
     }
 
+    /// Whether the door took it less than `within` ago.
+    pub(crate) fn door_took(&self, instruction: &str, within: std::time::Duration) -> bool {
+        self.handed.lock().is_ok_and(|handed| {
+            handed
+                .get(instruction)
+                .is_some_and(|(h, at)| matches!(h, Handed::Accepted(_)) && at.elapsed() < within)
+        })
+    }
+
+    /// Whether the door took it `within` ago or more, said once.
+    pub(crate) fn door_overdue(&self, instruction: &str, within: std::time::Duration) -> bool {
+        matches!(self.handed(instruction), Some(Handed::Accepted(_)))
+            && !self.door_took(instruction, within)
+            && self
+                .overdue
+                .lock()
+                .is_ok_and(|mut said| said.insert(instruction.into()))
+    }
+
+    /// The events of the ledger of what a conversation asked or executes.
+    pub(crate) fn events_of(
+        &self,
+        k: SessionKey,
+    ) -> Result<Vec<daimon_engine_flag::ObligationEvent>> {
+        Ok(self
+            .with(|s| s.obligation_events(&key(k)))?
+            .unwrap_or_default())
+    }
+
     /// Records the door's answer; true when it is news.
     pub(crate) fn door_answered(&self, instruction: &str, answer: Handed) -> bool {
         self.handed.lock().is_ok_and(|mut handed| {
@@ -372,10 +445,14 @@ impl EngineFlag {
         if !self.enabled() {
             return Ok(false);
         }
-        if self.topics.contains("*") || self.topics.contains(k.as_str()) {
+        if self.off || self.topics.contains("*") || self.topics.contains(k.as_str()) {
             return Ok(true);
         }
-        Ok(self.with(|s| s.engaged(k))?.unwrap_or(false))
+        // Also while something of it waits for this engine (retained while it
+        // was switched off): a later message never passes it.
+        Ok(self
+            .with(|s| Ok(s.engaged(k)? || s.waits(k, Engine::Old)?))?
+            .unwrap_or(false))
     }
 
     /// True when any conversation is engaged (opted in, an owner record or
@@ -384,7 +461,7 @@ impl EngineFlag {
         if !self.enabled() {
             return Ok(false);
         }
-        if !self.topics.is_empty() {
+        if self.off || !self.topics.is_empty() {
             return Ok(true);
         }
         Ok(self.with(|s| s.any_engaged())?.unwrap_or(false))
@@ -431,8 +508,12 @@ impl EngineFlag {
             return Ok(Route::Here(None));
         }
         let payload = payload();
-        let admission =
-            self.with(|s| s.admit(&key(k), Engine::Old, entry, kind, dedup, &payload, now()))?;
+        let admission = if self.asleep(k)? {
+            // Journaled for this engine itself, which takes nothing now.
+            self.with(|s| s.journal_for_owner(&key(k), entry, kind, dedup, &payload, now()))?
+        } else {
+            self.with(|s| s.admit(&key(k), Engine::Old, entry, kind, dedup, &payload, now()))?
+        };
         Ok(match admission {
             None => Route::Here(None),
             Some(Admission::Direct { id: admission, .. }) => Route::Here(Some(admission)),
@@ -449,6 +530,62 @@ impl EngineFlag {
         })
     }
 
+    /// Begins the move of a topic by the message that just came, when it may
+    /// move (`daimon-engine-flag may-move`, which only
+    /// `scripts/topic/open_topic.py` with its `moves` set gives) and `at_rest`
+    /// says so of this engine. The caller then admits the message as always;
+    /// with this engine switched off it waits in the journal already
+    /// (`held`), and stays there when the move fails.
+    /// Never while a topic is not opted in: its handlers would not hold it.
+    pub(crate) fn moves_by_message(
+        &self,
+        k: SessionKey,
+        at_rest: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        let id = key(k);
+        let opted = self.off || self.topics.contains("*") || self.topics.contains(id.as_str());
+        let applying = APPLYING.try_with(|_| ()).is_ok();
+        if !opted
+            || applying
+            || !self.waits_for_new_topics()
+            || !self.with(|s| s.moves_now(&id, now()))?.unwrap_or(false)
+            || !at_rest()?
+        {
+            return Ok(false);
+        }
+        let begun = self
+            .with(|s| s.begin_by_message(&id, now(), MOVE_LEASE_MS))?
+            .flatten();
+        Ok(begun.is_some())
+    }
+
+    /// What this person said to conversations of this engine, switched off,
+    /// that nobody has taken yet.
+    pub(crate) fn held(&self, human: i64) -> Result<Vec<daimon_engine_flag::Held>> {
+        if !self.off {
+            return Ok(Vec::new());
+        }
+        Ok(self.with(|s| s.held(human))?.unwrap_or_default())
+    }
+
+    /// Whether somebody opens on the new engine the topics of this one that is
+    /// switched off, when a person writes in them.
+    pub(crate) fn opens_asleep(&self) -> Result<bool> {
+        let looks = |s: &mut FlagStore| Ok(s.opener_works(now())? && s.mover_looks(now())?);
+        Ok(self.off && self.waits_for_new_topics() && self.with(looks)?.unwrap_or(false))
+    }
+
+    /// With this engine switched off, until when whoever opens its topics
+    /// spoke for itself, if that is over: nobody looks at what waits since
+    /// then, or ever (0). `None`: somebody looks, or this engine serves.
+    pub(crate) fn nobody_opens_since(&self) -> Result<Option<u64>> {
+        if !self.off {
+            return Ok(None);
+        }
+        let until = self.with(|s| s.mover_until())?.flatten().unwrap_or(0);
+        Ok((now() >= until).then_some(until))
+    }
+
     /// Queues a command of the app for the conversation's entry, when that
     /// entry takes commands. `None`: no flag, this engine serves everything.
     pub(crate) fn admit_command(
@@ -463,6 +600,13 @@ impl EngineFlag {
     /// What was already admitted under `dedup`, in whatever conversation.
     pub(crate) fn admitted(&self, dedup: &str) -> Result<Option<JournalEntry>> {
         Ok(self.with(|s| s.admitted(dedup))?.flatten())
+    }
+
+    /// What people wrote lately to a conversation, the latest first.
+    pub(crate) fn written_to(&self, k: SessionKey) -> Result<Vec<JournalEntry>> {
+        Ok(self
+            .with(|s| s.written_to(&key(k), 200))?
+            .unwrap_or_default())
     }
 
     /// The commands no entry takes any more, to answer in the app.
@@ -559,6 +703,9 @@ impl EngineFlag {
     /// Items this engine reserved and did not confirm applied (a crash
     /// between the reservation and its effect): applied again on start.
     pub(crate) fn unapplied(&self) -> Result<Vec<JournalEntry>> {
+        if self.off {
+            return Ok(Vec::new());
+        }
         Ok(self.with(|s| s.unapplied(Engine::Old))?.unwrap_or_default())
     }
 
@@ -594,6 +741,9 @@ impl EngineFlag {
     /// no handover is in progress and nothing of it waits; otherwise
     /// `Journaled` and nothing is recorded.
     pub(crate) fn try_direct(&self, k: SessionKey) -> Result<Route> {
+        if self.asleep(k)? {
+            return Ok(Route::Journaled);
+        }
         if !self.engaged(k)? {
             return Ok(Route::Here(None));
         }
@@ -817,18 +967,29 @@ impl EngineFlag {
             .unwrap_or_default())
     }
 
+    /// Closes a request this Gateway made under its author's `consultation`:
+    /// its executor is reminded of it no more.
+    pub(crate) fn close_asked(&self, requester: &ConversationKey, asked: &str) -> Result<()> {
+        self.with(|s| s.close_asked(requester, asked, now()))?;
+        Ok(())
+    }
+
+    /// Whether the ledger says the requester withdrew this obligation.
+    pub(crate) fn withdrawn(&self, obligation: &str) -> Result<bool> {
+        Ok(self.obligation_state(obligation)?.as_deref() == Some("withdrawn"))
+    }
+
+    /// What the ledger says of this obligation: `open`, `returned` or
+    /// `withdrawn`.
+    pub(crate) fn obligation_state(&self, obligation: &str) -> Result<Option<String>> {
+        let found = self.with(|s| s.obligation(obligation))?.flatten();
+        Ok(found.map(|o| o.state))
+    }
+
     /// Review r10: each side learns the other's withdrawals. Open obligations
     /// this store says are no longer current are withdrawn in the ledger;
     /// the ledger's withdrawn ones are withdrawn here. Run on every pass and
     /// right after a stop.
-    /// Whether the ledger says the requester withdrew this obligation.
-    pub(crate) fn withdrawn(&self, obligation: &str) -> Result<bool> {
-        Ok(self
-            .with(|s| s.obligation(obligation))?
-            .flatten()
-            .is_some_and(|o| o.state == "withdrawn"))
-    }
-
     pub(crate) fn reconcile_withdrawals(&self, store: &crate::store::Store) -> Result<()> {
         if !self.any_engaged()? {
             return Ok(());
@@ -883,6 +1044,10 @@ impl EngineFlag {
     /// The journal items waiting for this engine (after an aborted handover
     /// or a rollback), taken in order.
     pub(crate) fn claim(&self, limit: usize) -> Result<Vec<JournalEntry>> {
+        // Switched off: what is this engine's waits, unreserved.
+        if self.off {
+            return Ok(Vec::new());
+        }
         Ok(self
             .with(|s| s.claim(Engine::Old, now(), limit))?
             .unwrap_or_default())
@@ -993,6 +1158,7 @@ mod tests {
             topics: vec![key(K).as_str().to_string()],
             cross_engine: false,
             doors: Default::default(),
+            old_engine_off: false,
             new_topic_door: None,
         }))
         .unwrap();
@@ -1074,6 +1240,7 @@ mod tests {
                 topics: Vec::new(),
                 cross_engine,
                 doors: Default::default(),
+                old_engine_off: false,
                 new_topic_door: None,
             }))
             .unwrap();
@@ -1112,6 +1279,7 @@ mod tests {
             doors: [rewrite, ours]
                 .map(|k| (key(k).as_str().to_string(), door.clone()))
                 .into(),
+            old_engine_off: false,
             new_topic_door: None,
         }))
         .unwrap();
@@ -1127,6 +1295,14 @@ mod tests {
         assert!(!f.door_due("i1"), "not before the retry interval");
         f.door_answered("i2", Handed::Accepted("o1".into()));
         assert!(!f.door_due("i2"));
+        // One that its door took and got no word: said once, after its time.
+        let hour = Duration::from_secs(3600);
+        assert!(f.door_took("i2", hour) && !f.door_overdue("i2", hour));
+        assert!(f.door_overdue("i2", Duration::ZERO) && !f.door_overdue("i2", Duration::ZERO));
+        assert!(
+            !f.door_overdue("i1", Duration::ZERO),
+            "its door has not taken it"
+        );
     }
 
     /// #1778: a topic born on the new engine is asked through the door its
@@ -1145,6 +1321,7 @@ mod tests {
             cross_engine: false,
             doors: Default::default(),
             new_topic_door: door.map(str::to_string),
+            old_engine_off: false,
         };
         for bad in ["door.sock", "/run/door.sock"] {
             assert!(EngineFlag::open(Some(&config(Some(bad)))).is_err(), "{bad}");
@@ -1185,6 +1362,7 @@ mod tests {
             topics: Vec::new(),
             cross_engine: false,
             doors: Default::default(),
+            old_engine_off: false,
             new_topic_door: None,
         }))
         .unwrap();
@@ -1214,6 +1392,58 @@ mod tests {
         assert!(f.results(topic(9), "kept").unwrap().is_empty());
     }
 
+    /// A topic with leave moves at its message, once: only opted in, with the
+    /// door of those topics, at rest, and never for an item applied from the
+    /// journal. Its requests find the door that its entry was given.
+    #[tokio::test]
+    async fn a_topic_with_leave_moves_at_its_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let door = format!("{}/t{{thread}}/door/door.sock", dir.path().display());
+        let with = |topics: &[&str], door: Option<&str>, old_engine_off| {
+            EngineFlag::open(Some(&EngineFlagConfig {
+                store: path.clone(),
+                topics: topics.iter().map(|t| t.to_string()).collect(),
+                cross_engine: false,
+                doors: Default::default(),
+                old_engine_off,
+                new_topic_door: door.map(str::to_string),
+            }))
+            .unwrap()
+        };
+        let open = |topics: &[&str], door| with(topics, door, false);
+        let f = open(&["*"], Some(&door));
+        let moves = |f: &EngineFlag, rest: bool| f.moves_by_message(K, || Ok(rest)).unwrap();
+        assert!(!f.moves_by_message(K, || unreachable!("no leave")).unwrap());
+        let mut driver = FlagStore::open(&path).unwrap();
+        driver.may_move(&[key(K)], now() + 60_000).unwrap();
+        assert!(!moves(&open(&[], Some(&door)), true), "not opted in");
+        assert!(!moves(&open(&["*"], None), true), "it would have no door");
+        let off = with(&["*"], Some(&door), true);
+        assert!(!moves(&off, false), "something of it still runs here");
+        assert!(!moves(&f, false), "not at rest");
+        let applied = applying(K, async { moves(&f, true) });
+        assert!(!applied.await, "it was journaled");
+        assert!(moves(&f, true));
+        assert!(!moves(&f, true), "once");
+        let said = f.admit(K, EntryPoint::Telegram, IngressKind::Human, "tg:1", || {
+            Value::Null
+        });
+        assert_eq!(said.unwrap(), Route::Journaled);
+
+        // One that moved by hand has no door here; one that moved so, its own.
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO owners VALUES(?1, 'new', 1, 0, 1)",
+            [key(K).as_str()],
+        )
+        .unwrap();
+        assert_eq!(f.door(K).unwrap(), None);
+        let own = PathBuf::from(door.replace("{thread}", &K.thread_id.to_string()));
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        assert_eq!(f.door(K).unwrap(), Some(own));
+    }
+
     #[test]
     fn without_an_owner_or_an_opt_in_the_flag_is_inert() {
         let dir = tempfile::tempdir().unwrap();
@@ -1223,6 +1453,7 @@ mod tests {
             topics: Vec::new(),
             cross_engine: false,
             doors: Default::default(),
+            old_engine_off: false,
             new_topic_door: None,
         }))
         .unwrap();
@@ -1265,5 +1496,70 @@ mod tests {
         f.register_obligation(&obligation("req-3", OTHER, OTHER, "instr-3", "epoch"))
             .unwrap();
         assert_eq!(rows("obligations"), 1, "only the engaged conversation's");
+    }
+
+    #[test]
+    fn switched_off_this_engine_takes_nothing_of_its_own_and_on_again_it_takes_all_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let open = |old_engine_off| {
+            EngineFlag::open(Some(&EngineFlagConfig {
+                store: path.clone(),
+                topics: Vec::new(),
+                cross_engine: false,
+                doors: Default::default(),
+                old_engine_off,
+                new_topic_door: None,
+            }))
+            .unwrap()
+        };
+        const MOVED: SessionKey = SessionKey {
+            chat_id: -1001,
+            thread_id: 9,
+        };
+        FlagStore::open(&path)
+            .unwrap()
+            .assign(&key(MOVED), Engine::New, now())
+            .unwrap();
+        let send = |f: &EngineFlag, k, id: &str| {
+            f.admit(
+                k,
+                EntryPoint::Telegram,
+                IngressKind::Human,
+                id,
+                || serde_json::json!({"id": id}),
+            )
+            .unwrap()
+        };
+        let off = open(true);
+        // A conversation never moved nor opted in waits too, once per item.
+        for id in ["tg:1", "tg:1", "tg:2"] {
+            assert_eq!(send(&off, K, id), Route::Journaled);
+        }
+        assert_eq!(off.try_direct(K).unwrap(), Route::Journaled);
+        assert!(off.asleep(K).unwrap() && off.any_engaged().unwrap());
+        assert!(off.claim(50).unwrap().is_empty() && off.unapplied().unwrap().is_empty());
+        // The new core's conversation is journaled for it, as always.
+        assert_eq!(send(&off, MOVED, "tg:3"), Route::Journaled);
+        assert!(!off.asleep(MOVED).unwrap());
+        // Kept however long it waits.
+        FlagStore::open(&path)
+            .unwrap()
+            .compact(now() + 1_000_000_000_000, 0)
+            .unwrap();
+        drop(off);
+
+        // On again: what waited comes first and in order; a later message
+        // stays behind it until it is applied.
+        let on = open(false);
+        assert_eq!(send(&on, K, "tg:4"), Route::Journaled);
+        let taken = on.claim(50).unwrap();
+        let ids: Vec<_> = taken.iter().map(|e| e.payload["id"].clone()).collect();
+        assert_eq!(ids, ["tg:1", "tg:2", "tg:4"]);
+        assert_eq!(send(&on, K, "tg:5"), Route::Journaled);
+        for item in on.claim(50).unwrap().iter().chain(&taken) {
+            on.ack(item.seq).unwrap();
+        }
+        assert_eq!(send(&on, K, "tg:6"), Route::Here(None), "inert again");
     }
 }

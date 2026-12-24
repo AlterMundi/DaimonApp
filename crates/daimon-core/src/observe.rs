@@ -152,6 +152,9 @@ pub struct OriginalView {
     /// The commission of a request of another entry served here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commission: Option<Commission>,
+    /// The person's message this one gives again, alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<OriginalId>,
 }
 
 /// One turn's answer to one original, as authored: its parts in order, all
@@ -357,6 +360,10 @@ pub struct TurnView {
     /// For a continuation, the goal revision it was checked against.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub goal_revision: Option<u64>,
+    /// As it ended, the conversation acted for somebody else than the paired
+    /// person.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub for_another: bool,
 }
 
 /// A running turn's latest draft, for a surface's projection.
@@ -757,6 +764,7 @@ impl Core {
                     receipts: o.receipts.clone(),
                     dedup: o.dedup.clone(),
                     commission: o.commission.clone(),
+                    again: o.again.clone(),
                 }
             })
             .collect();
@@ -785,6 +793,7 @@ impl Core {
                 stopped_early: t.stopped_early.clone(),
                 rest_requested: t.rest_requested.is_some(),
                 started_at: t.started_at,
+                for_another: t.for_another,
                 finished_at: match &t.state {
                     TurnState::Finished { at, .. } => Some(*at),
                     _ => None,

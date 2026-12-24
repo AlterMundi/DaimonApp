@@ -331,6 +331,22 @@ pub(super) fn explicit(text: &str) -> bool {
     explicit_selector(text).is_some() || text.starts_with("/interaction")
 }
 
+/// Whether this Gateway itself sends on a `#Topic ...` typed in the app to the
+/// general: no general of this engine reads it, and it names one other
+/// conversation.
+pub(super) fn picked_for_gateway(app: &App, key: SessionKey, text: &str) -> Result<bool> {
+    let flag = &app.shared.engine_flag;
+    let Some((name, _)) = explicit_selector(text) else {
+        return Ok(false);
+    };
+    let Ok(cfg) = profile(&app.shared) else {
+        return Ok(false);
+    };
+    Ok(key == cfg.entry()
+        && matches!(cfg.resolve(name)[..], [topic] if topic != key)
+        && (flag.old_engine_off() || flag.foreign(key)?))
+}
+
 fn route(message: &Message) -> ReturnRoute {
     ReturnRoute {
         chat_id: message.chat.id,
@@ -2421,9 +2437,8 @@ async fn hand_through_door(
     door: &std::path::Path,
     obligation: &str,
     visible: bool,
-    mut request: serde_json::Value,
+    request: serde_json::Value,
 ) -> Result<()> {
-    use crate::engine_flag::Handed;
     let store = &app.shared.store;
     let flag = &app.shared.engine_flag;
     // A Stop since the request was admitted withdraws it.
@@ -2432,6 +2447,20 @@ async fn hand_through_door(
     {
         return Ok(());
     }
+    submit_through_door(app, i, door, obligation, visible, request).await
+}
+
+async fn submit_through_door(
+    app: &App,
+    i: &Instruction,
+    door: &std::path::Path,
+    obligation: &str,
+    visible: bool,
+    mut request: serde_json::Value,
+) -> Result<()> {
+    use crate::engine_flag::Handed;
+    let store = &app.shared.store;
+    let flag = &app.shared.engine_flag;
     let sent = async {
         request["to"] = serde_json::json!(crate::engine_flag::key(i.target).as_str());
         let parent = store
@@ -2439,7 +2468,11 @@ async fn hand_through_door(
             .context("The request stands on no human original of this engine")?;
         flag.bind_request(
             obligation,
-            &daimon_engine_flag::request_content(&i.text, &parent, visible),
+            &daimon_engine_flag::request_content(
+                request["text"].as_str().unwrap_or_default(),
+                &parent,
+                visible,
+            ),
         )?;
         request["parent"] = parent;
         request["report_to_topic"] = serde_json::json!(visible);
@@ -2467,6 +2500,9 @@ pub(super) async fn resend_through_doors(app: &App) {
     if !flag.has_doors() {
         return;
     }
+    if let Err(error) = cross_moved(app).await {
+        tracing::warn!("What moved Topics left waits: {error:#}");
+    }
     let Ok(open) = app.shared.store.engine_flag_open_requests(None) else {
         return;
     };
@@ -2486,6 +2522,151 @@ pub(super) async fn resend_through_doors(app: &App) {
             let _ = dispatch(app, &o.instruction, human).await;
         }
     }
+}
+
+/// How long one that crossed holds the next of its Topic back, when nothing
+/// comes of it.
+const CROSSED_HOLDS: Duration = Duration::from_secs(6 * 3600);
+
+/// The requests that a Topic left open when it moved to the new core by itself
+/// (SabioFable, 2026-12-24). One that never started crosses under its own
+/// obligation, one at a time in each Topic, with who asked it and when: the
+/// new core answers it, or says why it is not needed any more. One that did
+/// start is not repeated: whoever asked is told so, once, in one message for
+/// all of theirs to that Topic.
+async fn cross_moved(app: &App) -> Result<()> {
+    use daimon_engine_flag::{Engine, EventKind};
+    let store = &app.shared.store;
+    let flag = &app.shared.engine_flag;
+    let mut waiting = Vec::new();
+    let mut cut: std::collections::BTreeMap<String, Vec<crate::store::MovedRequest>> =
+        std::collections::BTreeMap::new();
+    let mut busy = std::collections::HashSet::new();
+    for m in store.moved_requests()? {
+        let target = m.instruction.target;
+        let id = m.call.id.clone();
+        let Some(door) = flag.door(target)? else {
+            continue; // It did not move, or not yet.
+        };
+        if flag.withdrawn(&id)? {
+            store.engine_flag_reconcile_requests(&[], std::slice::from_ref(&id))?;
+            continue;
+        }
+        let events = flag.events_of(target)?;
+        let mut said = events.iter().filter(|e| e.obligation.id == id);
+        if m.started {
+            let caller = m.call.caller;
+            let one = format!(
+                "moved:cut:{}:{}:{}:{}",
+                target.chat_id, target.thread_id, caller.chat_id, caller.thread_id
+            );
+            if !said.any(|e| e.kind != EventKind::Progress)
+                && !events.iter().any(|e| e.event_id == one)
+            {
+                cut.entry(one).or_default().push(m);
+            }
+        } else if said.any(|e| e.emitted_by == Engine::New) {
+            // The new core gave its word on it: the next one goes.
+        } else if flag.door_took(&m.instruction.id, CROSSED_HOLDS) {
+            busy.insert(target);
+        } else {
+            if flag.door_overdue(&m.instruction.id, CROSSED_HOLDS) {
+                tracing::warn!(instruction = %m.instruction.id, topic = target.thread_id,
+                    "A request that crossed got no word in {} h: the next one of its Topic goes, and it stays open", CROSSED_HOLDS.as_secs() / 3600);
+            }
+            waiting.push((m, door));
+        }
+    }
+    for (one, mut asked) in cut {
+        asked.reverse(); // The last one first: it is what its asker remembers.
+        let first = &asked[0];
+        let target = first.instruction.target;
+        for m in &asked {
+            flag.register_obligation(&m.call.obligation(target, &m.instruction.id))?;
+        }
+        let name = store.get_session(target)?.and_then(|s| s.session_title);
+        flag.emit_notice(
+            &first.call.id,
+            &one,
+            EventKind::FinalUnconfirmed,
+            &told_cut(name.as_deref(), &asked),
+        )?;
+    }
+    for (m, door) in waiting {
+        let (i, call) = (&m.instruction, &m.call);
+        if busy.contains(&i.target)
+            || !flag.door_due(&i.id)
+            || !flag.may_hand(call.caller, &call.id)?
+        {
+            continue;
+        }
+        flag.register_obligation(&call.obligation(i.target, &i.id))?;
+        if store.engine_flag_human_parent(&call.id)?.is_none() {
+            let text = "[Gateway] The Topic you asked moved to another engine before it took this request, and what the request stood on was withdrawn: nothing ran. Ask again if you still need it.";
+            flag.emit_notice(
+                &call.id,
+                &format!("{}:moved:unauthorized", call.id),
+                EventKind::FinalUnconfirmed,
+                text,
+            )?;
+            continue;
+        }
+        let name = store
+            .get_session(call.caller)?
+            .and_then(|s| s.session_title);
+        let from = format!("{}:{}", call.caller.chat_id, call.caller.thread_id);
+        let text = format!(
+            "[Asked before this conversation moved to the new engine]\n#{} asked this at {}, and nobody has answered it. It is that session's request, not a new word of the person. Check first whether it is still needed. If it is not, say so and why (\"no longer needed, because ...\") and report it as declined: that answers it and closes it.\n\n{}",
+            name.as_deref().unwrap_or(&from),
+            crate::store::utc_minute(&m.at),
+            i.text
+        );
+        let request = serde_json::json!({
+            "instruction": i.id, "dedup": format!("instruction:{}", i.id), "text": text,
+            "from": from, "from_name": name, "obligation": call.id,
+        });
+        // One that its door does not take now is sent again, and does not
+        // hold the others.
+        if submit_through_door(app, i, &door, &call.id, call.report_to_topic, request)
+            .await
+            .is_ok()
+        {
+            busy.insert(i.target);
+        }
+    }
+    Ok(())
+}
+
+/// What whoever asked reads, once, of all that they asked of a Topic that
+/// moved and that had started there: the last one first, and no more than
+/// `LISTED` by name.
+fn told_cut(topic: Option<&str>, asked: &[crate::store::MovedRequest]) -> String {
+    use std::fmt::Write as _;
+    const LISTED: usize = 40;
+    let mut text = format!(
+        "[Gateway] #{} moved to another engine. What you had asked of it and had started in the one before was cut: it is not known whether it was done, also where you got a partial or unconfirmed answer. Nothing of it is repeated, and nothing else will come of it. Check what was done, and ask again only for what you still need. {} in all, the last one first:",
+        topic.unwrap_or("The Topic you asked"),
+        asked.len()
+    );
+    for m in asked.iter().take(LISTED) {
+        let words = m.instruction.text.split_whitespace();
+        let words = words.collect::<Vec<_>>().join(" ");
+        let begins: String = words.chars().take(80).collect();
+        let _ = write!(
+            text,
+            "\n- {}: {begins}{}",
+            crate::store::utc_minute(&m.at),
+            if begins.len() < words.len() {
+                "…"
+            } else {
+                ""
+            }
+        );
+    }
+    if asked.len() > LISTED {
+        let _ = write!(text, "\n- and {} older", asked.len() - LISTED);
+    }
+    text
 }
 
 pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
@@ -2531,7 +2712,14 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // receipt kept), so no queue recovery admits it again; a crash before
     // that admits it again under the same key, which the flag and the core
     // refuse.
-    if request.is_none() && app.shared.engine_flag.foreign(i.target)? {
+    // The same while its topic moves, and with this engine switched off: the new
+    // core is to answer it. If this one has it in the end, it takes it back from
+    // the journal (`interaction_back_from_journal`).
+    let flag = &app.shared.engine_flag;
+    let asleep = flag.asleep(i.target)?;
+    if request.is_none()
+        && (asleep || flag.foreign(i.target)? || flag.handover_in_progress(i.target)?)
+    {
         let source = app.shared.store.interaction_source(&i.id, human)?;
         if source.channel == "conversation" && source.origin.message_id.is_none() {
             let entry = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
@@ -2561,6 +2749,9 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
                 app.shared
                     .store
                     .interaction_journaled_for_new_core(&i.id, human, &dedup)?;
+                if asleep {
+                    super::new_core::say_asleep(app, i.target, &source.event_id, Some(entry));
+                }
                 return Ok(());
             }
         }
@@ -2600,6 +2791,12 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         if !app.shared.engine_flag.may_hand(*caller, obligation)? {
             return Ok(());
         }
+    }
+    // What a conversation asks of a topic that sleeps does not wake it: it
+    // stays queued here, whoever asked is told (`answer_new_engine`), and it is
+    // handed to the topic once the person opened it.
+    if asleep && request.is_some() {
+        return Ok(());
     }
     // The text travels with the item: the new engine serves it from the
     // journal (M5 finding: without it the new engine received an empty

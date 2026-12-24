@@ -2922,6 +2922,45 @@ impl Store {
         open_requests_on(&conn, caller)
     }
 
+    /// The open requests that a Topic left when it moved to the new core by
+    /// itself, oldest first: marked by the closing act, of the current
+    /// admission epoch (a Stop of the human since then withdrew the others).
+    pub(crate) fn moved_requests(&self) -> Result<Vec<MovedRequest>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut q = conn.prepare(
+            "SELECT c.doc, i.doc, s.created_at, json_extract(i.doc,'$.moved.as')
+             FROM interaction_session_requests c
+             JOIN interaction_instructions i ON i.id=c.target_instruction
+             JOIN interaction_sources s ON s.id=i.input_id
+             WHERE c.phase='requested' AND json_extract(i.doc,'$.moved.as') IS NOT NULL
+             ORDER BY s.created_at, i.id",
+        )?;
+        let rows = q
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (call, instruction, at, fate) in rows {
+            let call: SessionRequest = serde_json::from_str(&call)?;
+            if current_epoch(&conn, call.human)? != call.epoch {
+                continue;
+            }
+            out.push(MovedRequest {
+                call,
+                instruction: serde_json::from_str(&instruction)?,
+                at,
+                started: fate != "asked",
+            });
+        }
+        Ok(out)
+    }
+
     /// Core M4 (review r11): whether a session request may still be sent
     /// (still `requested` here, or not this store's).
     pub(crate) fn engine_flag_request_open(&self, id: &str) -> Result<bool> {
@@ -3300,6 +3339,10 @@ impl Store {
             // refusal decides it (above).
             match target.phase {
                 Phase::Queued => S::Queued,
+                // Its Topic moved: it waits for its turn to be handed over.
+                Phase::Cancelled if target.moved.as_ref().is_some_and(|m| m["as"] == "asked") => {
+                    S::Queued
+                }
                 Phase::Submitting | Phase::Steering | Phase::Accepted if running => S::Working,
                 Phase::RetainedUnsent
                     if super::portable_rollout::deferred_on(&conn, &target.id)? =>
@@ -3340,6 +3383,16 @@ impl Store {
             state,
         }))
     }
+}
+
+/// A request whose Topic moved before it was answered.
+pub(crate) struct MovedRequest {
+    pub(crate) call: SessionRequest,
+    pub(crate) instruction: Instruction,
+    /// When it was asked.
+    pub(crate) at: String,
+    /// The old engine took it, and how that ended is not known.
+    pub(crate) started: bool,
 }
 
 /// What [`Store::new_engine_standing`] reads.

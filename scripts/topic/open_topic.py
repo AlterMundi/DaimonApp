@@ -5,6 +5,7 @@
   open_topic.py status      the Topics it opened, and what waits for one with no entry. Counts and moments only
   open_topic.py retry N     try again one that did not open twice (N is `t` and its thread, as status names it)
   open_topic.py check       before it is switched on: what the gate says of a common Topic with the model's settings. It opens nothing
+  open_topic.py moves       with `moves` set, the Topics of the old engine: which move at their next message, which do not, and why
   open_topic.py close N     stop one by hand, if it is idle. Its state stays, and the next message opens it again
 
 The queue is state that exists already: `daimon-engine-flag STORE waiting` (the conversations of the new core with something in the journal), the
@@ -32,7 +33,8 @@ OFF unless its configuration exists (default ~/.config/daimon-core/open-topic.js
   disk_gb      free disk (55)
   idle_days    days without use after which one it opened is stopped (14)
   ports        the first and the last port for the relays and the entries ([18840, 18999])
-  acceptance   the command of the acceptance report (scripts/topic_acceptance.py of the release)
+
+  moves        the Topics of the old engine move by themselves, at their next message: what it takes is in move_topic.py. Without it, none does
 
   alerts       the alerts of an entry, for when the model's cannot be read; of any entry of this host by default
 
@@ -44,7 +46,8 @@ take it (`daimon-entry rollback-check`); otherwise on the one it ran.
 
 Before one starts, it passes the gate of a birth: the acceptance report of this release for this Topic, which stays in its directory
 (acceptance.json) with its verdict. A row of the catalog not shown yet is open at its birth and does not hold it; the Topic is told what it lacks by
-its entry, from the catalog of the release it runs. One that moved, or that the old engine served, is no birth and does not open here. deploy-topic.sh arms, starts and checks it, as it does with every other.
+its entry, from the catalog of the release it runs. One that moved, or that the old engine served, is no birth and does not open here, except one that moved by
+itself (move_topic.py), which passed the gate of a move. deploy-topic.sh arms, starts and checks it, as it does with every other.
 
 Nothing waits in silence. When a bound does not let it open, it does not open twice, or it opens and does not answer, the person reads one plain
 sentence in the Topic, and there is one alert, which says how it is now and closes when what came was taken. One that a bound holds is tried again
@@ -69,6 +72,7 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import move_topic  # noqa: E402
 from owed import owed  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -123,6 +127,27 @@ def private(path, text):
     os.replace(new, path)
 
 
+@contextlib.contextmanager
+def locked(at):
+    """The lock of a Topic: its number, or None while another act on it goes on."""
+    with open(at / 'switch.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+        else:
+            yield lock.fileno()
+
+
+class Model:
+    """The Topic whose settings another one gets."""
+
+    def __init__(self, name):
+        self.name, self.at = name, STATE / f'daimon-{name}'
+        self.entry = json.loads((self.at / 'entry.json').read_text())
+        self.relay = (UNITS / f'daimon-{name}-relay.service').read_text()
+
+
 class Host:
     def __init__(self, conf):
         self.conf = {**DEFAULTS, **conf}
@@ -144,30 +169,38 @@ class Host:
     def flagged(self, *args):
         done = run(*self.flag, *args)
         if done.returncode:
-            raise Broken(f'the flag store does not take {args[0]}: {done.stderr.strip()[-300:]}')
+            raise Broken(f'the flag store does not take {args[0]}: {(done.stderr + done.stdout).strip()[-300:]}')
         return json.loads(done.stdout)
 
     def waiting(self):
         out = self.flagged('waiting')
         born = dict(self.read(self.flag[1], "SELECT c.id, c.name FROM conversations c JOIN owners o ON o.conversation = c.id"
                                             " WHERE o.engine = 'new' AND o.revision = 0"))
+        born.update(self.moved())
         # A request enters by the Topic's door, not by the journal. One of the new core stays in the ledger, one of the old engine with the
         # Gateway, which sends it again. One that the Topic has taken stays open until its answer, and is not waited for.
         kept = self.read(self.flag[1], "SELECT executor, instruction FROM obligations WHERE state = 'open' AND withdrawn_at IS NULL"
                                        " AND json_extract(author, '$.direct')")
         try:
             kept += self.read(self.conf['old_store'], "SELECT DISTINCT json_extract(i.doc, '$.target.chat_id') || ':' || json_extract(i.doc, '$.target.thread_id'), i.id"
-                              " FROM interaction_session_requests c JOIN interaction_instructions i ON i.id = c.target_instruction WHERE c.phase = 'requested'")
+                              " FROM interaction_session_requests c JOIN interaction_instructions i ON i.id = c.target_instruction WHERE c.phase = 'requested'"
+                              # What it had taken before the Topic moved does not come.
+                              " AND (i.phase = 'queued' OR json_extract(i.doc, '$.moved.as') = 'asked')")
         except sqlite3.Error as e:
             self.troubles.append(f'the requests that the old engine keeps cannot be read: {e}')
         for key, instruction in kept:
             if key in born and key not in {w['conversation'] for w in out}:
                 try:
-                    if not self.took(key, instruction):
+                    if not self.took(key, instruction) and not self.read(self.flag[1], "SELECT 1 FROM obligations o JOIN obligation_events e ON e.obligation = o.id"
+                                                                         " WHERE o.instruction = ? AND e.kind <> 'progress'", instruction):
                         out.append({'conversation': key, 'born_here': True, 'items': 0, 'name': born[key]})
                 except sqlite3.Error as e:
                     self.troubles.append(f'what {key.split(":")[1]} took cannot be read: {e}')
         return out
+
+    def moved(self):
+        """{conversation: name} of the ones that moved by themselves: opened here, as if they were born here."""
+        return {r['conversation']: r['name'] for _, _, r in self.mine() if r.get('moved')}
 
     @staticmethod
     def read(path, sql, *args):
@@ -250,7 +283,7 @@ class Host:
         """The app shows a Topic by the session that the Gateway gives it, some moments after its birth: until then an attempt would fail for that.
         False when it is there; else why it waits, or an empty why in its first minute."""
         chat, thread = record['conversation'].split(':')
-        if record['opened'] or 'app_stream' not in self.entry or 'app_stream' in self.conf['drop'] or self.read(
+        if record['opened'] or record.get('moved') or 'app_stream' not in self.entry or 'app_stream' in self.conf['drop'] or self.read(
                 self.conf['old_store'], 'SELECT 1 FROM sessions WHERE chat_id = ? AND thread_id = ?', chat, thread):
             return False
         if not record['since']:
@@ -276,27 +309,32 @@ class Host:
                 return str(port), str(port + 1)
         raise Refused('no free ports')
 
-    def stage(self, name, at, record, release):
-        """Its configuration, its list of servers and its units, beside the live ones: what deploy-topic.sh --open installs."""
-        key, title, model = record['conversation'], record['name'] or name, self.conf['model']
+    def stage(self, name, at, record, release, like=None, handover=None):
+        """Its configuration, its list of servers and its units, beside the live ones: what deploy-topic.sh --open installs.
+        One that moves is `like` another model, and starts held under its `handover`."""
+        like = like or Model(self.conf['model'])
+        key, title, model = record['conversation'], record['name'] or name, like.name
         files = ['entry.json', 'mcp-servers.json', f'daimon-{name}-relay.service', f'daimon-{name}.service']
-        if record['opened'] and (at / 'entry.json').exists():
+        if (record['opened'] or record.get('moved')) and (at / 'entry.json').exists():
             # It ran before: its own files, on this release. One that never did is made from the model again on each attempt.
             text = {f: (self.unit(at, f) if f.endswith('.service') else at / f).read_text() for f in files}
             text = {f: re.sub(re.escape(str(RELEASES)) + r'/[^/ "]+/', f'{RELEASES}/{release}/', t) for f, t in text.items()}
         else:
             thread, (relay, status) = key.split(':')[1], self.ports(at)
-            theirs = [self.entry['conversation']['id'].split(':')[1], *(self.entry[k].split(':')[-1].split('/')[0] for k in ('telegram', 'status'))]
+            theirs = [like.entry['conversation']['id'].split(':')[1], *(like.entry[k].split(':')[-1].split('/')[0] for k in ('telegram', 'status'))]
             mine = [thread, relay, status]
-            entry = {k: v for k, v in self.entry.items() if k not in ('handover', *self.conf['drop'])}
-            entry['opened_by_itself'] = True  # it is told what this release does not show yet
-            servers = self.entry['adapter'].get('mcp_servers')
+            entry = {k: v for k, v in like.entry.items() if k not in ('handover', *self.conf['drop'])}
+            if handover:
+                entry['handover'] = handover
+            else:
+                entry['opened_by_itself'] = True  # it is told what this release does not show yet
+            servers = like.entry['adapter'].get('mcp_servers')
             if servers:
-                entry['adapter'] = {**entry['adapter'], 'mcp_servers': str(self.model / 'mcp-servers.json')}  # whatever its name was
-            entry['conversation'] = {'id': key, 'name': title, 'harness': self.entry['conversation']['harness']}
+                entry['adapter'] = {**entry['adapter'], 'mcp_servers': str(like.at / 'mcp-servers.json')}  # whatever its name was
+            entry['conversation'] = {'id': key, 'name': title, 'harness': like.entry['conversation']['harness']}
             source = {'entry.json': json.dumps(entry, indent=2, ensure_ascii=False) + '\n',
                       'mcp-servers.json': pathlib.Path(servers).read_text() if servers else '{"mcpServers": {}}\n',
-                      files[2]: self.relay, files[3]: (UNITS / f'daimon-{model}.service').read_text()}
+                      files[2]: like.relay, files[3]: (UNITS / f'daimon-{model}.service').read_text()}
             text = {}
             for f, t in source.items():
                 t = re.sub(rf'\bdaimon-{re.escape(model)}(?![A-Za-z0-9_])', f'daimon-{name}', t)
@@ -346,8 +384,8 @@ class Host:
                                                    'said': (done.stdout + done.stderr).strip()[-40000:]}, indent=1) + '\n')
 
     def report(self, key, entry, out, release, given_to, *more):
-        command = self.conf.get('acceptance') or [sys.executable, '-B', RELEASES / release / 'scripts/topic_acceptance.py']
-        return run(*command, key, '--for', given_to, '--entry', entry, '--flag', RELEASES / release / 'bin/daimon-engine-flag', '--store', self.conf['old_store'],
+        # The release's own, never another: a class is only as good as the report that measures it.
+        return run(sys.executable, '-B', RELEASES / release / 'scripts/topic_acceptance.py', key, *(['--for', given_to] if given_to else []), '--entry', entry, '--flag', RELEASES / release / 'bin/daimon-engine-flag', '--store', self.conf['old_store'],
                    '--gateway', self.conf['gateway'], '--out', out, *more, timeout=300)
 
     def accept(self, at, key, release):
@@ -382,7 +420,22 @@ class Host:
             record['alert'] = raised(self.entry.get('alerts'), record['alert'], f'topic-not-open-{at.name.removeprefix("daimon-t")}', code,
                                      f'The new Topic {at.name.removeprefix("daimon-")} {how.format(**(why or {}))}. What came to it is kept, and {told}.',
                                      action, 'topic_opening')
+            # A Topic that moved has no way back: whoever repairs is woken, a list is not enough.
+            woke = f'{at.name}:{record["since"]}:{cause}'
+            if record.get('moved') and cause != 'full' and record.get('woke') != woke:
+                moves = move_topic.Moves(self, sys.modules[__name__])
+                if moves.conf and self.wake(woke, moves.wakes(moves.last(record['conversation']), f'It {how}: {record["why"]}. The person was told that the message is kept.')):
+                    record['woke'] = woke
         self.sends(at, record)
+
+    def wake(self, dedup, text, to=None):
+        """A turn of whoever repairs (moves.repairs), once for each `dedup`. Whether it was given: it is tried again on the next tick."""
+        try:
+            self.flagged('alert', to or self.conf['moves']['repairs'], f'alert:topic_opening:{dedup}', text)
+            return True
+        except (Broken, KeyError, TypeError) as e:
+            self.troubles.append(f'who repairs could not be woken: {e}'[:300])
+            return False
 
     def sends(self, at, record):
         """Keeps the record, then gives its alert: one whose answer was lost is given again as it was."""
@@ -506,7 +559,8 @@ class Host:
             for release in dict.fromkeys((self.release, was(at) or self.release)):
                 if not runs:
                     self.stage(name, at, record, release)
-                    self.accept(at, record['conversation'], release)
+                    if not record.get('moved'):  # it passed the gate of a move
+                        self.accept(at, record['conversation'], release)
                     record['release'] = release
                 done = self.deploy(release, '--open', name, lock=lock)
                 if done.returncode != BLOCKED:
@@ -646,8 +700,16 @@ def broken(conf, troubles):
 
 def tick(host):
     host.flagged('opener-worked')  # the Gateway and the entries leave a new Topic to it only while it works
+    # First: a person waits for its answer, in a Topic that the old engine served until now.
+    try:
+        if move_topic.Moves(host, sys.modules[__name__]).tick():
+            return
+    except Exception as e:  # noqa: BLE001 - what is wrong with the moves never holds a new Topic
+        traceback.print_exc()
+        host.troubles.append(f'the moves: {type(e).__name__}: {e}'[:300])
+    moved = host.moved()
     waiting = {f't{w["conversation"].split(":")[1]}': w for w in host.waiting()
-               if w['born_here'] and w['conversation'].split(':')[0] == host.chat and re.fullmatch(r'-?\d+:[1-9]\d*', w['conversation'])}
+               if (w['born_here'] or w['conversation'] in moved) and w['conversation'].split(':')[0] == host.chat and re.fullmatch(r'-?\d+:[1-9]\d*', w['conversation'])}
     ours = {at.name.removeprefix('daimon-'): key for key, at in host.entries().items()}
     units = host.units()
 
@@ -696,7 +758,7 @@ def ticks(conf):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--config', type=pathlib.Path, default=HOME / '.config/daimon-core/open-topic.json')
-    p.add_argument('action', choices=('tick', 'status', 'check', 'retry', 'close'))
+    p.add_argument('action', choices=('tick', 'status', 'check', 'moves', 'retry', 'close'))
     p.add_argument('name', nargs='?', help='t and the thread of the Topic')
     a = p.parse_args()
     if (a.action in ('retry', 'close')) != bool(a.name) or a.name and not re.fullmatch(r't[1-9]\d*', a.name):
@@ -713,6 +775,13 @@ def main():
                               **{k: r[k] for k in ('state', 'release', 'tries', 'why')}}))
         waiting = [w for w in host.waiting() if not host.up(f't{w["conversation"].split(":")[1]}')]
         print(json.dumps({'running': len(host.running()), 'waiting': waiting, 'troubles': host.troubles}))
+        return 0
+    if a.action == 'moves':
+        moves = move_topic.Moves(Host(json.loads(a.config.read_text())), sys.modules[__name__])
+        if moves.conf is None:
+            print('off: no moves in its configuration')
+        else:
+            moves.list()
         return 0
     work.mkdir(mode=0o700, exist_ok=True)
     with open(work / 'lock', 'w') as held:

@@ -588,6 +588,14 @@ pub(super) async fn handle_socket(app: &App, request: &Value) -> Result<Value> {
             .context("Tribu source no longer actionable")?;
         return super::new_core::journal_tribe(app, p.key(), source_id, &record);
     }
+    // Switched off, only a Claude-served general keeps it for later (its
+    // delivery journal); anywhere else it stays with its producer.
+    if app.shared.engine_flag.old_engine_off()
+        && (p.mode != TribuMode::Interaction
+            || super::general::claude(&app.shared, p.key()).is_none())
+    {
+        bail!("The old engine is switched off: the source was not taken");
+    }
     if p.mode == TribuMode::Interaction {
         if retry {
             bail!("Integrated ingress observes exact originals; it never retries uncertain work");

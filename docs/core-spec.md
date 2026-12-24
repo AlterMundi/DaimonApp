@@ -250,7 +250,7 @@ supersede the first reading below. In summary:
 | G16 Quota refusal and provider exhaustion | **rebuild** as Result `refused_before_work` and a `probe` field |
 | G17 Harness admission and routing (today: Codex-versus-portable paths and per-harness × surface admission) | **rebuild** as one admission and one adapter contract routed by declared capabilities; the duplicate paths are dropped |
 | G18 Steer of a running turn | **rebuild** as one queue rule with attempt ids; the per-kind, per-harness and per-mode rules are dropped |
-| G19 Per-turn Matrix body-status check | **rebuild**: last verified binding, asynchronous recheck, fail closed with none |
+| G19 Per-turn Matrix body-status check | **rebuild**: last verified binding, asynchronous recheck; with none nothing is signed as that body and the conversation goes on (ruling of 2026-12-24) |
 | G20 Session requests, consultations, handoffs and arbiter | **rebuild** as A.3 Consultation |
 | G21 Workflows (fan-out from the general to topics) | **drop** as a separate mechanism for new work; its function is a set of Consultations. Before a conversation with an "active" workflow moves, its pending obligation, return recipient and what was already delivered are carried, or its closure is shown; a late return satisfies the original obligation once |
 | G22 Conversation creation, enrollment and fork | **keep** as core "create conversation" (with optional seed for a fork); tables rebuilt |
@@ -749,8 +749,8 @@ stored before the class existed) or `routine` (a heartbeat, a report digest,
 a journaled alert or mailbox return). A routine original runs as its own
 outside-asked turn, while the goal is braked too, and never resets the count,
 lifts the pause or ends a goal's wait: the history that decides a goal's
-resume looks through a turn that carried only routine originals, so an
-uncertain step, a quota after work, a provider's reset or the core's backoff
+resume looks through a turn that carried only routine originals, so a
+quota after work, a provider's reset or the core's backoff
 before it still holds after it, a restart, a renewal or a handover. A stop
 hook is refused `waiting` (as for a goal's own wait, ADR 0010) while a human or reconciliation wait or an explicit future reset
 holds; the core's own backoff after a refusal without a reset is not the
@@ -846,7 +846,10 @@ up to a depth. An entry may let a human settle it or send it again
 `reconciliation` or `unanswered`, nor for an uncertain delivery. An original
 that no human wrote (a request, a question, a module's) is told at the
 conversation's home, or at the first human message where there was none; a goal
-continuation left `uncertain` is told at the home.
+continuation left `uncertain` is told at the home. Whichever it was, an active
+goal then goes on once in a new turn of the core's that says so, and two in a
+row with no finished step stop it (`core-rewrite-entry.md`, "A goal that
+outlives a restart").
 A session that does not open (`open_failed`, a worker that ends before it opens,
 an adapter that does not start) is tried again with a new worker after
 `retry_backoff_ms`, doubled each time up to `retry_backoff_max_ms`, and at once
@@ -957,7 +960,13 @@ prompt (1.17); the core does not count one as told to an adapter of an older
 contract, and says it in the next turn it prepares. The `topic_goal(to,
 change)` controller call (1.21) changes another conversation's goal, on the
 person's word or by their standing grant, never for somebody else: a consultation the other
-core applies and answers with no turn. A goal a person paused stays. The `held_consult(to,
+core applies and answers with no turn. A goal a person paused stays, except
+that the daimon's general conversation resumes it in the turn of a message in
+which the person asks for it, with nothing else in that turn; one
+that shared its turn is given again, once and alone, for that. From 1.26
+the change may be `show`, which changes nothing and answers how the goal
+stands with its revision, or `if_revision(revision, then)`, applied only while
+the goal is at that revision; an earlier core is asked either in words. The `held_consult(to,
 question, when[], until_ms)` controller call (1.22) is a consultation the core
 sends once every condition holds, with no model turn, or never: it expires,
 and whoever asked is told once. A
@@ -971,7 +980,8 @@ provider.
 1.17 `for_person` and a continuation's `note`; 1.21 `topic_goal`; 1.22
 `held_consult`; 1.23 an input's `client`; 1.24 the `compaction` capability,
 `restore_request`, `restore`, `restored` and `not_restored`; 1.25 an input's
-`quoted`. 1.18 to 1.20 are of no release.
+`quoted`; 1.26 a `topic_goal` change that shows or names a revision,
+and `hand_over` with its answer `which_message`. 1.18 to 1.20 are of no release.
 
 ### Long requests of other conversations by reference (#1802)
 

@@ -87,7 +87,7 @@ mod matrix;
 mod merging;
 mod new_core;
 pub(crate) use matrix::foreground::{
-    ClaudeContinuation, WeOriginal, WePhase, WeSelection, valid_claude_scope,
+    ClaudeContinuation, WeCommission, WeOriginal, WePhase, WeSelection, valid_claude_scope,
 };
 pub(crate) use matrix::inbox::{
     Page as MatrixInboxPage, ReadFailure as MatrixInboxReadFailure,
@@ -116,9 +116,9 @@ mod session_requests;
 mod team_board;
 pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
 pub(crate) use session_requests::{
-    CrossReturn, MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, NewEngineStanding,
-    NewEngineState, SessionDependencyLimit, SessionRequest, cross_instruction_on, cross_return_on,
-    open_requests_on, reconcile_requests_on,
+    CrossReturn, MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, MovedRequest,
+    NewEngineStanding, NewEngineState, SessionDependencyLimit, SessionRequest,
+    cross_instruction_on, cross_return_on, open_requests_on, reconcile_requests_on,
 };
 mod workflows;
 pub(crate) use workflows::{
@@ -285,6 +285,7 @@ mod voice;
 pub use conversation_inputs::{
     ConversationInput, ConversationInputEvent, ConversationPlayback, ConversationVoice,
 };
+pub(crate) use stopping::stop_fences;
 pub use stopping::{StopOperation, StopTarget};
 mod continuity_seed;
 mod general_quota;
@@ -320,6 +321,7 @@ pub(crate) mod topic_publications;
 mod topics;
 mod tribu;
 mod turn_failure_guard;
+mod unopened;
 pub(crate) use identity_alerts::IdentityAlert;
 pub use interactions::{HumanInteraction, TaskWithdrawal};
 pub(crate) use new_topic_harness::NewTopicPolicy;
@@ -668,6 +670,7 @@ impl Store {
         store.init_turn_failure_guard()?;
         store.init_topic_failure_alerts()?;
         store.init_identity_alerts()?;
+        store.init_unopened()?;
         store.init_session_archive()?;
         store.init_repetition_guard()?;
         store.init_silence_supervision()?;

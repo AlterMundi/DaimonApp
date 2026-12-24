@@ -38,6 +38,7 @@ V. voice: a DaimonApp voice capture, transcribed by the Gateway, is journaled
 
 usage: j_integradora_bridge.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and telecodex are taken from beside them)
+With CORE_OLD_ENGINE_OFF=1 the Gateway runs with the old engine switched off.
 """
 import datetime
 import copy
@@ -93,6 +94,8 @@ def report(name, counts):
 
 
 class Rig:
+    own = {}  # settings of the entry, for a journey that adds some
+
     def __init__(self):
         from session_requests_io import Sessions
         self.tmp = tempfile.TemporaryDirectory(prefix='core-integradora-bridge-')
@@ -118,6 +121,10 @@ class Rig:
         j.stop()
         self.tribu_setup()
         self.voice_setup()
+        # The same journey with the old engine switched off (j_shutdown.py).
+        if os.environ.get('CORE_OLD_ENGINE_OFF') == '1':
+            text = j.config.read_text()
+            j.config.write_text(text.replace('[engine_flag]\n', '[engine_flag]\nold_engine_off = true\n'))
         j.start()
         j.wait_control_socket(j.socket)
         j.wait_control_socket(self.tribu_socket)
@@ -141,6 +148,7 @@ class Rig:
             'ready_file': str(self.root / 'ready.json'),
             'human': '100', 'being': 'test-being', 'embodiment': 'test-body',
             'core': {'turn_deadline_ms': 20000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
+            **self.own,
         }
         (self.root / 'entry.json').write_text(json.dumps(self.config))
         self.log = open(self.root / 'entry.log', 'ab')

@@ -181,6 +181,7 @@ fn socket(dir: &Path) -> Socket {
         config: Arc::new(config),
         flag: Arc::new(crate::Flag(Mutex::new(store))),
         gate,
+        unverified: Box::new(|| None),
         publisher: Arc::new(publisher(dir)),
     }
 }

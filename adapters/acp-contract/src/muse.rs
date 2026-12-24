@@ -240,7 +240,7 @@ impl Muse {
         }
         self.shutdown(kit);
         let conversation = ConversationId::new(&self.conversation);
-        let mut offer = kit.mcp_servers("muse", &self.mcp, &conversation);
+        let mut offer = kit.mcp_servers(&self.mcp, &conversation);
         let args = self.serve_args(kit, &mut offer)?;
         let mut p = kit.spawn_tree(&args, cwd)?;
         let hello = kit

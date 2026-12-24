@@ -55,7 +55,8 @@ pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use intent::WithdrawalIntent;
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
 pub use obligation::{
-    EffectAdmission, Obligation, ObligationEvent, Request, TakenConsultation, request_content,
+    EffectAdmission, OVER_MATRIX, Obligation, ObligationEvent, Request, TakenConsultation,
+    request_content,
 };
 // The shared contract: `EventKind` is its `Disposition`, `declaration` its
 // reader, `disposition` its rule (the old engine computes the rule's four
@@ -65,7 +66,7 @@ pub use result::{
     Declaration, Disposition as EventKind, disposition as declared_disposition,
     rule as disposition, split as declaration,
 };
-pub use store::{FlagStore, canonical_key, explicit_key};
+pub use store::{FlagStore, Held, canonical_key, explicit_key};
 
 /// An engine that can own a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

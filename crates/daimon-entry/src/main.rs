@@ -44,6 +44,7 @@
 
 mod alert_store;
 mod alerts;
+mod binding;
 mod body;
 mod commands;
 mod deliveries;
@@ -57,6 +58,7 @@ mod ingress;
 mod labels;
 mod ledger;
 mod leftover;
+mod maintenance;
 mod media;
 mod operator;
 mod pending;
@@ -80,7 +82,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
 use daimon_core::contract::AdapterConfig;
-use daimon_core::engine::NewConversation;
+use daimon_core::engine::{ArbiterQuota, NewConversation};
 use daimon_core::host::{Host, HostHandle, Launcher};
 use daimon_core::ids::{ConversationId, HarnessName, HumanId, SessionId, SystemClock, Timestamp};
 use daimon_core::model::{Author, Embodiment, Surface};
@@ -227,6 +229,11 @@ pub(crate) struct Config {
     /// from this one: only the person's decision.
     #[serde(default)]
     pub coordinates: Option<bool>,
+    /// This conversation is an arbiter: it answers each request once, asks
+    /// nobody and has no goal. What each conversation may ask it can be
+    /// bounded; its `/status` tells what each one used. None: it is not one.
+    #[serde(default)]
+    pub arbiter: Option<Arbiter>,
     /// The file with the secret of the operator's controls on the status
     /// port (only the entry's user can read it). None: no control is served.
     #[serde(default)]
@@ -354,6 +361,17 @@ impl AdapterFile {
     }
 }
 
+/// An arbiter's quota (docs/arbiter-topics.md): requests of each conversation
+/// per UTC day and per week from Monday. Absent: no bound.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Arbiter {
+    #[serde(default)]
+    daily_requests_per_caller: Option<u32>,
+    #[serde(default)]
+    weekly_requests_per_caller: Option<u32>,
+}
+
 /// The conversation this entry serves.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -403,6 +421,9 @@ pub(crate) struct Tunables {
     /// turns tries one thing that waits; the last one is repeated.
     failure_trials_ms: Option<Vec<u64>>,
     human_goal_limit: Option<u32>,
+    /// Requests this conversation has open at once with others; the next ones
+    /// wait their turn.
+    open_requests_limit: Option<usize>,
 }
 
 type Running = Arc<Mutex<Option<(String, SystemTime)>>>;
@@ -658,6 +679,15 @@ impl Reports {
         Self::read(&adapter.state.join(file), &harness, since)
     }
 
+    /// Whether the adapter started last, or any before one is, has the
+    /// owner's list of servers: it reports what it gave of it.
+    pub fn lists_servers(&self) -> bool {
+        match self.running() {
+            Some((.., a)) => a.servers,
+            None => self.adapters.values().any(|a| a.servers),
+        }
+    }
+
     /// Adds to the health what the adapter started last reported.
     fn add(&self, health: &mut serde_json::Value) {
         let running = self.running();
@@ -821,6 +851,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("switch-harness") {
         std::process::exit(switch::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("goal-pause") {
+        std::process::exit(maintenance::cli(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("app-stream") {
         std::process::exit(stream_point::cli(&args[1..]));
     }
@@ -833,12 +866,15 @@ fn main() {
     if args.first().map(String::as_str) == Some("rollback-check") {
         std::process::exit(rollback::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("movable") {
+        std::process::exit(handover::movable(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("publication-hold") {
         std::process::exit(publication::hold_cli(&args[1..]));
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | movable <bundle.json.gz> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
@@ -879,6 +915,15 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             .unwrap_or(d.consultation_deadline_ms),
         outside_consult: config.ask_outside,
         coordinates: config.coordinates.unwrap_or(d.coordinates),
+        general: matches!(&config.role, Some(r) if r.name == role::Name::General),
+        open_requests_limit: t
+            .open_requests_limit
+            .unwrap_or(d.open_requests_limit)
+            .max(1),
+        arbiter_quota: (config.arbiter.as_ref()).map_or(d.arbiter_quota, |a| ArbiterQuota {
+            daily: a.daily_requests_per_caller,
+            weekly: a.weekly_requests_per_caller,
+        }),
         direction: config
             .direction
             .clone()
@@ -945,6 +990,7 @@ fn bind_home(
     // It lives on Telegram: what it makes on its own (a topic) is made
     // there even before any human has written.
     core.set_home_surface(now, &home, Surface::Telegram)?;
+    core.set_arbiter(now, &home, config.arbiter.is_some())?;
     // It asks no other conversation until #1728 gives a route: an earlier
     // entry may have saved some it could, and nobody would take the question.
     core.set_reachable(now, &home, Vec::new())?;
@@ -1185,6 +1231,14 @@ fn run(mut config: Config) -> Result<(), String> {
         let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || identity.watch(&handle, &config));
     }
+    {
+        let (handle, config, reports) = (handle.clone(), config.clone(), reports.clone());
+        std::thread::spawn(move || binding::watch(&handle, &config, &reports));
+    }
+    {
+        let (handle, config) = (handle.clone(), config.clone());
+        std::thread::spawn(move || maintenance::watch(&handle, &config));
+    }
     if let Some((cfg, path)) = publication::configured(
         config.matrix_publication.as_ref(),
         config.publication_socket.as_ref(),
@@ -1201,6 +1255,10 @@ fn run(mut config: Config) -> Result<(), String> {
             config: config.clone(),
             flag: flag.clone(),
             gate: gate.clone(),
+            unverified: {
+                let reports = reports.clone();
+                Box::new(move || binding::read(&reports)?.unverified)
+            },
             publisher,
         });
         std::thread::spawn(move || publication::serve(&listener, &socket));
@@ -1223,6 +1281,7 @@ fn run(mut config: Config) -> Result<(), String> {
             http::serve(&listener, move |req| {
                 operator::serve(&handle, &home, control.as_deref(), req)
                     .or_else(|| sessions::serve(&handle, &home, control.as_deref(), req))
+                    .or_else(|| maintenance::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| deliveries::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| {
                         let told = || app_writer(&config)?.told();

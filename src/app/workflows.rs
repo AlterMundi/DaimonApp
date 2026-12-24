@@ -580,6 +580,19 @@ pub(super) async fn deliver_fenced(
         )?
     };
     if route == crate::engine_flag::Route::Journaled {
+        // The context of a voice dialogue is whole in the item, and its
+        // incorporation says it was taken in (`new_core_controller`): nothing
+        // of it is left to send from here.
+        if selected.name == "foreground_context"
+            && super::new_core::owned_by_new(app, selected.entry)
+        {
+            return app.shared.store.workflow_native_outcome_attempt(
+                &selected.id,
+                selected.attempts,
+                "accepted",
+                Some("flag-journal"),
+            );
+        }
         anyhow::bail!("Return journaled for the conversation's owning engine");
     }
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);
