@@ -24,9 +24,11 @@ use daimon_engine_flag::{
 };
 use serde_json::Value;
 
+use crate::commands::{self, Choose};
 use crate::door::SessionRequest;
 use crate::media::{self, Brought, Media};
-use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, status};
+use crate::settings::Settings;
+use crate::{Config, Flag, Reports, StartGate, call, human, ledger, now, pending, status};
 
 /// What one journal item asks of the core.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,9 +64,32 @@ pub(crate) enum Item {
         op: HumanGoal,
         reply: ReturnAddress,
     },
+    /// The paired human's `/new [NAME]` (also `/clear`): the renewal of `/renew`, and the
+    /// topic's new name once it is renewed (the author verified at ingress).
+    New {
+        author: Author,
+        name: String,
+        reply: ReturnAddress,
+    },
+    /// The paired human's `/model` or `/effort`, or anyone's question of what
+    /// it is now (commands.rs), answered once at `reply`.
+    Choose {
+        what: Choose,
+        args: String,
+        reply: ReturnAddress,
+    },
+    /// The paired human's `/rename NAME`, answered at `reply` by the
+    /// Telegram writer, which makes it.
+    Rename { name: String, reply: ReturnAddress },
     /// `/status`: the conversation's state, answered once at `reply`, where it
     /// was asked. It changes nothing, so it needs no sender.
     Status { reply: ReturnAddress },
+    /// The paired human's `/pending`: what waits for them here (pending.rs),
+    /// answered once at `reply`. It changes nothing.
+    Pending { reply: ReturnAddress },
+    /// The paired human's `/pending done N`: that one is taken off their list,
+    /// with no turn of the model, and the answer goes to `reply`.
+    PendingDone { item: String, reply: ReturnAddress },
     /// A notice to this address, once; nothing else changes.
     Tell(ReturnAddress, String),
     /// The person's interruption of the turn that ran when they asked (at
@@ -76,6 +101,14 @@ pub(crate) enum Item {
     Unavailable(String),
     /// Nothing to do (logged with its reason).
     Refused(String),
+}
+
+/// What the entry knows beside the core, for its commands.
+pub(crate) struct Known {
+    /// What the adapters reported of what runs.
+    pub reports: Arc<Reports>,
+    /// What the person chose.
+    pub settings: Arc<Settings>,
 }
 
 /// The answer to a command this entry does not offer.
@@ -103,9 +136,10 @@ pub(crate) fn run(
     config: &Config,
     flag: &Arc<Flag>,
     gate: &StartGate,
-    reports: &Arc<Reports>,
+    known: &Arc<Known>,
 ) {
     let mut media = Media::new(handle, config);
+    let mut checks = commands::Checks::default();
     let mut read = None;
     loop {
         // Only this conversation's items: another conversation owned by the
@@ -122,6 +156,9 @@ pub(crate) fn run(
                 continue;
             }
         };
+        // Before this pass's items: a message that comes once the turn that
+        // ran ended starts with what the person chose.
+        restart_for_settings(handle, config, &known.settings);
         let asked: Vec<_> = items.iter().map(|e| (e, item(config, e))).collect();
         // The Stops of this pass: the writer starts only once the journal
         // is drained and none is left unapplied (review of #1779, round 2).
@@ -165,7 +202,8 @@ pub(crate) fn run(
                         if let Some((e, resume)) = later("resume")
                             && starts(handle, flag, e) == Some(true)
                         {
-                            apply(handle, config, reports, e, resume.clone());
+                            let needless = commands::Checked::Needless;
+                            apply(handle, config, known, e, resume.clone(), needless);
                         }
                         None
                     }
@@ -179,6 +217,24 @@ pub(crate) fn run(
                 let (message, told) = media::finish(*message, &brought, got);
                 what = Item::Read(Box::new(message), told);
             }
+            // The adapter checks a choice apart: a Stop behind it goes on.
+            let mut checked = commands::Checked::Needless;
+            if let Item::Choose { what, args, .. } = &what {
+                let stop = asked
+                    .as_slice()
+                    .iter()
+                    .any(|(_, i)| matches!(i, Item::Control(op) if op == "stop"));
+                let of = config.clone();
+                let harness = || call(handle, move |core, _| commands::harness(core, &of));
+                let (reports, settings) = (&known.reports, &known.settings);
+                let asks = (*what, args.as_str());
+                let Some(got) = checks.of(e.seq, harness, config, reports, settings, asks, stop)
+                else {
+                    whole = false;
+                    break;
+                };
+                checked = got;
+            }
             match starts(handle, flag, e) {
                 Some(true) => {}
                 // Closed: the Gateway answers it in the app.
@@ -191,10 +247,16 @@ pub(crate) fn run(
                     break;
                 }
             }
-            // The items after one that waits do too.
-            if !apply(handle, config, reports, e, what) {
+            // The items after one that waits do too. A model or an effort
+            // arranges its restart as it is applied (commands.rs); its
+            // intent is cleared only once a committed call arranged it.
+            let chooses = matches!(what, Item::Choose { .. });
+            if !apply(handle, config, known, e, what, checked) {
                 whole = false;
                 break;
+            }
+            if chooses {
+                restart_for_settings(handle, config, &known.settings);
             }
             settle(flag, &media, e.seq);
             stops.retain(|s| *s != e.seq);
@@ -211,7 +273,24 @@ pub(crate) fn run(
             accounted(handle, config, flag);
         }
         ledger::pass(handle, config, flag, &mut read);
+        restart_for_settings(handle, config, &known.settings);
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A model or an effort the person chose reaches the harness: its worker
+/// restarts once the conversation is at rest, and the next one starts with
+/// it (settings.rs). The command arranges that itself; this arranges it
+/// again where that was not recorded (an entry restart in between).
+fn restart_for_settings(handle: &HostHandle, config: &Config, settings: &Settings) {
+    if !settings.get().restart {
+        return;
+    }
+    let conv = ConversationId::new(&config.conversation.id);
+    if let Some(Ok(_)) = call(handle, move |core, now| core.restart_at_rest(now, &conv))
+        && let Err(e) = settings.update(|c| c.restart = false)
+    {
+        eprintln!("daimon-entry: the worker restarted, and that is not recorded: {e}");
     }
 }
 
@@ -319,9 +398,10 @@ pub(crate) fn settled(seq: u64, result: Option<Result<(), CoreError>>) -> bool {
 fn apply(
     handle: &HostHandle,
     config: &Config,
-    reports: &Arc<Reports>,
+    known: &Arc<Known>,
     e: &JournalEntry,
     what: Item,
+    checked: commands::Checked,
 ) -> bool {
     let key = item_key(e);
     let conv = ConversationId::new(&config.conversation.id);
@@ -370,16 +450,89 @@ fn apply(
                 .map(|_| ())
             })
         }
-        Item::Status { reply } => {
-            let (config, reports) = (config.clone(), reports.clone());
+        Item::New {
+            author,
+            name,
+            reply,
+        } => {
+            let settings = known.settings.clone();
+            handle.call(move |host: &mut daimon_core::host::Host| {
+                let revision = |host: &daimon_core::host::Host| {
+                    let seen = host.core.observe().conversations;
+                    seen.iter().find(|c| c.id == conv).map(|c| c.revision)
+                };
+                let before = revision(host);
+                let reason = "a new session was asked for (/new)";
+                host.renew_or_tell(&key, &conv, author, reason, reply.clone())?;
+                if name.is_empty() || revision(host) == before {
+                    return Ok(());
+                }
+                let Some(busy) = commands::rename(&settings, &key, &name, reply.clone())? else {
+                    return Ok(());
+                };
+                let now = host.now();
+                host.core.notify(now, reply, busy).map(|_id| ())
+            })
+        }
+        Item::Choose { what, args, reply } => {
+            let (config, known) = (config.clone(), known.clone());
             call(handle, move |core, now| {
                 core.apply_once(now, &key, |core, now| {
-                    let text = status::text(core, now, &config, &reports);
+                    commands::choose(
+                        core,
+                        now,
+                        &conv,
+                        &config,
+                        &known.settings,
+                        what,
+                        &args,
+                        &checked,
+                        reply,
+                    )
+                })
+                .map(|_| ())
+            })
+        }
+        Item::Rename { name, reply } => {
+            let settings = known.settings.clone();
+            call(handle, move |core, now| {
+                core.apply_once(now, &key.clone(), |core, now| {
+                    match commands::rename(&settings, &key, &name, reply.clone())? {
+                        Some(refused) => core.notify(now, reply, refused).map(|_id| ()),
+                        None => Ok(()),
+                    }
+                })
+                .map(|_| ())
+            })
+        }
+        Item::Status { reply } => {
+            let (config, known) = (config.clone(), known.clone());
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |core, now| {
+                    let text =
+                        status::text(core, now, &config, &known.reports, &known.settings.get());
                     core.notify(now, reply, text)
                 })
                 .map(|_| ())
             })
         }
+        Item::Pending { reply } => {
+            let (config, known) = (config.clone(), known.clone());
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |core, now| {
+                    let text = pending::text(core, &config, &known.settings.get(), &reply);
+                    core.notify(now, reply, text)
+                })
+                .map(|_| ())
+            })
+        }
+        Item::PendingDone { item, reply } => call(handle, move |core, now| {
+            core.apply_once(now, &key, |core, now| {
+                let text = pending::done(core, now, &conv, &item)?;
+                core.notify(now, reply, text)
+            })
+            .map(|_| ())
+        }),
         Item::Resume { author, reply } => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| {
                 resume_and_tell_goal(core, now, &conv, &author, reply)
@@ -387,7 +540,7 @@ fn apply(
             .map(|_| ())
         }),
         Item::Control(op) => {
-            let author = human(config);
+            let (author, evidence) = who_gave(config, e);
             let asked = match e.entry {
                 EntryPoint::Telegram => {
                     Some(home(config, message_of(&e.payload)["message_id"].as_i64()))
@@ -398,7 +551,7 @@ fn apply(
             let done = call(handle, move |core, now| {
                 let already = core.stop_confirmed(&conv);
                 core.apply_once(now, &key, |core, now| {
-                    control(core, now, &conv, &op, &author).map(|()| already)
+                    control(core, now, &conv, &op, &author, evidence).map(|()| already)
                 })
             });
             match (done, asked) {
@@ -509,6 +662,16 @@ fn asked_in_app(config: &Config, e: &JournalEntry) -> Option<ReturnAddress> {
         .filter(|id| !id.is_empty())?;
     let app = e.entry == EntryPoint::Web && e.payload["return"].is_object();
     app.then(|| web_return(config, &e.payload, Some(id)))?
+}
+
+/// Who gave a Stop: the sender its door carried, or the paired human by
+/// default (a door that names nobody, as the operator's socket, still stops).
+fn who_gave(config: &Config, e: &JournalEntry) -> (Author, AuthorEvidence) {
+    let from = match e.entry {
+        EntryPoint::Telegram => &message_of(&e.payload)["from"]["id"],
+        _ => &e.payload["author"],
+    };
+    app_author(config, &serde_json::json!({ "author": from }))
 }
 
 /// The person who gave a command or a control and the name they gave it, for
@@ -733,8 +896,86 @@ fn command(
         ("/renew", args) => renew(config, args, author, reply),
         ("/goal", args) => goal_command(config, args, author, reply),
         ("/status", "") => Item::Status { reply },
+        ("/pending", args) => {
+            match paired(config, author, &reply, "ask what waits for them here") {
+                Ok(_) => pending_command(args, reply),
+                Err(refused) => *refused,
+            }
+        }
+        ("/model", args) => choose_command(config, Choose::Model, args, author, reply),
+        ("/effort" | "/think", args) => choose_command(config, Choose::Effort, args, author, reply),
+        ("/rename", name) => match paired(config, author, &reply, "rename this Topic") {
+            Ok(_) => Item::Rename {
+                name: name.to_owned(),
+                reply,
+            },
+            Err(refused) => *refused,
+        },
+        ("/new" | "/clear", name) => {
+            match paired(config, author, &reply, "open a new session here") {
+                Ok(author) => Item::New {
+                    author,
+                    name: name.to_owned(),
+                    reply,
+                },
+                Err(refused) => *refused,
+            }
+        }
         _ => return None,
     })
+}
+
+/// The paired human who asked, or the answer to anyone else (also a sender
+/// no door carried): nothing changes.
+fn paired(
+    config: &Config,
+    author: Option<Author>,
+    reply: &ReturnAddress,
+    what: &str,
+) -> Result<Author, Box<Item>> {
+    author.filter(|a| *a == human(config)).ok_or_else(|| {
+        let text = format!("Only the paired human can {what}. Nothing was changed.");
+        Box::new(Item::Tell(reply.clone(), text))
+    })
+}
+
+/// `/pending`, or `/pending done N`.
+fn pending_command(args: &str, reply: ReturnAddress) -> Item {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    match words[..] {
+        [] => Item::Pending { reply },
+        [done, item] if done.eq_ignore_ascii_case("done") => Item::PendingDone {
+            item: item.trim_start_matches('#').to_owned(),
+            reply,
+        },
+        _ => Item::Tell(
+            reply,
+            "Nothing was changed. /pending lists what waits for you; /pending done NUMBER takes that one off."
+                .into(),
+        ),
+    }
+}
+
+/// `/model` or `/effort`: without arguments what it is now, for anyone;
+/// a choice only from the paired human.
+fn choose_command(
+    config: &Config,
+    what: Choose,
+    args: &str,
+    author: Option<Author>,
+    reply: ReturnAddress,
+) -> Item {
+    if !args.is_empty() {
+        let change = format!("change the {}", what.name());
+        if let Err(refused) = paired(config, author, &reply, &change) {
+            return *refused;
+        }
+    }
+    Item::Choose {
+        what,
+        args: args.to_owned(),
+        reply,
+    }
 }
 
 /// A text typed in the app read as the Gateway reads every command
@@ -938,11 +1179,11 @@ pub(crate) fn control(
     conv: &ConversationId,
     op: &str,
     author: &Author,
+    evidence: AuthorEvidence,
 ) -> Result<(), CoreError> {
     match op {
-        "stop" => {
-            ledger::withdraw_requested_by(conv.as_str()).and_then(|()| core.stop(now, conv, author))
-        }
+        "stop" => ledger::withdraw_requested_by(conv.as_str())
+            .and_then(|()| core.stop_from(now, conv, author, Some(evidence))),
         other => Err(CoreError::Rejected(format!("unknown control {other}"))),
     }
 }
@@ -971,7 +1212,7 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
             // The human's commands from the app's control path, as Telegram's:
             // from the sender it names, answered where they were asked. No
             // other entry point speaks for the human.
-            Some(op @ ("resume" | "renew" | "goal")) => {
+            Some(op @ ("resume" | "renew" | "goal" | "model" | "effort" | "rename" | "new")) => {
                 if e.entry != EntryPoint::Web {
                     return Item::Refused(format!(
                         "{op} from {:?}: only the human's app or Telegram asks it",

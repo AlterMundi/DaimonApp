@@ -15,6 +15,9 @@ import uuid
 
 KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
         'crash_before_commit_once', 'crash_after_accept_once', 'lost_outcome_once', 'consult', 'arbiter',
+        # person=WHAT/WHY opens something for the person, report=STATE:TEXT
+        # says where the commission named in the prompt stands, with the tool.
+        'person', 'report',
         'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'env_probe', 'steer_silent', 'soak', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
         'nested', 'result_only', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
@@ -262,7 +265,7 @@ def controller(mcp_spec, d, prompt, refuses=None):
     if not mcp_spec:
         return None, None
     consulted = hook = None
-    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('env_probe')
+    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('env_probe') or d.get('person') or d.get('report')
     if not need:
         return None, None
     m = Mcp(*mcp_spec, refuses)
@@ -286,6 +289,13 @@ def controller(mcp_spec, d, prompt, refuses=None):
             m.tool('goal_set', {'objective': d['goal']})
         if d.get('goal_clear'):
             m.tool('goal_clear', {})
+        if d.get('person'):
+            what, why = d['person'].split('/', 1)
+            m.tool('report', {'state': 'blocked', 'what': what, 'text': why})
+        if d.get('report'):
+            state, _, why = d['report'].partition(':')
+            named = re.search(r'commission (\S+), which is still open', prompt)
+            m.tool('report', {'commission': named[1] if named else '', 'state': state, 'text': why})
         if d.get('env_probe'):
             ok, text = m.tool('status', {})
             try:

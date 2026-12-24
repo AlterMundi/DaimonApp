@@ -283,6 +283,7 @@ fn the_deadline_still_bounds_a_turn_asked_to_rest() {
             AdapterEvent::Work {
                 turn: t1.clone(),
                 spend: daimon_core::model::Spend::default(),
+                tools: None,
             },
         );
     }

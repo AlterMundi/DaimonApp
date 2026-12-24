@@ -105,6 +105,18 @@ struct Codex {
     /// whether a turn of it runs. Codex reopens nothing when one ends, so the
     /// core tells the session of one that outlived the turn that started it.
     subagents: BTreeMap<String, Subagent>,
+    /// The models Codex listed, until they are reported.
+    models: Option<Vec<String>>,
+}
+
+/// The names in an answer to `model/list`; none where it is not whole.
+fn models(answer: &Value) -> Vec<String> {
+    if answer["nextCursor"].is_string() {
+        return Vec::new();
+    }
+    let rows = answer["data"].as_array().into_iter().flatten();
+    rows.filter_map(|m| m["model"].as_str().map(String::from))
+        .collect()
 }
 
 /// A thread of the app-server that is not the session's.
@@ -141,6 +153,8 @@ enum Pending {
         thread: String,
         revision: u64,
     },
+    /// The models Codex lists.
+    Models,
 }
 
 /// Tools a hook cannot hold where Codex starts them unasked (a web search
@@ -615,6 +629,7 @@ impl Codex {
                         out.push(Native::GoalSync { revision, ok });
                     }
                 }
+                Some(Pending::Models) => self.models = Some(models(&v["result"])),
                 None => {}
             }
             return out;
@@ -1038,6 +1053,10 @@ impl Codex {
         // A goal write to an earlier process will never be answered.
         self.goal_inflight = false;
         self.trust_hook(kit, cwd);
+        // Answered while the thread runs: no start waits for it.
+        kit.report_models(&[]);
+        let all = json!({ "limit": 1000, "includeHidden": true });
+        let _ = self.send("model/list", &all, Some(Pending::Models));
         Ok(())
     }
 
@@ -1084,6 +1103,17 @@ impl Backend for Codex {
 
     fn takes_mcp_servers(&self, _profile: &str) -> bool {
         true
+    }
+    /// The app server's reasoning efforts (`turn/start`'s `effort`): no
+    /// `max` (#1846).
+    fn check_options(&self, args: &daimon_adapter_kit::Args) -> Result<(), String> {
+        const EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"];
+        match args.option("effort") {
+            Some(e) if !EFFORTS.contains(&e) => {
+                Err(format!("effort {e} is not one of {}", EFFORTS.join(", ")))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn transcript(&self, _kit: &Kit) -> Option<String> {
@@ -1190,6 +1220,10 @@ impl Backend for Codex {
         if let Some(m) = kit.args.option("model") {
             params["model"] = json!(m);
         }
+        // The reasoning effort a person chose for the next turns (#1825).
+        if let Some(e) = kit.args.option("effort") {
+            params["effort"] = json!(e);
+        }
         // Codex gives a thread its developer instructions once: a resumed one
         // goes on with the old ones. It remembers this context by its key and
         // adds it to the thread only when it changed.
@@ -1235,7 +1269,7 @@ impl Backend for Codex {
         }
     }
 
-    fn translate(&mut self, _kit: &mut Kit, generation: u64, v: Value) -> Vec<Native> {
+    fn translate(&mut self, kit: &mut Kit, generation: u64, v: Value) -> Vec<Native> {
         if self
             .proc
             .as_ref()
@@ -1243,7 +1277,11 @@ impl Backend for Codex {
         {
             return Vec::new();
         }
-        self.frame(&v)
+        let out = self.frame(&v);
+        if let Some(models) = self.models.take() {
+            kit.report_models(&models);
+        }
+        out
     }
 
     fn goal_sync(&mut self, _kit: &mut Kit, goal: &GoalView) -> bool {
@@ -1351,6 +1389,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A person's effort is checked before the entry keeps it (#1846).
+    #[test]
+    fn the_efforts_codex_takes_are_checked() {
+        let with = |effort: &str| daimon_adapter_kit::Args {
+            options: vec![("effort".into(), effort.into())],
+            ..daimon_adapter_kit::Args::default()
+        };
+        let b = Codex::default();
+        for ok in ["minimal", "low", "medium", "high", "xhigh"] {
+            assert!(b.check_options(&with(ok)).is_ok(), "{ok}");
+        }
+        for refused in ["max", "extreme"] {
+            assert!(b.check_options(&with(refused)).is_err(), "{refused}");
+        }
+        assert!(
+            b.check_options(&daimon_adapter_kit::Args::default())
+                .is_ok()
+        );
+    }
 
     /// Identity first: the standing text (identity, orientation, the block of
     /// this body) replaces Codex's base instructions on `thread/start` and on

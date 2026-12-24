@@ -682,3 +682,50 @@ fn the_recorded_frames_are_read_as_the_written_ones() {
         (vec![end(command, true, false)], vec![], false)
     );
 }
+
+/// The limits as the real Claude Code tells them: far from a limit, how much is
+/// used stands in `unifiedWindows` alone, for each window.
+#[test]
+fn the_recorded_limits_tell_how_much_of_each_window_is_used() {
+    let sample: serde_json::Value =
+        serde_json::from_str(include_str!("../samples/rate-limits.json")).unwrap();
+    let read = |event: &serde_json::Value| {
+        let told = Sdk::default().frame(event).into_iter();
+        let mut told: Vec<_> = told
+            .filter_map(|n| match n {
+                Native::Usage(windows) => Some(windows),
+                _ => None,
+            })
+            .flatten()
+            .map(|w| (w.minutes, w.used_percent, w.resets_at))
+            .collect();
+        told.sort_by_key(|(minutes, ..)| *minutes);
+        told
+    };
+    let (five, week) = (1_796_487_600, 1_796_508_000);
+    for (case, windows) in [
+        (
+            "allowed",
+            vec![
+                (300, Some(75.0), 1_796_463_000),
+                (10_080, Some(36.0), 1_796_472_000),
+            ],
+        ),
+        (
+            "allowed_warning",
+            vec![(300, Some(91.0), five), (10_080, Some(65.0), week)],
+        ),
+        (
+            "rejected",
+            vec![(300, Some(101.0), five), (10_080, Some(66.0), week)],
+        ),
+        // Refused with nothing more: that window is used up.
+        ("rejected_alone", vec![(300, Some(100.0), 1_796_518_200)]),
+    ] {
+        assert_eq!(read(&sample[case]), windows, "{case}");
+    }
+    // A limit known by its reset alone.
+    let mut bare = sample["rejected_alone"].clone();
+    bare["rate_limit_info"]["status"] = json!("allowed");
+    assert_eq!(read(&bare), [(300, None, 1_796_518_200)]);
+}

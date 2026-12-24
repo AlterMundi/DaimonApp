@@ -6,8 +6,8 @@
 //! | Directive | Behaviour |
 //! |---|---|
 //! | `reply=TEXT` | answer with TEXT; `{FILE}` in it is a `script=` directive, which whoever receives the answer follows |
-//! | `slow=MS` | answer after MS milliseconds |
-//! | `hold` | keep the turn running until interrupted |
+//! | `slow=MS` | answer after MS milliseconds; in a goal's objective, each continuation |
+//! | `hold` | keep the turn running until interrupted; in a goal's objective, each continuation |
 //! | `parts=N` | answer in N parts |
 //! | `private=HUMAN` | add a part visible only to HUMAN |
 //! | `quota_once` | refuse before work with a quota reset, the first time |
@@ -22,6 +22,7 @@
 //! | `goal_consult=CONV` | with `goal=`: the goal's first continuation consults CONV (#1778) |
 //! | `goal_clear` | clear it |
 //! | `worker=LABEL\|PATH` | register external work whose end is the file PATH; `{FILE}` in the label is a `script=` directive, which the message of its end carries |
+//! | `person=WHAT/WHY` | open something that waits for the person |
 //! | `report=STATE` / `report=STATE:TEXT` | report the commission the input names as still open, or else the one the turn serves |
 //! | `wait_files=PATH\|PATH` | wait for all those files (`goal_wait`) |
 //! | `script=FILE` | the directives (and text) in FILE, read when the input comes |
@@ -42,8 +43,13 @@
 //! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
 //! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
-//! | `texts=A+B` | complete each of these messages while it runs, `every` MS (100) apart, and end `linger` MS (40) after the last, which is the answer; `A~900` is A and filling up to 900 characters |
+//! | `background=MS` | report a background task of the harness as the turn ends, which ends (and is recorded as ended) MS later |
+//! | `texts=A+B` | complete each of these messages while it runs, `every` MS (100) apart, and end `linger` MS (40) after the last, which is the answer, saying that `tools` run; `A~900` is A and filling up to 900 characters |
 //! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`session_request <id> from ...`); `uncovered` completes it without covering it |
+//!
+//! A question whose words a test does not choose (another program's) carries no
+//! directive: `answers.json` in the state directory, `{"WORDS": "ANSWER"}`,
+//! answers whatever input contains WORDS.
 //!
 //! Every native session has a record (`native-<id>.json`) of what the harness
 //! received and how each turn ended; it survives the worker and is the
@@ -61,7 +67,7 @@ use std::time::{Duration, Instant};
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, ContinuationDecision, ControllerOp,
     ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn, Request,
-    SteerAck, TurnInput, WaitCondition,
+    SteerAck, TaskEnded, TurnInput, WaitCondition,
 };
 use daimon_core::ids::{AttemptId, ConversationId, HumanId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
@@ -94,6 +100,7 @@ struct Directives {
     create_topic: Option<String>,
     workers: Vec<String>,
     report: Option<String>,
+    person: Option<String>,
     wait_files: Option<String>,
     consulted_script: Option<String>,
     hook_delay_ms: Option<u64>,
@@ -114,8 +121,14 @@ struct Directives {
     texts: Vec<String>,
     every_ms: Option<u64>,
     linger_ms: Option<u64>,
+    tools: Option<u32>,
     file: Option<String>,
+    /// Work of the harness's own that outlives the turn by that long.
+    background_ms: Option<u64>,
 }
+
+/// The reasoning efforts the fixture takes (`--check-config`).
+pub const EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
 
 fn parse(text: &str) -> Directives {
     let text = &scripted(text);
@@ -148,6 +161,7 @@ fn parse(text: &str) -> Directives {
                 "goal_clear" => d.goal_clear = true,
                 "worker" => d.workers.push(value),
                 "report" => d.report = Some(value),
+                "person" => d.person = Some(value),
                 "wait_files" => d.wait_files = Some(value),
                 "consulted_script" => d.consulted_script = Some(value),
                 "create_topic" => d.create_topic = Some(value),
@@ -168,8 +182,10 @@ fn parse(text: &str) -> Directives {
                 "draft" => d.draft = Some(value),
                 "texts" => d.texts = value.split('+').map(filled).collect(),
                 "every" => d.every_ms = value.parse().ok(),
+                "tools" => d.tools = value.parse().ok(),
                 "linger" => d.linger_ms = value.parse().ok(),
                 "file" => d.file = Some(value),
+                "background" => d.background_ms = value.parse().ok(),
                 _ => {}
             }
         }
@@ -231,6 +247,12 @@ fn own_work(c: &Current) -> Vec<ControllerOp> {
             every_ms: Some(10_000),
         });
     }
+    if let Some((what, why)) = c.directives.person.as_ref().and_then(|p| p.split_once('/')) {
+        ops.push(ControllerOp::ForPerson {
+            what: what.into(),
+            why: why.into(),
+        });
+    }
     if let Some(report) = &c.directives.report {
         let (state, text) = report.split_once(':').unwrap_or((report, ""));
         let state = match state {
@@ -283,6 +305,9 @@ struct Received {
     attempt: AttemptId,
     via: String,
     text: String,
+    /// The model and effort options the worker was started with (#1825).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    options: Vec<String>,
 }
 
 /// One native turn.
@@ -319,6 +344,10 @@ struct NativeRecord {
     tool_steps: bool,
     #[serde(default)]
     finish_after: Option<u32>,
+    /// Background tasks that ran to their end in this native session, and
+    /// reported it (#1846): a worker ended under one never gets here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    background_ended: Vec<String>,
 }
 
 struct Current {
@@ -341,6 +370,8 @@ enum Timer {
     Hook(u64),
     Prepared(TurnId),
     Interrupted(TurnId),
+    /// A background task of the harness ends.
+    Background(String),
 }
 
 pub struct Fixture {
@@ -363,9 +394,20 @@ pub struct Fixture {
     goal_consult: Option<String>,
     calls: HashMap<RequestId, TurnId>,
     seq: u64,
+    /// The `model=` and `effort=` options given (#1825).
+    options: Vec<String>,
 }
 
 impl Fixture {
+    /// Keeps the `model` and `effort` options it was given, in each record.
+    pub fn with_options(mut self, options: Vec<String>) -> Self {
+        self.options = options
+            .into_iter()
+            .filter(|o| o.starts_with("model=") || o.starts_with("effort="))
+            .collect();
+        self
+    }
+
     pub fn new(profile: Profile, state_dir: PathBuf, version: String, harness: String) -> Self {
         Self {
             harness,
@@ -390,6 +432,7 @@ impl Fixture {
             },
             calls: HashMap::new(),
             seq: 0,
+            options: Vec::new(),
         }
     }
 
@@ -484,6 +527,23 @@ impl Fixture {
                         }
                     }
                     Timer::Interrupted(turn) => self.confirm_interrupt(&turn),
+                    Timer::Background(task) => {
+                        self.record.background_ended.push(task.clone());
+                        self.persist();
+                        Self::emit(&AdapterEvent::Background {
+                            tasks: Vec::new(),
+                            ids: Vec::new(),
+                            told: vec![task.clone()],
+                            ended: vec![TaskEnded {
+                                id: Some(task.clone()),
+                                task,
+                                status: None,
+                                exit_code: None,
+                                path: None,
+                                untold: false,
+                            }],
+                        });
+                    }
                 }
             }
         }
@@ -586,11 +646,18 @@ impl Fixture {
                             },
                         });
                     }
+                    // Its objective says how long a step takes, whoever starts
+                    // it: this stop hook, or the core with its own prompt.
+                    let Directives { slow_ms, hold, .. } = parse(&self.goal.objective);
                     self.current = Some(Current {
                         turn: turn.clone(),
                         inputs: Vec::new(),
                         steered: Vec::new(),
-                        directives: Directives::default(),
+                        directives: Directives {
+                            slow_ms,
+                            hold,
+                            ..Directives::default()
+                        },
                         committed: true,
                         waiting,
                         consulted: None,
@@ -607,10 +674,12 @@ impl Fixture {
                         committed: true,
                     });
                     self.persist();
-                    self.timers.push((
-                        Instant::now() + Duration::from_millis(30),
-                        Timer::Complete(turn),
-                    ));
+                    if !hold {
+                        self.timers.push((
+                            Instant::now() + Duration::from_millis(slow_ms.unwrap_or(30)),
+                            Timer::Complete(turn),
+                        ));
+                    }
                 }
                 ContinuationDecision::Refuse { .. } => {}
             },
@@ -674,6 +743,13 @@ impl Fixture {
         if let Ok(lock) = File::create(self.state_dir.join(format!("native-{safe}.lock"))) {
             let _ = lock.lock();
             self.lock = Some(lock);
+        }
+        // The models a harness lists, as the kit reports them: the lines of a
+        // file of the test. Without it this harness gives no list.
+        if let Ok(names) = std::fs::read_to_string(self.state_dir.join("harness-models")) {
+            let names: Vec<&str> = names.lines().collect();
+            let list = serde_json::json!({ "harness": self.harness, "models": names });
+            let _ = std::fs::write(self.state_dir.join("models.json"), list.to_string());
         }
         let path = self.state_dir.join(format!("native-{safe}.json"));
         self.record = load(&path).unwrap_or_else(|| NativeRecord {
@@ -818,6 +894,7 @@ impl Fixture {
                 attempt: input.attempt.clone(),
                 via: "submit".into(),
                 text: input.text.clone(),
+                options: self.options.clone(),
             });
             attempts.push((input.attempt.clone(), SteerAck::Incorporated));
         }
@@ -863,6 +940,7 @@ impl Fixture {
             Self::emit(&AdapterEvent::Work {
                 turn: turn.clone(),
                 spend,
+                tools: None,
             });
             let result = TurnResult::interrupted(InterruptCause::QuotaAfterWork {
                 observed_spend: spend.tokens,
@@ -988,6 +1066,13 @@ impl Fixture {
             number,
             text: text.clone(),
         });
+        if c.directives.tools.is_some() {
+            Self::emit(&AdapterEvent::Work {
+                turn: turn.clone(),
+                spend: Spend::default(),
+                tools: c.directives.tools,
+            });
+        }
         let (after, next) = if number as usize + 1 < texts.len() {
             let every = c.directives.every_ms.unwrap_or(100);
             (every, Timer::Text(turn.clone(), number + 1))
@@ -1065,6 +1150,7 @@ impl Fixture {
             attempt: input.attempt.clone(),
             via: "steer".into(),
             text: input.text.clone(),
+            options: self.options.clone(),
         });
         if let Some(t) = self.record.turns.iter_mut().find(|t| &t.turn == turn) {
             t.attempts
@@ -1159,6 +1245,14 @@ impl Fixture {
         }]
     }
 
+    /// What `answers.json` says to one of this turn's inputs.
+    fn given_answer(&self, c: &Current) -> Option<String> {
+        let file = std::fs::read_to_string(self.state_dir.join("answers.json")).ok()?;
+        let answers: HashMap<String, String> = serde_json::from_str(&file).ok()?;
+        let asked = |words: &str| c.inputs.iter().any(|i| i.text.contains(words));
+        answers.into_iter().find(|(w, _)| asked(w)).map(|(_, a)| a)
+    }
+
     fn compose(&self, c: &Current) -> Vec<ResultPart> {
         if c.continuation && parse(&self.goal.objective).reply_empty {
             return Vec::new();
@@ -1187,6 +1281,8 @@ impl Fixture {
             )
         } else if let Some(reply) = &c.directives.reply {
             as_script(reply)
+        } else if let Some(answer) = self.given_answer(c) {
+            answer
         } else if let Some(consulted) = &c.consulted {
             format!("Consulting ({consulted}); I will answer when it returns.")
         } else {
@@ -1283,6 +1379,21 @@ impl Fixture {
         let external = c.directives.external.clone();
         let hook_delay = c.directives.hook_delay_ms;
         let late_acks = c.late_acks.clone();
+        if let Some(ms) = c.directives.background_ms {
+            // Started by the turn, it goes on after it (#1846): reported as
+            // the turn ends, before its outcome.
+            let task = format!("fixture task of {turn}");
+            Self::emit(&AdapterEvent::Background {
+                tasks: vec![task.clone()],
+                ids: vec![task.clone()],
+                ended: Vec::new(),
+                told: Vec::new(),
+            });
+            self.timers.push((
+                Instant::now() + Duration::from_millis(ms),
+                Timer::Background(task),
+            ));
+        }
         self.current = None;
         let ran_tool = continuation && self.record.tool_steps;
         if continuation {

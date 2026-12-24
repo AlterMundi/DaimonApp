@@ -15,9 +15,11 @@ E5. the entry dies: the next one serves at once, and what was written in
     between is answered once.
 E6. two topics side by side, each with its own conversation, name, native
     session and folder, also after a restart.
-E7. a Stop, a Resume, a goal and a renewal each leave a dated record.
-E8. a session that does not start: the person is told once why, and that what
-    they write waits, however many messages they send; once it starts, each
+E7. a Stop, a Resume, a goal and a renewal each leave a dated record that names
+    who gave it.
+E8. a session that does not start: the person is told once why, that what
+    they write waits, and `/renew`, however many messages they send and although
+    the entry restarts; once it starts, they are told so once, and each message
     is answered once.
 
 usage: j_everyday.py <daimon-test-entry> <daimon-reference-adapter>
@@ -188,13 +190,14 @@ def recorded():
         command('/renew', 'a clean start', 'Session renewed')
         with contextlib.closing(sqlite3.connect(x.root / 'entry' / 'core.sqlite')) as db:
             log = [(at, json.loads(body)['kind']) for at, body in db.execute('SELECT at, body FROM outbox ORDER BY seq')]
-        kinds = [e.get('stopped', e['event']) for _, e in log if e['event'] in ('stop_changed', 'goal_changed', 'session_renewed')]
+        given = [e for _, e in log if e['event'] in ('stop_changed', 'goal_changed', 'session_renewed')]
+        kinds = [e.get('stopped', e['event']) for e in given]
         assert kinds.index(True) < kinds.index(False) < kinds.index('goal_changed') < kinds.index('session_renewed'), kinds
         assert all(since - 1000 <= at <= time.time() * 1000 + 1000 for at, _ in log), log
+        assert all(e.get('by') == {'kind': 'human', 'id': '100'} for e in given), given
+        assert all(e.get('evidence') == 'carried' for e in given if e.get('stopped')), given
         [renewed] = [e for _, e in log if e['event'] == 'session_renewed']
-        assert (renewed['by'], renewed['reason']) == ({'kind': 'human', 'id': '100'}, 'a clean start'), renewed
-        [goal] = x.observe()['goals']
-        assert goal['updated_by'] is not None, goal
+        assert renewed['reason'] == 'a clean start', renewed
 
 
 def told_once():
@@ -209,12 +212,19 @@ def told_once():
             time.sleep(1)
         [told] = wait('the notice', lambda: x.texts('The session of this conversation does not open'))
         assert 'its worker ended before it opened' in told and 'what you write waits' in told, told
+        assert '/renew opens a new session' in told, told
         assert not any(x.texts(text) for text in said), 'answered without a session'
+        x.restart()
+        time.sleep(4)
+        assert x.texts('does not open') == [told] and not x.texts('is open again'), x.texts('does not open')
         (x.root / 'broken').unlink()
         x.say('Are you back?')
         wait('every message answered', lambda: settled(x, 7), 40)
         wait('and shown', lambda: all(x.texts(text) for text in (*said, 'Are you back?')))
-        assert x.texts('does not open') == [told], x.texts('does not open')
+        x.restart()
+        x.say('Still there?')
+        wait('the next answer', lambda: settled(x, 8) and x.texts('Still there?'))
+        assert x.texts('does not open') == [told] and len(x.texts('is open again')) == 1, (x.texts('does not open'), x.texts('is open again'))
         assert all(received(x, o['id']) == 1 and o['answers'] == 1 for o in humans(x)), humans(x)
 
 
@@ -225,5 +235,5 @@ if __name__ == '__main__':
          ('E4 a quota refusal says why and when, and the message goes by itself after it', quota),
          ('E5 the next entry serves at once when one is gone', takeover),
          ('E6 two topics side by side, each with its own conversation and folder', two_topics),
-         ('E7 a Stop, a Resume, a goal and a renewal leave a dated record', recorded),
+         ('E7 a Stop, a Resume, a goal and a renewal leave a dated record of who gave them', recorded),
          ('E8 a session that does not start: told once, and every message answered after it', told_once)])

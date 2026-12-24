@@ -555,6 +555,13 @@ impl Core {
             }
             _ => return,
         };
+        // What it said of a goal that changed while it ran neither parks the
+        // goal there is now, nor makes the first words of that one a
+        // repetition (review of #1798, round 4).
+        let worked_for = |g: &Goal| g.revision == goal_revision;
+        if !(self.state.goals.get(&conversation)).is_some_and(worked_for) {
+            return;
+        }
         let before = conv.automatic.said.replace(said.clone());
         if before.as_ref() != Some(&said) {
             self.put_conversation(conv.clone());
@@ -563,14 +570,8 @@ impl Core {
         if self.config.wait_backoff_ms == 0 || !repeated {
             return;
         }
-        // Only the goal this continuation worked for backs off: one that
-        // replaced it while it ran is not parked for it (review of #1798,
-        // round 4).
         let free = self.state.goals.get(&conversation).is_some_and(|g| {
-            g.status == GoalStatus::Active
-                && g.waiting.is_none()
-                && g.braked.is_none()
-                && g.revision == goal_revision
+            g.status == GoalStatus::Active && g.waiting.is_none() && g.braked.is_none()
         });
         if !free || self.loop_braked(&conv) {
             return;

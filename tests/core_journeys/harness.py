@@ -109,6 +109,7 @@ class FakeBot:
         self.drafts = []          # drafts shown while a turn runs
         self.reactions = []
         self.topics = []          # topics created (createForumTopic)
+        self.renames = []         # topics renamed (editForumTopic)
         self.next_thread = 500
         self.actions = []         # chat actions ("typing")
         self.writes = []          # every write attempt, answered or refused
@@ -152,7 +153,7 @@ class FakeBot:
                 method = self.path.rsplit('/', 1)[-1]
                 if method in ('sendMessage', *UPLOADS, 'sendMessageDraft', 'setMessageReaction',
                               'editMessageText', 'deleteMessage',
-                              'sendChatAction', 'createForumTopic'):
+                              'sendChatAction', 'createForumTopic', 'editForumTopic'):
                     with bot.lock:
                         limited = bool(bot.limit_when and bot.limit_when(method, body))
                         if limited:
@@ -254,6 +255,33 @@ class FakeBot:
                         return
                     return self.reply({'ok': True, 'result': {'message_thread_id': thread, 'name': body.get('name'),
                                                               'icon_color': 7322096}})
+                if method == 'editForumTopic':
+                    with bot.lock:
+                        same = [r['name'] for r in bot.renames if r['message_thread_id'] == body['message_thread_id']][-1:]
+                        bot.renames.append(dict(body, t=time.monotonic()))
+                    if same == [body['name']]:
+                        return self.reply({'ok': False, 'error_code': 400, 'description': 'Bad Request: TOPIC_NOT_MODIFIED'}, 400)
+                    with bot.lock:
+                        drop = bool(bot.drop_when and bot.drop_when(body))
+                        hold = bool(bot.hold_when and bot.hold_when(body))
+                        if drop:
+                            bot.drop_when = None
+                        if hold:
+                            bot.hold_when = None
+                        bot.lock.notify_all()
+                    if drop:
+                        self.close_connection = True
+                        self.connection.close()
+                        return
+                    if hold:
+                        bot.release.wait(30)
+                        self.close_connection = True
+                        try:
+                            self.connection.close()
+                        except OSError:
+                            pass
+                        return
+                    return self.reply({'ok': True, 'result': True})
                 if method == 'setMessageReaction':
                     with bot.lock:
                         bot.reactions.append(dict(body, t=time.monotonic()))

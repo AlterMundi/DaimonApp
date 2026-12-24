@@ -29,10 +29,16 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 16,
+    minor: 17,
 };
 
 impl ContractVersion {
+    /// Whether an adapter of this version reads the `note` of an allowed
+    /// continuation; an older one drops it.
+    pub(crate) fn reads_notes(self) -> bool {
+        (self.major, self.minor) >= (1, 17)
+    }
+
     /// True when an adapter declaring `self` can serve this core.
     pub fn compatible_with(self, core: ContractVersion) -> bool {
         self.major == core.major
@@ -436,6 +442,10 @@ pub enum ContinuationDecision {
         /// #1802). Absent: nothing to give.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
+        /// What the core says beside the goal, given last in the prompt
+        /// (1.17). Absent: nothing to say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     /// Do not continue.
     Refuse {
@@ -515,6 +525,15 @@ pub enum ControllerOp {
         /// In words: the result, what is missing, or why not.
         #[serde(default)]
         text: String,
+    },
+    /// Something waits for the person (1.17): a commission of this
+    /// conversation, blocked from the start and shown to them. `Report`
+    /// closes it; so can the person, alone.
+    ForPerson {
+        /// What they are asked to do, decide or give access to.
+        what: String,
+        /// What is blocked until then, and why.
+        why: String,
     },
     /// Create a topic on this conversation's surface, owned by this core from
     /// its first moment (#1778). No human original is needed; the result
@@ -889,6 +908,10 @@ pub enum AdapterEvent {
         turn: TurnId,
         /// Spend so far.
         spend: Spend,
+        /// How many tools run now, for a person to see (1.16, optional).
+        /// Absent: the adapter does not say, and what it said stands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<u32>,
     },
     /// A controller call.
     ControllerCall {
