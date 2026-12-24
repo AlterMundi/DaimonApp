@@ -137,7 +137,8 @@ pub(super) async fn start(
 
 /// The operator withdraws one: its conversation owes nothing any more, and
 /// what it still answers is signed by nobody. Of one that is over, what
-/// whoever asked was still to be told is dropped.
+/// whoever asked was still to be told is dropped; one that said it is blocked
+/// is its conversation's still, until then.
 pub(super) fn withdraw(app: &App, cfg: &InteractionConfig, event: &str) -> Result<bool> {
     let (store, flag) = (&app.shared.store, &app.shared.engine_flag);
     let Some(c) = store.we_commission(cfg.human_id, event)? else {
@@ -150,6 +151,10 @@ pub(super) fn withdraw(app: &App, cfg: &InteractionConfig, event: &str) -> Resul
                 flag.deliver(&e.event_id, "suppressed:dropped by the operator")?;
                 dropped = true;
             }
+        }
+        if flag.obligation_state(&obligation_id(event))?.as_deref() == Some("open") {
+            flag.withdraw(&asker(&c.original.author), &[obligation_id(event)])?;
+            dropped = true;
         }
         return Ok(dropped);
     }
@@ -403,7 +408,12 @@ async fn late(
         anyhow::ensure!(told != Told::Not, "Whoever asked is not told how it ended");
         store.we_settle_owed(&c.attempt, told == Told::Yes)?;
     }
+    let withdrawn = flag.withdrawn(&obligation_id(&c.original.event_id))?;
     for e in events {
+        if withdrawn {
+            flag.deliver(&e.event_id, "suppressed:the request is withdrawn")?;
+            continue;
+        }
         // The Gateway ended before it wrote the receipt.
         if c.event.as_ref() == Some(&e.event_id) {
             over(app, c, e, "returned")?;

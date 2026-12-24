@@ -570,6 +570,16 @@ def told_late(x, t, _grant):
     ends(painted, 'The paint dried')
     wait('the person reads it', lambda: x.shown('The paint dried'), 60)
 
+    # The operator withdraws one that is blocked: what comes later goes to nobody.
+    event, run = pick(x, 'Is the sail mended? [fixture:report=blocked:No thread,reply=Not yet]')
+    assert run()['phase'] == 'delivered'
+    done = [we(x, 'interrupt', event['message_id'])['interruption_requested'] for _ in range(2)]
+    ends(event, 'The sail is whole')
+    wait('it is done there', lambda: any('Is the sail mended?' not in o['text'] and event['message_id'] in o['text'] and o['outcome'] == 'settled'
+                                         for o in t.observe()['originals']), 60)
+    time.sleep(3)
+    assert done == [True, False] and len(in_thread(event, ASKED)) == 1, (done, in_thread(event, ASKED))
+
     # Stopped, and how one goes, with this Gateway's own host away.
     with concurrent.futures.ThreadPoolExecutor() as pool:
         cut, run = pick(x, 'Is the bow sound? [fixture:slow=60000,reply=The cut three]')

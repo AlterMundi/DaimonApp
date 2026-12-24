@@ -931,18 +931,22 @@ impl EngineFlag {
         Ok(())
     }
 
+    /// Whether the ledger says the requester withdrew this obligation.
+    pub(crate) fn withdrawn(&self, obligation: &str) -> Result<bool> {
+        Ok(self.obligation_state(obligation)?.as_deref() == Some("withdrawn"))
+    }
+
+    /// What the ledger says of this obligation: `open`, `returned` or
+    /// `withdrawn`.
+    pub(crate) fn obligation_state(&self, obligation: &str) -> Result<Option<String>> {
+        let found = self.with(|s| s.obligation(obligation))?.flatten();
+        Ok(found.map(|o| o.state))
+    }
+
     /// Review r10: each side learns the other's withdrawals. Open obligations
     /// this store says are no longer current are withdrawn in the ledger;
     /// the ledger's withdrawn ones are withdrawn here. Run on every pass and
     /// right after a stop.
-    /// Whether the ledger says the requester withdrew this obligation.
-    pub(crate) fn withdrawn(&self, obligation: &str) -> Result<bool> {
-        Ok(self
-            .with(|s| s.obligation(obligation))?
-            .flatten()
-            .is_some_and(|o| o.state == "withdrawn"))
-    }
-
     pub(crate) fn reconcile_withdrawals(&self, store: &crate::store::Store) -> Result<()> {
         if !self.any_engaged()? {
             return Ok(());

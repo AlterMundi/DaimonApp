@@ -696,8 +696,16 @@ def o9():
             time.sleep(3)
             out[way] = {'exit': done[0].returncode, 'started_in_the_middle': started, 'release': h.release_of('t60'), 'answers': len(posts(x, 60, f'after the {way}')),
                         'opened': len(h.record('t60')['opened'])}
+            if way == 'upgrade':
+                # Installed again, with another list: the way back is still to the release before.
+                kept = {f: (at / f'{f}.before-core-two').read_bytes() for f in ('entry.json', 'mcp-servers.json')}
+                staged = at / 'mcp-servers.json.next-core-two'
+                staged.write_text(staged.read_text() + '\n')
+                again = h.deploy('core-two', 't60')
+                assert again.returncode == 0 and (at / 'mcp-servers.json').read_bytes() == staged.read_bytes(), again.stdout + again.stderr
+                assert kept == {f: (at / f'{f}.before-core-two').read_bytes() for f in kept}, 'the way back is lost'
             assert out[way] == {'exit': 0, 'started_in_the_middle': False, 'release': [release] * 3, 'answers': 1, 'opened': 1}, (out[way], done[0].stdout + done[0].stderr)
-        assert not h.told() and len(list(at.glob('backup-*'))) == 2, h.told()
+        assert not h.told() and len(list(at.glob('backup-*'))) == 3, h.told()
         report('O9 an upgrade, a way back and an opening never cross, and a failed copy changes nothing', out)
 
 
