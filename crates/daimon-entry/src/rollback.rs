@@ -131,11 +131,7 @@ pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
     let (kept, applied, bound, held) = core_view(&config, &keys)?;
     // An earlier entry reads it as a wait of the conversation, and never
     // sends it.
-    for id in held {
-        blockers.push(format!(
-            "commission {id} is a request held until its conditions: let it be sent or expire, or have the conversation withdraw it (`report` with declined)"
-        ));
-    }
+    blockers.extend(held);
     // An earlier entry runs one adapter, for `conversation.harness`: a
     // conversation switched to another harness would have every worker
     // refused there.
@@ -429,10 +425,19 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             .into_iter()
             .find(|c| c.id == home)
             .and_then(|c| c.harness);
-        let held = (core.observe().consultations.iter())
+        let mut held: Vec<String> = (core.observe().consultations.iter())
             .filter(|c| c.held().is_some() && c.state == ConsultationState::Open)
-            .map(|c| c.id.0.clone())
+            .map(|c| format!(
+                "commission {} is a request held until its conditions: let it be sent or expire, or have the conversation withdraw it (`report` with declined)",
+                c.id
+            ))
             .collect();
+        // An earlier entry would never let that goal go on.
+        if let Some(id) = crate::maintenance::open(&core).map_err(|e| e.to_string())? {
+            held.push(format!(
+                "the operator's pause {id} of the goal is not over: wait for it or end it (`daimon-entry goal-pause --id {id} --restore`)"
+            ));
+        }
         let applied = applied.collect::<Result<_, _>>()?;
         Ok((kept.collect(), applied, bound, held))
     })

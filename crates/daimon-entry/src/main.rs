@@ -58,6 +58,7 @@ mod ingress;
 mod labels;
 mod ledger;
 mod leftover;
+mod maintenance;
 mod media;
 mod operator;
 mod pending;
@@ -841,6 +842,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("switch-harness") {
         std::process::exit(switch::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("goal-pause") {
+        std::process::exit(maintenance::cli(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("app-stream") {
         std::process::exit(stream_point::cli(&args[1..]));
     }
@@ -858,7 +862,7 @@ fn main() {
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
@@ -1218,6 +1222,10 @@ fn run(mut config: Config) -> Result<(), String> {
         let (handle, config, reports) = (handle.clone(), config.clone(), reports.clone());
         std::thread::spawn(move || binding::watch(&handle, &config, &reports));
     }
+    {
+        let (handle, config) = (handle.clone(), config.clone());
+        std::thread::spawn(move || maintenance::watch(&handle, &config));
+    }
     if let Some((cfg, path)) = publication::configured(
         config.matrix_publication.as_ref(),
         config.publication_socket.as_ref(),
@@ -1260,6 +1268,7 @@ fn run(mut config: Config) -> Result<(), String> {
             http::serve(&listener, move |req| {
                 operator::serve(&handle, &home, control.as_deref(), req)
                     .or_else(|| sessions::serve(&handle, &home, control.as_deref(), req))
+                    .or_else(|| maintenance::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| deliveries::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| {
                         let told = || app_writer(&config)?.told();
