@@ -255,14 +255,35 @@ class Case(unittest.TestCase):
             host.unused()
         self.assertEqual([c.args[2] for c in deploy.call_args_list], ['t60', 't63'])
 
-    def test_each_limit_says_which_it_is(self):
-        for conf, word in (({'running': 1}, 'running at once is 1'), ({'per_day': 0}, 'in 24 hours is 0'),
-                           ({'memory_gb': 10 ** 6}, 'memory'), ({'disk_gb': 10 ** 6}, 'disk'), ({}, None)):
-            self.releases.mkdir(exist_ok=True)
-            host = self.host(**{'memory_gb': 0, 'disk_gb': 0, **conf})
-            with mock.patch.object(host, 'running', return_value={'daimon-x'}):
+    def test_one_opens_while_the_machine_has_room_for_it(self):
+        """As many as fit: each is taken to be as large as the largest, also one that runs and has not grown yet."""
+        GB = open_topic.GB
+        self.releases.mkdir()
+        host = self.host(memory_gb=10, disk_gb=55)
+        for available, used, disk, cores, word in (
+                (12, [], 60, 0, None), (10.5, [], 60, 0, 'memory'), (40, [1.5] * 18, 60, 0, None), (11, [1] * 20, 60, 0, None),
+                (40, [2, *[0.2] * 15], 60, 0, None), (40, [2, *[0.2] * 16], 60, 0, 'memory'), (40, [1], 60, 4, None), (40, [1], 58, 4, 'disk')):
+            names = {f'daimon-x{n}': int(u * GB) for n, u in enumerate(used)}
+            with mock.patch.object(host, 'running', return_value=set(names)), mock.patch.object(host, 'used', side_effect=names.get), \
+                    mock.patch.object(host, 'size', return_value=cores * GB), mock.patch.object(open_topic.shutil, 'disk_usage', return_value=mock.Mock(free=disk * GB)), \
+                    mock.patch.object(open_topic.pathlib.Path, 'read_text', return_value=f'MemTotal: 1 kB\nMemAvailable: {int(available * 1024 ** 2)} kB\n'), \
+                    mock.patch.object(host, 'entries', return_value={'100:1': self.model}):
                 why = host.full()
-            self.assertEqual(why and word in why['en'], word and True)
+            self.assertEqual(why and word in why['en'], word and True, (available, used, disk, cores, why))
+
+    def test_one_that_stops_again_and_again_is_not_opened_for_ever(self):
+        host, at = self.host(), self.at('t61')
+        self.core(at)
+        (at / 'opening.json').write_text(json.dumps({**NEW('100:61', 'x'), 'state': 'served', 'opened': [5]}))
+        seen = []
+
+        def opens(name, at, record, lock):
+            seen.append(len(record['fell']))
+            host.keep(at, {**record, 'state': 'served'})
+        with mock.patch.object(host, 'units', return_value=set()), mock.patch.object(host, 'open', side_effect=opens), mock.patch.object(host, 'post', return_value=('said', None)):
+            for _ in range(6):
+                host.care('t61', {'conversation': '100:61', 'name': 'x'})
+        self.assertEqual((seen, json.loads((at / 'opening.json').read_text())['state']), ([1, 2, 3], 'failed'))
 
 
 if __name__ == '__main__':

@@ -103,7 +103,7 @@ elif verb in ('enable', 'disable'):
         mark = RUN / f'{name}.enabled'
         mark.touch() if verb == 'enable' else mark.unlink(missing_ok=True)
 elif verb == 'show':
-    print({'MainPID': pid(names[0]), 'ActiveState': 'active' if pid(names[0]) else 'inactive'}[prop])
+    print({'ControlGroup': '', 'MainPID': pid(names[0]), 'ActiveState': 'active' if pid(names[0]) else 'inactive'}[prop])
 elif verb == 'cat':
     print((UNITS / f'{names[0]}.service').read_text())
 elif verb == 'is-active':
@@ -119,7 +119,7 @@ ALERT = '''import json, pathlib, sys
 value = json.load(sys.stdin)
 with open(pathlib.Path(sys.argv[1]), 'a') as out:
     out.write(json.dumps(value) + '\\n')
-print(json.dumps({'incident_id': value['incident_id']}))
+print(json.dumps({**{k: value[k] for k in ('schema', 'producer_id', 'incident_id', 'revision')}, 'accepted_at': value['updated_at'], 'idempotent': False}))
 '''
 ACCEPT = '''import json, pathlib, sys
 here = pathlib.Path(__file__).parent
@@ -379,7 +379,7 @@ def o1():
 
 def o2():
     with host() as (x, h):
-        h.configure(running=0)  # until it was asked: the sender is told before it opens
+        h.configure(memory_gb=10 ** 6)  # until it was asked: the sender is told before it opens
         answered = lambda: [(c.get('commission') or {}).get('state') for c in x.observe()['consultations']]  # noqa: E731
         first, _ = room(x, 'Studio')
         x.say('Go on [fixture:consult=Studio]')
@@ -389,7 +389,7 @@ def o2():
         h.configure()
         wait('the answer of the first', lambda: answered()[0] in ('answered', 'done'), 90)
         wait('the first alert closed', lambda: len(h.told()) == 2, 60)
-        h.configure(running=0)
+        h.configure(memory_gb=10 ** 6)
         thread, _ = room(x, 'Workshop')
         wait('the old engine knows it', lambda: x.j.row('SELECT 1 FROM sessions WHERE thread_id=?', (thread,)))
         parent = x.j.instructions(7)[0][0]
@@ -417,15 +417,15 @@ def o3():
     with host() as (x, h):
         person_opens(x, 60, 'First')
         ask(x, h, 60, 'the first answers')
-        h.configure(running=1)
+        h.configure(memory_gb=10 ** 6)
         person_opens(x, 61, 'Second')
         x.j.admit('Another question [fixture:reply=the second answers]', topic=61)
         [said] = wait('the reason in the Topic', lambda: posts(x, 61), 30)
         time.sleep(4)
         held = {'said': len(posts(x, 61)), 'alerts': h.told(), 'gate_asked': len(h.asked.read_text().split())}
         assert held == {'said': 1, 'alerts': [('dispatch_unresolved', 1, 'open')], 'gate_asked': 1}, held
-        assert 'corriendo a la vez es 1' in said and 'no need to repeat it' in said, said
-        assert h.do('close', 't60').returncode == 0, h.said[-1]
+        assert 'no le queda memoria para otro Topic' in said and 'no need to repeat it' in said, said
+        h.configure()
         wait('it opened and answered', lambda: posts(x, 61, 'the second answers'), 90)
         wait('the alert closed', lambda: len(h.told()) == 2, 20)
         counts = {**held, 'later': len(posts(x, 61, 'the second answers')), 'alerts_after': h.told()}
@@ -532,7 +532,7 @@ def o7():
         assert h.do('retry', 't60').returncode == 0, h.said[-1]
         wait('it opened and answered', lambda: posts(x, 60, 'late but here'), 120)
         wait('the alert closed', lambda: len(h.told()) == 2, 30)
-        time.sleep(1)
+        wait('the entry closed its own alert', lambda: h.told() and set(h.of_entries.values()) == {'resolved'}, 60)
         counts = {**held, 'answers': len(posts(x, 60, 'late but here')), 'after': h.record('t60')['state'], 'alerts_after': h.told()[1:],
                   'of_its_entry': sorted(set(h.of_entries.values()))}
         assert counts['answers'] == 1 and counts['after'] == 'served' and counts['alerts_after'] == [('service_unavailable', 2, 'resolved')], counts

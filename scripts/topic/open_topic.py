@@ -27,15 +27,16 @@ OFF unless its configuration exists (default ~/.config/daimon-core/open-topic.js
   gateway      the old engine's gateway.toml, and
   old_store    its store, read only: the requests it keeps for a Topic, and what scripts/topic_acceptance.py reads
   drop         settings of the model that a new Topic does not get (entry.json keys), [] by default
-  running      Topics running at once, all of them (12). One that is stopped does not count
-  per_day      Topics opened in 24 hours (3)
-  memory_gb    memory that has to be available (10), and
+  memory_gb    memory that has to stay available for the rest of the machine (10), and
   disk_gb      free disk (55)
   idle_days    days without use after which one it opened is stopped (14)
   ports        the first and the last port for the relays and the entries ([18840, 18999])
   acceptance   the command of the acceptance report (scripts/topic_acceptance.py of the release)
 
   alerts       the alerts of an entry, for when the model's cannot be read; of any entry of this host by default
+
+How many run is not a number set here: one opens while the machine has room for it, measured each time. Its memory is taken to be that of the
+Topic that uses most now, and one that runs and has not grown to that yet still has the rest kept for it; its disk, that of the largest too.
 
 One that opens again keeps its own files. It opens on the release the model runs now only if the release that wrote its state lets that one
 take it (`daimon-entry rollback-check`); otherwise on the one it ran.
@@ -73,8 +74,9 @@ HOME = pathlib.Path.home()
 STATE = HOME / '.local/state'
 UNITS = HOME / '.config/systemd/user'
 RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES', '/srv/development/debian/releases/daimon-core'))
-DEFAULTS = {'drop': [], 'running': 12, 'per_day': 3, 'memory_gb': 10, 'disk_gb': 55, 'idle_days': 14, 'ports': [18840, 18999]}
-TRIES, DAY = 2, 86400
+DEFAULTS = {'drop': [], 'memory_gb': 10, 'disk_gb': 55, 'idle_days': 14, 'ports': [18840, 18999]}
+TRIES, DAY, GB = 2, 86400, 1024 ** 3
+FALLS = 3  # one that opened and stopped so often in a day is not opened again by itself
 TAKES = 600  # seconds that one that opened may take to give the harness what came
 POSTS, AGAIN = 3, 600  # a sentence that Telegram refuses is tried so often, this far apart
 BLOCKED = 5  # deploy-topic.sh: what it ran last does not let this release take over
@@ -88,7 +90,7 @@ SAYS = {
 }
 ALARMS = {  # cause: problem code, how it is, what to do
     'full': ('dispatch_unresolved', 'has no entry yet: {en}', 'It opens by itself when the limit allows it.'),
-    'failed': ('service_unavailable', 'has no entry: it did not open twice',
+    'failed': ('service_unavailable', 'has no entry: it did not open twice, or it opened and stopped again and again',
                'Look at acceptance.verdict and opening.json in its state directory, then run open_topic.py retry with its name.'),
     'stuck': ('service_unavailable', 'opened, and its harness did not take what came to it', 'Look at its entry; its state directory has the log of its relay.'),
 }
@@ -211,20 +213,29 @@ class Host:
                 self.troubles.append(f'opening.json of {name} cannot be read ({type(e).__name__}): that Topic is not opened')
         return out
 
+    def used(self, name):
+        """The memory that a Topic holds: what its processes wrote, not the files the kernel keeps."""
+        total = 0
+        for unit in (name, f'{name}-relay'):
+            group = systemctl('show', '-p', 'ControlGroup', '--value', unit).stdout.strip()
+            with contextlib.suppress(OSError, StopIteration):
+                stat = pathlib.Path(f'/sys/fs/cgroup{group}/memory.stat').read_text() if group else ''
+                total += next(int(line.split()[1]) for line in stat.splitlines() if line.startswith('anon '))
+        return total
+
+    @staticmethod
+    def size(path):
+        return int(run('du', '-s', '--block-size=1', path, timeout=300).stdout.split()[0]) if path.is_dir() else 0
+
     def full(self):
-        """Why no Topic can open now (in both languages), or None."""
-        running, day = len(self.running()), time.time() - DAY
-        opened = sum(at > day for *_, r in self.mine() for at in r.get('opened', []))
-        memory = next(int(line.split()[1]) for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:')) / 1024 ** 2
-        disk = shutil.disk_usage(RELEASES).free / 1024 ** 3
-        if running >= self.conf['running']:
-            return {'es': f'el máximo de Topics corriendo a la vez es {self.conf["running"]}', 'en': f'the limit of Topics running at once is {self.conf["running"]}'}
-        if opened >= self.conf['per_day']:
-            return {'es': f'el máximo de Topics que se abren en 24 horas es {self.conf["per_day"]}', 'en': f'the limit of Topics opened in 24 hours is {self.conf["per_day"]}'}
-        if memory < self.conf['memory_gb']:
-            return {'es': 'a la máquina le queda poca memoria', 'en': 'the machine is short of memory'}
-        if disk < self.conf['disk_gb']:
-            return {'es': 'a la máquina le queda poco disco', 'en': 'the machine is short of disk'}
+        """Why no Topic can open now (in both languages), or None: what the machine has, less what is kept and what one more takes."""
+        used = [self.used(name) for name in self.running()]
+        one = max([GB, *used])
+        available = next(int(line.split()[1]) for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:')) * 1024
+        if available - sum(one - u for u in used) - one < self.conf['memory_gb'] * GB:
+            return {'es': 'a la máquina no le queda memoria para otro Topic', 'en': 'the machine has no memory left for another Topic'}
+        if shutil.disk_usage(RELEASES).free - max([0, *(self.size(at / 'core') for at in self.entries().values())]) < self.conf['disk_gb'] * GB:
+            return {'es': 'a la máquina no le queda disco para otro Topic', 'en': 'the machine has no disk left for another Topic'}
         return None
 
     # ---- its files -----------------------------------------------------
@@ -409,6 +420,12 @@ class Host:
                 return False
             if not (waits or record['tries'] or record['asked'] or record['state'] == 'open' or left(at)):
                 return False
+            if record['state'] in ('open', 'served'):  # it was up, and nobody stopped it here
+                record['fell'] = [*(t for t in record['fell'] if time.time() - t < DAY), int(time.time())]
+                if len(record['fell']) > FALLS:
+                    record.update(state='failed', why=f'it opened and stopped {len(record["fell"])} times in a day')
+                    self.tell(at, record, 'failed')
+                    return False
             return self.open(name, at, record, lock.fileno())
 
     def look(self, at, record, waits):
@@ -500,7 +517,7 @@ class Host:
 
 def new_record(key, title):
     return {'conversation': key, 'name': title, 'state': 'opening', 'release': None, 'since': 0, 'tries': 0, 'asked': False, 'seen': 0, 'why': None,
-            'opened': [], 'said': {}, 'alert': None}
+            'opened': [], 'fell': [], 'said': {}, 'alert': None}
 
 
 def left(at):
@@ -552,7 +569,8 @@ def sent(a, alert):
 def publish(a, payload):
     with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
         done = run(*a['command'], input=json.dumps(payload), timeout=30)
-        return done.returncode == 0 and json.loads(done.stdout).get('incident_id') == payload['incident_id']
+        receipt = json.loads(done.stdout) if done.returncode == 0 else {}
+        return all(receipt.get(k) == payload[k] for k in ('incident_id', 'producer_id', 'revision'))
     return False
 
 
@@ -674,7 +692,7 @@ def main():
             return done.returncode
         record = json.loads((at / 'opening.json').read_text())
         # The next tick opens it: the alert stays until what came was taken.
-        host.keep(at, {**record, 'state': 'opening', 'tries': 0, 'asked': True, 'said': {}})
+        host.keep(at, {**record, 'state': 'opening', 'tries': 0, 'asked': True, 'fell': [], 'said': {}})
     return 0
 
 
