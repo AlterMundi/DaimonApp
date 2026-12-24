@@ -776,6 +776,7 @@ def v18():
         by_the_stop = events(x, 60)[-1:]
         x.j.admit('/resume', topic=60)
         ended(h, 60, 'moved')
+        wait('what waited is answered', lambda: posts(x, 60, 'a stopped answer'), 120)
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
         wait('the answer', lambda: posts(x, 60, 'the word is tamarind'), 200)
         wait('its scenario', lambda: move_of(h, 60)['scenario'] in ('passed', 'untested'), 120)

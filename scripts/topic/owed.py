@@ -9,7 +9,7 @@ import sys
 
 NOT_TAKEN = "json_extract(body, '$.phase.phase') IN ('queued', 'submitting', 'retained_unsent')"
 SQL = {'not_taken': f"SELECT count(*) FROM docs WHERE kind = 'original' AND {NOT_TAKEN}",
-       'turns': "SELECT count(*) FROM docs WHERE kind = 'turn' AND json_extract(body, '$.state.state') IS NOT 'finished'",
+       'turns': "SELECT count(*) FROM docs WHERE kind = 'turn' AND COALESCE(json_extract(body, '$.state.state'), '') NOT IN ('finished', 'withdrawn')",
        'unpublished': "SELECT count(*) FROM docs WHERE kind = 'delivery' AND coalesce(json_extract(body, '$.state.state'), '') NOT IN ('published', 'uncertain', 'resolved')"}
 
 
