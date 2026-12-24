@@ -41,7 +41,9 @@ way_back_ok() {
   local t ok was=${1:-$REL} conf=${2:-$S/entry.json.before-$REL}
   t=$(mktemp -d "${DAIMON_WAY_BACK_TMP:-/srv/development/debian/build}/way-back.XXXXXX") || return 1
   TMPDIR=$t timeout 300 $R/$was/bin/daimon-entry rollback-check $S/entry.json >$t/checked 2>$t/err
-  python3 -I "$HERE/way-back-ok.py" $t/checked $conf >$t/said 2>&1; ok=$?
+  # What the release brought in its own staged configuration goes with it.
+  set -- $t/checked "$conf"; [ -f "$S/entry.json.next-$was" ] && set -- "$@" "$S/entry.json.next-$was"
+  python3 -I "$HERE/way-back-ok.py" "$@" >$t/said 2>&1; ok=$?
   while read -r line; do log "way back: $line"; done <$t/said
   rm -rf "${t:?}"
   [ $ok = 0 ] && return 0
