@@ -72,6 +72,10 @@ pub(super) async fn run_selected(
     if let Some(existing) = store.we_status(human, entry, &selected.event_id)? {
         return Ok(existing);
     }
+    anyhow::ensure!(
+        !app.shared.engine_flag.old_engine_off(),
+        "The old engine is switched off: this Gateway starts no turn"
+    );
     let config = cfg
         .matrix_foreground(engine)
         .context("Selected native foreground route is unavailable")?;

@@ -35,6 +35,7 @@ fn flagged_app_cross(cross_engine: bool) -> (App, NamedTempFile, TempDir, FlagSt
         topics: vec!["*".into()],
         cross_engine,
         doors: Default::default(),
+        old_engine_off: false,
     }))
     .unwrap();
     for k in [A, B] {
@@ -2352,6 +2353,7 @@ async fn a_submission_sent_again_keeps_its_first_conversation() {
                 topics: vec!["*".into()],
                 cross_engine: false,
                 doors: Default::default(),
+                old_engine_off: false,
             }))
             .unwrap();
         let again = submitted(&app, &id, &page, text).await.unwrap();

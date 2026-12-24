@@ -141,6 +141,32 @@ struct Directives {
 /// The reasoning efforts the fixture takes (`--check-config`).
 pub const EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
 
+/// The profile that serves a deploy canary's conversation on the production
+/// entry: no model, no quota, and an answer that proves the whole way
+/// (docs/daimon-deploy.md, Canary).
+const CANARY: &str = "canary";
+const CANARY_EXPLANATION: &str = "Soy el topic de prueba de los despliegues: acá no converso. / This is the deploy test topic: I don't chat here.";
+
+/// The nonce daimon-deploy sent (`canary-` and 32 hexadecimal digits).
+fn canary_nonce(text: &str) -> Option<&str> {
+    text.match_indices("canary-").find_map(|(at, _)| {
+        let nonce = text.get(at..at + 39)?;
+        let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
+        nonce[7..].chars().all(hex).then_some(nonce)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn the_canary_finds_its_nonce_and_nothing_else() {
+    let nonce = format!("canary-{}", "0a".repeat(16));
+    assert_eq!(
+        canary_nonce(&format!("the canary-topic {nonce}.")),
+        Some(nonce.as_str())
+    );
+    assert_eq!(canary_nonce("canary-ñandú says canary-0a0a"), None);
+}
+
 fn parse(text: &str) -> Directives {
     let text = &scripted(text);
     let mut d = Directives::default();
@@ -869,7 +895,12 @@ impl Fixture {
             .map(|i| i.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let directives = parse(&text);
+        // The deploy canary follows nothing it reads.
+        let directives = if self.profile.name == CANARY {
+            Directives::default()
+        } else {
+            parse(&text)
+        };
         if directives.repeat_continuations {
             self.record.repeat = true;
         }
@@ -1348,6 +1379,13 @@ impl Fixture {
     }
 
     fn compose(&self, c: &Current) -> Vec<ResultPart> {
+        if self.profile.name == CANARY {
+            let asked = c.inputs.iter().find_map(|i| canary_nonce(&i.text));
+            return vec![ResultPart {
+                text: asked.map_or(CANARY_EXPLANATION.into(), |n| format!("Canary reply {n}")),
+                audience: None,
+            }];
+        }
         if c.continuation && parse(&self.goal.objective).reply_empty {
             return Vec::new();
         }

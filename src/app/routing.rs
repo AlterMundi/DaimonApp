@@ -2637,6 +2637,13 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // never held by a handler that is gone.
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     if route == crate::engine_flag::Route::Journaled {
+        if request.is_none() {
+            let source = app.shared.store.interaction_source(&i.id, human)?;
+            if source.channel == "conversation" && source.origin.message_id.is_none() {
+                let at = SessionKey::new(source.origin.chat_id, Some(source.origin.thread_id));
+                super::new_core::say_asleep(app, i.target, &source.event_id, Some(at));
+            }
+        }
         return Ok(());
     }
     // Test hook (journeys, review r11): fail right after the admission.

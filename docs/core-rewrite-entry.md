@@ -422,6 +422,40 @@ review must be done before it is switched on in production:
   redelivery in the entry, after #1580 (which corrects that decision) is on
   master, in its own PR.
 
+## The old engine off (`old_engine_off`)
+
+`old_engine_off = true` in the Gateway's `[engine_flag]` (read at its start;
+absent or `false`, nothing changes) switches the old engine off while its
+process stays as the door of Telegram and the app, the heartbeat's producer
+and the app's host. It then starts no native turn, for any conversation: no
+worker is opened, no goal is started or continued, no context is summarised by
+a model. A turn that already ran is still collected, never begun again.
+
+What a person writes to a conversation the old engine owns goes to the flag's
+journal, once and in order, and they are told where they wrote that it is
+saved and that nothing works on it yet. An app message that starts with
+`#Topic` goes to that Topic without the general: the Gateway routes it. In
+Telegram's general it waits with the general. What waits is served, in order
+and once:
+
+- by the new core, after the conversation's handover, which gives it
+  everything after the exported position. `assign` (a conversation opened with
+  no history) is refused for a Topic with anything in the journal; or
+- by the old engine, with the setting back to `false` and the Gateway started
+  again. A message sent then waits behind them.
+
+Sources the journal does not hold stay in their own store, known unsent, until
+then: the returns, alerts and tribe requests of a general the old engine
+owns, Gateway goals, workflow steps. An app command typed to such a
+conversation is refused with that reason. `/stop` with nothing waiting is
+answered at once; behind waiting messages it waits with them.
+
+Its resident consoles and active native goals are closed apart, by unit and
+session: `scripts/old_engine_close.py count PROFILE` only counts;
+`close` refuses while the setting is off or a session is busy.
+
+The drill, on a synthetic installation: `tests/core_journeys/j_shutdown.py`.
+
 ## The local door (#1694, `src/door.rs`)
 
 With a door, a conversation of the old engine hands work to #Rewrite with its

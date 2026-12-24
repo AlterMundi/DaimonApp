@@ -17,6 +17,7 @@ Profiles (A.4):
 | Profile | Declares |
 |---|---|
 | `minimal` | `resume`, native `interrupt`, `acceptance_receipt` (attestation instead of identity readback; no steer; no native goal) |
+| `canary` | minimal; follows no directive and answers `Canary reply NONCE` to daimon-deploy's canary, one explanation to anyone else: the zero-quota conversation of a production entry (docs/daimon-deploy.md) |
 | `rest` | minimal, one audience per turn, + `interrupt_at_rest`: no steer, so the core emulates it by ending the turn at rest (contract 1.11, as Antigravity over ACP) |
 | `steer` | minimal + `steer` (incorporates) |
 | `steer-declines` | minimal + `steer` that always declines |
