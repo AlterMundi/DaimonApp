@@ -32,6 +32,7 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import own_processes
 import run_scope
 
 # Fixtures run in this run's own process group with a per-run TMPDIR; both are
@@ -590,7 +591,7 @@ class Entry:
         self.kill()
         # What outlives the entry does not outlive the test: workers that
         # finish a turn.
-        subprocess.run(['pkill', '-KILL', '-f', '--', f'{self.root}/'], check=False)
+        own_processes.end(self.root, sig=signal.SIGKILL)
         if self.bot and self.own_bot:
             self.bot.close()
         if self.matrix:

@@ -22,6 +22,7 @@ import time
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+import own_processes  # noqa: E402
 from acceptance import gated  # noqa: E402
 from harness import GENERAL, OTHER, TOPIC, WAIT_SCALE, Entry, FakeBot, answers, check_j1_invariants  # noqa: E402
 from routes import ROUTES, entry_adapter  # noqa: E402
@@ -268,7 +269,7 @@ def j7_lost(route, other):
         time.sleep(0.5)
         native = next(c['native_session'] for c in e.observe()['conversations'] if c['id'] == 'topic')
         e.kill()
-        subprocess.run(['pkill', '-KILL', '-f', f'^[^ ]*/daimon-[a-z]*-adapter .*{e.root}'], check=False)
+        own_processes.end(e.root, name='daimon-[a-z]*-adapter', sig=signal.SIGKILL)
         journal = next(p for p in e.root.rglob('adapter-*.json') if native in p.name)
         damaged = journal.read_text()[:40]
         journal.write_text(damaged)
@@ -432,9 +433,9 @@ class Production:
         return next((o['outcome'] for o in self.observe()['originals'] if o['dedup'] == dedup), None)
 
     def worker(self):
-        mine = subprocess.run(['pgrep', '-f', f'^[^ ]*/daimon-[a-z]*-adapter .*{self.root}'], capture_output=True, text=True).stdout
+        mine = own_processes.find(self.root, name='daimon-[a-z]*-adapter')
         # Not the helpers it started: a worker is the entry's own child.
-        workers = [p for p in map(int, mine.split())
+        workers = [p for p in mine
                    if pathlib.Path(f'/proc/{p}/stat').read_text().rsplit(')', 1)[1].split()[1] == str(self.proc.pid)]
         assert len(workers) == 1, workers
         return workers[0]
@@ -471,7 +472,7 @@ class Production:
     def close(self):
         self.proc.kill()
         self.proc.wait(10)
-        subprocess.run(['pkill', '-f', str(self.root)], check=False)
+        own_processes.end(self.root)
         self.bot.close()
         self.log.close()
         shutil.rmtree(self.root, ignore_errors=True)

@@ -38,14 +38,17 @@ usage: j_reactions.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
 """
 import json
+import pathlib
+import re
 import signal
 import subprocess
 import time
 import urllib.error
 import urllib.request
 
+import own_processes
 from harness import run
-from j_files import CHAT, THREAD, Rig, wait
+from j_files import ADAPTER, CHAT, THREAD, Rig, wait
 
 
 def shown(x, message):
@@ -257,7 +260,7 @@ def killed_at_work():
             wait('working', lambda: '✍' in shown(x, asked))
             if worker_too:
                 x.entry.send_signal(signal.SIGSTOP)
-                subprocess.run(['pkill', '-KILL', '-f', f'daimon-reference-adapter .*{x.root}'], check=True)
+                assert own_processes.end(x.root, name=re.escape(pathlib.Path(ADAPTER).name), sig=signal.SIGKILL)
             x.entry.kill()
             x.entry.wait(10)
             x.start()
