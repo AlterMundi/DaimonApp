@@ -26,12 +26,19 @@ C9. /pending lists what waits for the person, from the core's records: a
     send was lost). It says what it leaves out, changes nothing and answers
     the paired human alone.
 C10. /clear does what /new does.
+C11. /icon changes the topic's icon to one of Telegram's own for topics, once,
+    or back to the default one; alone, or with another emoji, it lists them.
+C12. a name or an icon the paired human changes in Telegram's own interface is
+    in /status and is told the other entries, with no answer; what the bot
+    changed itself, or another person, is not taken, and says nothing.
 
 usage: j_entry_commands.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
 """
+import contextlib
 import json
 import re
+import sqlite3
 import urllib.error
 import urllib.request
 
@@ -136,9 +143,12 @@ def rename():
                    {'chat_id': CHAT - 1, 'message_thread_id': THREAD, 'name': 'Other chat'},
                    {'chat_id': CHAT, 'message_thread_id': THREAD, 'name': ''},
                    {'chat_id': CHAT, 'message_thread_id': THREAD, 'name': 'x' * 129},
-                   {'chat_id': CHAT, 'message_thread_id': THREAD, 'name': 'Icon', 'icon_custom_emoji_id': '1'}]
+                   {'chat_id': CHAT, 'message_thread_id': THREAD, 'name': 'Icon', 'icon_custom_emoji_id': '1'},
+                   {'chat_id': CHAT, 'message_thread_id': THREAD + 1, 'icon_custom_emoji_id': '1111'},
+                   {'chat_id': CHAT, 'message_thread_id': THREAD, 'icon_custom_emoji_id': 'x'},
+                   {'chat_id': CHAT, 'message_thread_id': THREAD}]
         assert [post(b) for b in refused] == [403] * len(refused)
-        assert len(x.bot.renames) == 1
+        assert len(x.bot.renames) == 1 and not x.bot.icons
 
 
 def new_session():
@@ -357,6 +367,66 @@ def pending():
         assert text.startswith('Only the paired human can ask what waits'), text
 
 
+def status(x):
+    asked = command(x, '/status')
+    [text] = wait('the status', lambda: replies(x, asked))
+    return text
+
+
+def icon():
+    with Rig() as x:
+        assert 'Icon' not in status(x)
+        for text, told in (('/icon 🚀', 'Topic icon changed to 🚀.'), ('/icon ❤', 'Topic icon changed to ❤️.'),
+                           ('/icon default', 'The topic has its default icon again.')):
+            asked = command(x, text)
+            wait(text, lambda: replies(x, asked) == [told])
+        x.restart()
+        for text in ('/icon', '/icon 🐆'):
+            asked = command(x, text)
+            [got] = wait('which there are', lambda: replies(x, asked))
+            assert got == "The icon was not changed: /icon takes `default` or one of Telegram's icons for topics: 🚀 ❤️.", got
+        assert [(i['chat_id'], i['message_thread_id'], i['icon_custom_emoji_id']) for i in x.bot.icons] == [
+            (CHAT, THREAD, '1111'), (CHAT, THREAD, '2222'), (CHAT, THREAD, '')], x.bot.icons
+        assert 'Icon: the default' in status(x) and not x.bot.renames
+        asked = command_of(x, 999, '/icon')
+        [text] = wait('refused', lambda: replies(x, asked))
+        assert text.startswith("Only the paired human can change this Topic's icon"), text
+
+
+def in_telegram():
+    with Rig() as x:
+        def known_as():
+            with contextlib.closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=20)) as db:
+                return [db.execute(sql).fetchall() for sql in ('SELECT name FROM conversations', 'SELECT name FROM renames')]
+
+        def edit(who=100, bot=False, **what):
+            return x.say(forum_topic_edited=what, kind='control' if bot else 'human', **{'from': {'id': who, 'is_bot': bot}})
+        edit(name='Plan H', icon_custom_emoji_id='1111')
+        wait('the others know it', lambda: known_as() == [[('Plan H',)], [('Plan H',)]])
+        wait('looked up', lambda: (settings(x).get('icon') or {}).get('emoji') == '🚀')
+        got = status(x)
+        assert got.startswith('Status of Plan H (new engine)') and 'Icon: 🚀' in got, got
+        # Nobody else's, and never the bot's own.
+        edit(999, name='Other')
+        edit(7, True, name='Echo', icon_custom_emoji_id='2222')
+        edit(icon_custom_emoji_id='9')
+        x.restart()
+        wait('looked up', lambda: (settings(x).get('icon') or {}).get('emoji') == '')
+        got = status(x)
+        assert got.startswith('Status of Plan H (new engine)') and 'Icon: a custom emoji' in got, got
+        asked = command(x, '/rename Plan B')
+        wait('told', lambda: replies(x, asked) == ['Topic renamed to "Plan B".'])
+        edit(7, True, name='Plan B')
+        edit(name='Plan C', icon_custom_emoji_id='')
+        wait('the last one', lambda: known_as()[0] == [('Plan C',)])
+        got = status(x)
+        assert got.startswith('Status of Plan C (new engine)') and 'Icon: the default' in got, got
+        with x.bot.lock:
+            said = [m['text'] for m in x.bot.sent if not m['text'].startswith(('Status of', 'Topic renamed'))]
+            assert (said, len(x.bot.renames), x.bot.icons) == ([], 1, []), (said, x.bot.renames, x.bot.icons)
+        assert not x.observe()['turns'], 'a model read it'
+
+
 def number(commission):
     """The number the person names it by."""
     return re.search(r'[0-9]+$', commission)[0].lstrip('0')
@@ -376,4 +446,6 @@ if __name__ == '__main__':
          ('C7 /new opens a new native session at rest only, and names the topic', new_session),
          ('C8 a command not offered is still answered', unavailable),
          ('C9 /pending lists what waits for the person and what is not confirmed', pending),
-         ('C10 /clear does what /new does: a new native session, at rest only', cleared)])
+         ('C10 /clear does what /new does: a new native session, at rest only', cleared),
+         ('C11 /icon changes the topic icon once, to one Telegram has', icon),
+         ('C12 a name or an icon changed in Telegram itself is known here, and the bot own change is not', in_telegram)])

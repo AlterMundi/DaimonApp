@@ -60,7 +60,7 @@ use daimon_engine_flag::{BotBudget, ConversationKey, Engine, FlagStore};
 use serde_json::{Value, json};
 
 use crate::http::{self, Sent};
-use crate::settings::{Outcome, Rename, Settings};
+use crate::settings::{Icon, Outcome, Rename, Settings};
 use crate::{Config, Flag, call, now, record};
 
 const TEXT_WAIT: Duration = Duration::from_secs(10);
@@ -345,6 +345,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
     // Pictures, videos and sounds refused as such, owed again as documents.
     let mut as_document: BTreeSet<DeliveryId> = BTreeSet::new();
     let mut edits = Edits::default();
+    let mut icons_at: Option<Instant> = None;
     let mut reports: PendingReports<Known> = PendingReports::new();
     let mut seen = wake.seen();
     loop {
@@ -490,6 +491,8 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
                 }
             }
         }
+        // A name or an icon the person changed in Telegram itself.
+        followed(config, flag, settings, &mut account, &mut icons_at);
         // A rename the person asked for (#1825), with the same send control.
         if !replies_owed
             && !held
@@ -942,6 +945,32 @@ fn rename(
     r: &Rename,
     account: &mut Account,
 ) -> bool {
+    // Which icon it is, before anything is claimed: nothing changes yet.
+    let icon = match r
+        .icon
+        .as_ref()
+        .filter(|_| r.outcome.is_none() && !r.posting)
+    {
+        None => None,
+        Some(asked) => match icons(config, account) {
+            Icons::Later => return true,
+            Icons::Refused(why) => {
+                let _ = amend(settings, &r.key, |x| {
+                    x.outcome = Some(Outcome::Refused { why });
+                });
+                return true;
+            }
+            Icons::Are(icons) => match chosen_icon(&icons, asked) {
+                Ok(icon) => Some(icon),
+                Err(why) => {
+                    let _ = amend(settings, &r.key, |x| {
+                        x.outcome = Some(Outcome::Refused { why });
+                    });
+                    return true;
+                }
+            },
+        },
+    };
     let r = if r.outcome.is_some() {
         r.clone()
     } else if r.posting {
@@ -965,7 +994,11 @@ fn rename(
             return true;
         }
         let (chat, thread) = config.conversation.telegram().unwrap_or((0, 0));
-        let body = json!({ "chat_id": chat, "message_thread_id": thread, "name": r.name });
+        let mut body = json!({ "chat_id": chat, "message_thread_id": thread });
+        match &icon {
+            Some(icon) => body["icon_custom_emoji_id"] = json!(icon.id),
+            None => body["name"] = json!(r.name),
+        }
         let sent = post(
             config,
             "editForumTopic",
@@ -1001,7 +1034,9 @@ fn rename(
         let kept = settings.update(|c| {
             if let Some(x) = c.rename.as_mut().filter(|x| x.key == r.key) {
                 x.outcome = Some(outcome);
-                if renamed {
+                if renamed && icon.is_some() {
+                    c.icon = icon;
+                } else if renamed {
                     c.name = Some(name);
                 }
             }
@@ -1029,6 +1064,9 @@ fn rename(
     }
     if !r.told {
         let text = match &r.outcome {
+            outcome if r.icon.is_some() => {
+                icon_told(outcome.as_ref(), settings.get().icon.as_ref())
+            }
             Some(Outcome::Renamed) => format!("Topic renamed to \"{}\".", r.name),
             Some(Outcome::Refused { why }) => format!("The topic was not renamed: {why}."),
             _ => format!(
@@ -1055,6 +1093,128 @@ fn rename(
             c.renamed = Some(r.key.clone());
         })
         .is_err()
+}
+
+/// The icons Telegram gives topics.
+enum Icons {
+    Are(Vec<Icon>),
+    /// Not now.
+    Later,
+    /// It does not give them, and why.
+    Refused(String),
+}
+
+/// Asks Telegram for them.
+fn icons(config: &Config, account: &mut Account) -> Icons {
+    let sent = post(
+        config,
+        "getForumTopicIconStickers",
+        "application/json",
+        b"{}",
+        TEXT_WAIT,
+    );
+    limit(account, &sent);
+    match sent {
+        Sent::Answered { status: 200, body } => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let all = v["result"].as_array().into_iter().flatten();
+            let icon = |s: &Value| {
+                Some(Icon {
+                    id: s["custom_emoji_id"].as_str()?.to_string(),
+                    emoji: Some(s["emoji"].as_str()?.to_string()),
+                })
+            };
+            Icons::Are(all.filter_map(icon).collect())
+        }
+        Sent::Answered { status, body } if status != 429 && (400..500).contains(&status) => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let why = v["description"].as_str().unwrap_or("no reason given");
+            Icons::Refused(format!("Telegram's icons could not be read ({why})"))
+        }
+        _ => Icons::Later,
+    }
+}
+
+/// The icon a person asked for, or which there are.
+fn chosen_icon(icons: &[Icon], asked: &str) -> Result<Icon, String> {
+    // The same emoji is written with and without its presentation mark.
+    let plain = |s: &str| s.replace('\u{fe0f}', "");
+    if matches!(asked.to_lowercase().as_str(), "default" | "reset") {
+        return Ok(Icon {
+            id: String::new(),
+            emoji: Some(String::new()),
+        });
+    }
+    let named = |i: &&Icon| i.emoji.as_deref().is_some_and(|e| plain(e) == plain(asked));
+    icons.iter().find(named).cloned().ok_or_else(|| {
+        let all: Vec<&str> = icons.iter().filter_map(|i| i.emoji.as_deref()).collect();
+        format!(
+            "/icon takes `default` or one of Telegram's icons for topics: {}",
+            all.join(" ")
+        )
+    })
+}
+
+/// What the person is told of a change of icon.
+fn icon_told(outcome: Option<&Outcome>, icon: Option<&Icon>) -> String {
+    match outcome {
+        Some(Outcome::Renamed) => match icon.and_then(|i| i.emoji.as_deref()) {
+            Some(emoji) if !emoji.is_empty() => format!("Topic icon changed to {emoji}."),
+            _ => "The topic has its default icon again.".into(),
+        },
+        Some(Outcome::Refused { why }) => format!("The icon was not changed: {why}."),
+        _ => "The change of icon may or may not have reached Telegram: look at the topic; it is not sent again.".into(),
+    }
+}
+
+/// How long an icon that could not be looked up waits for the next try.
+const ICON_AGAIN: Duration = Duration::from_secs(60);
+
+/// What the person changed in Telegram's own interface: its name is told to
+/// the other entries and the app, and its icon looked up for `/status`.
+fn followed(
+    config: &Config,
+    flag: &Flag,
+    settings: &Settings,
+    account: &mut Account,
+    looked: &mut Option<Instant>,
+) {
+    let chosen = settings.get();
+    if let Some(name) = chosen.name.filter(|_| chosen.register) {
+        let key = ConversationKey::new(&config.conversation.id);
+        match flag.with(|s| s.rename_conversation(&key, &name)) {
+            Some(Ok(())) => {
+                let _ = settings.update(|c| {
+                    if c.name.as_ref() == Some(&name) {
+                        c.register = false;
+                    }
+                });
+            }
+            Some(Err(e)) => eprintln!("daimon-entry: the new name is not registered yet: {e}"),
+            None => {}
+        }
+    }
+    let Some(icon) = chosen.icon.filter(|i| i.emoji.is_none()) else {
+        return;
+    };
+    if account.held().is_some() || looked.is_some_and(|t| t.elapsed() < ICON_AGAIN) {
+        return;
+    }
+    *looked = Some(Instant::now());
+    let emoji = match icons(config, account) {
+        Icons::Later => return,
+        Icons::Refused(_) => String::new(),
+        Icons::Are(all) => (all.into_iter())
+            .find(|i| i.id == icon.id)
+            .and_then(|i| i.emoji)
+            .unwrap_or_default(),
+    };
+    *looked = None;
+    let _ = settings.update(|c| {
+        if let Some(i) = c.icon.as_mut().filter(|i| i.id == icon.id) {
+            i.emoji = Some(emoji);
+        }
+    });
 }
 
 /// Changes the outstanding rename if it is still this one: what it is

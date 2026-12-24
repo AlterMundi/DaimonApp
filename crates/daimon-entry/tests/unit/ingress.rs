@@ -1937,3 +1937,41 @@ fn the_name_of_a_new_session_is_not_lost_in_a_crash() {
     drop(only);
     let _ = std::fs::remove_dir_all(&c.dir);
 }
+
+/// The topic changed in Telegram's own interface: by the paired human it is
+/// taken, by the bot itself or by anybody else it is not, and says nothing.
+#[test]
+fn a_topic_changed_in_telegram_is_taken_from_the_paired_human_alone() {
+    let edit = |from: Value, what: Value| {
+        let mut u = raw_update("");
+        u["message"]["from"] = from;
+        u["message"]["forum_topic_edited"] = what;
+        let kind = if u["message"]["from"]["is_bot"] == true {
+            IngressKind::Control
+        } else {
+            IngressKind::Human
+        };
+        item(&config(), &entry(EntryPoint::Telegram, kind, u))
+    };
+    let person = json!({"id": 100, "is_bot": false});
+    let is = |name: Option<&str>, icon: Option<&str>| Item::Edited {
+        name: name.map(str::to_string),
+        icon: icon.map(str::to_string),
+    };
+    let named = json!({"name": "Plan H"});
+    assert_eq!(
+        edit(person.clone(), named.clone()),
+        is(Some("Plan H"), None)
+    );
+    let icon = json!({"icon_custom_emoji_id": ""});
+    assert_eq!(edit(person, icon), is(None, Some("")));
+    for from in [
+        json!({"id": 7, "is_bot": true}),
+        json!({"id": 100, "is_bot": true}),
+        json!({"id": 999, "is_bot": false}),
+        Value::Null,
+    ] {
+        let got = edit(from.clone(), named.clone());
+        assert!(matches!(got, Item::Refused(_)), "{from}: {got:?}");
+    }
+}

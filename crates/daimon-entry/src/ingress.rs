@@ -81,6 +81,14 @@ pub(crate) enum Item {
     /// The paired human's `/rename NAME`, answered at `reply` by the
     /// Telegram writer, which makes it.
     Rename { name: String, reply: ReturnAddress },
+    /// The paired human's `/icon [EMOJI|default]`, answered the same way.
+    Icon { icon: String, reply: ReturnAddress },
+    /// The topic's name or icon, or both, as the paired human changed them in
+    /// Telegram's own interface.
+    Edited {
+        name: Option<String>,
+        icon: Option<String>,
+    },
     /// `/status`: the conversation's state, answered once at `reply`, where it
     /// was asked. It changes nothing, so it needs no sender.
     Status { reply: ReturnAddress },
@@ -499,6 +507,25 @@ fn apply(
                     rename_or_tell(core, now, &settings, &key, &name, reply)
                 })
                 .map(|_| ())
+            })
+        }
+        Item::Icon { icon, reply } => {
+            let settings = known.settings.clone();
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |core, now| {
+                    match commands::icon(&settings, &key, &icon, reply.clone())? {
+                        Some(refused) => core.notify(now, reply, refused).map(|_id| ()),
+                        None => Ok(()),
+                    }
+                })
+                .map(|_| ())
+            })
+        }
+        Item::Edited { name, icon } => {
+            let settings = known.settings.clone();
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |_, _| commands::edited(&settings, name, icon))
+                    .map(|_| ())
             })
         }
         Item::Status { reply } => {
@@ -955,6 +982,13 @@ fn command(
             },
             Err(refused) => *refused,
         },
+        ("/icon", icon) => match paired(config, author, &reply, "change this Topic's icon") {
+            Ok(_) => Item::Icon {
+                icon: icon.to_owned(),
+                reply,
+            },
+            Err(refused) => *refused,
+        },
         (new @ ("/new" | "/clear"), name) => {
             match paired(config, author, &reply, "open a new session here") {
                 Ok(author) => Item::New {
@@ -1257,7 +1291,9 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
             // The human's commands from the app's control path, as Telegram's:
             // from the sender it names, answered where they were asked. No
             // other entry point speaks for the human.
-            Some(op @ ("resume" | "renew" | "goal" | "model" | "effort" | "rename" | "new")) => {
+            Some(
+                op @ ("resume" | "renew" | "goal" | "model" | "effort" | "rename" | "icon" | "new"),
+            ) => {
                 if e.entry != EntryPoint::Web {
                     return Item::Refused(format!(
                         "{op} from {:?}: only the human's app or Telegram asks it",
@@ -1623,6 +1659,9 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     let Some(update) = u["update_id"].as_i64() else {
         return Item::Refused("a Telegram update without an id".into());
     };
+    if m["forum_topic_edited"].is_object() {
+        return edited(config, m);
+    }
     let text = m["text"]
         .as_str()
         .or_else(|| m["caption"].as_str())
@@ -1695,6 +1734,25 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         // read (Nicolás, 2026-12-19); the old engine read only its human's.
         Some(brought) => Item::Media(Box::new(incoming), brought),
         None => Item::Original(Box::new(incoming)),
+    }
+}
+
+/// The topic's name or icon changed. What the bot changed itself (a `/rename`,
+/// an `/icon`) comes back this way too and is nobody's doing here; anybody
+/// else's change but the paired human's is not taken either.
+fn edited(config: &Config, m: &Value) -> Item {
+    let from = &m["from"];
+    let by = from["id"].as_i64().map(|id| Author::Human {
+        id: HumanId::new(id.to_string()),
+    });
+    if from["is_bot"] == true || by.is_none_or(|by| by != human(config)) {
+        return Item::Refused("the topic was not changed by the paired human".into());
+    }
+    let edit = &m["forum_topic_edited"];
+    let name = edit["name"].as_str().filter(|n| !n.trim().is_empty());
+    Item::Edited {
+        name: name.map(str::to_string),
+        icon: edit["icon_custom_emoji_id"].as_str().map(str::to_string),
     }
 }
 
