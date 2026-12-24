@@ -149,6 +149,24 @@ class Plan(unittest.TestCase):
         self.assertEqual(updated["families"]["openai:sol"]["model"], "gpt-6.2-sol")
         self.assertIn("regressed:openai:sol", {p["key"] for p in problems})
 
+    def test_an_alias_pointing_older_keeps_the_family(self):
+        registry = mr.load_registry(None)
+        registry["families"]["anthropic:opus"]["model"] = "claude-opus-5-6"
+        catalog = mr.parse_claude(json.dumps([{"value": "opus", "resolved": "claude-opus-5-5", "efforts": ["low"]}]))
+        catalog["state"] = "observed"
+        updated, moves, problems, _ = mr.plan(registry, {"claude": catalog})
+        self.assertEqual(updated["families"]["anthropic:opus"]["model"], "claude-opus-5-6")
+        self.assertNotIn("anthropic:opus", {m["family"] for m in moves})
+        self.assertNotIn("regressed:anthropic:opus", {p["key"] for p in problems})
+
+    def test_an_alias_pointing_newer_still_moves_the_family(self):
+        registry = mr.load_registry(None)
+        registry["families"]["anthropic:opus"]["model"] = "claude-opus-5-5"
+        catalog = mr.parse_claude(json.dumps([{"value": "opus", "resolved": "claude-opus-5-6", "efforts": ["low"]}]))
+        catalog["state"] = "observed"
+        updated, _, _, _ = mr.plan(registry, {"claude": catalog})
+        self.assertEqual(updated["families"]["anthropic:opus"]["model"], "claude-opus-5-6")
+
 
 class Pins(unittest.TestCase):
     def test_toml_and_json_pins(self):
