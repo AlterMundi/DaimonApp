@@ -255,7 +255,10 @@ Topic to the new core instead, with its own production entry
 `"adapter": {"program": ".../daimon-reference-adapter", "profile": "canary",
 "args": []}` and `"harness": "reference"`. It calls no model and no
 network, and answers the nonce, or one explanation to anyone else. The target
-stays in `[[interaction.targets]]`, with no harness of its own. The tool needs
+stays in `[[interaction.targets]]`, with no harness of its own. A Topic that
+already ran the echo moves like any other (docs/core-rewrite-entry.md), at its
+person's next message, with a model whose adapter has that profile: the gate
+reads in the slot's command that it never had an MCP server. The tool needs
 no other setting: an `integrator_answer` carrying the nonce verifies the way
 through the Gateway's door, the flag journal, the entry and back to the app,
 and the receipt says `served_by: new_core`. That answer is shown in the app

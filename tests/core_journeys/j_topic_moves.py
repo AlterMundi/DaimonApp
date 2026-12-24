@@ -74,6 +74,12 @@ V23. the old engine is switched on again while one is being opened, and that
     fails: the old engine answers, and the person reads that.
 V24. something is under way in a Topic when it is measured: it is refused then,
     and may move soon after that ends, with nothing else happening in it.
+V25. the Topic of the deploy canary, made with Codex and answered since by the
+    echo in the slot of another harness: the gate, with its own reading of the
+    servers, finds that it had none. It moves at its person's message to the
+    reference adapter with the profile `canary`, and with the old engine off
+    the canary of daimon-deploy passes there. With another command in that
+    slot it does not move.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -1001,7 +1007,80 @@ def v24():
         report('V24 what was under way when a Topic was measured holds it only until it ends', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24}
+def v25():
+    sys.path.insert(0, str(REPO / 'deploy/daimon-deploy'))
+    import daimon_deploy
+    with moving() as (x, h):
+        topic(x, 60, 'Canary')
+        # Its turns on Codex failed without a word, as those of the real one; this host's Codex has a server that its entry has not.
+        sql(x, "UPDATE turns SET status='failed', assistant_text=NULL WHERE session_id IN (SELECT id FROM sessions WHERE thread_id=60)")
+        (h.home / '.codex').mkdir()
+        (h.home / '.codex/config.toml').write_text('[mcp_servers.mail]\ncommand = "mail"\n')
+        being, body = 'dm:being:v1:' + 'A' * 43, 'test-body'
+        status = x.root / 'body-status.py'
+        status.write_text(f'print({json.dumps(json.dumps({"schema": "dm.runtime.status/v1", "integrity": "ok", "being_ref": being, "manifest_hash": "a" * 64, "local_origin": {"embodiment_id": body, "incarnation_id": "test"}}))})\n')
+        echo = json.dumps([sys.executable, '-B', str(REPO / 'deploy/daimon-deploy/canary_worker.py')])
+        x.j.stop()
+        x.j.config.write_text(x.j.config.read_text() + f'''
+[[interaction.targets]]
+name = "Canary"
+topic_id = 60
+harness = "goose"
+[interaction.goose_foreground]
+worker_command = {echo}
+interaction_direct = true
+[interaction.goose_foreground.transport]
+command = {json.dumps([sys.executable, str(status)])}
+source = {{ kind = "body", being_ref = "{being}", embodiment_id = "{body}" }}
+timeout_seconds = 5
+''')
+        x.j.start()
+        x.j.wait_control_socket(x.j.socket)
+        sql(x, "UPDATE sessions SET codex_thread_id='native-general' WHERE thread_id=1 AND codex_thread_id IS NULL")  # where the app shows the answers
+
+        def canary():
+            r = daimon_deploy.canary(x.j.binary, str(x.j.config), {'target': 'Canary', 'timeout_seconds': 60})
+            return r['state'], r.get('served_by'), r.get('reason')
+        before = [canary(), canary()]
+        history = x.j.row('SELECT execution_harness, status, count(*) FROM turns WHERE session_id IN (SELECT id FROM sessions WHERE thread_id=60) GROUP BY 1, 2 ORDER BY 1')
+        # What the gate says of its servers and of its Home publisher is its own here.
+        gate = h.releases / 'core-one/scripts/topic_acceptance.py'
+        text = gate.read_text()
+        for was, now in (('gate.old_servers = lambda *_: set()\n', ''),
+                         ("real = {'new_topic_door': report['settings']['new_topic_door']}", "real = {k: report['settings'][k] for k in ('new_topic_door', 'mcp_servers', 'mcp:home')}")):
+            assert text.count(was) == 1, was
+            text = text.replace(was, now)
+        gate.write_text(text)
+        h.entry['adapter']['profile'] = 'canary'
+        h.model('core-one')
+        h.moves.update(models={'goose': 'model'}, transcripts={'goose': [str(h.home / 'kit')]})
+        config, other = x.j.config.read_text(), x.root / 'other/canary_worker.py'
+        other.parent.mkdir()
+        other.write_bytes((REPO / 'deploy/daimon-deploy/canary_worker.py').read_bytes())
+        x.j.config.write_text(config.replace(echo, json.dumps([sys.executable, '-B', str(other)])))  # the gate reads the file, and the Gateway has its own
+        h.configure(moves=h.moves)
+        verdict = h.state / 'daimon-open-topic/moves/60/verdict.json'
+        wait('it is measured with another command', lambda: verdict.exists() and json.loads(verdict.read_text())['why'], 90)
+        refused = json.loads(verdict.read_text())['why']
+        x.j.config.write_text(config)
+        verdict.unlink()
+        movable(x, h, 60)
+        x.j.admit('Is anybody there?', topic=60)
+        ended(h, 60, 'moved')
+        explains = lambda: posts(x, 60, 'This is the deploy test topic')  # noqa: E731
+        wait('the new core answers', explains, 150)
+        x.j.config.write_text(config.replace('harness = "goose"\n', ''))
+        since = sleeps(x)
+        after = [canary(), canary()]
+        adapter = json.loads((h.state / 'daimon-t60/entry.json').read_text())['adapter']['profile']
+        counts = {'before': before, 'history': history, 'refused': 'mcp-per-topic' in refused, 'answers': len(explains()), 'profile': adapter,
+                  'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'after': after, 'old_turns': turns(x, since)}
+        assert counts == {'before': [('verified', None, None)] * 2, 'history': [('codex', 'failed', 1), ('goose', 'completed', 2)], 'refused': True, 'answers': 1,
+                          'profile': 'canary', 'owner': 'new', 'after': [('verified', 'new_core', None)] * 2, 'old_turns': 0}, (counts, refused)
+        report('V25 the Topic of the deploy canary moves with its history, and the canary passes with the old engine off', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25}
 
 
 def alone(name):

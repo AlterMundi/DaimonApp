@@ -12,7 +12,9 @@ This script only gathers what the binary cannot know, read only:
 - the entry's configuration, for the `set` cells;
 - the MCP servers the old engine gives the topic (its Gateway's configuration,
   and the topic's own console profile), against the list of the entry: with one
-  that the entry's list lacks, `mcp_servers` is not set, and the server is named;
+  that the entry's list lacks, `mcp_servers` is not set, and the server is named.
+  A topic that only the echo of the deploy canary ever answered had none, and
+  needs no list: the command of its harness's slot says so, not a name;
 - whether the old engine ever gave it a Home publisher (`home_publisher`), from
   that same configuration and its grants, also expired ones: one it never had is
   not lost, so `mcp:home` is then set without one in the entry. What cannot be
@@ -330,6 +332,31 @@ def antigravity_servers(db, config, chat, topic):
         return unread  # Never taken as none.
 
 
+def is_echo(config, family):
+    """Whether the slot of a harness runs the echo of the deploy canary (deploy/daimon-deploy/canary_worker.py),
+    which starts no MCP server and has no Home publisher. Its command says so, and never the harness's or the topic's name."""
+    slot = config.get('interaction', {}).get(f'{family}_foreground')
+    command = slot.get('worker_command') if isinstance(slot, dict) else None
+    if not isinstance(command, list) or not all(isinstance(c, str) for c in command) or len(command) < 2:
+        return False
+    python, *options, script = command
+    return bool(re.fullmatch(r'python3?(\.\d+)?', pathlib.Path(python).name)) and set(options) <= {'-B', '-I'} \
+        and pathlib.Path(script).parts[-3:] == ('deploy', 'daimon-deploy', 'canary_worker.py')
+
+
+def only_echo(db, config, chat, topic):
+    """Whether the echo is all that ever answered in a topic, and what it has now. The harness it was
+    made with counts for nothing then, nor a turn of another one that failed without a word."""
+    ran = db.execute(f'SELECT execution_harness, status, assistant_text FROM turns WHERE session_id IN {S} ORDER BY id',
+                     {'chat': chat, 'topic': topic}).fetchall()
+    chosen = db.execute(f'SELECT harness FROM new_topic_harness WHERE session_id IN {S}', {'chat': chat, 'topic': topic}).fetchall()
+
+    def echo(harness):
+        return is_echo(config, FAMILIES.get(harness or 'codex', harness))
+    return bool(ran) and all(echo(h) for h in (ran[-1][0], *(h for (h,) in chosen))) \
+        and all(echo(h) or status == 'failed' and not said for h, status, said in ran)
+
+
 def old_servers(db, gateway, consoles, chat, topic):
     """The names of the MCP servers the old engine gives a topic, from the
     configuration its workers read. No command, path or credential is kept."""
@@ -337,6 +364,8 @@ def old_servers(db, gateway, consoles, chat, topic):
     if not names:
         return set()  # It ran nothing there.
     config, out = tomllib.loads(pathlib.Path(gateway).read_text()), set()
+    if only_echo(db, config, chat, topic):
+        return out
     # A turn that does not say its harness is of before there was another one.
     for family in sorted({FAMILIES.get(n or 'codex', n) for n in names}):
         if family == 'codex':
@@ -348,6 +377,8 @@ def old_servers(db, gateway, consoles, chat, topic):
             publisher = config['codex'].get('home_publisher')
             if publisher and publisher['chat_id'] == chat and granted(publisher, topic):
                 out.add('home_publisher')
+            continue
+        if is_echo(config, family):
             continue
         if family == 'antigravity':
             out |= antigravity_servers(db, config, chat, topic)
@@ -407,7 +438,7 @@ def old_publisher(db, gateway, consoles, chat, topic):
     sessions = [s for (s,) in db.execute(f'SELECT id FROM sessions WHERE id IN {S}', at)]
     codex = config.get('codex', {}).get('home_publisher')
     look("the Gateway's grant for Codex", lambda: bool(codex) and codex['chat_id'] == chat and grant(codex, topic))
-    if 'codex' in ran:
+    if 'codex' in ran and not only_echo(db, config, chat, topic):
         look("the host's Codex configuration", lambda: any(map(publishes, codex_servers())))
     for name, worker in sorted(config.get('interaction', {}).items()):
         command = worker.get('worker_command', []) if isinstance(worker, dict) else []
@@ -565,13 +596,13 @@ def is_arbiter(gateway, chat, topic):
     return config.get('chat_id') == chat and any(a['topic_id'] == topic for a in config.get('arbiter_topics') or [])
 
 
-def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door=None, gateway=None):
+def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door=None, gateway=None, echo=False):
     if name.startswith('gateway.'):
         # Of the Gateway, not of the entry: in its `[interaction]`, or for one of its bodies.
         config = tomllib.loads(pathlib.Path(gateway).read_text()).get('interaction') or {}
         return any(t.get(name[8:]) for t in (config, *config.values()) if isinstance(t, dict))
     if name == 'mcp_servers':
-        return bool(listed(entry)) and not missing
+        return (bool(listed(entry)) or echo) and not missing
     if name == 'mcp:home' and publisher == 'never':
         return True  # It loses nothing, and its session is told that it has none.
     if name == 'new_topic_door':
@@ -813,6 +844,9 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
                     total[n] = total.get(n, 0) + calls
         had |= {n for n, calls in seen_there.items() if calls and n != 'daimon'}
         missing = lost(had, listed(entry))
+        # The echo of the deploys had no server, and needs no list.
+        config = tomllib.loads(pathlib.Path(gateway).read_text())
+        echo = all(only_echo(db, config, *place) for place in measured)
         gave |= {f'its server {n}' for n in had if publishes(n) and not n.startswith(UNKNOWN)}
         unknown |= {n.removeprefix(UNKNOWN) for n in had if n.startswith(UNKNOWN)}
         publisher = 'had' if gave else 'unknown' if unknown else 'never'
@@ -830,7 +864,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             'catalogue_sha256': wanted['catalogue_sha256'], 'accepted_commit': record['commit'],
             'made_at': int(time.time() * 1000) if now is None else now,
             'measured': [f'{c}:{t}' for c, t in measured], 'evidence': {t: max(f.get(t, 0) for f in found) for t in sorted(terms)},
-            'settings': {s: is_set(s, entry, db, human, chat, topic, missing, publisher, door, gateway)
+            'settings': {s: is_set(s, entry, db, human, chat, topic, missing, publisher, door, gateway, echo)
                          for s in sorted({s for r in wanted['rows'] for s in r['settings']})},
             'own': bool(own or let_go or replaces),
             'words': let_go,
@@ -840,7 +874,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
                                'entry': any(map(publishes, listed(entry)))},
             # The switch of a topic that opens by itself, as this host has it now, and whether this one uses it.
             'new_topic_door': door,
-            'mcp_servers': {'old': sorted(had), 'new': sorted(listed(entry)), 'lost': missing,
+            'mcp_servers': {'echo': echo, 'old': sorted(had), 'new': sorted(listed(entry)), 'lost': missing,
                             'sessions_not_read': sorted(what for _, what in unread),
                             # Its transcript is not here: what Claude's own logs of its servers name for it, called or not.
                             'from_mcp_logs': from_logs,

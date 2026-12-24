@@ -35,7 +35,7 @@ CREATE TABLE interaction_instructions(id INTEGER, session_id INTEGER, phase TEXT
 CREATE TABLE arbiter_consultations(caller_chat INTEGER, caller_topic INTEGER, arbiter_chat INTEGER, arbiter_topic INTEGER);
 CREATE TABLE interaction_creations(entry_chat INTEGER, entry_topic INTEGER, doc TEXT, topic INTEGER);
 CREATE TABLE new_topic_harness(session_id INTEGER, harness TEXT);
-CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, execution_harness TEXT, native_thread_id TEXT, execution_native_scope TEXT, started_at TEXT, completed_at TEXT);
+CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, execution_harness TEXT, native_thread_id TEXT, execution_native_scope TEXT, started_at TEXT, completed_at TEXT, status TEXT DEFAULT 'completed', assistant_text TEXT);
 CREATE TABLE interaction_workflows(entry_chat INTEGER, entry_topic INTEGER);
 CREATE TABLE handoff_messages(chat_id INTEGER, thread_id INTEGER, message_id INTEGER, turn_id INTEGER, text TEXT);
 CREATE TABLE team_tasks(chat_id INTEGER, owner_topic INTEGER, created_by_topic INTEGER);
@@ -556,6 +556,42 @@ class Report(unittest.TestCase):
         self.assertEqual(judge(), (had, [], True, 'never'))
         profile.unlink()
         self.assertEqual(unread(), held)
+
+    def test_a_slot_that_runs_the_echo_of_the_deploys_had_no_server_by_its_command(self):
+        # Made with Codex, whose turns failed without a word; the echo answered since.
+        (self.dir / 'codex/config.toml').write_text('[mcp_servers.mail]\ncommand = "m"\n[mcp_servers.home]\ncommand = "m"\n')
+        self.db.execute("INSERT INTO interaction_creations(entry_chat, topic, doc) VALUES(100, 8, ?)",
+                        (json.dumps({'context': {'empty_profile': json.dumps({'harness': 'codex'})}}),))
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id, status) VALUES(1, 'codex', 'c', 'failed')")
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'goose', 'n')")
+        before = self.gateway.read_text()
+
+        def judge(command, slot='goose'):
+            self.gateway.write_text(f'{before}[interaction.{slot}_foreground]\nworker_command = {json.dumps(command)}\n')
+            r = self.make()
+            return r['mcp_servers']['lost'], r['settings']['mcp_servers'], r['home_publisher']['old_engine']
+        echo = '/r/deploy/daimon-deploy/canary_worker.py'
+        real = ['/usr/bin/python3', '-B', echo]
+        self.assertEqual(judge(real), ([], True, 'never'), 'and its entry has no list')
+        self.assertEqual(judge(['python3.13', echo]), ([], True, 'never'))
+        # Any other command of that slot, or the echo in the slot of another harness, is not that.
+        held = (['home', 'mail', f'{report.UNKNOWN}the own list of goose'], False, 'had')
+        for command in (['goose', 'acp'], ['/usr/bin/python3', '-B', '/r/canary_worker.py'], ['goose', echo], [*real, '--profile'],
+                        ['/usr/bin/python3', '/r/other.py', echo], [echo], [], 'python3'):
+            self.assertEqual(judge(command), held, command)
+        self.assertEqual(judge(real, 'qwen'), held)
+        # Once Codex answered there, or said something, or is what it has now, its servers count.
+        codex = (['home', 'mail'], False, 'had')
+        for change, back in (("UPDATE turns SET status = 'completed' WHERE id = 1", "UPDATE turns SET status = 'failed' WHERE id = 1"),
+                             ("UPDATE turns SET assistant_text = 'a' WHERE id = 1", 'UPDATE turns SET assistant_text = NULL WHERE id = 1'),
+                             ("INSERT INTO new_topic_harness VALUES(1, 'codex')", 'DELETE FROM new_topic_harness')):
+            self.db.execute(change)
+            self.assertEqual(judge(real), codex, change)
+            self.db.execute(back)
+        self.assertEqual(judge(real), ([], True, 'never'))
+        # Any other topic needs a list.
+        self.db.execute('DELETE FROM turns')
+        self.assertFalse(judge(real)[1])
 
     def test_a_host_with_no_codex_configuration_cannot_say_what_codex_had(self):
         (self.dir / 'codex/config.toml').unlink()
