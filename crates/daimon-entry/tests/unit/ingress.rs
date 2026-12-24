@@ -1359,7 +1359,9 @@ fn the_goal_answers_say_what_happened() {
     };
     let shown = away(GoalChange::Shown);
     assert!(
-        shown.contains("no session is open now: /goal resume makes sure that it goes on\n"),
+        shown.contains(
+            "no session is open now: /goal resume makes sure that it goes on (revision 7)"
+        ),
         "{shown}"
     );
     assert_eq!(
