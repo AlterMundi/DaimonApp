@@ -310,8 +310,8 @@ pub fn left_behind(m1: &Value, spanish: bool) -> Left {
             }
         }
     }
-    // A voice that was answered, whose sound was already gone: its words are
-    // here, and it is named apart.
+    // A voice whose sound was already gone but whose words are here is named
+    // apart.
     for e in inv.entries.values().filter(|e| {
         e.missing.is_some()
             && !left.iter().any(|l| std::ptr::eq::<Entry>(*l, *e))
@@ -344,9 +344,9 @@ pub fn left_behind(m1: &Value, spanish: bool) -> Left {
             person.push_str("\n\n");
         }
         person.push_str(if spanish {
-            "Aparte, de esto no quedó copia del sonido desde antes de la mudanza; el texto sí está, y tuvo su respuesta:"
+            "Aparte, de esto no quedó copia del sonido desde antes de la mudanza; el texto sí está:"
         } else {
-            "Apart from that, of this no copy of the sound is left since before the move; its words are here, and it had its answer:"
+            "Apart from that, of this no copy of the sound is left since before the move; its words are here:"
         });
         person.push_str(&apart);
     }

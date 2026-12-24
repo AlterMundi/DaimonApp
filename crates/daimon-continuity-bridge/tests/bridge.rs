@@ -2751,7 +2751,7 @@ mod mapping {
         capture(
             "said",
             "foreground",
-            json!(1),
+            json!(null),
             "prune the lemon tree",
             at + 120,
         );

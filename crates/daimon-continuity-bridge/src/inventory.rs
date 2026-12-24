@@ -155,6 +155,8 @@ pub struct Entry {
     /// When the sound of this voice was measured as already missing, before
     /// the move (`missing_since_before` of the bundle).
     pub missing: Option<String>,
+    /// A voice of the app whose words are recorded nowhere.
+    pub unheard: bool,
 }
 
 /// A row of the old store, as the closing act addresses it.
@@ -178,7 +180,7 @@ impl Entry {
         self.origin == "app input"
             && self.carried == Some("voice")
             && self.state != "settled"
-            && (self.missing.is_some() || self.text.trim().is_empty())
+            && self.unheard
     }
 
     /// Still to be done in the old store: kept unsent, queued or held.
@@ -399,6 +401,7 @@ pub fn inventory(m1: &Value) -> Inventory {
                     .or_else(|| m["audio"]["duration"].as_u64()),
                 fate: None,
                 missing: None,
+                unheard: false,
             },
         );
     }
@@ -418,7 +421,8 @@ pub fn inventory(m1: &Value) -> Inventory {
         let voice = doc.get("voice").is_some_and(Value::is_object);
         let missing = missing_since(m1, &key).filter(|_| voice);
         let mut said = text(doc.get("text"));
-        if let Some(at) = missing.as_ref().filter(|_| said.trim().is_empty()) {
+        let unheard = voice && said.trim().is_empty();
+        if let Some(at) = missing.as_ref().filter(|_| unheard) {
             // Its mark travels as its words, so that nobody reads it later as
             // something the new core lost.
             said = format!(
@@ -450,6 +454,7 @@ pub fn inventory(m1: &Value) -> Inventory {
                     .and_then(wav_seconds),
                 fate: None,
                 missing,
+                unheard,
             },
         );
     }
@@ -590,6 +595,7 @@ pub fn inventory(m1: &Value) -> Inventory {
                     None
                 },
                 missing: None,
+                unheard: false,
             },
         );
     }
@@ -642,6 +648,7 @@ pub fn inventory(m1: &Value) -> Inventory {
                 seconds: None,
                 fate: None,
                 missing: None,
+                unheard: false,
             },
         );
     }
@@ -673,6 +680,7 @@ pub fn inventory(m1: &Value) -> Inventory {
                 seconds: None,
                 fate: None,
                 missing: None,
+                unheard: false,
             },
         );
     }
