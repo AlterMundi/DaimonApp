@@ -418,8 +418,9 @@ pub fn during_turn(text: &str) -> String {
     format!("{DURING_TURN}\n\n{text}")
 }
 
-/// The project a turn works for (1.18, #1914), as the core read it from the
-/// project's own repository. Context for the work, attributed to its project
+/// What a turn is told of a project (1.18, #1914): the one it works for, as the
+/// core read it from the project's own repository, or, without a `brief`, only
+/// where the project of work that comes back to it stands. Context for the work, attributed to its project
 /// and placed under the standing identity: it changes neither the identity,
 /// nor permissions, destination or policy, whatever its text says.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -438,8 +439,10 @@ pub struct ProjectContext {
     pub guide: Option<String>,
     /// What the harness's own subagents are given, by the harness's own
     /// mechanism; the adapter answers whether it can
-    /// ([`AdapterEvent::ProjectGiven`]).
-    pub brief: String,
+    /// ([`AdapterEvent::ProjectGiven`]). Absent: the turn does not work for
+    /// this project, so nobody is given it as their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
 }
 
 /// Why a continuation was refused.

@@ -6,7 +6,8 @@ Bot API.
 
 P1. a request about a project reaches Claude with the guide the project
     declares, at one commit; its subagent has it too; the answer says the
-    revision and that it is current.
+    revision and that it is current. Whoever asked works for no project: it is
+    told of that one in words, and its own subagent is given nothing of it.
 P2. the same, asked of Codex.
 P3. the guide changes while a turn runs, and again while the process is down
     in the middle of one: each answer is delivered once and told as not
@@ -27,7 +28,8 @@ P9. a hostile repository (line ends of every kind in a file, a line end in a
 P11. a conversation that works for one project asks one that works for
     another, which nobody names, and its own project's guide changes meanwhile:
     the turn that answers is of the project that asked, and the person reads in
-    Telegram, once, that its guide changed. Claude and Codex.
+    Telegram, once, that its guide changed; its subagents have that project
+    and nothing of the other. Claude and Codex.
 
 usage: project_checks.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and the adapters are taken from beside them)
@@ -150,7 +152,7 @@ def given(node, kind='answer'):
 def asks(route, asker):
     with entries(('Alpha', asker), ('Beta', route)) as (project, alpha, beta):
         head = project.head()
-        alpha.say('Ask [fixture:consult=Beta,about=the net,consulted_do=subagent+reply=It goes]')
+        alpha.say('Ask [fixture:consult=Beta,about=the net,consulted_do=reply=It goes STARTS_A_SUBAGENT]')
         [o] = wait('the request at Beta', lambda: asked(beta))
         assert o['text'].startswith('[project: alpha-net]\n'), o
         [back] = wait('the answer at Alpha', lambda: answers(alpha, 'Beta') or answers(alpha, beta.key), 40)
@@ -162,9 +164,15 @@ def asks(route, asker):
         assert 'Long history.' not in prompt, prompt
         [sub] = subagents(beta)
         assert sub and head in sub and 'The first stage.' in sub and len(sub) < 10_000, sub
-        # Whoever asked does not work for it: told where it is, not given it.
+        # Whoever asked does not work for it: told where it is, not given it,
+        # and its subagents have nothing of it.
         wait('the turn of the answer', lambda: any(says in p for p in prompts(alpha)))
         assert not any(CRITERION in p for p in prompts(alpha)), prompts(alpha)
+        [read] = [p for p in prompts(alpha) if says in p]
+        assert '[Project alpha-net: this turn does not work for it]' in read, read
+        wait('its subagent', lambda: subagents(alpha))
+        wait('its end', lambda: not running(alpha))
+        assert set(subagents(alpha)) == {None}, subagents(alpha)
 
 
 def works_for(node, name='The Net'):
@@ -356,7 +364,7 @@ def between(route, other):
         # prompt, which with the guide would go by reference.
         alpha.say('Begin [fixture:reply=begun]')
         wait('the first turn', lambda: 'begun' in given(alpha) and not running(alpha), 40)
-        alpha.say('Ask [fixture:consult=Beta,consulted_do=slow=2500+reply=It goes]')
+        alpha.say('Ask [fixture:consult=Beta,consulted_do=slow=2500+reply=It goes STARTS_A_SUBAGENT]')
         wait('the turn at Beta', lambda: running(beta) and any('reply=It goes' in p for p in prompts(beta)), 40)
         head = project.write({'docs/criteria/one.md': 'Judge the second way.\n'})
         [back] = wait('the answer at Alpha', lambda: answers(alpha, 'Beta') or answers(alpha, beta.key), 40)
@@ -367,6 +375,10 @@ def between(route, other):
         assert (of['id'], of['revision'], of['given']) == ('alpha-net', head, True), of
         [prompt] = [p for p in prompts(alpha) if '[Project beta-net' in p]
         assert 'It goes' in prompt and 'Judge the second way.' in prompt, prompt
+        # The subagents of both turns are of the project of whoever asked.
+        subs = subagents(alpha)
+        assert len(subs) == 2 and 'Judge the second way.' not in subs[0] and head in subs[1], subs
+        assert all(s.startswith('[Project alpha-net: current context]') and 'beta-net' not in s for s in subs), subs
 
         def read():
             """What the person reads of it in Telegram."""

@@ -308,8 +308,9 @@ impl Core {
     }
 
     /// The project of a turn that starts now, and what the harness is given
-    /// of it. What the work that comes back was done for is told apart, and
-    /// never becomes the turn's.
+    /// of it. Both have as their own the project fixed in [`Work::project`],
+    /// or none. What the work that comes back was done for is told apart, in
+    /// words, and never becomes the turn's.
     pub(crate) fn project_for_turn(
         &mut self,
         sid: &SessionId,
@@ -434,7 +435,7 @@ impl Core {
                 revision,
                 status,
                 guide: guide.filter(|_| whole).map(|g| g.text),
-                brief,
+                brief: works.then_some(brief),
             },
         )
     }
@@ -513,7 +514,7 @@ impl Core {
         ProjectContext {
             id: a.project.clone(),
             revision: guide.map(|g| g.revision.clone()),
-            brief: short(&a.project, guide, unverified, &status),
+            brief: Some(short(&a.project, guide, unverified, &status)),
             status,
             guide: None,
         }

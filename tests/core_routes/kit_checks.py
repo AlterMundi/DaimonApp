@@ -281,6 +281,9 @@ K96 A compaction of the harness's own context is told to the core with its
     none (#1802).
 K100 The adapter reports the models that the harness itself lists, for the entry
     to check a person's choice, and Codex gets the chosen effort.
+K104 The subagents of a turn are given the project it works for, never one of
+    work that comes back to it, nor what an earlier turn left; a harness that
+    gives them nothing asks its session to pass on only its own (#1914).
 K101 The report tool, called by the harness, opens something for the person
     and closes it; it stays in /pending when the entry starts again, and what
     they take off is told to the harness once.
@@ -3922,6 +3925,32 @@ def k102(route):
             assert r['parts'] == [], r
 
 
+def k104(route):
+    """What the adapter keeps for the subagents, turn after turn."""
+    def told(*names, own):
+        first, *rest = names
+        return {'id': first, 'revision': 'r1', 'status': '\n'.join(['Where it stands.', *(f'Project {n}: so does it.' for n in rest)]),
+                **({'brief': f'The criteria of {first}.'} if own else {})}
+    with Agy((), route) as a:
+        a.open()
+        for tid, project in (('t1', told('beta', own=True)), ('t2', told('beta', 'alpha', own=True)),
+                             ('t3', told('alpha', own=False)), ('t4', told('alpha', 'gamma', own=False)), ('t5', None)):
+            prepare, commit = turn(tid, f'Work of {tid} [fixture:subagent]')
+            a.w.send({**prepare, **({'project': project} if project else {})})
+            a.w.send(commit)
+            assert answer(a.outcome(tid))
+            [prompt] = [t for t in history(a) if f'Work of {tid}' in t]
+            own = tid in ('t1', 't2')
+            assert ('[Project beta: current context]' in prompt) == own, prompt
+            assert ('[Project alpha: this turn does not work for it]' in prompt) == (tid in ('t3', 't4')), prompt
+            by_hand = 'does not give this to your own subagents' in prompt
+            if route != 'acp-antigravity':
+                sub = a.record()['subagents'][-1]
+                assert not by_hand and ('The criteria of beta.' in sub and 'alpha' not in sub if own else sub is None), (tid, sub)
+            else:
+                assert by_hand == own, prompt
+
+
 def k97(route):
     objective = 'Ship one release for all topics, with the planner and executor the human chose'
     with Agy((), route) as a:
@@ -4723,6 +4752,8 @@ def main():
                        for r in ('codex', 'claude-sdk', 'claude-agent-sdk', 'acp-antigravity')),
                      *((f'K101 {r}: the report tool opens and closes what waits for the person, also across a restart', lambda r=r: k101(r))
                        for r in ('codex', 'claude-sdk')),
+                     *((f'K104 {r}: only the project a turn works for goes to its subagents', lambda r=r: k104(r))
+                       for r in ('codex', 'claude-sdk', 'acp-antigravity')),
                      ('K70 what may have been given is on the disk before it is given', k70),
                      ('K77 what may have been given is no proof of a native session', k77),
                      ('K78 nothing a dead worker left runs when the next one opens', k78),
