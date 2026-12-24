@@ -679,6 +679,9 @@ jobs:
           set -o pipefail
           python3 -B tests/core_journeys/j_reverse_door.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-reverse-door.txt" j_reverse_door
           python3 -B tests/core_journeys/j_unattended_asks.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-reverse-door.txt" j_unattended_asks
+          # The Heartbeat's lanes for the Integradora; this journey takes telecodex from beside the entry.
+          cp target/release/telecodex target/debug/telecodex
+          python3 -B tests/core_journeys/j_integradora_duties.py target/debug/daimon-entry target/debug/daimon-reference-adapter 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-reverse-door.txt" j_integradora_duties
       - name: Keep the cases that passed, for the v1 acceptance check (#1638)
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
@@ -1279,7 +1282,7 @@ jobs:
           TEXT: ${{ needs.scope.outputs.text }}
         run: |
           not_run=
-          if [ "$TEXT" != true ]; then not_run=j_flip_old,j_rewrite_entry,j_publication,j_app_stream,j_entry_handover,j_integradora_bridge,j_reverse_door,j_unattended_asks; fi
+          if [ "$TEXT" != true ]; then not_run=j_flip_old,j_rewrite_entry,j_publication,j_app_stream,j_entry_handover,j_integradora_bridge,j_integradora_duties,j_reverse_door,j_unattended_asks; fi
           python3 -B scripts/v1_acceptance.py --summary --not-run "$not_run" --record "$RUNNER_TEMP/v1-acceptance-record.json" --ran v1-ran/*/*.txt
       # What a release and a topic's move ask for (scripts/v1_acceptance.py
       # --release, scripts/topic_acceptance.py): only a complete run writes it.
