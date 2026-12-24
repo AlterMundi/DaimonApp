@@ -14,10 +14,12 @@ M2. An old exchange is already in the memory, and a model answers with it all
     a second time: whoever runs the hand consolidate drops it.
 usage: j_harvest_move.py <daimon-entry> <daimon-reference-adapter> <old engine> <daimon-engine-flag> <daimon-memory-kit checkout>
 """
+import contextlib
 import datetime as dt
 import json
 import pathlib
 import re
+import sqlite3
 import sys
 
 from dmk_sleep import BEING, DmkSleep
@@ -51,7 +53,6 @@ class Moved(DmkSleep, Rig):
             self.prepare(DMK, FLAG, KEY, self.old.root / 'state.sqlite', wait)
             for text in NEW:
                 self.lives(text)
-            self.new_lived = dt.datetime.now(dt.timezone.utc)
         except BaseException:
             print(self.tail())
             self.close()
@@ -66,6 +67,12 @@ class Moved(DmkSleep, Rig):
     def lives(self, text):
         update = self.old.admit(text)
         wait(f'the new core answers {text!r}', lambda: self.original(f'tg:{update}')['outcome'] == 'settled', 60)
+
+    def first_turn(self):
+        """When the first turn lived in the new core started, as its store says."""
+        with contextlib.closing(sqlite3.connect(self.root / 'entry' / 'core.sqlite', timeout=10)) as db:
+            [(at,)] = db.execute("SELECT min(json_extract(body, '$.started_at')) FROM docs WHERE kind = 'turn'")
+        return dt.datetime.fromtimestamp(at / 1000, dt.timezone.utc)
 
     def asks(self):
         """One sleep: its request, and what the session that is asked holds."""
@@ -83,7 +90,8 @@ def from_the_move():
         x.remembers(('Bread', 'A mill by the river brings the neighbours.'))
         request, question, holds = x.asks()
         assert [t for t in OLD if t in holds] == OLD[-6:] and all(t in holds for t in NEW), holds[:3000]
-        assert x.old_lived < since(question) <= x.new_lived, (x.old_lived, question[:300], x.new_lived)
+        first = x.first_turn()  # the whole of it is in the question, not only the turns after it
+        assert x.old_lived < since(question) <= first, (x.old_lived, question[:300], first)
         assert 'Nothing said before that moment is asked' in question, question[:600]
         [plan] = x.root.glob('harvest/nights/*/plan.json')
         plan = json.loads(plan.read_text())
