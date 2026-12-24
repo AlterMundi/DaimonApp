@@ -270,6 +270,7 @@ class Host:
             theirs = [self.entry['conversation']['id'].split(':')[1], *(self.entry[k].split(':')[-1].split('/')[0] for k in ('telegram', 'status'))]
             mine = [thread, relay, status]
             entry = {k: v for k, v in self.entry.items() if k not in ('handover', *self.conf['drop'])}
+            entry['opened_by_itself'] = True  # it is told what this release does not show yet
             servers = self.entry['adapter'].get('mcp_servers')
             if servers:
                 entry['adapter'] = {**entry['adapter'], 'mcp_servers': str(self.model / 'mcp-servers.json')}  # whatever its name was
