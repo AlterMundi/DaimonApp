@@ -48,6 +48,38 @@ pub fn shortened(text: &str, limit: usize, mark: &str) -> String {
     format!("{}{mark}", first.trim_end())
 }
 
+/// `text`, or `mark` and its end when it takes more than `limit` UTF-16 code
+/// units, both in the limit; it begins at a word where there is one near.
+/// Nothing when only a few would fit.
+#[must_use]
+pub fn ending(text: &str, limit: usize, mark: &str) -> String {
+    const FEW: usize = 40;
+    if text.encode_utf16().count() <= limit {
+        return text.to_owned();
+    }
+    if limit < FEW {
+        return String::new();
+    }
+    let mut room = limit - mark.encode_utf16().count();
+    let mut from = text.len();
+    let mut word = None;
+    for (at, c) in text.char_indices().rev() {
+        let Some(left) = room.checked_sub(c.len_utf16()) else {
+            break;
+        };
+        room = left;
+        from = at;
+        if c.is_whitespace() {
+            word = Some(at);
+        }
+    }
+    // The first word may be cut, and a mark may lack its letter: from the
+    // next one, unless it is a long way.
+    let from = word.filter(|w| w - from <= limit / 4).unwrap_or(from);
+    let rest = text[from..].trim_start_matches(|c: char| c.is_whitespace() || attached(c));
+    format!("{mark}{rest}")
+}
+
 /// Splits `text` into ordered parts of at most `limit` UTF-16 code units
 /// each, whose concatenation is `text` exactly. A part ends after a blank
 /// line, a line break or a space in its second half when there is one, and

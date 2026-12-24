@@ -1606,7 +1606,7 @@ What a turn says while it runs stands in one silent message: each text it
 completes is added to it by an edit, and nothing is taken away, save an answer
 that was there already. Past 4,096 characters the next text begins a new one.
 The answer is a message of its own, which notifies, and so is what answers a
-message sent during the turn. A turn with one text has no progress message.
+message sent during the turn. A turn with one text keeps no progress message.
 
 A text waits 2 s before it goes in, for it may be the answer, and those that
 come meanwhile go in the same write. An answer that was already in is sent and
@@ -1634,9 +1634,30 @@ line like `Working · 12 min · 2 tools running`. It is written at most every
 30 s, gives way to the next text, and goes when the turn ends. That a message
 may hold it is stored before the edit, so a restart takes it out too. How many
 tools run is what the adapter says (`work.tools`, contract 1.16); without it the
-line has state and time only. A turn that has completed no text has no progress
-message and so no line: the person sees "typing" meanwhile. A line brings no
-deleted message back: the next text does.
+line has state and time only. A line brings no deleted message back: the next
+text does.
+
+**The text being written.** Above that line, and only with it, stands what the
+turn is writing now: its latest draft, or the draft's end after "… " when the
+whole does not fit. So it is seen after 10 s of quiet and renewed at most every
+30 s, under the same limits as the line. It is no delivery and no state is kept
+of it: after a restart it is seen again once the harness writes more.
+
+- **No text completed yet:** the person sees "typing" for the first 10 s. If the
+  turn is writing by then, the draft begins the turn's silent progress message,
+  and the first text it completes takes the draft's place there. A turn that
+  writes nothing gets no message.
+- **The answer:** it is sent as always, and only once it is there does what was
+  shown of it go (the message is deleted when it holds nothing else).
+- **A Stop, or a turn that ends without an answer:** the draft goes, the
+  completed texts stay.
+- **Lost while that first message is sent** (a restart, or no answer from
+  Telegram): it may be there and its id is not known, so it stays as it was and
+  no other is sent for a draft. The next completed text begins a new one.
+
+Claude, Codex, Muse, Antigravity (SDK) and the ACP adapter all give drafts.
+Over ACP, Antigravity gives none while it is not proven which work of the
+session a message belongs to.
 
 The relay lets an edit or a deletion reach only a message that it sent to this
 conversation itself; it knows them from its log after a restart. A relay of

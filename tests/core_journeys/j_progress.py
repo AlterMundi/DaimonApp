@@ -25,6 +25,13 @@ P13. quiet for 10 s, the message ends with a line of state, time and tools;
      the turn, also when the entry is killed while it stands.
 P14. a Stop in the middle: what was shown stays, nothing comes as an answer,
      and the next turn has a message of its own.
+P15. what the turn is writing stands above that line, at its pace; a turn that
+     has completed no text gets its silent message that way, and the text that
+     is completed takes its place there.
+P16. an answer seen while it was written is sent before that goes; so it is
+     when the entry is killed meanwhile.
+P17. past the limit of a message the end of what is being written is shown.
+P18. a Stop, and a turn that ends with no answer, leave nothing half written.
 P12. the relay lets edits and deletions reach only messages it sent here.
 
 usage: j_progress.py <daimon-test-entry> <daimon-reference-adapter>
@@ -176,6 +183,73 @@ def stopped():
         x.say('Again [fixture:texts=New.+Done.,every=2500,linger=100]')
         wait('the next answer', lambda: 'Done.' in loud(x))
         assert shown(x)[0] == got[0] and 'New.' in shown(x)[held:], shown(x)
+
+
+WRITING = 'Writing it'
+
+
+def being_written():
+    with Rig() as x:
+        x.say('Go [fixture:texts=One.+Second text.+Built.,every=24000,linger=300,typed]')
+        told(x, 'One.')
+        wait('the half of the next', lambda: shown(x) and shown(x)[0].startswith('One.\n\nSecond\n\nWorking · '), 25)
+        told(x, 'One.', 'Second text.')
+        quiet(x)
+        assert shown(x) == ['One.\n\nSecond text.', 'Built.'] and loud(x) == ['Built.'], shown(x)
+        said = [d['text'] for d in x.observe()['deliveries']]
+        assert sorted(said) == ['Built.', 'One.', 'Second text.'], said
+
+
+def written_first():
+    with Rig() as x:
+        x.say(f'Go [fixture:draft={WRITING},slow=24000,reply=The answer.]')
+        wait('what it writes', lambda: any(t.startswith(f'{WRITING}\n\nWorking · ') for t in shown(x)), 20)
+        assert loud(x) == [], loud(x)
+        quiet(x)
+        wait('nothing half written', lambda: shown(x) == ['The answer.'])
+        assert loud(x) == ['The answer.'], loud(x)
+        got = [w['x_method'] for w in writes(x)]
+        assert got == ['sendMessage', 'sendMessage', 'deleteMessage'], got
+    with Rig() as x:
+        x.say(f'Go [fixture:draft={WRITING},slow=26000,reply=The answer.]')
+        wait('what it writes', lambda: any(WRITING in t for t in shown(x)), 20)
+        time.sleep(1)
+        x.entry.kill()
+        died(x)
+        wait('only the answer', lambda: shown(x) == ['The answer.'], 60)
+    with Rig() as x:
+        # Killed once Telegram has it and before its id is kept: no other one.
+        killing(x, 'sendMessage', WRITING)
+        x.say(f'Go [fixture:draft={WRITING},slow=26000,reply=The answer.]')
+        died(x)
+        wait('the answer', lambda: 'The answer.' in shown(x), 60)
+        quiet(x)
+        assert len(shown(x)) == 2 and loud(x) == ['The answer.'], shown(x)
+
+
+def its_end():
+    with Rig() as x:
+        x.say('Go [fixture:draft=A~9000,slow=24000,reply=The answer.]')
+        wait('its end', lambda: any(t.startswith('… xxx') and 'Working · ' in t for t in shown(x)), 20)
+        assert 4000 < len(shown(x)[0]) <= 4096, len(shown(x)[0])
+        quiet(x)
+        wait('nothing half written', lambda: shown(x) == ['The answer.'])
+
+
+def nothing_half_written():
+    with Rig() as x:
+        x.say(f'Go [fixture:draft={WRITING},slow=40000,reply=The answer.]')
+        wait('what it writes', lambda: any(WRITING in t for t in shown(x)), 20)
+        x.say('/stop', control={'command': '/stop', 'args': ''})
+        wait('the word of it', lambda: any(t.startswith('Stopped.') for t in shown(x)))
+        wait('nothing half written', lambda: not any(WRITING in t or 'ing ·' in t for t in shown(x)))
+        time.sleep(2)
+        assert not any('The answer.' in t for t in shown(x)), shown(x)
+    with Rig() as x:
+        x.say(f'Go [fixture:draft={WRITING},slow=24000,reply_empty]')
+        wait('what it writes', lambda: any(WRITING in t for t in shown(x)), 20)
+        quiet(x)
+        wait('nothing half written', lambda: not any(WRITING in t or 'ing ·' in t for t in shown(x)))
 
 
 def past_the_limit():
@@ -357,4 +431,8 @@ if __name__ == '__main__':
          ('P11 killed around the answer, it is there once', killed_around_the_answer),
          ('P13 a quiet turn has a last line of state, time and tools, and it goes', status_line),
          ('P14 a Stop in the middle leaves what was shown, and nothing comes as the answer', stopped),
+         ('P15 what the turn is writing is seen in its progress message', being_written),
+         ('P16 an answer seen while it was written is sent before that goes', written_first),
+         ('P17 past the limit the end of what is being written is seen', its_end),
+         ('P18 a Stop or a turn with no answer leaves nothing half written', nothing_half_written),
          ('P12 the relay edits and deletes only what it sent here', relay_filter)])

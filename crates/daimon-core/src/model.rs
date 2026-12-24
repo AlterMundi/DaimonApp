@@ -778,7 +778,8 @@ pub struct StatusLine {
     /// The message that may hold it now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// A message that is gone, or takes no edit: it gets none.
+    /// A message that is gone, or takes no edit: it gets none. Empty: one
+    /// that was sent for the line and whose id never came.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub never: Option<String>,
 }

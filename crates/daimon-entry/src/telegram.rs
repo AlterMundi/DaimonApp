@@ -271,7 +271,11 @@ impl Report for Known {
             Self::ProgressUnacknowledged(ids) => format!("progress unacknowledged {}", names(ids)),
             Self::ProgressGone(ids, _) => format!("progress gone {}", names(ids)),
             Self::ProgressRefused(ids) => format!("progress refused {}", names(ids)),
-            Self::Line(w, _) => format!("status line of message {}", w.message),
+            Self::Line(w, _) => format!(
+                "status line of {} in message {}",
+                w.turn.0,
+                w.message.as_deref().unwrap_or("(new)")
+            ),
             Self::ProgressRemoved(ids) => format!("progress removed {}", names(ids)),
             Self::TopicPosted(id, _) => format!("topic posted {}", id.0),
             Self::TopicUnsent(id) => format!("topic unsent {}", id.0),
@@ -635,6 +639,15 @@ fn edited(sent: &Sent) -> Edited {
     }
 }
 
+/// The id of the message that this answer says was sent.
+fn new_message(sent: &Sent) -> Option<String> {
+    let Sent::Answered { status: 200, body } = sent else {
+        return None;
+    };
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    v["result"]["message_id"].as_i64().map(|m| m.to_string())
+}
+
 /// Where a progress message is, to edit or to delete it.
 fn standing(to: &ReturnAddress, message: &str) -> Value {
     json!({
@@ -706,11 +719,7 @@ fn progress(
         }
     } else {
         match sent {
-            Sent::Answered { status: 200, body } => {
-                let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let message = v["result"]["message_id"].as_i64().map(|m| m.to_string());
-                Known::Progress(ids.clone(), message)
-            }
+            Sent::Answered { status: 200, .. } => Known::Progress(ids.clone(), new_message(&sent)),
             Sent::Refused | Sent::Answered { status: 429, .. } => {
                 Known::ProgressUnsent(ids.clone())
             }
@@ -786,18 +795,39 @@ fn line(
             return Some(false);
         }
     }
-    let mut body = standing(&w.to, &w.message);
-    body["text"] = json!(w.text);
+    // One that holds nothing else is deleted; the first one is silent.
+    let mut body = (w.message.as_ref()).map_or_else(|| place(&w.to), |m| standing(&w.to, m));
+    let method = match &w.message {
+        Some(_) if w.text.is_empty() => "deleteMessage",
+        Some(_) => "editMessageText",
+        None => {
+            body["disable_notification"] = json!(true);
+            "sendMessage"
+        }
+    };
+    if !w.text.is_empty() {
+        body["text"] = json!(w.text);
+    }
     let bytes = body.to_string();
     let sent = post(
         config,
-        "editMessageText",
+        method,
         "application/json",
         bytes.as_bytes(),
         PROJECTION_WAIT,
     );
     limit(account, &sent);
     let answer = edited(&sent);
+    if w.message.is_none() {
+        let end = match (answer, new_message(&sent)) {
+            (Edited::Done, Some(message)) => StatusEnd::Sent(message),
+            (Edited::Later | Edited::Refused(_), _) => StatusEnd::Unsent,
+            // Perhaps there, and nobody can say which it is: no other is sent.
+            _ => return Some(true),
+        };
+        reports.hold(Known::Line(w, end));
+        return record(handle, reports);
+    }
     edits.answered(&answer);
     let end = match answer {
         Edited::Done => StatusEnd::Done,
@@ -805,7 +835,7 @@ fn line(
         Edited::Refused(status) => {
             eprintln!(
                 "daimon-entry: status line of message {} not written ({status})",
-                w.message
+                w.message.as_deref().unwrap_or_default()
             );
             StatusEnd::Never
         }

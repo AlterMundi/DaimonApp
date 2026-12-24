@@ -43,6 +43,7 @@
 //! | `consulted_private=HUMAN` | the consulted side adds a part only HUMAN may see |
 //! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
 //! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
+//! | `typed` | with `texts`: while the next one is awaited, send its first half as a draft |
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
 //! | `background=MS` | report a background task of the harness as the turn ends, which ends (and is recorded as ended) MS later |
 //! | `texts=A+B` | complete each of these messages while it runs, `every` MS (100) apart, and end `linger` MS (40) after the last, which is the answer, saying that `tools` run; `A~900` is A and filling up to 900 characters |
@@ -121,6 +122,7 @@ struct Directives {
     steer_ack_late: bool,
     draft: Option<String>,
     texts: Vec<String>,
+    typed: bool,
     every_ms: Option<u64>,
     linger_ms: Option<u64>,
     tools: Option<u32>,
@@ -182,8 +184,9 @@ fn parse(text: &str) -> Directives {
                 "consulted_private" => d.consulted_private = Some(value),
                 "private_only" => d.private_only = Some(value),
                 "steer_ack_late" => d.steer_ack_late = true,
-                "draft" => d.draft = Some(value),
+                "draft" => d.draft = Some(filled(&value)),
                 "texts" => d.texts = value.split('+').map(filled).collect(),
+                "typed" => d.typed = true,
                 "every" => d.every_ms = value.parse().ok(),
                 "tools" => d.tools = value.parse().ok(),
                 "linger" => d.linger_ms = value.parse().ok(),
@@ -1084,6 +1087,12 @@ impl Fixture {
                 turn: turn.clone(),
                 spend: Spend::default(),
                 tools: c.directives.tools,
+            });
+        }
+        if let Some(next) = (texts.get(number as usize + 1)).filter(|_| c.directives.typed) {
+            Self::emit(&AdapterEvent::Progress {
+                turn: turn.clone(),
+                text: next.chars().take(next.chars().count() / 2).collect(),
             });
         }
         let (after, next) = if number as usize + 1 < texts.len() {

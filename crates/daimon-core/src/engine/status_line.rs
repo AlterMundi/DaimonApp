@@ -3,38 +3,51 @@
 //! a while, changes seldom, and goes with the next text or with the turn.
 //! What says that a message may hold one is written before the message is, so
 //! a restart takes it out too.
+//!
+//! Above that line, and with it, stands the text the turn is writing now: its
+//! latest draft. A turn that writes before it completed any text gets its
+//! progress message that way; the first text it completes takes the draft's
+//! place there. None of it is a delivery.
 
 use super::progress::{joined, message, stands};
 use super::{Core, Timestamp};
 use crate::error::CoreError;
 use crate::ids::TurnId;
 use crate::model::{Delivery, DeliveryState, ReturnAddress, StatusLine, Surface, Turn};
+use crate::segment::ending;
 
+/// Between the texts of a message.
+const GAP: &str = "\n\n";
 /// Quiet for this long, a turn gets its line.
 const QUIET_MS: u64 = 10_000;
 /// At most one line written in this time.
 const EVERY_MS: u64 = 30_000;
 
-/// One edit of a progress message for its last line.
+/// One write of a progress message for its last line and the text being
+/// written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusWrite {
     /// The turn.
     pub turn: TurnId,
     /// Where the message is.
     pub to: ReturnAddress,
-    /// The message.
-    pub message: String,
-    /// All it holds then.
+    /// The message to edit; none sends the turn's first one.
+    pub message: Option<String>,
+    /// All it holds then; empty: it is deleted.
     pub text: String,
     /// It has the line then; if not, this takes it out.
     pub shows: bool,
 }
 
-/// How an edit for the line ended, once it is known.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a write for the line ended, once it is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusEnd {
     /// The message is as asked.
     Done,
+    /// It is a new message, this one.
+    Sent(String),
+    /// The new message is proven not sent.
+    Unsent,
     /// The message is gone, or takes no edit: it gets no line any more.
     Never,
 }
@@ -94,16 +107,17 @@ impl Core {
         let line = t.status_line.as_ref();
         let on = line.and_then(|l| l.message.as_ref());
         let due = line.is_none_or(|l| now.0.saturating_sub(l.at.0) >= EVERY_MS);
-        if on.is_none() && (t.messages == 0 || !t.is_live() || !due) {
+        if on.is_none() && ((t.messages == 0 && t.progress.is_empty()) || !t.is_live() || !due) {
             return None;
         }
         let mut said: Vec<&Delivery> = (self.of_turn(&t.id))
             .filter(|d| d.destination.surface == surface)
             .collect();
         said.sort_by_key(|d| (d.said, d.part, &d.id));
-        // A text on its way writes the message itself.
+        // A text on its way writes the message itself, and the answer of a
+        // turn that ended is there before what was shown of it goes.
         let writes = |d: &&Delivery| {
-            stands(d)
+            (stands(d) || !t.is_live())
                 && matches!(
                     d.state,
                     DeliveryState::Pending | DeliveryState::Sending { .. }
@@ -116,42 +130,89 @@ impl Core {
             .iter()
             .rev()
             .find(|d| stands(d) && message(d).is_some());
-        let current = newest.filter(|_| t.is_live()).and_then(|d| message(d));
+        // One that holds only what is being written is the turn's too.
+        let current = (newest.map_or(on, |d| message(d))).filter(|_| t.is_live());
         let shows = on.is_none() || on == current;
-        let at = if shows { current? } else { on? };
-        let first = *said.iter().find(|d| message(d) == Some(at))?;
-        let mut text = joined(&self.in_message(first, at));
+        let at = if shows { current } else { on };
+        let first = said
+            .iter()
+            .find(|d| at.is_some() && message(d) == at)
+            .copied();
+        let mut text = match (first, at) {
+            (Some(first), Some(at)) => joined(&self.in_message(first, at)),
+            _ => String::new(),
+        };
         if shows {
-            if !due
-                || line.and_then(|l| l.never.as_ref()) == Some(at)
-                || now.0.saturating_sub(self.quiet_since(t, &said).0) < QUIET_MS
-            {
+            let writing = self.being_written(t, &said);
+            let never = line.and_then(|l| l.never.as_ref());
+            let refused = match at {
+                Some(at) => never == Some(at),
+                // Only what is being written brings a message, once.
+                None => never.is_some() || writing.is_none() || !self.config.progress_message,
+            };
+            if !due || refused || now.0.saturating_sub(self.quiet_since(t, &said).0) < QUIET_MS {
                 return None;
             }
-            text = format!("{text}\n\n{}", self.status_line(t, now));
-            if surface
-                .text_limit()
-                .is_some_and(|n| text.encode_utf16().count() > n)
-            {
+            let line = self.status_line(t, now);
+            let limit = surface.text_limit().unwrap_or(usize::MAX);
+            let units = |s: &str| s.encode_utf16().count();
+            let room = limit.saturating_sub(units(&text) + units(&line) + 2 * GAP.len());
+            let writing = writing.map(|w| ending(&w, room, "… "));
+            for piece in writing.iter().chain([&line]).filter(|p| !p.is_empty()) {
+                if !text.is_empty() {
+                    text.push_str(GAP);
+                }
+                text.push_str(piece);
+            }
+            if units(&text) > limit {
                 return None;
             }
         }
         Some(StatusWrite {
             turn: t.id.clone(),
-            to: first.destination.clone(),
-            message: at.clone(),
+            to: match first {
+                Some(first) => first.destination.clone(),
+                None => self.asked_at(t, surface)?,
+            },
+            message: at.cloned(),
             text,
             shows,
         })
     }
 
-    /// The message is about to be given its line. Committed before the
-    /// surface call: from here on it may be there.
+    /// What the turn is writing now, while it may speak: its latest draft,
+    /// without the text it completed before, which some harnesses repeat.
+    fn being_written(&self, t: &Turn, said: &[&Delivery]) -> Option<String> {
+        let draft = t.progress.last().filter(|_| self.may_speak(t))?;
+        let draft = crate::declaration::strip(draft);
+        let last = said.iter().filter_map(|d| d.said).max();
+        let mut before: Vec<&Delivery> = said.to_vec();
+        before.retain(|d| last.is_some() && d.said == last);
+        before.dedup_by_key(|d| d.part);
+        let rest = draft.strip_prefix(&joined(&before)).unwrap_or(&draft);
+        let rest = rest.trim();
+        (!rest.is_empty()).then(|| rest.to_string())
+    }
+
+    /// Where the first person of this turn on this surface asked.
+    pub(super) fn asked_at(&self, t: &Turn, surface: Surface) -> Option<ReturnAddress> {
+        (t.originals.iter().chain(&t.read))
+            .filter_map(|o| self.state.originals.get(o))
+            .find(|o| o.author.is_human() && o.return_address.surface == surface)
+            .map(|o| o.return_address.clone())
+    }
+
+    /// The message is about to be given its line, or sent. Committed before
+    /// the surface call: from here on it may be there. One that was sent and
+    /// never answered cannot be named, so no other is sent for this.
     pub fn status_writing(&mut self, now: Timestamp, w: &StatusWrite) -> Result<(), CoreError> {
         self.run(now, |core| {
             core.set_line(&w.turn, |l| {
                 l.at = now;
-                l.message = Some(w.message.clone());
+                l.message.clone_from(&w.message);
+                if w.message.is_none() {
+                    l.never = Some(String::new());
+                }
             });
             Ok(())
         })
@@ -164,15 +225,19 @@ impl Core {
         w: &StatusWrite,
         end: StatusEnd,
     ) -> Result<(), CoreError> {
+        if w.shows && end == StatusEnd::Done {
+            return Ok(());
+        }
         self.run(now, |core| {
-            if !w.shows || end == StatusEnd::Never {
-                core.set_line(&w.turn, |l| {
+            core.set_line(&w.turn, |l| match end {
+                StatusEnd::Sent(message) => (l.message, l.never) = (Some(message), None),
+                StatusEnd::Unsent => l.never = None,
+                StatusEnd::Never => {
                     l.message = None;
-                    if end == StatusEnd::Never {
-                        l.never = Some(w.message.clone());
-                    }
-                });
-            }
+                    l.never = Some(w.message.clone().unwrap_or_default());
+                }
+                StatusEnd::Done => l.message = None,
+            });
             Ok(())
         })
     }
