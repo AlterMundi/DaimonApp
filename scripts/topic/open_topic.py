@@ -41,8 +41,9 @@ Topic that uses most now, and one that runs and has not grown to that yet still 
 One that opens again keeps its own files. It opens on the release the model runs now only if the release that wrote its state lets that one
 take it (`daimon-entry rollback-check`); otherwise on the one it ran.
 
-Before one starts, it passes the gate of a move: the acceptance report of this release for this Topic, which stays in its directory
-(acceptance.json) with its verdict. deploy-topic.sh arms, starts and checks it, as it does with every other.
+Before one starts, it passes the gate of a birth: the acceptance report of this release for this Topic, which stays in its directory
+(acceptance.json) with its verdict. A row of the catalog not shown yet is open at its birth and does not hold it; the Topic is told what it lacks by
+its entry, from the catalog of the release it runs. One that moved, or that the old engine served, is no birth and does not open here. deploy-topic.sh arms, starts and checks it, as it does with every other.
 
 Nothing waits in silence. When a bound does not let it open, it does not open twice, or it opens and does not answer, the person reads one plain
 sentence in the Topic, and there is one alert, which says how it is now and closes when what came was taken. One that a bound holds is tried again
@@ -308,13 +309,13 @@ class Host:
         return staged[-1]
 
     def accept(self, at, key, release):
-        """The gate of a move, for a Topic at its birth. Its report and its verdict stay."""
+        """The gate, for a Topic at its birth. Its report and its verdict stay."""
         command = self.conf.get('acceptance') or [sys.executable, '-B', RELEASES / release / 'scripts/topic_acceptance.py']
         out = at / 'acceptance.json'
-        done = run(*command, key, '--entry', at / f'entry.json.next-{release}', '--flag', RELEASES / release / 'bin/daimon-engine-flag', '--store', self.conf['old_store'],
+        done = run(*command, key, '--birth', '--entry', at / f'entry.json.next-{release}', '--flag', RELEASES / release / 'bin/daimon-engine-flag', '--store', self.conf['old_store'],
                    '--gateway', self.conf['gateway'], '--out', out, timeout=300)
         private(at / 'acceptance.verdict', json.dumps({'release': release, 'at': int(time.time()), 'passed': done.returncode == 0,
-                                                       'said': (done.stdout + done.stderr).strip()[-4000:]}, indent=1) + '\n')
+                                                       'said': (done.stdout + done.stderr).strip()[-40000:]}, indent=1) + '\n')
         if done.returncode or not out.is_file():
             raise Refused('the acceptance report did not pass (acceptance.verdict)')
 

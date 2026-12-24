@@ -5,11 +5,16 @@ scripts/topic/deploy-topic.sh, with a fake Bot API, a fake harness, and a fake
 `systemctl` that runs the units' own commands. The only act on the host is the
 timer's: `open_topic.py tick` every second.
 
-Not real here, and said: the acceptance report (a development build has no
-commit that passed its run) is a stub that answers yes or no, and so is
-topic-unfinished.py, which reads the transcripts of real harnesses.
+Not real here, and said: the report of acceptance is made by the real script
+and judged by the real binary, but it says that the run of this commit passed
+and that the entry has every setting and lost no server (a development build
+has no such run, and both engines' harnesses are fake ones). That the class of the Topics a person opens is
+accepted is written by hand in the flag store: no release makes that report
+yet, and without it they are the old engine's. topic-unfinished.py, which reads
+the transcripts of real harnesses, is a stub.
 
-O1. a person opens a Topic and writes: they are answered in it.
+O1. a person opens a Topic and writes: they are answered in it. The Topic is
+    told what it does not have yet, and its health says the same.
 O2. a daimon creates a Topic and asks it something at once, by its name: that
     alone opens it, and the answer comes back. A conversation of the old engine
     does the same with another: the sender is told that it waits, the Topic
@@ -33,6 +38,10 @@ O9. an upgrade and a way back of a Topic opened here, each with a message in
     copy that fails (a full disk) changes nothing.
 O10. one stopped with something it did not finish is opened again; one whose
     last release does not let the one of now take its state opens on its own.
+O11. the mark of a birth is not lent. With the switch on and no accepted class,
+    a Topic the person opens is the old engine's; given to the new core over
+    its history it does not open, and the person is told; one that moved is not
+    the opener's, and the gate of a birth refuses it.
 
 usage: j_topic_open.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
@@ -48,6 +57,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 
 import j_rewrite_entry as rw
 from j_rewrite_entry import ADAPTER, ENTRY, FLAG, Rig, cli, report, wait
@@ -121,11 +131,22 @@ with open(pathlib.Path(sys.argv[1]), 'a') as out:
     out.write(json.dumps(value) + '\\n')
 print(json.dumps({**{k: value[k] for k in ('schema', 'producer_id', 'incident_id', 'revision')}, 'accepted_at': value['updated_at'], 'idempotent': False}))
 '''
-ACCEPT = '''import json, pathlib, sys
-here = pathlib.Path(__file__).parent
-with open(here / 'asked', 'a') as out:
-    out.write(sys.argv[1] + '\\n')
-pathlib.Path(sys.argv[sys.argv.index('--out') + 1]).write_text(json.dumps({'conversation': sys.argv[1]}))
+ACCEPT = f'''import json, pathlib, sys
+sys.path.insert(0, {str(REPO / 'scripts')!r})
+import topic_acceptance as gate
+gate.old_servers = lambda *_: set()
+key, given = sys.argv[1], sys.argv[2:]
+at = lambda name: given[given.index(name) + 1]
+with open(pathlib.Path(__file__).parent / 'asked', 'a') as out:
+    out.write(key + '\\n')
+wanted, entry = gate.flag(at('--flag'))[1], json.loads(pathlib.Path(at('--entry')).read_text())
+passed = {{**wanted, 'commit': '0' * 40}}
+report = gate.make(key, entry, at('--store'), at('--gateway'), passed, passed)
+report.update(commit=wanted['commit'], accepted_commit=wanted['commit'], settings=dict.fromkeys(report['settings'], True))
+pathlib.Path(at('--out')).write_text(json.dumps(report))
+code, said = gate.flag(at('--flag'), key, at('--out'), birth=entry['flag_store'] if '--birth' in given else None)
+print(json.dumps(said))
+sys.exit(code)
 '''
 
 
@@ -294,7 +315,7 @@ WantedBy=default.target
 
 
 @contextlib.contextmanager
-def host(on=True):
+def host(on=True, accepted=True):
     # A short path of its own: the name of a socket has at most 107 bytes.
     short = tempfile.TemporaryDirectory(prefix='o-', dir='/tmp')
     home = pathlib.Path(short.name)
@@ -305,6 +326,8 @@ def host(on=True):
         h = Host(x, home)
         if on:
             h.configure()
+        if on and accepted:
+            write(x, "INSERT INTO meta VALUES('common_topic_accepted_until', ?)", str(int(time.time() * 1000) + 3600_000))
         h.start_timer()
         if on:  # before its first tick a Topic is still the old engine's
             wait('it works', lambda: worked(x), 30)
@@ -318,6 +341,11 @@ def host(on=True):
             h.close()
         x.close()
         short.cleanup()
+
+
+def write(x, sql, *args):
+    with contextlib.closing(rw.sqlite3.connect(x.store)) as db, db:
+        db.execute(sql, args)
 
 
 def worked(x):
@@ -361,6 +389,15 @@ def ask(x, h, thread, answer, seconds=90, times=1):
 
 def o1():
     with host() as (x, h):
+        identity, told = h.home / 'identity.md', h.home / 'told'
+        identity.write_text('I am the daimon of this test.\n')
+        identity.chmod(0o600)
+        h.entry['standing_identity'] = str(identity)
+        h.model('core-one')
+        program = h.releases / 'core-one/bin/daimon-reference-adapter'
+        program.unlink()
+        program.write_text(f'#!/bin/bash\nexec {ADAPTER} "$@" < <(tee -a {told})\n')  # what the harness is given
+        program.chmod(0o755)
         person_opens(x, 60, 'Garden')
         time.sleep(3)
         assert not h.record('t60'), 'nothing is started for a Topic nobody wrote in'
@@ -368,6 +405,12 @@ def o1():
         r = h.record('t60')
         verdict = json.loads((h.state / 'daimon-t60/acceptance.verdict').read_text())
         entry = json.loads((h.state / 'daimon-t60/entry.json').read_text())
+        status = json.loads((h.state / 'daimon-t60/ready.json').read_text())['status']
+        with urllib.request.urlopen(f'http://{status}/v1/health', timeout=10) as answer:
+            lacks = json.load(answer)['open_at_birth']
+        given = told.read_text()
+        assert 'tg-topic-conversation' in lacks and 'What this topic may not have yet' in given and all(f'- {row}: ' in given for row in lacks), lacks
+        assert set(json.loads(verdict['said'])['open_at_birth']) <= set(lacks), verdict
         counts = {'opened': len(r['opened']), 'tries': r['tries'], 'gate': h.asked.read_text().split(), 'verdict': verdict['passed'],
                   'report_kept': (h.state / 'daimon-t60/acceptance.json').exists(), 'said_besides': len(posts(x, 60)) - 1,
                   'alerts': h.told(), 'name': entry['conversation']['name'], 'model_left': 'daimon-model' in json.dumps(entry),
@@ -620,8 +663,38 @@ def o10():
         report('O10 one whose entry is gone opens again, and never on a release that cannot take its state', counts)
 
 
+def o11():
+    with host(accepted=False) as (x, h):
+        x.j.admit(None, topic=60, message_fields={'forum_topic_created': {'name': 'Garden', 'icon_color': 7322096}})
+        x.j.admit('A question of always', topic=60)
+        served = lambda: [t for t, in x.j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=60') if t and x.old_read('A question of always', t)]  # noqa: E731
+        wait('the old engine serves it', served, 30)
+        opened_by_person = cli(x.store, 'owner', f'{x.chat}:60')['engine']
+        # A dormant one, given to the new core as if it had been born there.
+        write(x, "INSERT INTO owners VALUES(?, 'new', 0, 0, 1)", f'{x.chat}:60')
+        x.j.admit('A question after some months', topic=60)
+        [said] = wait('the person is told', lambda: posts(x, 60, 'no pudo abrirse'), 120)
+        verdict = json.loads((h.state / 'daimon-t60/acceptance.verdict').read_text())
+        # One that moved, with its history here and no entry.
+        write(x, "INSERT INTO owners VALUES(?, 'new', 1, 0, 1)", f'{x.chat}:61')
+        x.j.admit('A question to one that moved', topic=61)
+        wait('it is journaled', lambda: any(w['conversation'].endswith(':61') for w in cli(x.store, 'waiting')))
+        time.sleep(4)
+        own = pathlib.Path(h.state / 'daimon-t60/acceptance.json')
+        report_of = json.loads(own.read_text())
+        moved = h.home / 'moved.json'
+        moved.write_text(json.dumps({**report_of, 'conversation': f'{x.chat}:61', 'old_history': 0}))
+        refused = subprocess.run([FLAG, str(x.store), 'birth', f'{x.chat}:61', str(moved)], capture_output=True, text=True, timeout=20)
+        counts = {'opened_by_person': opened_by_person, 'dormant': h.record('t60')['state'], 'ran': h.running('t60'), 'verdict': verdict['passed'],
+                  'why': 'the old engine served it' in verdict['said'], 'moved_opened': h.record('t61'), 'moved_gate': refused.returncode,
+                  'moved_why': 'was not born on the new core' in refused.stdout, 'kept': len([w for w in cli(x.store, 'waiting') if w['conversation'].endswith(':60')])}
+        assert counts == {'opened_by_person': 'old', 'dormant': 'failed', 'ran': False, 'verdict': False, 'why': True, 'moved_opened': None,
+                          'moved_gate': 1, 'moved_why': True, 'kept': 1}, (counts, verdict)
+        report('O11 one that moved, and a dormant one, are never opened as if they were born here', counts)
+
+
 if __name__ == '__main__':
     only = sys.argv[5:]
-    for name, case in (('O1', o1), ('O2', o2), ('O3', o3), ('O4', o4), ('O5', o5), ('O6', o6), ('O7', o7), ('O8', o8), ('O9', o9), ('O10', o10)):
+    for name, case in (('O1', o1), ('O2', o2), ('O3', o3), ('O4', o4), ('O5', o5), ('O6', o6), ('O7', o7), ('O8', o8), ('O9', o9), ('O10', o10), ('O11', o11)):
         if not only or name in only:
             case()

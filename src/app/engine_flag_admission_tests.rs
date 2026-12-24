@@ -2538,17 +2538,27 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
     };
     let created = json!({"forum_topic_created":{"name":"Garden","icon_color":123}});
     // On with nobody to open it (no timer), it stays here too: it is served.
-    for (on, opener, entry, born) in [
-        (true, true, false, true),
-        (true, true, true, false),
-        (true, false, false, false),
-        (false, true, false, false),
-        (false, false, false, false),
+    // And with no valid report of its class, it would be born with less.
+    for (on, opener, class, entry, born) in [
+        (true, true, true, false, true),
+        (true, true, true, true, false),
+        (true, true, false, false, false),
+        (true, false, true, false, false),
+        (false, true, true, false, false),
+        (false, false, false, false, false),
     ] {
         let (mut app, _db, dir, mut driver) = flagged_app();
         if opener {
             driver.opener_worked(now()).unwrap();
         }
+        let until = if class { now() + 60_000 } else { now() - 1 };
+        rusqlite::Connection::open(dir.path().join("flag.sqlite"))
+            .unwrap()
+            .execute(
+                "INSERT INTO meta VALUES('common_topic_accepted_until', ?1)",
+                [until.to_string()],
+            )
+            .unwrap();
         let shared = Arc::get_mut(&mut app.shared).unwrap();
         let entry_topic = if entry { 88 } else { 7 };
         shared.config.interaction = super::tests::cold_interaction_config(
@@ -2571,7 +2581,11 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
             .unwrap();
         let k = SessionKey::new(100, Some(88));
         let owner = driver.owner(&key(k)).unwrap();
-        assert_eq!(owner.engine == Engine::New, born, "{on} {opener} {entry}");
+        assert_eq!(
+            owner.engine == Engine::New,
+            born,
+            "{on} {opener} {class} {entry}"
+        );
         assert!(app.shared.store.get_session(k).unwrap().is_some());
         let named = driver.conversation_named("garden").unwrap();
         assert_eq!(named.is_some(), born);

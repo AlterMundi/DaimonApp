@@ -148,6 +148,10 @@ pub(crate) struct Config {
     pub being: String,
     /// The body.
     pub embodiment: String,
+    /// What a topic born here lacks (role.rs): from this release's catalog at
+    /// each start, never configured. Empty for one that moved here.
+    #[serde(skip)]
+    pub open_at_birth: std::collections::BTreeMap<String, String>,
     /// The owner's standing identity, given to the harness (#1605). None: it
     /// is told its name only.
     #[serde(default)]
@@ -975,7 +979,7 @@ fn writer_lock(
     }
 }
 
-fn run(config: Config) -> Result<(), String> {
+fn run(mut config: Config) -> Result<(), String> {
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
     let settings = Arc::new(settings::Settings::open(&config.dir)?);
     let launcher = EntryLauncher::of(&config, &settings)?;
@@ -1017,6 +1021,10 @@ fn run(config: Config) -> Result<(), String> {
             ));
         }
     };
+    if store.born(&key).map_err(|e| e.to_string())? {
+        config.open_at_birth =
+            daimon_engine_flag::acceptance::open_at_birth(&config.conversation.harness);
+    }
     // No valid standing identity refuses the start. Not silent: holding the
     // writer lock, and with the flag naming this engine the owner, its
     // identity episode is opened first (#1848); a blocked duplicate never
@@ -1203,6 +1211,7 @@ fn run(config: Config) -> Result<(), String> {
                             standing.as_deref(),
                             role.as_ref(),
                             app,
+                            &config.open_at_birth,
                             req,
                         )
                     })
@@ -1248,11 +1257,15 @@ fn status(
     standing: Option<&identity::Identity>,
     role: Option<&role::Role>,
     app: Option<&stream_point::Switch>,
+    open_at_birth: &std::collections::BTreeMap<String, String>,
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/health") => {
             let mut h = health(reports, standing, role);
+            if !open_at_birth.is_empty() {
+                h["open_at_birth"] = json!(open_at_birth);
+            }
             if let Some(app) = app {
                 h["app_stream"] = app.health();
             }

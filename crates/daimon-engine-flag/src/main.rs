@@ -11,6 +11,7 @@
 //! daimon-engine-flag STORE bot-limited BOT SECONDS
 //! daimon-engine-flag acceptance
 //! daimon-engine-flag acceptance KEY REPORT
+//! daimon-engine-flag STORE birth KEY REPORT
 //! daimon-engine-flag STORE assign KEY old
 //! daimon-engine-flag STORE assign KEY new REPORT
 //! daimon-engine-flag STORE handover KEY
@@ -39,7 +40,9 @@
 //! acceptance report for this binary's commit (`scripts/topic_acceptance.py`).
 //! `begin KEY old`, `abort`, `stop` and `recover` never ask for one.
 //! `acceptance` alone prints what a report is made for; with KEY and REPORT it
-//! judges one and moves nothing.
+//! judges one and moves nothing. `birth` judges the report of a topic that was
+//! born on the new core, before its entry starts: a row not shown is open at its
+//! birth, and it refuses for one that moved or that the old engine served.
 
 #![forbid(unsafe_code)]
 
@@ -112,6 +115,18 @@ fn flip(store: &mut FlagStore, id: &str, t: u64) -> Result<Value, String> {
     }
 }
 
+/// `birth`: the judgement of a topic that was born on the new core.
+fn birth(store: &FlagStore, key: &ConversationKey, path: &str) -> Result<Value, String> {
+    if !store.born(key).map_err(|e| e.to_string())? {
+        return Err(format!(
+            "{key} was not born on the new core: it moves, with the report of a move"
+        ));
+    }
+    let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let born = acceptance::born(key.as_str(), &report, now())?;
+    serde_json::to_value(born).map_err(|e| e.to_string())
+}
+
 fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
     let t = now();
     let cmd = arg(args, 0)?;
@@ -128,6 +143,7 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             let until = now().saturating_add(num(args, 2)?.saturating_mul(1_000));
             value(store.bot_rate_limited(arg(args, 1)?, until))
         }
+        "birth" => birth(store, &key()?, arg(args, 2)?),
         // A conversation created for an engine owns it from its creation
         // (refused once anything of it is recorded: that moves only by R2).
         "assign" => {

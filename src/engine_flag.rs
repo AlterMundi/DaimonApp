@@ -91,9 +91,9 @@ pub struct EngineFlagConfig {
     /// The door of a topic born on the new engine that `doors` does not name:
     /// a path with `{thread}`, where `scripts/topic/open_topic.py` puts it
     /// (#1778). A request to one with no entry yet waits for it, and its
-    /// sender is told. It is also the switch: with it, a topic the paired human
-    /// opens is the new engine's from that moment. Without it (the default) it
-    /// is this engine's.
+    /// sender is told. It is also the switch: without it (the default) a topic
+    /// the paired human opens is this engine's. With it, it goes on being, until
+    /// the acceptance report of its class is valid.
     #[serde(default)]
     pub new_topic_door: Option<String>,
 }
@@ -297,10 +297,13 @@ impl EngineFlag {
     }
 
     /// Whether a topic the paired human opens is the new engine's: with the
-    /// switch, and only while somebody opens the entries of those topics.
-    /// Otherwise it is this engine's, and served.
+    /// switch, while somebody opens the entries of those topics, and once the
+    /// acceptance report of their class is valid: it is never born with less
+    /// than here. Otherwise it is this engine's, and served.
     pub(crate) fn takes_new_topics(&self) -> Result<bool> {
-        Ok(self.waits_for_new_topics() && self.with(|s| s.opener_works(now()))?.unwrap_or(false))
+        let takes =
+            |s: &mut FlagStore| Ok(s.opener_works(now())? && s.common_topic_accepted(now())?);
+        Ok(self.waits_for_new_topics() && self.with(takes)?.unwrap_or(false))
     }
 
     /// Gives a topic just opened to the new engine, before anything of it is

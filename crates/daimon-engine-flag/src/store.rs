@@ -525,6 +525,37 @@ impl FlagStore {
             .is_some_and(|at| now < at.saturating_add(OPENER_MS)))
     }
 
+    /// Whether the conversation is the new engine's since it was created: it
+    /// has its record, never flipped, and no handover of it ever began. The
+    /// old engine may still have served one that was assigned by hand: its
+    /// report says so (`old_history`).
+    pub fn born(&self, key: &ConversationKey) -> Result<bool, FlagError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM owners WHERE conversation = ?1 AND engine = 'new' AND revision = 0)
+                AND NOT EXISTS(SELECT 1 FROM history WHERE conversation = ?1 AND json_extract(event, '$.event') = 'begun')",
+            [key.as_str()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether a common topic, one a person opens, may be born here now: the
+    /// acceptance report of its class is valid (the one a dormant topic of
+    /// that class moves with). No release makes that report yet, so until then
+    /// such a topic is the old engine's.
+    pub fn common_topic_accepted(&self, now: u64) -> Result<bool, FlagError> {
+        let until: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'common_topic_accepted_until'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(until
+            .and_then(|until| until.parse::<u64>().ok())
+            .is_some_and(|until| now < until))
+    }
+
     /// The conversations the new engine owns since they were created, with
     /// the name each was registered under.
     pub fn born_here(&self) -> Result<Vec<(ConversationKey, String)>, FlagError> {
