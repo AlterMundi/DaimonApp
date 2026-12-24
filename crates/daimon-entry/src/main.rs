@@ -42,6 +42,7 @@
 
 #![forbid(unsafe_code)]
 
+mod alert_store;
 mod alerts;
 mod body;
 mod deliveries;
@@ -1026,7 +1027,7 @@ fn run(config: Config) -> Result<(), String> {
         std::thread::spawn(move || gateway::run(&handle, &config, &flag));
     }
     if let Some(a) = config.alerts.clone() {
-        let state = alerts::load(&config)?;
+        let state = alert_store::load(&config)?;
         let (handle, config, flag, identity) = (
             handle.clone(),
             config.clone(),
