@@ -359,6 +359,11 @@ class Report(unittest.TestCase):
             for make in self.both((23, '1. yes'), (20, self.ASKED), (22, *between)):
                 with contextlib.nullcontext() if ok else self.assertRaisesRegex(ValueError, 'answers 22'):
                     make(['a=20/23#1'])
+        # In the new core one message may hold several texts: none hides another.
+        path = self.core((20, self.ASKED), (22, '1. Shall I delete the old folder?'), (22, 'Working on it.'),
+                         (23, '1. yes', {'direct_human_text': True}))
+        with self.assertRaisesRegex(ValueError, 'answers 22, not 20'):
+            self.make(['a=20/23#1'], answers=[path])
         # A reply to something else, with or without words, is to no question here.
         for reply in ({'message_id': 21, 'text': 'my own'}, {'message_id': 21}):
             for make in self.both((23, '1. yes'), (20, self.ASKED), reply=reply):
