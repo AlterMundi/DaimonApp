@@ -1145,7 +1145,7 @@ pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
         return said;
     }
     format!(
-        "{said}\n\nSomebody else wrote here last. Until you write a message here, this conversation changes no other topic's goal; a /goal is not enough."
+        "{said}\n\nThis conversation heard somebody other than its paired human. Until the paired human's words arrive again, in a turn with nobody else's, it changes no other topic's goal; a /goal is not enough."
     )
 }
 
