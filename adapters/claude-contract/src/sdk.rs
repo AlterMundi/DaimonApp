@@ -294,6 +294,7 @@ impl Sdk {
 
     fn spawn(&mut self, kit: &mut Kit, workspace: &PathBuf) -> Result<(), String> {
         self.proc = None; // nothing of the process before it is left
+        self.trials.end(); // nor of the servers tried beside it
         self.cancels = false;
         self.background.clear();
         self.over.clear();
@@ -434,7 +435,6 @@ impl Sdk {
         kit.mcp_applied(&offer);
         self.given_servers.clone_from(&offer.servers);
         self.connecting = true;
-        self.trials = Trials::default();
         kit.plugins_applied(&plugins);
         kit.report(
             "harness.json",
@@ -791,10 +791,14 @@ impl Sdk {
 
     /// Claude runs on another seat, in the same native session, for a prompt
     /// that the one before refused. False when nothing told the pool that this
-    /// one is out. A continuation goes where the session has a seat now.
+    /// one is out. A continuation goes where the session has a seat now. The
+    /// new process connects its servers anew, for the prompt that comes next.
     pub fn elsewhere(&mut self, kit: &mut Kit) -> Result<bool, String> {
         let moved = self.sit(kit, false)?;
         self.revive_here(kit)?;
+        if moved {
+            self.servers(kit);
+        }
         Ok(moved)
     }
 
@@ -821,11 +825,16 @@ impl Sdk {
             .iter()
             .filter(|s| !fresh && failed.clone().any(|(name, _)| *name == s.name));
         let ready: Vec<&Server> = failed
-            .filter(|s| self.trials.answers(s, &kit.args.env, until))
+            .filter(|s| {
+                self.trials
+                    .answers(s, &kit.args.env, &self.workspace, until)
+            })
             .collect();
+        if !ready.is_empty() {
+            until = Instant::now() + RECONNECT; // for all of them
+        }
         for server in &ready {
             let again = json!({ "subtype": "mcp_reconnect", "serverName": server.name });
-            until = Instant::now() + RECONNECT;
             if ask(kit, p, &again, until).is_none() && Instant::now() >= until {
                 self.trials.over(&server.name);
             }
@@ -979,6 +988,7 @@ impl Sdk {
 
     pub fn interrupt(&mut self, kit: &mut Kit) {
         self.interrupting = true;
+        self.trials.stop();
         let id = kit.next_id("interrupt");
         if let Some(p) = self.proc.as_mut() {
             p.send(
