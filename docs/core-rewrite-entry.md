@@ -1566,8 +1566,9 @@ by hand (`own`); its goals; and what the old engine has not finished in it.
 `open_topic.py moves` lists them, with why one does not move. The ones that could move
 have leave for ten minutes, given again while the opener works and the machine
 has room. A turn in the topic ends its leave until it is measured again.
-A topic with a turn at work or waiting is refused at once, before its report. One
-refused for something under way (that turn, a message that waits, a process, a store
+A topic with a turn at work or waiting is refused at once, before its report, and
+measured as soon as that turn ends; the others keep their leave meanwhile. One
+refused for something else under way (a message that waits, a process, a store
 that is busy; not a step that ran out of time) is measured again after 15 seconds, then twice as long
 each time, up to half an hour. Any other measure holds twelve hours or until its next turn.
 

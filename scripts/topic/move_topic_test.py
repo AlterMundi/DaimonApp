@@ -179,11 +179,37 @@ class Which(unittest.TestCase):
             db.execute("INSERT INTO turns VALUES(5, 60, 'running'), (4, 60, 'completed')")
         moves.goals = lambda key: self.fail(f'{key} was looked into')
         moves.measure(key, 'T')
-        self.assertEqual((self.moves.verdict(key)['why'], self.moves.verdict(key)['passes']), ('PENDING: a turn of it has not ended in the old engine', 1))
+        self.assertEqual(self.moves.verdict(key)['why'], 'PENDING: a turn of it has not ended in the old engine')
         self.assertFalse(moves.runs('100:61'))
+        # It is not measured again while it runs, and is at once when it ends, however many times it was refused.
+        self.assertTrue(moves.fresh(key, self.moves.verdict(key)))
+        for _ in range(9):
+            moves.measure(key, 'T')
         with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
             db.execute("UPDATE turns SET status = 'completed'")
-        self.assertFalse(moves.runs(key))
+        self.assertFalse(moves.fresh(key, self.moves.verdict(key)))
+
+    def test_one_with_a_turn_at_work_takes_the_leave_of_no_other(self):
+        self.verdict('100:61')
+        self.moves.leave()  # it measures 60
+        self.assertEqual(self.host.given, ['100:61', '100:60'])
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute("INSERT INTO turns VALUES(5, 60, 'running')")
+        said, flagged = [], self.host.flagged
+        self.host.flagged = lambda what, *args: (said.append(args) if what == 'may-move' else None, flagged(what, *args))[1]
+        self.host.entries = dict
+        del self.moves.measure  # the real one
+        self.moves.leave()
+        self.assertTrue(self.moves.verdict('100:60')['runs'])
+        self.assertEqual((said, self.host.given), ([(move_topic.LEAVE, '100:61')], ['100:61']), 'never none, not for a moment')
+        self.moves.leave()
+        self.assertEqual(len(said), 1)
+        # It ended: now it is measured, and nobody moves meanwhile.
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute("UPDATE turns SET status = 'completed'")
+        self.moves.measure = lambda key, name: (self.measured.append(key), self.verdict(key, turn=5))
+        self.moves.leave()
+        self.assertEqual((said[1:], self.measured), ([(0,), (move_topic.LEAVE, '100:61', '100:60')], ['100:60', '100:60']))
 
     def test_with_only_no_other_moves(self):
         self.moves.conf = {**self.moves.conf, 'only': ['100:60', '100:62', '100:1']}

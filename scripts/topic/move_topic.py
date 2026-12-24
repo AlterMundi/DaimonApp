@@ -280,6 +280,8 @@ class Moves:
                                    " AND t.status IN ('queued', 'running', 'observing') LIMIT 1", *key.split(':')))
 
     def fresh(self, key, v):
+        if v.get('runs'):  # refused for that alone: it is measured as soon as it ends, however many times it was
+            return self.runs(key)
         if (n := v.get('passes')) and v['at'] + min(SOON * 2 ** (min(n, 20) - 1), LOOKS) <= time.time():
             return False
         good = v.get('release') == self.host.release and v.get('conf') == self.conf and v.get('at', 0) + HOLDS > time.time() and v.get('turn') == self.turn(key)
@@ -339,13 +341,16 @@ class Moves:
             gave['since'] = {}  # none had leave in that time
         # One that has leave and does not come to rest holds back the measure of no other.
         if waits and (gave.get('full') or not any(now - gave.get('since', {}).get(k, now) <= RESTS for k in may if k in self.held)):
-            # Nobody moves meanwhile: a message would wait for the end of the measure.
-            h.flagged('may-move', 0)
-            self.measure(waits[0], mine[waits[0]])
-            took, now = time.time() - now, time.time()
-            gave = {'since': {k: at + took for k, at in gave.get('since', {}).items()}}  # nor in this one
-            self.t.private(said, json.dumps(gave))
-            may = self.ready(topics)
+            if runs := self.runs(waits[0]):  # refused at once: the others keep their leave
+                self.measure(waits[0], mine[waits[0]], runs)
+            else:
+                # Nobody moves meanwhile: a message would wait for the end of the measure.
+                h.flagged('may-move', 0)
+                self.measure(waits[0], mine[waits[0]])
+                took, now = time.time() - now, time.time()
+                gave = {'since': {k: at + took for k, at in gave.get('since', {}).items()}}  # nor in this one
+                self.t.private(said, json.dumps(gave))
+                may = self.ready(topics)
         # Whether the machine has room is measured each five minutes, not on every tick. A move takes the leave of all: it is given again after it.
         if may != gave.get('may') or now - gave.get('at', 0) > LEAVE / 2 or gave.get('ended') != ended:
             gave = {'may': may, 'at': now, 'since': gave.get('since', {}), 'ended': ended, 'full': bool(may) and (h.full() or {}).get('en')}
@@ -572,8 +577,8 @@ class Moves:
                 continue
         return False
 
-    def measure(self, key, title):
-        """Whether it could move now, and why not. It changes nothing of the Topic."""
+    def measure(self, key, title, runs=False):
+        """Whether it could move now, and why not. It changes nothing of the Topic. `runs`: a turn of it was seen at work."""
         at = self.work / key.split(':')[1]
         at.mkdir(mode=0o700, parents=True, exist_ok=True)
         v = {'conversation': key, 'name': title, 'release': self.host.release, 'conf': self.conf, 'at': int(time.time()), 'turn': self.turn(key), 'moves': False, 'why': None,
@@ -582,8 +587,9 @@ class Moves:
         try:
             if key in self.host.entries():
                 raise Stays('somebody prepared an entry for it by hand')
-            if self.runs(key):
-                raise Passes('PENDING: a turn of it has not ended in the old engine')
+            if runs or self.runs(key):
+                v['runs'] = True
+                raise Stays('PENDING: a turn of it has not ended in the old engine')
             harness, session, reads, goals, sessions = self.goals(key)
             if self.lives(session):
                 raise Passes('a process of this host still has its native session')

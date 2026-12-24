@@ -290,9 +290,13 @@ def agy_servers(home, workspaces):
         except (FileNotFoundError, NotADirectoryError):
             text = ''
         # An empty file is one that `agy` wrote itself: it names none.
-        native = json.loads(text).get('mcpServers') or {} if text.strip() else {}
-        out |= {n for n, server in native.items() if server.get('disabled') is not True}
-        if (own / 'plugins.json').exists() or (own / 'plugins').is_dir() and any((own / 'plugins').iterdir()):
+        said = json.loads(text) if text.strip() else {}
+        out |= {n for n, server in said.pop('mcpServers', {}).items() if server.get('disabled') is not True}
+        # As the adapter reads it (`config_servers`): anything else that is not an empty list may start one.
+        if any(other != {} for other in said.values()):
+            out.add(f'{UNKNOWN}another list of Antigravity')
+        plugins = own / 'plugins'
+        if (own / 'plugins.json').exists() or plugins.exists() and not (plugins.is_dir() and not any(plugins.iterdir())):
             out.add(f'{UNKNOWN}the plugins of Antigravity')
     return out
 
