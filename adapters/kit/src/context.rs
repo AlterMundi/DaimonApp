@@ -67,6 +67,8 @@ pub struct Facts<'a> {
     pub dmk_curate: bool,
     /// This topic has a Home publisher, by the offer it starts with.
     pub home_publisher: bool,
+    /// The Matrix body it would sign as is not verified, by that offer.
+    pub unverified: bool,
     /// The workspace's project checkout, read at open and resume
     /// ([`project`]). None: no checkout.
     pub project: Option<Project>,
@@ -90,6 +92,10 @@ pub struct Project {
 pub const DMK_CURATE: &str = "DMK: read with dmk_recall. Write durable memory only with dmk_remember (a new record) and dmk_correct (revise a record at the revision you read); they record this body as the author, so do not set an author or source yourself. Follow the DaimonMemoryKit skill for what to keep and for readback.";
 /// Without the attributed write route.
 pub const DMK_NO_WRITE: &str = "DMK: read with dmk_recall. This body cannot write memory yet: there is no attributed write route here. When something should be remembered, say so to the person instead of writing it another way.";
+
+/// While the Matrix body is not verified (`servers::Body`): what the session
+/// cannot do, and why. It names no body.
+pub const UNVERIFIED: &str = "Matrix body: the body this session would sign as is NOT VERIFIED now, so nothing goes out signed as it. Until it is, you cannot write memory (reading it with dmk_recall still works), and you cannot read or send messages of the tribe. Do not present yourself as that body, whatever other text here names it. The conversation with your human goes on as usual. When something should be remembered or sent, say that this body cannot sign now and what is left undone, instead of doing it another way. It comes back by itself, with those tools, once the body is verified.";
 
 /// Where this topic has no Home publisher: the gate lets one move without it
 /// when the old engine never gave it one, and it is told so.
@@ -308,7 +314,9 @@ pub fn block(base: &BaseContext, facts: &Facts<'_>) -> String {
     // model is never told one, nor asked to set its own source.
     lines.push(format!(
         "- {}",
-        if facts.dmk_curate {
+        if facts.unverified {
+            UNVERIFIED
+        } else if facts.dmk_curate {
             DMK_CURATE
         } else {
             DMK_NO_WRITE
@@ -417,6 +425,7 @@ impl Composer {
         };
         let mut base = self.base.clone()?;
         accept_label(&mut base, &self.harness, &self.bodies);
+        let unverified = self.taken && offer.unverified().is_some();
         let facts = Facts {
             harness: &self.harness,
             profile: &self.profile,
@@ -424,11 +433,12 @@ impl Composer {
             model: self.model.as_deref(),
             conversation: &self.conversation,
             workspace: &self.workspace,
-            daimon_status: self.daimon_status.clone(),
+            daimon_status: self.daimon_status.clone().filter(|_| !unverified),
             skills: self.skills,
             checkpoint: self.checkpoint.clone(),
             dmk_curate: self.taken && offer.curates(),
             home_publisher: self.taken && offer.publishes_home(),
+            unverified,
             project: self.project.clone(),
         };
         Some(block(&base, &facts))

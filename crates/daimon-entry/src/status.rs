@@ -71,6 +71,13 @@ pub(crate) fn text(
     lines.extend(usage(reports.of(harness, USAGE).as_ref(), now));
     lines.push(context(reports.of(harness, CONTEXT).as_ref()));
     lines.extend(offered(reports.of(harness, HARNESS).as_ref()));
+    lines.extend(crate::binding::read(reports).map(|b| match b.unverified {
+        None => "Matrix body: verified".into(),
+        Some(why) => format!(
+            "Matrix body: not verified, so no memory is written and the tribe's messages are neither read nor sent. Reason: {}",
+            shortened(&why, SHOWN / 2, "… [cut]")
+        ),
+    }));
 
     let turn = seen.turns.iter().find(|t| {
         t.conversation == id && matches!(t.state.as_str(), "preparing" | "running" | "recovering")

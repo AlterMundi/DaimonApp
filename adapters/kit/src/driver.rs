@@ -557,6 +557,10 @@ pub struct Kit {
     /// The servers the harness says that it has not connected now
     /// ([`Kit::mcp_connected`]): each prompt tells the model.
     pub not_connected: Vec<String>,
+    /// When the Matrix body was last checked, and how many looks in a row were
+    /// against it ([`Kit::watch_body`]).
+    pub(crate) body_look: Option<Instant>,
+    pub(crate) body_against: u32,
     /// The session's standing text but the offer ([`Kit::standing_for`]).
     pub(crate) composer: Option<crate::context::Composer>,
     /// The latest reading of each usage window.
@@ -1054,7 +1058,8 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             env,
             secrets,
             tools,
-        }) => launch::main(&command, &env, &secrets, &tools),
+            signs_as,
+        }) => launch::main(&command, &env, &secrets, &tools, signs_as),
         Ok(Mode::Hook { socket, event }) => bridge::hook_main(&socket, &event),
         Ok(Mode::Supervise(program)) => crate::child::supervise(&program),
         Ok(Mode::Adapter(args))
@@ -1125,6 +1130,8 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         from_person: false,
         prepared: std::sync::Mutex::new(None),
         not_connected: Vec::new(),
+        body_look: None,
+        body_against: 0,
         composer: None,
         usage: Vec::new(),
     };
@@ -1576,6 +1583,7 @@ impl<B: Backend> Driver<B> {
             }
             self.flush_progress(false);
             self.alive(None);
+            self.kit.watch_body(self.b.harness());
         }
     }
 

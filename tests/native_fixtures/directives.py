@@ -30,7 +30,7 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # steer_hand=TO hands over once an input was steered into the turn and,
         # refused, once more naming the last message it is told of.
         'record_add', 'topic_goal', 'steer_goal', 'steer_consult', 'steer_hand', 'hand_over', 'worker',
-        'consulted_slow', 'goal', 'goal_clear', 'goal_read', 'hook_delay', 'env_probe', 'skill', 'mail', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
+        'consulted_slow', 'goal', 'goal_clear', 'goal_read', 'hook_delay', 'env_probe', 'skill', 'mail', 'remember', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
         'nested', 'result_only', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
         # #1680: a tool runs, silent, for the turn's whole wait; work left in
@@ -403,6 +403,19 @@ def tribe_mail(spec, text, refuses):
         ok, sent = m.tool('messaging_reply', {'channel_id': 'tribe', 'received_channel_id': 'tribe', 'message_id': latest['message_id'],
                                               'send_id': str(uuid.uuid4()), 'text': text})
         return f'read {latest["text"]!r}, reply {"sent" if ok else "refused"}: {sent}'
+    finally:
+        m.close()
+
+
+def remember(spec, text, refuses):
+    """remember=TEXT: the session writes TEXT with the memory server of its
+    list, and the answer says what the tool said."""
+    if not spec:
+        return 'no memory writer'
+    m = Mcp(spec['command'], spec.get('args', []), refuses)
+    try:
+        ok, said = m.tool('dmk_remember', {'text': text})
+        return f'memory {"written" if ok else "refused"}: {said}'
     finally:
         m.close()
 

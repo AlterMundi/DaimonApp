@@ -250,7 +250,7 @@ supersede the first reading below. In summary:
 | G16 Quota refusal and provider exhaustion | **rebuild** as Result `refused_before_work` and a `probe` field |
 | G17 Harness admission and routing (today: Codex-versus-portable paths and per-harness × surface admission) | **rebuild** as one admission and one adapter contract routed by declared capabilities; the duplicate paths are dropped |
 | G18 Steer of a running turn | **rebuild** as one queue rule with attempt ids; the per-kind, per-harness and per-mode rules are dropped |
-| G19 Per-turn Matrix body-status check | **rebuild**: last verified binding, asynchronous recheck, fail closed with none |
+| G19 Per-turn Matrix body-status check | **rebuild**: last verified binding, asynchronous recheck; with none nothing is signed as that body and the conversation goes on (ruling of 2026-12-24) |
 | G20 Session requests, consultations, handoffs and arbiter | **rebuild** as A.3 Consultation |
 | G21 Workflows (fan-out from the general to topics) | **drop** as a separate mechanism for new work; its function is a set of Consultations. Before a conversation with an "active" workflow moves, its pending obligation, return recipient and what was already delivered are carried, or its closure is shown; a late return satisfies the original obligation once |
 | G22 Conversation creation, enrollment and fork | **keep** as core "create conversation" (with optional seed for a fork); tables rebuilt |

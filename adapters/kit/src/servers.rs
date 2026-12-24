@@ -67,6 +67,8 @@ pub struct Offer {
     /// The DMK recall bindings among them, accepted (custody checked against
     /// the binding file): the server's name, its being and body.
     bound: Vec<(String, String, String)>,
+    /// What the check of the Matrix body it would sign as said ([`Servers::body`]).
+    body: Body,
     harness: String,
     report: Vec<Value>,
     /// What it was made for: the controller and the conversation.
@@ -78,10 +80,20 @@ impl Offer {
     /// gives: one left out ([`Offer::leave_out`]) vouches for no label.
     #[must_use]
     pub fn bodies(&self) -> Vec<(String, String)> {
+        // Nor does any while the Matrix body is not verified.
+        if self.unverified().is_some() {
+            return Vec::new();
+        }
         self.bound
             .iter()
             .map(|(_, being, body)| (being.clone(), body.clone()))
             .collect()
+    }
+
+    /// Why nothing is signed as this session's Matrix body now: its binding is
+    /// not verified. None: it is, or the owner selected none for it.
+    pub fn unverified(&self) -> Option<&str> {
+        self.body.as_ref()?.as_ref().err().map(String::as_str)
     }
 
     /// It gives the attributed DMK write route: a `dmk_curate` server that
@@ -196,12 +208,40 @@ struct Selected {
     custody: Option<Custody>,
 }
 
+/// The Matrix body a harness signs as: None where the owner selected none for
+/// it (no `matrix_chat` custody), else whether its binding is verified, or why
+/// it is not.
+pub(crate) type Body = Option<Result<(), String>>;
+
+/// How the report says it.
+fn said(body: &Result<(), String>) -> Value {
+    match body {
+        Ok(()) => json!({ "state": "verified" }),
+        Err(reason) => json!({ "state": "unverified", "reason": reason }),
+    }
+}
+
+/// Reads the list again and checks the body `harness` signs as: before each
+/// call of a server that signs ([`crate::launch`]). A list that cannot be read
+/// verifies none.
+pub(crate) fn body_of(list: &Path, harness: &str) -> Result<(), String> {
+    match Servers::load(list)?.body(harness) {
+        Some(verdict) => verdict,
+        None => Err("the owner's list selects no Matrix body any more".into()),
+    }
+}
+
 /// The owner's list, and the file it is read from again at each native start.
 #[derive(Debug, Clone, Default)]
 pub struct Servers {
     path: PathBuf,
     list: Vec<Selected>,
 }
+
+/// How often the Matrix body is checked again while a harness runs, and how
+/// many looks in a row must be against it.
+const LOOK: std::time::Duration = std::time::Duration::from_secs(5);
+const LASTS: u32 = 3;
 
 /// What all servers may take together, the controller included. A harness can
 /// get them as one argument, and Linux starts nothing with one of 128 KiB.
@@ -275,6 +315,20 @@ pub(crate) fn endpoint(url: &str) -> bool {
 }
 
 impl Servers {
+    /// The Matrix body `harness` signs as by this list, checked now.
+    pub(crate) fn body(&self, harness: &str) -> Body {
+        let custody = self.list.iter().find_map(|s| {
+            let custody = s.custody.as_ref().filter(|_| s.chosen(harness))?;
+            matches!(custody, Custody::MatrixChat { .. }).then_some(custody)
+        })?;
+        // That custody is of the body alone, whatever the conversation.
+        Some(
+            custody
+                .command_line("", &[], &ConversationId::new(""))
+                .map(|_| ()),
+        )
+    }
+
     /// The first server of the list whose name has `part` and that gives the
     /// tool `tool` (all its tools, or that one).
     pub fn giving(&self, part: &str, tool: &str) -> Option<String> {
@@ -323,6 +377,20 @@ impl Servers {
 }
 
 impl Selected {
+    /// The owner selected it for this harness.
+    fn chosen(&self, harness: &str) -> bool {
+        let named = self.harnesses.as_ref();
+        named.is_none_or(|h| h.iter().any(|h| h == harness))
+    }
+
+    /// What it does goes out as the body: the tribe's mail, the attributed
+    /// memory writes, the Matrix foundation's tools. Reading memory does not.
+    fn signs(&self) -> bool {
+        let name = &self.server.name;
+        matches!(self.custody, Some(Custody::MatrixChat { .. }))
+            || ["dmk_curate", "matrix"].iter().any(|n| name.contains(n))
+    }
+
     fn new(s: ServerFile) -> Result<Self, String> {
         let brings_command = s.custody.as_ref().is_some_and(Custody::brings_command);
         let transport = match (s.command, s.url) {
@@ -400,6 +468,7 @@ impl Selected {
         helper: &str,
         home: Option<&str>,
         conversation: &ConversationId,
+        signs_as: Option<&str>,
     ) -> Result<Option<Server>, String> {
         let Transport::Stdio { command, args } = &self.server.transport else {
             return Ok(Some(self.server.clone()));
@@ -429,6 +498,9 @@ impl Selected {
         }
         for tool in &self.server.tools {
             launch.extend(["--tool".into(), tool.clone()]);
+        }
+        if let Some(of) = signs_as.filter(|_| self.signs()) {
+            launch.extend(["--signs-as".into(), of.into()]);
         }
         launch.push("--mcp-exec".into());
         launch.extend(line);
@@ -491,6 +563,7 @@ pub(crate) fn offer_for(
             }],
             theirs: Vec::new(),
             bound: Vec::new(),
+            body: None,
             harness: harness.into(),
             report: Vec::new(),
             made_for: (controller.to_vec(), conversation.clone()),
@@ -507,20 +580,42 @@ pub(crate) fn offer_for(
                 (known.list, Some(e))
             }
         };
+        let known = Servers {
+            list,
+            ..Servers::default()
+        };
+        // With no list that can be read nothing is verified.
+        offer.body = match (known.body(harness), &unread) {
+            (Some(_), Some(e)) => Some(Err(e.clone())),
+            (body, _) => body,
+        };
+        let list = known.list;
+        let signs_as = config.servers.as_ref().filter(|_| offer.body.is_some());
+        let signs_as = signs_as.map(|s| format!("{harness}={}", s.path.display()));
+        let unverified = offer.unverified().map(str::to_string);
         let mut room = ARGUMENT_MAX.saturating_sub(offer.servers[0].size());
         for s in &list {
             let name = &s.server.name;
-            let chosen = s
-                .harnesses
-                .as_ref()
-                .is_none_or(|h| h.iter().any(|h| h == harness));
+            let chosen = s.chosen(harness);
             let ready = match &unread {
                 Some(e) => Err(e.clone()),
                 None if chosen => s
                     .custody
                     .as_ref()
                     .map_or(Ok(()), |c| c.serves(harness))
-                    .and_then(|()| s.ready(&helper, home, conversation))
+                    .and_then(|()| match &unverified {
+                        // Of the body's own server, below: its own reason.
+                        Some(why)
+                            if s.signs()
+                                && !s.custody.as_ref().is_some_and(Custody::brings_command) =>
+                        {
+                            Err(format!(
+                                "the Matrix body it signs as is not verified: {why}"
+                            ))
+                        }
+                        _ => Ok(()),
+                    })
+                    .and_then(|()| s.ready(&helper, home, conversation, signs_as.as_deref()))
                     .and_then(|s| {
                         let size = s.as_ref().map_or(0, Server::size);
                         room = room.checked_sub(size).ok_or(
@@ -592,7 +687,55 @@ impl Kit {
         for s in offer.report.iter().filter(|s| s["state"] == "left_out") {
             eprintln!("MCP server {} left out: {}", s["name"], s["reason"]);
         }
-        let report = json!({ "harness": offer.harness, "servers": offer.report });
+        let mut report = json!({ "harness": offer.harness, "servers": offer.report });
+        if let Some(body) = &offer.body {
+            report["body"] = said(body);
+        }
+        self.report(REPORT, &report);
+    }
+
+    /// Checks the Matrix body again while the harness runs, and reports in
+    /// `body.now` what it is when that is not what the harness started with:
+    /// the entry then starts it again at rest, with or without what signs. A
+    /// verdict against it counts once it lasts, as its host may only be
+    /// starting again; until then each call is refused by itself.
+    pub(crate) fn watch_body(&mut self, harness: &str) {
+        if self.body_look.is_some_and(|at| at.elapsed() < LOOK) {
+            return;
+        }
+        self.body_look = Some(std::time::Instant::now());
+        let Some(list) = &self.args.servers else {
+            return;
+        };
+        if list.body(harness).is_none() {
+            return;
+        }
+        let now = body_of(&list.path, harness);
+        self.body_against = if now.is_ok() {
+            0
+        } else {
+            self.body_against + 1
+        };
+        if (1..LASTS).contains(&self.body_against) {
+            return;
+        }
+        let path = self.args.state_dir.join(REPORT);
+        let before = std::fs::read(&path).ok();
+        let Some(mut report) = before.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
+            return;
+        };
+        let Some(body) = report["body"].as_object_mut() else {
+            return;
+        };
+        let (now, was) = (said(&now), body.get("now").cloned());
+        let started_so = body["state"] == now["state"];
+        if started_so && was.is_some() {
+            body.remove("now");
+        } else if !started_so && was.as_ref() != Some(&now) {
+            body.insert("now".into(), now);
+        } else {
+            return;
+        }
         self.report(REPORT, &report);
     }
 

@@ -97,6 +97,9 @@ pub enum Mode {
         secrets: Vec<String>,
         /// Its allowed tools; all when empty.
         tools: Vec<String>,
+        /// The harness and the owner's list that select the Matrix body it
+        /// signs as.
+        signs_as: Option<(String, PathBuf)>,
     },
     /// A hook helper.
     Hook {
@@ -133,6 +136,7 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
     let mut hook = None;
     let mut tools = Vec::new();
     let mut secrets = Vec::new();
+    let mut signs_as = None;
     while let Some(arg) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -163,12 +167,16 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
             }
             "--check-config" => a.check = true,
             "--tool" => tools.push(value()?),
+            "--signs-as" => {
+                signs_as = Some(pair(&value()?).map(|(h, list)| (h, PathBuf::from(list)))?);
+            }
             "--mcp-exec" => {
                 return Ok(Mode::McpExec {
                     command: it.cloned().collect(),
                     env: a.env,
                     secrets,
                     tools,
+                    signs_as,
                 });
             }
             "--option" => {

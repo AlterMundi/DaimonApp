@@ -1357,6 +1357,23 @@ any write still fails. The `dmk` MCP server is not inside that sandbox (Codex
 starts it), and neither is `dmk_curate`: `dmk_recall` and `dmk_curate` are the
 supported routes for a Codex topic.
 
+**The Matrix body a session signs as** (F11). Where the list has a server of
+custody `matrix_chat` for the harness, that custody is the binding of the body.
+It is checked at each native start, before each call of a server that signs
+(that one, `dmk_curate`, the Matrix foundation) and every five seconds while
+the harness runs. While it is not verified the conversation goes on and nothing
+goes out signed as that body: at a start those servers are left out, the block
+of this body says what the session cannot do and names no label, and the
+entry's own publications are refused; in a session that was open each call is
+refused with the reason. `body` in `mcp-servers.json` and in the health says
+`verified` or `unverified` with its reason, `/status` too; the person is told
+once each way and operations get the alert `matrix_body`. A verdict against it
+counts once three checks in a row agree. The harness then starts again at rest,
+and again once it is verified, with no restart of the entry. Known limit: a
+server that Codex's own configuration defines the same is Codex's to run, so in
+an open session it is stopped only by that restart. A list without
+`matrix_chat` selects no body, and nothing of this applies.
+
 ## The entry's units
 
 A topic's entry runs as two user units, `daimon-NAME-relay.service` and

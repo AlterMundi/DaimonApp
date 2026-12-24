@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, tribe_mail, usage, working
+from directives import Native, aside, compose, controller, first_work, mark, parse, remember, soak_mark, strip, tribe_mail, usage, working
 
 
 HOOK_KEY, HOOK_HASH = '/<session-flags>/config.toml:pre_tool_use:0:0', 'sha256:fixture'
@@ -193,7 +193,7 @@ class AppServer:
 
     def unapproved(self, tool):
         """As `refuses`, for a server of the list: its own approval counts."""
-        spec = self.servers['matrix_chat']
+        spec = self.servers['dmk_curate' if tool.get('name') == 'dmk_remember' else 'matrix_chat']
         mode = (spec.get('tools') or {}).get(tool.get('name'), {}).get('approval_mode', spec.get('default_tools_approval_mode'))
         return None if mode == 'approve' else self.refuses(tool)
 
@@ -634,6 +634,8 @@ class AppServer:
         consulted, hook = controller(self.mcp, d, text, self.refuses)
         if d.get('mail'):
             hook = tribe_mail(self.servers.get('matrix_chat'), d['mail'], self.unapproved)
+        if d.get('remember'):
+            hook = '; '.join(filter(None, [hook, remember(self.servers.get('dmk_curate'), d['remember'], self.unapproved)]))
         steered, scripted = [], []
         # A held turn ends by itself only where the case restarts the worker.
         hold = bool(d.get('hold'))

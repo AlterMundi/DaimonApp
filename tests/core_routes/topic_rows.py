@@ -489,10 +489,10 @@ for line in sys.stdin:
         continue
     said = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'mail', 'version': '1'}}
     if msg['method'] == 'tools/list':
-        said = {'tools': [{'name': 'messaging_' + n, 'inputSchema': {'type': 'object'}} for n in ('inbox', 'reply', 'send', 'delivery')]}
+        said = {'tools': [{'name': 'messaging_' + n, 'inputSchema': {'type': 'object'}} for n in ('inbox', 'reply', 'send', 'delivery')] + [{'name': 'dmk_remember', 'inputSchema': {'type': 'object'}}]}
     elif msg['method'] == 'tools/call':
         name, given = msg['params']['name'], msg['params'].get('arguments')
-        ok = name.startswith('messaging_')
+        ok = name.startswith(('messaging_', 'dmk_'))
         if ok:
             with open(here / 'asked.jsonl', 'a') as f:
                 f.write(json.dumps([sys.argv[1:], name, given]) + '\\n')
@@ -502,10 +502,11 @@ for line in sys.stdin:
 """
 
 
-def tribe_mail():
-    """The mail of the tribe as a topic of the new core has it: the owner's
-    server, given only while its grant is of the body the list names. Another
-    body's grant leaves it out, which the health says, and the turns go on."""
+@contextlib.contextmanager
+def matrix_body():
+    """A Matrix body as Codex's topic selects it: its server (MAIL), its grant,
+    the runtime's socket. Gives what the list names, how to give the grant to
+    another body, and what its server was asked."""
     with tempfile.TemporaryDirectory(prefix='core-mail-') as tmp:
         here = pathlib.Path(tmp)
         door = socket.socket(socket.AF_UNIX)
@@ -517,8 +518,9 @@ def tribe_mail():
 
         def private(name, value):
             path = here / name
-            path.write_text(json.dumps(value))
-            path.chmod(0o600)
+            path.with_suffix('.tmp').write_text(json.dumps(value))
+            path.with_suffix('.tmp').chmod(0o600)
+            path.with_suffix('.tmp').rename(path)
             return str(path)
 
         def client(name, body):
@@ -528,6 +530,10 @@ def tribe_mail():
                 'capability': {'schema': 'dm.local.capability/v2', 'status': 'active',
                                'methods': [f'messaging.{m}' for m in ('send', 'inbox', 'reply', 'delivery')],
                                'validity': {'mode': 'until-revoked', 'not_before_ms': 1}}})
+
+        def asked():
+            path = here / 'asked.jsonl'
+            return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
         observation = private('observation.json', {'source': {'being_ref': 'b', 'embodiment_id': 'codex-body'},
                                                    'observation': {'client_config': client('observed.json', 'codex-body'),
                                                                    'socket': str(here / 'matrix.sock')}})
@@ -536,32 +542,101 @@ def tribe_mail():
         connection = private('connection.json', {'command': [str(program), '-I', '-m', 'daimon_matrix.agent_chat', '--binding', binding]})
         chosen = [{'name': 'matrix_chat', 'harnesses': ['codex'], 'custody': {
             'kind': 'matrix_chat', 'connection': connection, 'observation': observation, 'being_ref': 'b',
-            'embodiment_id': 'codex-body', 'incarnation_id': 'i'}}]
-        with topic('codex', lambda root: {'mcp_servers': listed(root, chosen)}) as x:
-            def server():
-                return next(s for s in x.health()['mcp_servers']['servers'] if s['name'] == 'matrix_chat')
-
-            def asked():
-                path = here / 'asked.jsonl'
-                return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-            for n, when in enumerate(('at first', 'after a restart'), 1):
-                x.say(f'Answer the tribe {when} [fixture:mail=The blue one]')
-                wait('the letter is read and answered', lambda: x.texts(when) and settled(x, when))
-                [said] = x.texts(when)
-                assert "read 'Which rope?', reply sent" in said, said
-                assert server()['state'] == 'configured' and len(asked()) == 2 * n, (server(), asked())
-                x.restart()
-            line, name, sent = asked()[-1]
-            assert line[-3:] == ['--binding', binding, 'mcp'] and name == 'messaging_reply', asked()
-            assert (sent['text'], sent['message_id'][:8]) == ('The blue one', '11111111'), sent
-            client('client.json', 'another-body')
-            x.restart()
-            x.say('With the grant of another body [fixture:mail=The red one]')
-            wait('its turn goes on', lambda: x.texts('With the grant of another body') and settled(x, 'With the grant of another body'))
-            [said] = x.texts('With the grant of another body')
-            assert 'no tribe mail' in said and len(asked()) == 4, (said, asked())
-            assert server()['state'] == 'left_out' and 'not of the selected body' in server()['reason'], server()
+            'embodiment_id': 'codex-body', 'incarnation_id': 'i'}},
+            {'name': 'dmk_curate', 'harnesses': ['codex'], 'command': str(program)}]
+        yield chosen, binding, lambda body: client('client.json', body), asked
         door.close()
+
+
+def said_in(x, needle):
+    wait(f'the answer to {needle}', lambda: x.texts(needle) and settled(x, needle))
+    [said] = x.texts(needle)
+    return said
+
+
+def tribe_mail():
+    """The mail of the tribe as a topic of the new core has it: the owner's
+    server, given only while its grant is of the body the list names. Another
+    body's grant leaves it out, which the health says, and the turns go on."""
+    with matrix_body() as (chosen, binding, grant, asked), \
+            topic('codex', lambda root: {'mcp_servers': listed(root, chosen)}) as x:
+        def server():
+            return next(s for s in x.health()['mcp_servers']['servers'] if s['name'] == 'matrix_chat')
+        for n, when in enumerate(('at first', 'after a restart'), 1):
+            x.say(f'Answer the tribe {when} [fixture:mail=The blue one]')
+            said = said_in(x, when)
+            assert "read 'Which rope?', reply sent" in said, said
+            assert server()['state'] == 'configured' and len(asked()) == 2 * n, (server(), asked())
+            x.restart()
+        line, name, sent = asked()[-1]
+        assert line[-3:] == ['--binding', binding, 'mcp'] and name == 'messaging_reply', asked()
+        assert (sent['text'], sent['message_id'][:8]) == ('The blue one', '11111111'), sent
+        grant('another-body')
+        x.restart()
+        x.say('With the grant of another body [fixture:mail=The red one]')
+        said = said_in(x, 'With the grant of another body')
+        assert 'no tribe mail' in said and len(asked()) == 4, (said, asked())
+        assert server()['state'] == 'left_out' and 'not of the selected body' in server()['reason'], server()
+
+
+def body_unverified():
+    """The binding of the topic's Matrix body is lost and verified again while
+    the topic serves (F11). The conversation goes on; nothing goes out signed
+    as that body, from the first call on and memory writes included; the
+    session knows what it cannot do and why, and names no body; the person is
+    told once each way, besides /status, the health and operations' alert; and
+    it comes back by itself, with the same entry."""
+    both = '[fixture:mail=The blue one,remember=A rope is blue]'
+    with matrix_body() as (chosen, _, grant, asked), \
+            topic('codex', lambda root: {'mcp_servers': listed(root, chosen)}, alerts=alerts_config(),
+                  standing_identity=standing) as x:
+        entry = x.entry.pid
+
+        def identity():
+            """What the session is told now, whichever file holds it."""
+            [native] = [json.loads(p.read_text()) for p in (x.root / 'entry' / 'adapter').glob('native-*.json')]
+            return native['identity']
+
+        def status(word):
+            x.say('/status', control={'command': '/status', 'args': ''})
+            wait('/status', lambda: x.texts(word))
+        x.say(f'While it is verified {both}')
+        said = said_in(x, 'While it is verified')
+        assert 'reply sent' in said and 'memory written' in said and len(asked()) == 3, (said, asked())
+        assert 'NOT VERIFIED' not in identity(), identity()
+        assert x.health()['mcp_servers']['body'] == {'state': 'verified'}, x.health()['mcp_servers']
+        status('Matrix body: verified')
+
+        grant('another-body')
+        x.say(f'In the session that was open {both}')
+        said = said_in(x, 'In the session that was open')
+        assert 'inbox refused: Not done' in said and 'memory refused: Not done' in said, said
+        assert len(asked()) == 3, asked()
+        [told] = wait('the person is told', lambda: x.texts('cannot be verified now'), 40)
+        assert 'goes on as usual' in told and 'writes no memory' in told and 'grant' not in told, told
+        x.say(f'In a session of its own {both}')
+        said = said_in(x, 'In a session of its own')
+        assert 'no tribe mail' in said and 'no memory writer' in said and len(asked()) == 3, (said, asked())
+        assert 'NOT VERIFIED' in identity() and 'you cannot write memory' in identity(), identity()
+        assert 'codex-body' not in identity(), identity()
+        health = x.health()['mcp_servers']
+        assert health['body']['state'] == 'unverified' and 'not of the selected body' in health['body']['reason'], health
+        assert all(s['state'] == 'left_out' for s in health['servers']), health
+        status('Matrix body: not verified')
+
+        def alerts(state):
+            return [p for p in published(x) if p['phase'] == 'matrix_body' and p['processing_state'] == state]
+        wait('the alert to operations', lambda: alerts('open'), 40)
+
+        grant('codex-body')
+        wait('the person is told that it is back', lambda: x.texts('can sign again'), 40)
+        x.say(f'Verified once more {both}')
+        said = said_in(x, 'Verified once more')
+        assert 'reply sent' in said and 'memory written' in said and len(asked()) == 6, (said, asked())
+        assert 'NOT VERIFIED' not in identity(), identity()
+        wait('the alert is resolved', lambda: alerts('resolved'), 40)
+        assert (len(x.texts('cannot be verified now')), len(x.texts('can sign again')), len(alerts('open'))) == (1, 1, 1)
+        assert x.entry.pid == entry, 'it needed a restart of the entry'
 
 
 def used(x):
@@ -1269,6 +1344,7 @@ if __name__ == '__main__':
          ('M Claude: a server the old engine gave and the entry lacks holds the move', lambda: moved_servers('claude-agent-sdk')),
          ('M Codex: a server the old engine gave and the entry lacks holds the move', lambda: moved_servers('codex')),
          ("X Codex: its session reads the tribe's inbox and answers as the body it has the grant of, and as no other", tribe_mail),
+         ('Y Codex: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', body_unverified),
          ('H Codex: a topic gets its own Home grant, another gets none', home_grants),
          ("P Claude: the pool's seat is the only way to pay, across a restart", seat),
          ("P Claude: a call of an owner's component is served by its pool, and the topic keeps its seat", owner_call),

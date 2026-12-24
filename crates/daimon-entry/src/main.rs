@@ -44,6 +44,7 @@
 
 mod alert_store;
 mod alerts;
+mod binding;
 mod body;
 mod commands;
 mod deliveries;
@@ -1213,6 +1214,10 @@ fn run(mut config: Config) -> Result<(), String> {
         let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || identity.watch(&handle, &config));
     }
+    {
+        let (handle, config, reports) = (handle.clone(), config.clone(), reports.clone());
+        std::thread::spawn(move || binding::watch(&handle, &config, &reports));
+    }
     if let Some((cfg, path)) = publication::configured(
         config.matrix_publication.as_ref(),
         config.publication_socket.as_ref(),
@@ -1229,6 +1234,10 @@ fn run(mut config: Config) -> Result<(), String> {
             config: config.clone(),
             flag: flag.clone(),
             gate: gate.clone(),
+            unverified: {
+                let reports = reports.clone();
+                Box::new(move || binding::read(&reports)?.unverified)
+            },
             publisher,
         });
         std::thread::spawn(move || publication::serve(&listener, &socket));
