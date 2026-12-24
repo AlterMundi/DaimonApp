@@ -196,7 +196,7 @@ pub struct Attachment {
 /// What a surface gave with an original beyond its text and files (review
 /// crosscheck 7f), kept from ingress as received: the original can then be
 /// handed back to another engine whole, and a move that cannot do so says
-/// what it would lose. The core reads only `author` and `forwarded`.
+/// what it would lose. The core reads only `author`, `forwarded` and `client`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SurfaceEnvelope {
     /// The surface's kind of conversation (Telegram: `private`, `group`,
@@ -222,6 +222,41 @@ pub struct SurfaceEnvelope {
     /// files are quoted, not the author's words. Absent: not a forward.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarded: Option<String>,
+    /// What the client that sent it said of itself. Absent: the door carried
+    /// nothing of it (Telegram never does).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientSurface>,
+}
+
+/// The client a person wrote from and its class of device, in the client's
+/// own words (docs/gateway-client-api-v1.md, "Client surface"): context, never
+/// authority, and never guessed from anything else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClientSurface {
+    /// `daimonapp-web`, `holodeck`, `voice`, `telegram`.
+    pub surface: String,
+    /// `phone`, `tablet`, `desktop`, `headset`. Absent: it did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
+impl ClientSurface {
+    /// As a client reported it; only plain names are taken, as they go into
+    /// the prompt.
+    #[must_use]
+    pub fn reported(said: &serde_json::Value) -> Option<Self> {
+        let name = |field: &str| {
+            let plain = |c: char| c.is_ascii_lowercase() || c == '-';
+            said[field]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 32 && s.chars().all(plain))
+                .map(str::to_owned)
+        };
+        Some(Self {
+            surface: name("surface")?,
+            device: name("device"),
+        })
+    }
 }
 
 /// Who wrote a forwarded Telegram message, and when, from the origin the
@@ -311,6 +346,7 @@ impl SurfaceEnvelope {
             raw: update.clone(),
             author: None,
             forwarded: forwarded(&update["forwarded_origin"]),
+            client: None,
         }
     }
 }

@@ -1048,6 +1048,26 @@
       ],
       "type": "object"
     },
+    "ClientSurface": {
+      "description": "The client a person wrote from and its class of device, in the client's\nown words (docs/gateway-client-api-v1.md, \"Client surface\"): context, never\nauthority, and never guessed from anything else.",
+      "properties": {
+        "device": {
+          "description": "`phone`, `tablet`, `desktop`, `headset`. Absent: it did not say.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "surface": {
+          "description": "`daimonapp-web`, `holodeck`, `voice`, `telegram`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "surface"
+      ],
+      "type": "object"
+    },
     "ConsultScope": {
       "description": "The consulted side's scope.",
       "oneOf": [
@@ -2922,6 +2942,17 @@
         "author": {
           "description": "Author label for the prompt.",
           "type": "string"
+        },
+        "client": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientSurface"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the client they wrote with said of itself and its device (1.23).\nAbsent: not known, never to be guessed."
         },
         "forwarded": {
           "description": "Who wrote what that person only forwarded, and when (1.15): quoted\ntext and files, not theirs. Absent: they wrote it.",

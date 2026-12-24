@@ -1717,6 +1717,7 @@ impl Core {
             author: "core".into(),
             place,
             surface: None,
+            client: None,
             speaker: None,
             forwarded: None,
             kind: InputKind::Text,

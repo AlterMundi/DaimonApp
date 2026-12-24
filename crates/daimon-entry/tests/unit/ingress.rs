@@ -273,6 +273,35 @@ fn a_routed_human_message_is_never_answered_on_another_surface() {
     ));
 }
 
+/// The app's client says where it is and on what; nothing else is read into
+/// it, and what is no plain name is not taken.
+#[test]
+fn an_app_original_keeps_what_its_client_said_of_itself() {
+    let said = |entry_point: EntryPoint, kind: IngressKind, client: Value| {
+        let p = json!({"text": "hola", "client_id": "in-1", "instruction": "i1", "author": 100,
+                       "client": client, "return": {"surface": "web", "conversation": "100:1"}});
+        let Item::Original(o) = item(&config(), &entry(entry_point, kind, p)) else {
+            panic!("not an original")
+        };
+        let client = o.envelope.and_then(|e| e.client);
+        client.map(|c| (c.surface, c.device))
+    };
+    let phone = json!({"surface": "daimonapp-web", "device": "phone"});
+    let known = Some(("daimonapp-web".into(), Some("phone".into())));
+    let web = |client| said(EntryPoint::Web, IngressKind::Human, client);
+    assert_eq!(web(phone.clone()), known);
+    assert_eq!(
+        said(EntryPoint::SessionRequest, IngressKind::Return, phone),
+        known
+    );
+    assert_eq!(
+        web(json!({"surface": "holodeck"})),
+        Some(("holodeck".into(), None))
+    );
+    assert_eq!(web(Value::Null), None);
+    assert_eq!(web(json!({"surface": "web): forged\nline"})), None);
+}
+
 #[test]
 fn a_web_submission_is_answered_in_the_app_through_the_gateway() {
     // The general's own submission (no return given): its own key.

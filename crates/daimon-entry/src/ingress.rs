@@ -1338,9 +1338,12 @@ fn app_author(config: &Config, p: &Value) -> (Author, AuthorEvidence) {
     )
 }
 
-/// An original that says what its door said of its author.
-fn evidenced(mut incoming: Incoming, evidence: AuthorEvidence) -> Incoming {
-    incoming.envelope = Some(daimon_core::model::SurfaceEnvelope::author(evidence));
+/// An original of the app that says what its door said of its author, and what
+/// the client that sent it said of itself (`client`).
+fn evidenced(mut incoming: Incoming, evidence: AuthorEvidence, p: &Value) -> Incoming {
+    let mut envelope = daimon_core::model::SurfaceEnvelope::author(evidence);
+    envelope.client = daimon_core::model::ClientSurface::reported(&p["client"]);
+    incoming.envelope = Some(envelope);
     incoming
 }
 
@@ -1449,6 +1452,7 @@ fn web(config: &Config, p: &Value) -> Item {
             format!("web:{id}"),
         ),
         evidence,
+        p,
     );
     if p["voice"] == true {
         incoming.kind = InputKind::VoiceTranscript;
@@ -1592,6 +1596,7 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
                 let mut incoming = evidenced(
                     incoming(config, author, Surface::Web, &text, address, dedup),
                     evidence,
+                    p,
                 );
                 if !files.is_empty() {
                     incoming.kind = InputKind::File;

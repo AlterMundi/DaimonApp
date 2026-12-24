@@ -1778,8 +1778,8 @@ async fn an_app_file_reaches_a_new_core_general_as_its_bytes() {
     .remove(0);
     for text in ["Leé esto", ""] {
         let id = uuid::Uuid::now_v7().to_string();
-        let request =
-            json!({"binding": page_binding(&app), "id": id, "text": text, "files": [file]});
+        let request = json!({"binding": page_binding(&app), "id": id, "text": text, "files": [file],
+                   "client": {"surface": "holodeck", "device": "tablet"}});
         let answer = conversation_inputs::command_input(&app, 100, &format!("submit {request}"))
             .await
             .unwrap();
@@ -1789,6 +1789,11 @@ async fn an_app_file_reaches_a_new_core_general_as_its_bytes() {
     assert_eq!(journal.len(), 2, "{journal:?}");
     for item in &journal {
         let files = item.payload["files"].as_array().unwrap();
+        // Where the person wrote and on what goes with it, as the client said.
+        assert_eq!(
+            item.payload["client"],
+            json!({"surface": "holodeck", "device": "tablet"})
+        );
         assert_eq!(files.len(), 1, "{:?}", item.payload);
         assert_eq!(files[0]["name"], "informe.pdf");
         assert_eq!(files[0]["media_type"], "application/pdf");

@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 22,
+    minor: 23,
 };
 
 impl ContractVersion {
@@ -355,6 +355,10 @@ pub struct TurnInput {
     /// Where a person wrote it (1.10, #1611). Absent: no person did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<crate::model::Surface>,
+    /// What the client they wrote with said of itself and its device (1.23).
+    /// Absent: not known, never to be guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<Box<crate::model::ClientSurface>>,
     /// Who that person is, where the owner described the paired human
     /// ([`BaseContext::human`]). Absent: not described, or no person wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

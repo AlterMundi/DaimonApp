@@ -568,15 +568,19 @@ Without it the entry's `human` is the paired identifier on every client, unnamed
 as before. The file is read once, at start, and that same description is given
 to every session. The core resolves each person's original by its surface and
 identifier (`TurnInput.speaker`: client, identifier, `paired`, `evidence`, name) and the kit
-writes one frame for all: `Ana (your paired human, through Telegram,
-authenticated by the gateway)`, or `human:ID (through Telegram; not your paired
-human: who wrote it is not known)`. "Authenticated" is said only on positive evidence:
+writes one frame for all: `Ana (your paired human, through DaimonApp web on a
+phone, authenticated by the gateway)`, or `human:ID (through Telegram, device
+not known; not your paired human: who wrote it is not known)`. What a person
+wrote with is what the client that sent it said of itself (`client` of a web
+original: DaimonApp web, Holodeck or voice, with its class of device; kept as
+`SurfaceEnvelope.client`, given as `TurnInput.client`, contract 1.23); what a
+door does not carry, as a device in Telegram, is told as not known. "Authenticated" is said only on positive evidence:
 the entry records on every person's original what its door said of the author,
-`SurfaceEnvelope.author` (the one envelope field the core reads): `carried`
+`SurfaceEnvelope.author`: `carried`
 where the door carried the identifier, `presumed` where it carried none and the
 entry wrote its paired human by default (a DaimonApp submission without an
-author, a Telegram update without `from`). Presumed reads `human:ID (presumed
-to be Ana, your paired human: this DaimonApp web door carried no author, and
+author, a Telegram update without `from`). Presumed reads `human:ID (through DaimonApp web, device not known; presumed
+to be Ana, your paired human: that door carried no author, and
 nothing authenticated who wrote it)`. A Tribu mention names no author: the
 entry keeps it under the tribe member's own identifier (`human:tribe-member`,
 `model::TRIBE_MEMBER`, never one of the paired human's), with nothing said of
