@@ -2231,6 +2231,7 @@ mod mapping {
             ("queued", None, "queued"),
             ("pending", None, "queued"),
             ("retained", None, "queued"),
+            ("closed_by_move", Some(1), "interrupted"),
             ("uncertain", None, "uncertain"),
             ("sending", None, "uncertain"),
             ("submitting", None, "uncertain"),
@@ -2879,6 +2880,99 @@ mod mapping {
         let core = old_to_core(&b, &target()).unwrap();
         assert!(!core.docs["original"].contains_key("o-instr-i-d"));
         assert!(core.docs["original"].contains_key("o-instr-i-c"));
+    }
+
+    /// A delivery of the Gateway that never arrived: its own notice is told to
+    /// nobody; the return of a session is read once, with its date and who sent
+    /// it, though its instruction is here too; one that may carry words of a
+    /// person is told to them.
+    #[test]
+    fn a_delivery_that_never_arrived_is_read_as_old_by_whom_it_was_for() {
+        let mut b = base();
+        let columns = &mut b["tables"]["general_deliveries"]["columns"];
+        columns.as_array_mut().unwrap().push(json!("settlement"));
+        let at = "2026-12-20T10:15:00Z";
+        push(
+            &mut b,
+            "interaction_session_authors",
+            json!([
+                "n-r",
+                json!({"kind": "session_result", "session": {"chat_id": 100, "thread_id": 9}})
+                    .to_string()
+            ]),
+        );
+        push(
+            &mut b,
+            "interaction_sources",
+            json!([
+                "n-r",
+                100,
+                null,
+                "local-session-result",
+                "e",
+                100,
+                7,
+                null,
+                "{}",
+                at
+            ]),
+        );
+        push(
+            &mut b,
+            "interaction_instructions",
+            json!([
+                "r",
+                "n-r",
+                1,
+                1,
+                "cancelled",
+                closed_doc(json!({"text": "there are nine trees"})),
+                "i"
+            ]),
+        );
+        for (id, kind, source, body, how) in [
+            (
+                "w",
+                "heartbeat_attention",
+                "h",
+                "look at the clock",
+                "closed",
+            ),
+            (
+                "r1",
+                "session_return",
+                "r",
+                "there are nine trees",
+                "closed",
+            ),
+            ("r2", "session_return", "gone", "the well is dry", "closed"),
+            ("p", "tribu", "m", "come and see the lemons", "travels"),
+        ] {
+            let act = json!({"act": "a", "as": how}).to_string();
+            push(
+                &mut b,
+                "general_deliveries",
+                json!([id, kind, source, body, "closed_by_move", null, at, act]),
+            );
+        }
+        stamp(&mut b);
+        let left = daimon_continuity_bridge::left_behind(&b, true);
+        assert!(
+            left.person
+                .contains("1. 20/12/2026 07:15: «come and see the lemons» (lo traía el Gateway")
+                && !left.person.contains("2. "),
+            "{}",
+            left.person
+        );
+        let (his, answers) = left.daimon.split_once("# Answers").unwrap();
+        assert!(his.contains("| tribu | never run\ncome and see the lemons"));
+        assert_eq!(answers.matches("nine trees").count(), 1, "{answers}");
+        assert!(
+            answers.contains(
+                "20/12/2026 07:15 | sent by the conversation 100:9\nthere are nine trees"
+            )
+        );
+        assert!(answers.contains("the well is dry") && !left.daimon.contains("the clock"));
     }
 
     #[test]

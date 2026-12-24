@@ -76,6 +76,12 @@ the old engine kept of each one:
   current admission epoch, whose asker was not told that it ended): it crosses.
   Its row is terminal here and says so (`moved`: `{act, at, as: "asked"}`); after
   the flip the Gateway hands it to the new engine under its own obligation;
+- a delivery of the Gateway to the conversation (`general_deliveries`) that no native
+  session ever had: its own notices (OWN_NOTICES) and the return of a session, whose
+  text the daimon reads as old (`left_behind` of the bridge), are closed. One of any
+  other kind may carry words of a person: it is never only closed, it `travels`: the
+  person reads its beginning, the daimon all of it. Its phase is terminal here, and
+  `settlement` says which act wrote it; `deliveries` counts them by kind;
 - it started and nobody knows how it ended (it carries exposure evidence, or its
   request is open with no result): it is not repeated. `moved.as` is `cut`, and
   the Gateway tells its asker. One kept unsent is `uncertain` from here on.
@@ -85,6 +91,7 @@ time, by counts, and writes nothing; it needs no handover.
 
 `--dry-run` takes the same locks, lists what it would do and writes nothing.
 """
+import collections
 import hashlib
 import json
 import os
@@ -98,6 +105,9 @@ REASON = 'closed by the move, not processed'
 KIND = 'closed_by_move'
 CLOSABLE = {'interaction_instructions': ('id', 'phase')}
 WORKFLOW_ENDED = ('completed', 'superseded', 'withdrawn')
+# What the Gateway writes by itself, of no person (src/store/general_deliveries.rs `kind`). Its cause is watched where it is, and offered again.
+OWN_NOTICES = ('heartbeat_attention', 'topic_failure_alert', 'standing_identity_alert')
+NEVER_BEGUN = {'incoming_updates': ('stop_held',), 'general_deliveries': ('retained', 'retained_unsent')}  # what only `--crossing` closes
 UNSENT = ('retained_unsent', 'queued')
 # Bindings or bookkeeping, never evidence the native session saw the original
 # (src/store/original_delivery.rs RETIRE_NEUTRAL_FIELDS).
@@ -210,6 +220,23 @@ def check_held(conn, item, chat, thread):
         raise Refused(f'update {item["key"]}: the turn {row[2]} took it')
 
 
+def check_delivery(conn, item, chat, thread):
+    """A delivery of the Gateway that no native session ever had: (kind, phase, settlement before)."""
+    key = item['key']
+    row = conn.execute('SELECT d.phase, d.kind, d.body, d.native_session, d.settlement, d.session_id, s.chat_id, s.thread_id, t.status FROM general_deliveries d '
+                       'LEFT JOIN sessions s ON s.id=d.session_id LEFT JOIN turns t ON t.id=d.local_turn WHERE d.id=?', (key,)).fetchone()
+    if row is None:
+        raise Refused(f'{key}: not in the store')
+    phase, kind, body, native, settlement, session, row_chat, row_thread, turn = row
+    if phase != item.get('state') or session != item.get('session') or sha(body) != item.get('doc_sha256'):
+        raise Refused(f'{key}: changed since the export: export again')
+    if (row_chat, row_thread) != (chat, thread):
+        raise Refused(f'{key}: of {row_chat}:{row_thread}, not of this conversation {chat}:{thread}')
+    if native is not None or turn in ('queued', 'running', 'observing'):
+        raise Refused(f'{key}: a native session may have it (turn {turn})')
+    return kind, phase, settlement
+
+
 def answered(conn, key):
     """Whether a result says that it was done (src/store/session_requests.rs, result_status_on): a partial one, one put off
     and one that only ended leave its asker waiting."""
@@ -306,7 +333,7 @@ def close(store, pending_path, record_path, flag_path, dry, crossing=False, chec
     if not dry and os.path.exists(record_path):
         fail(f'{record_path} exists: a closing act is recorded there already')
     for item in items:
-        if crossing and (item.get('table'), item.get('state')) == ('incoming_updates', 'stop_held'):
+        if crossing and item.get('state') in NEVER_BEGUN.get(item.get('table'), ()):
             continue
         if item.get('table') not in CLOSABLE or item.get('column') != CLOSABLE[item['table']][1]:
             what = item.get('table') if item.get('table') != 'turns' else f'turn {item.get("key")} ({item.get("state")})'
@@ -335,6 +362,16 @@ def close(store, pending_path, record_path, flag_path, dry, crossing=False, chec
                     if not dry and conn.execute("UPDATE incoming_updates SET status='closed_by_move' WHERE update_id=? AND status='stop_held'",
                                                 (item['key'],)).rowcount != 1:
                         raise Refused(f'update {item["key"]}: changed while it was being closed')
+                    continue
+                if item['table'] == 'general_deliveries':
+                    kind, phase, before = check_delivery(conn, item, chat, thread)
+                    becomes = 'closed' if kind in OWN_NOTICES or kind == 'session_return' else 'travels'
+                    after = json.dumps({'act': act, 'at': at, 'as': becomes, 'previous_phase': phase})
+                    rows.append({'table': 'general_deliveries', 'key': item['key'], 'previous': phase, 'as': becomes, 'kind': kind, 'packet_of': None,
+                                 'previous_settlement': before, 'settlement': after, 'original': item.get('original'), 'label': item.get('label'), 'line': item.get('line')})
+                    if not dry and conn.execute("UPDATE general_deliveries SET phase='closed_by_move', settlement=? WHERE id=? AND phase=?",
+                                                (after, item['key'], phase)).rowcount != 1:
+                        raise Refused(f'{item["key"]}: changed while it was being closed')
                     continue
                 phase, before, doc, input_id, started = check_row(conn, item, chat, thread, closing, crossing)
                 becomes = 'closed'
@@ -377,7 +414,8 @@ def close(store, pending_path, record_path, flag_path, dry, crossing=False, chec
         askers = {conn.execute('SELECT caller_chat, caller_topic FROM interaction_session_requests WHERE target_instruction=?', (r['key'],)).fetchone()
                   for r in rows if r['as'] == 'cut'} - {None}   # each is told once of all of theirs
         print(json.dumps({'ok': True, 'act': act if not dry else None, 'rows': len(rows),
-                          'as': {**{k: sum(r['as'] == k for r in rows) for k in ('closed', 'asked', 'cut')}, 'told': len(askers)}}))
+                          'as': {**{k: sum(r['as'] == k for r in rows) for k in ('closed', 'asked', 'cut', 'travels')}, 'told': len(askers),
+                                 'deliveries': dict(collections.Counter(r['kind'] for r in rows if 'kind' in r))}}))
         return
     shown = [{k: r[k] for k in ('table', 'key', 'previous', 'original', 'label', 'line')} for r in rows]
     print(json.dumps({'ok': True, 'dry_run': dry, 'act': act if not dry else None, 'closed': len(rows), 'rows': shown},
@@ -410,6 +448,11 @@ def reopen(store, record_path, flag_path, dry):
                     if not now or now[0] != 'closed_by_move':
                         why[k] = 'no longer closed by the move'
                     continue
+                if row['table'] == 'general_deliveries':
+                    now = conn.execute('SELECT phase, settlement FROM general_deliveries WHERE id=?', (k,)).fetchone()
+                    if now != ('closed_by_move', row['settlement']):
+                        why[k] = 'no longer closed by this act'
+                    continue
                 if row['table'] not in CLOSABLE:
                     fail(f"the closing act does not reopen rows of {row['table']!r}")
                 now = conn.execute('SELECT phase, doc FROM interaction_instructions WHERE id=?', (k,)).fetchone()
@@ -436,6 +479,10 @@ def reopen(store, record_path, flag_path, dry):
                 if row['table'] == 'incoming_updates':
                     if not dry:
                         conn.execute("UPDATE incoming_updates SET status='stop_held' WHERE update_id=? AND status='closed_by_move'", (k,))
+                    continue
+                if row['table'] == 'general_deliveries':
+                    if not dry:
+                        conn.execute('UPDATE general_deliveries SET phase=?, settlement=? WHERE id=? AND settlement=?', (row['previous'], row['previous_settlement'], k, row['settlement']))
                     continue
                 if not dry:
                     changed = conn.execute('UPDATE interaction_instructions SET phase=?, doc=? WHERE id=? AND doc=?',

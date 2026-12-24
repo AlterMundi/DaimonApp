@@ -55,6 +55,7 @@ import argparse
 import collections
 import contextlib
 import json
+import mmap
 import os
 import pathlib
 import re
@@ -383,14 +384,26 @@ def not_read(db, sessions, chat, topic):
     return out
 
 
+def naming(path, word):
+    """The lines of a file with `word`, without reading the others as text: a long Topic has gigabytes of transcripts."""
+    with open(path, 'rb') as f:
+        if not os.fstat(f.fileno()).st_size:
+            return
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as whole:
+            at = whole.find(word)
+            while at >= 0:
+                end = whole.find(b'\n', at)
+                end = len(whole) if end < 0 else end
+                yield whole[whole.rfind(b'\n', 0, at) + 1:end]
+                at = whole.find(word, end)
+
+
 def session_servers(path):
     """{server: calls} of a Claude session's own transcript and its subagents':
     every MCP server it was ever offered. Names only."""
     out, name, path = {}, re.compile(r'mcp__(.+?)__'), pathlib.Path(path)
     for file in (path, *sorted((path.with_suffix('') / 'subagents').glob('**/*.jsonl'))):
-        for line in file.read_text().splitlines():
-            if '"mcp__' not in line:
-                continue
+        for line in naming(file, b'"mcp__'):
             said = json.loads(line)
             offered = (said.get('attachment') or {}).get('addedNames') or []
             content = (said.get('message') or {}).get('content')

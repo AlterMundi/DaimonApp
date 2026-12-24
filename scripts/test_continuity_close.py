@@ -337,6 +337,13 @@ def crossing():
             CREATE TABLE interaction_workflows(id TEXT PRIMARY KEY, phase TEXT);
             CREATE TABLE interaction_deliveries(id TEXT PRIMARY KEY, request_id TEXT, doc TEXT);
             CREATE TABLE incoming_updates(update_id INTEGER PRIMARY KEY, payload_json TEXT, status TEXT, turn_id INTEGER);
+            CREATE TABLE general_deliveries(id TEXT PRIMARY KEY, session_id INTEGER, kind TEXT, body TEXT, phase TEXT, local_turn INTEGER, native_session TEXT, settlement TEXT);
+            INSERT INTO turns VALUES(1,'failed'),(2,'running');
+            INSERT INTO general_deliveries VALUES('g-watch',15,'heartbeat_attention','w','retained_unsent',1,NULL,NULL),('g-alert',15,'topic_failure_alert','w','retained',NULL,NULL,NULL),
+                ('g-back',15,'session_return','w','retained_unsent',1,NULL,NULL),('g-tribu',15,'tribu','w','retained_unsent',1,NULL,'{"was":1}'),
+                ('g-new',15,'a kind of tomorrow','w','retained_unsent',NULL,NULL,NULL),
+                ('g-had',15,'heartbeat_attention','w','retained_unsent',1,'n',NULL),('g-runs',15,'heartbeat_attention','w','retained_unsent',2,NULL,NULL),
+                ('g-far',16,'heartbeat_attention','w','retained_unsent',1,NULL,NULL);
             INSERT INTO bot_state VALUES('stop_admission_epoch:1','now');
             INSERT INTO interaction_workflows VALUES('w-old','withdrawn'),('w-live','active');
         """)
@@ -375,9 +382,13 @@ def crossing():
         docs = {'sent': sent, 'moved': moved}
         held = {'table': 'incoming_updates', 'key': 9, 'column': 'status', 'state': 'stop_held'}
         listed = [item(k, docs.get(k, plain)) for k in want if k not in ('ran', 'later', 'other', 'ended')]
-        everything = lambda: (c.execute('SELECT id, phase, doc FROM interaction_instructions ORDER BY id').fetchall(), c.execute('SELECT status FROM incoming_updates').fetchall())  # noqa: E731
+        everything = lambda: (c.execute('SELECT id, phase, doc FROM interaction_instructions ORDER BY id').fetchall(), c.execute('SELECT status FROM incoming_updates').fetchall(),
+                              c.execute('SELECT id, phase, settlement FROM general_deliveries ORDER BY id').fetchall())  # noqa: E731
+        delivery = lambda key, state='retained_unsent', session=15: {'table': 'general_deliveries', 'key': key, 'column': 'phase', 'state': state, 'session': session, 'doc_sha256': sha('w')}  # noqa: E731
+        listed += [delivery('g-watch'), delivery('g-alert', 'retained'), delivery('g-back'), delivery('g-tribu'), delivery('g-new')]
         before, rec = everything(), os.path.join(d, 'moved.json')
-        counted = {'closed': 6, 'asked': 1, 'cut': 5, 'told': 1}
+        counted = {'closed': 9, 'asked': 1, 'cut': 5, 'travels': 2, 'told': 1,
+                   'deliveries': {'heartbeat_attention': 1, 'topic_failure_alert': 1, 'session_return': 1, 'tribu': 1, 'a kind of tomorrow': 1}}
         assert run('check', db, pending(d, *listed, held), fl)['as'] == counted and everything() == before
         assert run('close', db, pending(d, *listed, held), rec, fl, '--crossing')['as'] == counted
         now = {k: (p, json.loads(doc)) for k, p, doc in everything()[0]}
@@ -385,9 +396,16 @@ def crossing():
             phase, doc = now[key]
             assert (phase == 'uncertain') == (key in ('sent', 'ran')) and doc.get('moved', {}).get('as', 'closed') == became, (key, phase, doc)
         assert everything()[1] == [('closed_by_move',)] and now['answered'][0] == 'accepted' and 'moved' not in now['answered'][1]
+        # One of the Gateway's own notices is closed; what may carry words of a person never is, only.
+        assert {k: (p, s and json.loads(s).get('as')) for k, p, s in everything()[2]} == {
+            **{k: ('closed_by_move', 'closed') for k in ('g-watch', 'g-alert', 'g-back')}, **{k: ('closed_by_move', 'travels') for k in ('g-tribu', 'g-new')},
+            **{k: ('retained_unsent', None) for k in ('g-had', 'g-runs', 'g-far')}}
         f.execute('DELETE FROM handovers')
         f.commit()
-        assert run('reopen', db, rec, fl)['reopened'] == 12 and everything() == before
+        assert run('reopen', db, rec, fl)['reopened'] == 17 and everything() == before
+        for bad, why in ((delivery('g-had'), 'may have it'), (delivery('g-runs'), 'may have it'), (delivery('g-far', session=16), 'not of this conversation'),
+                         (delivery('g-watch', 'retained'), 'export again'), (delivery('g-watch', 'queued'), 'not closed by this act')):
+            assert why in run('check', db, pending(d, bad), fl, ok=False)['error'], bad
         # Somebody waits for the step of a workflow that runs, and it has no way across.
         put('live', plain, workflow='w-live')
         c.commit()

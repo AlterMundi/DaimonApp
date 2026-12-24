@@ -150,7 +150,8 @@ pub struct Entry {
     pub seconds: Option<u64>,
     /// What the old engine did with it before this move, or in it: somebody
     /// moved it to another conversation (`elsewhere`), or the move's closing
-    /// act found that it had started (`cut`).
+    /// act found that it had started (`cut`), or that it may carry words of a
+    /// person that no session ever had (`travels`).
     pub fate: Option<&'static str>,
     /// When the sound of this voice was measured as already missing, before
     /// the move (`missing_since_before` of the bundle).
@@ -678,7 +679,10 @@ pub fn inventory(m1: &Value) -> Inventory {
                 update: None,
                 carried: None,
                 seconds: None,
-                fate: None,
+                fate: match parsed(g.get("settlement"))["as"].as_str() {
+                    Some("travels") => Some("travels"),
+                    _ => None,
+                },
                 missing: None,
                 unheard: false,
             },

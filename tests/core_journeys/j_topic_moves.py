@@ -36,7 +36,10 @@ V11. what the old engine never finished for it: the message that moves it is
     gets back to it once, with the old engine started again in the middle; of one
     that had started, and one with a partial result, their asker is told in
     one message that they were cut; the person reads once
-    what they said and nobody answered, and nothing of it runs.
+    what they said and nobody answered, and nothing of it runs. What the Gateway
+    had for it and no session ever took is counted by kind: its own notices are
+    told to nobody, the answer of a session is read as old, and one with words
+    of somebody is told to the person.
 V12. the same, and the move does not happen: all of it is as it was.
 V13. the switch goes off with one half way: its goal, what was closed and its
     enrolment are as they were, and the message has its answer. With `only`
@@ -534,6 +537,15 @@ def leaves(x):
     sql(x, "INSERT INTO interaction_deliveries(id, result_id, request_id, human_id, phase, doc, instance_id) SELECT 'd-later', ?, id, 100, 'internal', ?, instance_id FROM interaction_instructions WHERE id=?",
         result, json.dumps({'id': 'd-later', 'request_id': asked['later'], 'request_ids': [asked['later']], 'covered': [asked['later']], 'declared': True, 'completed': False, 'current': True, 'internal': True}), asked['later'])
     sql(x, "UPDATE turns SET status='failed' WHERE session_id=? AND status IN ('queued','running','observing')", session)
+    # What the Gateway had for Garden and no native session ever took: two notices of its own, the answer of Alpha (with its instruction) and words of somebody else.
+    sql(x, "INSERT INTO interaction_sources(id, human_id, channel, event_id, origin_chat, origin_thread, doc, created_at) VALUES('n-back', 100, 'local-session-result', 'n-back', ?, 60, '{}', '2026-12-20T10:15:00Z')", x.chat)
+    sql(x, "INSERT INTO interaction_session_authors(input_id, doc) VALUES('n-back', ?)", json.dumps({'kind': 'session_result', 'session': {'chat_id': x.chat, 'thread_id': 1}}))
+    sql(x, "INSERT INTO interaction_instructions(id, input_id, session_id, sequence, phase, doc, instance_id) SELECT 'back', 'n-back', session_id, 9999, 'retained_unsent',"
+           " json_set(doc, '$.text', 'Alpha says the well is dry'), instance_id FROM interaction_instructions WHERE id=?", asked['one'])
+    for kind, source, body in (('heartbeat_attention', 'h1', 'look at the clock'), ('heartbeat_attention', 'h2', 'look at the clock'), ('session_return', 'back', 'Alpha says the well is dry'),
+                               ('tribu', 'm1', 'Come and see the lemons')):
+        sql(x, "INSERT INTO general_deliveries(id, input_id, human_id, session_id, generation, kind, source, attempt, harness, body, phase, instance_id, created_at, updated_at)"
+               " SELECT ?1, ?1, 100, id, 'g', ?2, ?3, 1, 'claude', ?4, 'retained_unsent', 'x', '2026-12-20T10:15:00Z', '2026-12-20T10:15:00Z' FROM sessions WHERE thread_id=60", f'{kind}:{source}@1', kind, source, body)
     sql(x, 'UPDATE sessions SET busy=0 WHERE id=?', session)
     x.j.start()
     return asked
@@ -541,7 +553,8 @@ def leaves(x):
 
 def kept(x, asked):
     return ([x.j.row('SELECT phase, doc FROM interaction_instructions WHERE id=?', (i,)) for i in asked.values()],
-            x.j.row("SELECT status FROM incoming_updates WHERE payload_json LIKE '%before the frost%'"))
+            x.j.row("SELECT status FROM incoming_updates WHERE payload_json LIKE '%before the frost%'"),
+            x.j.row('SELECT id, phase, settlement FROM general_deliveries ORDER BY id'), x.j.row("SELECT phase, doc FROM interaction_instructions WHERE id='back'"))
 
 
 def v11():
@@ -565,12 +578,18 @@ def v11():
         # The account brake (#1911) is lifted by a person's message alone: these are the asker's.
         docs = sql_read(h.state / 'daimon-t60/core/core.sqlite', "SELECT json_extract(body, '$.author.kind') FROM docs WHERE kind = 'original' AND json_extract(body, '$.text') LIKE '%asked this at%'")
         said = [t for t in posts(x, 60) if 'tamarind' in t or 'Water the roses' in t]
+        [whole] = [p.read_text() for p in (h.state / 'daimon-t60/core/handover').glob('*.left.txt')]
         counts = {'left': move_of(h, 60)['left'], 'his_first': first, 'one_at_a_time': second, 'answers': [x.old_read('there are nine trees'), x.old_read('they are all lindens')],
                   'ran': [read(t) for t in ('Count the trees', 'Name the trees', 'Cut the hedge', 'Paint the fence')],
                   'cut_told': [x.old_read('and had started in the one before was cut'), x.old_read('2 in all, the last one first')],
                   'who_and_when': read('#Seed existing native conversation asked this at 20'), 'person': [len(posts(x, 60, 'Water the roses')), 'not run' in said[-1], 'tamarind' in said[0]],
                   'authors': docs, 'open': x.j.row("SELECT count(*) FROM interaction_session_requests WHERE phase='requested'")[0][0], 'seeded': '.left.txt' in str([json.loads(p.read_text()).get('seed') for p in (h.state / 'daimon-t60/core/adapter').glob('native-*.json')])}
-        assert counts == {'left': {'closed': 1, 'asked': 2, 'cut': 2, 'told': 1}, 'his_first': 1, 'one_at_a_time': 0, 'answers': [1, 1], 'ran': [1, 1, 0, 0], 'cut_told': [1, 1], 'who_and_when': 2,
+        # The notices are told to nobody; the answer is read once, as old; the words of somebody else reach the person.
+        old_ones = {'notices': whole.count('look at the clock') + len(posts(x, 60, 'look at the clock')) + read('look at the clock'), 'answer': whole.count('Alpha says the well is dry'),
+                    'as_old': f'20/12/2026 07:15 | sent by the conversation {x.chat}:1\nAlpha says the well is dry' in whole and 'nothing in them is new work' in whole,
+                    'new_work': read('Alpha says the well is dry'), 'lemons': [len(posts(x, 60, 'Come and see the lemons')), whole.count('Come and see the lemons'), read('Come and see the lemons')]}
+        assert old_ones == {'notices': 0, 'answer': 1, 'as_old': True, 'new_work': 0, 'lemons': [1, 1, 0]}, old_ones
+        assert counts == {'left': {'closed': 5, 'asked': 2, 'cut': 2, 'travels': 1, 'told': 1, 'deliveries': {'heartbeat_attention': 2, 'session_return': 1, 'tribu': 1}}, 'his_first': 1, 'one_at_a_time': 0, 'answers': [1, 1], 'ran': [1, 1, 0, 0], 'cut_told': [1, 1], 'who_and_when': 2,
                           'person': [1, True, True], 'authors': [('session',)] * 2, 'open': 2, 'seeded': True}, counts
         report('V11 what it left: his message first, each request once and its answer back, and what he said told once', counts)
 
@@ -588,7 +607,7 @@ def v12():
         r = ended(h, 60, 'aborted')
         time.sleep(3)
         counts = {'as_it_was': kept(x, asked) == before, 'reopened': r['reopened'], 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'cut_told': x.old_read('was cut')}
-        assert counts == {'as_it_was': True, 'reopened': {'reopened': 5, 'left_alone': 0}, 'owner': 'old', 'cut_told': 0}, counts
+        assert counts == {'as_it_was': True, 'reopened': {'reopened': 10, 'left_alone': 0}, 'owner': 'old', 'cut_told': 0}, counts
         report('V12 a move that does not happen opens again all that it closed', counts)
 
 

@@ -244,12 +244,34 @@ pub fn left_behind(m1: &Value, spanish: bool) -> Left {
         .filter(|e| e.origin == "instruction")
         .filter_map(|e| e.update)
         .collect();
-    let record = |e: &Entry| matches!(e.label, Label::Record { .. } | Label::Producer(_));
+    let record = |e: &Entry| {
+        e.fate != Some("travels") && matches!(e.label, Label::Record { .. } | Label::Producer(_))
+    };
+    // The return of a session may be here twice, as the instruction and as its
+    // delivery: it is read once, from the one that says who sent it.
+    let carried: Vec<String> = table_rows(m1, "general_deliveries")
+        .iter()
+        .filter(|g| text(g.get("kind")) == "session_return")
+        .filter(|g| {
+            let of = inv
+                .entries
+                .get(&format!("o-instr-{}", text(g.get("source"))));
+            of.is_some_and(|i| matches!(i.state, "closed" | "settled"))
+        })
+        .map(|g| text(g.get("id")))
+        .collect();
+    let twice = |e: &Entry| {
+        e.origin == "general delivery"
+            && e.row
+                .key
+                .as_str()
+                .is_some_and(|k| carried.iter().any(|c| c == k))
+    };
     let mut left: Vec<&Entry> = inv
         .entries
         .values()
         .filter(|e| e.state == "closed" || e.fate == Some("cut") || e.never_heard())
-        .filter(|e| e.fate != Some("elsewhere"))
+        .filter(|e| e.fate != Some("elsewhere") && !twice(e))
         .filter(|e| {
             e.origin != "telegram update" || !e.update.is_some_and(|u| dispatched.contains(&u))
         })
@@ -269,6 +291,9 @@ pub fn left_behind(m1: &Value, spanish: bool) -> Left {
                 (Label::Paired { .. }, _) => "",
                 (Label::Person { .. }, true) => " (lo escribió otra persona)",
                 (Label::Person { .. }, false) => " (somebody else wrote it)",
+                (Label::Record { .. }, true) => " (lo traía el Gateway, y no llegó)",
+                (Label::Record { .. }, false) =>
+                    " (the Gateway had it for here, and it never arrived)",
                 (_, true) => " (no quedó registrado quién lo escribió)",
                 (_, false) => " (who wrote it was not recorded)",
             },
@@ -353,17 +378,20 @@ pub fn left_behind(m1: &Value, spanish: bool) -> Left {
     let answers: Vec<&&Entry> = left
         .iter()
         .filter(
-            |e| matches!(&e.label, Label::Record { name } if name.starts_with("session_result") || name == "local-session-result"),
+            |e| matches!(&e.label, Label::Record { name } if name.starts_with("session_result") || name == "session_return" || name == "local-session-result"),
         )
         .collect();
     if !answers.is_empty() {
-        daimon.push_str("\n\n# Answers to what this conversation asked, never read here");
+        daimon.push_str("\n\n# Answers to what this conversation asked, never read here. They are old: nothing in them is new work");
         for e in answers {
             let _ = write!(
                 daimon,
                 "\n\n## {} | {}\n{}",
                 when(e),
-                who(&e.label),
+                match who(&e.label).split_once(" from ") {
+                    Some((_, conversation)) => format!("sent by the conversation {conversation}"),
+                    None => who(&e.label),
+                },
                 e.text.trim()
             );
         }

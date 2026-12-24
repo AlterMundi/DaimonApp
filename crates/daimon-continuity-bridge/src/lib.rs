@@ -345,18 +345,21 @@ pub fn census(m1: &Value) -> BTreeMap<String, usize> {
 #[must_use]
 pub fn pending(m1: &Value) -> Vec<Value> {
     let inv = inventory(m1);
-    let instructions = table_rows(m1, "interaction_instructions");
+    let kept = [
+        ("interaction_instructions", "doc"),
+        ("general_deliveries", "body"),
+    ]
+    .map(|(table, words)| (table, words, table_rows(m1, table)));
     let mut out: Vec<Value> = inv
         .pending()
         .into_iter()
         .map(|(id, e)| {
             // The row as exported, so the closing act closes exactly it: its
-            // session and the SHA-256 of its document.
-            let row = (e.row.table == "interaction_instructions")
-                .then(|| instructions.iter().find(|i| i.get("id") == Some(&e.row.key)))
-                .flatten();
-            let session = row.and_then(|i| i.get("session_id")).cloned().unwrap_or(Value::Null);
-            let doc = row.and_then(|i| i.get("doc")).and_then(Value::as_str).map_or(Value::Null, |d| {
+            // session and the SHA-256 of its document (of a delivery, its words).
+            let row = kept.iter().find(|(table, ..)| *table == e.row.table).and_then(
+                |(_, words, rows)| Some((*words, rows.iter().find(|r| r.get("id") == Some(&e.row.key))?)));
+            let session = row.and_then(|(_, r)| r.get("session_id")).cloned().unwrap_or(Value::Null);
+            let doc = row.and_then(|(words, r)| r.get(words)).and_then(Value::as_str).map_or(Value::Null, |d| {
                 Value::String(format!("{:x}", Sha256::digest(d.as_bytes())))
             });
             json!({"original": id, "origin": e.origin, "table": e.row.table,
@@ -381,6 +384,8 @@ fn general_outcome(g: &Map<String, Value>, proofs: &Proofs) -> &'static str {
     match g.get("phase").and_then(Value::as_str).unwrap_or_default() {
         "delivered" => proven(proofs.completed(g.get("local_turn"))),
         "retained_unsent" => "retained_unsent",
+        // No native session ever had it (scripts/continuity_close.py --crossing).
+        CLOSED_BY_MOVE => "closed",
         "received" | "queued" | "pending" | "retained" => "queued",
         "uncertain" | "sending" | "submitting" => "uncertain",
         _ => "unrepresented",

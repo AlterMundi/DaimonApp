@@ -12,7 +12,8 @@ to come: daimon-engine-flag, daimon-entry and telecodex, of one commit. `gateway
                goal_at_work, at the end, has every Topic with one, also of those that stay
 
   exports      its export comes out, and what of it was already missing is in the list. missing: how many
-  left         what the old engine never finished for it: closed, asked (it crosses), cut, and told (how many conversations are told, once each)
+  left         what the old engine never finished for it: closed, asked (it crosses), cut, travels (a delivery that may carry words of a person),
+               told (how many conversations are told, once each), and of the closed and the travelling, the deliveries of the Gateway by kind
 
 --missing measures again which voices the old store lacks, with neither the clip nor, in moves.media_archive, its copy, and writes them in LIST, one by
 one with their digest and the date: it is what `moves.missing` takes. A person looks at it before it is used: what is not in it stops its Topic.
@@ -201,7 +202,8 @@ def main():
                 print(json.dumps(total[-1], ensure_ascii=False), flush=True)
         print(json.dumps({'commit': dry.host.wanted['commit'], 'topics': len(total), 'pass': sum(t['passes'] for t in total), 'goal_off': [t['topic'] for t in total if t['goal_off']],
                           'goal_at_work': [t['topic'] for t in total if any(g['status'] == 'active' for g in t['goals']) or any(w.startswith('GOAL: ') and '(active)' in w for w in t['why'])],
-                          'left': {k: sum((t['left'] or {}).get(k, 0) for t in total) for k in ('closed', 'asked', 'cut', 'told')}, 'do_not_export': [t['topic'] for t in total if not t['exports']], 'missing': sum(t['missing'] or 0 for t in total),
+                          'left': {k: sum((t['left'] or {}).get(k, 0) for t in total) for k in ('closed', 'asked', 'cut', 'travels', 'told')},
+                          'deliveries': dict(sum((collections.Counter((t['left'] or {}).get('deliveries')) for t in total), collections.Counter())), 'do_not_export': [t['topic'] for t in total if not t['exports']], 'missing': sum(t['missing'] or 0 for t in total),
                           'seconds': round(time.time() - started)}))
 
 
