@@ -2309,6 +2309,11 @@ pub struct Automatic {
     /// other.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failing: Option<LoopPause>,
+    /// Steps of the goal and turns of a person in a row that were cut, with
+    /// none finished since: how far they got is not known. At the second an
+    /// active goal stops.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cuts: u32,
     /// What the last continuation that ran no tool said, reduced to its
     /// letters: one that says the same again made no progress.
     #[serde(skip_serializing_if = "Option::is_none")]

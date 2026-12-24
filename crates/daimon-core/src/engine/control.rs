@@ -1094,8 +1094,8 @@ impl Core {
     /// after a restart). A stop hook that asks first takes the wake
     /// (`native`), and the core waits a grace after a turn ends for it, so the
     /// goal goes on exactly once either way. The core's continuation still
-    /// passes the pre-continuation check: a spent brake, a step that ended
-    /// uncertain or a refusal's backoff hold it as before. A goal that
+    /// passes the pre-continuation check: a spent brake, a step kept for
+    /// reconciliation or a refusal's backoff hold it as before. A goal that
     /// `waited` is told why it had waited; any other gets the plain
     /// continuation.
     fn became_eligible(
@@ -1381,9 +1381,11 @@ impl Core {
     ) {
         // With the harness's background work pending the goal waits for its
         // end instead of continuing.
+        // After a cut the goal's next turn is the core's own, which says so.
         let checked = self
             .continuation_check(sid, goal_revision)
-            .and_then(|()| self.background_check(sid));
+            .and_then(|()| self.background_check(sid))
+            .and_then(|()| self.no_cut_to_tell(sid));
         let decision = match checked {
             Ok(()) => {
                 let Some(session) = self.state.sessions.get(sid).cloned() else {
@@ -1459,6 +1461,36 @@ impl Core {
         self.send(sid, Request::Continuation { request, decision });
     }
 
+    /// Whether the goal's next turn has nothing to say of a cut one.
+    fn no_cut_to_tell(&self, sid: &SessionId) -> Result<(), ContinuationRefusal> {
+        let session = self.state.sessions.get(sid);
+        if session.is_some_and(|s| self.cut_untold(&s.conversation)) {
+            return Err(ContinuationRefusal::Waiting);
+        }
+        Ok(())
+    }
+
+    /// Whether the conversation's last turn was cut, whoever asked for it, so
+    /// that the goal's next one says it: once, for that one is then the last.
+    /// A turn refused before any work and one of routine attention that ended
+    /// well are looked through: the goal was told nothing by them.
+    pub(crate) fn cut_untold(&self, conversation: &ConversationId) -> bool {
+        let cut = |t: &Turn| match &t.state {
+            TurnState::Finished { result, .. } => match result {
+                TurnResult::Uncertain => Some(true),
+                TurnResult::RefusedBeforeWork { .. } => None,
+                _ if self.routine_only(t) => None,
+                _ => Some(false),
+            },
+            _ => None,
+        };
+        (self.state.turns.values())
+            .filter(|t| &t.conversation == conversation)
+            .filter_map(|t| Some(((t.started_at, &t.id), cut(t)?)))
+            .max_by_key(|(order, _)| *order)
+            .is_some_and(|(_, cut)| cut)
+    }
+
     // ---- goal resume ----------------------------------------------------
 
     /// An active goal nobody set or resumed since the core runs goals on
@@ -1513,9 +1545,10 @@ impl Core {
     }
 
     /// What the stored turns of a conversation say of resuming its goal.
-    /// `None` when the goal's last step is uncertain or kept for
-    /// reconciliation: the core said it does not repeat it, and the goal
-    /// goes on after the human's next message. Otherwise when the resume is
+    /// `None` when the goal's last step is kept for reconciliation: the core
+    /// said it does not repeat it, and the goal goes on after the human's next
+    /// message. One that was cut is not repeated either: the goal goes on in a
+    /// new turn that says so ([`Self::cut_untold`]). Otherwise when the resume is
     /// due and how many continuations were refused before work in a row: a
     /// refusal's reset, or its backoff, holds across restarts.
     pub(crate) fn resume_record(&self, conversation: &ConversationId) -> Option<(Timestamp, u32)> {
@@ -1635,8 +1668,7 @@ impl Core {
                 }
                 TurnState::Finished {
                     result:
-                        TurnResult::Uncertain
-                        | TurnResult::Interrupted {
+                        TurnResult::Interrupted {
                             cause: InterruptCause::QuotaAfterWork { .. },
                             ..
                         },
@@ -1699,8 +1731,8 @@ impl Core {
         if native_wake && hooked && hook_due {
             return;
         }
-        // A step that ended uncertain or under reconciliation since it was
-        // armed (a recovered turn, say) waits for a human.
+        // A step that ended under reconciliation since it was armed (a
+        // recovered turn, say) waits for a human.
         if self.resume_record(conversation).is_none() {
             self.resume.remove(conversation);
             return;
@@ -1765,6 +1797,9 @@ impl Core {
                 .unwrap_or_else(|| continuation_prompt(&goal.objective)),
             attachments: Vec::new(),
         };
+        if self.cut_untold(conversation) {
+            input.text.push_str(super::queue::CUT_BEFORE);
+        }
         if let Some(note) = self.taken_off_note(conversation, &turn) {
             input.text.push_str(&note);
         }

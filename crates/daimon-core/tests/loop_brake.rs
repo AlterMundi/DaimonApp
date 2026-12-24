@@ -1969,7 +1969,7 @@ fn no_failed_trial_is_told_however_it_fails() {
     s.exit(&sid);
     s.boot(&sid);
     assert_eq!(every_notice(&s), before);
-    assert!(trial_told(&s).contains("its goal waits for your message"));
+    assert!(trial_told(&s).contains("it tries its goal's next step"));
     // The next round goes, and with it the hold; what was cut is told then.
     s.routine("c1", "a round");
     s.advance(61 * MINUTE);
@@ -1978,7 +1978,10 @@ fn no_failed_trial_is_told_however_it_fails() {
     let now = every_notice(&s);
     assert_eq!(now.len(), before.len() + 1);
     let last = now.last().unwrap();
-    assert!(last.contains("cut: 1.") && last.contains("goal goes on after your next message"));
+    assert!(last.contains("cut: 1.") && !last.contains("after your next message"));
+    s.advance(MINUTE);
+    let (_, inputs) = s.take_prepare(&sid).expect("the goal goes on too");
+    assert!(inputs[0].text.contains("was cut"), "{inputs:?}");
 
     // A turn the core cut for its silence, and one the quota cut.
     let mut s = sim(caps());
@@ -2059,17 +2062,16 @@ fn the_hold_says_what_it_tries_or_why_nothing() {
     let notice = every_notice(&s).pop().unwrap();
     assert!(notice.contains("Meanwhile nothing waits, and"), "{notice}");
 
-    // A step with no known end, the last of the streak.
+    // A step kept for reconciliation, before the streak.
     let mut s = Sim::with(config(), Store::memory().unwrap(), caps());
     let sid = with_goal(&mut s);
     s.exit(&sid);
     s.boot(&sid);
     s.advance(MINUTE);
     let (turn, _) = s.start(&sid);
-    s.outcome(&sid, &turn, TurnResult::Uncertain);
-    s.exit(&sid);
-    s.boot(&sid);
-    rounds_fail(&mut s, &sid, 2);
+    let spent = InterruptCause::QuotaAfterWork { observed_spend: 1 };
+    s.outcome(&sid, &turn, TurnResult::interrupted(spent));
+    rounds_fail(&mut s, &sid, 3);
     let notice = every_notice(&s).pop().unwrap();
     assert!(
         notice.contains("Meanwhile nothing is tried: its goal waits for your message"),
