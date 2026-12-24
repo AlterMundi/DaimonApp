@@ -56,6 +56,10 @@ pub enum Handed {
 }
 
 /// A message to the adapter loop.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one message at a time, moved once: boxing it gains nothing"
+)]
 pub enum Msg {
     /// A contract request from the core.
     Request(Request),

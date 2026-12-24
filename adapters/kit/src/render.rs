@@ -17,12 +17,13 @@ pub fn input(i: &TurnInput) -> String {
 /// One input, with its place where it is told.
 fn framed(i: &TurnInput, place: Option<&str>) -> String {
     let place = place.map_or_else(String::new, |p| format!(" [{}]", p.replace('\n', " ")));
-    let how = match &i.kind {
-        InputKind::Text => String::new(),
-        InputKind::QuotedReply { quoted } => format!(" (replying to {})", json!(quoted)),
-        InputKind::VoiceTranscript => " (voice transcript)".into(),
-        InputKind::File => " (file)".into(),
+    let (how, quoted) = match &i.kind {
+        InputKind::Text => ("", i.quoted.as_ref()),
+        InputKind::QuotedReply { quoted } => ("", Some(quoted)),
+        InputKind::VoiceTranscript => (" (voice transcript)", i.quoted.as_ref()),
+        InputKind::File => (" (file)", i.quoted.as_ref()),
     };
+    let replying = quoted.map_or_else(String::new, |q| format!(" (replying to {})", json!(q)));
     // Who wrote it, where the core resolved the person: by the client's
     // identifier, never guessed; "authenticated" only where the door said it
     // carried that identifier, never from the absence of a word.
@@ -39,7 +40,7 @@ fn framed(i: &TurnInput, place: Option<&str>) -> String {
             json!(by)
         )
     });
-    let mut s = format!("{who}{how}{forwarded}{place}: {}", i.text);
+    let mut s = format!("{who}{how}{replying}{forwarded}{place}: {}", i.text);
     for a in &i.attachments {
         let _ = write!(s, "\n[attachment: {a:?}]");
     }

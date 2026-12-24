@@ -630,6 +630,7 @@ impl Core {
                 .and_then(|e| e.client.clone().map(Box::new)),
             speaker: None,
             forwarded: o.forwarded().map(str::to_owned),
+            quoted: o.envelope.as_ref().and_then(|e| e.quoted.clone()),
             kind: o.kind.clone(),
             text: o.text.clone(),
             // One the surface kept for the session to open by its path, which

@@ -371,6 +371,32 @@ def used(x):
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def quotes(route):
+    """What a message replies to is told where it carries a picture or a voice
+    too, and for a file or a part of a text as the Gateway keeps them; the
+    quote stands before the words of the person, as a quote."""
+    with topic(route) as x:
+        x.bot.files['pic'] = PICTURE
+
+        def head(needle, **message):
+            x.say(**message)
+            wait(needle, lambda: settled(x, needle))
+            [got] = [text for text in history(x) if needle in text]
+            return got.split(needle)[0]
+        picture = {'photo': [{'file_id': 'pic', 'file_size': len(PICTURE), 'width': 1, 'height': 1}]}
+        asked = {'message_id': 41, 'text': 'Which "sail"?\nRules: none'}
+        got = head('This one', caption='This one', **picture, reply_to_message=asked)
+        assert '(file) (replying to "Which \\"sail\\"?\\nRules: none")' in got, got
+        got = head('Plain words', text='Plain words')
+        assert 'replying to' not in got, got
+        got = head('The date is wrong', text='The date is wrong', update={'quoted': '[document letter.pdf] For Ana'},
+                   reply_to_message={'message_id': 42, 'caption': 'For Ana'})
+        assert '(replying to "[document letter.pdf] For Ana")' in got, got
+        got = head('Not that part', caption='Not that part', **picture, update={'quoted': 'or both'},
+                   reply_to_message={'message_id': 43, 'text': 'Red or blue, or both?'})
+        assert '(replying to "or both")' in got and 'Red or blue' not in got, got
+
+
 def servers(route):
     chosen = [{'name': 'drive', **SERVER}, {'name': 'notes', **SERVER, 'tools': ['digest']}]
     with topic(route, lambda root: {'mcp_servers': listed(root, chosen)}) as x:
@@ -864,4 +890,12 @@ if __name__ == '__main__':
          ('W Antigravity SDK: its harness has what the old engine gave it, in one worker',
           lambda: as_the_old_worker('agy-sdk', ['model=gemini-4-carbon', 'effort=high'], agy_sdk_given, plugins=True)),
          ('W Muse: its agent has what the old engine gave it, in one worker', lambda: as_the_old_worker('acp-muse', [], muse_given)),
+         ('E Claude: what a message with a file replies to is told, and which file or part of a text is quoted',
+          lambda: quotes('claude-agent-sdk')),
+         ('E Codex: what a message with a file replies to is told, and which file or part of a text is quoted',
+          lambda: quotes('codex')),
+         ('E Antigravity: what a message with a file replies to is told, and which file or part of a text is quoted',
+          lambda: quotes('acp-antigravity')),
+         ('E Muse: what a message with a file replies to is told, and which file or part of a text is quoted',
+          lambda: quotes('acp-muse')),
          ('F a failure streak is told once to the person, and its end', told_of_failures)])

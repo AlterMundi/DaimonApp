@@ -3086,6 +3086,13 @@
             "null"
           ]
         },
+        "quoted": {
+          "description": "What an input that carries a file replies to (1.25); a text's own quote\nis in its kind. Absent: nothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "speaker": {
           "anyOf": [
             {

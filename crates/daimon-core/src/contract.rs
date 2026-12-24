@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 24,
+    minor: 25,
 };
 
 impl ContractVersion {
@@ -381,6 +381,10 @@ pub struct TurnInput {
     /// text and files, not theirs. Absent: they wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarded: Option<String>,
+    /// What an input that carries a file replies to (1.25); a text's own quote
+    /// is in its kind. Absent: nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<String>,
     /// Input kind.
     pub kind: InputKind,
     /// Text.
