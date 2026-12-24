@@ -381,6 +381,36 @@ pub(super) fn answer_in_app(
     )
 }
 
+/// What a person is told of a message to a conversation of the switched-off
+/// old engine (`old_engine_off`): kept, not running, and when it will.
+pub(super) fn asleep_text(app: &App) -> &'static str {
+    if super::silence::spanish(&app.shared) {
+        "Tu mensaje quedó guardado, pero todavía no lo atiende nadie: el motor que atendía esta conversación está apagado. Se atenderá, en orden, cuando la conversación pase al motor nuevo o ese vuelva a encenderse. No hace falta reenviarlo."
+    } else {
+        "Your message is saved, but nothing is working on it yet: the engine that served this conversation is switched off. It will be handled, in order, when the conversation moves to the new engine or that one is switched on again. You need not send it again."
+    }
+}
+
+/// Says it in the app, once per message. Never undoes the message's journal
+/// entry: a failure is only logged.
+pub(super) fn say_asleep(app: &App, k: SessionKey, client: &str, at: Option<SessionKey>) {
+    if !app.shared.engine_flag.asleep(k).unwrap_or(false) {
+        return;
+    }
+    let at = at.map(|at| format!("{}:{}", at.chat_id, at.thread_id));
+    let said = answer_at(
+        app,
+        &format!("asleep-{client}"),
+        &crate::engine_flag::key(k),
+        at.as_deref(),
+        Some(client),
+        asleep_text(app).to_owned(),
+    );
+    if let Err(error) = said {
+        tracing::warn!("Could not say that the old engine is off: {error:#}");
+    }
+}
+
 /// Shows an answer of `conversation` in the app, once per `id`: at the app
 /// conversation given, else at the general's, to the message `client`.
 pub(super) fn answer_at(

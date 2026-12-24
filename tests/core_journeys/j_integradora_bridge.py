@@ -38,6 +38,7 @@ V. voice: a DaimonApp voice capture, transcribed by the Gateway, is journaled
 
 usage: j_integradora_bridge.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and telecodex are taken from beside them)
+With CORE_OLD_ENGINE_OFF=1 the Gateway runs with the old engine switched off.
 """
 import datetime
 import copy
@@ -118,6 +119,10 @@ class Rig:
         j.stop()
         self.tribu_setup()
         self.voice_setup()
+        # The same journey with the old engine switched off (j_shutdown.py).
+        if os.environ.get('CORE_OLD_ENGINE_OFF') == '1':
+            text = j.config.read_text()
+            j.config.write_text(text.replace('[engine_flag]\n', '[engine_flag]\nold_engine_off = true\n'))
         j.start()
         j.wait_control_socket(j.socket)
         j.wait_control_socket(self.tribu_socket)

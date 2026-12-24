@@ -417,6 +417,7 @@ mod tests {
             topics: vec![crate::engine_flag::key(K).as_str().to_string()],
             cross_engine: false,
             doors: Default::default(),
+            old_engine_off: false,
         }))
         .unwrap()
     }

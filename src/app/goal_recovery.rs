@@ -71,16 +71,19 @@ pub(super) async fn run(app: App) {
         {
             tracing::warn!("Local holds remain pending");
         }
-        if super::goals::dispatch_gateway_goals(&app).await.is_err() {
+        // Switched off, nothing here continues by itself: it stays pending.
+        let off = app.shared.engine_flag.old_engine_off();
+        if !off && super::goals::dispatch_gateway_goals(&app).await.is_err() {
             tracing::warn!("Gateway goal continuations remain pending");
         }
-        if super::rollout_continuation::run_due(&app).await.is_err() {
+        if !off && super::rollout_continuation::run_due(&app).await.is_err() {
             tracing::warn!("Rollout continuations remain pending; no original replayed");
         }
-        if claude_enabled && recover_claude_quota(&app).await.is_err() {
+        if !off && claude_enabled && recover_claude_quota(&app).await.is_err() {
             tracing::warn!("Claude quota continuation remains pending");
         }
-        if muse_enabled
+        if !off
+            && muse_enabled
             && recover_portable_quota(
                 &app,
                 crate::interaction::ForegroundEngine::Muse,
@@ -91,7 +94,8 @@ pub(super) async fn run(app: App) {
         {
             tracing::warn!("Muse quota continuation remains pending; no original replayed");
         }
-        if agy_enabled
+        if !off
+            && agy_enabled
             && recover_portable_quota(
                 &app,
                 crate::interaction::ForegroundEngine::Antigravity,
@@ -102,7 +106,7 @@ pub(super) async fn run(app: App) {
         {
             tracing::warn!("Antigravity quota continuation remains pending; no original replayed");
         }
-        if codex_enabled && tick(&app, settings.batch_size).await.is_err() {
+        if !off && codex_enabled && tick(&app, settings.batch_size).await.is_err() {
             tracing::warn!(
                 "Shared goal recovery observation remains pending; no uncertain work replayed"
             );
