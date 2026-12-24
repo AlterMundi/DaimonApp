@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """What the acceptance report of a conversation counts, and what it refuses."""
 import contextlib
+import datetime
 import json
 import os
 import pathlib
@@ -310,13 +311,22 @@ class Report(unittest.TestCase):
         servers.write_text(json.dumps({'servers': [{'name': 'dmk'}, {'name': 'matrix_foundation'}]}))
         self.entry['adapter'] = {'mcp_servers': str(servers)}
 
-        def judge(*logs):
-            shutil.rmtree(self.logs, ignore_errors=True)
+        def put(where, logs, written=None):
+            shutil.rmtree(where, ignore_errors=True)
             for server, at, session in logs:
-                file = self.logs / f'-w/mcp-logs-{server}/{at}.jsonl'
+                file = where / f'-w/mcp-logs-{server}/{at}.jsonl'
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text(json.dumps({'debug': 'one', 'sessionId': session}) + '\n')
-            r = self.make()
+                seen = (written or start)[:19].replace('Z', '')
+                seen = datetime.datetime.strptime(seen, '%Y-%m-%dT%H-%M-%S').replace(tzinfo=datetime.UTC).timestamp()
+                os.utime(file, (seen, seen))
+
+        def judge(*logs, written=None, copy=None, **more):
+            put(self.logs, logs, written)
+            if copy is not None:
+                put(self.dir / 'copy', copy)
+                more['mcp_logs'] = [str(self.dir / 'copy')]
+            r = self.make(**more)
             return r['mcp_servers']['from_mcp_logs'], r['mcp_servers']['lost'], r['settings']['mcp_servers'], r['home_publisher']['old_engine']
         start, late = '2026-11-28T01-57-12-432Z', '2026-11-28T03-09-18-000Z'
         both = (('hmk', start, 'one'), ('matrix-foundation', start, 'one'))
@@ -328,6 +338,25 @@ class Report(unittest.TestCase):
         # None, those of another session, or only what is left of them: it is as unreadable as before.
         for logs in ((), (('hmk', start, 'two'),), (('hmk', late, 'one'),), (('hmk', 'what', 'one'),)):
             self.assertEqual(judge(*logs), ({}, ['unreadable: the claude session one, not given with --session'], False, 'unknown'), logs)
+        # The controller is the core's own, as in a transcript.
+        self.assertEqual(judge(*both, ('daimon', start, 'one')), ({'one': ['hmk', 'matrix_foundation']}, [], True, 'never'))
+        # Half deleted: a file that went on being written stayed, and nothing else of then. The copy has the rest.
+        unread = ({}, ['unreadable: the claude session one, not given with --session'], False, 'unknown')
+        self.assertEqual(judge(both[0], written=late), unread)
+        mail = ('plugin-x-mail', start, 'one')
+        self.assertEqual(judge(both[0], written=late, copy=[*both, mail])[:3], ({'one': ['hmk', 'matrix_foundation', 'plugin-x-mail']}, ['plugin-x-mail'], False))
+        self.assertEqual(judge(copy=both)[1:3], ([], True))
+        # What it has not yet counts too, and a copy that is not there gives nothing.
+        self.assertEqual(judge(('plugin-x-mail', late, 'one'), written=late, copy=both)[1], ['plugin-x-mail'])
+        self.assertEqual(judge(both[0], written=late, mcp_logs=[str(self.dir / 'none')]), unread)
+        # The way back writes its turns' times as `@seconds`; one that is no time leaves it unread, and the report is made.
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id, started_at, completed_at) VALUES(1, 'claude', 'one', '@1795831800', '@1795831800')")
+        self.assertEqual(report.when('@1795831800').isoformat(), '2026-11-28T02:10:00+00:00')
+        self.assertEqual(judge(*both)[1:3], ([], True))
+        for bad in ('@', '@x', 'yesterday', '@99999999999999999999', None):
+            self.db.execute("UPDATE turns SET started_at = ?, completed_at = NULL WHERE started_at IS NULL OR started_at NOT LIKE '2026%'", (bad,))
+            self.assertEqual(judge(*both), unread, bad)
+        self.db.execute("DELETE FROM turns WHERE started_at IS NULL")
         # With its transcript, that is what is read.
         judge(*both, ('plugin-x-mail', late, 'one'))
         (self.dir / 'one.jsonl').write_text('{}')
@@ -589,6 +618,16 @@ class Report(unittest.TestCase):
             self.assertEqual(judge(real), codex, change)
             self.db.execute(back)
         self.assertEqual(judge(real), ([], True, 'never'))
+        # One of a real harness that was in that slot before has its scope: what it had is not known.
+        self.db.execute("INSERT INTO turns(id, session_id, execution_harness, native_thread_id, execution_native_scope) VALUES(9, 1, 'goose', 'r', 'goose-acp/w')")
+        self.assertEqual(judge(real), held)
+        self.db.execute("INSERT INTO turns(id, session_id, execution_harness, native_thread_id) VALUES(10, 1, 'goose', 'n')")
+        self.assertEqual(judge(real), held, 'nor when the echo came after it')
+        # The same in a slot whose harness has a profile, which the echo has not.
+        self.db.execute("UPDATE turns SET execution_harness = 'muse' WHERE execution_harness = 'goose'")
+        self.assertEqual(judge(real, 'muse')[0][-1], f'{report.UNKNOWN}the own list of muse')
+        self.db.execute('DELETE FROM turns WHERE id = 9')
+        self.assertEqual(judge(real, 'muse'), ([], True, 'never'))
         # Any other topic needs a list.
         self.db.execute('DELETE FROM turns')
         self.assertFalse(judge(real)[1])

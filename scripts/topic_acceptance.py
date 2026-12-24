@@ -334,7 +334,8 @@ def antigravity_servers(db, config, chat, topic):
 
 def is_echo(config, family):
     """Whether the slot of a harness runs the echo of the deploy canary (deploy/daimon-deploy/canary_worker.py),
-    which starts no MCP server and has no Home publisher. Its command says so, and never the harness's or the topic's name."""
+    which starts no MCP server and has no Home publisher. Its command says so, and never the harness's or the topic's name.
+    It is of the slot as it is now: a turn that has its own native scope is of a real harness that was there before."""
     slot = config.get('interaction', {}).get(f'{family}_foreground')
     command = slot.get('worker_command') if isinstance(slot, dict) else None
     if not isinstance(command, list) or not all(isinstance(c, str) for c in command) or len(command) < 2:
@@ -347,14 +348,14 @@ def is_echo(config, family):
 def only_echo(db, config, chat, topic):
     """Whether the echo is all that ever answered in a topic, and what it has now. The harness it was
     made with counts for nothing then, nor a turn of another one that failed without a word."""
-    ran = db.execute(f'SELECT execution_harness, status, assistant_text FROM turns WHERE session_id IN {S} ORDER BY id',
+    ran = db.execute(f'SELECT execution_harness, execution_native_scope, status, assistant_text FROM turns WHERE session_id IN {S} ORDER BY id',
                      {'chat': chat, 'topic': topic}).fetchall()
     chosen = db.execute(f'SELECT harness FROM new_topic_harness WHERE session_id IN {S}', {'chat': chat, 'topic': topic}).fetchall()
 
-    def echo(harness):
-        return is_echo(config, FAMILIES.get(harness or 'codex', harness))
-    return bool(ran) and all(echo(h) for h in (ran[-1][0], *(h for (h,) in chosen))) \
-        and all(echo(h) or status == 'failed' and not said for h, status, said in ran)
+    def echo(harness, scope=None):
+        return scope is None and is_echo(config, FAMILIES.get(harness or 'codex', harness))
+    return bool(ran) and echo(*ran[-1][:2]) and all(echo(h) for (h,) in chosen) \
+        and all(echo(h, scope) or status == 'failed' and not said for h, scope, status, said in ran)
 
 
 def old_servers(db, gateway, consoles, chat, topic):
@@ -366,6 +367,7 @@ def old_servers(db, gateway, consoles, chat, topic):
     config, out = tomllib.loads(pathlib.Path(gateway).read_text()), set()
     if only_echo(db, config, chat, topic):
         return out
+    scopes = db.execute(f'SELECT DISTINCT execution_harness, execution_native_scope FROM turns WHERE session_id IN {S}', {'chat': chat, 'topic': topic}).fetchall()
     # A turn that does not say its harness is of before there was another one.
     for family in sorted({FAMILIES.get(n or 'codex', n) for n in names}):
         if family == 'codex':
@@ -378,12 +380,13 @@ def old_servers(db, gateway, consoles, chat, topic):
             if publisher and publisher['chat_id'] == chat and granted(publisher, topic):
                 out.add('home_publisher')
             continue
-        if is_echo(config, family):
+        echo = is_echo(config, family)
+        if echo and not any(scope and FAMILIES.get(h or 'codex', h) == family for h, scope in scopes):
             continue
         if family == 'antigravity':
             out |= antigravity_servers(db, config, chat, topic)
             continue
-        worker = config.get('interaction', {}).get(f'{family}_foreground') if family in ('claude', 'muse') else None
+        worker = config.get('interaction', {}).get(f'{family}_foreground') if family in ('claude', 'muse') and not echo else None
         if not worker:
             # Its servers are in the harness's own files, which differ per route.
             out.add(f'{UNKNOWN}the own list of {family}')
@@ -491,30 +494,44 @@ def naming(path, word):
                 at = whole.find(word, end)
 
 
-def logged_servers(db, session, chat, topic, known):
+def when(text):
+    """A time of the old store: ISO, or `@seconds` as the way back writes it. None if it is neither."""
+    try:
+        return datetime.datetime.fromtimestamp(int(text[1:]), datetime.UTC) if text.startswith('@') \
+            else datetime.datetime.fromisoformat(text).astimezone(datetime.UTC)
+    except (AttributeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def logged_servers(db, session, chat, topic, known, copies=()):
     """The servers Claude logged for one of its sessions, for when its transcript is not
     here; None if they do not say. Which it called is not there: all count. Those logs
-    write a name with `-` for any other mark: it is given as `known` has it."""
-    first, last = db.execute(f'SELECT min(started_at), max(coalesce(completed_at, started_at)) FROM turns WHERE native_thread_id = :session AND session_id IN {S}',
-                             {'chat': chat, 'topic': topic, 'session': session}).fetchone()
-    if not first:
+    write a name with `-` for any other mark: it is given as `known` has it. Claude
+    deletes them after some weeks, file by file: `copies` are directories like MCP_LOGS,
+    kept from before, and what any of them has counts."""
+    at = {'chat': chat, 'topic': topic, 'session': session}
+    times = [when(t) for start, end in db.execute(f'SELECT started_at, completed_at FROM turns WHERE native_thread_id = :session AND session_id IN {S}', at)
+             for t in (start, end or start)]
+    if not times or None in times:
         return None
-    first, last = (datetime.datetime.fromisoformat(t).astimezone(datetime.UTC) for t in (first, last))
-    near, found = datetime.timedelta(minutes=10), {}
-    for file in MCP_LOGS.glob('*/mcp-logs-*/*.jsonl'):
+    first, last, near = min(times), max(times), datetime.timedelta(minutes=10)
+    found, kept = {}, []
+    for file in {f for d in (MCP_LOGS, *copies) for f in pathlib.Path(d).glob('*/mcp-logs-*/*.jsonl')}:
         try:
-            at = datetime.datetime.strptime(file.stem, '%Y-%m-%dT%H-%M-%S-%fZ').replace(tzinfo=datetime.UTC)
-        except ValueError:
+            began, written = datetime.datetime.strptime(file.stem, '%Y-%m-%dT%H-%M-%S-%fZ').replace(tzinfo=datetime.UTC), file.stat().st_mtime
+        except (ValueError, FileNotFoundError):
             continue
+        kept.append(written)
         # A process that was there before its first turn may have served it.
-        if first - datetime.timedelta(days=1) <= at <= last + near and any(json.loads(line).get('sessionId') == session for line in naming(file, session.encode())):
+        if first - datetime.timedelta(days=1) <= began <= last + near and any(json.loads(line).get('sessionId') == session for line in naming(file, session.encode())):
             name = file.parent.name.removeprefix('mcp-logs-')
-            found[name] = min(at, found.get(name, at))
-    # Those that begin after its first turn are what is left of them: they do not say it all.
-    if not found or min(found.values()) > first + near:
+            found[name] = min(began, found.get(name, began))
+    # Those that begin after its first turn are what is left of them: they do not say it all. Nor do they when
+    # its first turn is before the last line of every file there is: others of then were deleted, and one that went on stayed.
+    if not found or min(found.values()) > first + near or min(kept) > (first + near).timestamp():
         return None
     named = {re.sub('[^A-Za-z0-9-]', '-', n): n for n in sorted(known)}
-    return {named.get(n, n) for n in found}
+    return {named.get(n, n) for n in found if n != 'daimon'}  # as in a transcript: the controller is the core's own
 
 
 # What Claude answers in the place of a server that it cannot sign in to: no call reached it.
@@ -801,7 +818,7 @@ def words(given, db, human, chat, answers=()):
 
 
 def make(key, entry, store, gateway, wanted, record, given=(), now=None, replaces=None, sessions=(), consoles=CONSOLES, answers=(), own=False,
-         given_to=None, new_topics=None):
+         given_to=None, new_topics=None, mcp_logs=()):
     if entry['conversation']['id'] != key:
         raise ValueError(f'the entry configuration serves {entry["conversation"]["id"]}, not {key}')
     if not re.fullmatch(r'-?[1-9][0-9]*:(0|[1-9][0-9]*)', key):
@@ -829,7 +846,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             had |= old_servers(db, gateway, consoles, *place)
             for harness, what in not_read(db, sessions, *place):
                 session = what.removeprefix('the claude session ')
-                logged = logged_servers(db, session, *place, {*listed(entry), *RENAMED, *FIELDS.values()}) if session != what else None
+                logged = logged_servers(db, session, *place, {*listed(entry), *RENAMED, *FIELDS.values()}, mcp_logs) if session != what else None
                 if logged is None:
                     unread.add((harness, what))
                 else:
@@ -925,6 +942,9 @@ def main():
     p.add_argument('--session', action='extend', nargs='+', default=[], metavar='TRANSCRIPT',
                    help="the native Claude sessions of the topic, all of them, each with its copy in every account: a server"
                         " that one used counts too. With one not given, mcp_servers is not set")
+    p.add_argument('--mcp-logs', action='append', default=[], metavar='DIR',
+                   help="a copy of Claude's own logs of its MCP servers (%s), made before it deleted some, with the time of each file: read"
+                        ' with those of now for a session whose transcript is not here' % MCP_LOGS)
     p.add_argument('--consoles', default=CONSOLES, help="the old engine's selection of consoles (%(default)s)")
     p.add_argument('--record', help='the acceptance record, when it is already here (else the one its release carries, or fetched with gh)')
     a = p.parse_args()
@@ -935,7 +955,7 @@ def main():
         record = v1_acceptance.read_record(a.record, wanted['commit']) if a.record else v1_acceptance.release(wanted['commit'])
         entry = json.loads(pathlib.Path(a.entry).read_text())
         report = make(a.key, entry, a.store, a.gateway, wanted, record, a.word,
-                      replaces=a.replaces, sessions=a.session, consoles=a.consoles, answers=a.answers, own=a.own,
+                      replaces=a.replaces, sessions=a.session, consoles=a.consoles, answers=a.answers, own=a.own, mcp_logs=a.mcp_logs,
                       given_to=a.given_to, new_topics=flag(a.flag, 'new-topics', store=entry['flag_store'])[1])
         if not any(n for e, n in report['evidence'].items() if not e.startswith(('command:', 'harness:', 'surface:'))):
             print(f'{" and ".join(report["measured"])}: no use in the store. If it takes over another conversation, name that one with --replaces', file=sys.stderr)

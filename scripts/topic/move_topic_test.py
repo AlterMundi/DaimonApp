@@ -226,6 +226,19 @@ class Which(unittest.TestCase):
         self.moves.conf = {**self.moves.conf, 'media_archive': '/a', 'missing': '/m'}
         self.assertEqual(self.moves.media(), ['--media-archive', '/a', '--already-missing', '/m'])
 
+    def test_the_report_is_told_where_the_kept_logs_are_and_it_stays_of_its_class(self):
+        asked, out = [], self.at / 'report.json'
+        out.write_text('{}')
+        self.host.release = 'core-one'
+        self.host.report = lambda *a: asked.append(a[5:]) or subprocess.CompletedProcess([], 0, '{"class": "class:own"}', '')
+        self.host.flagged = lambda what, *_: {'class': f'asked:{what}'}
+        self.assertEqual(self.moves.report('100:60', '/e', out, None, []), {'class': 'asked:class'})
+        self.moves.conf = {**self.moves.conf, 'mcp_logs': ['/a', '/b']}
+        self.assertEqual(self.moves.report('100:60', '/e', out, None, []), {'class': 'asked:class'})
+        self.moves.conf['own'] = {'100:60': ['--own']}
+        self.assertEqual(self.moves.report('100:60', '/e', out, None, []), {'class': 'class:own'})
+        self.assertEqual(asked, [(), ('--mcp-logs', '/a', '--mcp-logs', '/b'), ('--own', '--mcp-logs', '/a', '--mcp-logs', '/b')])
+
     def test_one_half_way_is_undone_with_the_switch_off_and_each_part_by_itself(self):
         r = self.record(60, state='moving', scenario=None, cleared=True, added=['watch'], steps=[], why=None, sueno=['/s', 'w'], **{'with': self.host.conf['moves']})
         del self.host.conf['moves']

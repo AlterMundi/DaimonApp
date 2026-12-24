@@ -10,6 +10,8 @@ of its configuration; without them it does nothing.
   moves.sueno        the sueno.json of the memory kit, and
   moves.writes       who writes in the memory by hand what its harvest answers
   moves.retries      optional: the seconds until one that sleeps is tried again by itself, for each time; [300, 1800] without it
+  moves.mcp_logs     optional: [directories with a copy of ~/.cache/claude-cli-nodejs, with the time of each file], for the Claude sessions whose
+                     transcript is lost: Claude deletes those logs after some weeks
   moves.media_archive  optional: the directory where the media retention keeps, by digest, the voices that left the old store
   moves.missing      optional: the exact list of the voices that were already missing (`move_dry.py --missing FILE` measures it). Any other one that
                      is missing stops its Topic
@@ -506,7 +508,8 @@ class Moves:
     def report(self, key, entry, out, given_to, sessions):
         own = self.conf.get('own', {}).get(key, [])
         copies = [p for s in sessions for p in self.copies(s)]
-        done = self.host.report(key, entry, out, self.host.release, given_to, *own, *(['--session', *copies] if copies else []))
+        logs = [a for d in self.conf.get('mcp_logs', ()) for a in ('--mcp-logs', d)]
+        done = self.host.report(key, entry, out, self.host.release, given_to, *own, *logs, *(['--session', *copies] if copies else []))
         if done.returncode or not out.is_file():
             raise Stays(f'its acceptance report did not pass: {(done.stderr + done.stdout).strip()[-1500:]}')
         said = json.loads(done.stdout)

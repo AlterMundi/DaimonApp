@@ -1630,6 +1630,11 @@ accounts. The message that moved the topic is answered first; its goal and what 
 told after that answer. The Gateway has to be one that hands these over (`prepare-r2` says
 `crosses`): with an older one no topic moves.
 
+**Claude sessions whose transcript is lost.** Their servers are read from the logs that Claude
+keeps of each one, and it deletes those after some weeks. `moves.mcp_logs` lists the directories
+with a copy of them (`tar` keeps the time of each file, which is needed); without one that goes
+back to the session's first turn, the topic does not move.
+
 **Voices that the old store lost.** What a topic already lacked before it moves does not stop
 it, and what it lacks now and did not then does. `moves.media_archive` is the directory where the
 media retention keeps, by digest, the clips that left the store; `moves.missing` is the exact list

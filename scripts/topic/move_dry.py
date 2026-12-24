@@ -66,10 +66,12 @@ class Host(open_topic.Host):
     def report(self, key, entry, out, release, given_to, *own):
         """The report of a Topic for the binaries' commit, as if its run had passed."""
         sessions = own[own.index('--session') + 1:] if '--session' in own else ()
-        if own[:len(own) - len(sessions) - bool(sessions)]:
+        own = own[:len(own) - len(sessions) - bool(sessions)]
+        logs = self.conf['moves'].get('mcp_logs', ())
+        if own != tuple(a for d in logs for a in ('--mcp-logs', d)):
             raise Stays('it has a report of its own (moves.own), which is made by hand')
         try:
-            made = gate.make(key, json.loads(entry.read_text()), self.conf['old_store'], self.conf['gateway'], self.wanted, self.wanted, sessions=sessions, new_topics=self.doors)
+            made = gate.make(key, json.loads(entry.read_text()), self.conf['old_store'], self.conf['gateway'], self.wanted, self.wanted, sessions=sessions, new_topics=self.doors, mcp_logs=logs)
             open_topic.private(out, json.dumps(made))
             self.lost = made['mcp_servers']['lost']
             code, said = gate.judge(self.binaries / 'daimon-engine-flag', key, out, None, None)
