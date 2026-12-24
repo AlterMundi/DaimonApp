@@ -3022,6 +3022,65 @@ impl Core {
         out
     }
 
+    /// How the notice begins that this delivery is, or is a later part of:
+    /// the parts of one are made together, in order.
+    #[must_use]
+    pub fn notice_begins<'a>(&'a self, d: &'a Delivery) -> &'a str {
+        let same = |x: &&Delivery| {
+            x.part == 0
+                && x.id < d.id
+                && (x.created_at, x.parts) == (d.created_at, d.parts)
+                && x.destination == d.destination
+        };
+        let first = (d.part > 0)
+            .then(|| self.notices(d.destination.surface).filter(same))
+            .and_then(|all| all.max_by(|a, b| a.id.cmp(&b.id)));
+        &first.unwrap_or(d).text
+    }
+
+    /// The notices of the core's own (no turn wrote them) made since then for
+    /// a conversation's own place on a surface, newest first.
+    #[must_use]
+    pub fn notices_here(
+        &self,
+        conv: &ConversationId,
+        surface: Surface,
+        since: Timestamp,
+    ) -> Vec<&Delivery> {
+        let mut here: Vec<&Delivery> = self
+            .notices(surface)
+            .filter(|d| d.destination.conversation == conv.0 && d.created_at >= since)
+            .collect();
+        here.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        here
+    }
+
+    /// Whether this person wrote in the conversation on that surface after
+    /// that message of it, by the surface's own numbers.
+    #[must_use]
+    pub fn wrote_after(
+        &self,
+        conv: &ConversationId,
+        (surface, person): (Surface, &Author),
+        message: i64,
+    ) -> bool {
+        self.state.originals.values().any(|o| {
+            let at = o.return_address.message.as_ref();
+            &o.conversation == conv
+                && o.surface == surface
+                && &o.author == person
+                && at
+                    .and_then(|m| m.parse().ok())
+                    .is_some_and(|m: i64| m > message)
+        })
+    }
+
+    fn notices(&self, surface: Surface) -> impl Iterator<Item = &Delivery> {
+        self.state.deliveries.values().filter(move |d| {
+            d.destination.surface == surface && d.kind == DeliveryKind::Notice && d.turn.is_none()
+        })
+    }
+
     /// Records that a delivery is being handed to the surface. Must be
     /// committed before the surface call. Refused for a late text that must
     /// wait: a Stop may have come after the surface read it.

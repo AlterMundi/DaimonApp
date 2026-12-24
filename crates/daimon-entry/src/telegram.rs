@@ -431,6 +431,9 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag, settings: &
             } else {
                 let mut body = address(&d);
                 body["text"] = json!(d.text);
+                if let Some(buttons) = buttons(handle, config, &d) {
+                    body["reply_markup"] = buttons;
+                }
                 post(
                     config,
                     "sendMessage",
@@ -1548,6 +1551,23 @@ fn react(config: &Config, r: &SurfaceReceipt) -> Sent {
 fn post(config: &Config, method: &str, kind: &str, body: &[u8], wait: Duration) -> Sent {
     let url = format!("{}/{method}", config.telegram);
     http::post(&url, &[("Content-Type", kind)], body, wait)
+}
+
+/// The buttons of what `/pending` shows, and of `/status`, as it stands when it is sent.
+fn buttons(handle: &HostHandle, config: &Config, d: &Delivery) -> Option<Value> {
+    // A text of more parts carries them under the first, which names it; a
+    // press in another chat would reach no list of this conversation.
+    if d.destination.conversation != config.conversation.id {
+        return None;
+    }
+    if d.kind != daimon_core::model::DeliveryKind::Notice || d.turn.is_some() || d.part != 0 {
+        return None;
+    }
+    let view = crate::pending::view(&d.text)?;
+    let conv = daimon_core::ids::ConversationId::new(&config.conversation.id);
+    call(handle, move |core, _| {
+        crate::pending::buttons(core, &conv, &view)
+    })?
 }
 
 /// Where a delivery goes, as the Bot API names it.
