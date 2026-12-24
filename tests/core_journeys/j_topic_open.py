@@ -571,7 +571,7 @@ def o6():
         counts = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'opened': h.record('t60'), 'tick': sorted({s.split(':')[0] for s in h.said}),
                   'old_asks': {k: refused.get(k) for k in ('kind', 'admitted', 'candidates', 'reason')}, 'new_asks': len(notice) == 1, 'ledger': ledger(x, thread),
                   'named': names, 'said_in_it': posts(x, thread), 'told_as_always': same, 'health': health}
-        assert counts == {'told_as_always': True, 'health': ['ok', 'processes', 'rollback', 'standing_identity'], 'owner': 'old', 'opened': None, 'tick': ['off'], 'new_asks': True, 'ledger': 0, 'named': 0,
+        assert counts == {'told_as_always': True, 'health': ['compactions', 'ok', 'processes', 'rollback', 'standing_identity'], 'owner': 'old', 'opened': None, 'tick': ['off'], 'new_asks': True, 'ledger': 0, 'named': 0,
                           'said_in_it': [], 'old_asks': {'kind': 'clarification_required', 'admitted': False, 'candidates': [], 'reason': None}}, counts
         report('O6 with the switch off nothing changes', counts)
 
