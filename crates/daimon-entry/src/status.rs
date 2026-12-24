@@ -28,6 +28,8 @@ const USAGE: &str = "usage.json";
 /// The version of the harness that runs, the qualified one, and the models and
 /// commands it offers.
 const HARNESS: &str = "harness.json";
+/// What its first line begins with.
+pub(crate) const BEGINS: &str = "Status of ";
 /// How much of its context the session uses.
 const CONTEXT: &str = "context.json";
 /// A reading older than this, in seconds, is shown with its age.
@@ -49,7 +51,7 @@ pub(crate) fn text(
         .unwrap_or(&config.conversation.harness);
     let mut lines = vec![
         format!(
-            "Status of {} (new engine)",
+            "{BEGINS}{} (new engine)",
             chosen.name.as_deref().unwrap_or(&config.conversation.name)
         ),
         String::new(),

@@ -1742,6 +1742,8 @@ def pending_in_the_app(x, app, opened, state):
         known = len(app.answers())
         app.send(text, app.topic(x.rewrite))
         return wait(f'{text} is answered in the app', lambda: [t for t in app.answers()[known:] if start in t], 60)[0]
+    waits = re.search(r'Waiting for you in Rewrite: (\d+)', typed('/pending', 'Waiting for you in Rewrite: '))[1]
+    said = typed('/status', 'Status of Rewrite').splitlines()[2]
     whole = typed(f'/pending {number(form)}', 'Te espera · It waits for you: ')
     typed(f'/pending cancel {number(form)}', f'Cancelled: {number(form)}. Sign the form')
     again = typed(f'/pending cancel {number(form)}', 'Nothing was changed: ')
@@ -1751,9 +1753,9 @@ def pending_in_the_app(x, app, opened, state):
     wait('and answered in the app', lambda: [t for t in app.answers() if 'F a kite' in t], 60)
     past = typed('/pending history', 'Historial · History: ')
     counts = {'whole': 'the site cannot go up' in whole and f'/pending cancel {number(form)}' in whole, 'cancelled': state(form),
-              'said_so': 'you cancelled it' in again, 'answered': state(gift), 'turns': quiet, 'posted_on_telegram': seen,
+              'status_counts': said == f'Te esperan · Waiting for you: {waits} (/pending)', 'said_so': 'you cancelled it' in again, 'answered': state(gift), 'turns': quiet, 'posted_on_telegram': seen,
               'history': f'{number(form)}. Sign the form: lo cancelaste' in past and f'{number(gift)}. Choose the gift: lo respondiste' in past}
-    assert counts == {'whole': True, 'cancelled': ('returned', 'declined'), 'said_so': True, 'answered': ('returned', 'done'), 'turns': 0,
+    assert counts == {'whole': True, 'cancelled': ('returned', 'declined'), 'status_counts': True, 'said_so': True, 'answered': ('returned', 'done'), 'turns': 0,
                       'posted_on_telegram': 0, 'history': True}, (counts, past)
     report('F6 in the app one is seen whole, cancelled or answered, and the history tells how each ended', counts)
 

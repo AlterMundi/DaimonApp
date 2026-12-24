@@ -49,6 +49,8 @@ C17. a reply answers the one its message names, also where that message's
     known is a message as any other.
 C18. another one opened, or a Stop also after its Resume, ends the wait for
     the next text; the same one opened again does not.
+C19. /status tells the paired human how many wait for them in this topic, with
+    a button that opens its list; nothing of it when none does, or to another.
 
 usage: j_entry_commands.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -654,6 +656,34 @@ def the_wait_ends():
         assert w.state('Pay C') == still
 
 
+def counted():
+    with Rig() as x:
+        line = 'Te esperan · Waiting for you: '
+
+        def status_of(who=100):
+            asked = command_of(x, who, '/status')
+            return wait('the status', lambda: next((m for m in list(x.bot.sent) if m.get('text', '').startswith('Status of')
+                                                    and (m.get('reply_parameters') or {}).get('message_id') == asked), None))
+        none = status_of()
+        assert line not in none['text'] and not keys(none), none
+        w = Waiting(x, 'Pay A', 'Pay B')
+        turns = len(x.observe()['turns'])
+        told = status_of()
+        assert told['text'].splitlines()[2] == f'{line}2 (/pending)' and list(keys(told)) == ['Pendientes · Pending (2)'], told
+        press(x, told, keys(told)['Pendientes · Pending (2)'])
+        menu = shown(x, 'Waiting for you in Files: 2', told)
+        assert [t.split(' · ', 1)[1] for t in keys(menu)][:2] == ['Pay B', 'Pay A'], menu
+        # Another person is not told what waits for this one.
+        other = status_of(999)
+        assert line not in other['text'] and not keys(other), other
+        for what in w.ident:
+            command(x, f'/pending done {number(w.ident[what])}')
+            wait(what, lambda: w.state(what) == ('returned', 'done'))
+        none = status_of()
+        assert line not in none['text'] and not keys(none), none
+        assert len(x.observe()['turns']) == turns, 'a model ran for it'
+
+
 def old_buttons():
     with Rig() as x:
         old = {'message_id': 5, 'text': 'Pendientes'}
@@ -761,4 +791,5 @@ if __name__ == '__main__':
          ('C15 a button of the old list opens the new one or says it is old', old_buttons),
          ('C16 a text written before its question was in the chat is not the answer', not_the_answer),
          ('C17 a reply answers what it replies to, never the one asked for last', the_right_one),
-         ('C18 another one opened, or a Stop, ends the wait for the next text', the_wait_ends)])
+         ('C18 another one opened, or a Stop, ends the wait for the next text', the_wait_ends),
+         ('C19 /status says how many wait for the person, with the button of the list', counted)])

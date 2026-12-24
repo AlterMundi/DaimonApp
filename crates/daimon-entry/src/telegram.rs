@@ -1553,7 +1553,7 @@ fn post(config: &Config, method: &str, kind: &str, body: &[u8], wait: Duration) 
     http::post(&url, &[("Content-Type", kind)], body, wait)
 }
 
-/// The buttons of what `/pending` shows, as it stands when it is sent.
+/// The buttons of what `/pending` shows, and of `/status`, as it stands when it is sent.
 fn buttons(handle: &HostHandle, config: &Config, d: &Delivery) -> Option<Value> {
     // A text of more parts carries them under the first, which names it; a
     // press in another chat would reach no list of this conversation.

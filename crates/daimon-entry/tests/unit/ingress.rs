@@ -1534,7 +1534,7 @@ fn a_command_is_the_same_on_telegram_and_in_the_app() {
         );
         item(&c, &e)
     };
-    let at = |reply| Item::Status { reply };
+    let at = |reply| Item::Status { own: true, reply };
     // As the Gateway journals one typed with this Topic selected.
     let recognized = |name: &str, args: &str| {
         let p = json!({"op": "command", "command": name, "args": args, "author": 100,

@@ -31,6 +31,7 @@ use daimon_core::{Core, CoreError};
 
 use crate::Config;
 use crate::settings::Chosen;
+use crate::status;
 
 /// How much of each text is shown, in Telegram's units.
 const SHOWN: usize = 160;
@@ -60,6 +61,8 @@ const HISTORY: &str = "Historial · History: ";
 const CARD: &str = "Te espera · It waits for you: ";
 const ASK: &str = "Tu respuesta a · Your answer to: ";
 const PAST: &str = "Ya no te espera · It does not wait any more: ";
+/// The line of `/status` that says how many wait.
+const COUNT: &str = "Te esperan · Waiting for you: ";
 const SHOWN_ONCE: &str = "Blocked: commission ";
 
 /// What was asked with `/pending`, typed or pressed.
@@ -120,6 +123,8 @@ pub(crate) fn ask(args: &str) -> Result<Ask, String> {
 pub(crate) enum View {
     List(usize),
     History(usize),
+    /// `/status`, where it says that something waits.
+    Status,
     /// One, whole: opened from the list, or shown when it began to wait.
     One(String),
     /// The one whose answer is being written.
@@ -131,7 +136,7 @@ impl View {
     pub(crate) fn item(self) -> Option<String> {
         match self {
             Self::One(item) | Self::Write(item) => Some(item),
-            Self::List(_) | Self::History(_) => None,
+            Self::List(_) | Self::History(_) | Self::Status => None,
         }
     }
 }
@@ -149,6 +154,9 @@ pub(crate) fn view(text: &str) -> Option<View> {
         Some(View::List(page()))
     } else if line.starts_with(HISTORY) {
         Some(View::History(page()))
+    } else if line.starts_with(status::BEGINS) {
+        let counts = text.lines().nth(2)?.starts_with(COUNT);
+        counts.then_some(View::Status)
     } else if let Some(rest) = line.strip_prefix(CARD) {
         until(rest, ". ").map(View::One)
     } else if let Some(rest) = line.strip_prefix(ASK) {
@@ -161,9 +169,17 @@ pub(crate) fn view(text: &str) -> Option<View> {
 /// Whether a text is one that `/pending` answers only to show: it changed
 /// nothing and tells of nothing that happened.
 fn only_shows(text: &str) -> bool {
-    [LIST, HISTORY, CARD, ASK, PAST]
+    [LIST, HISTORY, CARD, ASK, PAST, status::BEGINS]
         .iter()
         .any(|begins| text.starts_with(begins))
+}
+
+/// What the paired human's `/status` says first, with the button of the list:
+/// how many wait for them here, if any does. A Stop or the loop brake is
+/// already in its state.
+pub(crate) fn count(core: &Core, conv: &ConversationId) -> Option<String> {
+    let waits = core.blocked_commissions(conv).len();
+    (waits > 0).then(|| format!("{COUNT}{waits} ({COMMAND})"))
 }
 
 /// The buttons under a message of `/pending`, as the Bot API takes them: what
@@ -233,6 +249,8 @@ pub(crate) fn buttons(core: &Core, conv: &ConversationId, view: &View) -> Option
             }
             rows.push(to_list(waits.len()));
         }
+        View::Status if waits.is_empty() => return None,
+        View::Status => rows.push(to_list(waits.len())),
         // The app opens the reply by itself.
         View::Write(item) => {
             core.blocked_item(conv, item)?;

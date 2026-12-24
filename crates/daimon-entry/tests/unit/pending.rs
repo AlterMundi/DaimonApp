@@ -4,8 +4,8 @@ use daimon_core::model::{Audience, InputKind, ReturnAddress, Surface, WakeClass}
 use serde_json::json;
 
 use super::{
-    Ask, CARRIED, LINES, PAGE, View, answer, ask, asked_for, buttons, card, here, history, listed,
-    numbered, reply, text, told, view,
+    Ask, CARRIED, LINES, PAGE, View, answer, ask, asked_for, buttons, card, count, here, history,
+    listed, numbered, reply, text, told, view,
 };
 use crate::Config;
 use crate::settings::Chosen;
@@ -193,6 +193,13 @@ fn each_message_is_known_by_its_first_line() {
         Some(View::One("c-e0000000042".into()))
     );
     assert_eq!(view("Pay the domain"), None);
+    let status = "Status of Topic (new engine)\n\nState: at rest";
+    assert_eq!(view(status), None);
+    let counts = status.replace("State", "Te esperan · Waiting for you: 2 (/pending)\nState");
+    assert_eq!(view(&counts), Some(View::Status));
+    let conv = ConversationId::new("100:1");
+    assert_eq!(count(&core, &conv), None, "nothing waits: nothing is said");
+    assert_eq!(buttons(&core, &conv, &View::Status), None);
     // One that does not wait has no buttons but the list's.
     assert_eq!(
         button_rows(&core, &card(&b, Surface::Telegram)),

@@ -91,8 +91,9 @@ pub(crate) enum Item {
         icon: Option<String>,
     },
     /// `/status`: the conversation's state, answered once at `reply`, where it
-    /// was asked. It changes nothing, so it needs no sender.
-    Status { reply: ReturnAddress },
+    /// was asked. It changes nothing, so it needs no sender; what waits for
+    /// the paired human is told to them alone (`own`).
+    Status { own: bool, reply: ReturnAddress },
     /// The paired human's `/pending`, typed or by its buttons (pending.rs),
     /// answered once at `reply`.
     Pending { ask: Ask, reply: ReturnAddress },
@@ -554,12 +555,16 @@ fn apply(
                     .map(|_| ())
             })
         }
-        Item::Status { reply } => {
+        Item::Status { own, reply } => {
             let (config, known) = (config.clone(), known.clone());
             call(handle, move |core, now| {
                 core.apply_once(now, &key, |core, now| {
-                    let text =
+                    let mut text =
                         status::text(core, now, &config, &known.reports, &known.settings.get());
+                    if let Some(waits) = own.then(|| pending::count(core, &conv)).flatten() {
+                        // Under its title: the app shows how a long one begins.
+                        text = text.replacen("\n\n", &format!("\n\n{waits}\n"), 1);
+                    }
                     core.notify(now, reply, text)
                 })
                 .map(|_| ())
@@ -1024,7 +1029,10 @@ fn command(
         ("/resume", "") => resume_command(config, author, reply),
         ("/renew", args) => renew(config, args, author, reply),
         ("/goal", args) => goal_command(config, args, author, reply),
-        ("/status", "") => Item::Status { reply },
+        ("/status", "") => Item::Status {
+            own: author.is_some_and(|a| a == human(config)),
+            reply,
+        },
         ("/pending", args) => {
             match paired(config, author, &reply, "ask what waits for them here") {
                 Ok(_) => match pending::ask(args) {
