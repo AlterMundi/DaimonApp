@@ -17,7 +17,7 @@ use daimon_core::engine::LOOK_MAX_MS;
 use daimon_core::ids::{RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
     Author, ConsultScope, DeliveryKind, InterruptCause, ProjectState, ReportState, Restoration,
-    RestoreRoute, ResultPart, Surface, TurnProject, TurnResult, Visibility,
+    RestoreCause, RestoreRoute, ResultPart, Surface, TurnProject, TurnResult, Visibility,
 };
 use daimon_core::project::{Guide, KnownProject, Look, Projects};
 use daimon_core::{CoreConfig, Store};
@@ -1449,7 +1449,13 @@ fn compacts(s: &mut Sim, sid: &SessionId, turn: &TurnId, request: &str) {
     let turn = Some(turn.clone());
     s.event(sid, AdapterEvent::Compacted { turn });
     let request = RequestId::new(request);
-    s.event(sid, AdapterEvent::RestoreRequest { request });
+    s.event(
+        sid,
+        AdapterEvent::RestoreRequest {
+            request,
+            subagent_of: None,
+        },
+    );
 }
 
 /// What the harness that waits is given, if it was answered.
@@ -1492,7 +1498,7 @@ fn each_compaction_gives_the_direction_of_now_back_at_once() {
     assert!(!block.contains("old goal") && !block.contains("at the start"));
     let project = told(project);
     assert_eq!(project.revision.as_deref(), Some("alpha-1"));
-    assert_eq!(project.guide, None);
+    assert_eq!(project.guide.as_deref(), Some("guide of alpha number 1"));
     assert_eq!(project.brief.as_deref(), Some("brief of alpha number 1"));
     assert!(project.status.contains("given it at alpha-0"));
     assert!(project.status.contains("NORTE.md"), "{}", project.status);
@@ -1587,7 +1593,13 @@ fn a_prompt_that_carried_it_leaves_nothing_to_give() {
     ask_again(&mut s);
     s.start(&sid);
     let request = RequestId::new("r1");
-    s.event(&sid, AdapterEvent::RestoreRequest { request });
+    s.event(
+        &sid,
+        AdapterEvent::RestoreRequest {
+            request,
+            subagent_of: None,
+        },
+    );
     let (block, project) = back(&mut s, &sid).expect("answered");
     assert!(block.is_empty() && project.is_none());
 }
@@ -1650,4 +1662,156 @@ fn a_compaction_keeps_the_project_of_the_work_that_asked() {
         let named = given[0].project.as_ref().map(|p| p.id.as_str());
         assert_eq!(named, asker);
     }
+}
+
+/// Goes on to the next prompt, and gives what it brings of the direction and
+/// of the project.
+fn next_prompt(s: &mut Sim, sid: &SessionId) -> (Option<String>, Option<ProjectContext>) {
+    ask_again(s);
+    let next = s.sent.iter().find_map(|(of, r)| match r {
+        Request::Prepare {
+            continuity,
+            project,
+            ..
+        } if of == sid => Some((continuity.clone(), project.clone().map(|p| *p))),
+        _ => None,
+    });
+    let (turn, _) = s.start(sid);
+    s.complete(sid, &turn, "answered");
+    next.expect("a prompt")
+}
+
+/// The goal and what follows it are whole however much the human wrote; one
+/// too long to go whole is said to be cut, to the harness and in the receipt.
+#[test]
+fn the_goal_goes_whole_and_takes_nothing_from_the_rest() {
+    let (mut s, _, _, sid, turn) = directed();
+    for _ in 0..8 {
+        s.say("c2", &"\u{1F600}".repeat(1_500));
+    }
+    let only = "ONLY-IN-THE-MIDDLE";
+    let wide = "\u{1F600}".repeat(700);
+    aims(
+        &mut s,
+        &format!("{wide}{}{only}{}", "a".repeat(2_100), "b".repeat(1_100)),
+    );
+    compacts(&mut s, &sid, &turn, "r1");
+    let (block, _) = back(&mut s, &sid).expect("answered");
+    for says in [
+        only,
+        "This turn works on",
+        "the role at the start",
+        "PLAN.md",
+    ] {
+        assert!(block.contains(says), "{says}: {block}");
+    }
+    let request = RequestId::new("r1");
+    s.event(&sid, AdapterEvent::Restored { request, bytes: 1 });
+    let cut = |s: &Sim| {
+        let (_, given) = restorations(s, "c2");
+        let gaps = &given.last().expect("a receipt").gaps;
+        gaps.iter().any(|g| g.contains("the goal is cut"))
+    };
+    assert!(!cut(&s));
+    aims(&mut s, &"long ".repeat(4_000));
+    compacts(&mut s, &sid, &turn, "r2");
+    let (block, _) = back(&mut s, &sid).expect("answered");
+    assert!(block.contains("CUT HERE") && block.contains("PLAN.md"));
+    let request = RequestId::new("r2");
+    s.event(&sid, AdapterEvent::Restored { request, bytes: 1 });
+    assert!(cut(&s));
+}
+
+/// The guide goes whole, once: the next prompt does not repeat it.
+#[test]
+fn the_guide_given_back_whole_is_not_given_twice() {
+    for taken in [true, false] {
+        let (mut s, _, _, sid, turn) = directed();
+        works_for(&mut s, &sid, "alpha");
+        compacts(&mut s, &sid, &turn, "r1");
+        assert!(
+            told(back(&mut s, &sid).expect("answered").1)
+                .guide
+                .is_some()
+        );
+        if taken {
+            let request = RequestId::new("r1");
+            s.event(&sid, AdapterEvent::Restored { request, bytes: 1 });
+        }
+        s.complete(&sid, &turn, "done");
+        let (block, project) = next_prompt(&mut s, &sid);
+        assert_eq!(told(project).guide.is_none(), taken);
+        assert_eq!(block.is_none(), taken);
+    }
+}
+
+/// A harness that is started again with its session is given the owner's files
+/// as they are now with its next prompt, once, under its own cause.
+#[test]
+fn a_restarted_session_gets_the_files_as_they_are_now() {
+    let (mut s, _, files, sid, turn) = directed();
+    let t = s.t();
+    s.core.pause_goal(t, &c("c2"), &human()).unwrap();
+    s.drain();
+    s.complete(&sid, &turn, "done");
+    assert_eq!(next_prompt(&mut s, &sid).0, None, "it only began");
+    s.exit(&sid);
+    files.role("the role of now");
+    s.boot(&sid);
+    let block = next_prompt(&mut s, &sid).0.expect("the files");
+    assert!(block.contains("the role of now") && block.contains("started again"));
+    assert!(!block.contains("compacted this"), "{block}");
+    let (pending, given) = restorations(&s, "c2");
+    assert_eq!((pending, given.len()), (None, 1));
+    assert_eq!(given[0].cause, RestoreCause::Restarted);
+    assert_eq!((given[0].files.len(), given[0].gaps.len()), (2, 1));
+    assert_eq!(next_prompt(&mut s, &sid).0, None, "given once");
+}
+
+/// A subagent that compacts gets the project it was started for, as it is
+/// now, whatever its parent works for; it is no receipt of the session's.
+#[test]
+fn a_subagent_gets_its_own_project_as_it_is_now() {
+    let (mut s, source, _, sid, turn) = directed();
+    source.change("beta", &["NORTE.md"]);
+    let request = RequestId::new("sub");
+    let of = Some("beta".to_owned());
+    s.event(
+        &sid,
+        AdapterEvent::RestoreRequest {
+            request,
+            subagent_of: of,
+        },
+    );
+    let (block, project) = back(&mut s, &sid).expect("answered");
+    let project = told(project);
+    assert!(block.is_empty() && project.guide.is_none());
+    assert_eq!(project.revision.as_deref(), Some("beta-1"));
+    assert_eq!(project.brief.as_deref(), Some("brief of beta number 1"));
+    let request = RequestId::new("sub");
+    s.event(&sid, AdapterEvent::Restored { request, bytes: 1 });
+    assert_eq!(restorations(&s, "c2"), (None, Vec::new()));
+    s.complete(&sid, &turn, "done");
+}
+
+/// What could not be read of the project is a gap of the receipt, and a
+/// compaction that got nothing back stays known after the next one did.
+#[test]
+fn health_keeps_the_gaps_and_the_compaction_nobody_answered() {
+    let (mut s, source, _, sid, turn) = directed();
+    compacts(&mut s, &sid, &turn, "r1");
+    back(&mut s, &sid).expect("answered, and never taken");
+    let first = restorations(&s, "c2").0.expect("pending");
+    source.away(true);
+    compacts(&mut s, &sid, &turn, "r2");
+    back(&mut s, &sid).expect("answered");
+    let request = RequestId::new("r2");
+    s.event(&sid, AdapterEvent::Restored { request, bytes: 1 });
+    let all = s.core.compactions();
+    let view = all.iter().find(|v| v.conversation == c("c2")).unwrap();
+    assert_eq!((view.pending_since, &view.not_given), (None, &vec![first]));
+    let last = view.last.as_ref().expect("the second");
+    assert_eq!(last.route, RestoreRoute::AtOnce);
+    let away = |g: &String| g.contains("its origin is away");
+    assert!(last.gaps.iter().any(away), "{:?}", last.gaps);
 }

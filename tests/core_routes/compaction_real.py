@@ -252,7 +252,11 @@ def run(o, harness, model, split):
             'text': 'GO_WORK please ' + 'word ' * 4000, 'attachments': []}])
         wait('prepared')
         send('commit', turn='t1')
-        if not split:
+        if split:
+            asked = wait('restore_request')
+            assert asked.get('subagent_of') == 'alpha', asked
+            send('restore', request=asked['request'], project={**PROJECT, 'revision': 'r3', 'brief': PROJECT['brief'] + ' AS_IT_IS_NOW'})
+        else:
             asked = wait('restore_request')
             before = len(server.asked)
             send('restore', request=asked['request'], continuity=LOST, project=PROJECT)
@@ -260,7 +264,7 @@ def run(o, harness, model, split):
         assert wait('outcome')['result']['result'] == 'completed', seen[-1]
         after = [a['text'] for a in server.asked if not a['summary'] and a['sub'] == split and 'SUMMARY_HERE' in a['text']]
         assert after, [(a['summary'], a['sub'], a['text'][:80]) for a in server.asked]
-        has = [('BRIEF_END' in t) and (split or all(f'line {n} of' in t for n in range(330))) for t in after]
+        has = [('BRIEF_END' + ' AS_IT_IS_NOW' * split in t) and (split or all(f'line {n} of' in t for n in range(330))) for t in after]
         if split:
             assert True in has[:2], f'its project did not come back: {has}'
             return f'a subagent has its project in request {has.index(True) + 1} after its compaction'

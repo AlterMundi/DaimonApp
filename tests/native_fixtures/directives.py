@@ -90,7 +90,9 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # #1802: the harness compacts its context during the turn (Claude's
         # compact_boundary, Codex's contextCompaction item). compact=ask also
         # runs its SessionStart hooks before the model goes on (#1914), all at
-        # once; compact=step one after the other; compact=sub in a subagent.
+        # once; compact=step one after the other; compact=sub in a subagent, the
+        # last one it started; compact=cut leaves it after its first hook (Claude)
+        # or with nobody to read it (Codex); compact=back the last hook first.
         # The record keeps what they gave (`restored`).
         'compact',
         # usage=A+B: its provider tells that A % of the five-hour limit and B %
@@ -110,7 +112,7 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
 
 # What the Gateway gives after a compaction quotes earlier messages, their
 # directives with them: a model does not act on a quote (#1802).
-RECORD = re.compile(r'\[Gateway record after a compaction of your context\].*?\[end of the Gateway record\]', re.S)
+RECORD = re.compile(r'\[Gateway record, given again\].*?\[end of the Gateway record\]', re.S)
 
 
 def mark(state, what):

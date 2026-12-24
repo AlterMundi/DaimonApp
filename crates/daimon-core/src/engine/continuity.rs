@@ -24,7 +24,7 @@ use crate::ids::{ConversationId, DeliveryId, RequestId, SessionId, Timestamp, Tu
 use crate::margin;
 use crate::model::{
     Author, DeliveryKind, DeliveryState, GoalStatus, ObligationState, Original, Phase, ProjectMark,
-    ResolveAction, Restoration, RestoreRoute, RestoredFile,
+    ResolveAction, Restoration, RestoreCause, RestoreRoute, RestoredFile, Session,
 };
 
 use super::Core;
@@ -43,8 +43,12 @@ const OPEN: usize = 6;
 const OPEN_CHARS: usize = 400;
 const DECISIONS: usize = 8;
 const DECISION_CHARS: usize = 300;
-/// Characters kept of the goal; `goal_get` has the rest.
-const GOAL_CHARS: usize = 3_000;
+/// A goal goes whole up to this many bytes, beside [`MAX_BYTES`]; `goal_get`
+/// has the rest of a longer one, and the receipt says that it was cut.
+const GOAL_BYTES: usize = 16 * 1024;
+/// The texts of the owner's files that go along, in bytes; past it a file is
+/// a path and its digest.
+const FILES_BYTES: usize = 12 * 1024;
 /// Characters kept of a request the turn works on.
 const REQUEST_CHARS: usize = 600;
 /// Receipts a session keeps, the latest ones.
@@ -52,6 +56,10 @@ const RESTORATIONS: usize = 12;
 
 /// What begins the block: why it is there, and what it is worth.
 pub const HEAD: &str = "Your harness compacted this conversation's context: earlier messages are now its own summary, which can lose what the human said and what you answered. Below is the Gateway's record, verbatim and trimmed. Where the summary and this record differ, the record is right. Do not ask again for what the human already decided, and treat their requests as theirs.";
+
+/// The same after a restart, which loses nothing of the conversation: only
+/// what directs it may have changed meanwhile.
+pub const RESTARTED: &str = "Your harness was started again with this same conversation. What directs it is given as it is now; where you read it otherwise before, this is right.";
 
 /// Words that state a decision or a standing instruction, in the languages
 /// our humans write (lowercase, matched inside a sentence).
@@ -181,14 +189,17 @@ impl Core {
                 &decisions,
                 &waiting,
             );
-            if text.len() <= MAX_BYTES {
+            // What directs the work has bounds of its own and is never cut
+            // for the record's.
+            let most = MAX_BYTES + direction.len();
+            if text.len() <= most {
                 return Some(text);
             }
             if keep > 1 {
                 keep -= 1;
                 continue;
             }
-            return Some(cut_bytes(&text, MAX_BYTES));
+            return Some(cut_bytes(&text, most));
         }
     }
 
@@ -305,10 +316,32 @@ impl Core {
     /// Marks the session: its harness compacted (1.13).
     pub(crate) fn on_compacted(&mut self, sid: &SessionId) {
         if let Some(mut s) = self.state.sessions.get(sid).cloned() {
-            s.compacted = Some(self.now);
+            if let Some(before) = s.compacted.replace(self.now) {
+                Self::keep(
+                    &mut s,
+                    Restoration {
+                        cause: RestoreCause::Compacted,
+                        compacted: before,
+                        at: self.now,
+                        route: RestoreRoute::NotGiven,
+                        goal: None,
+                        project: None,
+                        files: Vec::new(),
+                        gaps: Vec::new(),
+                        bytes: 0,
+                    },
+                );
+            }
             self.put_session(s);
         }
         self.projects_compacted(sid);
+    }
+
+    /// Keeps a receipt, among the latest ones.
+    fn keep(s: &mut Session, given: Restoration) {
+        s.restorations.push(given);
+        let over = s.restorations.len().saturating_sub(RESTORATIONS);
+        s.restorations.drain(..over);
     }
 
     /// What directs the work, as it is now, and its receipt. `goal`: the
@@ -321,7 +354,7 @@ impl Core {
         live: Option<&[&Original]>,
         given: &mut Restoration,
     ) -> String {
-        let mut out = String::new();
+        let (mut out, mut cut) = (String::new(), None);
         let standing = |s: &GoalStatus| matches!(s, GoalStatus::Active | GoalStatus::Paused);
         if let Some(g) = self.state.goals.get(conv).filter(|g| standing(&g.status)) {
             given.goal = Some(g.revision);
@@ -331,11 +364,19 @@ impl Core {
                 } else {
                     ""
                 };
+                let mut said = cut_bytes(&g.objective, GOAL_BYTES);
+                if said.len() < g.objective.len() {
+                    said.push_str("\n[CUT HERE: read the rest with goal_get before you go on]");
+                    cut = Some(format!(
+                        "the goal is cut at {GOAL_BYTES} of its {} bytes",
+                        g.objective.len()
+                    ));
+                }
                 let _ = writeln!(
                     out,
-                    "- Goal at revision {}{paused} (goal_get reads it whole): {}",
+                    "- Goal at revision {}{paused}: {}",
                     g.revision,
-                    margin::indented(&trim(&g.objective, GOAL_CHARS), "    ")
+                    margin::indented(&said, "    ")
                 );
             }
         }
@@ -354,7 +395,8 @@ impl Core {
         }
         let workspace = self.state.conversations.get(conv).map(|c| &c.workspace);
         let (files, read, gaps) = self.direction_files(workspace.map(String::as_str));
-        (given.files, given.gaps) = (read, gaps);
+        given.files = read;
+        given.gaps.extend(cut.into_iter().chain(gaps));
         out.push_str(&files);
         if out.is_empty() {
             return out;
@@ -369,6 +411,7 @@ impl Core {
         workspace: Option<&str>,
     ) -> (String, Vec<RestoredFile>, Vec<String>) {
         let (mut out, mut read, mut gaps) = (String::new(), Vec::new(), Vec::new());
+        let mut room = FILES_BYTES;
         let files = self.config.direction.as_ref().zip(workspace);
         for f in files.map_or_else(Vec::new, |(d, w)| d.now(w)) {
             let path = margin::name(&f.path);
@@ -384,8 +427,9 @@ impl Core {
             } else {
                 let digest = f.sha256.as_deref().unwrap_or("not digested");
                 let _ = write!(out, "- {what}: {path} ({} bytes, {digest})", f.bytes);
-                match &f.text {
+                match f.text.as_ref().filter(|t| t.len() <= room) {
                     Some(t) => {
+                        room -= t.len();
                         let _ = writeln!(out, ":\n    {}", margin::indented(t.trim(), "    "));
                     }
                     None => out.push_str(". Read it before you go on.\n"),
@@ -409,8 +453,17 @@ impl Core {
         goal: bool,
     ) -> Option<(Restoration, Option<String>)> {
         let s = self.state.sessions.get(sid)?;
-        let compacted = s.compacted?;
+        let restarted = || {
+            let at = self.links.get(sid)?.restarted?;
+            (route == RestoreRoute::NextPrompt && self.config.direction.is_some())
+                .then_some((RestoreCause::Restarted, at))
+        };
+        let (cause, compacted) = match s.compacted {
+            Some(at) => (RestoreCause::Compacted, at),
+            None => restarted()?,
+        };
         let mut given = Restoration {
+            cause,
             compacted,
             at: self.now,
             route,
@@ -420,7 +473,7 @@ impl Core {
                 revision: p.revision.clone(),
             }),
             files: Vec::new(),
-            gaps: Vec::new(),
+            gaps: project.map_or_else(Vec::new, |p| p.gaps.clone()),
             bytes: 0,
         };
         let live = self
@@ -433,7 +486,15 @@ impl Core {
                 .collect()
         });
         let direction = self.direction(&s.conversation, goal, asks.as_deref(), &mut given);
-        let block = self.continuity_block(&s.conversation, compacted, &direction);
+        let block = match cause {
+            RestoreCause::Compacted => {
+                self.continuity_block(&s.conversation, compacted, &direction)
+            }
+            // It lost nothing of the record.
+            RestoreCause::Restarted => {
+                (!direction.is_empty()).then(|| format!("{RESTARTED}\n{}", direction.trim_end()))
+            }
+        };
         let project = project.map_or(0, |p| {
             p.status.len() + p.guide.as_ref().map_or(0, String::len)
         });
@@ -454,9 +515,13 @@ impl Core {
             self.owed_after_compaction(sid, RestoreRoute::NextPrompt, project, goal)?;
         // What only came back to the turn is not what it works for.
         let works = self.state.turns.get(turn).and_then(|t| t.project.as_ref());
-        given
-            .project
-            .take_if(|p| works.is_none_or(|w| w.id != p.id));
+        if (given.project)
+            .take_if(|p| works.is_none_or(|w| w.id != p.id))
+            .is_some()
+        {
+            let of = project.map_or(0, |p| p.gaps.len());
+            given.gaps.drain(..of);
+        }
         self.links.entry(sid.clone()).or_default().reseed = Some((turn.clone(), given));
         if block.is_none() && project.is_none() {
             // There is nothing to give, whatever becomes of the turn.
@@ -468,15 +533,26 @@ impl Core {
     /// It reached the harness: the mark is cleared, unless the harness
     /// compacted again since, and the receipt is kept.
     fn continuity_given(&mut self, sid: &SessionId, given: Restoration) {
-        if let Some(mut s) = self.state.sessions.get(sid).cloned()
-            && s.compacted == Some(given.compacted)
-        {
-            s.compacted = None;
-            s.restorations.push(given);
-            let over = s.restorations.len().saturating_sub(RESTORATIONS);
-            s.restorations.drain(..over);
-            self.put_session(s);
+        let Some(mut s) = self.state.sessions.get(sid).cloned() else {
+            return;
+        };
+        match given.cause {
+            RestoreCause::Compacted if s.compacted != Some(given.compacted) => return,
+            RestoreCause::Compacted => s.compacted = None,
+            RestoreCause::Restarted => {}
         }
+        // One way or the other it was given the files as they are.
+        if let Some(l) = self.links.get_mut(sid) {
+            l.restarted = None;
+        }
+        // At once the guide goes whole: the next prompt does not repeat it.
+        if given.route == RestoreRoute::AtOnce
+            && let Some(p) = given.project.clone().filter(|p| p.revision.is_some())
+        {
+            Self::has_guide(&mut s, p);
+        }
+        Self::keep(&mut s, given);
+        self.put_session(s);
     }
 
     /// The block went with this prepared turn: it is given once committed.
@@ -544,7 +620,11 @@ impl Core {
             && let Some(mut s) = self.state.sessions.get(sid).cloned()
         {
             s.restorations.retain(|r| r != &given);
-            if s.compacted.is_none() {
+            if given.cause == RestoreCause::Restarted {
+                if let Some(l) = self.links.get_mut(sid) {
+                    l.restarted = Some(given.compacted);
+                }
+            } else if s.compacted.is_none() {
                 s.compacted = Some(given.compacted);
             }
             self.put_session(s);

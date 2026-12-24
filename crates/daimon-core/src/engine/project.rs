@@ -13,12 +13,12 @@ use std::fmt::Write as _;
 
 use super::commission::is_request;
 use super::{Core, Effect};
-use crate::contract::{AdapterEvent, ControllerReply, ProjectContext};
+use crate::contract::{AdapterEvent, ControllerReply, ProjectContext, Request};
 use crate::error::CoreError;
 use crate::ids::{ConversationId, RequestId, SessionId, Timestamp, TurnId};
 use crate::model::{
     AttemptState, Author, Began, ConsultScope, Conversation, Original, ProjectMark, ProjectState,
-    Turn, TurnProject, TurnResult,
+    Session, Turn, TurnProject, TurnResult,
 };
 use crate::project::{Guide, Look, Unknown, resolve};
 
@@ -37,7 +37,7 @@ pub(crate) struct Looks {
     seq: u64,
     starts: BTreeMap<(ConversationId, String), Start>,
     held: BTreeMap<SessionId, Held>,
-    again: BTreeMap<SessionId, Again>,
+    again: BTreeMap<(SessionId, RequestId), Again>,
 }
 
 /// The look a harness that compacted waits for (1.19).
@@ -45,7 +45,8 @@ pub(crate) struct Looks {
 struct Again {
     look: u64,
     at: Timestamp,
-    request: RequestId,
+    /// It is for a subagent, which is given its project alone.
+    subagent: bool,
     project: String,
     had: Option<String>,
     /// Earlier revisions the work it goes on with left at.
@@ -419,6 +420,7 @@ impl Core {
         let status = status.join("\n");
         let revision = guide.as_ref().map(|g| g.revision.clone());
         let brief = short(project, guide.as_ref(), look.unverified.as_deref(), &status);
+        let gaps = gaps(guide.as_ref(), look.unverified.as_deref());
         (
             TurnProject {
                 id: project.to_string(),
@@ -436,6 +438,7 @@ impl Core {
                 status,
                 guide: guide.filter(|_| whole).map(|g| g.text),
                 brief: works.then_some(brief),
+                gaps,
             },
         )
     }
@@ -478,11 +481,11 @@ impl Core {
         };
         let look = self.ask_look(&conv, &project, had.clone().into_iter().collect());
         self.looks.again.insert(
-            sid.clone(),
+            (sid.clone(), request),
             Again {
                 look,
                 at: self.now,
-                request,
+                subagent: false,
                 project,
                 had,
                 began,
@@ -490,8 +493,34 @@ impl Core {
         );
     }
 
+    /// A subagent compacted: the project it was started for is looked at now,
+    /// whatever its parent works for meanwhile.
+    pub(crate) fn on_subagent_request(
+        &mut self,
+        sid: &SessionId,
+        request: RequestId,
+        project: String,
+    ) {
+        let Some(s) = self.state.sessions.get(sid) else {
+            return;
+        };
+        let conv = s.conversation.clone();
+        let look = self.ask_look(&conv, &project, Vec::new());
+        self.looks.again.insert(
+            (sid.clone(), request),
+            Again {
+                look,
+                at: self.now,
+                subagent: true,
+                project,
+                had: None,
+                began: Vec::new(),
+            },
+        );
+    }
+
     /// The project as a harness that compacted is given it: its revision now,
-    /// what changed since the turn began, and the guide's short form.
+    /// what changed since the turn began, and the guide, which it lost.
     fn restored_project(a: &Again, look: &Look) -> ProjectContext {
         let (guide, unverified) = (look.guide.as_ref(), look.unverified.as_deref());
         let mut status = stands(guide, unverified);
@@ -511,19 +540,37 @@ impl Core {
         for b in &a.began {
             let _ = write!(status, "\n{}.", went_on(b));
         }
+        for gap in guide.into_iter().flat_map(|g| &g.gaps) {
+            let _ = write!(status, "\nGap: {gap}.");
+        }
         ProjectContext {
             id: a.project.clone(),
             revision: guide.map(|g| g.revision.clone()),
             brief: Some(short(&a.project, guide, unverified, &status)),
             status,
-            guide: None,
+            guide: guide.map(|g| g.text.clone()),
+            gaps: gaps(guide, unverified),
         }
     }
 
-    fn restore_looked(&mut self, sid: &SessionId, look: &Look) {
-        if let Some(a) = self.looks.again.remove(sid) {
-            let project = Box::new(Self::restored_project(&a, look));
-            self.restore(sid, a.request, Some(project));
+    fn restore_looked(&mut self, key: &(SessionId, RequestId), look: &Look) {
+        let Some(a) = self.looks.again.remove(key) else {
+            return;
+        };
+        let (sid, request) = key;
+        let mut project = Box::new(Self::restored_project(&a, look));
+        if a.subagent {
+            project.guide = None;
+            self.send(
+                sid,
+                Request::Restore {
+                    request: request.clone(),
+                    continuity: None,
+                    project: Some(project),
+                },
+            );
+        } else {
+            self.restore(sid, request.clone(), Some(project));
         }
     }
 
@@ -645,8 +692,8 @@ impl Core {
                 core.take_held(&sid, result);
             }
             let again = core.looks.again.iter().find(|(_, a)| a.look == look);
-            if let Some(sid) = again.map(|(sid, _)| sid.clone()) {
-                core.restore_looked(&sid, result);
+            if let Some(key) = again.map(|(key, _)| key.clone()) {
+                core.restore_looked(&key, result);
             }
             Ok(())
         })
@@ -680,7 +727,7 @@ impl Core {
     /// continue has nobody left to answer (the goal is resumed by its own
     /// way), and a look a start waited for is asked again for the next one.
     pub(crate) fn looks_end(&mut self, sid: &SessionId) {
-        self.looks.again.remove(sid);
+        self.looks.again.retain(|(of, _), _| of != sid);
         if let Some(held) = self.looks.held.get_mut(sid) {
             held.events
                 .retain(|e| !matches!(e, AdapterEvent::ContinuationRequest { .. }));
@@ -734,8 +781,8 @@ impl Core {
         }
         let late = self.looks.again.iter();
         let late = late.filter(|(_, a)| a.at.plus(LOOK_MAX_MS) <= now);
-        for sid in late.map(|(sid, _)| sid.clone()).collect::<Vec<_>>() {
-            self.restore_looked(&sid, &Look::unverified(NO_ANSWER));
+        for key in late.map(|(key, _)| key.clone()).collect::<Vec<_>>() {
+            self.restore_looked(&key, &Look::unverified(NO_ANSWER));
         }
     }
 
@@ -756,14 +803,22 @@ impl Core {
         let Some(mut s) = self.state.sessions.get(&turn.session).cloned() else {
             return;
         };
+        Self::has_guide(
+            &mut s,
+            ProjectMark {
+                id: p.id.clone(),
+                revision: p.revision.clone(),
+            },
+        );
+        self.put_session(s);
+    }
+
+    /// The session has this guide, at this revision.
+    pub(crate) fn has_guide(s: &mut Session, p: ProjectMark) {
         s.projects.retain(|m| m.id != p.id);
-        s.projects.push(ProjectMark {
-            id: p.id.clone(),
-            revision: p.revision.clone(),
-        });
+        s.projects.push(p);
         let over = s.projects.len().saturating_sub(GIVEN_MAX);
         s.projects.drain(..over);
-        self.put_session(s);
     }
 
     /// What this turn's result says of its project: written with the result.
@@ -860,6 +915,13 @@ fn stands(guide: Option<&Guide>, unverified: Option<&str>) -> String {
             why.unwrap_or("its source said nothing")
         ),
     }
+}
+
+/// What of a project could not be read, for a receipt.
+fn gaps(guide: Option<&Guide>, unverified: Option<&str>) -> Vec<String> {
+    let of = unverified.map(|why| format!("the project's guide is UNVERIFIED: {why}"));
+    let told = guide.into_iter().flat_map(|g| g.gaps.iter().cloned());
+    of.into_iter().chain(told).collect()
 }
 
 /// The guide's short form, as it stands.

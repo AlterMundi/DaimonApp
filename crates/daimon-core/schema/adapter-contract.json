@@ -727,6 +727,13 @@
             "request": {
               "$ref": "#/$defs/RequestId",
               "description": "Names the answer."
+            },
+            "subagent_of": {
+              "description": "A subagent compacted, not the session: the project it was started\nfor. The answer has that project alone, as it is now, and leaves\nno receipt.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -736,7 +743,7 @@
           "type": "object"
         },
         {
-          "description": "The harness took what that request was answered (1.19).",
+          "description": "The harness took all of what that request was answered (1.19): said\nonce the last part of it was handed over, never before.",
           "properties": {
             "bytes": {
               "description": "The bytes given, frames included.",
@@ -2452,7 +2459,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The project of the work, with its guide's short form and no whole\nguide."
+              "description": "The project of the work, with its whole guide."
             },
             "request": {
               "$ref": "#/$defs/RequestId",

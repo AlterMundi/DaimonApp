@@ -2017,7 +2017,10 @@ pub struct Session {
 /// read without asking any model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Restoration {
-    /// When the harness compacted.
+    /// Why it was owed.
+    #[serde(default, skip_serializing_if = "RestoreCause::is_compaction")]
+    pub cause: RestoreCause,
+    /// When the harness compacted, or was started again.
     pub compacted: Timestamp,
     /// When this was given.
     pub at: Timestamp,
@@ -2039,6 +2042,24 @@ pub struct Restoration {
     pub bytes: u64,
 }
 
+/// Why the direction of the work was given again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreCause {
+    /// The harness compacted its context.
+    #[default]
+    Compacted,
+    /// The harness was started again with the session it had.
+    Restarted,
+}
+
+impl RestoreCause {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde asks for this shape
+    const fn is_compaction(&self) -> bool {
+        matches!(self, Self::Compacted)
+    }
+}
+
 /// How what a compaction lost was given back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -2047,6 +2068,8 @@ pub enum RestoreRoute {
     AtOnce,
     /// With the next prompt.
     NextPrompt,
+    /// Not at all: the harness compacted again before it was.
+    NotGiven,
 }
 
 /// A file of the owner's a session was pointed to.

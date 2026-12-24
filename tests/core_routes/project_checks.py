@@ -315,8 +315,8 @@ def back_at_once(route):
             alpha.say('Go on [fixture:compact=ask,reply=went on]')
             wait('the second answer', lambda: any('went on' in t for t in given(alpha)), 40)
             [text] = restored(alpha)
-            for says in ('Integrate, second version.', str(plan), 'sha256:', '.gone could not be read', 'Set it',
-                         f'Guide at revision {project.head()}', 'current context]'):
+            for says in ('Integrate, second version.', str(plan), 'Step two', 'sha256:', '.gone could not be read', 'Set it',
+                         f'Guide at revision {project.head()}', 'Another way.', 'current context]'):
                 assert says in text, (says, text)
             assert 'first version' not in text, text
             [c] = alpha.observe()['conversations']
@@ -327,16 +327,31 @@ def back_at_once(route):
             print(f'    {route}: {receipt["bytes"]} bytes given back', flush=True)
             # A subagent of a turn that has a project.
             wait('its rest', lambda: not running(alpha))
-            alpha.say('Split [fixture:compact=sub,reply=split]')
+            alpha.say('Split [fixture:subagent,reply=begun]')
+            wait('the third answer', lambda: any('begun' in t for t in given(alpha)), 40)
+            wait('its rest', lambda: not running(alpha))
+            project.write({'NORTE.md': '# Map\n\nA third way.\n'})
+            alpha.say('Wait for it [fixture:compact=sub,reply=split]')
             wait('the last answer', lambda: any('split' in t for t in given(alpha)), 40)
             text = restored(alpha)[-1]
-            assert project.head() in text and 'current context]' in text and 'Gateway record' not in text, text
+            assert project.head() in text and 'A third way.' in text and 'current context]' in text and 'Gateway record' not in text, text
             # A programmer: the request it works on and its project.
             wait('its rest', lambda: not running(alpha))
             alpha.say('Ask [fixture:consult=Beta,about=alpha-net,consulted_do=compact=ask+reply=built]')
             wait('the answer at Alpha', lambda: answers(alpha, 'Beta') or answers(alpha, beta.key), 40)
             [text] = restored(beta)
             assert 'This turn works on' in text and f'Guide at revision {project.head()}' in text, text
+            # Started again with the session it had: the files as they are now.
+            wait('its rest', lambda: not running(alpha))
+            role.write_text('Integrate, third version.')
+            alpha.restart()
+            alpha.say('And now [fixture:reply=begun again]')
+            wait('the answer after the restart', lambda: any('begun again' in t for t in given(alpha)), 60)
+            [prompt] = [p for p in prompts(alpha) if 'And now' in p]
+            assert 'Integrate, third version.' in prompt and 'started again' in prompt, prompt
+            assert 'compacted this conversation' not in prompt, prompt
+            [c] = alpha.observe()['conversations']
+            assert (c['restorations'][-1]['cause'], c['restorations'][-1]['route']) == ('restarted', 'next_prompt'), c
 
 
 def cut():

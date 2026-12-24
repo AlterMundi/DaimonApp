@@ -43,6 +43,37 @@ const SAVE_AGAIN_MAX: Duration = Duration::from_secs(5);
 /// (`--option alive-every-ms`): well below any turn deadline.
 const ALIVE_EVERY: Duration = Duration::from_secs(30);
 
+/// How much of what a compaction lost the harness was handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handed {
+    /// Nothing, and nothing will be.
+    Nothing,
+    /// Not all yet, or not known: the last of it is told by
+    /// [`Native::RestoreTaken`] or [`Msg::Taken`].
+    Underway,
+    /// All of it.
+    All,
+}
+
+/// The project of a turn, as a subagent of it is given it.
+#[derive(Debug, Clone)]
+pub struct SubagentProject {
+    /// Its id: a subagent that compacts asks for it by this one.
+    pub id: String,
+    /// Its short form when the turn began.
+    pub brief: String,
+}
+
+impl SubagentProject {
+    /// `None`: the turn does not work for it.
+    fn of(p: &ProjectContext) -> Option<Self> {
+        Some(Self {
+            id: p.id.clone(),
+            brief: render::project_brief(p)?,
+        })
+    }
+}
+
 /// A message to the adapter loop.
 pub enum Msg {
     /// A contract request from the core.
@@ -61,6 +92,9 @@ pub enum Msg {
         /// Its generation.
         generation: u64,
     },
+    /// The hook helper gave the harness what a compaction lost, under this
+    /// token.
+    Taken(String),
     /// A helper's request on the bridge socket.
     Bridge {
         /// The request.
@@ -234,6 +268,16 @@ pub enum Native {
     /// model goes on for what that lost; answer with
     /// [`Backend::answer_restore`].
     RestoreAsk(String),
+    /// All of that answer was handed to the harness.
+    RestoreTaken(String),
+    /// A subagent compacted: this token asks for the project it was started
+    /// for, by its id, as it is now. It has no other direction to lose here.
+    SubagentAsk {
+        /// What the answer names.
+        token: String,
+        /// The project.
+        project: String,
+    },
     /// How much of the account's usage windows is used, as the harness hears
     /// it from its provider (an entry's `/status`).
     Usage(Vec<UsageWindow>),
@@ -424,9 +468,10 @@ pub trait Backend {
     /// with this reason, or allowed.
     fn answer_tool(&mut self, _kit: &mut Kit, _token: &str, _refuse: Option<&str>) {}
     /// Answers a harness that compacted and waits ([`Native::RestoreAsk`]):
-    /// with this text, or with nothing. True when the harness took it.
-    fn answer_restore(&mut self, _kit: &mut Kit, _token: &str, _text: Option<&str>) -> bool {
-        false
+    /// with this text, or with nothing. Also for a subagent
+    /// ([`Native::SubagentAsk`]).
+    fn answer_restore(&mut self, _kit: &mut Kit, _token: &str, _text: Option<&str>) -> Handed {
+        Handed::Nothing
     }
     /// Moves the session to another workspace; `Ok` once it serves there.
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String>;
@@ -511,7 +556,7 @@ pub struct Kit {
     pub from_person: bool,
     /// What the subagents of the turn that runs are given of its project
     /// (1.18, #1914).
-    pub project: Option<String>,
+    pub project: Option<SubagentProject>,
     /// The HOME of the harness alone, where it is not the configuration's: an
     /// account's. What else the kit starts stays on that one.
     pub native_home: Option<String>,
@@ -936,6 +981,11 @@ pub(crate) struct Driver<B: Backend> {
     /// A harness that waits after a compaction, the core's request for it,
     /// and when it is let go without an answer.
     restoring: Option<(String, RequestId, Instant)>,
+    /// What it was answered, until all of it was handed over: the token, the
+    /// request and the bytes.
+    taking: Option<(String, RequestId, u64)>,
+    /// The subagents that compacted and ask for their project, by token.
+    subagents_ask: HashMap<String, (RequestId, Instant)>,
     /// A stop hook whose question to the core waits (test faults only).
     asking: Option<(String, Instant)>,
     pub(crate) closing: Option<Instant>,
@@ -1126,6 +1176,8 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         goal_told: None,
         compacted: false,
         restoring: None,
+        taking: None,
+        subagents_ask: HashMap::new(),
         rev_seen: 0,
         active_seen: false,
         sync_pending: None,
@@ -1351,6 +1403,7 @@ impl<B: Backend> Driver<B> {
                     self.natives(events);
                 }
                 Some(Msg::Bridge { request, reply }) => self.bridge(&request, reply),
+                Some(Msg::Taken(token)) => self.restore_taken(&token),
                 Some(Msg::Closed) => {}
                 None => self.give(),
             }
@@ -1377,6 +1430,7 @@ impl<B: Backend> Driver<B> {
                 eprintln!("nothing was given back in time: the next prompt carries it");
                 self.b.answer_restore(&mut self.kit, &token, None);
             }
+            self.subagents_let_go(false);
             self.flush_progress(false);
             self.alive(None);
         }
@@ -1577,6 +1631,7 @@ impl<B: Backend> Driver<B> {
                 {
                     self.stop_turn();
                     self.restore_let_go();
+                    self.subagents_let_go(true);
                 } else {
                     self.settle_unopened(turn);
                 }
@@ -1592,6 +1647,7 @@ impl<B: Backend> Driver<B> {
                 self.halt = on.then(|| halt::Halt::new(order));
                 if on {
                     self.restore_let_go();
+                    self.subagents_let_go(true);
                 }
             }
             Request::GoalSync { goal } => {
@@ -1897,7 +1953,7 @@ impl<B: Backend> Driver<B> {
     /// it, or the session is told to pass it on. Of one it does not work for,
     /// the session alone is told.
     fn work_for(&mut self, project: Option<Box<ProjectContext>>) -> Option<Box<ProjectContext>> {
-        self.kit.project = project.as_deref().and_then(render::project_brief);
+        self.kit.project = project.as_deref().and_then(SubagentProject::of);
         let mut project = project?;
         if project.brief.is_some() && !self.b.gives_subagents() {
             project.status.push('\n');
@@ -1976,9 +2032,34 @@ impl<B: Backend> Driver<B> {
     /// Whoever waits after a compaction waits no more: a Stop does not wait
     /// for what the next prompt carries anyway.
     fn restore_let_go(&mut self) {
+        self.taking = None;
         if let Some((token, ..)) = self.restoring.take() {
             self.b.answer_restore(&mut self.kit, &token, None);
         }
+    }
+
+    /// The same for its subagents: those nobody answered in time, or `all`.
+    fn subagents_let_go(&mut self, all: bool) {
+        let now = Instant::now();
+        let late = self.subagents_ask.iter();
+        let late = late.filter(|(_, (_, until))| all || now >= *until);
+        for token in late.map(|(t, _)| t.clone()).collect::<Vec<_>>() {
+            self.subagents_ask.remove(&token);
+            self.b.answer_restore(&mut self.kit, &token, None);
+        }
+    }
+
+    /// The harness has all of what it was given back.
+    fn restore_taken(&mut self, token: &str) {
+        if let Some((_, request, bytes)) = self.taking.take_if(|(t, ..)| t == token) {
+            Kit::emit(&AdapterEvent::Restored { request, bytes });
+        }
+    }
+
+    fn restore_until(&self) -> Instant {
+        let wait = self.kit.args.option("restore-wait-ms");
+        let wait = wait.and_then(|v| v.parse().ok());
+        Instant::now() + wait.map_or(RESTORE_WAIT, Duration::from_millis)
     }
 
     /// What a compaction lost, given to the harness that waits for it.
@@ -1988,22 +2069,30 @@ impl<B: Backend> Driver<B> {
         continuity: Option<&str>,
         project: Option<&ProjectContext>,
     ) {
+        let asks = self.subagents_ask.iter().find(|(_, (r, _))| *r == request);
+        if let Some(token) = asks.map(|(t, _)| t.clone()) {
+            self.subagents_ask.remove(&token);
+            let brief = project.and_then(render::project_brief);
+            self.b
+                .answer_restore(&mut self.kit, &token, brief.as_deref());
+            return;
+        }
         let Some((token, ..)) = self.restoring.take_if(|(_, r, _)| *r == request) else {
             return;
         };
         let text = render::restored(continuity, project);
         let given = (!text.is_empty()).then_some(text.as_str());
         if let Some(p) = project {
-            self.kit.project = render::project_brief(p);
+            self.kit.project = SubagentProject::of(p);
         }
-        if self.b.answer_restore(&mut self.kit, &token, given) && given.is_some() {
-            if continuity.is_some() {
-                // The block had the goal.
-                self.goal_told = Some(self.goal.revision);
-                self.compacted = false;
-            }
-            let bytes = text.len() as u64;
-            Kit::emit(&AdapterEvent::Restored { request, bytes });
+        // The goal is not taken as told by it: the next continuation gives it
+        // in full once more.
+        let handed = self.b.answer_restore(&mut self.kit, &token, given);
+        if handed != Handed::Nothing && given.is_some() {
+            self.taking = Some((token.clone(), request, text.len() as u64));
+        }
+        if handed == Handed::All {
+            self.restore_taken(&token);
         }
     }
 
@@ -2564,7 +2653,8 @@ impl<B: Backend> Driver<B> {
                 self.woken.clear();
                 self.told.clear();
                 self.result_due = false;
-                self.restoring = None;
+                (self.restoring, self.taking) = (None, None);
+                self.subagents_ask.clear();
             }
             // An answer for another revision than the current goal's says
             // nothing about it: the current one stays pending.
@@ -2581,14 +2671,26 @@ impl<B: Backend> Driver<B> {
             }
             Native::RestoreAsk(token) => {
                 let request = RequestId::new(self.kit.next_id("restore"));
-                let wait = self.kit.args.option("restore-wait-ms");
-                let wait = wait.and_then(|v| v.parse().ok());
-                let until = Instant::now() + wait.map_or(RESTORE_WAIT, Duration::from_millis);
+                let until = self.restore_until();
+                self.taking = None;
                 let before = self.restoring.replace((token, request.clone(), until));
                 if let Some((token, _, _)) = before {
                     self.b.answer_restore(&mut self.kit, &token, None);
                 }
-                Kit::emit(&AdapterEvent::RestoreRequest { request });
+                Kit::emit(&AdapterEvent::RestoreRequest {
+                    request,
+                    subagent_of: None,
+                });
+            }
+            Native::RestoreTaken(token) => self.restore_taken(&token),
+            Native::SubagentAsk { token, project } => {
+                let request = RequestId::new(self.kit.next_id("restore"));
+                let until = self.restore_until();
+                self.subagents_ask.insert(token, (request.clone(), until));
+                Kit::emit(&AdapterEvent::RestoreRequest {
+                    request,
+                    subagent_of: Some(project),
+                });
             }
             Native::Usage(windows) => self.kit.used(windows),
             Native::Controller(op) => {

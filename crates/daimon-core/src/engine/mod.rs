@@ -469,6 +469,9 @@ pub(crate) struct Link {
     /// The request whose answer the harness is taking, and its receipt
     /// (1.19).
     pub restoring: Option<(crate::ids::RequestId, crate::model::Restoration)>,
+    /// It was started again with the session it had, then: its next prompt
+    /// carries the owner's files as they are now.
+    pub restarted: Option<Timestamp>,
 }
 
 /// What a harness was asked by a Stop, and what it answered.

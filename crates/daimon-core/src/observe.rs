@@ -12,8 +12,8 @@ use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     Attempt, Author, Commission, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop,
-    Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Shown,
-    Surface, TurnKind, TurnProject, TurnResult, TurnState,
+    Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, Restoration,
+    RestoreRoute, SessionState, Shown, Surface, TurnKind, TurnProject, TurnResult, TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -101,6 +101,9 @@ pub struct CompactionView {
     pub pending_since: Option<crate::ids::Timestamp>,
     /// The latest receipt.
     pub last: Option<crate::model::Restoration>,
+    /// When it compacted and nothing was given back before it compacted
+    /// again, of the latest ones.
+    pub not_given: Vec<crate::ids::Timestamp>,
 }
 
 /// One original.
@@ -607,6 +610,7 @@ impl Core {
             let sid = c.session.as_ref()?;
             Some((c, sid, self.state.sessions.get(sid)?))
         });
+        let given = |r: &Restoration| r.route != RestoreRoute::NotGiven;
         sessions
             .map(|(c, sid, s)| {
                 let descriptor = self.links.get(sid).and_then(|l| l.descriptor.as_ref());
@@ -617,7 +621,10 @@ impl Core {
                         .and_then(|d| d.capabilities.compaction)
                         .is_some_and(|c| c.at_once),
                     pending_since: s.compacted,
-                    last: s.restorations.last().cloned(),
+                    last: s.restorations.iter().rfind(|r| given(r)).cloned(),
+                    not_given: (s.restorations.iter().filter(|r| !given(r)))
+                        .map(|r| r.compacted)
+                        .collect(),
                 }
             })
             .collect()

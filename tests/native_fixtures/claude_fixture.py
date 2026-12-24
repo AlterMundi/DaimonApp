@@ -136,6 +136,14 @@ class Harness:
         except queue.Empty:
             return None
 
+    agent = None
+
+    def starts_agent(self):
+        self.agent = str(uuid.uuid4())
+        self.native.subagent(self.ask_hook('SubagentStart', {
+            'hook_event_name': 'SubagentStart', 'agent_id': self.agent, 'agent_type': 'general-purpose'}))
+        return self.agent
+
     # Mode hooks -------------------------------------------------------
     def accepted(self, text, steer=False, silent=False):
         raise NotImplementedError
@@ -202,11 +210,11 @@ class Harness:
         self.accepted(text)
         if self.started(d):
             return self.interrupted()
-        if d.get('compact') in ('ask', 'step'):
-            self.restore(None, d['compact'] == 'step')
+        if d.get('compact') in ('ask', 'step', 'cut', 'back'):
+            self.restore(None, d['compact'])
         elif d.get('compact') == 'sub':
-            self.restore('fixture-subagent')
-        if d.get('compact') and d['compact'] != 'sub':
+            self.restore(self.agent or self.starts_agent())
+        if d.get('compact') and d['compact'] not in ('sub', 'cut'):
             self.compacted()
         self.told_usage(d)
         marks = set()
@@ -238,8 +246,7 @@ class Harness:
             self.draft(aside(d))
         self.first_work(d, text)
         if d.get('subagent'):
-            self.native.subagent(self.ask_hook('SubagentStart', {
-                'hook_event_name': 'SubagentStart', 'agent_id': str(uuid.uuid4()), 'agent_type': 'general-purpose'}))
+            self.starts_agent()
         if d.get('hook_stop'):
             return self.hook_stopped()
         if d.get('long_tool'):
@@ -650,10 +657,11 @@ class Sdk(Harness):
         self.emit({'type': 'system', 'subtype': 'compact_boundary', 'session_id': self.session,
                    'compact_metadata': {'trigger': 'auto', 'pre_tokens': 368000}})
 
-    def restore(self, agent, step=False):
+    def restore(self, agent, how='ask'):
         """The SessionStart hooks of a compaction, as Claude Code runs them:
         it waits for all of them before the model goes on."""
         ids = [k for k, v in self.hooks.items() if v == 'SessionStart']
+        ids = {'cut': ids[:1], 'back': ids[::-1]}.get(how, ids)
         given = {}
 
         def ask(k):
@@ -676,7 +684,7 @@ class Sdk(Harness):
         self.n += 1
         for k in ids:
             ask(k)
-            if step:
+            if how == 'step':
                 answered({k})
         answered(set(ids))
         self.native.restored([(given[k].get('hookSpecificOutput') or {}).get('additionalContext') for k in ids])

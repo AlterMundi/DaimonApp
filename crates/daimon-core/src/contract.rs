@@ -443,6 +443,9 @@ pub struct ProjectContext {
     /// this project, so nobody is given it as their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief: Option<String>,
+    /// What of it could not be read, for the core's receipt alone.
+    #[serde(skip)]
+    pub gaps: Vec<String>,
 }
 
 /// Why a continuation was refused.
@@ -839,8 +842,7 @@ pub enum Request {
         /// As in [`Request::Prepare`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
-        /// The project of the work, with its guide's short form and no whole
-        /// guide.
+        /// The project of the work, with its whole guide.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<Box<ProjectContext>>,
     },
@@ -1169,8 +1171,14 @@ pub enum AdapterEvent {
     RestoreRequest {
         /// Names the answer.
         request: RequestId,
+        /// A subagent compacted, not the session: the project it was started
+        /// for. The answer has that project alone, as it is now, and leaves
+        /// no receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_of: Option<String>,
     },
-    /// The harness took what that request was answered (1.19).
+    /// The harness took all of what that request was answered (1.19): said
+    /// once the last part of it was handed over, never before.
     Restored {
         /// The request.
         request: RequestId,

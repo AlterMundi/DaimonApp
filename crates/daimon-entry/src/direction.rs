@@ -15,8 +15,8 @@ use daimon_core::direction::{Direction, DirectionFile};
 use rustix::fs::OFlags;
 use serde::Deserialize;
 
-/// A longer role is a path and its digest, for the session to read.
-const ROLE_BYTES: u64 = 3 * 1024;
+/// A longer file is a path and its digest, for the session to read.
+const TEXT_BYTES: u64 = 3 * 1024;
 /// A longer file is named and not read.
 const READ_BYTES: u64 = 4 * 1024 * 1024;
 /// Files to resume from that are named; the rest of the list is a gap.
@@ -64,7 +64,7 @@ fn read(path: &Path, role: bool) -> DirectionFile {
         Ok((bytes, Some(body))) => DirectionFile {
             bytes,
             sha256: Some(daimon_core::files::digest(&body)),
-            text: (role && bytes <= ROLE_BYTES)
+            text: (bytes <= TEXT_BYTES)
                 .then(|| String::from_utf8(body).ok())
                 .flatten(),
             ..file

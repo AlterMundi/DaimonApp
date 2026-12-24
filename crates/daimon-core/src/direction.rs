@@ -14,7 +14,7 @@ pub struct DirectionFile {
     pub bytes: u64,
     /// The digest of what it holds (`sha256:...`). Absent: not read.
     pub sha256: Option<String>,
-    /// Its text, where it is the role and short enough to be repeated.
+    /// Its text, where it is short enough to be repeated.
     pub text: Option<String>,
     /// Why it could not be read, in words.
     pub gap: Option<String>,

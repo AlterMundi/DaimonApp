@@ -339,6 +339,10 @@ pub fn compacted(block: &str) -> String {
 pub fn restored(continuity: Option<&str>, project: Option<&ProjectContext>) -> String {
     let mut out = continuity.map(compacted).unwrap_or_default();
     if let Some(p) = project {
+        if p.guide.is_some() {
+            out.push_str(&self::project(p));
+            return out;
+        }
         // The status is in the brief only where no guide could be read.
         if p.revision.is_some() {
             let _ = writeln!(
@@ -354,7 +358,7 @@ pub fn restored(continuity: Option<&str>, project: Option<&ProjectContext>) -> S
 }
 
 /// What frames the continuity block (#1802).
-pub const COMPACTED: &str = "[Gateway record after a compaction of your context]";
+pub const COMPACTED: &str = "[Gateway record, given again]";
 /// Its end.
 pub const COMPACTED_END: &str = "[end of the Gateway record]";
 

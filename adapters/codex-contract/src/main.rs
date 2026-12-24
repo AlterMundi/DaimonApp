@@ -24,8 +24,8 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
-    Args, Backend, BackgroundTask, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc,
-    RESTORE_HOOK_S, Runs, Server, SteerAnswer, Transport, UsageWindow, bridge,
+    Args, Backend, BackgroundTask, CONTROLLER, End, Handed, Kit, Native, Offer, OpenReq, Picture,
+    Proc, RESTORE_HOOK_S, Runs, Server, SteerAnswer, Transport, UsageWindow, bridge,
 };
 use daimon_core::contract::{
     BackgroundSupport, Capabilities, CompactionSupport, ControllerOp, GoalView, InterruptSupport,
@@ -116,9 +116,14 @@ struct Codex {
     /// whether a turn of it runs. Codex reopens nothing when one ends, so the
     /// core tells the session of one that outlived the turn that started it.
     subagents: BTreeMap<String, Subagent>,
+    /// The project each of them was started for, by its thread.
+    projects: HashMap<String, Option<String>>,
     /// The models Codex listed, until they are reported.
     models: Option<Vec<String>>,
 }
+
+/// What the token of a subagent that compacted begins with, before its thread.
+const SUBAGENT: &str = "subagent:";
 
 /// The names in an answer to `model/list`; none where it is not whole.
 fn models(answer: &Value) -> Vec<String> {
@@ -556,20 +561,41 @@ impl Codex {
         })
     }
 
-    /// A subagent's thread compacted: no hook runs there, so it is given its
-    /// project (#1914) as a message of its parent's, which its model reads
-    /// one step later.
-    fn subagent_compacted(&mut self, v: &Value, project: &str) {
+    /// Keeps the project a subagent starts with, whatever its parent works
+    /// for later; and asks for that one, as it is now, when its thread
+    /// compacted.
+    fn subagent_asks(&mut self, v: &Value, project: Option<&str>) -> Option<Native> {
         let p = &v["params"];
+        if v["method"] == "thread/started" {
+            let id = p["thread"]["id"].as_str().filter(|id| *id != self.thread)?;
+            self.started_for(id, project);
+        }
         if v["method"] != "item/completed"
             || p["item"]["type"] != "contextCompaction"
             || !self.another_thread(p)
         {
-            return;
+            return None;
         }
+        let thread = p["threadId"].as_str()?;
+        Some(Native::SubagentAsk {
+            token: format!("{SUBAGENT}{thread}"),
+            project: self.projects.get(thread).cloned().flatten()?,
+        })
+    }
+
+    fn started_for(&mut self, subagent: &str, project: Option<&str>) {
+        self.projects
+            .entry(subagent.to_string())
+            .or_insert_with(|| project.map(String::from));
+    }
+
+    /// No hook runs in a subagent's thread after a compaction, so it is given
+    /// its project (#1914) as a message of its parent's, which its model reads
+    /// one step later.
+    fn give_subagent(&mut self, thread: &str, project: &str) {
         let item = json!({ "type": "agent_message", "author": "/root", "recipient": "/root/subagent",
             "content": [{ "type": "input_text", "text": project }] });
-        let params = json!({ "threadId": p["threadId"], "items": [item] });
+        let params = json!({ "threadId": thread, "items": [item] });
         if let Err(e) = self.send("thread/inject_items", &params, None) {
             eprintln!("a subagent that compacted was not given its project: {e}");
         }
@@ -593,6 +619,7 @@ impl Codex {
     fn runs_on(&mut self, proc: Option<Proc>) {
         self.proc = proc;
         self.subagents.clear();
+        self.projects.clear();
         (self.restore, self.noticed, self.hooked) = (None, false, false);
     }
 
@@ -1360,10 +1387,10 @@ impl Backend for Codex {
         {
             return Vec::new();
         }
-        if let Some(project) = &kit.project {
-            self.subagent_compacted(&v, project);
-        }
-        let out = self.frame(&v);
+        let project = kit.project.as_ref().map(|p| p.id.as_str());
+        let asks = self.subagent_asks(&v, project);
+        let mut out = self.frame(&v);
+        out.extend(asks);
         if let Some(models) = self.models.take() {
             kit.report_models(&models);
         }
@@ -1409,7 +1436,11 @@ impl Backend for Codex {
         reply: Sender<Value>,
     ) -> Vec<Native> {
         if event == "SubagentStart" {
-            let given = bridge::subagent_answer(kit.project.as_deref());
+            let project = kit.project.as_ref();
+            if let Some(id) = input["agent_id"].as_str() {
+                self.started_for(id, project.map(|p| p.id.as_str()));
+            }
+            let given = bridge::subagent_answer(project.map(|p| p.brief.as_str()));
             let _ = reply.send(json!({ "output": given }));
             return Vec::new();
         }
@@ -1458,12 +1489,23 @@ impl Backend for Codex {
         }
     }
 
-    fn answer_restore(&mut self, _kit: &mut Kit, token: &str, text: Option<&str>) -> bool {
+    fn answer_restore(&mut self, _kit: &mut Kit, token: &str, text: Option<&str>) -> Handed {
+        if let Some(thread) = token.strip_prefix(SUBAGENT) {
+            if let Some(project) = text {
+                self.give_subagent(thread, project);
+            }
+            return Handed::Nothing;
+        }
         let Some((_, reply)) = self.restore.take_if(|(t, _)| t == token) else {
-            return false;
+            return Handed::Nothing;
         };
         let output = bridge::restore_answer(text);
-        reply.send(json!({ "output": output })).is_ok()
+        let receipt = text.map(|_| token);
+        // The hook's helper says when it passed it on.
+        match reply.send(json!({ "output": output, "receipt": receipt })) {
+            Ok(()) => Handed::Underway,
+            Err(_) => Handed::Nothing,
+        }
     }
 
     fn exited(&mut self, _kit: &mut Kit, generation: u64) -> Vec<Native> {

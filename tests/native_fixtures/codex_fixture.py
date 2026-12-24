@@ -67,7 +67,7 @@ class AppServer:
         self.cwd = os.getcwd()
         # One command hook before each tool, as `-c hooks.PreToolUse=...`
         # gives it: it runs only in a thread that trusts its hash.
-        self.hook = self.sub_hook = self.back_hook = None
+        self.hook = self.sub_hook = self.back_hook = self.sub = None
         for a in argv:
             # A Codex without hooks: the state directory says so.
             if a.startswith('hooks.') and not (pathlib.Path(state) / 'no-hooks').exists():
@@ -421,7 +421,7 @@ class AppServer:
         the parent's spawn and followup are its own tool items; the
         subagent's status, turns, drafts, commentary and answers come in its
         own thread, named by each notification's threadId."""
-        sub = str(uuid.uuid4())
+        sub = self.sub = str(uuid.uuid4())
         parent = self.thread['id']
 
         def of_sub(method, params):
@@ -602,8 +602,9 @@ class AppServer:
                 'limitId': 'premium', 'primary': {**limits[0], 'usedPercent': 1}, 'secondary': None}})
         if d.get('compact') == 'sub':
             # A subagent's thread: no hook runs there.
-            sub = str(uuid.uuid4())
-            self.emit({'method': 'thread/started', 'params': {'thread': {'id': sub}}})
+            sub = self.sub or str(uuid.uuid4())
+            if not self.sub:
+                self.emit({'method': 'thread/started', 'params': {'thread': {'id': sub}}})
             self.emit({'method': 'item/completed', 'params': {'threadId': sub, 'turnId': 's', 'item': {
                 'type': 'contextCompaction', 'id': str(uuid.uuid4())}}})
             until = time.time() + 5
@@ -620,7 +621,14 @@ class AppServer:
             self.note('item/started', {'turnId': tid, 'item': item})
             self.item(turn, item)
             self.note('thread/compacted', {'threadId': self.thread['id'], 'turnId': tid})
-            if d['compact'] in ('ask', 'step') and self.back_hook and self.back_trusted:
+            if d['compact'] == 'cut':
+                # Nobody reads what the hook prints.
+                read, write = os.pipe()
+                os.close(read)
+                subprocess.run(['/bin/sh', '-c', self.back_hook], stdout=write, stderr=subprocess.DEVNULL, env={}, text=True,
+                               input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'compact'}))
+                os.close(write)
+            elif d['compact'] in ('ask', 'step', 'back') and self.back_hook and self.back_trusted:
                 r = subprocess.run(['/bin/sh', '-c', self.back_hook], capture_output=True, text=True, env={},
                                    input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'compact',
                                                      'session_id': self.thread['id'], 'cwd': self.cwd}))

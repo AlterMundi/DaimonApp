@@ -1035,37 +1035,47 @@ lost:
   bounded (`continuity::MAX_BYTES`, 12 KiB as the old engine's historySeed),
   and the originals of the turn itself are not repeated in it.
 - Before the record the block says what directs the work, read when it is
-  given and never kept from the start (1.19, #1914): the goal at its revision
-  (3,000 characters, `goal_get` has the rest); the requests of other
+  given and never kept from the start (1.19, #1914): the goal at its revision,
+  whole up to 16 KiB (a longer one says where it is cut, `goal_get` has the
+  rest, and the receipt has it as a gap); the requests of other
   conversations the running turn works on; and the owner's files of the
-  conversation (`CoreConfig.direction`): its role, whose text goes too up to
-  3 KiB, and the files its work resumes from, each as a path with its size and
-  digest. One that cannot be read is a gap, and said.
+  conversation (`CoreConfig.direction`): its role and the files its work
+  resumes from, each as a path with its size and digest, and with its text when
+  it has at most 3 KiB (12 KiB in all). One that cannot be read is a gap, and
+  said. This has bounds of its own, beside the record's.
 - Where the harness can wait (`compaction.at_once`), it is not the next prompt
   that brings it: the adapter sends `restore_request` before the model goes on,
   and the core answers `restore` with the block and the project, looked at then:
-  the guide's revision, what changed since the turn began, and its short form.
-  The turn's own provenance does not change by it. The next prompt about the
-  project still gives the whole guide.
-- `restored(request, bytes)` says that the harness took it. Without that (the
+  the guide's revision, what changed since the turn began, and the whole guide
+  at that revision. The turn's own provenance does not change by it, and the
+  next prompt about the project does not repeat a guide that was given so.
+- `restored(request, bytes)` says that the harness took all of it. Without that
+  (the turn was cut before its last part was handed over, the
   core did not answer in 90 seconds, the hook is not there, the worker ended)
   the mark stays and the next prompt carries the block, as before 1.19.
 - Each time leaves a receipt in the session (`Session.restorations`, the latest
   12): when it compacted and when it was given back, by which way (`at_once`,
   `next_prompt`), the goal's and the guide's revisions, the files with their
-  digests, the gaps and the bytes. `/v1/health` shows the latest one, and what
-  is still pending, under `compactions`.
-- Claude takes it from its `SessionStart` hook for a compaction, in at most four
+  digests, the gaps (the guide's too) and the bytes. A compaction followed by
+  another before anything was given back leaves one as well, `not_given`.
+  `/v1/health` shows, under `compactions`, the latest one given, what is still
+  pending, and when nothing was given.
+- Claude takes it from its `SessionStart` hook for a compaction, in at most twelve
   numbered parts of 9,500 bytes; Codex from the same hook, whole. A subagent
-  that compacts is given its project's short form: by the same hook in Claude,
+  that compacts is given the short form of the project it was started for,
+  whatever its parent works for by then, looked at then
+  (`restore_request.subagent_of`): by the same hook in Claude,
   and in Codex, which runs no hook there, as a message its model reads one step
   later. A harness that does not report its compactions (Goose, Antigravity,
   Muse) says `reported: false`: nothing is given back after one, and only the
   project's revision with each turn and the goal's with each continuation go on
   naming the direction.
 - A new session, a renewal's too, gets the owner's files with its seed, and the
-  project with its first turn. A restart resumes the native session as it was.
-  Neither is a compaction, and neither leaves a receipt.
+  project with its first turn. A restart resumes the native session as it was,
+  which loses nothing of the record; the next prompt then gives the goal and
+  the owner's files as they are now, and leaves a receipt whose `cause` is
+  `restarted`. It needs `CoreConfig.direction`. The project comes with each
+  turn as always.
 - The mark is cleared once the block reached the harness: a continuation at
   its grant, a turn once it is prepared. A turn refused before that gives
   the block to the next one.
