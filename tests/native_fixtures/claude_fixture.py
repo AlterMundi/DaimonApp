@@ -233,6 +233,9 @@ class Harness:
         if d.get('aside'):
             self.draft(aside(d))
         self.first_work(d, text)
+        if d.get('subagent'):
+            self.native.subagent(self.ask_hook('SubagentStart', {
+                'hook_event_name': 'SubagentStart', 'agent_id': str(uuid.uuid4()), 'agent_type': 'general-purpose'}))
         if d.get('hook_stop'):
             return self.hook_stopped()
         if d.get('long_tool'):

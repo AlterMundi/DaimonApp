@@ -32,10 +32,11 @@ use crate::ids::{ConsultationId, ConversationId, OriginalId, Timestamp, TurnId};
 use crate::model::{
     Attachment, AttemptState, AttemptVia, Audience, Author, Commission, CommissionState,
     ConsultScope, Consultation, ConsultationState, Conversation, InputKind, Obligation,
-    ObligationState, Original, Phase, Receipts, Report, ReportState, ResultPart, ReturnAddress,
-    Surface, TakenOff, TaskEnd, Turn, TurnKind, TurnResult, TurnState, Visibility, Wait, WaitBy,
-    WakeClass, WakeOn, short_time,
+    ObligationState, Original, Phase, ProjectMark, Receipts, Report, ReportState, ResultPart,
+    ReturnAddress, Surface, TakenOff, TaskEnd, Turn, TurnKind, TurnResult, TurnState, Visibility,
+    Wait, WaitBy, WakeClass, WakeOn, short_time,
 };
+use crate::provenance::{Born, Provenance, Told};
 
 /// The longest a check is put off.
 const CHECK_MAX: u64 = 24 * 60 * 60 * 1000;
@@ -50,6 +51,10 @@ const PRIVATE: &str =
     "what was said is private between the two conversations; this one was told why.";
 /// How much of a question a reminder repeats.
 const QUOTED: usize = 300;
+/// What is shown to the human of a blocked commission's words, in characters.
+const SHOWN: usize = 1_000;
+/// Why a report no turn carries has no revision.
+const REPORTED_APART: &str = "it was reported apart from the turn that worked on it";
 /// The key of a reminder to an executor, before the commission's id.
 const REMINDER: &str = "reminder:";
 
@@ -379,12 +384,7 @@ impl Core {
                 c.id, c.to
             )
         } else {
-            format!(
-                "Blocked: commission {}, {}: {}",
-                c.id,
-                Self::named(c),
-                clip(why, 1_000)
-            )
+            format!("Blocked: commission {}, {}: {}", c.id, Self::named(c), why)
         }
     }
 
@@ -733,7 +733,7 @@ impl Core {
     pub(crate) fn give_result(
         &mut self,
         cid: &ConsultationId,
-        text: String,
+        told: &Told,
         state: CommissionState,
         key: Option<ReturnKey>,
     ) -> Option<OriginalId> {
@@ -748,8 +748,7 @@ impl Core {
             CommissionState::Answered if c.scope == ConsultScope::Arbiter => CommissionState::Done,
             other => other,
         };
-        let why = text.clone();
-        let rid = self.queue_return(&c, text, key);
+        let rid = self.queue_return(&c, told, key);
         let mut c = self.state.consultations.get(cid).cloned()?;
         let mut m = c.commission.take().unwrap_or_default();
         // Shown once: both sides' checks may run out.
@@ -770,7 +769,7 @@ impl Core {
                 consultation: cid.clone(),
             });
         } else if state == CommissionState::Blocked && !shown {
-            self.show(&c, &why);
+            self.show(&c, &told.shortened(|t| clip(t, SHOWN)));
         }
         Some(rid)
     }
@@ -788,9 +787,10 @@ impl Core {
     pub(crate) fn queue_return(
         &mut self,
         c: &Consultation,
-        mut text: String,
+        told: &Told,
         key: Option<ReturnKey>,
     ) -> OriginalId {
+        let mut text = told.text().to_string();
         let before = c.last_return().and_then(|r| self.state.originals.get(r));
         let first = before.is_none();
         let from = before.map_or(c.opened_at, |r| r.receipts.reception);
@@ -827,7 +827,8 @@ impl Core {
             Some(ReturnKey::Event(event)) => (OriginalId::new(self.next_id("o")), Some(event)),
             None => (OriginalId::new(self.next_id("o")), None),
         };
-        let rid = self.queue_as(id, c, text, author, WakeClass::Evidence, dedup);
+        let project = told.project().cloned();
+        let rid = self.queue_as(id, c, text, author, (WakeClass::Evidence, project), dedup);
         if first {
             self.returned(&c.from, &rid);
         } else {
@@ -849,7 +850,7 @@ impl Core {
         dedup: Option<String>,
     ) -> OriginalId {
         let id = OriginalId::new(self.next_id("o"));
-        self.queue_as(id, c, text, author, wake, dedup)
+        self.queue_as(id, c, text, author, (wake, c.project.clone()), dedup)
     }
 
     fn queue_as(
@@ -858,7 +859,7 @@ impl Core {
         c: &Consultation,
         text: String,
         author: Author,
-        wake: WakeClass,
+        (wake, project): (WakeClass, Option<ProjectMark>),
         dedup: Option<String>,
     ) -> OriginalId {
         let human = c
@@ -900,6 +901,7 @@ impl Core {
             dedup,
             envelope: None,
             commission: None,
+            project,
         });
         self.emit(EventKind::OriginalReceived {
             original: rid.clone(),
@@ -930,6 +932,7 @@ impl Core {
         on: WaitCondition,
         check_ms: Option<u64>,
         every_ms: Option<u64>,
+        project: Option<String>,
     ) -> ControllerReply {
         let refused = ControllerReply::Refused {
             reason: ControllerRefusal::InvalidArguments,
@@ -961,6 +964,7 @@ impl Core {
         let awaited = wait.awaited();
         let serves = live.and_then(|t| self.served_by(t));
         let cid = self.open_work(&conv.id, Some(label), serves, link, wait, check_ms);
+        self.work_for(&cid, conv, project);
         self.count_work(&conv.id, live);
         let own = match conv
             .session
@@ -984,6 +988,22 @@ impl Core {
             note: Some(format!(
                 "Registered as commission {cid}. Its end ({awaited}) comes back to you as a message, with or without a goal, also after a restart; if it has not ended by {check} you are told. You can end your turn.{own}"
             )),
+        }
+    }
+
+    /// External work is for a project, at the revision its conversation has:
+    /// its end says whether that changed meanwhile.
+    fn work_for(&mut self, cid: &ConsultationId, conv: &Conversation, project: Option<String>) {
+        let Some(id) = project else { return };
+        let live = conv.session.as_ref().and_then(|s| self.live_turn(s));
+        let revision = live
+            .and_then(|t| t.project)
+            .filter(|p| p.id == id)
+            .and_then(|p| p.revision)
+            .or_else(|| self.revision_had(conv, &id));
+        if let Some(mut c) = self.state.consultations.get(cid).cloned() {
+            c.project = Some(ProjectMark { id, revision });
+            self.put_consultation(c);
         }
     }
 
@@ -1070,6 +1090,8 @@ impl Core {
                 serves,
                 ..Commission::default()
             }),
+            project: None,
+            asked_for: self.work_of(conversation),
             withdrawn: false,
         });
         self.emit(EventKind::ConsultationOpened {
@@ -1472,7 +1494,8 @@ impl Core {
                 Side::Served(cid) if !completed => {
                     let (state, lines) = self.said_of(&cid, &OriginalId::new(""), turn, &[]);
                     if !lines.is_empty() {
-                        self.give_result(&cid, lines.join("\n\n"), state, None);
+                        let by = Provenance::of(Born::Turn(turn));
+                        self.give_result(&cid, &by.tells(&lines.join("\n\n")), state, None);
                     }
                 }
                 Side::Served(_) | Side::Asked(_) => {}
@@ -1658,11 +1681,15 @@ impl Core {
         };
         let mut m = c.commission.take().unwrap_or_default();
         let (with, line, state) = (report.turn.is_some(), report.line(), report.state);
+        let by = Provenance::of(Born::Apart {
+            project: c.project.as_ref().map(|p| p.id.as_str()),
+            why: REPORTED_APART,
+        });
         m.reports.push(report);
         c.commission = Some(m);
         self.put_consultation(c);
         if !with {
-            self.give_result(cid, line, state.into(), None);
+            self.give_result(cid, &by.tells(&line), state.into(), None);
         }
         report_note(&cid.0, state, with)
     }
@@ -1741,7 +1768,11 @@ impl Core {
             ReportState::Blocked => {
                 self.put_consultation(c.clone());
                 if !shown {
-                    self.show(&c, text);
+                    let by = Provenance::of(Born::Apart {
+                        project: c.project.as_ref().map(|p| p.id.as_str()),
+                        why: REPORTED_APART,
+                    });
+                    self.show(&c, &by.tells(text).shortened(|t| clip(t, SHOWN)));
                 }
                 format!(
                     "Commission {cid} is blocked and was shown to the human. An answer or the end of the work reopens it; report closes it."

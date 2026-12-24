@@ -30,6 +30,7 @@ fn prepare(s: &mut Sim, sid: &SessionId) -> (TurnId, Vec<TurnInput>, Option<Stri
             turn,
             inputs,
             continuity,
+            ..
         }) => (turn, inputs, continuity),
         other => panic!("no prepare: {other:?}"),
     }

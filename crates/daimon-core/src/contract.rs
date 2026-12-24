@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 17,
+    minor: 18,
 };
 
 impl ContractVersion {
@@ -404,6 +404,33 @@ pub fn during_turn(text: &str) -> String {
     format!("{DURING_TURN}\n\n{text}")
 }
 
+/// What a turn is told of a project (1.18, #1914): the one it works for, as the
+/// core read it from the project's own repository, or, without a `brief`, only
+/// where the project of work that comes back to it stands. Context for the work, attributed to its project
+/// and placed under the standing identity: it changes neither the identity,
+/// nor permissions, destination or policy, whatever its text says.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectContext {
+    /// The project's id.
+    pub id: String,
+    /// The commit its guide was read at. Absent: none could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Where it stands, in the core's words: whether that revision is known
+    /// to be current, what changed and what the project does not state.
+    pub status: String,
+    /// The guide, when the session does not have it as it is now. Absent:
+    /// the session was already given it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<String>,
+    /// What the harness's own subagents are given, by the harness's own
+    /// mechanism; the adapter answers whether it can
+    /// ([`AdapterEvent::ProjectGiven`]). Absent: the turn does not work for
+    /// this project, so nobody is given it as their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
+}
+
 /// Why a continuation was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -442,6 +469,9 @@ pub enum ContinuationDecision {
         /// #1802). Absent: nothing to give.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
+        /// The project this work is for (1.18, #1914).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<Box<ProjectContext>>,
         /// What the core says beside the goal, given last in the prompt
         /// (1.17). Absent: nothing to say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -498,6 +528,21 @@ pub enum ControllerOp {
         scope: ConsultScope,
         /// Agreed visibility.
         visibility: Visibility,
+        /// The project it is about, by id or alias (1.18, #1914). Never
+        /// guessed: absent, none is named.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// The project this conversation works for (1.18, #1914): read it with
+    /// the projects there are, set it or clear it. It holds from the next
+    /// turn on.
+    Project {
+        /// Work for this one, by id or alias.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set: Option<String>,
+        /// Work for none.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clear: bool,
     },
     /// Register external work the session started (a CLI worker, a build, a
     /// job): a commission to a worker of its own. Its end comes back as a
@@ -513,6 +558,10 @@ pub enum ControllerOp {
         /// How often its mark is checked (milliseconds).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         every_ms: Option<u64>,
+        /// The project it works for, by id or alias (1.18, #1914). Absent:
+        /// the conversation's own, if it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
     },
     /// Say where a commission stands: one this conversation serves (whoever
     /// asked is told), or one it asked for or started (it is settled).
@@ -603,6 +652,14 @@ pub enum ControllerReply {
     Refused {
         /// Why.
         reason: ControllerRefusal,
+    },
+    /// Refused: the project it names is not one of the owner's list (1.18,
+    /// #1914). Nothing was done.
+    UnknownProject {
+        /// The projects there are.
+        known: Vec<String>,
+        /// Why the name was not taken.
+        why: String,
     },
 }
 
@@ -755,6 +812,10 @@ pub enum Request {
         /// (1.13, #1802). Absent: nothing to give.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<String>,
+        /// The project this turn works for (1.18, #1914). Absent: none was
+        /// named.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<Box<ProjectContext>>,
     },
     /// Second phase of submit: exposure is recorded; send to the model.
     Commit {
@@ -865,6 +926,15 @@ pub enum AdapterEvent {
     Prepared {
         /// Turn.
         turn: TurnId,
+    },
+    /// Whether the harness's own subagents get the project this turn was
+    /// given (1.18, #1914). Said once per turn that has one; never said: it
+    /// is not known that they do.
+    ProjectGiven {
+        /// Turn.
+        turn: TurnId,
+        /// The harness gives it to each of them.
+        subagents: bool,
     },
     /// The harness accepted an original.
     Accepted {

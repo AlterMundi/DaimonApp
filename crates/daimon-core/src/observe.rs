@@ -13,7 +13,7 @@ use crate::ids::{ConsultationId, ConversationId, OriginalId, SessionId, Timestam
 use crate::model::{
     Attempt, Author, Commission, Consultation, Delivery, DeliveryKind, DeliveryState, EarlyStop,
     Goal, Hold, InputKind, KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Shown,
-    Surface, TurnKind, TurnResult, TurnState,
+    Surface, TurnKind, TurnProject, TurnResult, TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -119,6 +119,8 @@ pub struct OriginalView {
     /// The commission of a request of another entry served here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commission: Option<Commission>,
+    /// The project it is about, where it names one (#1914).
+    pub project: Option<crate::model::ProjectMark>,
 }
 
 /// One turn's answer to one original, as authored: its parts in order, all
@@ -316,6 +318,11 @@ pub struct TurnView {
     /// The core asked it to end at rest for a person's message that came
     /// meanwhile (emulated steer, contract 1.11).
     pub rest_requested: bool,
+    /// The project it was worked for, and how its guide stood (#1914).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<Box<TurnProject>>,
+    /// Where its result comes from, as whoever receives it is told.
+    pub provenance: crate::provenance::Provenance,
     /// When it started.
     pub started_at: Timestamp,
     /// When it finished, once it did.
@@ -691,6 +698,7 @@ impl Core {
                     receipts: o.receipts.clone(),
                     dedup: o.dedup.clone(),
                     commission: o.commission.clone(),
+                    project: o.project.clone(),
                 }
             })
             .collect();
@@ -718,6 +726,8 @@ impl Core {
                 progress: t.progress.clone(),
                 stopped_early: t.stopped_early.clone(),
                 rest_requested: t.rest_requested.is_some(),
+                project: t.project.clone(),
+                provenance: crate::provenance::Provenance::of(crate::provenance::Born::Turn(t)),
                 started_at: t.started_at,
                 finished_at: match &t.state {
                     TurnState::Finished { at, .. } => Some(*at),

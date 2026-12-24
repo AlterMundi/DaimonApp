@@ -29,9 +29,10 @@ use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, Timestamp};
 use daimon_core::model::{
     Audience, Author, CommissionState, ConsultScope, Consultation, ConsultationState, InputKind,
-    Report, ReportState, ReturnAddress, Surface, Visibility,
+    ProjectMark, Report, ReportState, ReturnAddress, Surface, Visibility,
 };
 use daimon_core::observe::{LogicalAnswer, Observation, OriginalView};
+use daimon_core::provenance::{Born, Provenance};
 use daimon_core::{Core, CoreError};
 use daimon_engine_flag::{
     ConversationKey, Engine, EventKind, FlagError, Obligation, ObligationEvent, Request,
@@ -46,6 +47,55 @@ static LEDGER: OnceLock<Arc<Flag>> = OnceLock::new();
 /// Installs the process's flag (once, at start).
 pub(crate) fn install(flag: Arc<Flag>) {
     let _ = LEDGER.set(flag);
+}
+
+/// The process's flag.
+pub(crate) fn installed() -> Option<&'static Flag> {
+    LEDGER.get().map(Arc::as_ref)
+}
+
+/// A request that names a project this host does not know is answered, with
+/// the ones it knows, and is over: nobody waits for it.
+pub(crate) fn unknown_project(
+    flag: Option<&Flag>,
+    config: &Config,
+    request: &SessionRequest,
+    unknown: &daimon_core::project::Unknown,
+) -> Result<String, CoreError> {
+    let failed = |e: String| CoreError::Io(std::io::Error::other(e));
+    let text = format!(
+        "Not worked on: {unknown}. Ask again with one of those, or without the `[project: ...]` line."
+    );
+    let o = Obligation {
+        id: request.obligation.clone(),
+        requester: ConversationKey::new(&request.from),
+        executor: ConversationKey::new(&config.conversation.id),
+        instruction: request.instruction.clone(),
+        author: json!({"kind": "session_request", "from": request.from}),
+        state: "open".into(),
+        epoch: String::new(),
+    };
+    let event = format!("{}:unknown-project", request.obligation);
+    let body = json!({"text": text, "report": {"state": ReportState::Declined}});
+    let told = flag.and_then(|f| {
+        f.with(|s| {
+            s.register_obligation(&o, now())?;
+            s.emit(
+                &o.id,
+                &event,
+                EventKind::Completed,
+                &body,
+                Engine::New,
+                now(),
+            )
+        })
+    });
+    match told {
+        // The list changed since it was told: what was told stays.
+        Some(Ok(_) | Err(FlagError::ObligationConflict(_))) => Ok(event),
+        Some(Err(e)) => Err(failed(e.to_string())),
+        None => Err(failed("engine flag store poisoned".into())),
+    }
 }
 
 /// A stop withdraws the conversation's open requests, before the stop is
@@ -485,7 +535,10 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
                 format!("unresolvable:{}", c.id),
             );
             let of = Some((&c.id, CommissionState::Declined));
-            all &= receive(core, now, told, of, None, None).is_ok();
+            let by = Provenance::of(Born::Word {
+                about: c.project.as_ref(),
+            });
+            all &= receive(core, now, (&by, told), of, None, None).is_ok();
             continue;
         }
         let held = match direct {
@@ -570,7 +623,10 @@ fn admitted(
     let text = format!("Not asked: another request holds {} in the ledger.", c.id);
     let told = internal(home, "session_request", text, format!("conflict:{}", c.id));
     let of = Some((&c.id, CommissionState::Declined));
-    receive(core, now, told, of, None, None).is_ok()
+    let by = Provenance::of(Born::Word {
+        about: c.project.as_ref(),
+    });
+    receive(core, now, (&by, told), of, None, None).is_ok()
 }
 
 /// `f` under a direct admission of the conversation: behind every item of
@@ -609,7 +665,11 @@ fn refusals(core: &mut Core, now: Timestamp, home: &str, flag: &Flag) {
         };
         let dedup = format!("refused:{}", r.consultation);
         let told = internal(home, "session_request", text, dedup);
-        if let Ok(receipt) = receive(core, now, told, Some((&cid, state)), None, None) {
+        let about = project_of(core, &cid);
+        let by = Provenance::of(Born::Word {
+            about: about.as_ref(),
+        });
+        if let Ok(receipt) = receive(core, now, (&by, told), Some((&cid, state)), None, None) {
             let _ = flag.with(|s| s.settle_request(&r, false, &receipt));
         }
     }
@@ -674,6 +734,39 @@ pub(crate) fn disposition(
     Some((kind, body.trim().to_string()))
 }
 
+use outgoing::{Draft, Event};
+
+/// What leaves for another entry.
+mod outgoing {
+    use super::{EventKind, Provenance, Value, json};
+
+    /// An event with nothing said of its provenance yet: its kind, its id's
+    /// suffix and its body.
+    pub(super) type Draft = (EventKind, String, Value);
+
+    /// An event to write. [`Event::told`] is the only way to one.
+    pub(super) struct Event(Draft);
+
+    impl Event {
+        /// The event of a piece of work, with its provenance (#1914): what
+        /// its text says of its project, and what its receiver keeps of that.
+        /// Under the same id: an earlier release gives nothing twice.
+        pub(super) fn told(by: &Provenance, (kind, id, mut value): Draft) -> Self {
+            let told = by.tells(value["text"].as_str().unwrap_or_default());
+            value["text"] = json!(told.text());
+            if let Some(p) = told.project() {
+                value["project"] = json!({"id": p.id, "revision": p.revision, "says": told.says()});
+            }
+            Self((kind, id, value))
+        }
+
+        pub(super) fn parts(&self) -> (EventKind, &str, &Value) {
+            let (kind, id, body) = &self.0;
+            (*kind, id, body)
+        }
+    }
+}
+
 /// The event one logical answer is: its kind, its id's suffix and its body.
 /// The disposition is read from the authored text alone, unless its turn
 /// reported (`reports`, that turn's): then the last report is the
@@ -688,7 +781,7 @@ fn event(
     obligation: &str,
     instruction: &str,
     original: &str,
-) -> Option<(EventKind, String, Value)> {
+) -> Option<Draft> {
     let declared = disposition(&answer.text(), obligation, instruction, original);
     let named = declared.as_ref().map(|(kind, _)| *kind);
     let (kind, body) = match reports.last() {
@@ -721,6 +814,21 @@ fn event(
     }
     let named = named.unwrap_or(kind).as_str();
     Some((kind, format!("{named}:{}", answer.result), value))
+}
+
+/// The provenance of what `turn` gave for a request, or of what was given
+/// apart from any.
+fn provenance(view: &Observation, request: &OriginalView, turn: Option<&str>) -> Provenance {
+    turn.and_then(|id| view.turns.iter().find(|t| t.id.0 == id))
+        .map_or_else(
+            || {
+                Provenance::of(Born::Apart {
+                    project: request.project.as_ref().map(|p| p.id.as_str()),
+                    why: "it was reported apart from the turn that worked on it",
+                })
+            },
+            |t| t.provenance.clone(),
+        )
 }
 
 /// The ledger's kind of a report. A commission that is over is `completed`
@@ -779,7 +887,7 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
             epoch: String::new(),
         };
         let reports = original.commission.as_ref().map_or(&[][..], |m| &m.reports);
-        let mut events: Vec<(EventKind, String, Value)> = Vec::new();
+        let mut events: Vec<Event> = Vec::new();
         let mut carried: Vec<String> = Vec::new();
         // Its own answers, then those to the core's reminders of it.
         for o in view
@@ -796,7 +904,9 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
                     .filter(|r| r.turn.as_ref().is_some_and(|t| t.0 == answer.result))
                     .collect();
                 let id = original.id.as_str();
-                events.extend(event(&answer, &of, obligation, instruction, id));
+                let said = event(&answer, &of, obligation, instruction, id);
+                let by = provenance(view, original, Some(&answer.result));
+                events.extend(said.map(|e| Event::told(&by, e)));
                 carried.push(answer.result);
             }
         }
@@ -808,14 +918,17 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
             if due {
                 let body = json!({"text": r.line(), "report": {"state": r.state},
                     "history": format!("core:{}", original.id)});
-                events.push((reported(r.state), format!("report:{n}"), body));
+                let draft = (reported(r.state), format!("report:{n}"), body);
+                let turn = r.turn.as_ref().map(|t| t.0.as_str());
+                events.push(Event::told(&provenance(view, original, turn), draft));
             }
         }
-        for (kind, suffix, body) in events {
+        for event in &events {
+            let (kind, suffix, body) = event.parts();
             let event = format!("{obligation}:{suffix}");
             let r = flag.with(|s| {
                 s.register_obligation(&o, now())?;
-                s.emit(obligation, &event, kind, &body, Engine::New, now())
+                s.emit(obligation, &event, kind, body, Engine::New, now())
             });
             all &= match r {
                 Some(Ok(_)) => true,
@@ -926,10 +1039,22 @@ fn receive_event(
         .map(|key| ConsultationId::new(asked_as(key).0));
     // That a request waits is told, and is no return of the commission.
     let of = cid.as_ref().filter(|_| !waits(e)).map(|cid| (cid, state));
+    let asked = cid.as_ref().and_then(|cid| project_of(core, cid));
+    let mark = serde_json::from_value::<ProjectMark>(e.body["project"].clone()).ok();
+    let says = e.body["project"]["says"].as_str();
+    let by = Provenance::of(Born::Received {
+        asked: asked.as_ref().map(|p| p.id.as_str()),
+        said: mark.as_ref().zip(says.filter(|s| !s.trim().is_empty())),
+    });
     let name = format!("session_result from {}", e.obligation.executor);
     let dedup = format!("event:{}", e.event_id);
     let incoming = internal(e.obligation.requester.as_str(), &name, text.clone(), dedup);
-    receive(core, now, incoming, of, Some(text), why)
+    receive(core, now, (&by, incoming), of, Some(text), why)
+}
+
+/// The project a consultation is about.
+fn project_of(core: &Core, cid: &ConsultationId) -> Option<ProjectMark> {
+    core.consultation(cid)?.project.clone()
 }
 
 /// What an event says of its commission: its report, else the disposition of
@@ -952,7 +1077,7 @@ fn said(e: &ObligationEvent) -> CommissionState {
 fn receive(
     core: &mut Core,
     now: Timestamp,
-    incoming: Incoming,
+    (by, mut incoming): (&Provenance, Incoming),
     of: Option<(&ConsultationId, CommissionState)>,
     answer: Option<String>,
     suppressed: Option<&str>,
@@ -965,6 +1090,8 @@ fn receive(
     if let Some(why) = suppressed {
         return Ok(format!("suppressed:{why}"));
     }
+    let told = by.tells(&incoming.text);
+    incoming.text = told.text().to_string();
     let open = |(cid, _): &(&ConsultationId, CommissionState)| {
         core.consultation(cid)
             .is_some_and(|c| c.state == ConsultationState::Open)
@@ -973,7 +1100,7 @@ fn receive(
         && let Some(rid) = core.receive_consultation_return(
             now,
             cid,
-            incoming.text.clone(),
+            &told,
             answer,
             incoming.dedup.clone().map(ReturnKey::Event),
             state,
@@ -995,6 +1122,7 @@ mod sim;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use daimon_core::model::Visibility;
     use daimon_engine_flag::FlagStore;
 
     fn flag() -> Flag {
@@ -1019,6 +1147,237 @@ mod tests {
             parent: None,
             depth: 0,
             arbiter: false,
+        }
+    }
+
+    /// One project, whose guide stands as the test says.
+    #[derive(Debug)]
+    struct Alpha(std::sync::Mutex<(u32, bool)>);
+
+    impl daimon_core::project::Projects for Alpha {
+        fn known(&self) -> Result<Vec<daimon_core::project::KnownProject>, String> {
+            let one = |id: &str| daimon_core::project::KnownProject {
+                id: id.into(),
+                aliases: Vec::new(),
+            };
+            Ok(vec![one("alpha"), one("beta")])
+        }
+
+        fn look(&self, _: &str, since: &[String]) -> daimon_core::project::Look {
+            let Ok(held) = self.0.lock() else {
+                panic!("poisoned");
+            };
+            let now = format!("alpha-{}", held.0);
+            let files = |r: &String| {
+                if *r == now {
+                    vec![]
+                } else {
+                    vec!["NORTE.md".into()]
+                }
+            };
+            daimon_core::project::Look {
+                guide: Some(daimon_core::project::Guide {
+                    text: "the guide".into(),
+                    brief: "the brief".into(),
+                    gaps: Vec::new(),
+                    changed: since.iter().map(|r| (r.clone(), files(r))).collect(),
+                    revision: now.clone(),
+                }),
+                unverified: held.1.then(|| "its origin is away".into()),
+            }
+        }
+    }
+
+    /// #1914: every event of a piece of work says where it comes from, and
+    /// its receiver keeps that and nothing else.
+    #[test]
+    fn an_event_and_its_receiver_say_where_the_work_comes_from() {
+        let states = [
+            ((0, false), "current at its return"),
+            ((1, false), "NOT CURRENT"),
+            ((0, true), "UNVERIFIED"),
+        ];
+        for (stands, says) in states {
+            for way in ["answer", "with", "cut", "apart"] {
+                let case = format!("{stands:?} {way}");
+                let source = Arc::new(Alpha(std::sync::Mutex::new((0, false))));
+                let config = daimon_core::CoreConfig {
+                    projects: Some(source.clone()),
+                    ..sim::config()
+                };
+                let store = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+                let mut s = sim::Sim::with(config.clone(), store, sim::caps());
+                let sid = s.conversation("100:8", "h");
+                let asked = Incoming {
+                    author: asks("100:7", "r1"),
+                    kind: InputKind::Text,
+                    ..internal("100:8", "", "judge it".into(), "instruction:i1".into())
+                };
+                let t = s.t();
+                let about = Some("alpha".to_string());
+                let got = s.core.receive_about(t, asked, about);
+                assert!(got.is_ok(), "{got:?}");
+                s.drain();
+                let (turn, _) = s.start(&sid);
+                let tell = |s: &mut sim::Sim, turn: Option<&daimon_core::ids::TurnId>| {
+                    let op = daimon_core::contract::ControllerOp::Report {
+                        commission: "r1".into(),
+                        state: ReportState::Done,
+                        text: "judged".into(),
+                    };
+                    let call = daimon_core::ids::RequestId::new("k");
+                    let turn = turn.cloned();
+                    s.event(
+                        &sid,
+                        daimon_core::contract::AdapterEvent::ControllerCall { call, turn, op },
+                    );
+                };
+                let becomes = || {
+                    if let Ok(mut held) = source.0.lock() {
+                        *held = stands;
+                    }
+                };
+                match way {
+                    "answer" => {
+                        becomes();
+                        s.complete(&sid, &turn, "judged");
+                    }
+                    "with" => {
+                        becomes();
+                        tell(&mut s, Some(&turn));
+                        s.complete(&sid, &turn, "it goes");
+                    }
+                    "cut" => {
+                        becomes();
+                        tell(&mut s, Some(&turn));
+                        let asked = daimon_core::model::InterruptCause::Requested;
+                        s.outcome(
+                            &sid,
+                            &turn,
+                            daimon_core::model::TurnResult::interrupted(asked),
+                        );
+                    }
+                    _ => {
+                        s.complete(&sid, &turn, "first word");
+                        becomes();
+                        tell(&mut s, None);
+                    }
+                }
+                let flag = flag();
+                assert!(emit_answers(&s.obs(), &flag), "{case}");
+                assert!(emit_answers(&s.obs(), &flag), "{case}: twice");
+                let mut all = events(&flag);
+                all.retain(|e| {
+                    e.body["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("judged"))
+                });
+                assert_eq!(all.len(), 1, "{case}");
+                let e = all.remove(0);
+                let text = e.body["text"].as_str().unwrap_or_default().to_string();
+                let compared = matches!(way, "answer" | "with");
+                let says = if compared { says } else { "UNVERIFIED" };
+                assert_eq!(text.matches("[Project").count(), 1, "{case}: {text}");
+                assert!(text.contains(says), "{case}: {text}");
+                let revision = (way != "apart").then_some("alpha-0");
+                let end = text.rfind("[Project").map(|at| &text[at..]);
+                let mark = json!({"id": "alpha", "revision": revision, "says": end});
+                assert_eq!(e.body["project"], mark, "{case}");
+
+                // Its receiver.
+                let store = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+                let (mut one, cid) =
+                    asking_for(store, "Alpha", config, Some("alpha"), Visibility::Private);
+                let mut given = answer(&cid, 1, e.kind, &text);
+                given.body = e.body.clone();
+                let t = one.t();
+                let id = receive_event(&mut one.core, t, &given, None, None);
+                let id = id.unwrap_or_else(|e| panic!("{e}"));
+                let back = one.obs().originals.into_iter().find(|o| o.id.0 == id);
+                let back = back.unwrap_or_else(|| panic!("{case}: no return"));
+                assert_eq!(back.text, text, "{case}");
+                let kept = back.project.map(|p| (p.id, p.revision));
+                let whole = ("alpha".to_string(), revision.map(str::to_string));
+                assert_eq!(kept, Some(whole), "{case}");
+            }
+        }
+        // Whoever says nothing of it, or speaks of another project.
+        for body in [
+            json!({"text": "judged"}),
+            json!({"text": "judged", "project": {"id": "alpha", "revision": "alpha-0"}}),
+            json!({"text": "judged", "project": {"id": "beta", "revision": "beta-0",
+                "says": "[Project beta: current.]"}}),
+        ] {
+            let store = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+            let source = Arc::new(Alpha(std::sync::Mutex::new((0, false))));
+            let config = daimon_core::CoreConfig {
+                projects: Some(source),
+                ..sim::config()
+            };
+            let (mut one, cid) =
+                asking_for(store, "Alpha", config, Some("alpha"), Visibility::Private);
+            let mut given = answer(&cid, 1, EventKind::Completed, "");
+            given.body = body;
+            let t = one.t();
+            let id = receive_event(&mut one.core, t, &given, None, None);
+            let id = id.unwrap_or_else(|e| panic!("{e}"));
+            let back = one.obs().originals.into_iter().find(|o| o.id.0 == id);
+            let back = back.unwrap_or_else(|| panic!("no return"));
+            assert!(
+                back.text.contains("[Project alpha: UNVERIFIED"),
+                "{}",
+                back.text
+            );
+            assert_eq!(back.project.and_then(|p| p.revision), None);
+        }
+    }
+
+    /// Review of #1924: the first blocked return of another entry is cut
+    /// where a person reads it; what is said of its guide is whole there,
+    /// once and before what was cut, whatever project was asked about, and
+    /// the asker has it all.
+    #[test]
+    fn a_blocked_return_of_another_entry_is_cut_and_its_warning_is_not() {
+        let config = || daimon_core::CoreConfig {
+            projects: Some(Arc::new(Alpha(std::sync::Mutex::new((0, false))))),
+            ..sim::config()
+        };
+        let changed = "[Project alpha, guide at revision alpha-0: NOT CURRENT: the guide changed to revision alpha-1 (NORTE.md).]";
+        let away = "[Project alpha, guide at revision alpha-0: UNVERIFIED at its return: its origin is away.]";
+        for (says, asked) in [changed, away]
+            .into_iter()
+            .flat_map(|says| [Some("alpha"), None, Some("beta")].map(|asked| (says, asked)))
+        {
+            let store = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+            let (mut one, cid) = asking_for(store, "Alpha", config(), asked, Visibility::Shared);
+            let work = "w".repeat(1_100);
+            let mut given = answer(&cid, 1, EventKind::Progress, "");
+            given.body = json!({"text": format!("{work}\n\n{says}"), "report": {"state": "blocked"},
+                "project": {"id": "alpha", "revision": "alpha-0", "says": says}});
+            let t = one.t();
+            let id = receive_event(&mut one.core, t, &given, None, None);
+            let id = id.unwrap_or_else(|e| panic!("{e}"));
+            let view = one.obs();
+            let back = view.originals.iter().find(|o| o.id.0 == id);
+            // Done for another project than was asked: both are said.
+            let other = asked == Some("beta");
+            let own =
+                "\n\n[Project beta: UNVERIFIED: whoever did it did not say at which revision.]";
+            let whole = format!("{says}{}", if other { own } else { "" });
+            assert_eq!(back.map(|o| &o.text), Some(&format!("{work}\n\n{whole}")));
+            let of = back.and_then(|o| o.project.clone()).map(|p| p.id);
+            assert_eq!(of.as_deref(), asked.or(Some("alpha")));
+            let shown: Vec<_> = view
+                .deliveries
+                .iter()
+                .filter(|d| d.text.starts_with("Blocked: "))
+                .collect();
+            assert_eq!(shown.len(), 1);
+            let text = &shown[0].text;
+            assert!(!text.contains(&work) && text.contains("www…"), "{text}");
+            assert!(text.find(&whole) < text.find("www"), "{asked:?}: {text}");
+            assert!(text.contains(&whole), "{asked:?}: {text}");
+            assert_eq!(text.matches(says).count(), 1, "{text}");
         }
     }
 
@@ -1303,6 +1662,16 @@ mod tests {
         to: &str,
         config: daimon_core::CoreConfig,
     ) -> (sim::Sim, ConsultationId) {
+        asking_for(store, to, config, None, Visibility::Private)
+    }
+
+    fn asking_for(
+        store: daimon_core::Store,
+        to: &str,
+        config: daimon_core::CoreConfig,
+        project: Option<&str>,
+        visibility: Visibility,
+    ) -> (sim::Sim, ConsultationId) {
         let config = daimon_core::CoreConfig {
             outside_consult: true,
             ..config
@@ -1315,7 +1684,8 @@ mod tests {
             to: sim::c(to),
             question: "what do you know?".into(),
             scope: daimon_core::model::ConsultScope::Conversation,
-            visibility: daimon_core::model::Visibility::Private,
+            visibility,
+            project: project.map(Into::into),
         };
         let call = daimon_core::ids::RequestId::new("k");
         let event = daimon_core::contract::AdapterEvent::ControllerCall {
@@ -2474,7 +2844,7 @@ mod tests {
         let receipt = receive(
             &mut late.core,
             t,
-            again,
+            (&Provenance::of(Born::Word { about: None }), again),
             Some((&cid, CommissionState::Declined)),
             None,
             None,

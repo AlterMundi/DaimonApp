@@ -649,6 +649,70 @@ placed`). Choosing a placement records nothing.
 harness with `scripts/harness_identity_appendix.py` (copy it with
 `adapters/{claude,codex}/identity-first/` into the release, same layout).
 
+## The host's projects (#1914, `src/project.rs`)
+
+`projects_registry` names one owner-held JSON file (a regular file only its
+owner can write), the same for every entry of the host and read at each use: a
+project is added, renamed or removed with no restart.
+
+```json
+{"schema": "daimon.projects/v1", "projects": [{
+  "id": "my-project", "aliases": ["My Project"],
+  "repository": "https://github.com/ORG/my-project.git", "ref": "main",
+  "source": "/path/to/a/local/clone",
+  "compare": ["scripts/check_direction.py"]}]}
+```
+
+`source` is any local clone, and is only read. What it lacks is fetched into a
+bare repository of the entry's own, `projects/ID.git` in its directory, which
+borrows the clone's objects: the command a session is given to read a file
+names that one, where every commit is. One fetch brings at most 512 MB, what it
+leaves when it is cut is removed, and a repository of more than 1 GB is begun
+again. `compare` (optional) lists paths whose change makes the
+guide change though the map does not link them; they are never read or run. A
+list that is not valid is used for nothing and is named in the refusal.
+`map_from` (optional) names the listed project whose guide holds this one's
+map, when the map is in another repository: the guide is then this project's
+own files at its commit and that project's guide at its own, the revision is
+written `COMMIT+PROJECT@COMMIT`, and both are compared. One level only. It is
+the owner's word: a link to another repository is never followed, and without
+`map_from` it is told as a gap.
+
+What the guide is, the project declares: `AGENTS.md`, `NORTE.md` and the
+relative links of `NORTE.md` (a link with `#section` is the block that governs,
+and what that block links is compared and named). A session is given at most
+48 KiB, governing parts first; what does not fit is named with the command that
+reads it at that commit. A symbolic link, a path outside the repository, a file
+that is not text and a missing one are not given, and are told as gaps.
+
+A project's repository is not trusted to speak for anybody. Its text is indented
+under the entry's own lines, whatever it uses to end a line, and its names are
+written with their control and invisible characters escaped, at most 200 bytes
+each. All the gaps take at most 4 KiB and at most 20 changed files are named;
+the entry keeps at most 256 KiB of a guide while it reads it. What git complains
+of goes to the service's log, not to the session.
+
+A conversation sets its project with the `project` tool (`set`, `clear`, or
+nothing to read it and the known ones); `consult` and `register_worker` take
+`project`. A session of the old engine names it in the first line of its
+request, `[project: ID]`.
+
+| State | Way out |
+|---|---|
+| Unknown project | Refused, or answered to another entry's request, with the known ids: ask again |
+| The list is missing, invalid or not the owner's | The same refusal says why; turns of a conversation that has a project go on, `UNVERIFIED` |
+| The origin does not answer | The last commit here is given, `UNVERIFIED`; it is asked again after a minute |
+| No `NORTE.md`, or one still to be completed | The guide is what there is, and the gap is told |
+| The guide changed under a result | It is delivered once, `NOT CURRENT` with the files: whoever asked decides whether to ask again |
+| The comparison at the return does not end | After 60 seconds the result is delivered `UNVERIFIED` |
+| One link cannot be read | Only that one is lost: a gap, and the result is `UNVERIFIED` |
+| A fetch is cut or too large | As an origin that does not answer; nothing of it stays |
+| More links or files than are read | A gap; what is not read is compared by its directory, or the result is `UNVERIFIED` |
+
+`projects_registry` is refused by an earlier entry: `rollback-check` names it.
+The project of what is under way is lost there, not the work
+(`tests/core_routes/project_rollback.py` takes a conversation there and back).
+
 ## The conversation's role (#1785)
 
 `role` in the entry's configuration names the conversation's role in the

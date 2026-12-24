@@ -80,6 +80,8 @@ struct Codex {
     steps: u64,
     /// The trust of that hook alone (`hooks.state` of the thread).
     trust: Value,
+    /// This process runs our `SubagentStart` hook.
+    gives_subagents: bool,
     /// The thread was resumed, so it keeps the standing identity it has.
     resumed: bool,
     /// Where Codex keeps the thread's rollout (`thread.path`), once known.
@@ -140,7 +142,15 @@ struct OpenParams {
     conversation: ConversationId,
     identity: String,
     mcp: Vec<String>,
-    hook: String,
+    hook: Hooks,
+}
+
+/// The command lines of our hooks, as given to the app-server and as it
+/// lists them.
+#[derive(Clone)]
+struct Hooks {
+    tools: String,
+    subagents: String,
 }
 
 enum Pending {
@@ -891,16 +901,27 @@ impl Codex {
         let listed = kit.rpc(&mut p, "hooks/list", &json!({ "cwds": [cwd] }), START);
         self.proc = Some(p);
         let listed = listed.unwrap_or_default();
-        let ours = listed["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|d| d["hooks"].as_array())
-            .flatten()
-            .find(|h| h["command"] == json!(hook) && h["source"] == "sessionFlags");
-        self.trust = ours.map_or(Value::Null, |h| {
-            json!({ h["key"].as_str().unwrap_or_default(): { "trusted_hash": h["currentHash"] } })
-        });
+        let ours = |command: &str| {
+            listed["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d["hooks"].as_array())
+                .flatten()
+                .find(|h| h["command"] == json!(command) && h["source"] == "sessionFlags")
+                .and_then(|h| {
+                    let trusted = json!({ "trusted_hash": h["currentHash"] });
+                    Some((h["key"].as_str()?.to_string(), trusted))
+                })
+        };
+        let (tools, subagents) = (ours(&hook.tools), ours(&hook.subagents));
+        self.gives_subagents = subagents.is_some();
+        let trusted: serde_json::Map<String, Value> = tools.into_iter().chain(subagents).collect();
+        self.trust = if trusted.is_empty() {
+            Value::Null
+        } else {
+            json!(trusted)
+        };
     }
 
     /// The thread's parameters and the MCP servers they give it. With an
@@ -1039,11 +1060,18 @@ impl Codex {
         // home or its environment, on any transport (#1633).
         let mut extra: Vec<String> = vec!["-c".into(), "forced_login_method=\"chatgpt\"".into()];
         // Words before work (#1687): our hook is asked before each tool.
-        if let Some(h) = self.open_req.as_ref().map(|o| json!(o.hook).to_string()) {
-            let set = format!(
-                "hooks.PreToolUse=[{{hooks=[{{type=\"command\",command={h},timeout=3600}}]}}]"
-            );
-            extra.extend(["-c".into(), set]);
+        // Each subagent is given the turn's project as it starts (#1914).
+        if let Some(h) = self.open_req.as_ref().map(|o| o.hook.clone()) {
+            for (event, command, timeout) in [
+                ("PreToolUse", h.tools, 3600),
+                ("SubagentStart", h.subagents, 30),
+            ] {
+                let command = json!(command);
+                let set = format!(
+                    "hooks.{event}=[{{hooks=[{{type=\"command\",command={command},timeout={timeout}}}]}}]"
+                );
+                extra.extend(["-c".into(), set]);
+            }
         }
         let mut p = kit.spawn(&extra, cwd)?;
         kit.rpc(&mut p, "initialize", &json!({ "clientInfo": { "name": "daimon-core", "version": env!("CARGO_PKG_VERSION") }, "capabilities": { "experimentalApi": true } }), START)
@@ -1146,7 +1174,10 @@ impl Backend for Codex {
             conversation: req.conversation.clone(),
             identity: req.identity.clone(),
             mcp: req.mcp.clone(),
-            hook: bridge::hook_command(&req.helper, &req.socket, "PreToolUse"),
+            hook: Hooks {
+                tools: bridge::hook_command(&req.helper, &req.socket, "PreToolUse"),
+                subagents: bridge::hook_command(&req.helper, &req.socket, "SubagentStart"),
+            },
         });
         self.start(kit, &ws)?;
         if let Some(thread) = &req.native {
@@ -1310,13 +1341,23 @@ impl Backend for Codex {
         }
     }
 
+    /// The process runs our hook: it trusted it when it started.
+    fn gives_subagents(&self) -> bool {
+        self.gives_subagents
+    }
+
     fn hook(
         &mut self,
-        _kit: &mut Kit,
-        _event: &str,
+        kit: &mut Kit,
+        event: &str,
         input: &Value,
         reply: Sender<Value>,
     ) -> Vec<Native> {
+        if event == "SubagentStart" {
+            let given = bridge::subagent_answer(kit.project.as_deref());
+            let _ = reply.send(json!({ "output": given }));
+            return Vec::new();
+        }
         let name = input["tool_name"].as_str().unwrap_or_default();
         // A subagent speaks to nobody, and these tools speak to the person.
         if !input["agent_id"].is_null()

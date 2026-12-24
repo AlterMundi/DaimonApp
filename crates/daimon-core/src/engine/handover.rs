@@ -28,10 +28,11 @@ use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, HoldId, OriginalId, Timestamp};
 use crate::model::{
     Author, Commission, CommissionState, Consultation, ConsultationState, Delivery, DeliveryState,
-    Hold, HoldScope, ModuleRecord, Original, Phase, SessionState,
+    Hold, HoldScope, ModuleRecord, Original, Phase, ProjectMark, SessionState,
 };
 
 use super::{Core, turns::CORRECTIONS};
+use crate::provenance::{Born, Provenance, Told};
 
 /// The format name of a conversation bundle of the core.
 pub const BUNDLE_FORMAT: &str = "daimon-core-conversation/1";
@@ -139,6 +140,9 @@ pub struct OutboundReturn {
     pub consultation: ConsultationId,
     /// The return's text.
     pub text: String,
+    /// The project and revision it was given with.
+    #[serde(default)]
+    pub project: Option<ProjectMark>,
     /// The answer as authored, before the human's corrections (compared
     /// when two copies of the consultation meet).
     #[serde(default)]
@@ -229,6 +233,9 @@ fn merge(here: &Consultation, theirs: Consultation) -> (Consultation, Vec<Origin
             m.checks = m.checks.max(other.checks);
             for (id, text) in other.texts {
                 m.texts.entry(id).or_insert(text);
+            }
+            for (id, mark) in other.marks {
+                m.marks.entry(id).or_insert(mark);
             }
         }
     }
@@ -654,6 +661,9 @@ impl Core {
                         m.texts
                             .entry(id.clone())
                             .or_insert_with(|| text.to_string());
+                        if let Some(mark) = &o.project {
+                            m.marks.entry(id.clone()).or_insert_with(|| mark.clone());
+                        }
                     }
                 }
             }
@@ -792,7 +802,8 @@ impl Core {
                 for id in extra.iter().filter(|_| c.from == conv) {
                     if !core.state.originals.contains_key(id) {
                         let text = core.return_text(&c, id);
-                        core.queue_return(&c, text, Some(ReturnKey::Given(id.clone())));
+                        let told = carried(&c, id, &text).tells(&text);
+                        core.queue_return(&c, &told, Some(ReturnKey::Given(id.clone())));
                     }
                 }
             }
@@ -857,9 +868,10 @@ impl Core {
             };
             let last = theirs.last_return() == Some(id);
             let text = self.return_text(theirs, id);
+            let told = carried(theirs, id, &text).tells(&text);
             let key = Some(ReturnKey::Given(id.clone()));
             if c.state != ConsultationState::Open {
-                self.keep_evidence(c, text, key);
+                self.keep_evidence(c, &told, key);
                 continue;
             }
             let state = match c.stand() {
@@ -873,7 +885,7 @@ impl Core {
                 c.stopped_early.clone_from(&theirs.stopped_early);
                 self.put_consultation(c);
             }
-            self.give_result(&theirs.id, text, state, key);
+            self.give_result(&theirs.id, &told, state, key);
         }
         // Whoever asked closed it by its own word, where both were: a copy
         // left here from before is over too.
@@ -895,13 +907,13 @@ impl Core {
     fn keep_evidence(
         &mut self,
         mut c: Consultation,
-        text: String,
+        told: &Told,
         key: Option<ReturnKey>,
     ) -> Option<OriginalId> {
         if c.chain_revoked {
             return None;
         }
-        let id = self.queue_return(&c, text, key);
+        let id = self.queue_return(&c, told, key);
         let mut m = c.commission.take().unwrap_or_else(|| Commission {
             state: CommissionState::Done,
             returns: returns_of(&c),
@@ -1266,6 +1278,7 @@ impl Core {
                     state,
                     consultation,
                     text: o.text.clone(),
+                    project: o.project.clone(),
                     original: o.id.clone(),
                 };
                 Some((o, ret))
@@ -1285,12 +1298,12 @@ impl Core {
     /// its id. `state`: what it says of the commission; only one that closes it
     /// closes the consultation, and any other is given to its owner and leaves
     /// it open. One born elsewhere for a commission closed meanwhile is given
-    /// too, and opens nothing.
+    /// too, and opens nothing. `told`: its text, with its provenance.
     pub fn receive_consultation_return(
         &mut self,
         now: Timestamp,
         consultation: &ConsultationId,
-        text: String,
+        told: &Told,
         answer: Option<String>,
         key: Option<ReturnKey>,
         state: CommissionState,
@@ -1312,11 +1325,11 @@ impl Core {
             }
             if c.state != ConsultationState::Open {
                 let given = matches!(key, Some(ReturnKey::Given(_)));
-                return Ok(given.then(|| core.keep_evidence(c, text, key)).flatten());
+                return Ok(given.then(|| core.keep_evidence(c, told, key)).flatten());
             }
             c.answer = answer;
             core.put_consultation(c);
-            Ok(core.give_result(consultation, text, state, key))
+            Ok(core.give_result(consultation, told, state, key))
         })
     }
 
@@ -1329,4 +1342,13 @@ impl Core {
             .cloned()
             .collect()
     }
+}
+
+/// The provenance of a return that comes along in a handover, as the package
+/// of whoever gave it (`c`) carries it.
+fn carried(c: &Consultation, id: &OriginalId, text: &str) -> Provenance {
+    Provenance::of(Born::Carried {
+        mark: c.commission.as_ref().and_then(|m| m.marks.get(id)),
+        text,
+    })
 }

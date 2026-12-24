@@ -363,7 +363,8 @@ impl Sdk {
             "request": { "subtype": "initialize", "hooks": {
                 "PreToolUse": [{ "matcher": null, "hookCallbackIds": ["tool"] }],
                 "Stop": [{ "matcher": null, "hookCallbackIds": ["stop"] }],
-                "UserPromptSubmit": [{ "matcher": null, "hookCallbackIds": ["prompt"] }] } } });
+                "UserPromptSubmit": [{ "matcher": null, "hookCallbackIds": ["prompt"] }],
+                "SubagentStart": [{ "matcher": null, "hookCallbackIds": ["subagent"] }] } } });
         if !p.send(&init) {
             return Err("the harness does not read".into());
         }
@@ -936,7 +937,7 @@ impl Sdk {
         self.respond(&json!(token), &r);
     }
 
-    pub fn translate(&mut self, generation: u64, v: &Value) -> Vec<Native> {
+    pub fn translate(&mut self, generation: u64, v: &Value, project: Option<&str>) -> Vec<Native> {
         if self
             .proc
             .as_ref()
@@ -944,11 +945,12 @@ impl Sdk {
         {
             return Vec::new();
         }
-        self.frame(v)
+        self.frame(v, project)
     }
 
-    /// A frame of Claude's current process.
-    fn frame(&mut self, v: &Value) -> Vec<Native> {
+    /// A frame of Claude's current process. `project`: what a subagent that
+    /// starts now is given.
+    fn frame(&mut self, v: &Value, project: Option<&str>) -> Vec<Native> {
         let mut out = Vec::new();
         match v["type"].as_str().unwrap_or_default() {
             "control_request" => {
@@ -969,6 +971,10 @@ impl Sdk {
                     (Some("hook_callback"), Some("prompt")) => {
                         out.extend(self.read(r["input"]["prompt"].as_str().unwrap_or_default()));
                         self.respond(&v["request_id"], &json!({}));
+                    }
+                    // A subagent starts with the project of the turn (#1914).
+                    (Some("hook_callback"), Some("subagent")) => {
+                        self.respond(&v["request_id"], &bridge::subagent_answer(project));
                     }
                     // A subagent speaks to nobody: its tools are not held.
                     (Some("hook_callback"), Some("tool")) if r["input"]["agent_id"].is_null() => {

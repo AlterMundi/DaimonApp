@@ -1040,6 +1040,71 @@ lost:
   worker, when the revision changes and after a compaction; otherwise a short
   reference to the revision and `goal_get`.
 
+### The project of the work (contract 1.18, #1914)
+
+A turn can be for a project (ADR 0012): the one its request names, else its
+conversation's current one. A turn that reads what came back (a consultation's
+return, a worker's end) belongs to the work that asked: its project, and the
+revision that work had, are fixed when the request leaves
+(`Consultation.asked_for`), and neither who answers nor what it was done for
+changes them. A batch never mixes two, and a steer enters a running turn only
+when both have the same one, or both none, and what came back only when it was
+asked at the revision that turn has.
+
+- The host asks the configured source (`CoreConfig.projects`) for the guide:
+  before the turn (`Effect::Look`) and when its result comes back. A result
+  waits for that look, with everything its worker says after it, and so does a
+  request to continue. A Stop, the end of the worker or 60 seconds
+  (`LOOK_MAX_MS`) end the wait: the result goes out `UNVERIFIED`. An event
+  waits at most once.
+- `prepare.project` (and `continue.project`) carries the id, the revision, the
+  status in words, the guide where the session needs it whole, and the short
+  form for the harness's own subagents. The kit writes it before the inputs,
+  as the project's word and not a person's. Claude and Codex give the short
+  form to each subagent by their `SubagentStart` hook; `project_given` says
+  whether the serving process does. What a subagent finds comes back into the
+  turn that started it, and leaves with that turn's provenance; the short form
+  asks it to name the revision it used, which is an instruction and is not
+  checked.
+- The session remembers which revision it was given (`Session.projects`): one
+  whose guide it was handed whole in a turn the harness took, or one proven to
+  have the same guide. It forgets it at a compaction.
+- Work is born with its provenance (`provenance.rs`), and nothing that sends
+  works it out: a turn's is the project and revision it was given and the line
+  written when it ended; a report or a text no turn answers for has none, with
+  the reason, whatever was said before of the same commission; what another
+  entry gave has what that entry said, and none when it said nothing.
+  `Provenance::of` is the only way to one. A return and an event are made of a
+  `Told`, which only a provenance gives.
+- The line it says: the project, the revision, and `current at its return`,
+  `NOT CURRENT` with the files that changed, or `UNVERIFIED` with the reason. It
+  ends a consultation's return and the event of a request another entry made. A
+  person gets it as a notice after the work, once for each work and
+  destination, when it is not current. Deliveries are made in one module
+  (`engine/door.rs`), which needs the provenance and whether the work ends
+  there, and alone decides that notice.
+- A guide that the turn was not given is never `current` in its record. A turn
+  that goes on with work that left at a revision the guide has changed since
+  says so with the files (`TurnProject.began`), and the person is told, though
+  that turn was given the new guide.
+- Where the work's words are cut to be shown, the line goes whole and before
+  them. One longer than a message of its surface goes in parts, as any notice.
+- A result is delivered once, as the harness wrote it. The core never gives it
+  back to be done again: whoever asked reads the line and decides (ADR 0012).
+  A turn whose harness compacted says that too.
+- A comparison that could not cover the whole guide (a map with more links than
+  are read) is `UNVERIFIED`, never current.
+- An arbiter asked without a project says that none was named, also when it
+  answered by the guide of the one it works for.
+- Work that comes back (a consultation's return, a worker's end) keeps its own
+  project and the revision it was done at. The turn that receives it is told of
+  that project apart, and when that revision is no longer the guide's.
+
+Between entries the first line of a request names its project
+(`[project: ID]`): every engine carries a request's text. An entry that does not
+know it answers the request at once with the ids it knows. An entry with no list
+of projects reads that line as any other text.
+
 ### A.4 Minimal reference harness and conformance suite
 
 The base adapter is a *minimal reference harness*, and the new core is tested against it

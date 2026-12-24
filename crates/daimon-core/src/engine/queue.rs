@@ -4,16 +4,18 @@
 use serde::{Deserialize, Serialize};
 
 use super::brake::waits_on_brake;
+use super::commission::is_request;
+use super::project::Work;
 use super::{Core, Effect, binding_key};
 use crate::contract::{InterruptSupport, Request, TurnInput, during_turn};
 use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
-    DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
-    Obligation, ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState,
-    Shown, Surface, SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
+    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Evidence,
+    EvidenceKind, FenceReason, InputKind, InterruptCause, Obligation, ObligationState, Original,
+    Phase, ProjectMark, Receipts, ReturnAddress, Session, SessionState, Shown, Surface,
+    SurfaceEnvelope, Turn, TurnClock, TurnKind, TurnResult, TurnState, WakeClass,
 };
 
 /// An original as a transport hands it to the core.
@@ -124,6 +126,30 @@ impl Core {
         self.run(now, |core| core.receive_inner(incoming))
     }
 
+    /// Receives an original that is about a project (#1914), by its id as the
+    /// registry gives it.
+    ///
+    /// # Errors
+    /// As [`Core::receive`].
+    pub fn receive_about(
+        &mut self,
+        now: crate::ids::Timestamp,
+        incoming: Incoming,
+        project: Option<String>,
+    ) -> Result<Received, CoreError> {
+        self.run(now, |core| {
+            let received = core.receive_inner(incoming)?;
+            if let Some(id) = project
+                && !received.duplicate
+                && let Ok(mut o) = core.original(&received.original)
+            {
+                o.project = Some(ProjectMark { id, revision: None });
+                core.store_original(o);
+            }
+            Ok(received)
+        })
+    }
+
     pub(crate) fn receive_inner(&mut self, incoming: Incoming) -> Result<Received, CoreError> {
         self.conversation(&incoming.conversation)?;
         if let Some(key) = &incoming.dedup {
@@ -176,6 +202,7 @@ impl Core {
             dedup: incoming.dedup,
             envelope: incoming.envelope,
             commission: None,
+            project: None,
         };
         self.put_original(original);
         self.emit(EventKind::OriginalReceived {
@@ -367,9 +394,28 @@ impl Core {
         let batch = self.next_batch(&conv.id, separate);
         if batch.is_empty() {
             self.resume_goal_turn(&conv.id, &sid);
-        } else {
+        } else if self.batch_ready(&conv.id, &batch) {
             self.start_turn(&sid, &conv.id, &batch);
         }
+    }
+
+    /// What a batch is worked for: one project per turn, that of the requests
+    /// it answers, and beside it what the work that comes back was done for.
+    fn batch_work(&self, batch: &[OriginalId]) -> Work {
+        let all = || batch.iter().filter_map(|id| self.state.originals.get(id));
+        let back = || all().filter(|o| o.consultation.is_some() && !is_request(o));
+        Work {
+            project: all().next().and_then(|o| self.project_of(o)),
+            back: back().filter_map(|o| o.project.clone()).collect(),
+            left: back()
+                .filter_map(|o| self.asked_for(o)?.as_ref()?.revision.clone())
+                .collect(),
+        }
+    }
+
+    fn batch_ready(&mut self, conv: &ConversationId, batch: &[OriginalId]) -> bool {
+        let work = self.batch_work(batch);
+        self.guide_ready(conv, &work)
     }
 
     /// Sends `open` when the worker is up. Returns false while the session
@@ -515,7 +561,10 @@ impl Core {
         class
             .iter()
             .filter(|o| {
-                o.audience == lead.audience && destination(o) == destination(lead) && !alone(o)
+                o.audience == lead.audience
+                    && destination(o) == destination(lead)
+                    && !alone(o)
+                    && self.project_of(o) == self.project_of(lead)
             })
             .take_while(|o| fits(o))
             .map(|o| o.id.clone())
@@ -643,6 +692,8 @@ impl Core {
         let cut = self.last_was_cut(conv);
         let rested = self.rested_spans(conv);
         let turn_id = TurnId::new(self.next_id("t"));
+        let work = self.batch_work(batch);
+        let (of, project) = self.project_for_turn(sid, conv, &work);
         let mut inputs = Vec::new();
         for oid in batch {
             let Some(mut o) = self.state.originals.get(oid).cloned() else {
@@ -699,6 +750,8 @@ impl Core {
             read: Vec::new(),
             heard: Vec::new(),
             messages: 0,
+            project: of,
+            project_line: None,
             status_line: None,
         });
         self.emit(EventKind::TurnStarted {
@@ -717,6 +770,7 @@ impl Core {
                 turn: turn_id,
                 inputs,
                 continuity,
+                project,
             },
         );
     }
@@ -807,6 +861,11 @@ impl Core {
                     && !self.waits_for_input(o)
                     && o.audience == turn_audience
                     && !self.answered_elsewhere(turn, o)
+                    // Work for another project, or for one where the turn has
+                    // none, gets a turn of its own.
+                    && self.project_of(o).as_deref()
+                        == turn.project.as_ref().map(|p| p.id.as_str())
+                    && self.left_at_revision_of(o, turn)
                     && turn_destination
                         .as_ref()
                         .is_none_or(|(surface, conversation)| {
@@ -1020,79 +1079,6 @@ impl Core {
         };
         self.notice(Some(conversation), home, covers, text);
         true
-    }
-
-    /// Queues a core notice to an address. `conversation`: the one it is
-    /// about, so that a handover waits for it (it may cover no original).
-    /// About given originals, it is for their audience (one per turn), so a
-    /// private one stays private. An item between conversations has no human
-    /// audience of its own. One longer than a message of its surface holds is
-    /// written as ordered parts, as a turn's text is: it is always deliverable.
-    #[allow(clippy::needless_pass_by_value)] // each caller hands over what it made for it
-    pub(crate) fn notice(
-        &mut self,
-        conversation: Option<&ConversationId>,
-        address: ReturnAddress,
-        covers: Vec<OriginalId>,
-        text: String,
-    ) {
-        let texts = match address.surface.text_limit() {
-            Some(limit) => crate::segment::segments(&text, limit),
-            None => vec![text],
-        };
-        let parts = u32::try_from(texts.len()).unwrap_or(u32::MAX);
-        for (part, text) in (0..).zip(texts) {
-            self.notice_part(conversation, &address, &covers, text, (part, parts));
-        }
-    }
-
-    fn notice_part(
-        &mut self,
-        conversation: Option<&ConversationId>,
-        address: &ReturnAddress,
-        covers: &[OriginalId],
-        text: String,
-        (part, parts): (u32, u32),
-    ) {
-        let id = crate::ids::DeliveryId::new(self.next_id("d"));
-        let internal = address.surface == Surface::Internal;
-        let audience = covers
-            .first()
-            .and_then(|o| self.state.originals.get(o))
-            .map(|o| o.audience.clone())
-            .filter(|a| !matches!(a, Audience::Conversation { .. }))
-            .unwrap_or(Audience::Everyone);
-        self.put_delivery(Delivery {
-            id: id.clone(),
-            conversation: conversation.cloned(),
-            turn: None,
-            covers: covers.to_vec(),
-            destination: address.clone(),
-            audience,
-            part,
-            parts,
-            kind: DeliveryKind::Notice,
-            text,
-            file: None,
-            state: if internal {
-                DeliveryState::Published {
-                    message: None,
-                    at: self.now,
-                }
-            } else {
-                DeliveryState::Pending
-            },
-            created_at: self.now,
-            late: None,
-            said: None,
-            progress: None,
-        });
-        self.emit(EventKind::Delivery {
-            delivery: id,
-            state: "pending".into(),
-            by: None,
-            reason: None,
-        });
     }
 
     /// Starts every worker the stored sessions need (called at open).

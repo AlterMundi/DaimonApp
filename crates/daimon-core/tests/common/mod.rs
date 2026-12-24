@@ -7,7 +7,7 @@ use std::path::Path;
 
 use daimon_core::contract::{
     AdapterEvent, CONTRACT_VERSION, Capabilities, ContractVersion, Descriptor, IdentityCheck,
-    InterruptSupport, NativeGoal, Request, TurnInput,
+    InterruptSupport, NativeGoal, RecoveredTurn, Request, TurnInput,
 };
 use daimon_core::engine::{Incoming, NewConversation};
 use daimon_core::ids::{
@@ -42,6 +42,10 @@ pub struct Sim {
     pub watches: Vec<(ConversationId, u64, daimon_core::engine::Watch)>,
     /// Checks the core cancelled.
     pub unwatched: Vec<u64>,
+    /// Looks at a project's guide the host was asked for and did not answer.
+    pub looks: Vec<(u64, String, Vec<String>)>,
+    /// Leaves them so (else the configured source answers at once).
+    pub hold_looks: bool,
 }
 
 pub fn caps() -> Capabilities {
@@ -104,6 +108,8 @@ impl Sim {
             seq: 0,
             watches: Vec::new(),
             unwatched: Vec::new(),
+            looks: Vec::new(),
+            hold_looks: false,
         };
         sim.drain();
         sim
@@ -128,6 +134,8 @@ impl Sim {
             seq: u32::try_from(now).unwrap(),
             watches: Vec::new(),
             unwatched: Vec::new(),
+            looks: Vec::new(),
+            hold_looks: false,
         };
         sim.drain();
         sim
@@ -168,7 +176,28 @@ impl Sim {
                     watch,
                 } => self.watches.push((conversation, check, watch)),
                 Effect::Unwatch { check } => self.unwatched.push(check),
+                Effect::Look {
+                    look,
+                    project,
+                    since,
+                    ..
+                } => self.looks.push((look, project, since)),
             }
+        }
+        if !self.hold_looks {
+            self.look();
+        }
+    }
+
+    /// The host's looks at the guides, answered now.
+    pub fn look(&mut self) {
+        while !self.looks.is_empty() {
+            let (look, project, since) = self.looks.remove(0);
+            let source = self.core.config().projects.clone();
+            let found = source.expect("a source").look(&project, &since);
+            let t = self.t();
+            self.core.looked(t, look, &found).unwrap();
+            self.drain();
         }
     }
 
@@ -211,6 +240,11 @@ impl Sim {
 
     /// The worker of a session announces itself and opens.
     pub fn boot(&mut self, sid: &SessionId) {
+        self.boot_with(sid, Vec::new());
+    }
+
+    /// The same, with what the last process's worker left.
+    pub fn boot_with(&mut self, sid: &SessionId, recovered: Vec<RecoveredTurn>) {
         let caps = self
             .caps
             .get(sid)
@@ -243,7 +277,7 @@ impl Sim {
                     identity: IdentityCheck::Attestation {
                         identity: "b@e".into(),
                     },
-                    recovered: Vec::new(),
+                    recovered,
                 },
             );
         }

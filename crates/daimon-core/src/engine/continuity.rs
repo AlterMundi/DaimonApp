@@ -289,6 +289,7 @@ impl Core {
             s.compacted = Some(self.now);
             self.put_session(s);
         }
+        self.projects_compacted(sid);
     }
 
     /// The continuity block a session's next prompt carries, if it compacted.
