@@ -129,6 +129,7 @@ fn goal(session: &str, revision: u64, braked: bool) -> Goal {
         }),
         waiting: None,
         woken: None,
+        decided_at: None,
     }
 }
 

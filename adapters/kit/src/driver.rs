@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
-    ControllerOp, ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn,
-    Request, SteerAck, TaskEnded, TurnInput, WaitCondition,
+    ControllerOp, ControllerReply, Descriptor, GoalView, HoldCondition, IdentityCheck, ProbeResult,
+    RecoveredTurn, Request, SteerAck, TaskEnded, TopicGoalChange, TurnInput, WaitCondition,
 };
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
@@ -1224,6 +1224,92 @@ fn goal_wait(args: &Value) -> Result<ControllerOp, String> {
     })
 }
 
+/// When a hold expires where the caller did not say: the longest there is.
+const HOLD_LONGEST_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// The `consult` tool's arguments as a controller call.
+fn consult(args: &Value) -> Result<ControllerOp, String> {
+    let s = |k: &str| args[k].as_str().unwrap_or_default().to_string();
+    let (to, question) = (ConversationId::new(s("to")), s("question"));
+    let scope = if s("scope") == "arbiter" {
+        ConsultScope::Arbiter
+    } else {
+        ConsultScope::Conversation
+    };
+    let visibility = if s("visibility") == "shared" {
+        Visibility::Shared
+    } else {
+        Visibility::Private
+    };
+    let hold = &args["hold"];
+    if hold.is_null() {
+        return Ok(ControllerOp::Consult {
+            to,
+            question,
+            scope,
+            visibility,
+        });
+    }
+    // Said, never sent at once as if there were no hold.
+    let known = [
+        "seconds",
+        "unit",
+        "units",
+        "user_unit",
+        "file",
+        "files",
+        "after",
+        "after_any",
+        "expires_seconds",
+    ];
+    let unknown = (hold.as_object())
+        .ok_or("hold is an object: its conditions and expires_seconds")?
+        .keys()
+        .find(|k| !known.contains(&k.as_str()));
+    if let Some(k) = unknown {
+        return Err(format!("hold has no {k}: nothing was asked"));
+    }
+    let on = match conditions(hold)? {
+        WaitCondition::Message => Vec::new(),
+        WaitCondition::Any { of } | WaitCondition::All { of } => of,
+        one => vec![one],
+    };
+    let mut when: Vec<HoldCondition> = on
+        .into_iter()
+        .filter_map(|on| match on {
+            WaitCondition::Time { after_ms } => Some(HoldCondition::Time { after_ms }),
+            WaitCondition::Unit { unit, user } => Some(HoldCondition::Unit { unit, user }),
+            WaitCondition::File { path } => Some(HoldCondition::File { path }),
+            _ => None,
+        })
+        .collect();
+    let any = hold["after_any"].as_bool().unwrap_or(false);
+    let after = match &hold["after"] {
+        Value::Null => Vec::new(),
+        Value::String(one) => vec![one.clone()],
+        many => serde_json::from_value(many.clone())
+            .map_err(|_| "hold.after is a commission id or a list of them")?,
+    };
+    when.extend(
+        after
+            .into_iter()
+            .map(|commission| HoldCondition::Commission { commission, any }),
+    );
+    if when.is_empty() {
+        return Err("say what it waits for: hold.seconds, unit, file or after".into());
+    }
+    // Every hold expires, also where the caller did not say when.
+    let until_ms = millis(hold, "expires_seconds").unwrap_or(HOLD_LONGEST_MS);
+    Ok(ControllerOp::HeldConsult {
+        to,
+        question,
+        scope,
+        visibility,
+        when,
+        until_ms,
+    })
+}
+
 /// The `register_worker` tool's arguments as a controller call.
 fn register_worker(args: &Value) -> Result<ControllerOp, String> {
     let on = conditions(args)?;
@@ -1238,6 +1324,25 @@ fn register_worker(args: &Value) -> Result<ControllerOp, String> {
         on,
         check_ms: millis(args, "check_seconds"),
         every_ms: millis(args, "every_seconds"),
+    })
+}
+
+/// A goal tool that names another conversation, as a controller call; `None`
+/// when it is about this conversation's own goal.
+fn topic_goal(tool: &str, args: &Value) -> Option<ControllerOp> {
+    let to = args["conversation"].as_str().filter(|to| !to.is_empty())?;
+    let change = match tool {
+        "goal_set" => TopicGoalChange::Set {
+            objective: args["objective"].as_str().unwrap_or_default().into(),
+        },
+        "goal_pause" => TopicGoalChange::Pause,
+        "goal_resume" => TopicGoalChange::Resume,
+        "goal_clear" => TopicGoalChange::Clear,
+        _ => return None,
+    };
+    Some(ControllerOp::TopicGoal {
+        to: ConversationId::new(to),
+        change,
     })
 }
 
@@ -2970,47 +3075,41 @@ impl<B: Backend> Driver<B> {
     fn tool(&mut self, request: &Value, reply: Sender<Value>) {
         let args = &request["args"];
         let s = |k: &str| args[k].as_str().unwrap_or_default().to_string();
-        let op = match request["tool"].as_str().unwrap_or_default() {
-            "status" => {
-                let _ = reply.send(json!({ "ok": true, "text": "reachable" }));
-                return;
-            }
-            "goal_get" => ControllerOp::GoalGet,
-            "goal_set" => ControllerOp::GoalSet {
-                objective: s("objective"),
-            },
-            "goal_clear" => ControllerOp::GoalClear,
-            "goal_pause" => ControllerOp::GoalPause,
-            "goal_resume" => ControllerOp::GoalResume,
-            name @ ("goal_wait" | "register_worker" | "report") => match match name {
-                "goal_wait" => goal_wait(args),
-                "register_worker" => register_worker(args),
-                _ => report(args),
-            } {
-                Ok(op) => op,
-                Err(why) => {
-                    let _ = reply.send(json!({ "ok": false, "text": why }));
+        let tool = request["tool"].as_str().unwrap_or_default();
+        let op = if let Some(op) = topic_goal(tool, args) {
+            op
+        } else {
+            match tool {
+                "status" => {
+                    let _ = reply.send(json!({ "ok": true, "text": "reachable" }));
                     return;
                 }
-            },
-            "create_topic" => ControllerOp::CreateTopic { name: s("name") },
-            "consult" => ControllerOp::Consult {
-                to: ConversationId::new(s("to")),
-                question: s("question"),
-                scope: if s("scope") == "arbiter" {
-                    ConsultScope::Arbiter
-                } else {
-                    ConsultScope::Conversation
+                "goal_get" => ControllerOp::GoalGet,
+                "goal_set" => ControllerOp::GoalSet {
+                    objective: s("objective"),
                 },
-                visibility: if s("visibility") == "shared" {
-                    Visibility::Shared
-                } else {
-                    Visibility::Private
+                "goal_clear" => ControllerOp::GoalClear,
+                "goal_pause" => ControllerOp::GoalPause,
+                "goal_resume" => ControllerOp::GoalResume,
+                name @ ("goal_wait" | "register_worker" | "report" | "consult") => match match name
+                {
+                    "goal_wait" => goal_wait(args),
+                    "register_worker" => register_worker(args),
+                    "consult" => consult(args),
+                    _ => report(args),
+                } {
+                    Ok(op) => op,
+                    Err(why) => {
+                        let _ = reply.send(json!({ "ok": false, "text": why }));
+                        return;
+                    }
                 },
-            },
-            other => {
-                let _ = reply.send(json!({ "ok": false, "text": format!("unknown tool {other}") }));
-                return;
+                "create_topic" => ControllerOp::CreateTopic { name: s("name") },
+                other => {
+                    let _ =
+                        reply.send(json!({ "ok": false, "text": format!("unknown tool {other}") }));
+                    return;
+                }
             }
         };
         if !self.caps.controller_tools {
@@ -3057,6 +3156,9 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
             "The human stopped this conversation (or the loop brake is spent for calls made while no turn runs): nothing runs until the human sends /resume, or until the next message or result; goal_resume lifts a braked goal from any turn."
         }
         R::ConsultationChainTooLong => "Answer this question yourself, without forwarding it.",
+        R::NoAuthority => {
+            "You can tell them: \"I did not change that goal, because this conversation is not acting on my paired human's words alone; their next message here, in a turn with nobody else's, clears it.\""
+        }
         R::InvalidArguments => "Fix the arguments and call again.",
         R::NoGoal => {
             "There is no active goal: goal_set sets one (goal_resume resumes a paused one). Without a goal, goal_wait needs a condition or deadline_seconds."
@@ -3072,10 +3174,88 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
 
 #[cfg(test)]
 mod tests {
-    use daimon_core::contract::{ControllerOp, WaitCondition};
+    use daimon_core::contract::{ControllerOp, HoldCondition, TopicGoalChange, WaitCondition};
+    use daimon_core::ids::ConversationId;
     use serde_json::json;
 
-    use super::{goal_wait, register_worker, report};
+    use super::{HOLD_LONGEST_MS, consult, goal_wait, register_worker, report, topic_goal};
+
+    #[test]
+    fn a_goal_tool_is_anothers_only_when_it_names_it() {
+        let to = json!({ "conversation": "Beta", "objective": "ship" });
+        let is = |change| {
+            Some(ControllerOp::TopicGoal {
+                to: ConversationId::new("Beta"),
+                change,
+            })
+        };
+        let set = TopicGoalChange::Set {
+            objective: "ship".into(),
+        };
+        assert_eq!(topic_goal("goal_set", &to), is(set));
+        assert_eq!(topic_goal("goal_pause", &to), is(TopicGoalChange::Pause));
+        assert_eq!(topic_goal("goal_resume", &to), is(TopicGoalChange::Resume));
+        assert_eq!(topic_goal("goal_clear", &to), is(TopicGoalChange::Clear));
+        for own in [
+            json!({ "objective": "ship" }),
+            json!({ "conversation": "" }),
+        ] {
+            assert_eq!(topic_goal("goal_set", &own), None);
+        }
+        assert_eq!(topic_goal("goal_wait", &to), None);
+    }
+
+    /// One sentence the model can pass on, with what clears it.
+    #[test]
+    fn a_goal_refused_for_somebody_elses_words_says_what_clears_it() {
+        let said = super::way_out(daimon_core::contract::ControllerRefusal::NoAuthority);
+        assert!(said.contains("I did not change that goal"), "{said}");
+        assert!(said.contains("next message here") && said.contains("clears it"));
+        assert_eq!(said.matches('.').count(), 1, "{said}");
+    }
+
+    #[test]
+    fn a_hold_is_read_whole_or_refused_and_never_sent_at_once() {
+        let ask = |hold: serde_json::Value| {
+            consult(&json!({ "to": "Beta", "question": "go", "hold": hold }))
+        };
+        let Ok(ControllerOp::HeldConsult { when, until_ms, .. }) = ask(
+            json!({ "seconds": 60, "file": "/w/end", "after": ["c1", "c2"], "expires_seconds": 90 }),
+        ) else {
+            panic!("not held")
+        };
+        let after = |commission: &str| HoldCondition::Commission {
+            commission: commission.into(),
+            any: false,
+        };
+        assert_eq!(
+            when,
+            [
+                HoldCondition::Time { after_ms: 60_000 },
+                HoldCondition::File {
+                    path: "/w/end".into()
+                },
+                after("c1"),
+                after("c2"),
+            ]
+        );
+        assert_eq!(until_ms, 90_000);
+        let Ok(ControllerOp::HeldConsult { until_ms, .. }) = ask(json!({ "file": "/w/end" }))
+        else {
+            panic!("not held")
+        };
+        assert_eq!(until_ms, HOLD_LONGEST_MS);
+        for bad in [
+            json!({ "expires_seconds": 90 }),
+            json!({ "capacity": "target", "expires_seconds": 90 }),
+            json!({ "after": 3, "expires_seconds": 90 }),
+            json!("later"),
+        ] {
+            assert!(ask(bad.clone()).is_err(), "{bad}");
+        }
+        let now = consult(&json!({ "to": "Beta", "question": "go" }));
+        assert!(matches!(now, Ok(ControllerOp::Consult { .. })), "{now:?}");
+    }
 
     #[test]
     fn goal_wait_takes_conditions_and_no_command() {

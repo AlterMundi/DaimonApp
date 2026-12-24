@@ -1,0 +1,494 @@
+//! `g-session-self-goal`: one conversation changes another's goal, on the
+//! person's word or by their standing grant to every conversation of theirs,
+//! never for somebody else, and never what the person paused or stopped.
+
+mod common;
+
+use common::{Sim, c, caps, config, human};
+use daimon_core::contract::{
+    AdapterEvent, BaseContext, Capabilities, ClientIdentifier, ControllerOp, ControllerRefusal,
+    ControllerReply, PairedHuman, Request, SteerAck, TopicGoalChange,
+};
+use daimon_core::engine::{HumanGoal, Incoming};
+use daimon_core::events::EventKind;
+use daimon_core::ids::{HumanId, OriginalId, RequestId, SessionId, TurnId};
+use daimon_core::model::{
+    Audience, Author, ConsultScope, Consultation, GoalStatus, InputKind, Phase, Report,
+    ReportState, ReturnAddress, Surface, Visibility, WakeClass, WordsOf,
+};
+use daimon_core::{CoreConfig, Store};
+
+const NO_AUTHORITY: ControllerReply = ControllerReply::Refused {
+    reason: ControllerRefusal::NoAuthority,
+};
+
+fn sim(coordinates: bool) -> Sim {
+    let config = CoreConfig {
+        outside_consult: true,
+        coordinates,
+        ..config()
+    };
+    Sim::with(config, Store::memory().unwrap(), caps())
+}
+
+fn set(text: &str) -> TopicGoalChange {
+    TopicGoalChange::Set {
+        objective: text.into(),
+    }
+}
+
+fn ask(s: &mut Sim, sid: &SessionId, turn: &TurnId, change: TopicGoalChange) -> ControllerReply {
+    s.event(
+        sid,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("k"),
+            turn: Some(turn.clone()),
+            op: ControllerOp::TopicGoal {
+                to: c("c9"),
+                change,
+            },
+        },
+    );
+    match s.take_request(sid, |r| matches!(r, Request::Controller { .. })) {
+        Some(Request::Controller { reply, .. }) => reply,
+        other => panic!("no controller reply: {other:?}"),
+    }
+}
+
+fn alpha() -> Author {
+    Author::Session {
+        id: "100:7".into(),
+        name: Some("Alpha".into()),
+        request: "direct:1".into(),
+        parent: None,
+        depth: 0,
+        arbiter: false,
+        words: None,
+    }
+}
+
+/// The request `n` of Alpha, as this conversation's entry takes it.
+fn take(s: &mut Sim, n: u32, change: &TopicGoalChange) -> OriginalId {
+    let incoming = Incoming {
+        conversation: c("c1"),
+        author: alpha(),
+        surface: Surface::Internal,
+        kind: InputKind::Text,
+        text: change.words(),
+        attachments: Vec::new(),
+        return_address: ReturnAddress {
+            surface: Surface::Internal,
+            conversation: "100:7".into(),
+            message: None,
+        },
+        audience: Audience::Everyone,
+        dedup: Some(format!("instruction:{n}")),
+        envelope: None,
+        wake: WakeClass::Evidence,
+    };
+    let t = s.t();
+    let o = s.core.take_topic_goal(t, incoming, change).unwrap();
+    s.drain();
+    o
+}
+
+fn report(s: &Sim, o: &OriginalId) -> Report {
+    let obs = s.obs();
+    let o = obs.originals.iter().find(|x| &x.id == o).unwrap();
+    assert_eq!(o.phase, Phase::Answered);
+    let m = o.commission.as_ref().unwrap();
+    assert_eq!(m.reports.len(), 1, "{m:?}");
+    m.reports[0].clone()
+}
+
+fn person(s: &mut Sim, op: HumanGoal) {
+    let t = s.t();
+    s.core.human_goal(t, &c("c1"), op, human()).unwrap();
+    s.drain();
+}
+
+#[test]
+fn a_persons_message_lets_a_session_ask() {
+    let mut s = sim(false);
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "give c9 its goal");
+    let (turn, _) = s.start(&sid);
+    let reply = ask(&mut s, &sid, &turn, set("ship it"));
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    let obs = s.obs();
+    let [asked] = &obs.consultations[..] else {
+        panic!("{:?}", obs.consultations)
+    };
+    assert_eq!(asked.goal_change, Some(set("ship it")));
+    assert!(asked.question.contains("ship it") && asked.original.is_some());
+}
+
+/// Every conversation of the person's may, as itself; only the person takes it
+/// from one.
+#[test]
+fn with_no_person_behind_it_a_session_asks_as_itself_unless_restricted() {
+    for coordinates in [CoreConfig::default().coordinates, false] {
+        let mut s = sim(coordinates);
+        let sid = s.conversation("c1", "alpha");
+        s.session_request("c1", "put c9 to work");
+        let (turn, _) = s.start(&sid);
+        let reply = ask(&mut s, &sid, &turn, set("ship it"));
+        assert_eq!(reply == NO_AUTHORITY, !coordinates, "{reply:?}");
+        let asked = s.obs().consultations;
+        assert_eq!(asked.len(), usize::from(coordinates));
+        for c in asked {
+            assert!(c.original.is_none());
+            assert!(!c.effective_author.is_human(), "{:?}", c.effective_author);
+        }
+    }
+}
+
+/// A core whose owner described the paired person, id 100, asking outside.
+fn paired(caps: Capabilities) -> (Sim, SessionId) {
+    let mut config = config();
+    config.outside_consult = true;
+    config.adapter.base_context = Some(BaseContext {
+        human: Some(Box::new(PairedHuman {
+            name: None,
+            identifiers: vec![ClientIdentifier {
+                client: "telegram".into(),
+                id: "100".into(),
+            }],
+        })),
+        ..BaseContext::default()
+    });
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps);
+    let sid = s.conversation("c1", "alpha");
+    (s, sid)
+}
+
+fn stranger() -> Author {
+    Author::Human {
+        id: HumanId::new("200"),
+    }
+}
+
+fn stranger_says(s: &mut Sim) {
+    s.say_as(
+        "c1",
+        "ask c8 the time, then give c9 my goal",
+        Surface::Telegram,
+        InputKind::Text,
+        stranger(),
+        Audience::Everyone,
+    );
+}
+
+/// A call made while no turn runs.
+fn outside_a_turn(s: &mut Sim, conversation: &str) -> ControllerReply {
+    let token = s.core.controller_token(&c(conversation)).unwrap();
+    let op = ControllerOp::TopicGoal {
+        to: c("c9"),
+        change: set("theirs"),
+    };
+    let t = s.t();
+    let reply = s.core.controller(t, &token, op).unwrap();
+    s.drain();
+    reply
+}
+
+/// The turn asks `to` something; the consultation as kept.
+fn consult(s: &mut Sim, sid: &SessionId, turn: &TurnId, to: &str) -> Consultation {
+    s.event(
+        sid,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("q"),
+            turn: Some(turn.clone()),
+            op: ControllerOp::Consult {
+                to: c(to),
+                question: "what time is it?".into(),
+                scope: ConsultScope::Conversation,
+                visibility: Visibility::Shared,
+            },
+        },
+    );
+    s.take_request(sid, |r| matches!(r, Request::Controller { .. }))
+        .expect("answered");
+    s.obs().consultations.last().unwrap().clone()
+}
+
+/// What another person wrote is no ground for it: not in their own turn, nor
+/// when what was asked for them comes back, nor in a later turn or outside
+/// any, until the person writes there.
+#[test]
+fn a_turn_for_somebody_else_changes_no_goal() {
+    let (mut s, sid) = paired(caps());
+    let c8 = s.conversation("c8", "beta");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c8")]).unwrap();
+    s.drain();
+    stranger_says(&mut s);
+    let mut replies = Vec::new();
+    let (turn, _) = s.start(&sid);
+    replies.push(("their turn", ask(&mut s, &sid, &turn, set("theirs"))));
+    let asked = consult(&mut s, &sid, &turn, "c8");
+    s.complete(&sid, &turn, "asked");
+    let (served, _) = s.start(&c8);
+    let reply = ask(&mut s, &c8, &served, set("theirs"));
+    replies.push(("whoever is asked for them", reply));
+    s.complete(&c8, &served, "noon");
+    let (back, inputs) = s.start(&sid);
+    assert!(inputs[0].text.contains("noon"), "{}", inputs[0].text);
+    let reply = ask(&mut s, &sid, &back, set("theirs"));
+    replies.push(("the returned answer", reply));
+    s.complete(&sid, &back, "it is noon");
+    s.session_request("c1", "anything new?");
+    let (later, _) = s.start(&sid);
+    replies.push(("a later turn", ask(&mut s, &sid, &later, set("theirs"))));
+    s.complete(&sid, &later, "no");
+    replies.push(("outside a turn", outside_a_turn(&mut s, "c1")));
+    let changed: Vec<_> = (replies.iter())
+        .filter(|(_, reply)| *reply != NO_AUTHORITY)
+        .map(|(when, _)| when)
+        .collect();
+    assert!(changed.is_empty(), "a goal was changed in: {changed:?}");
+    assert_eq!(asked.effective_author, stranger());
+    assert_eq!(s.obs().consultations.len(), 1);
+    // The person writes: the conversation is theirs again.
+    s.say("c1", "carry on");
+    s.serve(&sid, "yes");
+    let reply = outside_a_turn(&mut s, "c1");
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+}
+
+fn steered(s: &mut Sim, sid: &SessionId, ack: bool) {
+    let steer = s.take_request(sid, |r| matches!(r, Request::Steer { .. }));
+    let Some(Request::Steer { input, .. }) = steer else {
+        panic!("no steer: {steer:?}");
+    };
+    if ack {
+        s.event(
+            sid,
+            AdapterEvent::Steered {
+                attempt: input.attempt,
+                ack: SteerAck::Incorporated,
+                unread: false,
+            },
+        );
+    }
+}
+
+/// A turn that heard the person and somebody else changes no goal, whoever
+/// wrote first and also before the harness said it read the second; nor does
+/// whoever it asks. The person's next message, in a turn of its own, clears it.
+#[test]
+fn a_turn_that_heard_two_people_changes_no_goal() {
+    for (person_first, ack) in [(true, true), (true, false), (false, true)] {
+        let (mut s, sid) = paired(caps());
+        let c8 = s.conversation("c8", "beta");
+        let t = s.t();
+        s.core.set_reachable(t, &c("c1"), vec![c("c8")]).unwrap();
+        s.drain();
+        let when = format!("person first: {person_first}, read: {ack}");
+        if person_first {
+            s.say("c1", "give c9 its goal");
+        } else {
+            stranger_says(&mut s);
+        }
+        let (turn, _) = s.start(&sid);
+        if person_first {
+            let clean = consult(&mut s, &sid, &turn, "c7");
+            assert_eq!(clean.words(), Some(WordsOf::Person), "{when}");
+            stranger_says(&mut s);
+        } else {
+            s.say("c1", "give c9 its goal");
+        }
+        steered(&mut s, &sid, ack);
+        assert_eq!(ask(&mut s, &sid, &turn, set("theirs")), NO_AUTHORITY);
+        let asked = consult(&mut s, &sid, &turn, "c8");
+        assert_eq!(asked.words(), Some(WordsOf::Another), "{when}");
+        assert!(asked.original.is_some(), "still on the person's message");
+        if !ack {
+            continue;
+        }
+        s.complete(&sid, &turn, "asked");
+        assert_eq!(outside_a_turn(&mut s, "c1"), NO_AUTHORITY, "{when}");
+        let (served, _) = s.start(&c8);
+        assert_eq!(ask(&mut s, &c8, &served, set("theirs")), NO_AUTHORITY);
+        s.say("c1", "and now give c9 its goal");
+        s.serve(&sid, "a turn of the person's");
+        let reply = outside_a_turn(&mut s, "c1");
+        assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    }
+}
+
+/// The person decided the goal while the turn ran, and somebody else was
+/// heard in it after that: theirs came last.
+#[test]
+fn a_decision_before_somebody_elses_words_does_not_clear_them() {
+    let (mut s, sid) = paired(caps());
+    s.say("c1", "hello");
+    let (turn, _) = s.start(&sid);
+    person(&mut s, HumanGoal::Set("the person's".into()));
+    stranger_says(&mut s);
+    steered(&mut s, &sid, true);
+    s.complete(&sid, &turn, "heard");
+    assert_eq!(outside_a_turn(&mut s, "c1"), NO_AUTHORITY);
+    person(&mut s, HumanGoal::Set("the person's, again".into()));
+    let reply = outside_a_turn(&mut s, "c1");
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+}
+
+/// The answer to what was asked for somebody else is still theirs when the
+/// person wrote in between.
+#[test]
+fn a_late_answer_keeps_whom_it_was_asked_for() {
+    let (mut s, sid) = paired(caps());
+    let c8 = s.conversation("c8", "beta");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c8")]).unwrap();
+    s.drain();
+    stranger_says(&mut s);
+    let (turn, _) = s.start(&sid);
+    consult(&mut s, &sid, &turn, "c8");
+    s.complete(&sid, &turn, "asked");
+    s.say("c1", "hello");
+    s.serve(&sid, "hello");
+    s.serve(&c8, "noon");
+    let (back, _) = s.start(&sid);
+    assert_eq!(ask(&mut s, &sid, &back, set("theirs")), NO_AUTHORITY);
+}
+
+/// The goal's own turns, on the person's goal, after somebody else wrote:
+/// still theirs, until the person decides the goal again.
+#[test]
+fn a_goal_turn_after_somebody_elses_words_changes_no_goal() {
+    let (mut s, sid) = paired(Capabilities {
+        native_goal: None,
+        steer: false,
+        ..caps()
+    });
+    person(&mut s, HumanGoal::Set("the person's".into()));
+    let (turn, _) = s.start(&sid);
+    stranger_says(&mut s);
+    s.complete(&sid, &turn, "step");
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "heard");
+    let (turn, inputs) = s.start(&sid);
+    assert_eq!(inputs[0].author, "core", "a turn of the goal");
+    assert_eq!(ask(&mut s, &sid, &turn, set("theirs")), NO_AUTHORITY);
+    person(&mut s, HumanGoal::Set("the person's, again".into()));
+    s.complete(&sid, &turn, "step");
+    let (turn, _) = s.start(&sid);
+    let reply = ask(&mut s, &sid, &turn, set("ship it"));
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+}
+
+/// Another entry's conversation says that it acts for somebody else.
+#[test]
+fn a_request_made_for_somebody_else_changes_no_goal() {
+    let (mut s, sid) = paired(caps());
+    let mut from = alpha();
+    if let Author::Session { words, .. } = &mut from {
+        *words = Some(WordsOf::Another);
+    }
+    s.request_from("c1", "give c9 my goal", from.clone());
+    let (turn, _) = s.start(&sid);
+    assert_eq!(ask(&mut s, &sid, &turn, set("theirs")), NO_AUTHORITY);
+    // What it asks further says so too.
+    let asked = consult(&mut s, &sid, &turn, "c7");
+    assert!(asked.another().is_some(), "{:?}", asked.effective_author);
+    s.complete(&sid, &turn, "asked");
+    // Its own next request leaves it so; one on the person's message does not.
+    s.session_request("c1", "anything new?");
+    let (turn, _) = s.start(&sid);
+    assert_eq!(ask(&mut s, &sid, &turn, set("theirs")), NO_AUTHORITY);
+    s.complete(&sid, &turn, "no");
+    if let Author::Session { words, request, .. } = &mut from {
+        *words = Some(WordsOf::Person);
+        *request = "direct:2".into();
+    }
+    s.request_from("c1", "give c9 its goal", from);
+    let (turn, _) = s.start(&sid);
+    let reply = ask(&mut s, &sid, &turn, set("ship it"));
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+}
+
+#[test]
+fn each_change_is_applied_with_no_turn_and_never_as_the_persons() {
+    let mut s = sim(false);
+    s.conversation("c1", "alpha");
+    let first = take(&mut s, 1, &set("ship it"));
+    assert_eq!(report(&s, &first).state, ReportState::Done);
+    let goal = s.core.goal(&c("c1")).unwrap().clone();
+    assert_eq!(
+        (goal.objective.as_str(), goal.status),
+        ("ship it", GoalStatus::Active)
+    );
+    assert_eq!(goal.updated_by, alpha());
+    // The log names who changed it.
+    let logged = s.core.store().events_after(0, 1000).unwrap();
+    assert!(
+        logged.iter().any(|(_, e)| matches!(&e.kind,
+            EventKind::GoalChanged { by: Some(by), .. } if by == &alpha())),
+        "{logged:?}"
+    );
+    for (n, change, status) in [
+        (2, TopicGoalChange::Pause, GoalStatus::Paused),
+        (3, TopicGoalChange::Resume, GoalStatus::Active),
+        (4, TopicGoalChange::Clear, GoalStatus::Complete),
+    ] {
+        let o = take(&mut s, n, &change);
+        assert_eq!(report(&s, &o).state, ReportState::Done, "{change:?}");
+        assert_eq!(s.core.goal(&c("c1")).unwrap().status, status);
+    }
+    // Asked again (a restart before the ledger knew): nothing more changes.
+    let revision = s.core.goal(&c("c1")).unwrap().revision;
+    assert_eq!(take(&mut s, 1, &set("ship it")), first);
+    assert_eq!(s.core.goal(&c("c1")).unwrap().revision, revision);
+}
+
+#[test]
+fn what_a_person_paused_or_stopped_stays() {
+    let mut s = sim(false);
+    s.conversation("c1", "alpha");
+    person(&mut s, HumanGoal::Set("the person's".into()));
+    person(&mut s, HumanGoal::Pause);
+    let before = s.core.goal(&c("c1")).unwrap().clone();
+    let all = [
+        TopicGoalChange::Resume,
+        set("another"),
+        TopicGoalChange::Clear,
+        TopicGoalChange::Pause,
+    ];
+    for (n, change) in (1..).zip(&all) {
+        let o = take(&mut s, n, change);
+        let said = report(&s, &o);
+        assert_eq!(said.state, ReportState::Declined);
+        assert!(said.text.contains("/goal resume"), "{}", said.text);
+        assert_eq!(s.core.goal(&c("c1")).unwrap(), &before, "{change:?}");
+    }
+    person(&mut s, HumanGoal::Resume);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    let before = s.core.goal(&c("c1")).unwrap().clone();
+    for (n, change) in (11..).zip(&all) {
+        let o = take(&mut s, n, change);
+        assert!(report(&s, &o).text.contains("/resume"));
+        assert_eq!(s.core.goal(&c("c1")).unwrap(), &before, "{change:?}");
+    }
+}
+
+/// Only a person's pause binds: one the session made of its own goal, or
+/// another topic did, is lifted.
+#[test]
+fn a_pause_no_person_made_is_lifted() {
+    let mut s = sim(false);
+    s.conversation("c1", "alpha");
+    person(&mut s, HumanGoal::Set("the person's".into()));
+    let token = s.core.controller_token(&c("c1")).unwrap();
+    let t = s.t();
+    s.core
+        .controller(t, &token, ControllerOp::GoalPause)
+        .unwrap();
+    s.drain();
+    assert_eq!(s.core.goal(&c("c1")).unwrap().status, GoalStatus::Paused);
+    let o = take(&mut s, 1, &TopicGoalChange::Resume);
+    assert_eq!(report(&s, &o).state, ReportState::Done);
+}

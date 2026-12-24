@@ -76,6 +76,12 @@ fn to_gamma(s: &Sim) -> usize {
         .count()
 }
 
+fn tribe_member() -> Author {
+    Author::Human {
+        id: daimon_core::ids::HumanId::new(daimon_core::model::TRIBE_MEMBER),
+    }
+}
+
 /// Nicolás orders A→B→C: Alpha consults Beta for the human's message; when
 /// Beta's result arrives, Alpha sends to Gamma without a new human message,
 /// attributed to the human's original order.
@@ -489,8 +495,8 @@ fn a_tribe_member_gives_a_consultation_no_human_authority() {
         assert_ne!(opened.effective_author, human(), "{legacy}");
         assert_eq!(
             opened.effective_author,
-            Author::Conversation { id: c("c1") },
-            "{legacy}"
+            tribe_member(),
+            "{legacy}: whose words it was asked on"
         );
     }
 }
@@ -576,7 +582,7 @@ fn a_consultation_an_earlier_release_opened_for_a_mention_gives_no_authority() {
     let next = opened(&consult(&mut s, &alpha, &ret, "c3"));
     let next = consultation(&s, &next);
     assert_eq!(next.original, None);
-    assert_eq!(next.effective_author, Author::Conversation { id: c("c1") });
+    assert_eq!(next.effective_author, tribe_member());
 }
 
 /// While the paired human's question is consulted, a Tribu mention kept
@@ -694,7 +700,7 @@ fn another_person_gives_a_consultation_no_human_authority() {
         let next = consultation(&s, &next);
         assert_eq!(next.original, paired.then_some(said), "{author:?}");
         if !paired {
-            assert_eq!(next.effective_author, Author::Conversation { id: c("c1") });
+            assert_eq!(next.effective_author, author);
         }
     }
 }

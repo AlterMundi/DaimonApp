@@ -784,6 +784,12 @@ pub(crate) fn receive_request(
         None,
         format!("instruction:{}", request.instruction),
     );
+    // Its core changes the goal and shows it; the harness is asked nothing.
+    if let Some(change) = request.goal.clone() {
+        return call(handle, move |core, now| {
+            core.take_topic_goal(now, incoming, &change).map(|o| o.0)
+        });
+    }
     let home = home(config, None);
     let post = request.visible.then(|| visible(request));
     let key = format!("request:{}", request.instruction);
@@ -811,6 +817,7 @@ fn author(request: &SessionRequest) -> Author {
         parent: request.parent.clone(),
         depth: request.depth,
         arbiter: request.arbiter,
+        words: request.words,
     }
 }
 
@@ -1119,6 +1126,8 @@ pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
         " The loop brake holds it: /goal resume releases it, or it goes on after your next message."
     } else if r.running {
         " It goes on when the current turn ends."
+    } else if r.goes_on && r.away {
+        " It goes on by itself once the session is open again."
     } else if r.goes_on {
         " It goes on now."
     } else {
@@ -1130,15 +1139,21 @@ pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
         }
         GoalChange::Shown => {
             let status = match goal.map(|g| g.status) {
+                _ if r.dormant => {
+                    "active, from before goals went on by themselves here: /goal resume starts it"
+                }
                 Some(daimon_core::model::GoalStatus::Paused) => "paused",
                 _ if r.braked => "active, held by the loop brake",
+                _ if r.away && goal.is_some_and(|g| g.decided_at.is_none()) => {
+                    "active, from before goals went on by themselves here, and no session is open now: /goal resume makes sure that it goes on"
+                }
                 _ => "active",
             };
             let waiting = goal
                 .and_then(|g| g.waiting.as_ref())
                 .map(|w| format!("\n{}", w.describe()))
                 .unwrap_or_default();
-            let next = if status == "active" {
+            let next = if status == "active" && !r.dormant {
                 "/goal pause · /goal clear"
             } else {
                 "/goal resume · /goal clear"
@@ -1368,9 +1383,12 @@ fn app_author(config: &Config, p: &Value) -> (Author, AuthorEvidence) {
     )
 }
 
-/// An original that says what its door said of its author.
-fn evidenced(mut incoming: Incoming, evidence: AuthorEvidence) -> Incoming {
-    incoming.envelope = Some(daimon_core::model::SurfaceEnvelope::author(evidence));
+/// An original of the app that says what its door said of its author, and what
+/// the client that sent it said of itself (`client`).
+fn evidenced(mut incoming: Incoming, evidence: AuthorEvidence, p: &Value) -> Incoming {
+    let mut envelope = daimon_core::model::SurfaceEnvelope::author(evidence);
+    envelope.client = daimon_core::model::ClientSurface::reported(&p["client"]);
+    incoming.envelope = Some(envelope);
     incoming
 }
 
@@ -1479,6 +1497,7 @@ fn web(config: &Config, p: &Value) -> Item {
             format!("web:{id}"),
         ),
         evidence,
+        p,
     );
     if p["voice"] == true {
         incoming.kind = InputKind::VoiceTranscript;
@@ -1622,6 +1641,7 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
                 let mut incoming = evidenced(
                     incoming(config, author, Surface::Web, &text, address, dedup),
                     evidence,
+                    p,
                 );
                 if !files.is_empty() {
                     incoming.kind = InputKind::File;

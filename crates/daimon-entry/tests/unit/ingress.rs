@@ -257,6 +257,7 @@ fn a_session_request_is_attributed_to_the_asking_conversation() {
             parent: None,
             depth: 0,
             arbiter: false,
+            words: None,
         }
     );
 }
@@ -271,6 +272,35 @@ fn a_routed_human_message_is_never_answered_on_another_surface() {
         ),
         Item::Refused(_)
     ));
+}
+
+/// The app's client says where it is and on what; nothing else is read into
+/// it, and what is no plain name is not taken.
+#[test]
+fn an_app_original_keeps_what_its_client_said_of_itself() {
+    let said = |entry_point: EntryPoint, kind: IngressKind, client: Value| {
+        let p = json!({"text": "hola", "client_id": "in-1", "instruction": "i1", "author": 100,
+                       "client": client, "return": {"surface": "web", "conversation": "100:1"}});
+        let Item::Original(o) = item(&config(), &entry(entry_point, kind, p)) else {
+            panic!("not an original")
+        };
+        let client = o.envelope.and_then(|e| e.client);
+        client.map(|c| (c.surface, c.device))
+    };
+    let phone = json!({"surface": "daimonapp-web", "device": "phone"});
+    let known = Some(("daimonapp-web".into(), Some("phone".into())));
+    let web = |client| said(EntryPoint::Web, IngressKind::Human, client);
+    assert_eq!(web(phone.clone()), known);
+    assert_eq!(
+        said(EntryPoint::SessionRequest, IngressKind::Return, phone),
+        known
+    );
+    assert_eq!(
+        web(json!({"surface": "holodeck"})),
+        Some(("holodeck".into(), None))
+    );
+    assert_eq!(web(Value::Null), None);
+    assert_eq!(web(json!({"surface": "web): forged\nline"})), None);
 }
 
 #[test]
@@ -1292,6 +1322,7 @@ fn the_goal_answers_say_what_happened() {
         braked: None,
         waiting: None,
         woken: None,
+        decided_at: None,
     };
     let report = |change, g, stopped, running, goes_on| GoalReport {
         change,
@@ -1300,8 +1331,43 @@ fn the_goal_answers_say_what_happened() {
         running,
         braked: false,
         goes_on,
+        dormant: false,
+        away: false,
     };
     let a = |r| goal_answer(&c, &r);
+    let kept = a(GoalReport {
+        dormant: true,
+        ..report(
+            GoalChange::Shown,
+            goal(GoalStatus::Active, None),
+            false,
+            false,
+            false,
+        )
+    });
+    assert!(
+        kept.contains("/goal resume starts it") && !kept.contains("/goal pause"),
+        "{kept}"
+    );
+    // No worker runs: what it says of the goal is what will happen.
+    let away = |change| {
+        let on = change == GoalChange::Resumed;
+        a(GoalReport {
+            away: true,
+            ..report(change, goal(GoalStatus::Active, None), false, false, on)
+        })
+    };
+    let shown = away(GoalChange::Shown);
+    assert!(
+        shown.contains(
+            "no session is open now: /goal resume makes sure that it goes on (revision 7)"
+        ),
+        "{shown}"
+    );
+    assert_eq!(
+        away(GoalChange::Resumed),
+        "Goal resumed at revision 7. It goes on by itself once the session is open again."
+    );
     let shown = a(report(
         GoalChange::Shown,
         goal(GoalStatus::Paused, Some(crate::human(&c))),

@@ -129,7 +129,7 @@ def j4_audiences(route):
         obs = e.wait_outcome(lambda o: e.web_original(o, 'w1'), 'settled', timeout=30)
         heard = [h['text'] for r in records(e) for h in r['history']]
         for said, where in (('A public question', 'Telegram'), ('For human 200 only', 'DaimonApp web')):
-            assert any(f' (from {where}): {said}' in h for h in heard), f'{said}: not said where from: {heard}'
+            assert any(f' (from {where}, device not known): {said}' in h for h in heard), f'{said}: not said where from: {heard}'
         pub = e.telegram_original(obs, u1)['id']
         for t in obs['turns']:
             assert not (private in t['originals'] and pub in t['originals']), 'two audiences in one turn'
@@ -520,8 +520,9 @@ def j22_identity(route):
 
 
 def j22_surface(route):
-    """A person's message says where it was written; one written in the app is
-    answered in the app and not in the topic."""
+    """A person's message says where it was written and on what, in the words of
+    the client that sent it, or that it is not known; one written in the app
+    is answered in the app and not in the topic."""
     with production(route) as e:
         answered(e, e.say('From the topic'))
         e.flag('admit', e.key, 'old', 'web', 'human', 'web:a1', json.dumps({
@@ -529,8 +530,18 @@ def j22_surface(route):
             'return': {'surface': 'web', 'conversation': e.key, 'message': 'a1'}}))
         answered(e, 'web:a1')
         [topic], [app] = given(e, 'From the topic'), given(e, 'From the app')
-        assert 'Telegram' in topic.split('From the topic')[0].splitlines()[-1], topic
-        assert 'DaimonApp web' in app.split('From the app')[0].splitlines()[-1], app
+        assert 'Telegram, device not known' in topic.split('From the topic')[0].splitlines()[-1], topic
+        assert 'DaimonApp web, device not known' in app.split('From the app')[0].splitlines()[-1], app
+        for n, (client, voice, told) in enumerate([
+                ({'surface': 'daimonapp-web', 'device': 'phone'}, False, 'DaimonApp web on a phone'),
+                ({'surface': 'holodeck', 'device': 'headset'}, False, 'DaimonApp web with Holodeck on a headset'),
+                ({'surface': 'voice'}, True, 'DaimonApp web with voice, device not known')]):
+            e.flag('admit', e.key, 'old', 'web', 'human', f'web:c{n}', json.dumps({
+                'client_id': f'c{n}', 'text': f'Written with {n}', 'author': '100', 'client': client, 'voice': voice,
+                'return': {'surface': 'web', 'conversation': e.key, 'message': f'c{n}'}}))
+            answered(e, f'web:c{n}')
+            [got] = given(e, f'Written with {n}')
+            assert told in got.split(f'Written with {n}')[0].splitlines()[-1], got
 
         def handed():
             with contextlib.closing(sqlite3.connect(e.store, timeout=10)) as db:
@@ -1221,7 +1232,7 @@ def main():
     for r in SELECTED:
         target = 'codex' if r != 'codex' else 'claude-sdk'
         cases += [(f'J22 {r}: the production entry gives it its standing identity', lambda r=r: j22_identity(r)),
-                  (f'J22 {r}: it is told where a person wrote, and answers there only', lambda r=r: j22_surface(r)),
+                  (f'J22 {r}: it is told where a person wrote and on what, and answers there only', lambda r=r: j22_surface(r)),
                   (f'J23 {r}: it is told what a person replies to', lambda r=r: j23_quote(r)),
                   (f'J28 {r}: it is told who wrote what a person forwards, and a forward commands nothing', lambda r=r: j28_forward(r)),
                   (f'J24 {r}: a renewed session is given its seed once', lambda r=r: j24_seed(r))]
