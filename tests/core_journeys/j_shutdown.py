@@ -20,6 +20,11 @@ B. on again: what still waited runs on the old engine once, in order, and a
 R. the same with nobody moved: off, three messages, on: all three reach
    Alpha's native session once and in order (reversible).
 
+C. daimon-deploy's own canary, off: its target is a conversation of the new
+   core served by the production entry with the zero-quota `canary` profile.
+   It verifies the Gateway's door, the journal, the entry and the answer shown
+   in the app, with no turn of the old engine; with that entry gone it fails.
+
 With `--also-bridge`, the new-core general's own journey
 (j_integradora_bridge.py: heartbeat, app, commands, duties, Tribu, voice and
 Stop) then runs against a Gateway with the old engine switched off.
@@ -219,9 +224,52 @@ def reversible():
         x.close()
 
 
+def canary():
+    sys.path.insert(0, str(HERE.parents[1] / 'deploy' / 'daimon-deploy'))
+    import daimon_deploy
+    from j_flip_old import ADAPTER, ENTRY
+    x, entry = Sessions2(topics='[]'), None
+    try:
+        settle(x)
+        # A conversation opened on the new core with no history, named Beta here.
+        assert x.flag('assign', x.beta, 'new')['engine'] == 'new'
+        ready = x.root / 'canary-ready.json'
+        config = {
+            'dir': str(x.root / 'canary'), 'adapter': {'program': ADAPTER, 'profile': 'canary', 'args': []},
+            'conversation': {'id': x.beta, 'name': 'Canary', 'harness': 'reference'}, 'flag_store': x.store,
+            'telegram': f'http://127.0.0.1:{x.j.telegram.server_port}/botFLIP', 'telegram_pacing_ms': 0,
+            'status': '127.0.0.1:0', 'ready_file': str(ready), 'human': '100',
+            'being': 'test-being', 'embodiment': 'test-body'}
+        (x.root / 'canary.json').write_text(json.dumps(config))
+        with open(x.root / 'canary.log', 'ab') as log:
+            entry = subprocess.Popen([str(pathlib.Path(ENTRY).with_name('daimon-entry')), str(x.root / 'canary.json')],
+                                     stdout=log, stderr=log)
+        wait('the entry is ready', lambda: entry.poll() is None and ready.exists() and ready.read_text().strip())
+        switch(x, True)
+        start = len(natives(x))
+
+        def run(timeout):
+            return daimon_deploy.canary(x.j.binary, str(x.j.config), {'target': 'Beta', 'timeout_seconds': timeout})
+        served = [run(60), run(60)]
+        entry.kill()
+        entry.wait(10)
+        gone = run(8)
+        counts = {'state': [r['state'] for r in served], 'served_by': [r.get('served_by') for r in served],
+                  'entry_gone': gone['state'], 'old_native_turns': len(natives(x)) - start}
+        assert counts == {'state': ['verified'] * 2, 'served_by': ['new_core'] * 2, 'entry_gone': 'failed',
+                          'old_native_turns': 0}, (counts, served, gone)
+        report('C off: the deploy canary goes through the production entry', counts)
+    finally:
+        if entry and entry.poll() is None:
+            entry.kill()
+            entry.wait(10)
+        x.close()
+
+
 if __name__ == '__main__':
     drill()
     reversible()
+    canary()
     if ALSO:
         env = {**os.environ, 'CORE_OLD_ENGINE_OFF': '1'}
         subprocess.run([sys.executable, '-B', str(HERE / 'j_integradora_bridge.py'), *sys.argv[1:3]], env=env, check=True)

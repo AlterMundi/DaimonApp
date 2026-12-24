@@ -248,6 +248,20 @@ with `adapter_preparation_failed` and the log showed "Unconfirmed native worker
 frame". Where no free slot exists, the cheapest existing route
 can be named instead (it then costs that route's quota per canary).
 
+On a host whose old engine is switched off (`[engine_flag] old_engine_off`,
+docs/core-rewrite-entry.md) that route has no worker to run. Give the target's
+Topic to the new core instead, with its own production entry
+([docs/core-rewrite-entry.md](core-rewrite-entry.md)) on the reference adapter:
+`"adapter": {"program": ".../daimon-reference-adapter", "profile": "canary",
+"args": []}` and `"harness": "reference"`. It calls no model and no
+network, and answers the nonce, or one explanation to anyone else. The target
+stays in `[[interaction.targets]]`, with no harness of its own. The tool needs
+no other setting: an `integrator_answer` carrying the nonce verifies the way
+through the Gateway's door, the flag journal, the entry and back to the app,
+and the receipt says `served_by: new_core`. That answer is shown in the app
+only, so `require_publication` fails such a target.
+`tests/core_journeys/j_shutdown.py` (row C) runs this tool against it.
+
 Without `[gateway.canary]` every receipt says `not_configured`. That is never
 counted as a pass: the deploy goes on with the watch alone and records
 `canary: not_configured` in its result and `history.jsonl`. A failed canary

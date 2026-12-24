@@ -45,6 +45,8 @@ impl Profile {
         };
         let (caps, steer) = match name {
             "minimal" => (minimal, SteerMode::None),
+            // The zero-quota deploy canary (fixture::CANARY).
+            "canary" => (minimal, SteerMode::None),
             // As the production adapters: every part is for the whole turn,
             // so its drafts can be shown.
             "one-audience" => (
