@@ -302,6 +302,11 @@ pub(super) fn answer_closed_commands(app: &App) {
             return;
         }
     };
+    answer_closed(app, &closed);
+}
+
+/// Answers these closed commands, as they were read.
+pub(super) fn answer_closed(app: &App, closed: &[daimon_engine_flag::ClosedCommand]) {
     for closed in closed {
         let name = closed.command.payload["command"]
             .as_str()

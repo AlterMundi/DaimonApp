@@ -1221,23 +1221,23 @@ fn a_stop_is_told_once_where_it_was_asked() {
             }
             for (now, start) in [(3, "Stopped. "), (4, "Already stopped. ")] {
                 let before = core.observe().deliveries.len();
-                let already = core.stop_confirmed(&conv);
-                control(
-                    &mut core,
-                    Timestamp(now),
-                    &conv,
-                    "stop",
-                    &crate::human(&c),
-                    AuthorEvidence::Carried,
-                )
-                .unwrap_or_else(|e| panic!("{e}"));
-                match stop_answer(&core, &conv, already, asked) {
-                    Ok(Some(text)) => {
-                        let told = core.notify(Timestamp(now), asked.clone(), text);
-                        assert!(told.is_ok(), "{told:?}");
+                let key = format!("j{now}");
+                let (by, at) = (crate::human(&c), AuthorEvidence::Carried);
+                let to = Some(asked.clone());
+                apply_control(&mut core, Timestamp(now), &key, &conv, "stop", &by, at, to)
+                    .unwrap_or_else(|e| panic!("{e}"));
+                if !core
+                    .applied(&told_key(&key))
+                    .unwrap_or_else(|e| panic!("{e}"))
+                {
+                    match stop_answer(&core, &conv, asked) {
+                        Ok(Some(text)) => {
+                            let told = core.notify(Timestamp(now), asked.clone(), text);
+                            assert!(told.is_ok(), "{told:?}");
+                        }
+                        Ok(None) => {}
+                        Err(text) => panic!("nothing runs here: {text}"),
                     }
-                    Ok(None) => {}
-                    Err(text) => panic!("nothing runs here: {text}"),
                 }
                 let seen = core.observe().deliveries;
                 let told: Vec<_> = seen[before..]
@@ -1697,4 +1697,170 @@ fn a_forward_keeps_who_wrote_it_and_commands_nothing() {
     ] {
         assert_eq!(by(forward(update("x"), &origin)).1, who);
     }
+}
+
+/// An entry's core on its own store file, as a start of the entry opens it,
+/// until this is dropped: then all that is left of it is the store.
+struct Started {
+    handle: HostHandle,
+    ended: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Started {
+    fn new(config: &Config) -> Self {
+        use daimon_core::host::{Host, Launcher};
+        use daimon_core::ids::{HarnessName, SessionId, SystemClock};
+        struct NoHarness;
+        impl Launcher for NoHarness {
+            fn command(&self, _: &SessionId, _: &HarnessName) -> Option<std::process::Command> {
+                None
+            }
+        }
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (config, stop) = (config.clone(), ended.clone());
+        let thread = std::thread::spawn(move || {
+            let store = daimon_core::Store::open(&config.dir.join("core.sqlite"))
+                .unwrap_or_else(|e| panic!("{e}"));
+            let at = daimon_core::ids::Timestamp::now();
+            let mut core = daimon_core::Core::open(store, crate::core_config(&config), at)
+                .unwrap_or_else(|e| panic!("{e}"));
+            crate::prepare(&mut core, &config, None).unwrap_or_else(|e| panic!("{e}"));
+            let mut host = Host::new(core, Box::new(NoHarness), Box::new(SystemClock));
+            let _ = tx.send(host.handle());
+            let _ = host.run(|| stop.load(std::sync::atomic::Ordering::SeqCst));
+        });
+        Self {
+            handle: rx.recv().unwrap_or_else(|e| panic!("{e}")),
+            ended,
+            thread: Some(thread),
+        }
+    }
+
+    fn told(&self) -> Vec<String> {
+        call(&self.handle, |core, _| {
+            let all = core.observe().deliveries;
+            all.into_iter().map(|d| d.text).collect()
+        })
+        .unwrap_or_else(|| panic!("no host"))
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.thread.take().map(std::thread::JoinHandle::join);
+    }
+}
+
+/// Applies `what` in an entry whose storage fails after `cut` more commits,
+/// loses that entry there, and delivers the item again to the next one until
+/// it is settled. Returns that one, and whether the first had settled it.
+fn cut_and_recovered(
+    c: &Config,
+    first: Started,
+    known: &Arc<Known>,
+    e: &JournalEntry,
+    cut: u32,
+) -> (Started, bool) {
+    let deliver = |s: &Started| {
+        let checked = commands::Checked::Needless;
+        apply(&s.handle, c, known, e, item(c, e), checked)
+    };
+    call(&first.handle, move |core, _| {
+        core.inject_commit_failures_after(cut, 1);
+    });
+    let settled = deliver(&first);
+    drop(first);
+    let next = Started::new(c);
+    assert!(deliver(&next), "cut {cut}: settled after the recovery");
+    (next, settled)
+}
+
+/// What an entry of `config` knows, with these settings.
+fn known(config: &Config, settings: Settings) -> Arc<Known> {
+    let launcher = crate::EntryLauncher::of(config, &Arc::default());
+    let reports = launcher.unwrap_or_else(|e| panic!("{e}")).reports();
+    Arc::new(Known {
+        reports: Arc::new(reports),
+        settings: Arc::new(settings),
+    })
+}
+
+/// A clean directory for one test's entry, and its configuration.
+fn kept_config(name: &str) -> Config {
+    let dir = std::env::temp_dir().join(format!("entry-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+    Config { dir, ..config() }
+}
+
+/// Review of #1922, 1: a new Stop of a conversation already stopped is
+/// answered once wherever the entry is lost between its writes, and it is not
+/// applied again when it is delivered again.
+#[test]
+fn a_stop_of_a_stopped_conversation_is_answered_once_after_a_crash() {
+    let web = json!({"op": "stop", "client_id": "a1", "author": 100,
+                     "return": {"surface": "web", "conversation": "100:1"}});
+    let asked = [
+        (EntryPoint::Telegram, update("/stop")),
+        (EntryPoint::Web, web),
+    ];
+    let mut cuts = 0;
+    // With the conversation's own notices going to Telegram, or nowhere yet.
+    for ((from, payload), home) in asked.iter().flat_map(|a| [(a, false), (a, true)]) {
+        for cut in 0..4 {
+            let c = kept_config("stop-cut");
+            let known = known(&c, Settings::default());
+            let mut e = entry(*from, IngressKind::Control, payload.clone());
+            assert_eq!(item(&c, &e), Item::Control("stop".into()));
+            let first = Started::new(&c);
+            let again = |s: &Started, e: &JournalEntry| {
+                let checked = commands::Checked::Needless;
+                apply(&s.handle, &c, &known, e, item(&c, e), checked)
+            };
+            if home {
+                let p = update("hola");
+                assert!(again(
+                    &first,
+                    &entry(EntryPoint::Telegram, IngressKind::Human, p)
+                ));
+            }
+            e.seq = 2;
+            assert!(again(&first, &e));
+            let stops = |s: &Started| {
+                let told = s.told().into_iter();
+                told.filter(|t| t.contains("topped. ")).collect::<Vec<_>>()
+            };
+            let before = stops(&first);
+            e.seq = 3;
+            let (next, settled) = cut_and_recovered(&c, first, &known, &e, cut);
+            cuts += usize::from(!settled);
+            let told = stops(&next);
+            assert_eq!(
+                told.len(),
+                before.len() + 1,
+                "{from:?}, {home}, cut {cut}: {told:?}"
+            );
+            let last = &told[before.len()];
+            assert!(last.starts_with("Already stopped. "), "{told:?}");
+            // Delivered once more, after a Resume: neither said nor done.
+            let conv = ConversationId::new(&c.conversation.id);
+            let id = conv.clone();
+            call(&next.handle, move |core, now| core.resume(now, &id))
+                .unwrap_or_else(|| panic!("no host"))
+                .unwrap_or_else(|e| panic!("{e}"));
+            let resumed = stops(&next);
+            assert!(again(&next, &e));
+            assert_eq!(stops(&next), resumed);
+            assert_eq!(
+                call(&next.handle, move |core, _| core.stopped(&conv)),
+                Some(false)
+            );
+            drop(next);
+            let _ = std::fs::remove_dir_all(&c.dir);
+        }
+    }
+    assert!(cuts >= 4, "the storage failed in the command: {cuts}");
 }

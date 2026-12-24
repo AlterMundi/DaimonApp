@@ -547,18 +547,16 @@ fn apply(
                 }
                 _ => asked_in_app(config, e),
             };
-            let (stop, told, to) = (op == "stop", format!("{key}:told"), conv.clone());
+            let stop = op == "stop";
+            let (at, to, reply) = (key.clone(), conv.clone(), asked.clone());
             let done = call(handle, move |core, now| {
-                let already = core.stop_confirmed(&conv);
-                core.apply_once(now, &key, |core, now| {
-                    control(core, now, &conv, &op, &author, evidence).map(|()| already)
-                })
+                apply_control(core, now, &at, &to, &op, &author, evidence, reply)
             });
             match (done, asked) {
-                (Some(Ok(already)), Some(reply)) if stop => {
-                    tell_stop(handle, &told, &to, already == Some(true), &reply)
+                (Some(Ok(())), Some(reply)) if stop => {
+                    tell_stop(handle, &told_key(&key), &conv, &reply)
                 }
-                (done, _) => done.map(|done| done.map(|_| ())),
+                (done, _) => done,
             }
         }
         Item::Interrupt(at) => call(handle, move |core, now| {
@@ -602,21 +600,53 @@ fn told_at_home(core: &daimon_core::Core, conv: &ConversationId, reply: &ReturnA
         .is_some_and(|h| (h.surface, &h.conversation) == (reply.surface, &reply.conversation))
 }
 
-/// What whoever asked a Stop is told at `reply`, beside what the core tells at
-/// the conversation's home. `Ok(None)`: nothing, the core tells it there.
-/// `Err`: it is not confirmed; what to say if it is not soon.
+/// The key under which the answer to a Stop is given once.
+fn told_key(key: &str) -> String {
+    format!("{key}:told")
+}
+
+/// Applies a control, once (`key`). A Stop of a conversation already stopped
+/// is answered at `asked` in the same write: only here is it known that it
+/// was, and the core does not tell it again, so an entry lost right after it
+/// would leave it without an answer (review of #1922, 1). Any other Stop is
+/// answered by [`tell_stop`], which finds what to say again after a crash.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_control(
+    core: &mut daimon_core::Core,
+    now: daimon_core::ids::Timestamp,
+    key: &str,
+    conv: &ConversationId,
+    op: &str,
+    author: &Author,
+    evidence: AuthorEvidence,
+    asked: Option<ReturnAddress>,
+) -> Result<(), CoreError> {
+    core.apply_once(now, key, |core, now| {
+        let already = op == "stop" && core.stop_confirmed(conv);
+        control(core, now, conv, op, author, evidence)?;
+        if let Some(reply) = asked.filter(|_| already) {
+            core.apply_once(now, &told_key(key), |core, now| {
+                // "Stopped. …" as "Already stopped. …".
+                let words = core.stopped_words(conv);
+                let rest = words.strip_prefix('S').unwrap_or(&words);
+                core.notify(now, reply, format!("Already s{rest}"))
+            })?;
+        }
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+/// What whoever asked a Stop that was not confirmed yet is told at `reply`,
+/// beside what the core tells at the conversation's home. `Ok(None)`:
+/// nothing, the core tells it there. `Err`: it is still not confirmed; what
+/// to say if it is not soon.
 pub(crate) fn stop_answer(
     core: &daimon_core::Core,
     conv: &ConversationId,
-    already: bool,
     reply: &ReturnAddress,
 ) -> Result<Option<String>, &'static str> {
-    if already {
-        // "Stopped. …" as "Already stopped. …".
-        let words = core.stopped_words(conv);
-        let rest = words.strip_prefix('S').unwrap_or(&words);
-        Ok(Some(format!("Already s{rest}")))
-    } else if told_at_home(core, conv, reply) {
+    if told_at_home(core, conv, reply) {
         Ok(None)
     } else if core.stop_confirmed(conv) {
         Ok(Some(core.stopped_words(conv)))
@@ -631,7 +661,6 @@ fn tell_stop(
     handle: &HostHandle,
     key: &str,
     conv: &ConversationId,
-    already: bool,
     reply: &ReturnAddress,
 ) -> Option<Result<(), CoreError>> {
     let mut tries = 10;
@@ -639,7 +668,10 @@ fn tell_stop(
         tries -= 1;
         let (key, conv, reply) = (key.to_owned(), conv.clone(), reply.clone());
         let told = call(handle, move |core, now| {
-            let text = match stop_answer(core, &conv, already, &reply) {
+            if core.applied(&key)? {
+                return Ok(true);
+            }
+            let text = match stop_answer(core, &conv, &reply) {
                 Err(_) if tries > 0 => return Ok(false),
                 Err(stopping) => Some(stopping.to_owned()),
                 Ok(text) => text,
