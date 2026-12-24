@@ -129,7 +129,7 @@ class Which(unittest.TestCase):
         self.addCleanup(setattr, open_topic, 'STATE', state)
         (at / 'gateway.toml').write_text('[interaction]\nhuman_id = 7\nchat_id = 100\ntopic_id = 1\n[[interaction.arbiter_topics]]\ntopic_id = 2\n')
         with contextlib.closing(sqlite3.connect(at / 'old')) as db, db:
-            db.executescript('CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, session_title TEXT, creator_user_id INTEGER, updated_at TEXT); CREATE TABLE turns(id, session_id)')
+            db.executescript('CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, session_title TEXT, creator_user_id INTEGER, updated_at TEXT); CREATE TABLE turns(id, session_id, status)')
             db.executemany("INSERT INTO sessions VALUES(?, 100, ?, 'T' || ?, 7, printf('%03d', ?))", [(t, t, t, t) for t in (1, 2, 9, 60, 61, 62)])
         self.at, moves = at, {'allow': [], 'stay': ['100:62'], 'models': {}, 'transcripts': {'claude': [str(at / 'claude')]}, 'sueno': '/s', 'writes': 'w', 'repairs': '100:9'}
         self.host = Host(at, {'moves': moves, 'gateway': str(at / 'gateway.toml'), 'old_store': str(at / 'old'), 'disk_gb': 0})
@@ -155,7 +155,7 @@ class Which(unittest.TestCase):
         self.assertEqual(self.measured, ['100:61', '100:60'], 'never the general, the arbiter, one that stays or one that is of the new core')
         self.assertEqual(self.host.given, ['100:61', '100:60'])
         with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
-            db.execute('INSERT INTO turns VALUES(5, 61)')
+            db.execute("INSERT INTO turns VALUES(5, 61, 'completed')")
         self.moves.measure = lambda *_: None
         self.moves.leave()
         self.assertEqual(self.host.given, ['100:60'], 'a turn since then: it has to be measured again')
@@ -166,14 +166,24 @@ class Which(unittest.TestCase):
             v = {'release': 'core-one', 'conf': self.moves.conf, 'at': now - ago, 'turn': None, 'moves': False, 'passes': n}
             self.assertEqual(self.moves.fresh(key, v), fresh, (n, ago))
         # Measured for real: a refusal that may pass counts, one that does not is as before, and a turn begins the count again.
-        why, moves = [move_topic.Passes('PENDING'), move_topic.Passes('PENDING'), OSError('busy'), Stays('its report'), move_topic.Passes('PENDING')], Moves(self.host, open_topic)
+        why, moves = [move_topic.Passes('PENDING'), move_topic.Passes('PENDING'), OSError('busy'), Stays('its report'), move_topic.Passes('PENDING'), subprocess.TimeoutExpired('report', 300)], Moves(self.host, open_topic)
         moves.goals = lambda _: (_ for _ in ()).throw(why.pop(0))
         self.host.entries = dict
         said = []
         while why:
             moves.measure(key, 'T')
             said.append(self.moves.verdict(key).get('passes'))
-        self.assertEqual(said, [1, 2, 3, None, 1])
+        self.assertEqual(said, [1, 2, 3, None, 1, None], 'one that took too long would take as long again')
+        # A turn of it at work refuses it at once, before what takes long; one of another Topic does not.
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute("INSERT INTO turns VALUES(5, 60, 'running'), (4, 60, 'completed')")
+        moves.goals = lambda key: self.fail(f'{key} was looked into')
+        moves.measure(key, 'T')
+        self.assertEqual((self.moves.verdict(key)['why'], self.moves.verdict(key)['passes']), ('PENDING: a turn of it has not ended in the old engine', 1))
+        self.assertFalse(moves.runs('100:61'))
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute("UPDATE turns SET status = 'completed'")
+        self.assertFalse(moves.runs(key))
 
     def test_with_only_no_other_moves(self):
         self.moves.conf = {**self.moves.conf, 'only': ['100:60', '100:62', '100:1']}

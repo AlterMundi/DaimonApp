@@ -19,7 +19,7 @@ import v1_acceptance  # noqa: E402
 
 COMMIT = 'a' * 40
 SCHEMA = '''
-CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, creator_user_id INTEGER);
+CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, creator_user_id INTEGER, cwd TEXT);
 CREATE TABLE incoming_updates(update_id INTEGER, payload_json TEXT, forwarded_origin_json TEXT, legacy_forward_context_json TEXT);
 CREATE TABLE conversation_inputs(human_id INTEGER, session_id INTEGER, doc TEXT);
 CREATE TABLE live_context(chat INTEGER, topic INTEGER);
@@ -35,11 +35,11 @@ CREATE TABLE interaction_instructions(id INTEGER, session_id INTEGER);
 CREATE TABLE arbiter_consultations(caller_chat INTEGER, caller_topic INTEGER, arbiter_chat INTEGER, arbiter_topic INTEGER);
 CREATE TABLE interaction_creations(entry_chat INTEGER, entry_topic INTEGER, doc TEXT, topic INTEGER);
 CREATE TABLE new_topic_harness(session_id INTEGER, harness TEXT);
-CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, execution_harness TEXT, native_thread_id TEXT);
+CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, execution_harness TEXT, native_thread_id TEXT, execution_native_scope TEXT);
 CREATE TABLE interaction_workflows(entry_chat INTEGER, entry_topic INTEGER);
 CREATE TABLE handoff_messages(chat_id INTEGER, thread_id INTEGER, message_id INTEGER, turn_id INTEGER, text TEXT);
 CREATE TABLE team_tasks(chat_id INTEGER, owner_topic INTEGER, created_by_topic INTEGER);
-INSERT INTO sessions VALUES(1, 100, 8, 100), (2, 100, 9, 100);
+INSERT INTO sessions VALUES(1, 100, 8, 100, NULL), (2, 100, 9, 100, NULL);
 '''
 
 
@@ -405,6 +405,61 @@ class Report(unittest.TestCase):
         r = self.make()
         self.assertEqual((r['settings']['mcp_servers'], r['evidence']['mcp:home']), (False, 1))
         self.assertIn('antigravity', r['mcp_servers']['lost'][0])
+
+    def test_the_servers_antigravity_had_are_read_from_its_worker_and_from_agys_own_files(self):
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, execution_native_scope) VALUES(1, 'antigravity', 'agy-cli/w')")
+        home, work = self.dir / 'home', self.dir / 'work/topic'
+        for d in (home / '.gemini/config', work, self.dir / 'work/.agents'):
+            d.mkdir(parents=True)
+        self.db.execute('UPDATE sessions SET cwd = ? WHERE id = 1', (str(work),))
+        own, profile = home / '.gemini/config/mcp_config.json', self.dir / 'agy.json'
+        fields = {'adapter': 'agy', 'home': str(home), 'cwd': str(home), 'sharedMemory': {'a': 1}, 'matrixStatusCommand': ['s'], 'matrixMessaging': {'a': 1}}
+        profile.write_text(json.dumps(fields))
+        own.write_text(json.dumps({'mcpServers': {'drive': {}, 'off': {'disabled': True}}}))
+        before = self.gateway.read_text()
+        route = f'[interaction.antigravity_foreground]\nagy_cli = true\nworker_command = ["n", "--profile", "{profile}"]\n'
+        self.gateway.write_text(before + route)
+        servers = self.dir / 'mcp.json'
+        servers.write_text(json.dumps({'servers': [{'name': n} for n in ('drive', 'dmk', 'matrix_chat', 'matrix_foundation')]}))
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+
+        def judge():
+            r = self.make()
+            return r['mcp_servers']['old'], r['mcp_servers']['lost'], r['settings']['mcp_servers'], r['home_publisher']['old_engine']
+        had = ['drive', 'hmk', 'matrix', 'matrix_chat']
+        self.assertEqual(judge(), (had, [], True, 'never'))
+        # One of its workspace, or of a directory above it, counts too; an empty file is one agy made.
+        above = self.dir / 'work/.agents/mcp_config.json'
+        above.write_text(json.dumps({'mcpServers': {'mail': {}}}))
+        self.assertEqual(judge()[1:3], (['mail'], False))
+        above.write_text('')
+        self.assertEqual(judge()[1:3], ([], True))
+        # A grant says that it had a Home publisher.
+        (self.dir / 'grants').mkdir()
+        profile.write_text(json.dumps({**fields, 'homePublisher': {'grants': str(self.dir / 'grants')}}))
+        self.assertEqual(judge()[3], 'never')
+        (self.dir / 'grants/1.json').write_text('{}')
+        self.assertEqual((judge()[1], judge()[3]), (['home_publisher'], 'had'))
+        profile.write_text(json.dumps(fields))
+        # What it cannot read is never none: plugins, a broken file, no profile, another route, a turn of another one.
+        unread = lambda: (len(judge()[1]) == 1 and judge()[1][0].startswith(report.UNKNOWN), judge()[2:])  # noqa: E731
+        held = (True, (False, 'unknown'))
+        (home / '.gemini/config/plugins/one').mkdir(parents=True)
+        self.assertEqual(unread(), held)
+        (home / '.gemini/config/plugins/one').rmdir()
+        self.assertEqual(judge(), (had, [], True, 'never'))
+        above.write_text('{')
+        self.assertEqual(unread(), held)
+        above.unlink()
+        self.gateway.write_text(before + route.replace('true', 'false'))
+        self.assertEqual(unread(), held)
+        self.gateway.write_text(before + route)
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, execution_native_scope) VALUES(1, 'antigravity', 'w')")
+        self.assertEqual(unread(), held)
+        self.db.execute("DELETE FROM turns WHERE execution_native_scope = 'w'")
+        self.assertEqual(judge(), (had, [], True, 'never'))
+        profile.unlink()
+        self.assertEqual(unread(), held)
 
     def test_a_host_with_no_codex_configuration_cannot_say_what_codex_had(self):
         (self.dir / 'codex/config.toml').unlink()

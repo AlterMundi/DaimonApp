@@ -259,6 +259,8 @@ RENAMED = {'gateway': None, 'hmk': ('hmk', 'dmk', 'dmk_recall'), 'matrix': ('mat
 # engine's two Claude workers and its Muse one name them alike.
 FIELDS = {'sharedDmk': 'hmk', 'matrixFoundation': 'matrix_foundation', 'matrixMessaging': 'matrix_chat',
           'matrixStatusCommand': 'matrix'}
+# The same of the worker that runs `agy`, for Antigravity.
+AGY_FIELDS = {'sharedMemory': 'hmk', 'matrixMessaging': 'matrix_chat', 'matrixStatusCommand': 'matrix'}
 # Servers this cannot name: they count as any, and nothing stands for them.
 UNKNOWN = 'unreadable: '
 CONSOLES = pathlib.Path.home() / '.config/dm-claude-console/topics.json'
@@ -275,6 +277,48 @@ def codex_servers():
     home = pathlib.Path(os.environ.get('CODEX_HOME') or pathlib.Path.home() / '.codex')
     native = tomllib.loads((home / 'config.toml').read_text()).get('mcp_servers', {})
     return {'matrix (messages)' if n == 'matrix' else n for n, server in native.items() if server.get('enabled') is not False}
+
+
+def agy_servers(home, workspaces):
+    """The MCP servers `agy` starts by itself, whoever runs it: those of its user directory and of
+    each workspace and the directories above it (docs/core-rewrite-entry.md, "Antigravity")."""
+    out = set()
+    above = {d for w in workspaces for d in (w, *w.parents)}
+    for own in (home / '.gemini/config', *(d / n for d in sorted(above) for n in ('.agents', '_agents'))):
+        try:
+            text = (own / 'mcp_config.json').read_text()
+        except (FileNotFoundError, NotADirectoryError):
+            text = ''
+        # An empty file is one that `agy` wrote itself: it names none.
+        native = json.loads(text).get('mcpServers') or {} if text.strip() else {}
+        out |= {n for n, server in native.items() if server.get('disabled') is not True}
+        if (own / 'plugins.json').exists() or (own / 'plugins').is_dir() and any((own / 'plugins').iterdir()):
+            out.add(f'{UNKNOWN}the plugins of Antigravity')
+    return out
+
+
+def antigravity_servers(db, config, chat, topic):
+    """What the old engine gives a topic on Antigravity: only its route through `agy` is read."""
+    at = {'chat': chat, 'topic': topic}
+    ran = {scope for harness, scope in db.execute(f'SELECT DISTINCT execution_harness, execution_native_scope FROM turns WHERE session_id IN {S}', at)
+           if FAMILIES.get(harness) == 'antigravity'}
+    worker = config.get('interaction', {}).get('antigravity_foreground') or {}
+    unread = {f'{UNKNOWN}the own list of antigravity'}
+    if worker.get('agy_cli') is not True or not all((scope or '').startswith('agy-cli/') for scope in ran):
+        return unread
+    try:
+        command = worker['worker_command']
+        profile = json.loads(pathlib.Path(command[command.index('--profile') + 1]).read_text())
+        if profile['adapter'] != 'agy':
+            return unread
+        sessions = db.execute(f'SELECT id, cwd FROM sessions WHERE id IN {S}', at).fetchall()
+        workspaces = {pathlib.Path(w) for w in (profile['cwd'], *(cwd for _, cwd in sessions if cwd))}
+        out = {n for field, n in AGY_FIELDS.items() if profile.get(field)} | agy_servers(pathlib.Path(profile['home']), workspaces)
+        if any(granted(profile.get('homePublisher'), session) for session, _ in sessions):
+            out.add('home_publisher')
+        return out
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return unread  # Never taken as none.
 
 
 def old_servers(db, gateway, consoles, chat, topic):
@@ -295,6 +339,9 @@ def old_servers(db, gateway, consoles, chat, topic):
             publisher = config['codex'].get('home_publisher')
             if publisher and publisher['chat_id'] == chat and granted(publisher, topic):
                 out.add('home_publisher')
+            continue
+        if family == 'antigravity':
+            out |= antigravity_servers(db, config, chat, topic)
             continue
         worker = config.get('interaction', {}).get(f'{family}_foreground') if family in ('claude', 'muse') else None
         if not worker:

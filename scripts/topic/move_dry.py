@@ -95,6 +95,9 @@ class Dry(Moves):
             raise Stays(f'no Topic is named as the model of one of {harness} (moves.models)')
         return self.t.Model(name)
 
+    def runs(self, key):
+        return False  # here all that holds it is wanted: its export says that one too
+
     def movable(self, bundle):
         return self.t.run(self.host.binaries / 'daimon-entry', 'movable', bundle, bundle.with_name('pending.json'), timeout=120)
 

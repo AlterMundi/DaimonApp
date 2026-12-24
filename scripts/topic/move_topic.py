@@ -274,6 +274,11 @@ class Moves:
         """The last turn the old engine ran in it: what was measured before that one may not be so any more."""
         return self.host.read(self.host.conf['old_store'], 'SELECT max(t.id) FROM turns t JOIN sessions s ON s.id = t.session_id WHERE s.chat_id = ? AND s.thread_id = ?', *key.split(':'))[0][0]
 
+    def runs(self, key):
+        """Whether a turn of it is at work or waits in the old engine: its report and its export take a while, and that one refuses it anyway."""
+        return bool(self.host.read(self.host.conf['old_store'], "SELECT 1 FROM turns t JOIN sessions s ON s.id = t.session_id WHERE s.chat_id = ? AND s.thread_id = ?"
+                                   " AND t.status IN ('queued', 'running', 'observing') LIMIT 1", *key.split(':')))
+
     def fresh(self, key, v):
         if (n := v.get('passes')) and v['at'] + min(SOON * 2 ** (min(n, 20) - 1), LOOKS) <= time.time():
             return False
@@ -577,6 +582,8 @@ class Moves:
         try:
             if key in self.host.entries():
                 raise Stays('somebody prepared an entry for it by hand')
+            if self.runs(key):
+                raise Passes('PENDING: a turn of it has not ended in the old engine')
             harness, session, reads, goals, sessions = self.goals(key)
             if self.lives(session):
                 raise Passes('a process of this host still has its native session')
@@ -594,7 +601,8 @@ class Moves:
             v['moves'] = True
         except (Stays, self.t.Refused, self.t.Broken, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
             v['why'] = f'{"" if isinstance(e, Stays) else type(e).__name__ + ": "}{e}'[-1800:]
-            if isinstance(e, (Passes, self.t.Broken, OSError, subprocess.SubprocessError)):
+            # One that took too long would take as long again.
+            if isinstance(e, (Passes, self.t.Broken, OSError, subprocess.SubprocessError)) and not isinstance(e, subprocess.TimeoutExpired):
                 v['passes'] = 1 + (before.get('passes', 0) if before.get('turn') == v['turn'] else 0)
         finally:
             v['seconds'] = round(time.time() - v['at'])
