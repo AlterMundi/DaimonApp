@@ -269,7 +269,9 @@ mod tests {
             "too early"
         );
         assert!(held.elapsed() < Duration::from_secs(4), "it waited again");
-        let long_ago = Instant::now().checked_sub(AGAIN).unwrap();
+        let long_ago = Instant::now()
+            .checked_sub(AGAIN)
+            .unwrap_or_else(|| panic!());
         trials.0.insert("notes".into(), State::Over(long_ago));
         while !trials.answers(&server(ANSWERS), &[], here(), soon()) {
             assert!(matches!(trials.0["notes"], State::Runs(_)));
@@ -355,6 +357,6 @@ mod tests {
             assert!(Instant::now() < limit, "not tried again");
             std::thread::sleep(Duration::from_millis(20));
         }
-        std::fs::remove_file(&mark).unwrap();
+        std::fs::remove_file(&mark).unwrap_or_else(|e| panic!("{e}"));
     }
 }
