@@ -1537,3 +1537,42 @@ fn a_renewed_session_gets_the_files_that_direct_it() {
     assert!(seed.contains("Continuity seed") && seed.contains("the role of now"));
     assert!(restorations(&s, "c2").1.is_empty());
 }
+
+/// A turn that compacts keeps what it was told of where its work left, and a
+/// receipt names the project the turn works for, never one that came back.
+#[test]
+fn a_compaction_keeps_the_project_of_the_work_that_asked() {
+    for (asker, at_once) in [(Some("beta"), true), (None, false)] {
+        let (mut s, source) = sim();
+        let (one, two) = two(&mut s);
+        if let Some(project) = asker {
+            works_for(&mut s, &one, project);
+        }
+        works_for(&mut s, &two, "alpha");
+        s.say("c1", "is it fine?");
+        let (turn, _, _) = start(&mut s, &one);
+        let op = consult("c2", ConsultScope::Conversation, Some("alpha"));
+        call(&mut s, &one, Some(&turn), op);
+        source.change("beta", &["NORTE.md"]);
+        if !at_once {
+            s.event(&one, AdapterEvent::Compacted { turn: None });
+        }
+        s.complete(&one, &turn, "asked");
+        s.serve(&two, "alpha says yes");
+        let (turn, _, _) = start(&mut s, &one);
+        if at_once {
+            compacts(&mut s, &one, &turn, "r1");
+            let project = told(back(&mut s, &one).expect("answered").1);
+            assert_eq!(project.id, "beta");
+            let left = "left at revision beta-0";
+            assert!(project.status.contains(left), "{}", project.status);
+            let request = RequestId::new("r1");
+            s.event(&one, AdapterEvent::Restored { request, bytes: 1 });
+        }
+        s.complete(&one, &turn, "fine");
+        let (pending, given) = restorations(&s, "c1");
+        assert_eq!((pending, given.len()), (None, 1), "{asker:?}");
+        let named = given[0].project.as_ref().map(|p| p.id.as_str());
+        assert_eq!(named, asker);
+    }
+}

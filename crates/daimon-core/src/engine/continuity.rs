@@ -441,8 +441,13 @@ impl Core {
         project: Option<&ProjectContext>,
         goal: bool,
     ) -> Option<String> {
-        let (given, block) =
+        let (mut given, block) =
             self.owed_after_compaction(sid, RestoreRoute::NextPrompt, project, goal)?;
+        // What only came back to the turn is not what it works for.
+        let works = self.state.turns.get(turn).and_then(|t| t.project.as_ref());
+        given
+            .project
+            .take_if(|p| works.is_none_or(|w| w.id != p.id));
         self.links.entry(sid.clone()).or_default().reseed = Some((turn.clone(), given));
         if block.is_none() && project.is_none() {
             // There is nothing to give, whatever becomes of the turn.

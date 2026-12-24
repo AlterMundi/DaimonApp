@@ -48,6 +48,8 @@ struct Again {
     request: RequestId,
     project: String,
     had: Option<String>,
+    /// Earlier revisions the work it goes on with left at.
+    began: Vec<Began>,
 }
 
 /// What a turn is worked for.
@@ -462,11 +464,13 @@ impl Core {
             return;
         };
         let (conv, owed) = (s.conversation.clone(), s.compacted.is_some());
-        let (project, had) = if let Some(t) = self.live_turn(sid) {
-            t.project.map_or((None, None), |p| (Some(p.id), p.revision))
+        let (project, had, began) = if let Some(t) = self.live_turn(sid) {
+            t.project.map_or((None, None, Vec::new()), |p| {
+                (Some(p.id), p.revision, p.began)
+            })
         } else {
             let of = self.state.conversations.get(&conv);
-            (of.and_then(|c| c.project.clone()), None)
+            (of.and_then(|c| c.project.clone()), None, Vec::new())
         };
         let Some(project) = project.filter(|_| owed && self.config.projects.is_some()) else {
             return self.restore(sid, request, None);
@@ -480,6 +484,7 @@ impl Core {
                 request,
                 project,
                 had,
+                began,
             },
         );
     }
@@ -501,6 +506,9 @@ impl Core {
                 status,
                 "\nThis turn was given it at {had}, and it moved since ({what}). What was done before now was done at {had}."
             );
+        }
+        for b in &a.began {
+            let _ = write!(status, "\n{}.", went_on(b));
         }
         ProjectContext {
             id: a.project.clone(),
