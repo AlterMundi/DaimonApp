@@ -54,6 +54,7 @@ decision, which says which rows are missing and how to clear each.
 import argparse
 import collections
 import contextlib
+import datetime
 import json
 import mmap
 import os
@@ -264,6 +265,8 @@ AGY_FIELDS = {'sharedMemory': 'hmk', 'matrixMessaging': 'matrix_chat', 'matrixSt
 # Servers this cannot name: they count as any, and nothing stands for them.
 UNKNOWN = 'unreadable: '
 CONSOLES = pathlib.Path.home() / '.config/dm-claude-console/topics.json'
+# Where Claude itself logs each MCP server it starts: WORKSPACE/mcp-logs-SERVER/START.jsonl, each line with its session.
+MCP_LOGS = pathlib.Path.home() / '.cache/claude-cli-nodejs'
 
 
 def granted(selection, topic):
@@ -455,6 +458,32 @@ def naming(path, word):
                 end = len(whole) if end < 0 else end
                 yield whole[whole.rfind(b'\n', 0, at) + 1:end]
                 at = whole.find(word, end)
+
+
+def logged_servers(db, session, chat, topic, known):
+    """The servers Claude logged for one of its sessions, for when its transcript is not
+    here; None if they do not say. Which it called is not there: all count. Those logs
+    write a name with `-` for any other mark: it is given as `known` has it."""
+    first, last = db.execute(f'SELECT min(started_at), max(coalesce(completed_at, started_at)) FROM turns WHERE native_thread_id = :session AND session_id IN {S}',
+                             {'chat': chat, 'topic': topic, 'session': session}).fetchone()
+    if not first:
+        return None
+    first, last = (datetime.datetime.fromisoformat(t).astimezone(datetime.UTC) for t in (first, last))
+    near, found = datetime.timedelta(minutes=10), {}
+    for file in MCP_LOGS.glob('*/mcp-logs-*/*.jsonl'):
+        try:
+            at = datetime.datetime.strptime(file.stem, '%Y-%m-%dT%H-%M-%S-%fZ').replace(tzinfo=datetime.UTC)
+        except ValueError:
+            continue
+        # A process that was there before its first turn may have served it.
+        if first - datetime.timedelta(days=1) <= at <= last + near and any(json.loads(line).get('sessionId') == session for line in naming(file, session.encode())):
+            name = file.parent.name.removeprefix('mcp-logs-')
+            found[name] = min(at, found.get(name, at))
+    # Those that begin after its first turn are what is left of them: they do not say it all.
+    if not found or min(found.values()) > first + near:
+        return None
+    named = {re.sub('[^A-Za-z0-9-]', '-', n): n for n in sorted(known)}
+    return {named.get(n, n) for n in found}
 
 
 # What Claude answers in the place of a server that it cannot sign in to: no call reached it.
@@ -762,12 +791,19 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
         found = [evidence(db, terms - servers, entry if place == measured[0] else None, human, *place) for place in measured]
         # Declared for a topic, or used by its session: it must have it. The rest
         # a session was offered (its account's connectors, a plugin's) is only named.
-        had, seen_there, refused, unread, gave, unknown = set(), {}, {}, set(), set(), set()
+        had, seen_there, refused, from_logs, unread, gave, unknown = set(), {}, {}, {}, set(), set(), set()
         for place in measured:
             for kept, new in zip((gave, unknown), old_publisher(db, gateway, consoles, *place), strict=True):
                 kept |= set(new)
             had |= old_servers(db, gateway, consoles, *place)
-            unread |= set(not_read(db, sessions, *place))
+            for harness, what in not_read(db, sessions, *place):
+                session = what.removeprefix('the claude session ')
+                logged = logged_servers(db, session, *place, {*listed(entry), *RENAMED, *FIELDS.values()}) if session != what else None
+                if logged is None:
+                    unread.add((harness, what))
+                else:
+                    from_logs[session] = sorted(logged)
+                    had |= logged
         # Only its own transcript tells what a Claude session used beyond its
         # configuration: one not read may have used any server.
         had |= {f'{UNKNOWN}{what}, not given with --session' for harness, what in unread if harness == 'claude'}
@@ -806,6 +842,8 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             'new_topic_door': door,
             'mcp_servers': {'old': sorted(had), 'new': sorted(listed(entry)), 'lost': missing,
                             'sessions_not_read': sorted(what for _, what in unread),
+                            # Its transcript is not here: what Claude's own logs of its servers name for it, called or not.
+                            'from_mcp_logs': from_logs,
                             'offered_unused': lost({n for n, calls in seen_there.items() if not calls} - had - set(refused), listed(entry)),
                             # It called these, and no call ever got past a sign-in that cannot be made: no capability it had.
                             'never_signed_in': {n: calls for n, calls in sorted(refused.items()) if n not in had}},
@@ -886,6 +924,8 @@ def main():
             print(f'not read, of another harness (its servers are not compared): {", ".join(other)}', file=sys.stderr)
         if servers['offered_unused']:
             print(f'its session was also offered, and never used: {", ".join(servers["offered_unused"])}', file=sys.stderr)
+        for session, names in servers['from_mcp_logs'].items():
+            print(f'the claude session {session} has no transcript here: its servers are read from the MCP logs: {", ".join(names)}', file=sys.stderr)
         if servers['never_signed_in']:
             print(f'it called these, and every call failed at a sign-in that cannot be made, so they are not asked of it: {json.dumps(servers["never_signed_in"])}', file=sys.stderr)
         if (arbiter := report['arbiter'])['consulted'] and not arbiter['now']:

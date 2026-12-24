@@ -35,7 +35,7 @@ CREATE TABLE interaction_instructions(id INTEGER, session_id INTEGER, phase TEXT
 CREATE TABLE arbiter_consultations(caller_chat INTEGER, caller_topic INTEGER, arbiter_chat INTEGER, arbiter_topic INTEGER);
 CREATE TABLE interaction_creations(entry_chat INTEGER, entry_topic INTEGER, doc TEXT, topic INTEGER);
 CREATE TABLE new_topic_harness(session_id INTEGER, harness TEXT);
-CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, execution_harness TEXT, native_thread_id TEXT, execution_native_scope TEXT);
+CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, execution_harness TEXT, native_thread_id TEXT, execution_native_scope TEXT, started_at TEXT, completed_at TEXT);
 CREATE TABLE interaction_workflows(entry_chat INTEGER, entry_topic INTEGER);
 CREATE TABLE handoff_messages(chat_id INTEGER, thread_id INTEGER, message_id INTEGER, turn_id INTEGER, text TEXT);
 CREATE TABLE team_tasks(chat_id INTEGER, owner_topic INTEGER, created_by_topic INTEGER);
@@ -73,6 +73,10 @@ class Report(unittest.TestCase):
         home = unittest.mock.patch.dict(os.environ, CODEX_HOME=str(codex))
         home.start()
         self.addCleanup(home.stop)
+        self.logs = self.dir / 'mcp-logs'
+        logs = unittest.mock.patch.object(report, 'MCP_LOGS', self.logs)
+        logs.start()
+        self.addCleanup(logs.stop)
 
     def say(self, topic=8, who=100, forwarded=None, direct=None, **message):
         self.n += 1
@@ -297,6 +301,38 @@ class Report(unittest.TestCase):
         # Declared for the topic, it is asked whatever became of its calls.
         self.owner.write_text(json.dumps({'mcpServers': {'plugin_x_drive': {}}}))
         self.assertEqual(judge((no, True))[:3], (['plugin_x_drive'], {}, False))
+
+    def test_a_session_with_no_transcript_is_read_from_claudes_own_mcp_logs(self):
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id, started_at, completed_at) VALUES"
+                        "(1, 'claude', 'one', '2026-11-28T01:57:09.560613109+00:00', '2026-11-28T03:55:03.768277937+00:00')")
+        (self.dir / 'topics.json').write_text('{}')
+        servers = self.dir / 'mcp.json'
+        servers.write_text(json.dumps({'servers': [{'name': 'dmk'}, {'name': 'matrix_foundation'}]}))
+        self.entry['adapter'] = {'mcp_servers': str(servers)}
+
+        def judge(*logs):
+            shutil.rmtree(self.logs, ignore_errors=True)
+            for server, at, session in logs:
+                file = self.logs / f'-w/mcp-logs-{server}/{at}.jsonl'
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(json.dumps({'debug': 'one', 'sessionId': session}) + '\n')
+            r = self.make()
+            return r['mcp_servers']['from_mcp_logs'], r['mcp_servers']['lost'], r['settings']['mcp_servers'], r['home_publisher']['old_engine']
+        start, late = '2026-11-28T01-57-12-432Z', '2026-11-28T03-09-18-000Z'
+        both = (('hmk', start, 'one'), ('matrix-foundation', start, 'one'))
+        self.assertEqual(judge(*both), ({'one': ['hmk', 'matrix_foundation']}, [], True, 'never'))
+        self.assertEqual(self.make()['mcp_servers']['sessions_not_read'], [])
+        # Called or not, one that they name counts.
+        self.assertEqual(judge(*both, ('plugin-x-mail', late, 'one'))[1:3], (['plugin-x-mail'], False))
+        self.assertEqual(judge(*both, ('home-publisher', late, 'one'))[1:], (['home_publisher'], False, 'had'))
+        # None, those of another session, or only what is left of them: it is as unreadable as before.
+        for logs in ((), (('hmk', start, 'two'),), (('hmk', late, 'one'),), (('hmk', 'what', 'one'),)):
+            self.assertEqual(judge(*logs), ({}, ['unreadable: the claude session one, not given with --session'], False, 'unknown'), logs)
+        # With its transcript, that is what is read.
+        judge(*both, ('plugin-x-mail', late, 'one'))
+        (self.dir / 'one.jsonl').write_text('{}')
+        r = self.make(sessions=[self.dir / 'one.jsonl'])['mcp_servers']
+        self.assertEqual((r['from_mcp_logs'], r['lost']), ({}, []))
 
     def test_a_turn_whose_instruction_was_never_sent_had_no_session(self):
         self.db.execute("INSERT INTO turns(id, session_id, execution_harness) VALUES(7, 1, 'claude')")

@@ -197,7 +197,10 @@ transcript tells which it used. So a topic that Claude ever served needs
 the servers they called, names those they were only offered, and, for each one not
 given, says so and does not set `mcp_servers`. Sessions of another harness are
 named as not read. A server whose every call failed at a sign-in that cannot be made
-is told apart (`never_signed_in`) and not asked: it was no capability. A turn with no
+is told apart (`never_signed_in`) and not asked: it was no capability. A Claude session
+whose transcript is not here is read from Claude's own logs of its MCP servers, if they
+go back to its first turn (`from_mcp_logs`): each server they name counts, called or
+not. With neither, it is one not given. A turn with no
 native session, whose instruction the old engine kept as never sent, was given none.
 
 Whether a topic has to be an arbiter is what the old engine's configuration says now
