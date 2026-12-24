@@ -1346,6 +1346,10 @@ pub struct Consultation {
     /// `declined` before a withdrawal existed was only closed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withdrawn: bool,
+    /// What is asked is this change of the other conversation's goal, which
+    /// its core applies (`question` says it in words).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_change: Option<crate::contract::TopicGoalChange>,
 }
 
 impl Consultation {

@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use daimon_core::contract::TopicGoalChange;
 use daimon_core::host::HostHandle;
 use daimon_core::model::HumanParent;
 use daimon_engine_flag::{ConversationKey, Engine, request_content};
@@ -63,6 +64,10 @@ pub(crate) struct SessionRequest {
     pub depth: u32,
     #[serde(skip)]
     pub arbiter: bool,
+    /// The change of this conversation's goal it asks for, from that same
+    /// record.
+    #[serde(skip)]
+    pub goal: Option<TopicGoalChange>,
 }
 
 /// Opens the socket: mode 0600 in a directory only this user enters.
@@ -233,6 +238,9 @@ fn chained(request: &SessionRequest, author: &Value) -> SessionRequest {
             .and_then(|d| u32::try_from(d).ok())
             .unwrap_or(0),
         arbiter: author["arbiter"] == true,
+        goal: serde_json::from_value(author["goal"].clone())
+            .ok()
+            .flatten(),
         ..request.clone()
     }
 }

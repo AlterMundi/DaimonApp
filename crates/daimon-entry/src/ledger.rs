@@ -266,7 +266,7 @@ fn direct_obligation(c: &Consultation, r: &Request, to: &ConversationKey) -> (Ob
         // five-hop limit and an arbiter's scope across entries.
         author: json!({"kind": "session_request", "consultation": c.id.as_str(), "from": from,
             "direct": true, "parent_original": r.body["parent"], "depth": c.depth,
-            "arbiter": c.scope == ConsultScope::Arbiter}),
+            "arbiter": c.scope == ConsultScope::Arbiter, "goal": c.goal_change}),
         state: "open".into(),
         epoch: String::new(),
     };
