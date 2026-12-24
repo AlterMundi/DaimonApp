@@ -165,7 +165,7 @@ fn acceptance_in(conn: &Connection, h: &Handover) -> Result<Value, FlagError> {
 }
 
 /// Why this acceptance does not let its conversation go to the new core: it is
-/// over, its key is another spelling of a topic's, or a word of it let another
+/// over, the class that it is of was stopped, its key is another spelling of a topic's, or a word of it let another
 /// loss go already. Asked by whoever changes
 /// the owner, in that same transaction.
 fn unfit(
@@ -177,7 +177,26 @@ fn unfit(
     if let Some(why) = over(accepted, now) {
         return Ok(Some(why));
     }
+    // One stopped after this conversation was accepted by it, too.
+    if let Some(class) = accepted["class"].as_str()
+        && let Some(kept) = kept_in(conn, class)?
+        && kept["commit"] == accepted["commit"]
+        && let Some(why) = kept["stopped"].as_str()
+    {
+        return Ok(Some(stopped(why)));
+    }
     spent(conn, key, accepted)
+}
+
+fn stopped(why: &str) -> String {
+    format!("moves of its class are stopped: {why}")
+}
+
+fn kept_in(conn: &Connection, key: &str) -> Result<Option<Value>, FlagError> {
+    let text: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .optional()?;
+    Ok(text.map(|t| serde_json::from_str(&t)).transpose()?)
 }
 
 fn words(accepted: &Value) -> Option<&serde_json::Map<String, Value>> {
@@ -513,8 +532,9 @@ impl FlagStore {
     }
 
     /// Whoever opens the entries of the topics born here worked at `now`
-    /// (`scripts/topic/open_topic.py`, #1778).
+    /// (`scripts/topic/open_topic.py`, #1778), with the release of this binary.
     pub fn opener_worked(&mut self, now: u64) -> Result<(), FlagError> {
+        self.keep("opener_commit", &json!(crate::acceptance::commit()))?;
         self.conn.execute(
             "INSERT INTO meta(key, value) VALUES('opener_worked_at', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -622,11 +642,7 @@ impl FlagStore {
 
     /// What is kept under `key`, which only this version writes.
     fn kept(&self, key: &str) -> Result<Option<Value>, FlagError> {
-        let text: Option<String> = self
-            .conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
-            .optional()?;
-        Ok(text.map(|t| serde_json::from_str(&t)).transpose()?)
+        kept_in(&self.conn, key)
     }
 
     fn keep(&self, key: &str, value: &Value) -> Result<(), FlagError> {
@@ -646,14 +662,20 @@ impl FlagStore {
         let here = crate::acceptance::commit();
         let kept = self.kept(&topic.id)?.filter(|k| k["commit"] == here);
         if let Some(why) = kept.as_ref().and_then(|k| k["stopped"].as_str()) {
-            return Err(refused(format!("moves of its class are stopped: {why}")));
+            return Err(refused(stopped(why)));
         }
-        if let Some(kept) = kept.filter(|k| over(k, now).is_none()) {
-            return Ok(serde_json::from_value(kept)?);
-        }
-        let accepted = topic.judged.map_err(refused)?;
-        self.keep(&topic.id, &serde_json::to_value(&accepted)?)?;
-        Ok(accepted)
+        let accepted = if let Some(kept) = kept.filter(|k| over(k, now).is_none()) {
+            serde_json::from_value(kept)?
+        } else {
+            let accepted = topic.judged.map_err(refused)?;
+            self.keep(&topic.id, &serde_json::to_value(&accepted)?)?;
+            accepted
+        };
+        // Whose report judged the class, and which one put this topic in it.
+        Ok(Accepted {
+            topic_report_sha256: Some(topic.report_sha256),
+            ..accepted
+        })
     }
 
     /// Stops the moves of a class in this release, or lets them go on.
@@ -683,7 +705,9 @@ impl FlagStore {
     }
 
     /// Whether a common topic, one a person opens, may be born here now: the
-    /// acceptance report of its class is valid.
+    /// acceptance report of its class is valid, and is of the release that the
+    /// opener runs now. After another one is installed none is born until the
+    /// class is judged again with it.
     pub fn common_topic_accepted(&self, now: u64) -> Result<bool, FlagError> {
         let class = self.kept("common_topic")?;
         let Some(class) = class.as_ref().and_then(|c| c["class"].as_str()) else {
@@ -691,6 +715,11 @@ impl FlagStore {
         };
         Ok(self
             .kept(class)?
+            .filter(|k| k["commit"].is_string())
+            .filter(|k| {
+                self.kept("opener_commit")
+                    .is_ok_and(|c| c.as_ref() == Some(&k["commit"]))
+            })
             .is_some_and(|k| k["stopped"].is_null() && over(&k, now).is_none()))
     }
 

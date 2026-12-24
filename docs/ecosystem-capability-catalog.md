@@ -142,8 +142,10 @@ without a report is given one (`topic_acceptance.py ... --for HANDOVER`,
 `daimon-engine-flag STORE accepted ID REPORT`): the first topic of a class in a
 release is judged as above, and for a day that judgement stands for the others of
 the class, each of which still has its own uses measured. The command refuses each
-topic whose class has no valid report for this commit. `class-stop` holds the
-moves of one class, `class-go` lets them go on, `classes` lists them. A topic with
+topic whose class has no valid report for this commit. The record of a move has
+both digests, of the class's report and of the topic's own. `class-stop` holds the
+moves of one class, also of a topic that was accepted before and has not changed
+its owner; `class-go` lets them go on, `classes` lists them. A topic with
 something that is its own needs its own report (`--own`), and so does one with a
 word of the person: an MCP server that its session used and the entry lacks, say,
 or a session nobody read. The conversation of a report of its own is judged alone.

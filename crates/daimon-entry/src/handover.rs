@@ -675,6 +675,7 @@ mod tests {
             words: std::collections::BTreeMap::new(),
             until: u64::MAX,
             class: None,
+            topic_report_sha256: None,
         }
     }
 

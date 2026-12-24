@@ -136,6 +136,7 @@ fn a_handover_begun_some_other_way_does_not_flip_and_can_be_aborted() {
             words: std::collections::BTreeMap::new(),
             until: u64::MAX,
             class: None,
+            topic_report_sha256: None,
         });
         let id = {
             let mut s = FlagStore::open(&path).unwrap();
@@ -174,6 +175,7 @@ fn a_report_that_ended_meanwhile_does_not_flip_and_never_holds_a_flipped_one() {
         words: std::collections::BTreeMap::new(),
         until: 100,
         class: None,
+        topic_report_sha256: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let mut s = FlagStore::open(&dir.path().join("flag.sqlite")).unwrap();
@@ -231,6 +233,7 @@ fn the_time_spent_waiting_for_the_store_counts() {
         words: std::collections::BTreeMap::new(),
         until: 100,
         class: None,
+        topic_report_sha256: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("flag.sqlite");
@@ -284,6 +287,7 @@ fn letting_go(words: &[(&str, &str)]) -> Accepted {
             .collect(),
         until: u64::MAX,
         class: None,
+        topic_report_sha256: None,
     }
 }
 
@@ -395,6 +399,7 @@ fn a_word_serves_the_same_move_again_and_no_attempt_uses_it() {
     let ended = Accepted {
         until: 5,
         class: None,
+        topic_report_sha256: None,
         ..word.clone()
     };
     let other = ConversationKey::new("100:9");
@@ -608,7 +613,7 @@ fn only_a_birth_passes_with_rows_not_shown() {
 fn a_class_is_what_its_topics_use() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("flag.sqlite");
-    let flag = FlagStore::open(&path).unwrap();
+    let mut flag = FlagStore::open(&path).unwrap();
     let whole: Value =
         serde_json::from_str(&std::fs::read_to_string(report(dir.path(), false)).unwrap()).unwrap();
     let of = |key: &str, uses: &[&str], change: &dyn Fn(&mut Value)| {
@@ -656,6 +661,7 @@ fn a_class_is_what_its_topics_use() {
             words: std::collections::BTreeMap::default(),
             until: now() + 60_000,
             class: Some(topic.id.clone()),
+            topic_report_sha256: None,
         }),
         ..topic
     };
@@ -666,19 +672,40 @@ fn a_class_is_what_its_topics_use() {
         ("r1", "r1")
     );
     assert_eq!(second.class.as_deref(), Some(id.as_str()));
+    // Each has its own report beside the class's.
+    let own = [&first, &second].map(|a| a.topic_report_sha256.clone().unwrap());
+    assert_eq!(
+        own,
+        [more.report_sha256.clone(), more.report_sha256.clone()]
+    );
+    assert_ne!(own[0], "r1");
+
     assert!(flag.class_accepted(lacking(other), now()).is_err());
     // It is the common topic's class: a person's topic may be born here while
     // it holds and nothing stops it.
     assert!(!flag.common_topic_accepted(now()).unwrap());
     flag.common_topic(first.class.as_deref()).unwrap();
+    // Only for the release that the opener runs.
+    assert!(!flag.common_topic_accepted(now()).unwrap());
+    flag.opener_worked(now()).unwrap();
     assert!(flag.common_topic_accepted(now()).unwrap());
     assert!(!flag.common_topic_accepted(now() + 120_000).unwrap());
+    // One accepted by its class before the class was stopped does not flip.
+    let moving = flag
+        .begin(&ConversationKey::new("100:35"), Engine::New, now(), 60_000)
+        .unwrap();
+    flag.accept(&moving.id, &second, now()).unwrap();
+    assert_eq!(flag.unaccepted(&moving.id, now()).unwrap(), None);
     flag.class_stop(&id, Some("its scenario failed")).unwrap();
+    let why = flag.unaccepted(&moving.id, now()).unwrap().unwrap();
+    assert!(why.contains("its scenario failed"), "{why}");
+    assert!(flag.accept(&moving.id, &second, now()).is_err());
     assert!(!flag.common_topic_accepted(now()).unwrap());
     let why = flag.class_accepted(shown(more.clone()), now()).unwrap_err();
     assert!(why.to_string().contains("its scenario failed"), "{why}");
     flag.class_stop(&id, None).unwrap();
     assert!(flag.class_accepted(more, now()).is_ok());
+    assert_eq!(flag.unaccepted(&moving.id, now()).unwrap(), None);
 }
 
 /// A handover that began without a report flips only once it was given one

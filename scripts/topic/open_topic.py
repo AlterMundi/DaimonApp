@@ -32,7 +32,6 @@ OFF unless its configuration exists (default ~/.config/daimon-core/open-topic.js
   disk_gb      free disk (55)
   idle_days    days without use after which one it opened is stopped (14)
   ports        the first and the last port for the relays and the entries ([18840, 18999])
-  acceptance   the command of the acceptance report (scripts/topic_acceptance.py of the release)
 
   alerts       the alerts of an entry, for when the model's cannot be read; of any entry of this host by default
 
@@ -346,8 +345,8 @@ class Host:
                                                    'said': (done.stdout + done.stderr).strip()[-40000:]}, indent=1) + '\n')
 
     def report(self, key, entry, out, release, given_to, *more):
-        command = self.conf.get('acceptance') or [sys.executable, '-B', RELEASES / release / 'scripts/topic_acceptance.py']
-        return run(*command, key, '--for', given_to, '--entry', entry, '--flag', RELEASES / release / 'bin/daimon-engine-flag', '--store', self.conf['old_store'],
+        # The release's own, never another: a class is only as good as the report that measures it.
+        return run(sys.executable, '-B', RELEASES / release / 'scripts/topic_acceptance.py', key, '--for', given_to, '--entry', entry, '--flag', RELEASES / release / 'bin/daimon-engine-flag', '--store', self.conf['old_store'],
                    '--gateway', self.conf['gateway'], '--out', out, *more, timeout=300)
 
     def accept(self, at, key, release):
