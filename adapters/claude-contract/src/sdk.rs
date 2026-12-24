@@ -227,6 +227,9 @@ pub struct Sdk {
     /// asked for the first time which of them it connected.
     given_servers: Vec<String>,
     connecting: bool,
+    /// The model of the last message of the session and how many tokens of
+    /// context it read and wrote.
+    context: Option<(String, u64)>,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Value>>,
 }
@@ -433,6 +436,13 @@ impl Sdk {
             }
         }
         kit.report_models(&models);
+        kit.report(
+            "harness.json",
+            &offers(&init["response"]["response"], &kit.version),
+        );
+        if !self.resuming {
+            kit.report("context.json", &json!({}));
+        }
         self.proc = Some(p);
         self.workspace.clone_from(workspace);
         self.waking = None;
@@ -1150,6 +1160,9 @@ impl Sdk {
                 } else {
                     self.works();
                     self.message = v["message"]["id"].as_str().unwrap_or_default().into();
+                    if v["parent_tool_use_id"].is_null() {
+                        self.context = context(&v["message"]).or(self.context.take());
+                    }
                     let content = &v["message"]["content"];
                     let tools = transcript::tools(content, "tool_use", "id");
                     let ran = !tools.is_empty();
@@ -1210,6 +1223,12 @@ impl Sdk {
                     return self.woke(v);
                 }
                 out.extend(ids.into_iter().filter_map(|id| self.settled(id, true)));
+                if let Some((model, used)) = &self.context
+                    && let Some(window) = window(&v["modelUsage"], model)
+                {
+                    let used = *used;
+                    out.push(Native::Context { used, window });
+                }
                 let end = if v["terminal_reason"] == "hook_stopped" && !self.interrupting {
                     transcript::hook_stopped()
                 } else if v["is_error"] != true && v["subtype"] == "success" {
@@ -1385,6 +1404,54 @@ impl Sdk {
             p.kill();
         }
     }
+}
+
+/// The frames of Claude that this adapter was read against, as
+/// `tests/core_routes/claude_tasks_real.py` records them: the version they
+/// are of is the one place that says which Claude is qualified.
+const SAMPLE: &str = include_str!("../tests/samples/claude-tasks.json");
+
+/// What Claude said of itself as it started: its version, beside the
+/// qualified one and how to qualify another, and the models and commands it
+/// offers. `asked` is what its executable said, for a Claude that does not.
+fn offers(init: &Value, asked: &str) -> Value {
+    let sample: Value = serde_json::from_str(SAMPLE).unwrap_or_default();
+    let asked = asked.split_whitespace().next().unwrap_or("unknown");
+    let names = |list: &Value, key: &str| -> Vec<Value> {
+        let all = list.as_array().into_iter().flatten();
+        all.map(|x| x[key].clone())
+            .filter(Value::is_string)
+            .collect()
+    };
+    json!({
+        "version": init["claude_code_version"].as_str().unwrap_or(asked),
+        "qualified": sample["claude"],
+        "requalify": "Run tests/core_routes/claude_tasks_real.py with the version that runs. If it says the same, record the sample again with it (adapters/claude-contract/tests/samples/claude-tasks.json), which qualifies it; if not, the adapter has to learn the difference first.",
+        "models": names(&init["models"], "value"),
+        "commands": names(&init["commands"], "name"),
+    })
+}
+
+/// The context a message of the model read and wrote, with its model.
+fn context(message: &Value) -> Option<(String, u64)> {
+    let u = &message["usage"];
+    let of = |key: &str| u[key].as_u64().unwrap_or(0);
+    let read = u["input_tokens"].as_u64()?
+        + of("cache_read_input_tokens")
+        + of("cache_creation_input_tokens");
+    Some((
+        message["model"].as_str()?.into(),
+        read + of("output_tokens"),
+    ))
+}
+
+/// The context window of this model, as a result names it (`NAME[1m]` too).
+fn window(usage: &Value, model: &str) -> Option<u64> {
+    let mut all = usage.as_object()?.iter();
+    let (_, of) = all.find(|(name, of)| {
+        name.split('[').next() == Some(model) || of["canonicalModel"] == *model
+    })?;
+    of["contextWindow"].as_u64().filter(|w| *w > 0)
 }
 
 /// Asks Claude's process something, and waits for its answer until then.

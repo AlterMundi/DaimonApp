@@ -500,7 +500,8 @@ async function run(o) {
       const sub = m.request?.subtype;
       if (sub === 'initialize') {
         q.initializationResult()
-          .then((init) => respond(id, { commands: init?.commands ?? [], models: init?.models ?? [] }))
+          .then((init) => respond(id, { commands: init?.commands ?? [], models: init?.models ?? [],
+            claude_code_version: init?.claude_code_version }))
           .catch((e) => fail(id, e));
       } else if (sub === 'interrupt') {
         fences += 1;

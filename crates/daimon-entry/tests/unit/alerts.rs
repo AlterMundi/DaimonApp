@@ -1045,6 +1045,47 @@ fn a_hold_for_slow_failures_is_an_incident_until_a_turn_completes() {
     assert_eq!(step(&mut state, &o, now + 601 * MIN).len(), 1);
     o.turns.push(turn(4, S1, now + 602 * MIN, completed()));
     assert!(step(&mut state, &o, now + 603 * MIN).is_empty());
+}
+
+/// Another version opens one episode, says what to do to operations and ends
+/// when they match; with no report since a restart it stays as it is.
+#[test]
+fn a_version_that_is_not_qualified_is_one_episode() {
+    let report =
+        |v: &str| json!({ "version": v, "qualified": "2", "requalify": "Record it again." });
+    let mut state = State::default();
+    let mut at = 1_000;
+    let mut look = |state: &mut State, r: Option<&Value>| {
+        at += 1_000;
+        let found = version(r, state, None).map(|why| (Kind::HarnessVersion, why));
+        decide(
+            &alerts(),
+            &topic(),
+            state,
+            &found.into_iter().collect(),
+            None,
+            at,
+        );
+        state.outbox.len()
+    };
+    assert_eq!(look(&mut state, None), 0);
+    assert_eq!(look(&mut state, Some(&report("2"))), 0);
+    assert_eq!(look(&mut state, Some(&report("3"))), 1);
+    assert_eq!(look(&mut state, Some(&report("4"))), 1);
+    assert_eq!(look(&mut state, None), 1);
+    let open = &state.outbox[0].payload;
+    let summary = open["summary"].as_str().unwrap_or_default();
+    assert!(summary.contains("3 runs, 2 is qualified"), "{open}");
+    assert_eq!(open["action"], "Record it again.");
+    assert_eq!(person(&state, None), None);
+    // The conversation moved to another harness, which reports none: it ends.
+    let mut moved = state.clone();
+    for open in moved.active.values_mut() {
+        open.harness = Some("one".into());
+    }
+    assert!(version(None, &moved, Some("one")).is_some() && version(None, &moved, None).is_some());
+    assert_eq!(version(None, &moved, Some("other")), None);
+    assert_eq!(look(&mut state, Some(&report("2"))), 2);
     assert!(state.active.is_empty());
 }
 

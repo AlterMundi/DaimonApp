@@ -18,6 +18,9 @@
 //!   ([`startup_refused`]: opened before the refusal, resolved by the next
 //!   start that serves);
 //! - `loop_brake`: the loop brake paused the conversation or its goal;
+//! - `harness_version`: the harness runs a version other than the one its
+//!   adapter was qualified with, by the adapter's own report. The turns run;
+//!   it says how to qualify the version, and ends when they match;
 //! - `goal_recovery`: the active goal's own continuations (its revision, its
 //!   session) keep failing for `goal_after_seconds` from the first failure
 //!   observed; a new revision or session supersedes the chain.
@@ -126,6 +129,7 @@ fn goal_after() -> u64 {
 pub(crate) enum Kind {
     TopicTurns,
     SessionStart,
+    HarnessVersion,
     Identity,
     LoopBrake,
     GoalRecovery,
@@ -136,6 +140,7 @@ impl Kind {
         match self {
             Kind::TopicTurns => "topic_turns",
             Kind::SessionStart => "session_start",
+            Kind::HarnessVersion => "harness_version",
             Kind::Identity => "identity",
             Kind::LoopBrake => "loop_brake",
             Kind::GoalRecovery => "goal_recovery",
@@ -156,6 +161,9 @@ pub(crate) struct Active {
     /// The bounded reason class it opened with (what the person is told).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// For a harness's version: the harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
     /// The general this incident's notices go to, decided with its open and
     /// kept for its whole life, its resolution included (#1848 r3): `to`
     /// None with `pinned` is a decision to tell no general. A general named
@@ -423,6 +431,23 @@ fn turns_failing(
     (recent && within >= FAILURE_STREAK).then_some(why)
 }
 
+/// Another version than the qualified one, from the harness's `report`: the two,
+/// and in a second line what the adapter says to do about it. With no report
+/// since the adapter started, an open episode stays as it is, while the
+/// conversation is `on` the harness it is of.
+pub(crate) fn version(report: Option<&Value>, state: &State, on: Option<&str>) -> Option<String> {
+    if let Some(r) = report {
+        crate::status::other_version(r).map(|(runs, qualified)| {
+            let todo = r["requalify"].as_str().unwrap_or_default();
+            format!("{runs} runs, {qualified} is qualified\n{todo}")
+        })
+    } else {
+        let open = state.active.get(&Kind::HarnessVersion)?;
+        let moved = on.is_some() && open.harness.is_some() && open.harness.as_deref() != on;
+        open.reason.clone().filter(|_| !moved)
+    }
+}
+
 /// When the newest failure of the current session finished, or the core held
 /// the conversation for one.
 fn newest_failure(obs: &Observation, conversation: &str) -> Option<u64> {
@@ -453,6 +478,10 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         Kind::TopicTurns => (
             format!("Turns in the new-core topic {name} keep failing ({FAILURE_STREAK} or more in a row, no completed turn between them). Reason class: {reason}."),
             "Inspect the topic's turn outcomes (/v1/observe of its entry) and its harness. The human's messages are retained; this notice starts no work.".into(),
+        ),
+        Kind::HarnessVersion => (
+            format!("The new-core topic {name} runs a harness version that is not the qualified one: {}. Its turns run; what the adapter reads of it may have changed, and a report or a Stop could be lost without a word.", reason.lines().next().unwrap_or_default()),
+            reason.lines().skip(1).collect(),
         ),
         Kind::SessionStart => (
             format!("The session of the new-core topic {name} does not open ({FAILURE_STREAK} or more attempts in a row): it answers nothing."),
@@ -589,6 +618,7 @@ pub(crate) fn decide(
                     .then_some(newest_failure)
                     .flatten(),
                 reason: Some(reason.clone()),
+                harness: None,
                 pinned: true,
                 to: topic.general.map(str::to_string),
             },
@@ -985,12 +1015,20 @@ pub(crate) fn run(
                 goal_after_ms,
             );
             let newest = newest_failure(&obs, &conv);
-            (found, newest, next, now)
+            let on = obs.conversations.iter().find(|c| c.id.as_str() == conv);
+            (found, newest, next, now, on.and_then(|c| c.harness.clone()))
         }) else {
             return;
         };
-        let (found, newest, mut next, at) = observed;
+        let (mut found, newest, mut next, at, on) = observed;
+        let harness = reports.latest("harness.json");
+        if let Some(why) = version(harness.as_ref(), &next, on.as_deref()) {
+            found.insert(Kind::HarnessVersion, why);
+        }
         decide(a, &topic, &mut next, &found, newest, at);
+        if let (Some(open), Some(report)) = (next.active.get_mut(&Kind::HarnessVersion), harness) {
+            open.harness = report["harness"].as_str().map(str::to_string);
+        }
         if next != state {
             state = next;
             dirty = true;
