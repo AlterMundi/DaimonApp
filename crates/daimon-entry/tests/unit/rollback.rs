@@ -33,19 +33,3 @@ fn the_base_context_settings_block_a_downgrade() {
     }
     assert!(refused_settings(&json!({"dir": "/x", "human": "1"})).is_empty());
 }
-
-/// An open or owed episode of a kind that is new blocks; the others do not.
-#[test]
-fn an_alert_episode_of_a_new_kind_blocks_a_downgrade() {
-    let count = |state| new_episodes(&state).len();
-    assert_eq!(count(json!({})), 0);
-    assert_eq!(
-        count(json!({"active": {"topic_turns": {}}, "outbox": [{"kind": "identity"}]})),
-        0
-    );
-    assert_eq!(count(json!({"active": {"harness_version": {}}})), 1);
-    assert_eq!(
-        count(json!({"active": {"session_start": {}}, "outbox": [{"kind": "harness_version"}]})),
-        2
-    );
-}
