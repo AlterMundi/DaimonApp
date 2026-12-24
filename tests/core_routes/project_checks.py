@@ -271,6 +271,9 @@ def compacted():
         [back] = wait('the answer at Alpha', lambda: answers(alpha, 'Beta') or answers(alpha, beta.key), 40)
         assert 'It goes' in back['text'] and 'compacted while it worked' in back['text'], back
         assert len([p for p in prompts(beta) if CRITERION in p]) == 1
+        # In a turn of its own: the fixture reads no question that enters one.
+        wait('the turn that reads it', lambda: any(
+            back['id'] in t['originals'] and t['state'] == 'finished' for t in alpha.observe()['turns']), 40)
         alpha.say(ask % ('', 'Still'))
         wait('the second answer', lambda: any(
             'Still' in a['text'] for a in answers(alpha, 'Beta') or answers(alpha, beta.key)), 40)
