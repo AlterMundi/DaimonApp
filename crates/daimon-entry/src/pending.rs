@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 
 use daimon_core::engine::{Blocked, Ended, HeldRequest, Incoming, Settled};
 use daimon_core::ids::{ConversationId, Timestamp};
-use daimon_core::model::{Audience, Author, DeliveryKind, ReturnAddress, Surface};
+use daimon_core::model::{Audience, DeliveryKind, DeliveryState, ReturnAddress, Surface};
 use daimon_core::segment::shortened;
 use daimon_core::{Core, CoreError};
 
@@ -170,7 +170,8 @@ fn only_shows(text: &str) -> bool {
 /// can be done with what waits now.
 pub(crate) fn buttons(core: &Core, conv: &ConversationId, view: &View) -> Option<Value> {
     let button = |text: String, command: String| {
-        (command.len() <= CARRIED).then(|| json!({"text": text, "callback_data": command}))
+        let data = carried(conv, command);
+        (data.len() <= CARRIED).then(|| json!({"text": text, "callback_data": data}))
     };
     let named = |state: &str, number: &str, what: &str, id: &str| {
         let what = shortened(what.trim(), BUTTON, "…").replace('\n', " ");
@@ -359,29 +360,82 @@ pub(crate) fn reply(
     core.notify(now, to, told)
 }
 
-/// The one shown by this bot's message, where it shows one.
-pub(crate) fn shown_as(core: &Core, message: &str) -> Option<String> {
-    view(&core.notice_shown(Surface::Telegram, message)?.text)?.item()
+/// What a Stop leaves for [`asked_for`]: the number of the newest id then.
+const STOPPED: &str = "pending-answer-ended";
+
+/// A Stop ends the wait for an answer that was asked for before it.
+pub(crate) fn stopped(core: &mut Core, now: Timestamp) -> Result<(), CoreError> {
+    let newest = core.sequence().to_string();
+    core.set_mark(now, STOPPED, newest)
 }
 
 /// The one whose answer was asked for with its button, where this is the
 /// person's next text in the Topic: some Telegram clients do not make it a
-/// reply. A Stop, an hour or any other message of theirs ends the wait.
+/// reply. The question must have been in the chat when they wrote: it was
+/// published, and the text's message number is greater than its own. An hour,
+/// a Stop, any other message of theirs or another one opened ends the wait.
 pub(crate) fn asked_for(
     core: &Core,
     now: Timestamp,
     conv: &ConversationId,
-    person: &Author,
-) -> Option<String> {
-    let seen = core.observe().conversations;
-    if seen.iter().any(|c| &c.id == conv && c.stopped) {
-        return None;
-    }
+    text: &Incoming,
+) -> Result<Option<String>, CoreError> {
     let since = Timestamp(now.0.saturating_sub(ASKED_FOR_MS));
-    let asks = |text: &str| matches!(view(text), Some(View::Write(_)));
-    let asked = core.notice_unanswered(conv, (Surface::Telegram, person), since, asks)?;
-    let item = view(&asked.text)?.item()?;
-    core.blocked_item(conv, &item).map(|b| b.id.0)
+    let mut opened = Vec::new();
+    let asked = core
+        .notices_here(conv, Surface::Telegram, since)
+        .into_iter()
+        .find_map(|d| match view(&d.text)? {
+            View::Write(item) => Some((d, item)),
+            View::One(item) if d.text.starts_with(CARD) => {
+                opened.push(item);
+                None
+            }
+            _ => None,
+        });
+    let Some((question, item)) = asked else {
+        return Ok(None);
+    };
+    let number = |m: Option<&String>| m.and_then(|m| m.parse::<i64>().ok());
+    let shown = match &question.state {
+        DeliveryState::Published { message, .. } => number(message.as_ref()),
+        _ => None,
+    };
+    let written = number(text.return_address.message.as_ref());
+    let (Some(shown), Some(written)) = (shown, written) else {
+        return Ok(None);
+    };
+    let digits = question
+        .id
+        .0
+        .trim_start_matches(|c: char| !c.is_ascii_digit());
+    let made = digits.parse::<u64>().unwrap_or(0);
+    let stop = core.mark(STOPPED)?.and_then(|n| n.parse::<u64>().ok());
+    let ended = stop.is_some_and(|stop| made <= stop)
+        || opened.iter().any(|other| *other != item)
+        || core.wrote_after(conv, (Surface::Telegram, &text.author), shown);
+    if written <= shown || ended {
+        return Ok(None);
+    }
+    Ok(core.blocked_item(conv, &item).map(|b| b.id.0))
+}
+
+/// What a button carries: the command, and the Topic it is in. For a message
+/// that is old, Telegram may tell of a press without its Topic.
+fn carried(conv: &ConversationId, command: String) -> String {
+    let topic = conv.0.rsplit_once(':').map_or("", |(_, thread)| thread);
+    let whole = format!("{command} @{topic}");
+    if topic.is_empty() || whole.len() > CARRIED {
+        command
+    } else {
+        whole
+    }
+}
+
+/// The arguments of the command that a button of `/pending` carries.
+pub(crate) fn pressed(data: &str) -> Option<&str> {
+    let args = data.strip_prefix(COMMAND)?;
+    Some(args.rsplit_once(" @").map_or(args, |(args, _)| args))
 }
 
 fn line(text: &str, most: usize) -> String {

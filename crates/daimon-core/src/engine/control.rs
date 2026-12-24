@@ -2927,39 +2927,41 @@ impl Core {
         &first.unwrap_or(d).text
     }
 
-    /// The notice of the core's own (no turn wrote it) that a surface shows as
-    /// this message.
+    /// The notices of the core's own (no turn wrote them) made since then for
+    /// a conversation's own place on a surface, newest first.
     #[must_use]
-    pub fn notice_shown(&self, surface: Surface, shown: &str) -> Option<&Delivery> {
-        self.notices(surface).find(|d| {
-            matches!(&d.state, DeliveryState::Published { message, .. }
-                if message.as_deref() == Some(shown))
-        })
+    pub fn notices_here(
+        &self,
+        conv: &ConversationId,
+        surface: Surface,
+        since: Timestamp,
+    ) -> Vec<&Delivery> {
+        let mut here: Vec<&Delivery> = self
+            .notices(surface)
+            .filter(|d| d.destination.conversation == conv.0 && d.created_at >= since)
+            .collect();
+        here.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        here
     }
 
-    /// The newest notice of the core's own that `asks`, made since then for
-    /// this conversation on a surface, if this person wrote nothing there
-    /// after it.
+    /// Whether this person wrote in the conversation on that surface after
+    /// that message of it, by the surface's own numbers.
     #[must_use]
-    pub fn notice_unanswered(
+    pub fn wrote_after(
         &self,
         conv: &ConversationId,
         (surface, person): (Surface, &Author),
-        since: Timestamp,
-        asks: impl Fn(&str) -> bool,
-    ) -> Option<&Delivery> {
-        let asked = self
-            .notices(surface)
-            .filter(|d| d.destination.conversation == conv.0 && d.created_at >= since)
-            .filter(|d| asks(&d.text))
-            .max_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)))?;
-        let wrote = |o: &crate::model::Original| {
+        message: i64,
+    ) -> bool {
+        self.state.originals.values().any(|o| {
+            let at = o.return_address.message.as_ref();
             &o.conversation == conv
                 && o.surface == surface
                 && &o.author == person
-                && o.receipts.reception > asked.created_at
-        };
-        (!self.state.originals.values().any(wrote)).then_some(asked)
+                && at
+                    .and_then(|m| m.parse().ok())
+                    .is_some_and(|m: i64| m > message)
+        })
     }
 
     fn notices(&self, surface: Surface) -> impl Iterator<Item = &Delivery> {

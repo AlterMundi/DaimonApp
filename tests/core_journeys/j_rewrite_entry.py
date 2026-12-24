@@ -1712,7 +1712,9 @@ def pending_buttons(x, opened, state):
     press(card, 'Responder · Answer')
     newest('Tu respuesta a · Your answer to: ')
     quiet = len(x.observe()['turns']) - turns
-    x.say('F bought at the fair')
+    # The question was in the chat before the text: its number is lower.
+    wait('acknowledged', lambda: all(d['state']['state'] not in ('pending', 'sending') for d in x.observe()['deliveries']), 60)
+    x.j.admit('F bought at the fair', topic=8, message_fields={'message_id': 900001})
     newest(f'Your answer reached the daimon: {number(book)}. Buy the book')
     wait('the daimon read it', lambda: x.harness_read('F bought at the fair'), 60)
     counts = {'waited_while_down': waited, 'done': state(seal), 'answered': state(book), 'turns_of_the_buttons': quiet,

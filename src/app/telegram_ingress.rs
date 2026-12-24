@@ -1325,6 +1325,12 @@ impl TelegramGateway {
                 "Topicless Telegram message routed to the general conversation"
             );
         }
+        if place_press(&mut update) {
+            tracing::info!(
+                update_id = update.update_id,
+                "A press without its topic was placed by its button"
+            );
+        }
         let admission = self.app.shared.store.admit_telegram_update(&update)?;
         let next_offset = self.next_offset().await?;
         if admission != TelegramUpdateAdmission::Dispatch {
@@ -1410,9 +1416,31 @@ fn route_topicless_to_general(
     true
 }
 
+/// Telegram may tell of a press on an old message without the topic it is in.
+/// The buttons of the new core's `/pending` carry it (` @THREAD`).
+fn place_press(update: &mut Update) -> bool {
+    let Some(callback) = update.callback_query.as_mut() else {
+        return false;
+    };
+    let Some(message) = callback.message.as_mut() else {
+        return false;
+    };
+    let carried = callback
+        .data
+        .as_deref()
+        .filter(|data| data.starts_with("/pending"))
+        .and_then(|data| data.rsplit_once(" @")?.1.parse::<i64>().ok())
+        .filter(|thread| *thread > 0);
+    if message.message_thread_id.unwrap_or(0) != 0 || carried.is_none() {
+        return false;
+    }
+    message.message_thread_id = carried;
+    true
+}
+
 #[cfg(test)]
 mod topicless_tests {
-    use super::route_topicless_to_general;
+    use super::{place_press, route_topicless_to_general};
     use crate::telegram::Update;
     use serde_json::json;
 
@@ -1435,6 +1463,32 @@ mod topicless_tests {
 
     fn thread(update: &Update) -> Option<i64> {
         update.message.as_ref().unwrap().message_thread_id
+    }
+
+    /// As Telegram gives a message its bot cannot open any more.
+    #[test]
+    fn a_press_without_its_topic_is_placed_by_its_button() {
+        let press = |data: &str, thread: Option<i64>| {
+            let mut message =
+                json!({"message_id": 9, "chat": {"id": 100, "type": "private"}, "date": 0});
+            if let Some(thread) = thread {
+                message["message_thread_id"] = json!(thread);
+            }
+            let from = json!({"id": 7, "is_bot": false, "first_name": "Human"});
+            let mut update: Update =
+                serde_json::from_value(json!({"update_id": 1, "callback_query": {
+                "id": "1", "from": from, "message": message, "data": data}}))
+                .unwrap();
+            let placed = place_press(&mut update);
+            let message = update.callback_query.unwrap().message.unwrap();
+            (placed, message.message_thread_id)
+        };
+        assert_eq!(press("/pending done c-e42 @8", None), (true, Some(8)));
+        assert_eq!(press("/pending @8", Some(0)), (true, Some(8)));
+        assert_eq!(press("/pending done c-e42 @8", Some(9)), (false, Some(9)));
+        for data in ["/pending done c-e42", "/pending @x", "qpending", "q:1 @8"] {
+            assert_eq!(press(data, None), (false, None), "{data}");
+        }
     }
 
     #[test]

@@ -1692,6 +1692,12 @@ fn a_button_is_its_command_from_whoever_pressed_it() {
             Ask::Done("c-e0000000042".into()),
         ),
         ("qpending", Ask::List(1)),
+        (
+            "/pending done c-e0000000042 @8",
+            Ask::Done("c-e0000000042".into()),
+        ),
+        ("/pending history @8", Ask::History(1)),
+        ("/pending @8", Ask::List(1)),
         ("qpage:50", Ask::List(1)),
         ("qhistory:0", Ask::History(1)),
     ] {
@@ -1709,6 +1715,11 @@ fn a_button_is_its_command_from_whoever_pressed_it() {
         );
         assert!(matches!(press(data, 100, 9), Item::Refused(_)), "{data}");
     }
+    // Telegram may not say the Topic of an old message; the journal does.
+    let u = json!({"update_id": 9, "callback_query": {"id": "1", "from": {"id": 100}, "data": "/pending @8",
+        "message": {"message_id": 50, "chat": {"id": 100}, "date": 0}}});
+    let old = item(&c, &entry(EntryPoint::Telegram, IngressKind::Control, u));
+    assert!(matches!(old, Item::Pending { .. }), "{old:?}");
     for data in ["hp:0123:done", "q:0123:0:1", "qopen:0123"] {
         assert!(
             matches!(press(data, 100, 8), Item::Tell(_, t) if t.starts_with("That button is of the old list"))
@@ -1736,7 +1747,7 @@ fn a_reply_to_one_that_waits_may_be_its_answer() {
         item(&c, &entry(EntryPoint::Telegram, IngressKind::Human, u))
     };
     let shown = "Blocked: commission c-e0000000042, «pay»: it expires";
-    let reply = |i: &Item| matches!(i, Item::Reply(_, to) if to == "40");
+    let reply = |i: &Item| matches!(i, Item::Reply(_, of) if of == "c-e0000000042");
     assert!(reply(&says(100, true, shown, false)));
     for other in [
         says(999, true, shown, false),

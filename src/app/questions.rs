@@ -370,7 +370,9 @@ pub(super) async fn handle_callback(
     user: i64,
     data: &str,
 ) -> Result<bool> {
-    if data == "qpending" {
+    // A button of the new core's list, in a Topic that is this engine's again:
+    // it changes nothing here, and shows what waits now.
+    if data == "qpending" || data.starts_with("/pending") {
         show_pending(shared, message, user).await?;
         return Ok(true);
     }

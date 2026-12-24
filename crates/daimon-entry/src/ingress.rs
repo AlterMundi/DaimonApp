@@ -96,9 +96,9 @@ pub(crate) enum Item {
     /// The paired human's `/pending`, typed or by its buttons (pending.rs),
     /// answered once at `reply`.
     Pending { ask: Ask, reply: ReturnAddress },
-    /// The paired human's message that replies to what this bot shows as
-    /// that message: where it is one that waits for them, its answer; else an
-    /// original as any other.
+    /// The paired human's message that replies to one of a bot that names
+    /// this one: its answer while it waits for them; else an original as any
+    /// other.
     Reply(Box<Incoming>, String),
     /// A notice to this address, once; nothing else changes.
     Tell(ReturnAddress, String),
@@ -449,8 +449,12 @@ fn apply(
                 && incoming.kind == InputKind::Text
                 && !quotes(&incoming);
             call(handle, move |core, now| {
-                let asked = plain.then(|| pending::asked_for(core, now, &conv, &person));
-                match asked.flatten() {
+                let asked = if plain {
+                    pending::asked_for(core, now, &conv, &incoming)?
+                } else {
+                    None
+                };
+                match asked {
                     Some(item) => core
                         .apply_once(now, &key, |core, now| {
                             pending::reply(core, now, &conv, &item, *incoming)
@@ -594,15 +598,9 @@ fn apply(
                 .map(|_| ())
             })
         }
-        Item::Reply(incoming, to) => call(handle, move |core, now| {
+        Item::Reply(incoming, item) => call(handle, move |core, now| {
             core.apply_once(now, &key, |core, now| {
-                // The message that asked may not have its id recorded yet.
-                let item = pending::shown_as(core, &to)
-                    .or_else(|| pending::asked_for(core, now, &conv, &incoming.author));
-                match item {
-                    Some(item) => pending::reply(core, now, &conv, &item, *incoming),
-                    None => core.receive(now, *incoming).map(|_| ()),
-                }
+                pending::reply(core, now, &conv, &item, *incoming)
             })
             .map(|_| ())
         }),
@@ -713,6 +711,9 @@ pub(crate) fn apply_control(
     core.apply_once(now, key, |core, now| {
         let already = op == "stop" && core.stop_confirmed(conv);
         control(core, now, conv, op, author, evidence)?;
+        if op == "stop" {
+            pending::stopped(core, now)?;
+        }
         if let Some(reply) = asked.filter(|_| already) {
             core.apply_once(now, &told_key(key), |core, now| {
                 // "Stopped. …" as "Already stopped. …".
@@ -1717,7 +1718,9 @@ fn pressed(config: &Config, q: &Value) -> Item {
     let m = &q["message"];
     let at = (m["chat"]["id"].as_i64(), m["message_thread_id"].as_i64());
     let home = config.conversation.telegram();
-    if home.is_none_or(|(c, t)| at != (Some(c), Some(t))) {
+    // Without a Topic, it is the one whose journal it is in: the Gateway read
+    // it from the button.
+    if home.is_none_or(|(c, t)| (at.0, at.1.unwrap_or(t)) != (Some(c), t)) {
         return Item::Refused("a button of another chat or thread".into());
     }
     let by = q["from"]["id"].as_i64().map(|id| Author::Human {
@@ -1725,7 +1728,7 @@ fn pressed(config: &Config, q: &Value) -> Item {
     });
     let reply = self::home(config, m["message_id"].as_i64());
     let data = q["data"].as_str().unwrap_or_default();
-    let args = match (data.strip_prefix(pending::COMMAND), data.split(':').next()) {
+    let args = match (pending::pressed(data), data.split(':').next()) {
         (Some(args), _) => args,
         (None, Some("qpending" | "qpage")) => "",
         (None, Some("qhistory")) => "history",
@@ -1829,24 +1832,20 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         // read (Nicolás, 2026-12-19); the old engine read only its human's.
         Some(brought) => Item::Media(Box::new(incoming), brought),
         None => match answers(m).filter(|_| paired && !forwarded) {
-            Some(to) => Item::Reply(Box::new(incoming), to),
+            Some(item) => Item::Reply(Box::new(incoming), item),
             None => Item::Original(Box::new(incoming)),
         },
     }
 }
 
-/// The message of a bot this one replies to, where it reads as one of those
-/// that show what waits for the person: the core says whether it is.
+/// The one that waits, or waited, for the person which the message of a bot
+/// that this one replies to names.
 fn answers(m: &Value) -> Option<String> {
     let to = &m["reply_to_message"];
-    let shows = to["from"]["is_bot"] == true
-        && to["text"]
-            .as_str()
-            .and_then(pending::view)?
-            .item()
-            .is_some();
-    let id = to["message_id"].as_i64()?;
-    shows.then(|| id.to_string())
+    let text = to["text"]
+        .as_str()
+        .filter(|_| to["from"]["is_bot"] == true)?;
+    pending::view(text)?.item()
 }
 
 /// What the message replies to: as the Gateway kept it where its own fields do

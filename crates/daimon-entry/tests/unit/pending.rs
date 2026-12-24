@@ -170,8 +170,8 @@ fn each_message_is_known_by_its_first_line() {
         );
         assert_eq!(view(&told), None);
     }
-    assert_eq!(button_rows(&core, &list), [["/pending history"]]);
-    assert_eq!(button_rows(&core, &past), [["/pending"]]);
+    assert_eq!(button_rows(&core, &list), [["/pending history @1"]]);
+    assert_eq!(button_rows(&core, &past), [["/pending @1"]]);
 
     let b = Blocked {
         id: ConsultationId::new("c-e0000000042"),
@@ -196,7 +196,7 @@ fn each_message_is_known_by_its_first_line() {
     // One that does not wait has no buttons but the list's.
     assert_eq!(
         button_rows(&core, &card(&b, Surface::Telegram)),
-        [["/pending"]]
+        [["/pending @1"]]
     );
     let longest = format!("/pending answer c-{}", uuid::Uuid::nil());
     assert!(longest.len() <= CARRIED);
@@ -251,7 +251,8 @@ fn a_text_answers_only_what_waits() {
         envelope: None,
         wake: WakeClass::Evidence,
     };
-    assert_eq!(asked_for(&core, Timestamp(5_000), &conv, &person), None);
+    let asked = asked_for(&core, Timestamp(5_000), &conv, &words("z")).unwrap();
+    assert_eq!(asked, None);
     let given = answer(&mut core, Timestamp(5_000), &conv, "7", words("a")).unwrap();
     assert_eq!((given, core.observe().originals.len()), (None, 0));
     reply(&mut core, Timestamp(5_000), &conv, "7", words("b")).unwrap();

@@ -39,7 +39,16 @@ C14. one is answered, as the next text after its button or as a reply to what
     shows it, once; a reply to one settled is a message as any other, and says
     so. The history tells how each ended, and opens it.
 C15. a button of the old engine's list, still in the chat, opens the new list
-    or says that it is of the old one.
+    or says that it is of the old one; and a press that Telegram gives with no
+    topic, as of an old message, is done.
+C16. after Answer, a text written before the question was in the chat (the
+    entry was down), or while nobody knows whether it arrived, is a message as
+    any other; a reply to the question is its answer in any case.
+C17. a reply answers the one its message names, also where that message's
+    number is not known, never the one asked for last; one that names none
+    known is a message as any other.
+C18. another one opened, or a Stop also after its Resume, ends the wait for
+    the next text; the same one opened again does not.
 
 usage: j_entry_commands.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
@@ -451,6 +460,27 @@ class Waiting:
         press(self.x, menu, data)
         return shown(self.x, 'Te espera · It waits for you: ', before)
 
+    def says(self, text, **more):
+        """The person writes now: Telegram gives it the chat's next number."""
+        with self.x.bot.lock:
+            number, self.x.bot.next_message = self.x.bot.next_message, self.x.bot.next_message + 1
+        return self.x.say(text, message_id=number, **more)
+
+    def replies_to(self, message, text):
+        return self.says(text, reply_to_message={
+            'message_id': message['message_id'], 'from': {'id': 7, 'is_bot': True}, 'text': message['text']})
+
+    def asked(self, what):
+        """Answer is pressed on the first word of that one."""
+        before, first = last(self.x), self.first[what]
+        press(self.x, first, keys(first)['Responder · Answer'])
+        return shown(self.x, 'Tu respuesta a · Your answer to: ', before)
+
+    def reads(self, text):
+        """The daimon read it, as a message that answers nothing."""
+        wait('the daimon read it', lambda: received(self.x, text))
+        assert quoting(self.x, text) == '', text
+
     def acknowledged(self):
         wait('acknowledged', lambda: all(d['state']['state'] not in ('pending', 'sending') for d in self.x.observe()['deliveries']))
 
@@ -506,24 +536,21 @@ def answered():
         press(x, first, keys(first)['Responder · Answer'])
         asks = shown(x, 'Tu respuesta a · Your answer to: ')
         assert asks['reply_markup']['force_reply'] is True, asks
-        x.say('It is under the mat q1')
+        w.acknowledged()
+        w.says('It is under the mat q1')
         given = shown(x, 'Your answer reached the daimon: ', asks)
         assert 'Lend the key' in given['text'] and w.state('Lend the key') == ('returned', 'done'), given
         wait('the daimon read it', lambda: received(x, 'It is under the mat q1'))
         assert quoting(x, 'It is under the mat q1').startswith(f'Commission {w.ident["Lend the key"]}, which waited for me in /pending')
         # The next one is a message as any other.
-        x.say('And how is it going q2')
+        w.says('And how is it going q2')
         wait('the daimon read it', lambda: received(x, 'And how is it going q2'))
         assert quoting(x, 'And how is it going q2') == ''
         # An answer as a reply to the first word of it; and to one settled.
-
-        def replies_to(message, text):
-            x.say(text, reply_to_message={'message_id': message['message_id'], 'from': {'id': 7, 'is_bot': True}, 'text': message['text']})
-        w.acknowledged()
-        replies_to(w.first['Sign the form'], 'Signed q3')
+        w.replies_to(w.first['Sign the form'], 'Signed q3')
         given = shown(x, 'Your answer reached the daimon: ', given)
         assert 'Sign the form' in given['text'] and w.state('Sign the form') == ('returned', 'done'), given
-        replies_to(first, 'It was the blue one q4')
+        w.replies_to(first, 'It was the blue one q4')
         told = shown(x, f'{number(w.ident["Lend the key"])}. Lend the key did not wait for you any more', given)
         assert 'you answered it' in told['text'], told
         for text in ('Signed q3', 'It was the blue one q4'):
@@ -542,6 +569,91 @@ def answered():
         shown(x, 'Waiting for you in Files: 0', one)
 
 
+def not_the_answer():
+    with Rig() as x:
+        w = Waiting(x, 'Buy bread', 'Buy salt')
+        still = ('open', 'blocked')
+        # Pressed with the entry down, and a text written before the question
+        # was in the chat.
+        w.acknowledged()
+        x.entry.kill()
+        x.entry.wait(10)
+        first = w.first['Buy bread']
+        press(x, first, keys(first)['Responder · Answer'])
+        w.says('Why are you silent r1')
+        x.start()
+        asks = shown(x, 'Tu respuesta a · Your answer to: ', first)
+        w.reads('Why are you silent r1')
+        assert w.state('Buy bread') == still
+        # Now it is there, and the next one is its answer.
+        w.acknowledged()
+        w.says('Rye bread r2')
+        shown(x, 'Your answer reached the daimon: ', asks)
+        assert w.state('Buy bread') == ('returned', 'done') and 'Commission' in quoting(x, 'Rye bread r2')
+
+        # The question was sent and nobody knows whether it arrived.
+        x.bot.drop_when = lambda body: body.get('text', '').startswith('Tu respuesta a')
+        lost = w.asked('Buy salt')
+        wait('it is uncertain', lambda: any('uncertain' in json.dumps(d['state']) for d in x.observe()['deliveries']))
+        w.says('Deploy the site now r3')
+        w.reads('Deploy the site now r3')
+        assert w.state('Buy salt') == still
+        # A reply to it names what it answers.
+        w.replies_to(lost, 'Sea salt r4')
+        wait('it is answered', lambda: w.state('Buy salt') == ('returned', 'done'))
+        assert quoting(x, 'Sea salt r4').startswith(f'Commission {w.ident["Buy salt"]}')
+
+
+def the_right_one():
+    with Rig() as x:
+        w = Waiting(x, 'Pay A', 'Pay B')
+        still = ('open', 'blocked')
+        # Answer on A; the card of B, whose number is not known; a reply to it.
+        w.asked('Pay A')
+        w.acknowledged()
+        x.bot.drop_when = lambda body: body.get('text', '').startswith('Te espera')
+        card = w.opens(w.lists(), 'Pay B')
+        wait('it is uncertain', lambda: any('uncertain' in json.dumps(d['state']) for d in x.observe()['deliveries']))
+        w.replies_to(card, 'Yes, for B r5')
+        wait('B is answered', lambda: w.state('Pay B') == ('returned', 'done'))
+        assert w.state('Pay A') == still
+        assert quoting(x, 'Yes, for B r5').startswith(f'Commission {w.ident["Pay B"]}')
+        # One that names none that is known here is a message as any other.
+        w.replies_to({'message_id': 5, 'text': 'Blocked: commission c-e0000099999, «Pay Z»: x'}, 'Which one r6')
+        wait('the daimon read it', lambda: received(x, 'Which one r6'))
+        assert not quoting(x, 'Which one r6').startswith('Commission c-'), quoting(x, 'Which one r6')
+        assert w.state('Pay A') == still
+
+
+def the_wait_ends():
+    """In a rig of its own: the chat's writes of a minute are bounded."""
+    with Rig() as x:
+        w = Waiting(x, 'Pay A', 'Pay C')
+        still = ('open', 'blocked')
+        # Another one opened ends the wait; the same one does not.
+        w.asked('Pay A')
+        w.opens(w.lists(), 'Pay C')
+        w.acknowledged()
+        w.says('What is that r7')
+        w.reads('What is that r7')
+        assert (w.state('Pay A'), w.state('Pay C')) == (still, still)
+        # So does a Stop, also after its Resume.
+        w.asked('Pay A')
+        w.acknowledged()
+        for name, what in (('/stop', 'stopped'), ('/resume', None)):
+            command(x, name)
+            wait(name, lambda: topic(x)['stop_state'] == what)
+        w.says('Go on r8')
+        w.reads('Go on r8')
+        assert w.state('Pay A') == still
+        w.asked('Pay A')
+        w.opens(w.lists(), 'Pay A')
+        w.acknowledged()
+        w.says('It is paid r9')
+        wait('A is answered', lambda: w.state('Pay A') == ('returned', 'done'))
+        assert w.state('Pay C') == still
+
+
 def old_buttons():
     with Rig() as x:
         old = {'message_id': 5, 'text': 'Pendientes'}
@@ -552,7 +664,13 @@ def old_buttons():
         press(x, old, 'hp:0123:done')
         told = shown(x, 'That button is of the old list. Nothing was changed', past)
         press(x, old, 'q:0123:0:1')
-        shown(x, 'That button is of the old list. Nothing was changed', told)
+        told = shown(x, 'That button is of the old list. Nothing was changed', told)
+        # As Telegram tells of a press on a message its bot cannot open any more.
+        x.n += 1
+        x.flag('admit', x.key, 'old', 'telegram', 'control', f'tg:{x.n}', json.dumps({'update_id': x.n, 'callback_query': {
+            'id': str(x.n), 'from': {'id': 100, 'is_bot': False}, 'data': keys(menu)['Historial · History (0)'],
+            'message': {'message_id': 5, 'chat': {'id': CHAT}, 'date': 0}}}))
+        shown(x, 'Historial · History: 0', told)
         assert not x.observe()['turns'], 'a model ran for a button'
 
 
@@ -640,4 +758,7 @@ if __name__ == '__main__':
          ('C12 a name or an icon changed in Telegram itself is known here, and the bot own change is not', in_telegram),
          ('C13 /pending by its buttons: one is opened, done or cancelled once, also pressed while the entry is down', by_buttons),
          ('C14 one of /pending is answered in Telegram, and the history tells how each ended', answered),
-         ('C15 a button of the old list opens the new one or says it is old', old_buttons)])
+         ('C15 a button of the old list opens the new one or says it is old', old_buttons),
+         ('C16 a text written before its question was in the chat is not the answer', not_the_answer),
+         ('C17 a reply answers what it replies to, never the one asked for last', the_right_one),
+         ('C18 another one opened, or a Stop, ends the wait for the next text', the_wait_ends)])
