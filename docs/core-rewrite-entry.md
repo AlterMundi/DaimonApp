@@ -999,7 +999,7 @@ with its code and none of Codex's words).
 a list, even an empty one, the adapter reads that configuration before it
 starts or resumes a thread and turns every server of it off, and the plugins
 and apps with them. A listed server that Codex's configuration defines too, with the
-same command, arguments and variables and nothing else, runs once: Codex's stays
+same command, arguments and variables (or the same `url`) and nothing else, runs once: Codex's stays
 on, with the owner's approval, and the health says so. Any other listed server
 whose name Codex's configuration also defines is left out (the two would be merged); the controller's name there
 refuses the start. Without a list nothing changes. The owner's selection also

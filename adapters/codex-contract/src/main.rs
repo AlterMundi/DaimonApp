@@ -223,21 +223,21 @@ fn ambient(read: &Value) -> serde_json::Map<String, Value> {
 /// project trusts it. A definition with anything the owner's has not (a
 /// directory, tools turned off) is another one.
 fn same(read: &Value, server: &Server) -> bool {
+    let http = matches!(server.transport, Transport::Http { .. });
     let is = |theirs: &Value| {
         let words = |v: &Value| -> Option<Vec<String>> { serde_json::from_value(v.clone()).ok() };
         let known = theirs.as_object().is_some_and(|t| {
             t.iter().all(|(field, v)| match field.as_str() {
-                "command"
-                | "args"
-                | "env"
-                | "enabled"
-                | "required"
-                | "startup_timeout_sec"
-                | "tool_timeout_sec" => true,
+                "command" | "args" | "env" => !http,
+                "url" => http,
+                "enabled" | "required" | "startup_timeout_sec" | "tool_timeout_sec" => true,
                 "environment_id" => v.is_null() || v == "local",
                 _ => v.is_null(),
             })
         });
+        if let Transport::Http { url } = &server.transport {
+            return known && theirs["url"] == json!(url) && server.tools.is_empty();
+        }
         let args = match &theirs["args"] {
             Value::Null => Some(Vec::new()),
             args => words(args),
@@ -1664,6 +1664,27 @@ mod tests {
         secret.extend(line);
         assert!(!same(&read(&theirs, &theirs), &given(&secret, &[])));
         assert!(!same(&json!({ "config": {} }), &ours));
+
+        // One over HTTP: the same address, and nothing else that it says.
+        let docs = Server {
+            name: "drive".into(),
+            transport: Transport::Http {
+                url: "https://docs.example/mcp".into(),
+            },
+            tools: Vec::new(),
+        };
+        let theirs = json!({ "url": "https://docs.example/mcp" });
+        assert!(same(&read(&theirs, &theirs), &docs));
+        for (field, value) in [
+            ("url", json!("https://other.example/mcp")),
+            ("bearer_token_env_var", json!("T")),
+            ("command", json!("/py")),
+        ] {
+            let mut other = theirs.clone();
+            other[field] = value;
+            assert!(!same(&read(&other, &other), &docs), "{field}");
+        }
+        assert!(!same(&read(&theirs, &theirs), &ours));
     }
 
     /// A placement is recorded only once the app-server answered the
