@@ -229,6 +229,33 @@ def cut_by_a_crash(route):
         assert counts == (1, 1, 0), counts
 
 
+def lean_seed():
+    """Past the threshold the new Muse session is led by the topic's own
+    checkpoint and its goal too, and stays the one in use after a restart."""
+    def adapter(root):
+        return {'args': [*entry_adapter(BIN, 'acp-muse')['args'], '--option', 'lean-resume-tokens=5000']}
+    with topic('acp-muse', adapter, core={'automatic_limit': 0, 'human_goal_limit': 1, 'wait_backoff_ms': 0}) as x:
+        def sessions():
+            return {r['id']: r['history'] for r in (json.loads(p.read_text()) for p in (x.root / 'entry' / 'adapter').glob('native-*.json'))}
+        x.say('/goal Paint the hull', control={'command': '/goal', 'args': 'Paint the hull'})
+        wait('the goal', lambda: x.texts('Goal set'))
+        [c] = x.observe()['conversations']
+        (pathlib.Path(c['workspace']) / 'CONTINUITY.md').write_text('The keel is sanded.')
+        x.say('A long one [fixture:tokens=5000]')
+        wait('the long turn', lambda: settled(x, 'A long one'))
+        [old] = sessions()
+        x.say('What is next')
+        wait('the answer', lambda: settled(x, 'What is next'))
+        [new] = set(sessions()) - {old}
+        seed, end, asked = sessions()[new][0]['text'].partition('[end Gateway continuity block]')
+        assert end and 'What is next' in asked, sessions()[new]
+        assert 'The keel is sanded.' in seed and 'Paint the hull' in seed and 'A long one' in seed, seed
+        x.restart()
+        x.say('And then')
+        wait('the answer after a restart', lambda: settled(x, 'And then'))
+        assert len(sessions()) == 2 and any('And then' in h['text'] for h in sessions()[new]), sessions()
+
+
 class Asker(Node):
     """A conversation of the new core on a route's own adapter."""
 
@@ -789,6 +816,7 @@ if __name__ == '__main__':
          ('N Codex: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('codex')),
          ('N Antigravity: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('acp-antigravity')),
          ('N Muse: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('acp-muse')),
+         ('N Muse: past its threshold a session goes on in a new one with the checkpoint and the goal, also after a restart', lean_seed),
          ('C Claude: its session asks another conversation and rules its own goal', lambda: controller('claude-agent-sdk')),
          ('C Codex: its session asks another conversation and rules its own goal', lambda: controller('codex')),
          ('C Antigravity: its session asks another conversation and rules its own goal', lambda: controller('acp-antigravity')),
