@@ -15,8 +15,8 @@ use daimon_core::contract::{
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
-    ConsultScope, EarlyStop, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend,
-    TurnFile, TurnResult, Visibility,
+    ConsultScope, EarlyStop, GoalStatus, InterruptCause, RefusalReason, ReportState, ResultPart,
+    Spend, TurnFile, TurnResult, Visibility,
 };
 use daimon_core::process::ProcessId;
 use serde_json::{Value, json};
@@ -289,6 +289,11 @@ pub trait Backend {
     fn takes_plugins(&self, _profile: &str) -> bool {
         false
     }
+    /// Whether the harness takes the options given (`model`, `effort`):
+    /// `--check-config` asks it before an entry keeps a person's choice.
+    fn check_options(&self, _args: &Args) -> Result<(), String> {
+        Ok(())
+    }
     /// The standing identity goes into the first prompts (no instruction channel).
     fn identity_in_prompt(&self) -> bool {
         false
@@ -437,8 +442,8 @@ pub trait Backend {
 pub struct UsageWindow {
     /// How long it is: 300 (five hours), 10080 (a week).
     pub minutes: u64,
-    /// How much of it is used, in percent.
-    pub used_percent: f64,
+    /// How much of it is used, in percent; None where it did not say.
+    pub used_percent: Option<f64>,
     /// When it starts again, in seconds.
     pub resets_at: u64,
     /// When this was told, in seconds.
@@ -446,19 +451,38 @@ pub struct UsageWindow {
 }
 
 impl UsageWindow {
-    /// A reading told now; None where it does not say how much, of what or
-    /// until when.
+    /// A reading told now; None where it does not say of what or until when.
     #[must_use]
     pub fn now(minutes: Option<u64>, used: Option<f64>, resets_at: Option<u64>) -> Option<Self> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         Some(Self {
             minutes: minutes?,
-            used_percent: used.filter(|u| *u >= 0.0)?,
+            used_percent: used.filter(|u| *u >= 0.0),
             resets_at: resets_at?,
             seen_at: now.map_or(0, |d| d.as_secs()),
         })
     }
 }
+
+/// Takes new readings, each in place of the earlier one of its window, unless
+/// only the earlier one says how much of it is used, up to the same reset.
+fn newer(usage: &mut Vec<UsageWindow>, told: Vec<UsageWindow>) {
+    for w in told {
+        let says_more = |u: &UsageWindow| {
+            u.minutes == w.minutes && u.resets_at == w.resets_at && u.used_percent.is_some()
+        };
+        if w.used_percent.is_none() && usage.iter().any(says_more) {
+            continue;
+        }
+        usage.retain(|u| u.minutes != w.minutes);
+        usage.push(w);
+    }
+    usage.sort_by_key(|u| u.minutes);
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/usage.rs"]
+mod usage_tests;
 
 /// The runtime the backend works with.
 pub struct Kit {
@@ -513,16 +537,18 @@ impl Kit {
         self.report("model.json", &json!({ "model": model, "effort": effort }));
     }
 
-    /// New readings of the account's windows, each in place of its earlier one.
+    /// Reports the names of the models the harness itself lists, for the entry
+    /// to check a person's choice; none when it gave no list.
+    pub fn report_models(&self, names: &[String]) {
+        self.report("models.json", &json!({ "models": names }));
+    }
+
+    /// New readings of the account's windows.
     pub fn used(&mut self, windows: Vec<UsageWindow>) {
         if windows.is_empty() {
             return;
         }
-        for w in windows {
-            self.usage.retain(|u| u.minutes != w.minutes);
-            self.usage.push(w);
-        }
-        self.usage.sort_by_key(|u| u.minutes);
+        newer(&mut self.usage, windows);
         self.report("usage.json", &json!({ "windows": self.usage }));
     }
 
@@ -967,13 +993,36 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             eprintln!("profile {} takes no plugins", args.profile);
             2
         }
-        Ok(Mode::Adapter(args)) if args.check => 0,
+        Ok(Mode::Adapter(args)) if args.check => match check_options(&backend, &args) {
+            // The model a worker would open with, for the entry.
+            Ok(model) => {
+                println!("{}", json!({ "model": model }));
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                2
+            }
+        },
         Ok(Mode::Adapter(args)) => run(backend, args),
         Err(e) => {
             eprintln!("{e}");
             2
         }
     }
+}
+
+/// The backend's own check of the options, with the concrete model that a
+/// worker would open with (`Kit::choose_model`), not its family: that model.
+fn check_options<B: Backend>(b: &B, args: &Args) -> Result<Option<String>, String> {
+    let mut resolved = args.clone();
+    if let Some(model) = args.option("model") {
+        let model = crate::models::resolve(args.option("model-registry"), model)?;
+        resolved.options.retain(|(k, _)| k != "model");
+        resolved.options.push(("model".into(), model));
+    }
+    b.check_options(&resolved)?;
+    Ok(resolved.option("model").map(String::from))
 }
 
 fn run<B: Backend>(b: B, args: Args) -> i32 {
@@ -1179,11 +1228,25 @@ fn named(args: &Value, key: &str) -> Option<String> {
 fn report(args: &Value) -> Result<ControllerOp, String> {
     let state = serde_json::from_value(args["state"].clone())
         .map_err(|_| "state is progress, done, blocked or declined")?;
-    Ok(ControllerOp::Report {
-        commission: args["commission"].as_str().unwrap_or_default().to_string(),
-        state,
-        text: args["text"].as_str().unwrap_or_default().to_string(),
-    })
+    let s = |k: &str| args[k].as_str().unwrap_or_default().trim().to_string();
+    let (commission, what, text) = (s("commission"), s("what"), s("text"));
+    if what.is_empty() {
+        return Ok(ControllerOp::Report {
+            commission,
+            state,
+            text,
+        });
+    }
+    if !commission.is_empty() || state != ReportState::Blocked || text.is_empty() {
+        return Err(
+            "`what` opens something for the person: give it with state blocked and the why in text, without commission"
+                .into(),
+        );
+    }
+    if what.chars().count() > 120 || what.chars().any(char::is_control) {
+        return Err("`what` is one line of at most 120 characters: the rest goes in text".into());
+    }
+    Ok(ControllerOp::ForPerson { what, why: text })
 }
 
 /// The answer to a controller call nobody will answer.
@@ -1332,6 +1395,22 @@ impl<B: Backend> Driver<B> {
             Kit::emit(&AdapterEvent::Work {
                 turn,
                 spend: Spend::default(),
+                tools: Some(self.running()),
+            });
+        }
+    }
+
+    fn running(&self) -> u32 {
+        u32::try_from(self.tools.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Another tool runs, or one ended: how many the turn runs now (1.16).
+    fn tell_tools(&self) {
+        if let Some(a) = self.turn.as_ref().filter(|a| a.committed && self.in_turn()) {
+            Kit::emit(&AdapterEvent::Work {
+                turn: a.id.clone(),
+                spend: Spend::default(),
+                tools: Some(self.running()),
             });
         }
     }
@@ -2269,10 +2348,12 @@ impl<B: Backend> Driver<B> {
                 if let Some(turn) = turn {
                     self.started_by.insert(id, turn);
                 }
+                self.tell_tools();
             }
             Native::ToolEnd(id) => {
                 self.tools.remove(&id);
                 self.busy = true;
+                self.tell_tools();
             }
             Native::Busy => self.busy = true,
             Native::Own => {
@@ -2371,12 +2452,14 @@ impl<B: Backend> Driver<B> {
             Native::Work(spend) => {
                 if self.in_turn() {
                     self.accept();
+                    let tools = Some(self.running());
                     if let Some(a) = self.turn.as_mut() {
                         a.worked = true;
                         a.spend = spend;
                         Kit::emit(&AdapterEvent::Work {
                             turn: a.id.clone(),
                             spend,
+                            tools,
                         });
                     }
                 }
@@ -2832,6 +2915,7 @@ impl<B: Backend> Driver<B> {
                 turn,
                 continuity,
                 project,
+                note,
             } => {
                 let project = self.work_for(project);
                 self.journal.push(JTurn {
@@ -2854,6 +2938,7 @@ impl<B: Backend> Driver<B> {
                 if let Some(p) = &project {
                     text.insert_str(0, &format!("{}\n\n", render::project(p)));
                 }
+                text.push_str(note.as_deref().unwrap_or_default());
                 a.content = render::Content::Continuation(text);
                 self.goal_told = Some(self.goal.revision);
                 self.compacted = false;
@@ -3085,5 +3170,25 @@ mod tests {
             report(&json!({ "state": "done", "text": "all pass" })),
             Ok(ControllerOp::Report { commission, .. }) if commission.is_empty()
         ));
+    }
+
+    #[test]
+    fn what_waits_for_the_person_is_opened_with_what_and_why() {
+        assert_eq!(
+            report(&json!({ "state": "blocked", "what": "pay the domain", "text": "it expires" })),
+            Ok(ControllerOp::ForPerson {
+                what: "pay the domain".into(),
+                why: "it expires".into(),
+            })
+        );
+        for wrong in [
+            json!({ "state": "blocked", "what": "pay it" }),
+            json!({ "state": "done", "what": "pay it", "text": "x" }),
+            json!({ "state": "blocked", "what": "pay it", "text": "x", "commission": "c-1" }),
+            json!({ "state": "blocked", "what": "x".repeat(121), "text": "x" }),
+            json!({ "state": "blocked", "what": "a\nb", "text": "x" }),
+        ] {
+            assert!(report(&wrong).is_err(), "{wrong}");
+        }
     }
 }

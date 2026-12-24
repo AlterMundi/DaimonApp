@@ -20,7 +20,7 @@ W. DaimonApp submission -> answer delivered back: a web submission to the
    the Gateway's receipt; it is not posted on Telegram.
 C. a command typed in DaimonApp to the general: `/status` is answered in the
    app conversation with the general's state, once, not posted on Telegram
-   and never given to the model.
+   and never given to the model; so is `/model`.
 G. the general's Gateway duties: the Gateway's `--new-core-mcp` server (what
    the kit's `gateway_controller` custody starts for the conversation) serves
    the catalog and the heartbeat's control to the new-core general through the
@@ -366,17 +366,23 @@ def app_command(x):
     submitted = j.read('input', 'submit', json.dumps(body))['result']
     assert submitted['phase'] == 'journaled', submitted
 
-    def shown():
+    def shown(asked=asked):
         page = j.read('presentation', 'list', '0', '0')['result']
         return [i['preview'] for i in page['items'] if i['kind'] == 'integrator_answer' and asked in i.get('preview', '')]
     wait('the status is shown in the app', shown, 60)
+    body = {**body, 'id': str(uuid.uuid4()), 'text': '/model'}
+    assert j.read('input', 'submit', json.dumps(body))['result']['phase'] == 'journaled'
+    wait('the model is told in the app', lambda: shown("The model is the harness's default."), 60)
+    body = {**body, 'id': str(uuid.uuid4()), 'text': '/pending'}
+    assert j.read('input', 'submit', json.dumps(body))['result']['phase'] == 'journaled'
+    wait('what waits is told in the app', lambda: shown('Waiting for you in Integradora: '), 60)
     time.sleep(2)
     counts = {'shown_in_app': len(shown()), 'says_harness_and_state': 'Harness: reference' in shown()[0] and 'State: ' in shown()[0],
-              'telegram_posts': len(x.posts(asked)), 'harness_read': x.harness_read('/status'),
+              'telegram_posts': len(x.posts(asked)), 'harness_read': sum(x.harness_read(t) for t in ('/status', '/model', '/pending')),
               'old_native_turns': x.native_starts() - x.old_starts}
     assert counts == {'shown_in_app': 1, 'says_harness_and_state': True, 'telegram_posts': 0, 'harness_read': 0,
                       'old_native_turns': 0}, (counts, shown())
-    report("C /status typed in DaimonApp to the new core's general is answered there", counts)
+    report("C /status and /model typed in DaimonApp to the new core's general are answered there", counts)
 
 
 def mcp(x, conversation, calls):

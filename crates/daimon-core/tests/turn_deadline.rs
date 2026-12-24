@@ -31,6 +31,7 @@ fn work(s: &mut Sim, sid: &SessionId, turn: &TurnId) {
         AdapterEvent::Work {
             turn: turn.clone(),
             spend: Spend::default(),
+            tools: None,
         },
     );
 }

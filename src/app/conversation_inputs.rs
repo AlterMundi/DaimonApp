@@ -1120,6 +1120,17 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             sent("binding"),
         ));
     }
+    // So does a command a Topic of this engine took under this id: `/new`
+    // leaves nothing the first page's selection names.
+    if command.is_some()
+        && let Ok(id) = Uuid::parse_str(&request.id)
+        && app
+            .shared
+            .store
+            .update_taken(super::telegram_ingress::app_command_update(id))?
+    {
+        return Ok(journaled_receipt(app, human, cfg, &request, None));
+    }
     // Nothing is journaled, and so nothing takes effect, for a page that
     // shows another entry generation (SabioAstra on #1922, 2): the same check
     // the retained original has.
@@ -1160,7 +1171,24 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
     // The general's own typed commands travel as its text, which its entry
     // reads (also an earlier one), but for those an earlier entry would give
     // to its model.
-    let queued = command.filter(|(name, _)| !retained && (selected.is_some() || name == "/status"));
+    let own = command
+        .clone()
+        .filter(|_| !retained && selected.is_some_and(|topic| topic != cfg.entry()));
+    let queued = command.filter(|(name, _)| {
+        !retained
+            && (selected.is_some()
+                || matches!(
+                    name.as_str(),
+                    "/status"
+                        | "/pending"
+                        | "/model"
+                        | "/effort"
+                        | "/think"
+                        | "/rename"
+                        | "/new"
+                        | "/clear"
+                ))
+    });
     let queued = match queued {
         Some(command) if flag.enabled() && flag.foreign(target)? => Some(command),
         _ => None,
@@ -1177,6 +1205,14 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             }),
         )?;
         return Ok(journaled_receipt(app, human, cfg, &request, None));
+    }
+    // `/goal` has its own way, which says where it is not offered.
+    if let Some((name, args)) = own.filter(|(name, _)| name != "/goal") {
+        anyhow::ensure!(
+            OWN_COMMANDS.contains(&name.as_str()),
+            "{name} is not available from the app for this Topic: send it there in Telegram. Nothing was changed"
+        );
+        return own_command(app, human, cfg, &request, target, &format!("{name} {args}")).await;
     }
     let control_item = |op: &str| {
         serde_json::json!({
@@ -1471,6 +1507,50 @@ async fn stop_general(app: &App, input: &ConversationInput) -> Result<bool> {
 /// engine, for the page `binding` names (this one's, unless it was sent
 /// first from another). The dashboard takes none without the entry it is for:
 /// the person would read a journaled message as unconfirmed.
+/// The commands of a Topic of this engine that the app gives it as Telegram
+/// does.
+const OWN_COMMANDS: [&str; 6] = ["/status", "/model", "/effort", "/think", "/rename", "/new"];
+
+/// A command for a Topic of this engine selected in the app: its Telegram
+/// handler runs, once per request, and its answer is shown in the app.
+async fn own_command(
+    app: &App,
+    human: i64,
+    cfg: &crate::interaction::InteractionConfig,
+    request: &Submit,
+    target: SessionKey,
+    command: &str,
+) -> Result<Value> {
+    let current = app
+        .shared
+        .store
+        .conversation_request_binding(human, cfg.entry())?;
+    anyhow::ensure!(
+        current["binding"] == request.binding,
+        "The conversation changed since this page showed it: nothing was changed. Reload it and send again"
+    );
+    let flag = &app.shared.engine_flag;
+    let command = command.trim_end();
+    // Held as any effect here is, so that no handover rests under it.
+    let route = flag.try_direct(target)?;
+    anyhow::ensure!(
+        matches!(route, crate::engine_flag::Route::Here(_)),
+        "The conversation is moving between engines now: {command} was not taken and nothing was changed. Send it again in a moment"
+    );
+    let _confirm = flag.confirm_on_drop(route);
+    let id = Uuid::parse_str(&request.id)?;
+    let told = super::telegram_ingress::run_app_command(app, target, human, id, command).await?;
+    if let Some(text) = told {
+        let key = daimon_engine_flag::ConversationKey::new(format!(
+            "{}:{}",
+            target.chat_id, target.thread_id
+        ));
+        let id = format!("own-{}", request.id);
+        super::new_core::answer_at(app, &id, &key, None, Some(&request.id), text)?;
+    }
+    Ok(journaled_receipt(app, human, cfg, request, None))
+}
+
 fn journaled_receipt(
     app: &App,
     human: i64,

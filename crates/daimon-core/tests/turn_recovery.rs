@@ -299,9 +299,17 @@ fn a_session_that_does_not_open_is_tried_again_and_told_once() {
     assert_eq!(up(&mut s, &sid).0, Some(format!("native-{sid}")));
     opened(&mut s, &sid);
     s.serve(&sid, "I am");
-    assert_eq!(notices(&s).len(), 1, "told again");
+    let told = notices(&s);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[0].contains("/renew"), "no way out: {told:?}");
+    assert!(told[1].contains("is open again"), "{told:?}");
     assert_eq!(s.outcome_of(&original), "settled");
     assert_eq!(s.outcome_of(&waiting), "settled");
+    // It is over: the next worker that opens has nothing to say.
+    s.exit(&sid);
+    assert_eq!(up(&mut s, &sid).0, Some(format!("native-{sid}")));
+    opened(&mut s, &sid);
+    assert_eq!(notices(&s).len(), 2);
 }
 
 /// The worker that says it lost a turn may still run it: it is ended, and only
@@ -876,14 +884,13 @@ fn a_failed_probe_stays_fenced_is_told_and_is_tried_again() {
     s.boot(&sid);
     assert!(probe_asked(&mut s, &sid));
     probed(&mut s, &sid, false, "v1");
-    // Fenced, and not silent: its human is told, once.
+    // Fenced. Its human was told before the restart, and is told no more.
     let state = |s: &Sim| s.obs().conversations[0].session_state.clone();
     assert_eq!(state(&s), "fenced:NeedsProbe");
     let told = notices(&s);
-    assert_eq!(told.len(), before + 1, "{told:?}");
-    let last = told.last().unwrap();
-    assert!(last.contains("does not open"), "{told:?}");
-    assert!(last.contains("probe is unhealthy (version v1)"), "{told:?}");
+    assert_eq!(told.len(), before, "{told:?}");
+    assert!(told[0].contains("does not open"), "{told:?}");
+    assert!(told[0].contains("probe is unhealthy"), "{told:?}");
     assert!(s.take_prepare(&sid).is_none(), "served while fenced");
     // Tried again after a wait, with a new worker.
     s.ended.clear();
@@ -899,7 +906,7 @@ fn a_failed_probe_stays_fenced_is_told_and_is_tried_again() {
     // It fails again: told no more, and the wait grows.
     probed(&mut s, &sid, false, "v1");
     assert_eq!(state(&s), "fenced:NeedsProbe");
-    assert_eq!(notices(&s).len(), before + 1, "told again");
+    assert_eq!(notices(&s).len(), before, "told again");
     s.ended.clear();
     s.advance(600);
     assert!(s.ended.is_empty(), "the wait did not grow");
@@ -927,6 +934,9 @@ fn a_failed_probe_stays_fenced_is_told_and_is_tried_again() {
         },
     );
     s.serve(&sid, "Here");
+    let told = notices(&s);
+    assert_eq!(told.len(), before + 1, "{told:?}");
+    assert!(told[before].contains("is open again"), "{told:?}");
     assert_eq!(s.outcome_of(&waiting), "settled");
     assert_eq!(s.outcome_of(&more), "settled");
 }

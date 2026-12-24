@@ -145,6 +145,14 @@ impl Core {
         let shown = exchanges.len().saturating_sub(EXCHANGES);
         let decisions = self.decisions(&exchanges, shown);
 
+        let waiting: Vec<String> = self
+            .person_items(conv)
+            .into_iter()
+            .rev()
+            .take(OPEN)
+            .map(|(id, what)| format!("- commission {id}: {what}"))
+            .collect();
+
         let mut keep = exchanges.len().min(EXCHANGES);
         loop {
             let text = render(
@@ -152,6 +160,7 @@ impl Core {
                 &exchanges[exchanges.len() - keep..],
                 &open,
                 &decisions,
+                &waiting,
             );
             if text.len() <= MAX_BYTES {
                 return Some(text);
@@ -343,6 +352,7 @@ fn render(
     exchanges: &[Exchange<'_>],
     open: &[String],
     decisions: &[String],
+    waiting: &[String],
 ) -> String {
     let mut s = format!("{HEAD}\nCompacted at {}.\n", when(compacted));
     if !exchanges.is_empty() {
@@ -375,6 +385,12 @@ fn render(
         s.push_str("\nDecisions they stated earlier:\n");
         for line in decisions {
             let _ = writeln!(s, "{}", indent(line));
+        }
+    }
+    if !waiting.is_empty() {
+        s.push_str("\nWhat you opened for them and is still open (report closes it):\n");
+        for line in waiting {
+            let _ = writeln!(s, "{line}");
         }
     }
     s.trim_end().to_string()

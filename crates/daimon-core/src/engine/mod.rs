@@ -24,6 +24,8 @@ mod module;
 pub mod progress;
 mod project;
 mod queue;
+mod restart;
+pub mod status_line;
 mod topics;
 mod turns;
 mod wait;
@@ -49,6 +51,7 @@ use crate::model::{
 use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
 
+pub use commission::Blocked;
 pub use control::{
     ControllerToken, GoalChange, GoalReport, HumanGoal, NewConversation, human_renew_reason,
 };
@@ -311,12 +314,17 @@ pub(crate) struct Indexes {
     pub retained: BTreeSet<OriginalId>,
     /// Live turns (preparing, running, recovering).
     pub live_turns: BTreeSet<TurnId>,
+    /// Turns whose progress message may hold a status line (#1931).
+    pub lined: BTreeSet<TurnId>,
     /// Deliveries covering each original.
     pub covering: HashMap<OriginalId, BTreeSet<DeliveryId>>,
+    /// Deliveries of each turn.
+    pub of_turn: HashMap<TurnId, BTreeSet<DeliveryId>>,
     /// Deliveries still pending.
     pub pending: BTreeSet<DeliveryId>,
-    /// Answers still to be taken out of a progress message (#1931).
-    pub moved: BTreeSet<DeliveryId>,
+    /// Answers that also stand in a progress message, by the delivery that
+    /// carries them now (#1931).
+    pub moved: HashMap<DeliveryId, BTreeSet<DeliveryId>>,
     /// Consultations still open: what the clock checks.
     pub asked: BTreeSet<ConsultationId>,
     /// Requests of other entries whose commission has a check date here.
@@ -369,6 +377,11 @@ impl Indexes {
         } else if !add {
             self.live_turns.remove(&t.id);
         }
+        if add && t.status_line.as_ref().is_some_and(|l| l.message.is_some()) {
+            self.lined.insert(t.id.clone());
+        } else {
+            self.lined.remove(&t.id);
+        }
     }
 
     fn delivery(&mut self, d: &Delivery, add: bool) {
@@ -385,15 +398,30 @@ impl Indexes {
                 }
             }
         }
+        if let Some(t) = &d.turn {
+            if add {
+                (self.of_turn.entry(t.clone()).or_default()).insert(d.id.clone());
+            } else if let Some(set) = self.of_turn.get_mut(t) {
+                set.remove(&d.id);
+                if set.is_empty() {
+                    self.of_turn.remove(t);
+                }
+            }
+        }
         if add && d.state == DeliveryState::Pending {
             self.pending.insert(d.id.clone());
         } else if !add {
             self.pending.remove(&d.id);
         }
-        if add && matches!(d.progress, Some(ProgressText::Moved { .. })) {
-            self.moved.insert(d.id.clone());
-        } else if !add {
-            self.moved.remove(&d.id);
+        if let Some(ProgressText::Moved { to }) = &d.progress {
+            if add {
+                (self.moved.entry(to.clone()).or_default()).insert(d.id.clone());
+            } else if let Some(set) = self.moved.get_mut(to) {
+                set.remove(&d.id);
+                if set.is_empty() {
+                    self.moved.remove(to);
+                }
+            }
         }
     }
 }
@@ -496,8 +524,6 @@ pub(crate) struct Failures {
     pub count: u32,
     /// When it is tried again, with a new worker.
     pub retry_at: Option<Timestamp>,
-    /// Its human was told.
-    pub told: bool,
 }
 
 impl Link {
@@ -517,6 +543,13 @@ pub struct Core {
     pub(crate) links: BTreeMap<SessionId, Link>,
     /// The sessions that did not open, and how often in a row (not stored).
     pub(crate) failures: BTreeMap<SessionId, Failures>,
+    /// How many tools each live turn runs, by its adapter's last word (not
+    /// stored: a worker that opens says it again).
+    pub(crate) tools: BTreeMap<TurnId, u32>,
+    /// Texts to take out of a progress message now: their answer arrived
+    /// (not stored: derived). One whose answer may not have arrived costs a
+    /// pass nothing.
+    pub(crate) to_take_out: BTreeSet<DeliveryId>,
     /// Sessions whose last turn was lost: it may go on in its harness until
     /// a new worker opened (not stored: see `recover`).
     pub(crate) left: BTreeSet<SessionId>,
@@ -526,6 +559,9 @@ pub struct Core {
     /// Sessions whose worker a Stop ended: the resume starts another (not
     /// stored: a core that opens starts them all).
     pub(crate) ended_by_stop: BTreeSet<SessionId>,
+    /// Sessions whose worker is to be replaced at rest (not stored:
+    /// [`Core::restart_at_rest`]).
+    pub(crate) restarts: BTreeSet<SessionId>,
     /// The number of the last Stop an adapter was asked for (not stored: no
     /// worker outlives the core that asked it).
     pub(crate) halt_order: u64,
@@ -728,9 +764,12 @@ impl Core {
             config,
             links: BTreeMap::new(),
             failures: BTreeMap::new(),
+            tools: BTreeMap::new(),
+            to_take_out: BTreeSet::new(),
             left: BTreeSet::new(),
             found: BTreeMap::new(),
             ended_by_stop: BTreeSet::new(),
+            restarts: BTreeSet::new(),
             halt_order: 0,
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
@@ -755,6 +794,7 @@ impl Core {
             volatile: false,
             wake: std::sync::Arc::default(),
         };
+        core.see_all_taken_out();
         core.run(now, |core| {
             core.adopt_turns();
             core.recover();
@@ -833,6 +873,7 @@ impl Core {
         let left = self.left.clone();
         let found = self.found.clone();
         let ended_by_stop = self.ended_by_stop.clone();
+        let restarts = self.restarts.clone();
         let evidence = self.handover_evidence.clone();
         let requested = self.yield_requested.clone();
         let resume = self.resume.clone();
@@ -868,6 +909,7 @@ impl Core {
             self.left = left;
             self.found = found;
             self.ended_by_stop = ended_by_stop;
+            self.restarts = restarts;
             self.handover_evidence = evidence;
             self.yield_requested = requested;
             self.resume = resume;
@@ -875,6 +917,7 @@ impl Core {
             self.ingress_owed = owed;
             self.looks = looks;
             self.state = State::load(&self.store)?;
+            self.see_all_taken_out();
         }
         outcome
     }
@@ -1043,7 +1086,9 @@ impl Core {
             self.state.idx.delivery(&old, false);
         }
         self.state.idx.delivery(&v, true);
-        self.state.deliveries.insert(v.id.clone(), v);
+        let id = v.id.clone();
+        self.state.deliveries.insert(id.clone(), v);
+        self.see_taken_out(&id);
     }
     pub(crate) fn put_consultation(&mut self, v: Consultation) {
         self.dirty.insert(("consultation", v.id.0.clone()));

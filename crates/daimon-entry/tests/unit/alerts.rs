@@ -320,12 +320,16 @@ fn a_session_that_does_not_open_is_an_episode_until_one_opens_it() {
     assert!(!has(step(&mut state, &at(0, true), 4)));
     // One that never failed is not an episode, open or not.
     assert!(!has(step(&mut state, &at(0, false), 5)));
-    let stages: Vec<_> = state.outbox.iter().map(|p| (p.kind, p.stage)).collect();
+    let stages: Vec<_> = state
+        .outbox
+        .iter()
+        .map(|p| (p.kind.as_str(), p.stage))
+        .collect();
     assert_eq!(
         stages,
         [
-            (Kind::SessionStart, Stage::Open),
-            (Kind::SessionStart, Stage::Resolved)
+            ("session_start", Stage::Open),
+            ("session_start", Stage::Resolved)
         ]
     );
 }
@@ -381,8 +385,8 @@ fn a_goal_is_told_for_its_own_failed_continuations_and_a_replacement_supersedes_
     assert!(!step(&mut state, &newer, 1_402_000).contains_key(&Kind::GoalRecovery));
     assert!(!state.active.contains_key(&Kind::GoalRecovery));
     assert_eq!(
-        state.outbox.last().map(|p| (p.kind, p.stage)),
-        Some((Kind::GoalRecovery, Stage::Resolved))
+        state.outbox.last().map(|p| (p.kind.as_str(), p.stage)),
+        Some(("goal_recovery", Stage::Resolved))
     );
 }
 
@@ -562,7 +566,7 @@ fn a_full_outbox_defers_new_episodes_visibly_and_keeps_resolutions() {
         state.outbox.push(Pending {
             incident: format!("x{i}"),
             to: None,
-            kind: Kind::Identity,
+            kind: Kind::Identity.name().into(),
             stage: Stage::Open,
             payload: json!({}),
             notice: None,
@@ -654,14 +658,14 @@ fn a_broken_chain_resolves_its_open_episode_before_a_recurrence() {
     let mut state = reread(&written(&state));
     assert!(!step(&mut state, &o, 605_000).contains_key(&Kind::GoalRecovery));
     assert_eq!(
-        state.outbox.last().map(|p| (p.kind, p.stage)),
-        Some((Kind::GoalRecovery, Stage::Resolved))
+        state.outbox.last().map(|p| (p.kind.as_str(), p.stage)),
+        Some(("goal_recovery", Stage::Resolved))
     );
     assert!(step(&mut state, &o, 1_205_000).contains_key(&Kind::GoalRecovery));
     let opens = state
         .outbox
         .iter()
-        .filter(|p| p.kind == Kind::GoalRecovery && p.stage == Stage::Open)
+        .filter(|p| p.kind == Kind::GoalRecovery.name() && p.stage == Stage::Open)
         .count();
     assert_eq!(opens, 2, "the recurrence is a new incident");
 }

@@ -3835,20 +3835,7 @@ fn native_handoff_text(item: &Value) -> Option<(&'static str, String)> {
         "agentMessage" => {
             // Compare with Telegram's visible projection, not Markdown markers.
             let html = crate::render::render_markdown_to_html(item.get("text")?.as_str()?);
-            let mut plain = String::new();
-            let mut in_tag = false;
-            for character in html.chars() {
-                match character {
-                    '<' => in_tag = true,
-                    '>' => in_tag = false,
-                    _ if !in_tag => plain.push(character),
-                    _ => {}
-                }
-            }
-            Some((
-                "assistant",
-                html_escape::decode_html_entities(&plain).into_owned(),
-            ))
+            Some(("assistant", crate::render::plain(&html)))
         }
         _ => None,
     }

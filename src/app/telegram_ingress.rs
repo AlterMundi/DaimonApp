@@ -303,6 +303,7 @@ pub(super) async fn engine_flag_pass(app: &App) {
         super::new_core::show_answers(app);
         // #1922: the commands of the app no entry takes any more.
         super::new_core::answer_closed_commands(app);
+        super::new_core::take_renames(app);
         Box::pin(routing::resend_through_doors(app)).await;
         release_stop_held_carries(app).await;
         // What this engine reserved and did not confirm (a crash between the
@@ -1775,6 +1776,85 @@ pub(super) fn conversation_key(conversation: &str) -> Option<SessionKey> {
     })
 }
 
+/// A command the person gave in the app, as the update of the same command
+/// typed in the Topic: its chat and sender as Telegram last gave them, and a
+/// message id of its own (a continuity export tells originals apart by it).
+fn command_update(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    update_id: i64,
+    command: &str,
+) -> Result<Update> {
+    let latest: serde_json::Value = app
+        .shared
+        .store
+        .latest_topic_update(key)
+        .ok()
+        .flatten()
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .unwrap_or_default();
+    let chat = if latest["message"]["chat"].is_object() {
+        latest["message"]["chat"].clone()
+    } else {
+        serde_json::json!({"id": key.chat_id, "type": "supergroup"})
+    };
+    let from = if latest["message"]["from"]["id"] == serde_json::json!(human) {
+        latest["message"]["from"].clone()
+    } else {
+        serde_json::json!({"id": human, "is_bot": false, "first_name": "Human"})
+    };
+    Ok(serde_json::from_value(serde_json::json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": update_id, "message_thread_id": key.thread_id,
+            "from": from, "chat": chat, "text": command,
+        },
+    }))?)
+}
+
+/// The update a command given in the app under this id is: below the ids of
+/// the journal's controls, and of no Telegram update.
+pub(super) fn app_command_update(id: uuid::Uuid) -> i64 {
+    -2_000_000_000 - i64::try_from(id.as_u64_pair().0 >> 2).unwrap_or(i64::MAX / 4)
+}
+
+/// Runs, for a Topic of this engine selected in the app, a command its own
+/// Telegram handler has, once per `id`, and returns what the handler answers
+/// (in the app, not posted). `None`: it ran before.
+pub(super) async fn run_app_command(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    id: uuid::Uuid,
+    command: &str,
+) -> Result<Option<String>> {
+    let update_id = app_command_update(id);
+    let mut update = command_update(app, key, human, update_id, command)?;
+    update.direct_human_text = true;
+    if !app.shared.store.take_journaled_update(&update)? {
+        return Ok(None);
+    }
+    let (result, answers) = crate::telegram::answers_of(
+        HUMAN_UPDATE_ID.scope(update_id, Box::pin(app.process_update(update))),
+    )
+    .await;
+    app.shared
+        .store
+        .finish_update_dispatch(update_id, result.is_ok())?;
+    if let Err(error) = result {
+        tracing::error!("A command of the app failed: {error:#}");
+        return Ok(Some(format!(
+            "{command} did not finish: {error:#}. Look at /status before sending it again."
+        )));
+    }
+    Ok(Some(if answers.is_empty() {
+        format!("{command}: nothing was answered. Look at /status.")
+    } else {
+        answers.join("\n")
+    }))
+}
+
 /// A web control the other engine's web entry journaled, applied here as
 /// the human's own command in the conversation. True when settled (done,
 /// already done, or refused for good).
@@ -1824,35 +1904,7 @@ async fn engine_flag_web_control(app: &App, item: &daimon_engine_flag::JournalEn
     };
     // One update per journal item: taken once, so applied once.
     let update_id = -1_000_000_000_i64 - i64::try_from(item.seq).unwrap_or(i64::MAX / 2);
-    // The topic's chat and sender as Telegram last gave them (its chat
-    // type included), with the command as the message text.
-    let latest: serde_json::Value = app
-        .shared
-        .store
-        .latest_topic_update(key)
-        .ok()
-        .flatten()
-        .and_then(|p| serde_json::from_str(&p).ok())
-        .unwrap_or_default();
-    let chat = if latest["message"]["chat"].is_object() {
-        latest["message"]["chat"].clone()
-    } else {
-        serde_json::json!({"id": key.chat_id, "type": "supergroup"})
-    };
-    let from = if latest["message"]["from"]["id"] == serde_json::json!(human) {
-        latest["message"]["from"].clone()
-    } else {
-        serde_json::json!({"id": human, "is_bot": false, "first_name": "Human"})
-    };
-    let update: Update = match serde_json::from_value(serde_json::json!({
-        "update_id": update_id,
-        "message": {
-            "message_id": 0, "message_thread_id": key.thread_id,
-            "from": from,
-            "chat": chat,
-            "text": command,
-        },
-    })) {
+    let update = match command_update(app, key, human, update_id, &command) {
         Ok(update) => update,
         Err(error) => {
             tracing::error!(

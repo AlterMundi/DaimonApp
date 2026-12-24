@@ -22,7 +22,7 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::ingress::{Item, item};
-use crate::{Config, core_config, media};
+use crate::{Config, alert_store, core_config, media};
 
 /// Settings of this release that an earlier entry refuses.
 const NEW_SETTINGS: [&str; 11] = [
@@ -45,10 +45,15 @@ pub(crate) fn cli(args: &[String]) -> i32 {
         eprintln!("usage: daimon-entry rollback-check <config.json>");
         return 2;
     };
-    match check(Path::new(path)) {
-        Ok(blockers) => {
+    let found = check(Path::new(path)).and_then(|b| Ok((b, notes(Path::new(path))?)));
+    match found {
+        Ok((blockers, notes)) => {
             let ok = blockers.is_empty();
-            println!("{}", json!({ "ok": ok, "blockers": blockers }));
+            let mut said = json!({ "ok": ok, "blockers": blockers });
+            if !notes.is_empty() {
+                said["notes"] = json!(notes);
+            }
+            println!("{said}");
             i32::from(!ok)
         }
         Err(e) => {
@@ -68,12 +73,32 @@ fn refused_settings(raw: &Value) -> Vec<String> {
         .collect()
 }
 
-/// What keeps an earlier entry from taking over now.
-pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
+fn configuration(path: &Path) -> Result<(Value, Config), String> {
     let body = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let raw: Value = serde_json::from_slice(&body).map_err(|e| format!("bad config: {e}"))?;
-    let config: Config =
-        serde_json::from_value(raw.clone()).map_err(|e| format!("bad config: {e}"))?;
+    let config = serde_json::from_value(raw.clone()).map_err(|e| format!("bad config: {e}"))?;
+    Ok((raw, config))
+}
+
+/// What does not block, and is to be known: the alerts still owed that an
+/// entry from before `alerts-later.json` does not deliver.
+fn notes(path: &Path) -> Result<Vec<String>, String> {
+    let (_, config) = configuration(path)?;
+    let waiting = alert_store::waiting(&config)?;
+    Ok(waiting
+        .into_iter()
+        .map(|p| {
+            format!(
+                "alert {} ({:?}) is not delivered yet: it stays in alerts-later.json, and the next entry that reads that file delivers it",
+                p.incident, p.stage
+            )
+        })
+        .collect())
+}
+
+/// What keeps an earlier entry from taking over now.
+pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
+    let (raw, config) = configuration(path)?;
     let mut blockers = refused_settings(&raw);
     // Read in the order an item moves: journal, receipt, core. Before its
     // first receipt, only the journal ties a file (maybe already downloaded)
@@ -113,6 +138,11 @@ pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
         ));
     }
     blockers.extend(publication_holds(&config)?);
+    for kind in alert_store::misplaced(&config)? {
+        blockers.push(format!(
+            "alerts.json still holds the alert `{kind}`, which an earlier entry cannot read: start this release once, which moves it to alerts-later.json"
+        ));
+    }
     Ok(blockers)
 }
 

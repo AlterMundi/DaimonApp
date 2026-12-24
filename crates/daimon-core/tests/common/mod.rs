@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use daimon_core::contract::{
-    AdapterEvent, CONTRACT_VERSION, Capabilities, Descriptor, IdentityCheck, InterruptSupport,
-    NativeGoal, RecoveredTurn, Request, TurnInput,
+    AdapterEvent, CONTRACT_VERSION, Capabilities, ContractVersion, Descriptor, IdentityCheck,
+    InterruptSupport, NativeGoal, RecoveredTurn, Request, TurnInput,
 };
 use daimon_core::engine::{Incoming, NewConversation};
 use daimon_core::ids::{
@@ -35,6 +35,8 @@ pub struct Sim {
     pub caps: BTreeMap<SessionId, Capabilities>,
     pub default_caps: Capabilities,
     pub version: String,
+    /// The contract its adapters declare.
+    pub contract: ContractVersion,
     pub seq: u32,
     /// Conditions of waiting goals handed to the host, for the test to answer.
     pub watches: Vec<(ConversationId, u64, daimon_core::engine::Watch)>,
@@ -102,6 +104,7 @@ impl Sim {
             caps: BTreeMap::new(),
             default_caps: caps,
             version: "v1".into(),
+            contract: CONTRACT_VERSION,
             seq: 0,
             watches: Vec::new(),
             unwatched: Vec::new(),
@@ -126,6 +129,7 @@ impl Sim {
             caps: BTreeMap::new(),
             default_caps: caps,
             version: "v1".into(),
+            contract: CONTRACT_VERSION,
             // Never the keys of an earlier run: time moves faster than them.
             seq: u32::try_from(now).unwrap(),
             watches: Vec::new(),
@@ -257,7 +261,7 @@ impl Sim {
             sid,
             AdapterEvent::Descriptor {
                 descriptor: Descriptor {
-                    contract: CONTRACT_VERSION,
+                    contract: self.contract,
                     harness,
                     version: self.version.clone(),
                     profile: "sim".into(),

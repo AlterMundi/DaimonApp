@@ -7,7 +7,7 @@
 mod common;
 
 use common::{Sim, human};
-use daimon_core::contract::{AdapterEvent, ContinuationDecision, Request, TurnInput};
+use daimon_core::contract::{AdapterEvent, ContinuationDecision, ControllerOp, Request, TurnInput};
 use daimon_core::engine::continuity::{EXCHANGES, HEAD, MAX_BYTES};
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{DeliveryKind, Phase, RefusalReason, Surface, TurnResult};
@@ -479,4 +479,29 @@ fn after_a_compaction_only_the_paired_human_states_decisions() {
         assert!(decisions.contains("From now on, Carbon plans"), "{block}");
         assert!(!decisions.contains("one release"), "{legacy}: {block}");
     }
+}
+
+/// What it opened for the person is among what it lost: with the ids it
+/// needs to close them.
+#[test]
+fn the_record_names_what_is_still_open_for_the_person() {
+    let mut s = Sim::new();
+    let sid = s.conversation("t", "alpha");
+    exchange(&mut s, &sid, "Publish it", "The rest is ready.");
+    let call = AdapterEvent::ControllerCall {
+        call: RequestId::new("k"),
+        turn: None,
+        op: ControllerOp::ForPerson {
+            what: "pay the domain".into(),
+            why: "the site cannot go up".into(),
+        },
+    };
+    s.event(&sid, call);
+    let id = s.obs().consultations[0].id.clone();
+    compacted(&mut s, &sid, None);
+    let block = exchange(&mut s, &sid, "And now?", "It waits.").unwrap();
+    assert!(
+        block.contains(&format!("- commission {id}: pay the domain")),
+        "{block}"
+    );
 }

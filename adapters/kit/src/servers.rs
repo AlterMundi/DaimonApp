@@ -562,6 +562,7 @@ impl Kit {
     pub(crate) fn withdraw_reports(&self) {
         for name in [
             REPORT,
+            "models.json",
             crate::plugins::REPORT,
             "skills.json",
             "model.json",

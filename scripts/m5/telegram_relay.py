@@ -5,7 +5,8 @@ The test entry (the new core's host) speaks plain HTTP only. This relay listens
 on loopback, adds the bot token read from a file (it never appears in a
 command line or in the core's configuration) and forwards only the writes the
 entry makes (messages, drafts and "typing"), only to the one test
-conversation, and the creation of a topic in its chat (#1778). A reaction (#1776) goes only on a message of --human in this
+conversation, the creation of a topic in its chat (#1778) and a new name for
+the conversation's own topic (`editForumTopic`, #1825). A reaction (#1776) goes only on a message of --human in this
 conversation that the engine flag's journal holds for the new engine, and only
 with one of the stage emojis (or none, to take it away). A text is edited, or
 deleted, only in a message this relay sent to this conversation (#1931): it
@@ -62,6 +63,10 @@ CREATE_TOPIC = 'createForumTopic'
 # only a message this relay sent here, with only these fields.
 CHANGES = {'editMessageText': {'chat_id', 'message_id', 'text'}, 'deleteMessage': {'chat_id', 'message_id'}}
 CREATE_TOPIC_FIELDS = {'chat_id', 'name', 'icon_color', 'icon_custom_emoji_id'}
+# The person's /rename of this conversation's own topic (#1825): only its
+# chat and thread, and only a new name.
+EDIT_TOPIC = 'editForumTopic'
+EDIT_TOPIC_FIELDS = {'chat_id', 'message_thread_id', 'name'}
 # The methods that upload a file, and the field that carries it.
 UPLOADS = {'sendPhoto': 'photo', 'sendVideo': 'video', 'sendAudio': 'audio', 'sendDocument': 'document'}
 # The largest file the entry is given by default (--max-download): what a local
@@ -338,6 +343,13 @@ def main():
                         or not isinstance(name, str) or not name.strip() or len(name) > 128):
                     note({'refused': method, 'reason': 'not a topic of this chat'})
                     return self.reply(403, {'ok': False, 'description': 'relay: not a topic of this chat'})
+            elif method == EDIT_TOPIC and self.path == '/bot/' + EDIT_TOPIC:
+                name = payload.get('name') if isinstance(payload, dict) else None
+                if (not isinstance(payload, dict) or payload.get('chat_id') != a.chat
+                        or payload.get('message_thread_id') != a.thread or set(payload) - EDIT_TOPIC_FIELDS
+                        or not isinstance(name, str) or not name.strip() or len(name) > 128):
+                    note({'refused': method, 'reason': 'not a new name of this topic'})
+                    return self.reply(403, {'ok': False, 'description': 'relay: not a new name of this topic'})
             elif method == REACTION and self.path == '/bot/' + REACTION:
                 if not isinstance(payload, dict) or not reacts(a.journal, f'{a.chat}:{a.thread}', a.chat,
                                                                 a.thread, a.human, payload):
