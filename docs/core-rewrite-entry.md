@@ -1360,7 +1360,12 @@ took nothing yet. Only when the harness has what came is it served.
   engine's: it is the new core's, before its first message, only while the ticks
   work and the acceptance report of its class (a common topic of its harness) is
   valid, unless the configuration names that topic. It is never born with less
-  than it would have today. No release makes that report yet. Without it, all of this is as before: a topic the human
+  than it would have today. The ticks make that report twice a day
+  (`topic_acceptance.py --for common`, on a topic number that does not exist);
+  while the release does not show all that such a topic uses, it is refused and
+  the topic is the old engine's (`daimon-open-topic/common.verdict` says why).
+  What the person does in any topic counts as its use: a command they gave, the
+  app. Without it, all of this is as before: a topic the human
   opens is the old engine's, and one born on the new core that `doors` does not
   name is not among those a session of the old engine can ask.
 
@@ -1387,7 +1392,7 @@ are open go on, and are upgraded and moved like any other.
 | | |
 |---|---|
 | Its files | Those of a `model` topic, with its own name, thread, ports and secrets, on the release the model runs now. One that still names what is the model's is not started |
-| Its gate | Before it starts it passes the acceptance of a birth (`scripts/topic_acceptance.py --birth`, judged by `daimon-engine-flag STORE birth`); the report and the verdict stay in its directory (`acceptance.json`, `acceptance.verdict`). It refuses as a move does for another commit or catalog, a run that is not whole, a report older than a day or a setting that a row it uses needs. A row not shown yet does not refuse: a topic that a daimon creates is born here today, set up by hand, with the same rows open. A birth is what the flag store says was the new core's since its creation and never moved, and what the old engine never served (its turns there, and the messages it took). One that moved, or a dormant one, is refused: it moves, with the report of a move |
+| Its gate | Before it starts it passes the acceptance of a birth (`scripts/topic_acceptance.py --for birth`, judged by `daimon-engine-flag STORE birth`); the report and the verdict stay in its directory (`acceptance.json`, `acceptance.verdict`). It refuses as a move does for another commit or catalog, a run that is not whole, a report older than a day or a setting that a row it uses needs. A row not shown yet does not refuse: a topic that a daimon creates is born here today, set up by hand, with the same rows open. A birth is what the flag store says was the new core's since its creation and never moved, and what the old engine never served (its turns there, and the messages it took). One that moved, or a dormant one, is refused: it moves, with the report of a move |
 | What it lacks | At each start its entry reads from the catalog of its own release the rows not shown yet that a topic of its harness may use; nothing is kept per topic, so the list shrinks by itself with each release. The harness is told them after the standing identity, one line each, and `/v1/health` has them whole (`open_at_birth`) |
 | Its start | `scripts/topic/deploy-topic.sh REL --open tTHREAD`: the one script that arms, starts and checks a topic's entry, also in an upgrade |
 | One act at a time | `deploy-topic.sh` holds the topic's lock (`switch.lock` in its directory) in an upgrade, a way back, an opening and a stop; the tick leaves a topic whose lock is held. A copy or a write that fails stops the change: the topic goes on with what it had, and a copy that is not whole is no backup |

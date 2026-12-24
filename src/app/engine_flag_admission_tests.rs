@@ -2552,11 +2552,13 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
             driver.opener_worked(now()).unwrap();
         }
         let until = if class { now() + 60_000 } else { now() - 1 };
+        let accepted = json!({"commit": "c", "report_sha256": "r", "words": {},
+            "until": until, "class": "class:goal"});
         rusqlite::Connection::open(dir.path().join("flag.sqlite"))
             .unwrap()
             .execute(
-                "INSERT INTO meta VALUES('common_topic_accepted_until', ?1)",
-                [until.to_string()],
+                "INSERT INTO meta VALUES('common_topic', '{\"class\":\"class:goal\"}'), ('class:goal', ?1)",
+                [accepted.to_string()],
             )
             .unwrap();
         let shared = Arc::get_mut(&mut app.shared).unwrap();

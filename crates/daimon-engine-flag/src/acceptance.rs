@@ -12,6 +12,10 @@
 //! [`born`] keeps every refusal but that of a row not shown, which is open at
 //! its birth ([`open_at_birth`]). It is no birth when the old engine has
 //! history of the conversation.
+//!
+//! Topics that use the same are one class ([`class`]), and one report of a
+//! class speaks for all of them. The class is computed here from the evidence
+//! of the topic's own report, never named by whoever moves it.
 
 use std::collections::BTreeMap;
 
@@ -108,13 +112,16 @@ struct Report {
     /// engine served itself.
     #[serde(default)]
     old_history: Option<u64>,
+    /// Whether it is this conversation's own, not to be told by its class.
+    #[serde(default)]
+    own: bool,
     /// The person's word per row, as a citation.
     #[serde(default)]
     words: BTreeMap<String, String>,
 }
 
 /// An accepted report, as the handover's record keeps it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Accepted {
     /// The commit accepted, this binary's.
     pub commit: String,
@@ -125,6 +132,21 @@ pub struct Accepted {
     /// Until when the report speaks for the conversation: the owner does not
     /// change after it.
     pub until: u64,
+    /// The class whose report it was; none under a report of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+}
+
+/// What a topic's report says of its class.
+#[derive(Debug, Clone)]
+pub struct InClass {
+    /// The class: what a topic of it uses, in one spelling.
+    pub id: String,
+    /// The class's acceptance, when no topic of it was judged yet: this
+    /// report's own judgement, which asks nothing that is only this topic's.
+    pub judged: Result<Accepted, String>,
+    /// Whether the old engine has anything of the topic.
+    pub history: bool,
 }
 
 const HOW: &str = "Clear a row by a production scenario that shows it (its catalog row, then a new release), \
@@ -344,6 +366,7 @@ fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result
             report_sha256: catalogue_sha256(text),
             words,
             until: report.made_at.saturating_add(VALID_MS),
+            class: None,
         });
     }
     Err(format!(
@@ -453,6 +476,64 @@ fn open_rows(catalog: &str, harness: &str) -> BTreeMap<String, String> {
             (!why.is_empty()).then(|| (r.id.clone(), why.join("; ")))
         })
         .collect()
+}
+
+/// The class of a report: every use found, the harness's too. Two topics that
+/// use the same are of one class, however much each uses it.
+fn class_id(report: &Report) -> String {
+    let uses: Vec<&str> = report
+        .evidence
+        .iter()
+        .filter(|(_, n)| **n > 0)
+        .map(|(used, _)| used.as_str())
+        .collect();
+    format!("class:{}", uses.join(","))
+}
+
+fn classed(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result<InClass, String> {
+    let report = read(catalog, built, key, text, now)?;
+    let own =
+        "outside its class: it needs a report of its own (scripts/topic_acceptance.py ... --own)";
+    if report.own || !report.words.is_empty() {
+        return Err("a report of its own does not speak for a class".into());
+    }
+    // What its entry lacks is this topic's: a server that its session used,
+    // say. No report of a class can speak for that.
+    let unset: Vec<String> = lacks(&rows(catalog), &report)?
+        .into_iter()
+        .filter(|lack| !lack.unset.is_empty())
+        .map(|lack| format!("- {}: {}", lack.id, lack.unset.join("; ")))
+        .collect();
+    if !unset.is_empty() {
+        return Err(format!("{key} is {own}:\n{}", unset.join("\n")));
+    }
+    let id = class_id(&report);
+    let judged = judged(catalog, built, key, text, now).map(|accepted| Accepted {
+        class: Some(id.clone()),
+        ..accepted
+    });
+    Ok(InClass {
+        id,
+        judged,
+        history: report.old_history != Some(0),
+    })
+}
+
+/// The class of the topic a report is of, and what its judgement says for
+/// all of that class.
+///
+/// # Errors
+///
+/// What is wrong with the report, or what puts the topic outside any class.
+pub fn class(key: &str, report: &str, now: u64) -> Result<InClass, String> {
+    classed(CATALOG, commit(), key, report, now)
+}
+
+/// Whether the report is the conversation's own ([`accepted`] judges it),
+/// not one for its class ([`class`]).
+#[must_use]
+pub fn own(report: &str) -> bool {
+    serde_json::from_str::<Report>(report).is_ok_and(|r| r.own || !r.words.is_empty())
 }
 
 /// The refusal of a move with no report: how to make one, and what is not

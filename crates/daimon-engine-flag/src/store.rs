@@ -15,7 +15,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-use crate::acceptance::Accepted;
+use crate::acceptance::{Accepted, InClass};
 use crate::commands::{COMMAND_WAIT_MS, take_in, waiting_in};
 use crate::handover::{Handover, Step, StopOutcome, WriterEvidence};
 use crate::journal::{Admission, EntryPoint, IngressKind, JournalEntry};
@@ -147,19 +147,21 @@ fn handover_by_id(conn: &Connection, id: &str) -> Result<Option<Handover>, FlagE
     Ok(handovers(conn, "id = ?1", &id)?.pop())
 }
 
-/// The acceptance a handover began under, as its history keeps it.
+/// The acceptance a handover began under, or was given after
+/// ([`FlagStore::accept`]), as its history keeps it.
 fn acceptance_in(conn: &Connection, h: &Handover) -> Result<Value, FlagError> {
     let events = conn
         .prepare("SELECT event FROM history WHERE conversation = ?1 ORDER BY seq")?
         .query_map(params![h.conversation.as_str()], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
+    let mut given = Value::Null;
     for e in &events {
         let mut e: Value = serde_json::from_str(e)?;
-        if e["event"] == "begun" && e["handover"] == h.id.as_str() {
-            return Ok(e["acceptance"].take());
+        if (e["event"] == "begun" || e["event"] == "accepted") && e["handover"] == h.id.as_str() {
+            given = e["acceptance"].take();
         }
     }
-    Ok(Value::Null)
+    Ok(given)
 }
 
 /// Why this acceptance does not let its conversation go to the new core: it is
@@ -221,7 +223,7 @@ fn spent(
         let mut e: Value = serde_json::from_str(&event)?;
         let id = e["handover"].as_str().unwrap_or_default().to_string();
         let used = match e["event"].as_str() {
-            Some("begun") => {
+            Some("begun" | "accepted") => {
                 begun.insert(id, e["acceptance"]["words"].take());
                 continue;
             }
@@ -538,22 +540,97 @@ impl FlagStore {
         )?)
     }
 
-    /// Whether a common topic, one a person opens, may be born here now: the
-    /// acceptance report of its class is valid (the one a dormant topic of
-    /// that class moves with). No release makes that report yet, so until then
-    /// such a topic is the old engine's.
-    pub fn common_topic_accepted(&self, now: u64) -> Result<bool, FlagError> {
-        let until: Option<String> = self
+    /// What is kept under `key`, which only this version writes.
+    fn kept(&self, key: &str) -> Result<Option<Value>, FlagError> {
+        let text: Option<String> = self
             .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'common_topic_accepted_until'",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .optional()?;
-        Ok(until
-            .and_then(|until| until.parse::<u64>().ok())
-            .is_some_and(|until| now < until))
+        Ok(text.map(|t| serde_json::from_str(&t)).transpose()?)
+    }
+
+    fn keep(&self, key: &str, value: &Value) -> Result<(), FlagError> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// The acceptance of a topic's class: the one that stands for this release,
+    /// or the one its report brings, kept from now on for every topic of it.
+    /// A class that was stopped refuses until another release.
+    pub fn class_accepted(&self, topic: InClass, now: u64) -> Result<Accepted, FlagError> {
+        let refused = |why: String| FlagError::Unaccepted(topic.id.clone(), why);
+        let here = crate::acceptance::commit();
+        let kept = self.kept(&topic.id)?.filter(|k| k["commit"] == here);
+        if let Some(why) = kept.as_ref().and_then(|k| k["stopped"].as_str()) {
+            return Err(refused(format!("moves of its class are stopped: {why}")));
+        }
+        if let Some(kept) = kept.filter(|k| over(k, now).is_none()) {
+            return Ok(serde_json::from_value(kept)?);
+        }
+        let accepted = topic.judged.map_err(refused)?;
+        self.keep(&topic.id, &serde_json::to_value(&accepted)?)?;
+        Ok(accepted)
+    }
+
+    /// Stops the moves of a class in this release, or lets them go on.
+    pub fn class_stop(&self, id: &str, why: Option<&str>) -> Result<Value, FlagError> {
+        let mut kept = self
+            .kept(id)?
+            .filter(|_| id.starts_with("class:"))
+            .ok_or_else(|| FlagError::Unaccepted(id.into(), "no such class was accepted".into()))?;
+        kept["stopped"] = json!(why);
+        self.keep(id, &kept)?;
+        Ok(kept)
+    }
+
+    /// Every class judged, with what stops it.
+    pub fn classes(&self) -> Result<Vec<Value>, FlagError> {
+        self.conn
+            .prepare("SELECT value FROM meta WHERE key LIKE 'class:%' ORDER BY key")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .map(|t| Ok(serde_json::from_str(&t?)?))
+            .collect()
+    }
+
+    /// Names the class of the common topic, one that a person opens now; none
+    /// while its report is refused.
+    pub fn common_topic(&self, class: Option<&str>) -> Result<(), FlagError> {
+        self.keep("common_topic", &json!({"class": class}))
+    }
+
+    /// Whether a common topic, one a person opens, may be born here now: the
+    /// acceptance report of its class is valid.
+    pub fn common_topic_accepted(&self, now: u64) -> Result<bool, FlagError> {
+        let class = self.kept("common_topic")?;
+        let Some(class) = class.as_ref().and_then(|c| c["class"].as_str()) else {
+            return Ok(false);
+        };
+        Ok(self
+            .kept(class)?
+            .is_some_and(|k| k["stopped"].is_null() && over(&k, now).is_none()))
+    }
+
+    /// Gives a handover that began without one its acceptance: the entry that
+    /// comes in moves nothing without it.
+    pub fn accept(&mut self, id: &str, accepted: &Accepted, now: u64) -> Result<(), FlagError> {
+        let tx = self.tx()?;
+        let h = handover_by_id(&tx, id)?.ok_or_else(|| FlagError::NoHandover(id.into()))?;
+        let acceptance = serde_json::to_value(accepted)?;
+        if let Some(why) = unfit(&tx, &h.conversation, &acceptance, now)? {
+            return Err(FlagError::Unaccepted(h.conversation.as_str().into(), why));
+        }
+        record(
+            &tx,
+            &h.conversation,
+            now,
+            &json!({"handover": h.id, "event": "accepted", "acceptance": acceptance}),
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// The conversations the new engine owns since they were created, with
@@ -660,6 +737,11 @@ impl FlagStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// The handover in progress with this id, if any.
+    pub fn handover_named(&self, id: &str) -> Result<Option<Handover>, FlagError> {
+        handover_by_id(&self.conn, id)
     }
 
     /// The handover in progress for a conversation, if any.

@@ -54,11 +54,27 @@ class Case(unittest.TestCase):
             'conversation': {'id': '100:77001', 'name': 'Model', 'harness': 'claude', 'seed_file': f'{model}/seed.md'},
             'flag_store': f'{home}/flag.sqlite', 'telegram': 'http://127.0.0.1:18801/bot', 'status': '127.0.0.1:18802',
             'door': f'{model}/door/door.sock'}
-        self.model = model
+        self.model, self.asked = model, []
 
     def host(self, **conf):
         (self.model / 'entry.json').write_text(json.dumps(self.entry))
-        return open_topic.Host({'model': 'model', 'drop': ['only_model'], **conf})
+        host = open_topic.Host({'model': 'model', 'drop': ['only_model'], 'old_store': 's', 'gateway': 'g', **conf})
+        host.report = lambda *a: self.asked.append(a) or mock.Mock(returncode=1, stdout='', stderr='a row is not shown')
+        return host
+
+    def test_the_class_of_a_common_topic_is_judged_again_with_each_release_and_before_it_is_over(self):
+        (self.state / 'daimon-open-topic').mkdir()
+        host = self.host()
+        host.common()
+        host.common()
+        [(key, entry, _, release, given_to)] = self.asked
+        self.assertEqual((json.loads(entry.read_text())['conversation']['id'], release, given_to), (key, 'core-new', 'common'))
+        host.release = 'core-later'
+        host.common()
+        verdict = self.state / 'daimon-open-topic/common.verdict'
+        verdict.write_text(json.dumps({**json.loads(verdict.read_text()), 'next': 1}))
+        host.common()
+        self.assertEqual(len(self.asked), 3)
 
     def at(self, name='t60'):
         at = self.state / f'daimon-{name}'

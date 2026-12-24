@@ -412,6 +412,20 @@ class Report(unittest.TestCase):
         self.db.execute("INSERT INTO turns(session_id, execution_harness) VALUES (1, 'codex')")
         self.assertEqual(self.make()['old_history'], 1)
 
+    def test_a_report_with_something_of_the_topic_alone_is_its_own(self):
+        mine = self.say(text='go without it', direct=True)
+        self.assertEqual([self.make()['own'], self.make(own=True)['own'], self.make([f'cmd-status={mine}'])['own'], self.make(replaces='100:9')['own']],
+                         [False, True, True, True])
+
+    def test_what_it_is_given_to_is_the_binarys_argument(self):
+        said, real = [], report.flag
+        self.addCleanup(setattr, report, 'flag', real)
+        report.flag = lambda *a, **more: said.append((a[1:], more))
+        for to in (None, 'birth', 'common', 'hv-1'):
+            report.judge('b', 'K', 'R', 'S', to)
+        store = {'store': 'S'}
+        self.assertEqual(said, [(('K', 'R'), {}), (('birth', 'K', 'R'), store), (('common', 'K', 'R'), store), (('accepted', 'hv-1', 'R'), store)])
+
     def test_a_store_it_cannot_read_is_an_error_not_no_use(self):
         self.db.execute('DROP TABLE team_tasks')
         with self.assertRaises(sqlite3.OperationalError):

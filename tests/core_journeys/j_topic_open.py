@@ -137,6 +137,8 @@ import topic_acceptance as gate
 gate.old_servers = lambda *_: set()
 key, given = sys.argv[1], sys.argv[2:]
 at = lambda name: given[given.index(name) + 1]
+if at('--for') == 'common':
+    sys.exit('written by hand in this journey')
 with open(pathlib.Path(__file__).parent / 'asked', 'a') as out:
     out.write(key + '\\n')
 wanted, entry = gate.flag(at('--flag'))[1], json.loads(pathlib.Path(at('--entry')).read_text())
@@ -144,7 +146,7 @@ passed = {{**wanted, 'commit': '0' * 40}}
 report = gate.make(key, entry, at('--store'), at('--gateway'), passed, passed)
 report.update(commit=wanted['commit'], accepted_commit=wanted['commit'], settings=dict.fromkeys(report['settings'], True))
 pathlib.Path(at('--out')).write_text(json.dumps(report))
-code, said = gate.flag(at('--flag'), key, at('--out'), birth=entry['flag_store'] if '--birth' in given else None)
+code, said = gate.judge(at('--flag'), key, at('--out'), entry['flag_store'], at('--for'))
 print(json.dumps(said))
 sys.exit(code)
 '''
@@ -327,7 +329,10 @@ def host(on=True, accepted=True):
         if on:
             h.configure()
         if on and accepted:
-            write(x, "INSERT INTO meta VALUES('common_topic_accepted_until', ?)", str(int(time.time() * 1000) + 3600_000))
+            # As the opener's `common` leaves it when the catalog shows all that such a Topic uses.
+            write(x, "INSERT INTO meta VALUES('common_topic', ?)", json.dumps({'class': 'class:always'}))
+            write(x, "INSERT INTO meta VALUES('class:always', ?)", json.dumps({
+                'commit': cli('acceptance')['commit'], 'report_sha256': '', 'words': {}, 'class': 'class:always', 'until': int(time.time() * 1000) + 3600_000}))
         h.start_timer()
         if on:  # before its first tick a Topic is still the old engine's
             wait('it works', lambda: worked(x), 30)

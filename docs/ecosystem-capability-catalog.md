@@ -117,6 +117,19 @@ conversation may move again with its own; a refused or aborted move uses none,
 and `acceptance`, which reads no store, cannot tell. There is no other way to move
 without a row.
 
+One report may speak for a class. Topics that use the same capabilities, on the
+same harness, are of one class: the command computes it from the uses its report
+found in the topic's own history, and nobody names it. A handover that began
+without a report is given one (`topic_acceptance.py ... --for HANDOVER`,
+`daimon-engine-flag STORE accepted ID REPORT`): the first topic of a class in a
+release is judged as above, and for a day that judgement stands for the others of
+the class, each of which still has its own uses measured. The command refuses each
+topic whose class has no valid report for this commit. `class-stop` holds the
+moves of one class, `class-go` lets them go on, `classes` lists them. A topic with
+something that is its own needs its own report (`--own`), and so does one with a
+word of the person: an MCP server that its session used and the entry lacks, say,
+or a session nobody read. The conversation of a report of its own is judged alone.
+
 Several rows may be asked in one numbered message. Each answer is one word, cited
 as `telegram:QUESTION_ID/ANSWER_ID#N` (`--word ROW=QUESTION_ID/ANSWER_ID#N`): what a
 number means is fixed before it is answered. The script checks in the store that

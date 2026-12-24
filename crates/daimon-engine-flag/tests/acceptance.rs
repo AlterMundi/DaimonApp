@@ -4,11 +4,16 @@
 use std::path::Path;
 use std::process::Command;
 
-use daimon_engine_flag::acceptance::Accepted;
+use daimon_engine_flag::acceptance::{self, Accepted, InClass, class};
 use daimon_engine_flag::{ConversationKey, Engine, FlagError, FlagStore, WriterEvidence};
 use serde_json::{Value, json};
 
 const KEY: &str = "100:8";
+
+fn now() -> u64 {
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    u64::try_from(at.unwrap().as_millis()).unwrap()
+}
 
 fn cli(args: &[&str]) -> (bool, Value) {
     let out = Command::new(env!("CARGO_BIN_EXE_daimon-engine-flag"))
@@ -130,6 +135,7 @@ fn a_handover_begun_some_other_way_does_not_flip_and_can_be_aborted() {
             report_sha256: String::new(),
             words: std::collections::BTreeMap::new(),
             until: u64::MAX,
+            class: None,
         });
         let id = {
             let mut s = FlagStore::open(&path).unwrap();
@@ -167,6 +173,7 @@ fn a_report_that_ended_meanwhile_does_not_flip_and_never_holds_a_flipped_one() {
         report_sha256: String::new(),
         words: std::collections::BTreeMap::new(),
         until: 100,
+        class: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let mut s = FlagStore::open(&dir.path().join("flag.sqlite")).unwrap();
@@ -223,6 +230,7 @@ fn the_time_spent_waiting_for_the_store_counts() {
         report_sha256: String::new(),
         words: std::collections::BTreeMap::new(),
         until: 100,
+        class: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("flag.sqlite");
@@ -275,6 +283,7 @@ fn letting_go(words: &[(&str, &str)]) -> Accepted {
             .map(|(row, citation)| ((*row).into(), (*citation).into()))
             .collect(),
         until: u64::MAX,
+        class: None,
     }
 }
 
@@ -385,6 +394,7 @@ fn a_word_serves_the_same_move_again_and_no_attempt_uses_it() {
     s.abort(&id, "no", 8).unwrap();
     let ended = Accepted {
         until: 5,
+        class: None,
         ..word.clone()
     };
     let other = ConversationKey::new("100:9");
@@ -566,4 +576,120 @@ fn only_a_birth_passes_with_rows_not_shown() {
     flag.release(&h.id, 9).unwrap();
     assert_eq!(flag.owner(&key).unwrap().engine, Engine::New);
     refused("100:22", 0);
+}
+
+/// One report speaks for the topics of one class in this release, and the
+/// class is what a topic's own evidence says. A topic that uses something else,
+/// or whose entry lacks something of its own, is outside it.
+#[test]
+fn a_class_is_what_its_topics_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let flag = FlagStore::open(&path).unwrap();
+    let whole: Value =
+        serde_json::from_str(&std::fs::read_to_string(report(dir.path(), false)).unwrap()).unwrap();
+    let of = |key: &str, uses: &[&str], change: &dyn Fn(&mut Value)| {
+        let mut r = whole.clone();
+        r["conversation"] = json!(key);
+        for (term, n) in r["evidence"].as_object_mut().unwrap() {
+            *n = json!(3 * u64::from(uses.contains(&term.as_str())));
+        }
+        change(&mut r);
+        class(key, &r.to_string(), now())
+    };
+    let one = of("100:30", &["goal", "kind:voice"], &|_| {}).unwrap();
+    let more = of("100:31", &["kind:voice", "goal"], &|r| {
+        r["evidence"]["goal"] = json!(9);
+    })
+    .unwrap();
+    let other = of("100:32", &["goal"], &|_| {}).unwrap();
+    assert_eq!(one.id, "class:goal,kind:voice");
+    assert_eq!(one.id, more.id);
+    assert_ne!(one.id, other.id);
+    let outside = of("100:33", &["goal"], &|r| {
+        for (_, set) in r["settings"].as_object_mut().unwrap() {
+            *set = json!(false);
+        }
+        r["evidence"]["surface:web"] = json!(1);
+    });
+    assert!(outside.unwrap_err().contains("outside its class"));
+    assert!(of("100:34", &["goal"], &|r| r["own"] = json!(true)).is_err());
+    // Today's catalog shows not every row: the class is refused as a move is,
+    // and nothing of it is kept.
+    assert!(flag.class_accepted(one, now()).is_err());
+    assert_eq!(flag.classes().unwrap(), Vec::<Value>::new());
+
+    // Once one topic of it was accepted, the others of the class are told by
+    // that report; the ones of another class are not.
+    let id = more.id.clone();
+    let shown = |topic: InClass| InClass {
+        judged: Ok(Accepted {
+            commit: acceptance::commit().into(),
+            report_sha256: "r1".into(),
+            words: std::collections::BTreeMap::default(),
+            until: now() + 60_000,
+            class: Some(topic.id.clone()),
+        }),
+        ..topic
+    };
+    let first = flag.class_accepted(shown(more.clone()), now()).unwrap();
+    let second = flag.class_accepted(more.clone(), now()).unwrap();
+    assert_eq!(
+        (first.report_sha256.as_str(), second.report_sha256.as_str()),
+        ("r1", "r1")
+    );
+    assert_eq!(second.class.as_deref(), Some(id.as_str()));
+    assert!(flag.class_accepted(other, now()).is_err());
+    // It is the common topic's class: a person's topic may be born here while
+    // it holds and nothing stops it.
+    assert!(!flag.common_topic_accepted(now()).unwrap());
+    flag.common_topic(first.class.as_deref()).unwrap();
+    assert!(flag.common_topic_accepted(now()).unwrap());
+    assert!(!flag.common_topic_accepted(now() + 120_000).unwrap());
+    flag.class_stop(&id, Some("its scenario failed")).unwrap();
+    assert!(!flag.common_topic_accepted(now()).unwrap());
+    let why = flag.class_accepted(shown(more.clone()), now()).unwrap_err();
+    assert!(why.to_string().contains("its scenario failed"), "{why}");
+    flag.class_stop(&id, None).unwrap();
+    assert!(flag.class_accepted(more, now()).is_ok());
+}
+
+/// A handover that began without a report flips only once it was given one
+/// that this release accepts.
+#[test]
+fn a_handover_is_given_its_acceptance_after_it_began() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let store = path.to_str().unwrap();
+    let mut flag = FlagStore::open(&path).unwrap();
+    let key = ConversationKey::new(KEY);
+    let h = flag.begin(&key, Engine::New, now(), 60_000).unwrap();
+    assert!(flag.unaccepted(&h.id, now()).unwrap().is_some());
+    let (ok, said) = cli(&[store, "accepted", &h.id, &report(dir.path(), false)]);
+    assert!(
+        !ok && said["error"].as_str().unwrap().contains("- cmd-"),
+        "{said}"
+    );
+    assert!(flag.unaccepted(&h.id, now()).unwrap().is_some());
+    // The person's words make it the conversation's own.
+    let own = report(dir.path(), true);
+    let (ok, said) = cli(&[store, "accepted", &h.id, &own]);
+    assert!(ok, "{said}");
+    assert_eq!(flag.unaccepted(&h.id, now()).unwrap(), None);
+    // Its words are used by this move alone, once it flips.
+    flag.at_rest(&h.id, now()).unwrap();
+    flag.writer_yielded(&h.id, Some(WriterEvidence::NotDeclared), now())
+        .unwrap();
+    flag.exported(&h.id, "d", now()).unwrap();
+    flag.positioned(&h.id, now()).unwrap();
+    flag.imported(&h.id, now()).unwrap();
+    flag.verified(&h.id, true, now()).unwrap();
+    flag.flip(&h.id, now).unwrap();
+    let mut again: Value = serde_json::from_str(&std::fs::read_to_string(&own).unwrap()).unwrap();
+    again["conversation"] = json!("100:9");
+    std::fs::write(&own, again.to_string()).unwrap();
+    let h = flag
+        .begin(&ConversationKey::new("100:9"), Engine::New, now(), 60_000)
+        .unwrap();
+    assert!(!cli(&[store, "accepted", &h.id, &own]).0);
 }

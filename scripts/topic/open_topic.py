@@ -308,12 +308,31 @@ class Host:
             raise Refused(f'{f} is not there, installed or staged')
         return staged[-1]
 
+    def common(self):
+        """The report of the class of a Topic that a person opens, while the switch is on: with it valid, such a Topic is born on the new core.
+        Made again before it is over. Until this release shows all that such a Topic uses it is refused, and nothing changes."""
+        at = STATE / 'daimon-open-topic'
+        try:
+            last = json.loads((at / 'common.verdict').read_text())
+            if last['release'] == self.release and last['next'] > time.time():
+                return
+        except (OSError, ValueError, KeyError):
+            pass
+        key = f'{self.chat}:{2 ** 40}'  # no Topic has this number
+        private(at / 'common-entry.json', json.dumps({**self.entry, 'conversation': {**self.entry['conversation'], 'id': key}}))
+        done = self.report(key, at / 'common-entry.json', at / 'common.json', self.release, 'common')
+        private(at / 'common.verdict', json.dumps({'release': self.release, 'next': int(time.time()) + DAY // 2, 'passed': done.returncode == 0,
+                                                   'said': (done.stdout + done.stderr).strip()[-40000:]}, indent=1) + '\n')
+
+    def report(self, key, entry, out, release, given_to, *more):
+        command = self.conf.get('acceptance') or [sys.executable, '-B', RELEASES / release / 'scripts/topic_acceptance.py']
+        return run(*command, key, '--for', given_to, '--entry', entry, '--flag', RELEASES / release / 'bin/daimon-engine-flag', '--store', self.conf['old_store'],
+                   '--gateway', self.conf['gateway'], '--out', out, *more, timeout=300)
+
     def accept(self, at, key, release):
         """The gate, for a Topic at its birth. Its report and its verdict stay."""
-        command = self.conf.get('acceptance') or [sys.executable, '-B', RELEASES / release / 'scripts/topic_acceptance.py']
         out = at / 'acceptance.json'
-        done = run(*command, key, '--birth', '--entry', at / f'entry.json.next-{release}', '--flag', RELEASES / release / 'bin/daimon-engine-flag', '--store', self.conf['old_store'],
-                   '--gateway', self.conf['gateway'], '--out', out, timeout=300)
+        done = self.report(key, at / f'entry.json.next-{release}', out, release, 'birth')
         private(at / 'acceptance.verdict', json.dumps({'release': release, 'at': int(time.time()), 'passed': done.returncode == 0,
                                                        'said': (done.stdout + done.stderr).strip()[-40000:]}, indent=1) + '\n')
         if done.returncode or not out.is_file():
@@ -634,6 +653,7 @@ def tick(host):
     if not looked.exists() or time.time() - looked.stat().st_mtime > 3600:
         looked.touch()
         host.unused()
+        host.common()
 
 
 def ticks(conf):
