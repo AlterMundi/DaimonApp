@@ -1369,6 +1369,10 @@ pub struct Consultation {
     /// too or since: who. What comes of it is no ground of the person's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub also_for: Option<Author>,
+    /// The message of the person's that it hands over word for word, to go
+    /// once to each conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed: Option<OriginalId>,
     /// Whoever answered had heard somebody else, not the paired person, in
     /// that turn or since the person wrote there: an answer is no better
     /// ground than what it was made on.
@@ -1434,7 +1438,7 @@ pub struct Consultation {
     /// its core applies (`question` says it in words).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_change: Option<crate::contract::TopicGoalChange>,
-    /// The same, where it is one of 1.24 (`Show`, `IfRevision`): apart, so an
+    /// The same, where it is one of 1.26 (`Show`, `IfRevision`): apart, so an
     /// earlier release still opens this record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_ask: Option<crate::contract::TopicGoalChange>,

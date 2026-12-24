@@ -967,7 +967,7 @@ fn a_harvest_question_is_the_harvests_routine_and_internal() {
         assert_eq!(
             o.author,
             Author::Module {
-                name: "return".into()
+                name: "return, on somebody else's words".into()
             },
             "{other:?}"
         );
@@ -987,7 +987,7 @@ fn a_harvest_question_is_the_harvests_routine_and_internal() {
     assert_eq!(
         o.author,
         Author::Module {
-            name: "return".into()
+            name: "return, on somebody else's words".into()
         }
     );
     assert_eq!(o.wake, WakeClass::Evidence);

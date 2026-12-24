@@ -6,6 +6,9 @@ harness, the native fixtures and a fake Bot API. No account and no network.
 S. the general reads, on every surface, who wrote and with what.
 H. a general served by Claude takes the heartbeat and the topics' returns as
    inputs of their own, each with its author, after the turn that runs.
+T. of two messages of the person's in one turn, the one meant goes to its
+   topic, with what it replies to; one meant for a topic does not go on to
+   another with that topic's answer.
 J. an answer that arrives while a turn runs joins it, attributed and once,
    and the person gets both. If it was asked where somebody else than the
    paired human had written too, no other topic's goal is changed from then on, although that
@@ -133,6 +136,35 @@ def the_general_on_claude():
         told = [t for t in history(alpha) if re.search(r'^conversation:Beta', t, re.M)]
         assert len(told) == 1 and back['text'].splitlines()[0][:40] in told[0], (told, back)
         assert len(shown(alpha, 'I looked at the disk')) == 1 and len(answers(alpha, 'Beta')) == 1
+
+
+def the_one_meant():
+    with nodes('claude-agent-sdk', Alpha=GENERAL) as (alpha, beta, root):
+        alpha.say('Look at the accounts of May [fixture:slow=6000,steer_hand=Beta,reply=Both read]')
+        wait('it runs', lambda: any('accounts of May' in t for t in history(alpha)))
+        alpha.say('Beta, repair the pump', reply_to_message={'message_id': 7, 'text': 'The pump leaks'})
+        [o] = wait('what Beta gets', lambda: asked(beta), 40)
+        assert 'handed over word for word]\nBeta, repair the pump\n' in o['text'] and '> The pump leaks' in o['text'], o
+        assert 'accounts of May' not in o['text'] and o['author']['words'] == 'person', o
+        [said] = wait('the general answers', lambda: shown(alpha, 'Both read'), 40)
+        refused, done = said['text'].split('after the steer: refused')[1].split('and then: done')
+        assert '«Look at the accounts of May' in refused and '«Beta, repair the pump»' in refused, said
+        assert '«Beta, repair the pump»' in done and 'accounts of May' not in done, said
+        wait("Beta's answer", lambda: answers(alpha, 'Beta'), 40)
+        assert len(asked(beta)) == 1
+
+
+def not_on_to_another():
+    with nodes('claude-agent-sdk', 'Gamma', Alpha=GENERAL) as (alpha, beta, gamma, root):
+        (beta.root / 'entry' / 'adapter' / 'answers.json').write_text(json.dumps({
+            'my plan': 'It is good, ask Gamma too [fixture:consult=Gamma,hand_over]'}))
+        alpha.say('For Beta only: my plan [fixture:consult=Beta,hand_over]')
+        wait('Beta has it', lambda: asked(beta), 30)
+        wait("Beta's answer", lambda: answers(alpha, 'Beta'), 40)
+        wait('the general is told which it could be', lambda: any(
+            'say which message' in m['text'] and '«For Beta only: my plan' in m['text'] for m in shown(alpha, 'refused')), 40)
+        time.sleep(2)
+        assert not asked(gamma) and len(alpha.observe()['consultations']) == 1, asked(gamma)
 
 
 def in_the_turn(x, person):
@@ -291,6 +323,8 @@ def agreements(route):
 if __name__ == '__main__':
     run([('S the general reads who wrote and with what, from Telegram, the app, voice and the heartbeat', who_and_with_what),
          ('H Claude: heartbeat and returns reach the general as attributed inputs after the running turn', the_general_on_claude),
+         ('T Claude: of two messages in one turn the one meant for a topic is handed to it, with what it replies to', the_one_meant),
+         ('T Claude: a message for one topic does not go on to another with the first one\'s answer', not_on_to_another),
          ('J Claude: an answer that arrives in mid-turn joins it, attributed and once, and the person gets both', joined),
          ('J Claude: after an answer to somebody else\'s words joins the person\'s turn, no other topic\'s goal changes', joined_by_anothers),
          ('W Claude: an answer, the end of work and a goal\'s outcome return as attributed inputs, once', lambda: returns('claude-agent-sdk')),

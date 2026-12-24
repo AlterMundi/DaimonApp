@@ -795,6 +795,9 @@ impl Fixture {
                     if let ControllerReply::Refused { reason } = &reply {
                         c.consulted = Some(format!("refused:{reason:?}"));
                     }
+                    if let ControllerReply::WhichMessage { messages } = &reply {
+                        c.consulted = Some(format!("refused:which of {}", messages.len()));
+                    }
                 }
             }
         }
@@ -1093,17 +1096,26 @@ impl Fixture {
             }
             let mut visibility = Visibility::Private;
             if c.directives.hand_over {
-                question.clear();
                 visibility = Visibility::Shared;
             }
+            let to = ConversationId::new(to);
             Self::emit(&AdapterEvent::ControllerCall {
                 call,
                 turn: Some(turn.clone()),
-                op: ControllerOp::Consult {
-                    to: ConversationId::new(to),
-                    question,
-                    scope,
-                    visibility,
+                op: if c.directives.hand_over {
+                    ControllerOp::HandOver {
+                        to,
+                        message: None,
+                        scope,
+                        visibility,
+                    }
+                } else {
+                    ControllerOp::Consult {
+                        to,
+                        question,
+                        scope,
+                        visibility,
+                    }
                 },
             });
         }

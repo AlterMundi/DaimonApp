@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
-    ControllerOp, ControllerReply, Descriptor, GoalView, HoldCondition, IdentityCheck, ProbeResult,
-    RecoveredTurn, Request, SteerAck, TaskEnded, TopicGoalChange, TurnInput, WaitCondition,
+    ControllerOp, ControllerReply, Descriptor, GoalView, HoldCondition, IdentityCheck,
+    PersonMessage, ProbeResult, RecoveredTurn, Request, SteerAck, TaskEnded, TopicGoalChange,
+    TurnInput, WaitCondition,
 };
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
@@ -1298,6 +1299,21 @@ fn consult(args: &Value) -> Result<ControllerOp, String> {
         Visibility::Private
     };
     let hold = &args["hold"];
+    let message = Some(s("message")).filter(|m| !m.trim().is_empty());
+    if question.trim().is_empty() || message.is_some() {
+        if !question.trim().is_empty() {
+            return Err("a message handed over goes as it is: give message or question, not both. Nothing was asked".into());
+        }
+        if !hold.is_null() {
+            return Err("a message handed over is not held: ask with a question of yours, or without hold. Nothing was asked".into());
+        }
+        return Ok(ControllerOp::HandOver {
+            to,
+            message,
+            scope,
+            visibility,
+        });
+    }
     if hold.is_null() {
         return Ok(ControllerOp::Consult {
             to,
@@ -1364,6 +1380,20 @@ fn consult(args: &Value) -> Result<ControllerOp, String> {
         when,
         until_ms,
     })
+}
+
+/// The messages a hand-over can name, as the session reads them.
+fn which(messages: &[PersonMessage]) -> String {
+    let mut text = "refused: say which message of the paired human goes there. Nothing was sent. Call consult again with message set to one of these ids, once for each that is for that conversation:".to_string();
+    for m in messages {
+        let earlier = if m.earlier {
+            " (not of this turn: what this answer was asked for)"
+        } else {
+            ""
+        };
+        let _ = write!(text, "\n{}: «{}»{earlier}", m.id, m.begins);
+    }
+    text
 }
 
 /// The `register_worker` tool's arguments as a controller call.
@@ -1816,6 +1846,7 @@ impl<B: Backend> Driver<B> {
                         ControllerReply::Refused { reason } => {
                             (false, format!("refused: {reason:?}. {}", way_out(*reason)))
                         }
+                        ControllerReply::WhichMessage { messages } => (false, which(messages)),
                     };
                     let _ = tx.send(json!({ "ok": ok, "text": text }));
                 }
@@ -3380,6 +3411,41 @@ mod tests {
         assert!(said.contains("I did not change that goal"), "{said}");
         assert!(said.contains("next message here") && said.contains("clears it"));
         assert_eq!(said.matches('.').count(), 1, "{said}");
+    }
+
+    #[test]
+    fn a_message_is_handed_over_only_as_it_is() {
+        for (args, wanted) in [
+            (json!({ "to": "Beta" }), None),
+            (
+                json!({ "to": "Beta", "question": " ", "message": "o1" }),
+                Some("o1"),
+            ),
+        ] {
+            let Ok(ControllerOp::HandOver { to, message, .. }) = consult(&args) else {
+                panic!("{args}")
+            };
+            assert_eq!((to.as_str(), message.as_deref()), ("Beta", wanted));
+        }
+        for args in [
+            json!({ "to": "Beta", "question": "go", "message": "o1" }),
+            json!({ "to": "Beta", "message": "o1", "hold": { "seconds": 5 } }),
+            json!({ "to": "Beta", "hold": { "seconds": 5 } }),
+        ] {
+            let why = consult(&args).unwrap_err();
+            assert!(why.ends_with("Nothing was asked"), "{args}: {why}");
+        }
+        let list = which(&[PersonMessage {
+            id: "o1".into(),
+            begins: "Beta, repair".into(),
+            earlier: true,
+        }]);
+        assert!(
+            list.ends_with(
+                "\no1: «Beta, repair» (not of this turn: what this answer was asked for)"
+            ),
+            "{list}"
+        );
     }
 
     #[test]

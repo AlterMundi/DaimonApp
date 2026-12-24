@@ -17,7 +17,8 @@ use daimon_core::engine::{GoalChange, GoalReport, HumanGoal, Incoming};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConversationId, HumanId};
 use daimon_core::model::{
-    Audience, Author, AuthorEvidence, InputKind, PEER_MESSAGES, ReturnAddress, Surface, WakeClass,
+    Audience, Author, AuthorEvidence, InputKind, ON_ANOTHERS_WORDS, PEER_MESSAGES, ReturnAddress,
+    Surface, WakeClass,
 };
 use daimon_engine_flag::{
     ConversationKey, Engine, EntryPoint, FlagError, FlagStore, IngressKind, JournalEntry,
@@ -1599,10 +1600,15 @@ fn returned(config: &Config, entry: EntryPoint, p: &Value, dedup: &str) -> Item 
         let module = match (p["module"].as_str(), entry) {
             (Some("alerts"), _) => "alerts",
             (Some(HARVEST), EntryPoint::OwnerSocket) => HARVEST,
-            _ => "return",
+            _ => "",
         };
+        // What no module of ours signs (what was said in a voice dialogue, a
+        // workflow's result, an inbox) may be anybody's words.
         let author = Author::Module {
-            name: module.into(),
+            name: match module {
+                "" => format!("return{ON_ANOTHERS_WORDS}"),
+                known => known.into(),
+            },
         };
         // A journaled alert, mailbox or heartbeat return is routine
         // attention (#1823, design §9.3): it runs as its own turn, and never

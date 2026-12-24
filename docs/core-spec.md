@@ -974,7 +974,8 @@ provider.
 1.17 `for_person` and a continuation's `note`; 1.21 `topic_goal`; 1.22
 `held_consult`; 1.23 an input's `client`; 1.24 the `compaction` capability,
 `restore_request`, `restore`, `restored` and `not_restored`; 1.25 an input's
-`quoted`; 1.26 a `topic_goal` change that shows or names a revision. 1.18 to 1.20 are of no release.
+`quoted`; 1.26 a `topic_goal` change that shows or names a revision,
+and `hand_over` with its answer `which_message`. 1.18 to 1.20 are of no release.
 
 ### Long requests of other conversations by reference (#1802)
 

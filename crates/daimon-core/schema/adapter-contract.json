@@ -1444,6 +1444,41 @@
           "type": "object"
         },
         {
+          "description": "Hand a message of the paired human over to another conversation, word\nfor word (1.26). A call of its own: an earlier core drops it, and never\nsends another message than the one meant.",
+          "properties": {
+            "message": {
+              "description": "Which message, by the id [`ControllerReply::WhichMessage`] gave.\nAbsent: the only one of theirs in the turn.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "hand_over",
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/ConsultScope",
+              "description": "Its scope."
+            },
+            "to": {
+              "$ref": "#/$defs/ConversationId",
+              "description": "The conversation that gets it."
+            },
+            "visibility": {
+              "$ref": "#/$defs/Visibility",
+              "description": "Agreed visibility."
+            }
+          },
+          "required": [
+            "op",
+            "to",
+            "scope",
+            "visibility"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Register external work the session started (a CLI worker, a build, a\njob): a commission to a worker of its own. Its end comes back as a\nresult, with a goal or without one, also after a restart.",
           "properties": {
             "check_ms": {
@@ -1767,6 +1802,27 @@
           "required": [
             "reply",
             "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Refused: the call hands over a message of the person's and does not say\nwhich one, or names none of these (1.26).",
+          "properties": {
+            "messages": {
+              "description": "Those it can name.",
+              "items": {
+                "$ref": "#/$defs/PersonMessage"
+              },
+              "type": "array"
+            },
+            "reply": {
+              "const": "which_message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reply",
+            "messages"
           ],
           "type": "object"
         }
@@ -2212,6 +2268,28 @@
       },
       "required": [
         "identifiers"
+      ],
+      "type": "object"
+    },
+    "PersonMessage": {
+      "description": "A message of the paired human that a session can hand over.",
+      "properties": {
+        "begins": {
+          "description": "How it begins.",
+          "type": "string"
+        },
+        "earlier": {
+          "description": "It is no message of this turn, but the one that the answer read in it\nwas asked for.",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "Its id.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "begins"
       ],
       "type": "object"
     },

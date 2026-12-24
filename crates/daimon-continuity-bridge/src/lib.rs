@@ -1676,6 +1676,7 @@ fn carry_more(
             withdrawn: false,
             goal_change: None,
             goal_ask: None,
+            handed: None,
             also_for: None,
             answered_for: None,
             opened_at: opened,

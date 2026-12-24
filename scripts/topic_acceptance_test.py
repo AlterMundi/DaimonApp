@@ -32,7 +32,7 @@ CREATE TABLE interaction_goal_controls(entry_chat INTEGER, entry_topic INTEGER, 
 CREATE TABLE gateway_goals(chat_id INTEGER, thread_id INTEGER);
 CREATE TABLE interaction_session_requests(caller_chat INTEGER, caller_topic INTEGER, target_instruction INTEGER);
 CREATE TABLE interaction_instructions(id INTEGER, session_id INTEGER);
-CREATE TABLE arbiter_consultations(caller_chat INTEGER, caller_topic INTEGER);
+CREATE TABLE arbiter_consultations(caller_chat INTEGER, caller_topic INTEGER, arbiter_chat INTEGER, arbiter_topic INTEGER);
 CREATE TABLE interaction_creations(entry_chat INTEGER, entry_topic INTEGER, doc TEXT, topic INTEGER);
 CREATE TABLE new_topic_harness(session_id INTEGER, harness TEXT);
 CREATE TABLE turns(id INTEGER PRIMARY KEY, session_id INTEGER, execution_harness TEXT, native_thread_id TEXT);
@@ -180,15 +180,26 @@ class Report(unittest.TestCase):
     def test_the_settings_are_the_entrys(self):
         off = self.make()['settings']
         # A Home publisher that the old engine never gave it is none to set.
-        self.assertEqual({s for s, v in off.items() if v}, {'mcp:home', 'new_topic_door'})
+        self.assertEqual({s for s, v in off.items() if v}, {'mcp:home', 'new_topic_door', 'arbiter'})
         servers = self.dir / 'mcp.json'
         servers.write_text(json.dumps({'servers': [{'name': 'home'}]}))
-        self.entry.update(alerts={'general': '100:1'}, app_stream={'store': 'x'}, voice={'c': 1}, adapter={'mcp_servers': str(servers)})
+        self.entry.update(alerts={'general': '100:1'}, app_stream={'store': 'x'}, voice={'c': 1}, role={'name': 'general'},
+                          adapter={'mcp_servers': str(servers), 'args': ['--option', 'work-record=/x.json']})
         on = self.make()['settings']
-        self.assertEqual({s for s, v in on.items() if v}, {'alerts', 'alerts.general', 'app_stream', 'voice', 'mcp_servers', 'mcp:home', 'new_topic_door'})
+        self.assertEqual({s for s, v in on.items() if v}, {'alerts', 'alerts.general', 'app_stream', 'voice', 'mcp_servers', 'mcp:home', 'new_topic_door',
+                                                           'arbiter', 'role', 'adapter.work-record'})
         # The stream writes nothing for a topic with no session of the person.
         self.db.execute('UPDATE sessions SET creator_user_id = 7')
         self.assertFalse(self.make()['settings']['app_stream'])
+
+    def test_only_a_topic_that_others_consult_has_to_be_an_arbiter(self):
+        self.db.execute('INSERT INTO arbiter_consultations VALUES(100, 8, 100, 9)')
+        asks = self.make()
+        self.assertEqual((asks['settings']['arbiter'], asks['evidence']['arbiter']), (True, 1))
+        self.db.execute('INSERT INTO arbiter_consultations VALUES(100, 9, 100, 8)')
+        self.assertFalse(self.make()['settings']['arbiter'])
+        self.entry['arbiter'] = {}
+        self.assertTrue(self.make()['settings']['arbiter'])
 
     def test_the_servers_a_topic_had_are_the_ones_it_keeps(self):
         """Claude 100:8, with a Home grant of its own and without."""

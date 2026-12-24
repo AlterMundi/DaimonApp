@@ -26,7 +26,10 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # input was steered into the turn, and the answer says what the tool
         # said (Claude's face only).
         # worker=LABEL|PATH registers external work whose end is the file PATH.
-        'record_add', 'topic_goal', 'steer_goal', 'steer_consult', 'worker',
+        # hand_over: with consult, no question: the person's message as it is.
+        # steer_hand=TO hands over once an input was steered into the turn and,
+        # refused, once more naming the last message it is told of.
+        'record_add', 'topic_goal', 'steer_goal', 'steer_consult', 'steer_hand', 'hand_over', 'worker',
         'consulted_slow', 'goal', 'goal_clear', 'goal_read', 'hook_delay', 'env_probe', 'skill', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
         'nested', 'result_only', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
@@ -299,7 +302,7 @@ def controller(mcp_spec, d, prompt, refuses=None):
                 q += f" [fixture:slow={d['consulted_slow']}]"
             if d.get('consulted_do'):
                 q += f" [fixture:{d['consulted_do'].replace('+', ',')}]"
-            ok, text = m.tool('consult', {'to': target, 'question': q,
+            ok, text = m.tool('consult', {'to': target, **({} if d.get('hand_over') else {'question': q}),
                                           'scope': 'arbiter' if d.get('arbiter') else 'conversation',
                                           'visibility': 'private',
                                           **({'hold': {'file': d['hold_file']}} if d.get('hold_file') else {})})
@@ -353,10 +356,19 @@ def topic_goal(m, what):
 
 def after_steer(mcp_spec, d, prompt):
     """steer_goal and steer_consult, as the answer says them."""
-    if not (d.get('steer_goal') or d.get('steer_consult')):
+    if not (d.get('steer_goal') or d.get('steer_consult') or d.get('steer_hand')):
         return None
     m = Mcp(*mcp_spec)
     try:
+        if d.get('steer_hand'):
+            hand = {'to': d['steer_hand'], 'visibility': 'shared'}
+            ok, text = m.tool('consult', hand)
+            said = f'after the steer: {"done" if ok else "refused"} {text}'
+            if not ok:
+                last = text.splitlines()[-1].split(': ', 1)[0]
+                ok, text = m.tool('consult', {**hand, 'message': last})
+                said += f'\nand then: {"done" if ok else "refused"} {text}'
+            return said
         ok, text = topic_goal(m, d['steer_goal']) if d.get('steer_goal') else m.tool('consult', {
             'to': d['steer_consult'], 'question': f"{strip(prompt)} [fixture:slow={d.get('consulted_slow') or 40}]",
             'visibility': 'private'})

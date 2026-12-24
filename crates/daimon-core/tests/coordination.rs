@@ -316,3 +316,137 @@ fn a_peers_message_in_a_heartbeat_changes_no_goal() {
     let (turn, _) = s.start(&sid);
     assert_ne!(call(&mut s, &sid, &turn, change()), refused);
 }
+
+fn hand(to: &str, message: Option<&OriginalId>) -> ControllerOp {
+    ControllerOp::HandOver {
+        to: c(to),
+        message: message.map(|m| m.0.clone()),
+        scope: ConsultScope::Conversation,
+        visibility: Visibility::Shared,
+    }
+}
+
+/// A message goes on only as the one meant: the only one of the person's in
+/// the turn, or the one named; once to each conversation, with what it
+/// replies to.
+#[test]
+fn a_message_is_handed_over_by_its_name_and_once() {
+    let mut s = sim(CoreConfig {
+        outside_consult: true,
+        open_requests_limit: 2,
+        ..config()
+    });
+    let refused = ControllerReply::Refused {
+        reason: ControllerRefusal::InvalidArguments,
+    };
+    let sid = s.conversation("c1", "alpha");
+    let first = s.say("c1", "look at the accounts");
+    let (turn, _) = s.start(&sid);
+    let sent = |s: &mut Sim, to: &str, message: Option<&OriginalId>, turn: &TurnId| {
+        let before = s.obs().consultations.len();
+        let reply = call(s, &sid, turn, hand(to, message));
+        (reply, s.obs().consultations.len() - before)
+    };
+    let second = s.say_as(
+        "c1",
+        "Beta, repair the pump",
+        Surface::Telegram,
+        InputKind::QuotedReply {
+            quoted: "it leaks\nsince May".into(),
+        },
+        common::human(),
+        Audience::Everyone,
+    );
+    // Its steer is on the way: the harness may have read it already.
+    let (reply, asked) = sent(&mut s, "beta", None, &turn);
+    let ControllerReply::WhichMessage { messages } = reply else {
+        panic!("not asked which: {reply:?}")
+    };
+    let listed: Vec<_> = messages.iter().map(|m| (&m.id, &m.begins[..])).collect();
+    assert_eq!(
+        listed,
+        [
+            (&first.0, "look at the accounts"),
+            (&second.0, "Beta, repair the pump")
+        ]
+    );
+    assert_eq!(asked, 0);
+    let unknown = OriginalId::new("o-none");
+    let (reply, asked) = sent(&mut s, "beta", Some(&unknown), &turn);
+    assert!(matches!(reply, ControllerReply::WhichMessage { .. }) && asked == 0);
+    let (reply, asked) = sent(&mut s, "beta", Some(&second), &turn);
+    let ControllerReply::Ok { note: Some(n), .. } = reply else {
+        panic!("not handed over: {reply:?}")
+    };
+    assert!(
+        n.contains("beta") && n.contains("«Beta, repair the pump»"),
+        "{n}"
+    );
+    assert_eq!(asked, 1);
+    let all = s.obs().consultations;
+    assert_eq!(all[0].original.as_ref(), Some(&second));
+    assert!(
+        all[0].question.ends_with(
+            "word for word]\nBeta, repair the pump\n\n[It replies to this, quoted here and not written in it]\n> it leaks\n> since May"
+        ),
+        "{}",
+        all[0].question
+    );
+    // Again: nothing goes, and it says so. Another conversation gets it too,
+    // and one over the bound waits and is not sent twice either.
+    for (to, one, goes, says) in [
+        ("#Beta", &second, 0, "Nothing was sent"),
+        ("beta", &first, 1, "«look at the accounts»"),
+        ("gamma", &second, 1, "Held as commission"),
+        ("gamma", &second, 0, "Nothing was sent"),
+    ] {
+        let (reply, asked) = sent(&mut s, to, Some(one), &turn);
+        let ControllerReply::Ok { note: Some(n), .. } = reply else {
+            panic!("{to}: {reply:?}")
+        };
+        assert!(n.contains(says) && asked == goes, "{to}: {n} {asked}");
+    }
+    let blank = ControllerOp::Consult {
+        to: c("delta"),
+        question: " ".into(),
+        scope: ConsultScope::Conversation,
+        visibility: Visibility::Shared,
+    };
+    assert_eq!(call(&mut s, &sid, &turn, blank), refused);
+}
+
+/// Of a turn that nobody of the person's wrote in, nothing is handed over;
+/// the message its answer was asked for goes only by its name.
+#[test]
+fn an_answer_hands_over_nothing_by_itself() {
+    let mut s = sim(CoreConfig {
+        outside_consult: true,
+        ..config()
+    });
+    let sid = s.conversation("c1", "alpha");
+    let other = s.conversation("beta", "alpha");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("beta")]).unwrap();
+    let plan = s.say("c1", "for Beta only: my plan");
+    let (turn, _) = s.start(&sid);
+    call(&mut s, &sid, &turn, hand("beta", None));
+    s.complete(&sid, &turn, "asked");
+    s.serve(&other, "it is good");
+    let (turn, _) = s.start(&sid);
+    let ControllerReply::WhichMessage { messages } = call(&mut s, &sid, &turn, hand("gamma", None))
+    else {
+        panic!("handed over by itself")
+    };
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].earlier && messages[0].id == plan.0);
+    assert_eq!(s.obs().consultations.len(), 1);
+    s.complete(&sid, &turn, "seen");
+    s.module("c1", "a batch");
+    let (turn, _) = s.start(&sid);
+    assert_eq!(
+        call(&mut s, &sid, &turn, hand("gamma", Some(&plan))),
+        ControllerReply::Refused {
+            reason: ControllerRefusal::InvalidArguments
+        }
+    );
+}
