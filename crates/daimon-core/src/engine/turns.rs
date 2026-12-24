@@ -887,7 +887,7 @@ impl Core {
                     self.force_phase(oid, Phase::Queued);
                 }
                 if turn.originals.is_empty() && !self.owes_cut(&turn) {
-                    self.tell_lost_step(&turn.conversation);
+                    self.tell_lost_step(&turn);
                 }
             }
         }
@@ -1019,17 +1019,23 @@ impl Core {
         )
     }
 
-    fn tell_lost_step(&mut self, conversation: &crate::ids::ConversationId) {
-        let goal = self.state.goals.get(conversation);
-        let what = goal.map_or_else(String::new, |g| quoted(&g.objective));
-        // What stops it is told apart, by what does.
-        let goes_on = goal.is_some_and(|g| g.status == crate::model::GoalStatus::Active)
-            && !self.brake_holds(conversation)
-            && !self.cuts_stop(conversation);
-        let goes_on = if goes_on {
-            " The goal goes on by itself, in a new turn that is told to check first."
+    /// Names the goal the step was for, not one that took its place since, and
+    /// says that a goal goes on by itself only when it does. What stops it is
+    /// told apart, by what does.
+    fn tell_lost_step(&mut self, step: &Turn) {
+        let conversation = &step.conversation;
+        let now = self.state.goals.get(conversation);
+        let of_it = (step.replaced_goal.as_deref()).or(now.map(|g| g.objective.as_str()));
+        let what = of_it.map_or_else(String::new, quoted);
+        let goes_on = if self.goal_goes_on(conversation) {
+            let which = if step.replaced_goal.is_some() {
+                "The goal set since"
+            } else {
+                "The goal"
+            };
+            format!(" {which} goes on by itself, in a new turn that is told to check first.")
         } else {
-            ""
+            String::new()
         };
         self.notice_home(
             conversation,
@@ -1102,8 +1108,9 @@ impl Core {
                 && uncertain
                 && !owed.contains(&t.id)
         };
-        if self.state.turns.values().any(lost_step) {
-            self.tell_lost_step(&written.conversation);
+        let lost = self.state.turns.values().filter(|t| lost_step(t));
+        if let Some(step) = lost.max_by_key(|t| (t.started_at, &t.id)).cloned() {
+            self.tell_lost_step(&step);
         }
     }
 

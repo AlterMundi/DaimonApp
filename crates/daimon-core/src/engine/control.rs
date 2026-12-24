@@ -959,6 +959,9 @@ impl Core {
             .clone()
             .ok_or_else(|| CoreError::NoHarness(conversation.clone()))?;
         let previous = self.state.goals.get(conversation).cloned();
+        if let Some(previous) = &previous {
+            self.keep_goal_of_steps(conversation, &previous.objective);
+        }
         let goal = Goal {
             conversation: conversation.clone(),
             session,
@@ -986,6 +989,26 @@ impl Core {
         self.sync_goal(&goal.session);
         self.became_eligible(conversation, "the goal was set", None);
         Ok(view)
+    }
+
+    /// Another goal takes the place of this one: its steps whose end nobody
+    /// knows, or that still run, keep what they were for.
+    fn keep_goal_of_steps(&mut self, conversation: &ConversationId, objective: &str) {
+        let open = |t: &&Turn| {
+            let cut = matches!(
+                &t.state,
+                TurnState::Finished { result, .. } if *result == TurnResult::Uncertain
+            );
+            &t.conversation == conversation
+                && matches!(t.kind, TurnKind::Continuation { .. })
+                && t.replaced_goal.is_none()
+                && (cut || t.is_live())
+        };
+        let steps: Vec<Turn> = self.state.turns.values().filter(open).cloned().collect();
+        for mut turn in steps {
+            turn.replaced_goal = Some(objective.to_string());
+            self.put_turn(turn);
+        }
     }
 
     /// Pauses the goal. The pause is durable: it survives restart and the
@@ -1418,6 +1441,7 @@ impl Core {
                     messages: 0,
                     status_line: None,
                     trial,
+                    replaced_goal: None,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -1475,6 +1499,11 @@ impl Core {
     /// A turn refused before any work and one of routine attention that ended
     /// well are looked through: the goal was told nothing by them.
     pub(crate) fn cut_untold(&self, conversation: &ConversationId) -> bool {
+        self.last_cut(conversation).is_some()
+    }
+
+    /// The cut turn that [`Self::cut_untold`] is about.
+    fn last_cut(&self, conversation: &ConversationId) -> Option<&Turn> {
         let cut = |t: &Turn| match &t.state {
             TurnState::Finished { result, .. } => match result {
                 TurnResult::Uncertain => Some(true),
@@ -1486,9 +1515,34 @@ impl Core {
         };
         (self.state.turns.values())
             .filter(|t| &t.conversation == conversation)
-            .filter_map(|t| Some(((t.started_at, &t.id), cut(t)?)))
-            .max_by_key(|(order, _)| *order)
-            .is_some_and(|(_, cut)| cut)
+            .filter_map(|t| Some((t, cut(t)?)))
+            .max_by_key(|(t, _)| (t.started_at, &t.id))
+            .and_then(|(t, cut)| cut.then_some(t))
+    }
+
+    /// Whether the active goal goes on with nobody writing: it does not wait,
+    /// and no stop, hold, brake or cut keeps it.
+    pub(crate) fn goal_goes_on(&self, conversation: &ConversationId) -> bool {
+        let goal = self.state.goals.get(conversation);
+        let conv = self.state.conversations.get(conversation);
+        goal.is_some_and(|g| {
+            g.status == GoalStatus::Active && g.waiting.is_none() && g.braked.is_none()
+        }) && conv.is_some_and(|c| {
+            c.stop.is_none() && c.session.as_ref().is_some_and(|s| !self.held(&c.id, s))
+        }) && !self.brake_holds(conversation)
+            && !self.cuts_stop(conversation)
+    }
+
+    /// The goals that go on by themselves here after a cut step, which an
+    /// entry from before that leaves waiting for the person's next message
+    /// (the rollback notes).
+    pub fn goals_after_a_cut_step(&self) -> Vec<ConversationId> {
+        let waits = |c: &&ConversationId| {
+            self.goal_goes_on(c)
+                && (self.last_cut(c))
+                    .is_some_and(|t| matches!(t.kind, TurnKind::Continuation { .. }))
+        };
+        self.state.goals.keys().filter(waits).cloned().collect()
     }
 
     // ---- goal resume ----------------------------------------------------
@@ -1828,6 +1882,7 @@ impl Core {
             messages: 0,
             status_line: None,
             trial,
+            replaced_goal: None,
         });
         if self.wake_binds(conversation) {
             self.wake_carried(conversation, &turn);

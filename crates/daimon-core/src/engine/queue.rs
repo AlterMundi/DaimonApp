@@ -718,6 +718,7 @@ impl Core {
             messages: 0,
             status_line: None,
             trial,
+            replaced_goal: None,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),

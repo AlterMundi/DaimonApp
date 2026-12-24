@@ -307,6 +307,9 @@ def step_cut_with_its_harness(route):
         def step_at_work(n):
             wait(f'step {n} at work', lambda: len(steps_of(x, 'Tidy the shed')) == n and any(
                 t['state'] == 'running' for t in x.observe()['turns']), 40)
+        def noted():
+            p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(x.root / 'entry.json')], capture_output=True, text=True, timeout=60)
+            return [n for n in json.loads(p.stdout).get('notes', []) if 'an earlier entry leaves it waiting' in n]
         x.say('Before [fixture:reply=First]')
         wait('the first answer', lambda: x.texts('First'))
         x.say('/goal Tidy the shed', control={'command': '/goal', 'args': 'Tidy the shed [fixture:slow=60000]'})
@@ -315,8 +318,10 @@ def step_cut_with_its_harness(route):
         step_at_work(2)
         [told] = x.texts('cannot confirm')
         assert 'A step of the goal' in told and 'Tidy the shed' in told and 'goes on by itself' in told, told
+        assert len(noted()) == 1, 'a rollback now is not told what that goal does there'
         both_die(x)
         wait('the goal stops', lambda: x.texts('Paused: 2 turns in a row were cut'), 40)
+        assert not noted(), noted()
         time.sleep(3)
         x.restart()
         time.sleep(3)

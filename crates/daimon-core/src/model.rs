@@ -826,6 +826,10 @@ pub struct Turn {
     /// (#1833): what it left cut is told when the hold ends.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trial: bool,
+    /// The objective this step of the goal was for, once another goal took its
+    /// place while nobody knew how the step ended: a notice names this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_goal: Option<String>,
 }
 
 /// The last line of a turn's progress message: state, time and tools (#1931).

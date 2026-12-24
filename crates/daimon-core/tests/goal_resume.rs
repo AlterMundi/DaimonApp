@@ -11,7 +11,7 @@ use std::path::Path;
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
     AdapterEvent, Capabilities, ContinuationDecision, ContinuationRefusal, ControllerOp,
-    ControllerReply, Request, TurnInput, continuation_prompt,
+    ControllerReply, Request, TurnInput, WaitCondition, continuation_prompt,
 };
 use daimon_core::engine::{GoalChange, HumanGoal};
 use daimon_core::events::EventKind;
@@ -778,6 +778,110 @@ fn a_cut_turn_is_followed_once_and_two_in_a_row_stop_the_goal() {
         s.say("c1", "go on");
         s.serve(&sid, "Yes");
         assert!(ask(&mut s, &sid).is_ok(), "a person lets it go on");
+    }
+}
+
+/// What happens to the goal during the step that is then cut.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    Replaced,
+    ClearedAndSet,
+    Waits,
+    Paused,
+    Stopped,
+}
+
+/// The notice names the goal that the cut step was for, not the one that took
+/// its place, and says that a goal goes on by itself only when it does; the
+/// rollback notes name that goal, and only while it is so.
+#[test]
+fn the_notice_of_a_cut_step_names_its_goal_and_promises_only_what_happens() {
+    use Meanwhile as M;
+    let all = [
+        M::Nothing,
+        M::Replaced,
+        M::ClearedAndSet,
+        M::Waits,
+        M::Paused,
+        M::Stopped,
+    ];
+    for (what, crash) in all.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+        let case = format!("{what:?}, crash {crash}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let (s, sid) = with_goal(&path);
+        let mut s = reopened(s, &path, &sid);
+        let (turn, _) = resumed(&mut s, &sid).unwrap();
+        commit(&mut s, &sid, &turn);
+        let t = s.t();
+        let set = |s: &mut Sim| {
+            let t = s.t();
+            (s.core.set_goal(t, &c("c1"), "paint".into(), human())).unwrap();
+        };
+        match what {
+            M::Nothing => {}
+            M::Replaced => set(&mut s),
+            M::ClearedAndSet => {
+                let token = s.core.controller_token(&c("c1")).unwrap();
+                let op = ControllerOp::GoalClear;
+                s.core.controller(t, &token, op).unwrap();
+                set(&mut s);
+            }
+            M::Waits => {
+                let token = s.core.controller_token(&c("c1")).unwrap();
+                let op = ControllerOp::GoalWait {
+                    reason: "the CI runs".into(),
+                    on: WaitCondition::Message,
+                    deadline_ms: None,
+                    every_ms: None,
+                };
+                let reply = s.core.controller(t, &token, op).unwrap();
+                assert!(s.obs().goals[0].waiting.is_some(), "{case}: {reply:?}");
+            }
+            M::Paused => {
+                s.core.pause_goal(t, &c("c1"), &human()).unwrap();
+            }
+            M::Stopped => s.core.stop(t, &c("c1"), &human()).unwrap(),
+        }
+        s.drain();
+        let mut s = if crash {
+            reopened(s, &path, &sid)
+        } else {
+            s.outcome(&sid, &turn, TurnResult::Uncertain);
+            replaced(&mut s, &sid);
+            s
+        };
+        let new = matches!(what, M::Replaced | M::ClearedAndSet);
+        let goes_on = new || what == M::Nothing;
+        // A crash is how a turn that was asked to stop ends: the Stop tells it.
+        let lost = usize::from((what, crash) != (M::Stopped, true));
+        assert_eq!(told(&s, "cannot confirm"), lost, "{case}");
+        assert_eq!(told(&s, "paint"), 0, "{case}: not the goal set since");
+        let named = "A step of the goal (\u{201c}write\u{201d}) was cut";
+        assert_eq!(told(&s, named), lost, "{case}: {:?}", s.obs().deliveries);
+        assert_eq!(
+            told(&s, "goes on by itself"),
+            usize::from(goes_on),
+            "{case}"
+        );
+        assert_eq!(
+            told(&s, "The goal set since goes"),
+            usize::from(new),
+            "{case}"
+        );
+        let noted = s.core.goals_after_a_cut_step();
+        assert_eq!(noted.len(), usize::from(goes_on), "{case}");
+        s.advance(5_000);
+        let next = resumed(&mut s, &sid);
+        assert_eq!(next.is_some(), goes_on, "{case}: the notice kept its word");
+        if let Some((turn, input)) = next {
+            let goal = if new { "paint" } else { "write" };
+            assert!(input.text.starts_with(&continuation_prompt(goal)), "{case}");
+            commit(&mut s, &sid, &turn);
+            s.complete(&sid, &turn, "checked");
+            assert!(s.core.goals_after_a_cut_step().is_empty(), "{case}");
+        }
     }
 }
 
