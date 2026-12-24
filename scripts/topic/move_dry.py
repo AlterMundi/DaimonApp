@@ -83,7 +83,7 @@ class Dry(Moves):
         return self.t.Model(name)
 
     def movable(self, bundle):
-        return self.t.run(self.host.binaries / 'daimon-entry', 'movable', bundle, timeout=120)
+        return self.t.run(self.host.binaries / 'daimon-entry', 'movable', bundle, bundle.with_name('pending.json'), timeout=120)
 
     def exported(self, key, *more):
         out = self.work / 'probe.json.gz'
@@ -137,6 +137,7 @@ class Dry(Moves):
             why.append('its report')
             try:  # a measure ends at the first thing; here the rest is wanted too
                 self.bundle(key, self.goals(key)[2], at / 'probe.json.gz')
+                v['left'] = self.closes(at)
             except (Stays, OSError, ValueError, subprocess.SubprocessError) as e:
                 why.append(str(e))
         elif v['why']:
@@ -144,7 +145,7 @@ class Dry(Moves):
         for path in at.iterdir():
             path.unlink()
         goals, passes = v.get('goals') or [], v['moves'] and not held
-        return {'topic': key.split(':')[1], 'passes': passes, 'why': why, 'lacks': {row: used for row, used in lacks}, 'servers_lost': self.host.lost, 'seconds': v['seconds'], 'harness': v.get('harness'), 'class': v.get('class'), 'goals': goals,
+        return {'topic': key.split(':')[1], 'passes': passes, 'why': why, 'lacks': {row: used for row, used in lacks}, 'servers_lost': self.host.lost, 'seconds': v['seconds'], 'harness': v.get('harness'), 'class': v.get('class'), 'goals': goals, 'left': v.get('left'),
                 # It ends with its next message, or would if the rest did not hold it.
                 'goal_off': passes and any(g['status'] == 'active' for g in goals)}
 
@@ -165,6 +166,7 @@ def main():
                 print(json.dumps(total[-1], ensure_ascii=False), flush=True)
         print(json.dumps({'commit': dry.host.wanted['commit'], 'topics': len(total), 'pass': sum(t['passes'] for t in total), 'goal_off': [t['topic'] for t in total if t['goal_off']],
                           'goal_at_work': [t['topic'] for t in total if any(g['status'] == 'active' for g in t['goals']) or any(w.startswith('GOAL: ') and '(active)' in w for w in t['why'])],
+                          'left': {k: sum((t['left'] or {}).get(k, 0) for t in total) for k in ('closed', 'asked', 'cut')},
                           'seconds': round(time.time() - started)}))
 
 

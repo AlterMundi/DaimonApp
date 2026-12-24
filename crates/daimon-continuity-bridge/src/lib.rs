@@ -41,7 +41,7 @@ use sha2::{Digest, Sha256};
 
 mod closing;
 mod inventory;
-pub use closing::{Closing, closing_message};
+pub use closing::{Closing, Left, closing_message, left_behind};
 use inventory::recorded_human;
 pub use inventory::{CLOSED_BY_MOVE, Entry, Inventory, Label, Row, inventory};
 
@@ -220,6 +220,9 @@ fn instruction_outcome(i: &Map<String, Value>, proofs: &Proofs) -> &'static str 
         // The closing act's form: the old engine's own owner retirement,
         // with the move's kind (scripts/continuity_close.py).
         "cancelled" if doc["owner_retirement"]["kind"] == CLOSED_BY_MOVE => "closed",
+        // Somebody waits for it: the Gateway hands it to the new engine
+        // after the flip, under its own obligation. It is no original yet.
+        "cancelled" if doc["moved"]["as"] == "asked" => "journaled",
         "cancelled" if !doc["new_core_journal"].is_null() => "journaled",
         "cancelled" => "interrupted",
         "rejected" => "refused",
@@ -244,6 +247,7 @@ fn update_outcome(u: &Map<String, Value>, proofs: &Proofs) -> &'static str {
         "handled" => proven(proofs.source_of_update.contains_key(&update)),
         "journaled" => "journaled",
         "stop_held" => "held",
+        CLOSED_BY_MOVE => "closed",
         "received" | "queued" => "queued",
         "processing" | "answering" | "started" | "steering" | "undetermined" => "uncertain",
         _ => "unrepresented",

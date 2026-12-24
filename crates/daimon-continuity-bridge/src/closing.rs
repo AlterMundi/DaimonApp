@@ -215,6 +215,150 @@ fn people_lines(people: &[&&Entry]) -> Vec<String> {
     out
 }
 
+/// What a Topic that moves by itself says once of what it left: to the person
+/// their own words that nobody answered, and to its daimon the whole of them
+/// and the answers it asked for and never read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    /// For the person, a line each. Empty when nothing of theirs was left.
+    pub person: String,
+    /// For the daimon: each one whole, under the number the person sees.
+    pub daimon: String,
+}
+
+/// How much of each one the person sees.
+const BEGINNING: usize = 90;
+
+/// What was left in the old engine, of a bundle exported after the closing act
+/// of a Topic that moves by itself (`SabioFable`'s ruling of 2026-12-24).
+/// `spanish`: the language of the person.
+#[must_use]
+pub fn left_behind(m1: &Value, spanish: bool) -> Left {
+    let inv = inventory(m1);
+    let dispatched: Vec<i64> = inv
+        .entries
+        .values()
+        .filter(|e| e.origin == "instruction")
+        .filter_map(|e| e.update)
+        .collect();
+    let record = |e: &Entry| matches!(e.label, Label::Record { .. } | Label::Producer(_));
+    let mut left: Vec<&Entry> = inv
+        .entries
+        .values()
+        .filter(|e| e.state == "closed" || e.fate == Some("cut"))
+        .filter(|e| e.fate != Some("elsewhere"))
+        .filter(|e| {
+            e.origin != "telegram update" || !e.update.is_some_and(|u| dispatched.contains(&u))
+        })
+        .collect();
+    left.sort_by_key(|e| e.written);
+    let mut person = String::new();
+    let mut daimon = String::new();
+    for (n, e) in (1..).zip(left.iter().filter(|e| !record(e))) {
+        let _ = write!(
+            person,
+            "\n{n}. {}: {}{}{}",
+            when_in(e, spanish),
+            beginning(e, spanish),
+            match (&e.label, spanish) {
+                (Label::Paired { .. }, _) => "",
+                (_, true) => " (no quedó registrado quién lo escribió)",
+                (_, false) => " (who wrote it was not recorded)",
+            },
+            match (e.fate, spanish) {
+                (Some("cut"), true) => " — empezó, y no sé si se hizo",
+                (Some("cut"), false) => " — it started, and I do not know whether it was done",
+                _ => "",
+            }
+        );
+        let _ = write!(
+            daimon,
+            "\n\n## {n}. {} | {} | {}\n{}",
+            when(e),
+            match e.label {
+                Label::Paired { .. } => "the person".into(),
+                _ => who(&e.label),
+            },
+            if e.fate == Some("cut") {
+                "it started; whether it was done is not known"
+            } else {
+                "never run"
+            },
+            e.text.trim()
+        );
+    }
+    if !person.is_empty() {
+        person = format!(
+            "{}\n{person}\n\n{}",
+            if spanish {
+                "Esto quedó sin respuesta en este Topic antes de que cambiara de motor. Es viejo, no ejecutado:"
+            } else {
+                "This got no answer in this Topic before it changed engines. It is old, not run:"
+            },
+            if spanish {
+                "No retomo nada por mi cuenta: decime cuál querés que retome. Si querés el texto completo de alguno, pedímelo por su número."
+            } else {
+                "I take nothing up by myself: tell me which one you want. For the whole text of one, ask me by its number."
+            }
+        );
+    }
+    let answers: Vec<&&Entry> = left
+        .iter()
+        .filter(
+            |e| matches!(&e.label, Label::Record { name } if name.starts_with("session_result")),
+        )
+        .collect();
+    if !answers.is_empty() {
+        daimon.push_str("\n\n# Answers to what this conversation asked, never read here");
+        for e in answers {
+            let _ = write!(
+                daimon,
+                "\n\n## {} | {}\n{}",
+                when(e),
+                who(&e.label),
+                e.text.trim()
+            );
+        }
+    }
+    Left {
+        person,
+        daimon: daimon.trim_start().to_owned(),
+    }
+}
+
+fn when_in(e: &Entry, spanish: bool) -> String {
+    let none = if spanish { "sin fecha" } else { "no date" };
+    cordoba(e.written).unwrap_or_else(|| none.into())
+}
+
+/// The beginning of its words, or what it was when it has none.
+fn beginning(e: &Entry, spanish: bool) -> String {
+    let words = e.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let sound = e.carried == Some("voice");
+    let kind = match (e.carried, spanish) {
+        (Some("voice"), _) => "audio",
+        (Some("photo"), true) => "foto",
+        (Some("photo"), false) => "photo",
+        (Some("document"), true) => "archivo",
+        (Some("document"), false) => "file",
+        (_, true) => "sin texto",
+        (_, false) => "no text",
+    };
+    if words.is_empty() {
+        let long = e.seconds.map(|s| format!(", {}:{:02}", s / 60, s % 60));
+        return format!("{kind}{}", long.unwrap_or_default());
+    }
+    let mut out: String = words.chars().take(BEGINNING).collect();
+    if words.chars().count() > BEGINNING {
+        out.push('…');
+    }
+    if sound {
+        format!("audio, «{out}»")
+    } else {
+        format!("«{out}»")
+    }
+}
+
 /// The closing message of a bundle exported after the closing act.
 #[must_use]
 pub fn closing_message(m1: &Value) -> Closing {

@@ -183,13 +183,16 @@ class Host:
                                        " AND json_extract(author, '$.direct')")
         try:
             kept += self.read(self.conf['old_store'], "SELECT DISTINCT json_extract(i.doc, '$.target.chat_id') || ':' || json_extract(i.doc, '$.target.thread_id'), i.id"
-                              " FROM interaction_session_requests c JOIN interaction_instructions i ON i.id = c.target_instruction WHERE c.phase = 'requested'")
+                              " FROM interaction_session_requests c JOIN interaction_instructions i ON i.id = c.target_instruction WHERE c.phase = 'requested'"
+                              # What it had taken before the Topic moved does not come.
+                              " AND (i.phase = 'queued' OR json_extract(i.doc, '$.moved.as') = 'asked')")
         except sqlite3.Error as e:
             self.troubles.append(f'the requests that the old engine keeps cannot be read: {e}')
         for key, instruction in kept:
             if key in born and key not in {w['conversation'] for w in out}:
                 try:
-                    if not self.took(key, instruction):
+                    if not self.took(key, instruction) and not self.read(self.flag[1], "SELECT 1 FROM obligations o JOIN obligation_events e ON e.obligation = o.id"
+                                                                         " WHERE o.instruction = ? AND e.kind <> 'progress'", instruction):
                         out.append({'conversation': key, 'born_here': True, 'items': 0, 'name': born[key]})
                 except sqlite3.Error as e:
                     self.troubles.append(f'what {key.split(":")[1]} took cannot be read: {e}')

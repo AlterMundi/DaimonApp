@@ -7,6 +7,7 @@ scripts/topic/topic-switch.sh
 scripts/topic/way-back-ok.py
 scripts/topic/dedupe_backups.py
 scripts/topic_acceptance.py
+scripts/continuity_close.py
 scripts/v1_acceptance.py
 src/commands.rs
 docs/ecosystem-capability-catalog.md

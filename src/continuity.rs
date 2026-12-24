@@ -3366,7 +3366,11 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
                 ledger.register_obligation(&o, crate::engine_flag::now())?;
                 registered.push(o.id);
             }
-            print(&json!({"ok": true, "handover": handover.id, "registered": registered}));
+            // `crosses`: this Gateway hands over what a Topic that moves by
+            // itself leaves open (`routing::cross_moved`).
+            print(
+                &json!({"ok": true, "handover": handover.id, "registered": registered, "crosses": true}),
+            );
         }
         "goals" => print(&goals::read(&args)?),
         "goal-clear" => print(&goals::clear(&args)?),

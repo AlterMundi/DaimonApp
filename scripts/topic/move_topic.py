@@ -16,6 +16,11 @@ pending. Only the ones that could move now get leave to, for ten minutes at a ti
 one of them when a message of its person comes and nothing of it runs. That message is in the journal from then on, and one engine answers it: the
 new one after the flip, the old one if there is none. The flip is one write of the flag store, so there is no moment with two or with none.
 
+What the old engine never finished for it holds no Topic back and is lost to nobody (scripts/continuity_close.py --crossing). What nobody waits for
+is closed; the request of another Topic crosses once, under its own obligation, handed over by the Gateway one at a time (src/app/routing.rs,
+cross_moved); of what had started, whoever asked is told that it was cut. The person's own words that got no answer are told to them once, a line each,
+after the message that moved it has its answer. If the move ends without the flip, all of it is opened again as it was.
+
 The move has five minutes, whoever stops: after them the store ends it by itself, and the old engine answers. Each step is written in
 STATE/daimon-tTHREAD/move.json before it is taken; a tick that finds one half way ends it, and never goes on with it.
 """
@@ -32,6 +37,7 @@ import threading
 import time
 import tomllib
 
+CLOSE = pathlib.Path(__file__).resolve().parent.parent / 'continuity_close.py'
 LEASE, LEAVE, HOLDS = 300, 600, 12 * 3600  # seconds: of one move, of the leave to begin one, and that a measure holds
 AGAIN = 86400  # one that did not go well is not tried again for this long
 MEASURES = 100  # seconds that a measure may take: a move does the same again and more, within its LEASE
@@ -323,13 +329,37 @@ class Moves:
         if done.returncode:
             raise Stays(f'its export cannot be read: {done.stderr.strip()[-200:]}')
         said = json.loads(done.stdout)
-        if said['pending']:
-            kinds = ', '.join(f'{k} {n}' for k, n in said.get('pending_kinds', {}).items())
-            raise Stays(f'PENDING: {said["pending"]} things of the old engine are not finished; nothing is closed by itself ({kinds})')
         return said
 
     def movable(self, bundle):
-        return self.t.run(self.t.RELEASES / self.host.release / 'bin/daimon-entry', 'movable', bundle, timeout=120)
+        """What of an export would refuse its move. The list of what is pending goes beside it, with words of the conversation."""
+        return self.t.run(self.t.RELEASES / self.host.release / 'bin/daimon-entry', 'movable', bundle, bundle.with_name('pending.json'), timeout=120)
+
+    def closes(self, at, record=None):
+        """What is pending in the old engine, by what becomes of it: closed, asked (somebody waits for it: it crosses), cut (it started: whoever
+        asked is told). With `record` it is done, and written there how to undo it; without it nothing is."""
+        listed = at / 'pending.json'
+        what = ('close', self.host.conf['old_store'], listed, record, self.host.flag[1], '--crossing') if record else ('check', self.host.conf['old_store'], listed, self.host.flag[1])
+        try:
+            done = self.t.run(sys.executable, '-B', CLOSE, *what, timeout=60)
+        finally:
+            listed.unlink(missing_ok=True)
+        if done.returncode:
+            raise Stays(f'PENDING: {(done.stdout or done.stderr).strip()[-400:]}')
+        return json.loads(done.stdout)['as']
+
+    def reopen(self, r, at):
+        """What the closing act of a move that did not happen closed, as it was."""
+        record = at / f'handover-{r["id"]}.closed.json'
+        if not record.exists():
+            return
+        done = self.t.run(sys.executable, '-B', CLOSE, 'reopen', self.host.conf['old_store'], record, self.host.flag[1], timeout=60)
+        said = json.loads(done.stdout) if done.stdout.startswith('{') else {}
+        r['reopened'] = {'reopened': said.get('reopened'), 'left_alone': len(said.get('left_alone', ()))} if said.get('ok') else None
+        if r['reopened'] is None:  # `after` tries again: the record stays where it is
+            self.host.troubles.append(f'{r["name"]} did not move, and what was closed for it is not open again: {(said.get("error") or done.stderr)[-200:]}')
+        else:
+            record.rename(at / 'aborted' / record.name)
 
     @staticmethod
     def lives(session):
@@ -361,6 +391,7 @@ class Moves:
             self.t.private(at / 'entry.json', json.dumps(entry))
             v['class'] = self.report(key, at / 'entry.json', at / 'acceptance.json', None, sessions).get('class')
             self.bundle(key, reads, at / 'probe.json.gz')
+            v['left'] = self.closes(at)
             if (took := time.time() - v['at']) > MEASURES:
                 raise Stays(f'its report and its export take {took:.0f} s here, and a move has {LEASE} for all')
             v['moves'] = True
@@ -368,7 +399,8 @@ class Moves:
             v['why'] = f'{"" if isinstance(e, Stays) else type(e).__name__ + ": "}{e}'[-1800:]
         finally:
             v['seconds'] = round(time.time() - v['at'])
-            (at / 'probe.json.gz').unlink(missing_ok=True)
+            for name in ('probe.json.gz', 'pending.json'):
+                (at / name).unlink(missing_ok=True)
         self.t.private(at / 'verdict.json', json.dumps(v, indent=1) + '\n')
 
     # ---- one move --------------------------------------------------------
@@ -457,16 +489,19 @@ class Moves:
             seed, bundle = at / 'seed/move.md', at / f'handover-{id}.json.gz'
             seed.parent.mkdir(mode=0o700, exist_ok=True)
             self.step(r, 'report')
-            h.stage(name, at, {'conversation': key, 'name': r['name'], 'opened': []}, h.release, model, {'bundle': str(bundle), 'seed_file': str(seed), 'closing_notice': True})
+            h.stage(name, at, {'conversation': key, 'name': r['name'], 'opened': []}, h.release, model, {'bundle': str(bundle), 'seed_file': str(seed), 'left': self.language})
             r['class'] = self.report(key, at / f'entry.json.next-{h.release}', at / 'acceptance.json', id, sessions).get('class')
             self.step(r, 'rest')
             h.flagged('at-rest', id)
-            self.continuity('prepare-r2', key)
-            if not goals:
+            if not self.continuity('prepare-r2', key).get('crosses'):
+                raise Stays('this Gateway does not hand over what a Topic leaves open')
+            # What is pending is known, and closed, before its goal is touched.
+            self.bundle(key, reads, bundle)
+            self.step(r, 'close')
+            r['left'] = self.closes(at, at / f'handover-{id}.closed.json')
+            if not goals and any(r['left'].values()):
                 self.bundle(key, reads, bundle)
-            else:  # what is pending is known before its goal is touched
-                self.bundle(key, reads, at / 'probe.json.gz')
-                (at / 'probe.json.gz').unlink()
+            (at / 'pending.json').unlink(missing_ok=True)
             # Before the flip, so that no Topic can be moved and not enrolled. `ends` takes it out again if there is no flip.
             self.step(r, 'memory', added=['profile', 'watch'], sueno=[str(self.memory.sueno), self.memory.writes])
             r['memory'], r['added'] = self.memory.enrol(key, name, at / 'entry.json', model.entry['being'], harness, self.conf['transcripts'].get(harness), self.t.run)
@@ -483,6 +518,9 @@ class Moves:
                 self.bundle(key, reads, bundle)
             self.step(r, 'export')
             said = json.loads(self.movable(bundle).stdout)
+            (at / 'pending.json').unlink(missing_ok=True)
+            if said['pending']:
+                raise Stays(f'PENDING: {said["pending"]} things came while it moved')
             if said['goal']:
                 raise Stays(f'a goal is left: {said["goal"][:200]}')
             if self.lives(session):
@@ -533,8 +571,9 @@ class Moves:
                 Memory(*r['sueno']).leave(key, at / 'entry.json', r['added'])
             shutil.rmtree(at / 'aborted', ignore_errors=True)
             (at / 'aborted').mkdir(mode=0o700)
-            for path in [at / 'core', at / 'entry.json', at / 'mcp-servers.json', *at.glob('*.next-*'), *at.glob('handover-*')]:
-                if path.exists():
+            self.reopen(r, at)
+            for path in [at / 'core', at / 'entry.json', at / 'pending.json', at / 'mcp-servers.json', *at.glob('*.next-*'), *at.glob('handover-*')]:
+                if path.exists() and not path.name.endswith('.closed.json'):
                     path.rename(at / 'aborted' / path.name)
             r.update(state='aborted', ended=int(time.time()), silent=r.get('silent') or now['reason'] == 'human stop')
             print(f'{name}: not moved: {r["why"]}')
@@ -569,10 +608,19 @@ class Moves:
         """What is left of one that ended: what the person is told, and whether the new core answered."""
         if r['state'] == 'aborted' and not r.get('silent'):
             self.say(r, 'stays', ['\n\n'.join(STAYS)])
-        if r['cleared']:
+        at = self.state / f'daimon-t{r["conversation"].split(":")[1]}'
+        if r['state'] == 'aborted' and (at / f'handover-{r["id"]}.closed.json').exists():
+            self.reopen(r, at)
+            self.keep(r)
+        # The message that moved it is answered first.
+        first = r['state'] == 'aborted' or r['scenario'] in ('passed', 'untested') or r.get('let_go')
+        if r['cleared'] and first:
             goals = [g['objective'] for g in r['goals'] if g['status'] not in ('complete', 'native')]  # `native`: the Gateway's note of one of its harness's own
             parts = [t[i:i + PART] for t in goals for i in range(0, len(t), PART)]
             self.say(r, 'goal', ['\n\n'.join(GOAL), *parts] if parts else [])
+        left = at / f'core/handover/{r["id"]}.left-person.txt'
+        if r['state'] == 'moved' and first and left.exists() and (text := left.read_text()):
+            self.say(r, 'left', self.parts(text))
         if r['state'] == 'moved' and r['scenario'] == 'runs':
             self.prove(r, m)
         if r['scenario'] == 'failed' and not r.get('woke'):
@@ -585,6 +633,16 @@ class Moves:
             else:
                 r['let_go'] = True  # somebody looked, and let the class go on
                 self.keep(r)
+
+    @staticmethod
+    def parts(text):
+        """A text in messages, each of whole lines."""
+        out = ['']
+        for line in text.splitlines(keepends=True):
+            if len(out[-1]) + len(line) > PART:
+                out.append('')
+            out[-1] += line
+        return [p.strip('\n') for p in out]
 
     def opening(self, r):
         return json.loads((self.state / f'daimon-t{r["conversation"].split(":")[1]}/opening.json').read_text())['state']
@@ -645,7 +703,7 @@ class Moves:
         """What moves at its next message and what does not, with why. Never a text of a conversation."""
         for key, title in self.topics():
             v, last, why = self.verdict(key), self.last(key), self.excluded(key)
-            print(json.dumps({'conversation': key, 'name': title, 'moves': bool(v.get('moves')) and not why, 'why': why or (v.get('why') if v else 'not measured yet'), 'goals': v.get('goals'),
+            print(json.dumps({'conversation': key, 'name': title, 'moves': bool(v.get('moves')) and not why, 'why': why or (v.get('why') if v else 'not measured yet'), 'goals': v.get('goals'), 'left': v.get('left'),
                               'class': v.get('class'), 'last': {k: last.get(k) for k in ('state', 'why', 'ended')} if last else None}, ensure_ascii=False))
         for r in self.records():
             if r['state'] == 'moved':

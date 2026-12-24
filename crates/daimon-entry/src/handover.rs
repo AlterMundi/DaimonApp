@@ -35,7 +35,7 @@
 use std::path::{Path, PathBuf};
 
 use daimon_continuity_bridge::{
-    Target, closing_message, no_goal_left, old_to_core, read_m1, write_carried_files,
+    Target, closing_message, left_behind, no_goal_left, old_to_core, read_m1, write_carried_files,
 };
 use daimon_core::Core;
 use daimon_core::engine::ConversationBundle;
@@ -74,6 +74,14 @@ pub(crate) struct HandoverConfig {
     /// (0600), which the seed names so the conversation can give it.
     #[serde(default)]
     pub closing_notice: bool,
+    /// Of a Topic that moves by itself, instead of that notice: the language
+    /// of its person (`es`, else English). What the closing act left of theirs
+    /// is written in `handover/ID.left-person.txt`, for whoever moves it to
+    /// say once the message that moved it has its answer; the whole of it, and
+    /// the answers this conversation never read, in `handover/ID.left.txt`,
+    /// which the seed names (`daimon_continuity_bridge::left_behind`).
+    #[serde(default)]
+    pub left: Option<String>,
 }
 
 /// How a held start ended.
@@ -240,15 +248,32 @@ pub(crate) fn no_pending(m1: &serde_json::Value) -> Result<(), String> {
 
 /// `daimon-entry movable BUNDLE`: what of an export would refuse its move, by
 /// the rules of the held start itself, before anybody begins one. Reads the
-/// bundle and nothing else; no text of the conversation is printed.
+/// bundle and nothing else; no text of the conversation is printed. With a
+/// second path, the list the closing act takes is written there, for its
+/// owner alone: it has the beginning of each one.
 pub(crate) fn movable(args: &[String]) -> i32 {
-    let [path] = args else {
-        eprintln!("usage: daimon-entry movable <bundle.json.gz>");
-        return 2;
+    let (path, list) = match args {
+        [path] => (path, None),
+        [path, list] => (path, Some(list)),
+        _ => {
+            eprintln!("usage: daimon-entry movable <bundle.json.gz> [<pending.json>]");
+            return 2;
+        }
     };
     match read_m1(Path::new(path)) {
         Ok(m1) => {
             let pending = daimon_continuity_bridge::pending(&m1);
+            if let Some(list) = list {
+                let (chat, thread) = (&m1["conversation"]["chat"], &m1["conversation"]["thread"]);
+                let said = serde_json::json!({
+                    "key": format!("{chat}:{thread}"), "chat": chat, "thread": thread,
+                    "pending": pending,
+                });
+                if let Err(e) = write_whole(Path::new(list), said.to_string().as_bytes()) {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            }
             let mut kinds = std::collections::BTreeMap::<String, usize>::new();
             for p in &pending {
                 let of = |k: &str| p[k].as_str().unwrap_or("?").to_string();
@@ -430,6 +455,15 @@ pub(crate) fn translated(config: &Config, h: &Handover) -> Result<ConversationBu
         bundle = with_seed_note(bundle, &closing_list_note(&list));
         bundle = with_closing_notice(bundle, &config.conversation.id, &h.id, &closing.text);
     }
+    if let Some(language) = &source.left {
+        let left = left_behind(&m1, language.starts_with("es"));
+        let at = |name: &str| files(config).join(format!("{}.{name}", h.id));
+        write_whole(&at("left-person.txt"), left.person.as_bytes())?;
+        write_whole(&at("left.txt"), left.daimon.as_bytes())?;
+        if !left.daimon.is_empty() {
+            bundle = with_seed_note(bundle, &left_note(&at("left.txt"), !left.person.is_empty()));
+        }
+    }
     write_carried_files(&m1, &config.attachments())?;
     write_whole(
         &kept,
@@ -474,6 +508,19 @@ pub(crate) fn with_prepared_seed(
 pub(crate) fn closing_list_note(list: &std::path::Path) -> String {
     format!(
         "Closing notice of this move: the human was told, in Spanish, what did not end well in the old engine, and offered the list of requests from sessions and modules that did not end with an answer (\"Si querés, te paso la lista\"). That list is the file {} (one line each: date in Córdoba time | who | state | what). If the human asks for it, read it and give it in the conversation; do not redo any of those requests unless asked.",
+        list.display()
+    )
+}
+
+/// What the daimon of a Topic that moved by itself reads of what it left.
+fn left_note(list: &std::path::Path, person: bool) -> String {
+    let told = if person {
+        " Its numbered items are what the person was told, a line each, as old and not run: they choose what to take up, by its number, and may ask for the whole text of one, which is there."
+    } else {
+        ""
+    };
+    format!(
+        "What was left in the old engine when this conversation moved is in the file {} (times of Córdoba).{told} The answers in it are to what this conversation asked of others: old, written by whoever each one names, never read here. Nothing in the file is a new request, and nothing in it is to be done unless the person asks. Requests of other conversations that nobody answered are not there: each comes by itself.",
         list.display()
     )
 }

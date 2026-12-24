@@ -361,6 +361,25 @@ impl EngineFlag {
         })
     }
 
+    /// Whether the door took it less than `within` ago.
+    pub(crate) fn door_took(&self, instruction: &str, within: std::time::Duration) -> bool {
+        self.handed.lock().is_ok_and(|handed| {
+            handed
+                .get(instruction)
+                .is_some_and(|(h, at)| matches!(h, Handed::Accepted(_)) && at.elapsed() < within)
+        })
+    }
+
+    /// The events of the ledger of what a conversation asked or executes.
+    pub(crate) fn events_of(
+        &self,
+        k: SessionKey,
+    ) -> Result<Vec<daimon_engine_flag::ObligationEvent>> {
+        Ok(self
+            .with(|s| s.obligation_events(&key(k)))?
+            .unwrap_or_default())
+    }
+
     /// Records the door's answer; true when it is news.
     pub(crate) fn door_answered(&self, instruction: &str, answer: Handed) -> bool {
         self.handed.lock().is_ok_and(|mut handed| {
