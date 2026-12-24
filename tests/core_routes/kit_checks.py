@@ -4022,6 +4022,17 @@ def k97(route):
         a.run('t2', 'Work on [fixture:compact]')
         assert objective in go_on('c3'), 'after a compaction the objective was not given again'
         assert objective not in go_on('c4')
+        # Also after one that was given back at once, which may have cut the goal.
+        asked = a.w.wait('continuation_request', 10, a.seen)
+        a.w.send({'op': 'continuation', 'request': asked['request'], 'decision': {'decision': 'refuse', 'reason': 'busy'}})
+        for m in turn('t5', 'Work on [fixture:compact=ask]'):
+            a.w.send(m)
+        lost = a.w.wait('restore_request', 10, a.seen)
+        a.w.send({'op': 'restore', 'request': lost['request'], 'continuity': 'The goal, cut.'})
+        a.outcome('t5')
+        assert [e for e in a.seen if e['event'] == 'restored']
+        assert objective in go_on('c7'), 'a goal given back with a compaction passed for the goal itself'
+        assert objective not in go_on('c8')
         asked = a.w.wait('continuation_request', 10, a.seen)
         a.w.send({'op': 'continuation', 'request': asked['request'], 'decision': {'decision': 'refuse', 'reason': 'busy'}})
         a.w.send(goal(2, 'A new objective'))
