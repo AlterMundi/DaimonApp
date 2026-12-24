@@ -385,7 +385,7 @@ fn matrix_custody_binds_the_grant_to_this_body() {
 
     // The body's tribe socket is another process's: only the one its owner names.
     let (tribe, other) = (dir.path().join("t.sock"), dir.path().join("o.sock"));
-    let _listening = [&tribe, &other].map(|s| std::os::unix::net::UnixListener::bind(s));
+    let _listening = [&tribe, &other].map(std::os::unix::net::UnixListener::bind);
     let mut binding: Value =
         serde_json::from_slice(&std::fs::read(&command[5]).expect("binding")).expect("json");
     binding["socket"] = json!(tribe);

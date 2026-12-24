@@ -146,7 +146,8 @@ def drill():
         settle(x)
         x.r2(x.beta)
         switch(x, True)
-        offered = {c['command'] for c in wait('the menu', lambda: getattr(j, 'command_menu', None))}
+        wait('the menu', lambda: getattr(j, 'command_menu', None))
+        offered = {c['command'] for c in j.command_menu}
         assert 'resume' in offered and 'login' not in offered, offered
         start = len(natives(x))
         j.messages.clear()
