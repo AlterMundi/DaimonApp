@@ -5,8 +5,13 @@
 //! ```text
 //! daimon-engine-flag STORE owner KEY
 //! daimon-engine-flag STORE owners
+//! daimon-engine-flag STORE waiting
+//! daimon-engine-flag STORE opener-worked
+//! daimon-engine-flag STORE bot-write BOT
+//! daimon-engine-flag STORE bot-limited BOT SECONDS
 //! daimon-engine-flag acceptance
 //! daimon-engine-flag acceptance KEY REPORT
+//! daimon-engine-flag STORE birth KEY REPORT
 //! daimon-engine-flag STORE assign KEY old
 //! daimon-engine-flag STORE assign KEY new REPORT
 //! daimon-engine-flag STORE handover KEY
@@ -35,14 +40,18 @@
 //! acceptance report for this binary's commit (`scripts/topic_acceptance.py`).
 //! `begin KEY old`, `abort`, `stop` and `recover` never ask for one.
 //! `acceptance` alone prints what a report is made for; with KEY and REPORT it
-//! judges one and moves nothing.
+//! judges one and moves nothing. `birth` judges the report of a topic that was
+//! born on the new core, before its entry starts: a row not shown is open at its
+//! birth, and it refuses for one that moved or that the old engine served.
 
 #![forbid(unsafe_code)]
 
 use std::path::Path;
 
 use daimon_engine_flag::acceptance::{self, Accepted};
-use daimon_engine_flag::{ConversationKey, Engine, FlagError, FlagStore, WriterEvidence};
+use daimon_engine_flag::{
+    BotBudget, ConversationKey, Engine, FlagError, FlagStore, WriterEvidence,
+};
 use serde_json::{Value, json};
 
 fn now() -> u64 {
@@ -106,6 +115,18 @@ fn flip(store: &mut FlagStore, id: &str, t: u64) -> Result<Value, String> {
     }
 }
 
+/// `birth`: the judgement of a topic that was born on the new core.
+fn birth(store: &FlagStore, key: &ConversationKey, path: &str) -> Result<Value, String> {
+    if !store.born(key).map_err(|e| e.to_string())? {
+        return Err(format!(
+            "{key} was not born on the new core: it moves, with the report of a move"
+        ));
+    }
+    let report = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let born = acceptance::born(key.as_str(), &report, now())?;
+    serde_json::to_value(born).map_err(|e| e.to_string())
+}
+
 fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
     let t = now();
     let cmd = arg(args, 0)?;
@@ -113,6 +134,16 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
     match cmd {
         "owner" => value(store.owner(&key()?)),
         "owners" => value(store.owners()),
+        "waiting" => value(store.waiting()),
+        // The opener of the topics born here (scripts/topic/open_topic.py):
+        // that it works, and its writes in the budget every entry shares.
+        "opener-worked" => value(store.opener_worked(now())),
+        "bot-write" => value(store.bot_write(arg(args, 1)?, now(), false, BotBudget::TELEGRAM)),
+        "bot-limited" => {
+            let until = now().saturating_add(num(args, 2)?.saturating_mul(1_000));
+            value(store.bot_rate_limited(arg(args, 1)?, until))
+        }
+        "birth" => birth(store, &key()?, arg(args, 2)?),
         // A conversation created for an engine owns it from its creation
         // (refused once anything of it is recorded: that moves only by R2).
         "assign" => {

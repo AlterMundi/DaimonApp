@@ -24,13 +24,18 @@ This script only gathers what the binary cannot know, read only:
   number once. `--answers DIR/core.sqlite` reads both from a conversation of the
   new core.
 
+- how much of the conversation the old engine served itself, for `--birth`: the
+  report of a topic that was born on the new core and has no entry yet. It
+  moves nothing, so a row not shown does not refuse it; anything else does, and
+  so does a flag store that says it moved, or history of it in the old engine.
+
 The binary decides, with the catalog it was built from; this prints its
 decision, which says which rows are missing and how to clear each.
 
   python3 -B scripts/topic_acceptance.py KEY --entry entry.json \\
       --flag PKG/bin/daimon-engine-flag --store OLD_STORE.sqlite3 \\
       --gateway GATEWAY.toml --out REPORT.json [--session TRANSCRIPT.jsonl] \\
-      [--replaces OLD_KEY] [--word ROW=MESSAGE_ID ...] [--record v1-acceptance-record.json]
+      [--birth] [--replaces OLD_KEY] [--word ROW=MESSAGE_ID ...] [--record v1-acceptance-record.json]
 """
 import argparse
 import collections
@@ -50,6 +55,9 @@ import unicodedata
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import v1_acceptance  # noqa: E402
+
+# A release carries its own, with the files of scripts/topic/release-files.txt: there is no repository there to ask.
+RECORD = v1_acceptance.ROOT / 'v1-acceptance-record.json'
 
 MEDIA = ('photo', 'document', 'video', 'audio', 'animation', 'video_note', 'sticker')
 # What each evidence counts, `:chat`, `:topic` and `:human` bound. `S` is the
@@ -83,6 +91,12 @@ MEASURES = {
     'agreements': 'SELECT count(*) FROM team_tasks WHERE chat_id = :chat AND (owner_topic = :topic OR created_by_topic = :topic)',
     'files:out': f"SELECT count(*) FROM topic_publications WHERE session_id IN {S} AND kind = 'artifact'",
 }
+# What the old engine served itself: its turns of the topic, and the messages of it that it took and did not hand to the new core. Each of a topic born
+# there is journaled for its owner; that it was opened, renamed or closed is no message.
+HISTORY = f'''SELECT (SELECT count(*) FROM turns WHERE session_id IN {S}) + (SELECT count(*) FROM incoming_updates
+    WHERE status NOT IN ('journaled', 'received') AND json_extract(payload_json, '$.message.chat.id') = :chat
+      AND json_extract(payload_json, '$.message.message_thread_id') = :topic
+      AND NOT EXISTS(SELECT 1 FROM json_each(payload_json, '$.message') WHERE key LIKE 'forum_topic_%'))'''
 COMMANDS = v1_acceptance.ROOT / 'src' / 'commands.rs'
 KINDS = ('kind:media', 'kind:forward', 'kind:voice', 'kind:quote')
 HARNESSES = ('harness:claude', 'harness:codex', 'harness:antigravity', 'harness:muse')
@@ -536,6 +550,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
                 seen_there[n] = seen_there.get(n, 0) + calls
         had |= {n for n, calls in seen_there.items() if calls and n != 'daimon'}
         missing = lost(had, listed(entry))
+        history = sum(db.execute(HISTORY, {'chat': c, 'topic': t}).fetchone()[0] for c, t in measured)
         let_go, told = words(given, db, human, chat, answers)
         found.append({t: sum(t[4:] in n or n.startswith(UNKNOWN) for n in had) for t in servers})
         return {
@@ -545,6 +560,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             'measured': [f'{c}:{t}' for c, t in measured], 'evidence': {t: max(f.get(t, 0) for f in found) for t in sorted(terms)},
             'settings': {s: is_set(s, entry, db, human, chat, topic, missing)
                          for s in sorted({s for r in wanted['rows'] for s in r['settings']})},
+            'old_history': history,
             'words': let_go,
             'answers': told,
             'mcp_servers': {'old': sorted(had), 'new': sorted(listed(entry)), 'lost': missing,
@@ -553,10 +569,11 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
         }
 
 
-def flag(binary, *args):
+def flag(binary, *args, birth=None):
+    """What the binary says of `args`: (exit, document). `birth` is the flag store, for a topic born on the new core."""
     # An earlier release takes the word `acceptance` for a store's path.
     with tempfile.TemporaryDirectory() as d:
-        r = subprocess.run([str(pathlib.Path(binary).resolve()), 'acceptance', *map(str, args)], cwd=d,
+        r = subprocess.run([str(pathlib.Path(binary).resolve()), *((birth, 'birth') if birth else ('acceptance',)), *map(str, args)], cwd=d,
                            capture_output=True, text=True, timeout=60)
     try:
         if not r.stdout.startswith('{"') or not args and r.returncode:
@@ -571,6 +588,7 @@ def main():
     p.add_argument('key')
     for name in ('--entry', '--flag', '--store', '--gateway', '--out'):
         p.add_argument(name, required=True)
+    p.add_argument('--birth', action='store_true', help='the topic was born on the new core, and its entry starts now for the first time')
     p.add_argument('--replaces', metavar='KEY', help='the conversation a fresh topic takes over: its use counts too')
     p.add_argument('--word', action='append', default=[], metavar='ROW=MESSAGE_ID',
                    help='a message the person wrote for that row, or ROW=QUESTION_ID/ANSWER_ID#N: the item N of their answer'
@@ -581,13 +599,15 @@ def main():
                    help="the native Claude sessions of the topic, all of them, each with its copy in every account: a server"
                         " that one used counts too. With one not given, mcp_servers is not set")
     p.add_argument('--consoles', default=CONSOLES, help="the old engine's selection of consoles (%(default)s)")
-    p.add_argument('--record', help='the acceptance record, when it is already here (else fetched with gh)')
+    p.add_argument('--record', help='the acceptance record, when it is already here (else the one its release carries, or fetched with gh)')
     a = p.parse_args()
+    a.record = a.record or (RECORD if RECORD.is_file() else None)
     try:
         _, wanted = flag(a.flag)
         v1_acceptance.stamped(pathlib.Path(a.flag).parent, wanted['commit'])
         record = v1_acceptance.read_record(a.record, wanted['commit']) if a.record else v1_acceptance.release(wanted['commit'])
-        report = make(a.key, json.loads(pathlib.Path(a.entry).read_text()), a.store, a.gateway, wanted, record, a.word,
+        entry = json.loads(pathlib.Path(a.entry).read_text())
+        report = make(a.key, entry, a.store, a.gateway, wanted, record, a.word,
                       replaces=a.replaces, sessions=a.session, consoles=a.consoles, answers=a.answers)
         if not any(n for e, n in report['evidence'].items() if not e.startswith(('command:', 'harness:', 'surface:'))):
             print(f'{" and ".join(report["measured"])}: no use in the store. If it takes over another conversation, name that one with --replaces', file=sys.stderr)
@@ -611,7 +631,7 @@ def main():
         if report['answers']:
             out.chmod(0o600)  # It holds the person's answers.
         out.write_text(json.dumps(report, indent=1) + '\n')
-        code, verdict = flag(a.flag, a.key, pathlib.Path(a.out).resolve())
+        code, verdict = flag(a.flag, a.key, pathlib.Path(a.out).resolve(), birth=entry['flag_store'] if a.birth else None)
     except (ValueError, KeyError, OSError, sqlite3.Error, subprocess.SubprocessError) as e:
         sys.exit(f'no report: {e}')
     if code:

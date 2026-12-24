@@ -35,6 +35,7 @@ fn flagged_app_cross(cross_engine: bool) -> (App, NamedTempFile, TempDir, FlagSt
         topics: vec!["*".into()],
         cross_engine,
         doors: Default::default(),
+        new_topic_door: None,
     }))
     .unwrap();
     for k in [A, B] {
@@ -2352,6 +2353,7 @@ async fn a_submission_sent_again_keeps_its_first_conversation() {
                 topics: vec!["*".into()],
                 cross_engine: false,
                 doors: Default::default(),
+                new_topic_door: None,
             }))
             .unwrap();
         let again = submitted(&app, &id, &page, text).await.unwrap();
@@ -2591,5 +2593,139 @@ async fn a_forwarded_stop_never_aborts_a_move_nor_passes_what_waits() {
         assert_eq!(telegram_ingress::stops(&app, &own), text.starts_with('/'));
         Box::pin(telegram_ingress::run_journaled_update(&app, own)).await;
         assert!(driver.handover(&key(A)).unwrap().is_none(), "{text}");
+    }
+}
+
+/// #1778: with the switch on, a topic the paired human opens belongs to the
+/// new engine before they write in it, and what they write waits in the
+/// journal. With it off, or for a topic this configuration names, nothing
+/// changes.
+#[tokio::test]
+async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch() {
+    let update = |id: i64, topic: i64, more: Value| -> crate::telegram::Update {
+        let mut message = json!({"message_id":id,"message_thread_id":topic,
+            "chat":{"id":100,"type":"private"},"from":{"id":100,"is_bot":false,"first_name":"Human"}});
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        serde_json::from_value(json!({"update_id":id,"message":message})).unwrap()
+    };
+    let created = json!({"forum_topic_created":{"name":"Garden","icon_color":123}});
+    // On with nobody to open it (no timer), it stays here too: it is served.
+    // And with no valid report of its class, it would be born with less.
+    for (on, opener, class, entry, born) in [
+        (true, true, true, false, true),
+        (true, true, true, true, false),
+        (true, true, false, false, false),
+        (true, false, true, false, false),
+        (false, true, true, false, false),
+        (false, false, false, false, false),
+    ] {
+        let (mut app, _db, dir, mut driver) = flagged_app();
+        if opener {
+            driver.opener_worked(now()).unwrap();
+        }
+        let until = if class { now() + 60_000 } else { now() - 1 };
+        rusqlite::Connection::open(dir.path().join("flag.sqlite"))
+            .unwrap()
+            .execute(
+                "INSERT INTO meta VALUES('common_topic_accepted_until', ?1)",
+                [until.to_string()],
+            )
+            .unwrap();
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        let entry_topic = if entry { 88 } else { 7 };
+        shared.config.interaction = super::tests::cold_interaction_config(
+            dir.path().join("unused.sqlite"),
+            dir.path().into(),
+            100,
+        )
+        .interaction;
+        shared.config.interaction.as_mut().unwrap().topic_id = entry_topic;
+        shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
+            store: dir.path().join("flag.sqlite"),
+            topics: vec!["*".into()],
+            cross_engine: false,
+            doors: Default::default(),
+            new_topic_door: on.then(|| "/run/t{thread}/door.sock".into()),
+        }))
+        .unwrap();
+        app.process_update(update(2000, 88, created.clone()))
+            .await
+            .unwrap();
+        let k = SessionKey::new(100, Some(88));
+        let owner = driver.owner(&key(k)).unwrap();
+        assert_eq!(
+            owner.engine == Engine::New,
+            born,
+            "{on} {opener} {class} {entry}"
+        );
+        assert!(app.shared.store.get_session(k).unwrap().is_some());
+        let named = driver.conversation_named("garden").unwrap();
+        assert_eq!(named.is_some(), born);
+        if born {
+            let route = app
+                .shared
+                .engine_flag
+                .admit(
+                    k,
+                    EntryPoint::Telegram,
+                    IngressKind::Human,
+                    "tg:2001",
+                    || json!({}),
+                )
+                .unwrap();
+            assert_eq!(route, crate::engine_flag::Route::Journaled);
+            assert_eq!(driver.waiting().unwrap().len(), 1);
+        }
+    }
+}
+
+/// #1778: a topic a conversation of the new engine created is found here by
+/// its name before anyone writes in it.
+#[tokio::test]
+async fn a_topic_the_new_engine_created_is_known_by_its_name() {
+    let (mut app, _db, dir, mut driver) = flagged_app();
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.config.interaction = super::tests::cold_interaction_config(
+        dir.path().join("unused.sqlite"),
+        dir.path().into(),
+        100,
+    )
+    .interaction;
+    let k = SessionKey::new(100, Some(88));
+    driver.assign(&key(k), Engine::New, now()).unwrap();
+    driver
+        .register_conversation(&key(k), "Garden", now())
+        .unwrap();
+    for door in [None, Some("/run/t{thread}/door.sock".to_string())] {
+        let on = door.is_some();
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
+            store: dir.path().join("flag.sqlite"),
+            topics: vec!["*".into()],
+            cross_engine: false,
+            doors: Default::default(),
+            new_topic_door: door,
+        }))
+        .unwrap();
+        telegram_ingress::know_born_topics(&app).unwrap();
+        let flag = &app.shared.engine_flag;
+        // With the switch off nothing here changes: it is not known.
+        assert_eq!(flag.refuses_cross_engine(k).unwrap(), !on);
+        assert_eq!(flag.door(k).unwrap().is_some(), on);
+        let session = app.shared.store.get_session(k).unwrap();
+        assert_eq!(session.is_some(), on);
+        let Some(session) = session else { continue };
+        assert_eq!(session.session_title.as_deref(), Some("Garden"));
+        let profile = routing::profile(&app.shared).unwrap();
+        assert_eq!(
+            app.shared
+                .store
+                .interaction_select(&profile, "Garden")
+                .unwrap(),
+            [k]
+        );
     }
 }

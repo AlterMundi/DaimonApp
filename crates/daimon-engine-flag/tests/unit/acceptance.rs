@@ -249,3 +249,88 @@ fn the_catalog_of_this_build_has_its_rows() {
             .all(|r| !r.surfaces.is_empty() && !r.used.is_empty())
     );
 }
+
+fn at_birth(catalog: &str, change: impl FnOnce(&mut Value)) -> Result<Born, String> {
+    let text = report(catalog, |r| {
+        r["old_history"] = json!(0);
+        change(r);
+    });
+    birth(catalog, "c1", "1:2", &text, NOW)
+}
+
+#[test]
+fn at_a_birth_a_row_not_shown_is_open_and_the_rest_still_refuses() {
+    let not_shown = row(
+        "cmd-status",
+        "— | telegram: missing | missing | command:status | — | —",
+    );
+    let partial = row(
+        "files",
+        "video is not read. The rest is | telegram: `a::b` | missing | always | alerts | —",
+    );
+    let c = catalog(&[&not_shown, &partial]);
+    assert!(judge(&c, |_| {}).is_err(), "a move is refused");
+    let born = at_birth(&c, |_| {}).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        born.open_at_birth.keys().collect::<Vec<_>>(),
+        ["cmd-status", "files"]
+    );
+    let refused = |r: Result<Born, String>, part: &str| {
+        let why = r.err().unwrap_or_default();
+        assert!(why.contains(part), "{part}: {why}");
+    };
+    let set = |name: &'static str, value: Value| {
+        let c = c.clone();
+        move || at_birth(&c, |r| r[name] = value)
+    };
+    refused(set("commit", json!("c2"))(), "commit c2");
+    refused(set("accepted_commit", json!("c2"))(), "accepted at c2");
+    refused(set("catalogue_sha256", json!("x"))(), "another catalog");
+    refused(set("made_at", json!(NOW - VALID_MS - 1))(), "24 hours");
+    refused(
+        set("settings", json!({"alerts": false, "app_stream": false}))(),
+        "no alerts",
+    );
+    refused(set("words", json!({"files": "telegram:5"}))(), "no word");
+    // One that the old engine served was not born here.
+    refused(set("old_history", json!(3))(), "not born on the new core");
+    refused(set("old_history", Value::Null)(), "does not say");
+}
+
+/// What a topic lacks is read from the catalog of the release that serves it:
+/// a row that a release shows is not there any more.
+#[test]
+fn what_is_open_at_birth_is_the_catalogs() {
+    let c = catalog(&[
+        &row("shown", "— | telegram: `a::b` | live | always | — | —"),
+        &row(
+            "partial",
+            "no video | telegram: `a::b` | missing | always | — | —",
+        ),
+        &row("web", "— | web: missing | missing | surface:web | — | —"),
+        &row(
+            "one",
+            "— | telegram: missing | missing | goal+harness:one | — | —",
+        ),
+        &row(
+            "two",
+            "— | telegram: missing | missing | harness:two | — | —",
+        ),
+        &row(
+            "three",
+            "— | telegram: missing | missing | harness:three | — | —",
+        ),
+        &row(
+            "general",
+            "— | telegram: missing | missing | general | — | —",
+        ),
+        &row("host", "— | owner: missing | missing | none | — | —"),
+    ]);
+    let ids = |harness: &str| open_rows(&c, harness).into_keys().collect::<Vec<_>>();
+    assert_eq!(ids("three"), ["partial", "three", "web"]);
+    assert_eq!(ids("acp-two"), ["partial", "two", "web"]);
+    assert_eq!(ids("one"), ["one", "partial", "web"]);
+    assert_eq!(ids("another"), ["one", "partial", "three", "two", "web"]);
+    let later = c.replace("no video", "—");
+    assert!(!open_rows(&later, "one").contains_key("partial"));
+}

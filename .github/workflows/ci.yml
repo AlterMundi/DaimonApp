@@ -617,6 +617,11 @@ jobs:
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           set -o pipefail
           python3 -B tests/core_journeys/j_entry_handover.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_entry_handover
+      - name: A topic born on the new core opens by itself (#1778)
+        run: |
+          command -v pstree >/dev/null || sudo apt-get install -y psmisc
+          set -o pipefail
+          python3 -B tests/core_journeys/j_topic_open.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-old-engine.txt" j_topic_open
       # The same commit of DMK as in core-routes (kit).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -1061,6 +1066,8 @@ jobs:
           python3 -B scripts/v1_acceptance.py --summary --base-ref "$BASE_SHA"
           python3 -B scripts/v1_acceptance_test.py
           python3 -B scripts/topic_acceptance_test.py
+          python3 -B scripts/topic/open_topic_test.py
+          python3 -B scripts/topic/dedupe_backups_test.py
           python3 -B scripts/live_probes_test.py
           python3 -B scripts/core_handoff_seed_test.py
       - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
@@ -1282,7 +1289,7 @@ jobs:
           TEXT: ${{ needs.scope.outputs.text }}
         run: |
           not_run=
-          if [ "$TEXT" != true ]; then not_run=j_flip_old,j_rewrite_entry,j_publication,j_app_stream,j_entry_handover,j_integradora_bridge,j_reverse_door,j_unattended_asks; fi
+          if [ "$TEXT" != true ]; then not_run=j_flip_old,j_rewrite_entry,j_publication,j_app_stream,j_entry_handover,j_integradora_bridge,j_reverse_door,j_unattended_asks,j_topic_open; fi
           python3 -B scripts/v1_acceptance.py --summary --not-run "$not_run" --record "$RUNNER_TEMP/v1-acceptance-record.json" --ran v1-ran/*/*.txt
       # What a release and a topic's move ask for (scripts/v1_acceptance.py
       # --release, scripts/topic_acceptance.py): only a complete run writes it.

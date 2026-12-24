@@ -187,6 +187,13 @@ def old_fixture():
                     send({'id': m['id'], 'result': {'turn': {'id': turn}}})
                     self.broadcast(thread, 'turn/started', {'turn': {'id': turn, 'status': 'inProgress'}})
                     return True
+                if self.routed and 'Transport provenance: ' not in text:  # written in its own topic, not routed to it
+                    thread = m['params']['threadId']
+                    turn = self.runs[thread] = f'direct-{m["id"]}-{thread}'
+                    send({'id': m['id'], 'result': {'turn': {'id': turn}}})
+                    self.broadcast(thread, 'turn/started', {'turn': {'id': turn, 'status': 'inProgress'}})
+                    self.reply(thread, turn, 'Served by the old engine.')
+                    return True
             return super().handle_extra_rpc(m, send)
 
         def reply(self, thread, turn, text):
@@ -198,7 +205,7 @@ def old_fixture():
 
 
 class Rig:
-    def __init__(self, cross_engine, door=False, app=False):
+    def __init__(self, cross_engine, door=False, app=False, flag=None, settings=None):
         self.tmp = tempfile.TemporaryDirectory(prefix='core-rewrite-entry-')
         self.root = pathlib.Path(self.tmp.name)
         self.store = self.root / 'flag.sqlite'
@@ -209,6 +216,8 @@ class Rig:
                 self.door = self.root / 'door' / 'door.sock'
                 self.door.parent.mkdir(mode=0o700)
                 fh.write(f'doors = {{ "100:8" = "{self.door}" }}\n')
+            if flag:  # more of [engine_flag], which names paths of this rig
+                fh.write(flag(self.root))
         self.proc = None
         j = self.j
         # The app's conversation has a native thread, as a served general has.
@@ -238,6 +247,7 @@ class Rig:
             'core': {'turn_deadline_ms': 20000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
             'cross_engine': cross_engine,
             'control_secret': str(control),
+            **(settings or {}),
         }
         if door:
             self.config['door'] = str(self.door)

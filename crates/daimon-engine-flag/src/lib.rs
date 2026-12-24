@@ -140,6 +140,22 @@ impl fmt::Display for ConversationKey {
     }
 }
 
+/// What waits for a conversation of the new engine
+/// ([`FlagStore::waiting`]): counts, never what it says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Waiting {
+    /// The conversation.
+    pub conversation: ConversationKey,
+    /// The new engine owns it since it was created: it never moved.
+    pub born_here: bool,
+    /// Journal items its entry has not applied.
+    pub items: u64,
+    /// When the oldest came (milliseconds).
+    pub since: u64,
+    /// The name it is registered under.
+    pub name: Option<String>,
+}
+
 /// Who owns a conversation now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Owner {

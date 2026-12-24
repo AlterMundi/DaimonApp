@@ -514,3 +514,56 @@ fn a_topic_moves_under_one_spelling_of_its_key() {
     )
     .unwrap();
 }
+
+/// The mark of a birth is not lent: only a conversation that is the new
+/// core's since it was created, with nothing of it in the old engine, passes
+/// with rows not shown. One that moved here, one that is the old engine's, and
+/// one given to the new core by hand over its history are refused.
+#[test]
+fn only_a_birth_passes_with_rows_not_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let store = path.to_str().unwrap();
+    let bare = report(dir.path(), false);
+    let of = |key: &str, history: u64| {
+        let mut r: Value = serde_json::from_str(&std::fs::read_to_string(&bare).unwrap()).unwrap();
+        r["conversation"] = json!(key);
+        r["old_history"] = json!(history);
+        let file = dir
+            .path()
+            .join(format!("of-{}-{history}", key.replace(':', "-")));
+        std::fs::write(&file, r.to_string()).unwrap();
+        file.to_str().unwrap().to_string()
+    };
+    let refused = |key: &str, history: u64| {
+        let (ok, said) = cli(&[store, "birth", key, &of(key, history)]);
+        assert!(!ok, "{key}: {said}");
+        let said = said["error"].as_str().unwrap().to_string();
+        assert!(said.contains("not born on the new core"), "{said}");
+    };
+    let mut flag = FlagStore::open(&path).unwrap();
+    // The old engine's, with no record of it here.
+    refused("100:20", 0);
+    // Born here: what is not shown is said.
+    flag.assign(&ConversationKey::new("100:21"), Engine::New, 1)
+        .unwrap();
+    let (ok, said) = cli(&[store, "birth", "100:21", &of("100:21", 0)]);
+    assert!(ok, "{said}");
+    assert!(!said["open_at_birth"].as_object().unwrap().is_empty());
+    // The same record over a conversation that the old engine served.
+    refused("100:21", 2);
+    // One that moved: the new engine has it too.
+    let key = ConversationKey::new("100:22");
+    let h = flag.begin(&key, Engine::New, 1, 60_000).unwrap();
+    flag.at_rest(&h.id, 2).unwrap();
+    flag.writer_yielded(&h.id, Some(WriterEvidence::NotDeclared), 3)
+        .unwrap();
+    flag.exported(&h.id, "d", 4).unwrap();
+    flag.positioned(&h.id, 5).unwrap();
+    flag.imported(&h.id, 6).unwrap();
+    flag.verified(&h.id, true, 7).unwrap();
+    flag.flip(&h.id, || 8).unwrap();
+    flag.release(&h.id, 9).unwrap();
+    assert_eq!(flag.owner(&key).unwrap().engine, Engine::New);
+    refused("100:22", 0);
+}
