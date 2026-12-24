@@ -990,9 +990,16 @@ def stop_behind_messages(x):
     x.say(f'begun {ns} [fixture:slow=60000,reply=answer to begun {ns}]')
     wait('its turn runs', lambda: x.harness_read(f'begun {ns}') == 1, 30)
     x.kill()
+    before = len(x.posts('Resumed.'))
     x.say('/stop')
     x.say('/resume')
     x.start()
+    # Its harness may not have said yet that nothing runs: then the person is told to resume it again.
+    wait('it is resumed, or told that not yet', lambda: len(x.posts('Resumed.')) > before or x.posts('Not resumed'), 60)
+    if len(x.posts('Resumed.')) == before:
+        wait('it says that it stopped', lambda: x.posts('Stopped. Nothing more runs')[-1:] and stopped(), 60)
+        time.sleep(1)
+        x.say('/resume')
     x.say(f'next {ns} [fixture:reply=answer to next {ns}]')
     wait('the next one is answered', lambda: x.posts(f'answer to next {ns}'), 90)
     # Cut, or what its harness had ended meanwhile: never given again.
