@@ -152,6 +152,9 @@ pub struct Entry {
     /// moved it to another conversation (`elsewhere`), or the move's closing
     /// act found that it had started (`cut`).
     pub fate: Option<&'static str>,
+    /// When the sound of this voice was measured as already missing, before
+    /// the move (`missing_since_before` of the bundle).
+    pub missing: Option<String>,
 }
 
 /// A row of the old store, as the closing act addresses it.
@@ -168,6 +171,16 @@ pub struct Row {
 }
 
 impl Entry {
+    /// A voice of the app whose words nobody ever had: its sound is here, or
+    /// it was already missing before the move.
+    #[must_use]
+    pub fn never_heard(&self) -> bool {
+        self.origin == "app input"
+            && self.carried == Some("voice")
+            && self.state != "settled"
+            && (self.missing.is_some() || self.text.trim().is_empty())
+    }
+
     /// Still to be done in the old store: kept unsent, queued or held.
     #[must_use]
     pub fn pending(&self) -> bool {
@@ -220,6 +233,29 @@ impl Inventory {
             .map(|(id, e)| (id.clone(), e))
             .collect()
     }
+}
+
+/// When the sound of a voice capture was measured as already missing before
+/// the move, if the export says so.
+fn missing_since(m1: &Value, capture: &str) -> Option<String> {
+    m1["absent"]
+        .as_array()?
+        .iter()
+        .find(|a| a["item"] == "voice_clip" && a["ref"] == capture)?["missing_since_before"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// How long a WAV sound is, from its header (base64); none for another kind.
+fn wav_seconds(data: &str) -> Option<u64> {
+    let head =
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.get(..64)?).ok()?;
+    if head.get(..4)? != b"RIFF" || head.get(8..12)? != b"WAVE" {
+        return None;
+    }
+    let rate = u32::from_le_bytes(head.get(28..32)?.try_into().ok()?);
+    let bytes = (data.len() as u64 / 4 * 3).saturating_sub(44);
+    (rate > 0).then(|| bytes.div_ceil(u64::from(rate)))
 }
 
 /// A recorded human id (a number, or a number written as text).
@@ -362,6 +398,7 @@ pub fn inventory(m1: &Value) -> Inventory {
                     .as_u64()
                     .or_else(|| m["audio"]["duration"].as_u64()),
                 fate: None,
+                missing: None,
             },
         );
     }
@@ -378,6 +415,16 @@ pub fn inventory(m1: &Value) -> Inventory {
             .push(id.clone());
         bind(&mut inv, input.get("local_turn"), &id);
         let doc = parsed(input.get("doc"));
+        let voice = doc.get("voice").is_some_and(Value::is_object);
+        let missing = missing_since(m1, &key).filter(|_| voice);
+        let mut said = text(doc.get("text"));
+        if let Some(at) = missing.as_ref().filter(|_| said.trim().is_empty()) {
+            // Its mark travels as its words, so that nobody reads it later as
+            // something the new core lost.
+            said = format!(
+                "[A voice note with no audio nor text since before this conversation moved to the new core (measured {at}). It was not lost in the move or after it.]"
+            );
+        }
         inv.entries.insert(
             id,
             Entry {
@@ -393,12 +440,16 @@ pub fn inventory(m1: &Value) -> Inventory {
                 label: person(paired, recorded_human(input.get("human_id"))),
                 ret: None,
                 written: millis(doc.get("created_at").or_else(|| input.get("created_at"))),
-                text: text(doc.get("text")),
+                text: said,
                 telegram: false,
                 update: None,
-                carried: None,
-                seconds: None,
+                carried: voice.then_some("voice"),
+                seconds: voice
+                    .then(|| m1["files"][format!("voice/{key}")]["data"].as_str())
+                    .flatten()
+                    .and_then(wav_seconds),
                 fate: None,
+                missing,
             },
         );
     }
@@ -538,6 +589,7 @@ pub fn inventory(m1: &Value) -> Inventory {
                 } else {
                     None
                 },
+                missing: None,
             },
         );
     }
@@ -589,6 +641,7 @@ pub fn inventory(m1: &Value) -> Inventory {
                 carried: None,
                 seconds: None,
                 fate: None,
+                missing: None,
             },
         );
     }
@@ -619,6 +672,7 @@ pub fn inventory(m1: &Value) -> Inventory {
                 carried: None,
                 seconds: None,
                 fate: None,
+                missing: None,
             },
         );
     }

@@ -1456,6 +1456,60 @@ fn adapter_goal<'a>(
     Ok(Some(goal))
 }
 
+/// Where the voice clips that left the store are looked for, and the list of
+/// those that were already missing when somebody measured it, before the move.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Media<'a> {
+    pub(crate) archive: Option<&'a Path>,
+    pub(crate) missing: Option<&'a AlreadyMissing>,
+}
+
+/// What the source lacked before its move does not stop it (SabioFable,
+/// 2026-12-24): an exact list, each clip by its capture and its digest, with
+/// the date of the measure. A clip that is missing and is not in it is a loss.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct AlreadyMissing {
+    pub(crate) measured_at: String,
+    pub(crate) items: Vec<MissingClip>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct MissingClip {
+    #[serde(rename = "ref")]
+    pub(crate) id: String,
+    pub(crate) sha256: String,
+}
+
+impl AlreadyMissing {
+    fn read(path: &Path) -> Result<Self> {
+        let list: Self = serde_json::from_slice(&std::fs::read(path)?)
+            .with_context(|| format!("{} is not a list of missing clips", path.display()))?;
+        ensure!(
+            chrono::DateTime::parse_from_rfc3339(&list.measured_at)
+                .is_ok_and(|at| at <= chrono::Utc::now()),
+            "{} does not say when it was measured",
+            path.display()
+        );
+        Ok(list)
+    }
+
+    /// The list a bundle was exported with, from what it says of itself.
+    fn of(bundle: &Value) -> Option<Self> {
+        let items: Vec<&Value> = bundle["absent"]
+            .as_array()?
+            .iter()
+            .filter(|a| a["missing_since_before"].is_string())
+            .collect();
+        Some(Self {
+            measured_at: items.first()?["missing_since_before"].as_str()?.into(),
+            items: items
+                .iter()
+                .filter_map(|a| serde_json::from_value((*a).clone()).ok())
+                .collect(),
+        })
+    }
+}
+
 type Files = (BTreeMap<String, Value>, Vec<Value>, Vec<Value>, Vec<Value>);
 
 enum FileRead {
@@ -1544,8 +1598,9 @@ fn read_files(
     files_root: &Path,
     tables: &Map<String, Value>,
     with_bytes: bool,
-    archive: Option<&Path>,
+    media: Media,
 ) -> Result<Files> {
+    let archive = media.archive;
     let mut refs = BTreeSet::new();
     for table in tables.values() {
         for row in table["rows"].as_array().into_iter().flatten() {
@@ -1643,6 +1698,20 @@ fn read_files(
                     .and_then(Value::as_str)
                     .is_some_and(|t| !t.trim().is_empty());
                 let preserved = voice.get("preserve_original") == Some(&json!(true));
+                // Gone for good: a loss, unless it already was before the move.
+                let gone = |reason: &str, losses: &mut Vec<Value>, absent: &mut Vec<Value>| {
+                    let listed = media
+                        .missing
+                        .filter(|m| m.items.iter().any(|c| c.id == id && c.sha256 == audio));
+                    let mut item = json!({"item": "voice_clip", "ref": id, "sha256": audio, "gone": true,
+                        "has_text": attributed, "reason": reason});
+                    if let Some(list) = listed {
+                        item["missing_since_before"] = json!(list.measured_at);
+                        absent.push(item);
+                    } else {
+                        losses.push(item);
+                    }
+                };
                 // A preserved clip leaves the receiver store only for the
                 // configured media-retention archive, where it is kept under
                 // its digest. Without that archive the verdict stays open.
@@ -1655,20 +1724,21 @@ fn read_files(
                             "item": "voice_clip", "ref": id,
                             "reason": "archived by media retention under its digest (digest verified)"})),
                         Ok(_) => losses.push(json!({"item": "voice_clip", "ref": id, "reason": "the archived clip does not match its digest"})),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => losses.push(json!({
-                            "item": "voice_clip", "ref": id, "reason": "a preserved clip is missing from the store and from the media archive"})),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => gone(
+                            "a preserved clip is missing from the store and from the media archive",
+                            &mut losses,
+                            &mut absent,
+                        ),
                         Err(error) => inconclusive.push(json!({"item": "voice_clip", "ref": id, "error": error.to_string()})),
                     }
                 } else if preserved {
                     inconclusive.push(json!({"item": "voice_clip", "ref": id,
                         "error": "a preserved clip left the store; pass --media-archive to check the media-retention archive"}));
                 } else {
-                    losses.push(
-                        json!({"item": "voice_clip", "ref": id, "reason": if preserved {
-                            "a clip marked for preservation is missing"
-                        } else {
-                            "a voice capture without an attributed transcript is missing its clip"
-                        }}),
+                    gone(
+                        "a voice capture without an attributed transcript is missing its clip",
+                        &mut losses,
+                        &mut absent,
                     );
                 }
             }
@@ -1703,11 +1773,11 @@ fn build(
     files_root: &Path,
     with_bytes: bool,
     native_goals: &Value,
-    archive: Option<&Path>,
+    media: Media,
 ) -> Result<Value> {
     let (carried, rebuildable) = read_rows(conn, tables, c)?;
     let (files, losses, absent, inconclusive) =
-        read_files(files_root, &carried, with_bytes, archive)?;
+        read_files(files_root, &carried, with_bytes, media)?;
     let contract = contract_view(c, &carried, &files, native_goals);
     let mut bundle = json!({
         "format": FORMAT,
@@ -1742,7 +1812,7 @@ pub(crate) fn export_each(
     files_root: &Path,
     selector: Option<Selector>,
     native_goals: &Value,
-    archive: Option<&Path>,
+    media: Media,
     mut each: impl FnMut(Value) -> Result<()>,
 ) -> Result<usize> {
     let conn = open_read_only(store)?;
@@ -1750,7 +1820,7 @@ pub(crate) fn export_each(
     let tables = store_tables(&conn)?;
     let selected = conversations(&conn, selector)?;
     for c in &selected {
-        let mut bundle = build(&conn, &tables, c, files_root, true, native_goals, archive)?;
+        let mut bundle = build(&conn, &tables, c, files_root, true, native_goals, media)?;
         bundle["exported_at"] = json!(chrono::Utc::now().to_rfc3339());
         each(bundle)?;
     }
@@ -1766,10 +1836,17 @@ pub(crate) fn export(
     selector: Option<Selector>,
 ) -> Result<Vec<Value>> {
     let mut bundles = Vec::new();
-    export_each(store, files_root, selector, &Value::Null, None, |b| {
-        bundles.push(b);
-        Ok(())
-    })?;
+    export_each(
+        store,
+        files_root,
+        selector,
+        &Value::Null,
+        Media::default(),
+        |b| {
+            bundles.push(b);
+            Ok(())
+        },
+    )?;
     Ok(bundles)
 }
 
@@ -1827,6 +1904,7 @@ pub(crate) fn verify_with(
     archive: Option<&Path>,
     destination_goals: &Value,
 ) -> Result<Value> {
+    let known = AlreadyMissing::of(bundle);
     let mut failures = integrity(bundle);
     for loss in bundle["losses"].as_array().into_iter().flatten() {
         failures.push(format!("contractual loss recorded at export: {loss}"));
@@ -1849,7 +1927,10 @@ pub(crate) fn verify_with(
             files_root,
             false,
             destination_goals,
-            archive,
+            Media {
+                archive,
+                missing: known.as_ref(),
+            },
         )?),
         Err(_) => None,
     };
@@ -3197,13 +3278,14 @@ pub(crate) fn summary(bundle: &Value) -> Value {
         "file_bytes": bundle["files"].as_object().map_or(0, |f| f.values().filter_map(|v| v["bytes"].as_u64()).sum::<u64>()),
         "losses": bundle["losses"].as_array().map_or(0, Vec::len),
         "absent": bundle["absent"].as_array().map_or(0, Vec::len),
+        "missing_since_before": bundle["absent"].as_array().map_or(0, |a| a.iter().filter(|x| x["missing_since_before"].is_string()).count()),
         "rebuildable_tables": bundle["rebuildable"].as_object().map_or(0, Map::len),
     })
 }
 
 const USAGE: &str = "Usage:
   continuity snapshot (--config CFG | --store DB) --out SNAPSHOT [--floor-gb N]
-  continuity export (--config CFG | --store DB) (--topic CHAT:THREAD | --session ID | --all) --out PATH [--native-goals FILE] [--media-archive DIR] [--floor-gb N]
+  continuity export (--config CFG | --store DB) (--topic CHAT:THREAD | --session ID | --all) --out PATH [--native-goals FILE] [--media-archive DIR] [--already-missing FILE] [--floor-gb N]
   continuity verify BUNDLE (--config CFG | --store DB) [--exact] [--media-archive DIR] [--destination-goals FILE] [--store-only]
   continuity restore BUNDLE --into EMPTY_DIR [--destination-goals FILE] [--store-only] [--floor-gb N]
   continuity check (--config CFG | --store DB) --out SCRATCH_DIR [--native-goals FILE] [--destination-goals FILE] [--media-archive DIR] [--store-only]
@@ -3409,12 +3491,18 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
             }
             // One bundle in memory at a time; each is written before the next is built.
             let archive = args.options.get("media-archive").map(PathBuf::from);
+            let missing = args.options.get("already-missing").map(PathBuf::from);
+            let missing = missing.as_deref().map(AlreadyMissing::read).transpose()?;
+            let media = Media {
+                archive: archive.as_deref(),
+                missing: missing.as_ref(),
+            };
             let count = export_each(
                 &store,
                 &files_root_of(&store),
                 selector,
                 &goals,
-                archive.as_deref(),
+                media,
                 |bundle| {
                     let path = if selector.is_some() {
                         out.clone()
@@ -3476,7 +3564,10 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
                 &files_root_of(&store),
                 None,
                 &goals,
-                archive.as_deref(),
+                Media {
+                    archive: archive.as_deref(),
+                    missing: None,
+                },
                 |bundle| {
                     exported += 1;
                     let session = bundle["conversation"]["session"].clone();

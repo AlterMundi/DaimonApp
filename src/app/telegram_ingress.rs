@@ -187,6 +187,15 @@ fn rollout_holdable(update: &Update) -> bool {
     }) && typed_text(update).is_none_or(|text| !text.trim_start().starts_with('/'))
 }
 
+/// Words, a file or a voice: what somebody is to answer. A rename, an icon, a
+/// pin and the other notices of Telegram, and a lone sticker, move no Topic.
+fn says_something(update: &Update) -> bool {
+    update.message.as_ref().is_some_and(|m| {
+        let words = |t: &Option<String>| t.as_deref().is_some_and(|t| !t.trim().is_empty());
+        words(&m.text) || words(&m.caption) || m.has_own_attachment() && m.sticker.is_none()
+    })
+}
+
 /// The text a command or a Stop is read from. What a person forwards is
 /// quoted: it commands nothing, whatever it says (#1930).
 fn typed_text(update: &Update) -> Option<&str> {
@@ -639,7 +648,7 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
     } else {
         IngressKind::Control
     };
-    if kind == IngressKind::Human && moves(app, key, update)? {
+    if kind == IngressKind::Human && says_something(update) && moves(app, key, update)? {
         tracing::info!(
             chat = key.chat_id,
             thread = key.thread_id,

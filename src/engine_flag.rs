@@ -141,6 +141,8 @@ pub(crate) struct EngineFlag {
     /// The instructions this process sent through a door. A restart sends
     /// the open ones once more, and the door finds the same originals.
     handed: Mutex<BTreeMap<String, (Handed, Instant)>>,
+    /// Those that crossed with their Topic and whose wait ended with no word.
+    overdue: Mutex<std::collections::BTreeSet<String>>,
     /// Since when this process sees each request of the new engine wait as
     /// it does ([`EngineFlag::waits_since`]).
     waits: Mutex<BTreeMap<String, (String, Instant)>>,
@@ -197,6 +199,7 @@ impl EngineFlag {
             new_topic_door: None,
             path: None,
             handed: Mutex::default(),
+            overdue: Mutex::default(),
             waits: Mutex::default(),
             untaken: Mutex::default(),
             looked: Mutex::default(),
@@ -230,6 +233,7 @@ impl EngineFlag {
             new_topic_door: config.new_topic_door.clone(),
             path: Some(config.store.clone()),
             handed: Mutex::default(),
+            overdue: Mutex::default(),
             waits: Mutex::default(),
             untaken: Mutex::default(),
             looked: Mutex::default(),
@@ -368,6 +372,16 @@ impl EngineFlag {
                 .get(instruction)
                 .is_some_and(|(h, at)| matches!(h, Handed::Accepted(_)) && at.elapsed() < within)
         })
+    }
+
+    /// Whether the door took it `within` ago or more, said once.
+    pub(crate) fn door_overdue(&self, instruction: &str, within: std::time::Duration) -> bool {
+        matches!(self.handed(instruction), Some(Handed::Accepted(_)))
+            && !self.door_took(instruction, within)
+            && self
+                .overdue
+                .lock()
+                .is_ok_and(|mut said| said.insert(instruction.into()))
     }
 
     /// The events of the ledger of what a conversation asked or executes.
@@ -1180,6 +1194,11 @@ mod tests {
         assert!(!f.door_due("i1"), "not before the retry interval");
         f.door_answered("i2", Handed::Accepted("o1".into()));
         assert!(!f.door_due("i2"));
+        // One that its door took and got no word: said once, after its time.
+        let hour = Duration::from_secs(3600);
+        assert!(f.door_took("i2", hour) && !f.door_overdue("i2", hour));
+        assert!(f.door_overdue("i2", Duration::ZERO) && !f.door_overdue("i2", Duration::ZERO));
+        assert!(!f.door_overdue("i1", Duration::ZERO), "its door has not taken it");
     }
 
     /// #1778: a topic born on the new engine is asked through the door its

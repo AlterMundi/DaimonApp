@@ -34,9 +34,13 @@ V11. what the old engine never finished for it: the message that moves it is
     answered first; two requests of a conversation that stays in the old engine
     cross, one after the other, each with its asker and its date, and each answer
     gets back to it once, with the old engine started again in the middle; of one
-    that had started its asker is told that it was cut; the person reads once
+    that had started, and one with a partial result, their asker is told in
+    one message that they were cut; the person reads once
     what they said and nobody answered, and nothing of it runs.
 V12. the same, and the move does not happen: all of it is as it was.
+V13. the switch goes off with one half way: its goal, what was closed and its
+    enrolment are as they were, and the message has its answer. With `only`
+    no other Topic had leave.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -236,7 +240,10 @@ def v4():
         # Another of the tribe, whom this engine knows: their message moves nothing.
         sql(x, "INSERT OR REPLACE INTO users SELECT 101, role, 1, created_at, updated_at FROM users WHERE tg_user_id=100")
         x.j.admit('From somebody else', topic=60, user=101)
-        time.sleep(3)
+        # Nor do a rename, an icon and the other notices of the person's own hand.
+        for what in ({'forum_topic_edited': {'name': 'Garden of trees'}}, {'forum_topic_edited': {'icon_custom_emoji_id': '5'}}, {'forum_topic_closed': {}}, {'forum_topic_reopened': {}}):
+            x.j.admit(None, topic=60, message_fields=what)
+        time.sleep(4)
         other = events(x, 60)
         movable(x, h, 60)
         held(1)
@@ -377,7 +384,7 @@ def v7():
 
 def v8():
     with moving() as (x, h):
-        for thread, name in ((60, 'Garden'), (61, 'Orchard'), (62, 'Meadow')):
+        for thread, name in ((60, 'Garden'), (61, 'Orchard'), (62, 'Meadow'), (63, 'Hill')):
             topic(x, thread, name)
         active, paused, stopped = goal(x, 60, 'Plant every tree', 'active'), goal(x, 61, 'Prune every tree', 'paused'), goal(x, 62, 'Mow every meadow', 'active')
         sql(x, "INSERT INTO gateway_goals(chat_id,thread_id,human_id,id,objective,status,parent_instruction,rounds,detail,updated_at)"
@@ -385,17 +392,20 @@ def v8():
         mine = lambda: x.j.row('SELECT * FROM gateway_goals')  # noqa: E731
         row = mine()
         back = replaced(h, 'scripts/telegram_relay.py', 'raise SystemExit(1)\n')
+        # Cut in the middle of the clear: its harness has none any more, and nobody was told so.
+        half = goal(x, 63, 'Climb every hill', 'active')
         h.configure(moves=h.moves)
-        movable(x, h, 60, 61, 62)
+        movable(x, h, 60, 61, 62, 63)
         left = {}
-        for thread in (60, 61):
+        for thread in (60, 61, 63):
             movable(x, h, thread)
+            x.j.clear_cut = thread == 63
             x.j.admit('Which word?', topic=thread)
             r = ended(h, thread, 'aborted')
             assert 'goal' in [s for s, _ in r['steps']], r
             left[thread] = r['goal_left']
             wait('the old engine answers', lambda thread=thread: old(x, thread) == 2, 60)
-        same = {'active': active(), 'paused': paused(), 'whole_row': mine() == row, 'left': left, 'goal_told': [len(posts(x, t, '/goal')) for t in (60, 61)]}
+        same = {'cut_in_its_clear': [half(), bool(x.j.clear_cut)], 'active': active(), 'paused': paused(), 'whole_row': mine() == row, 'left': left, 'goal_told': [len(posts(x, t, '/goal')) for t in (60, 61, 63)]}
         # A goal that somebody took in hand since is not touched.
         said = h.state / 'daimon-t61/aborted'
         [(native,)] = x.j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=61')
@@ -421,7 +431,7 @@ def v8():
         wait('the goal is told', lambda: posts(x, 62, 'Mow every meadow'), 60)
         time.sleep(4)
         counts = {**same, 'after_a_stop': [stopped(), r['goal_left'], len(posts(x, 62, 'Mow every meadow')), len(posts(x, 62, 'no se pudo'))], 'owner': cli(x.store, 'owner', f'{x.chat}:62')['engine']}
-        assert counts == {'active': ('Plant every tree', 'active'), 'paused': ('Prune every tree', 'paused'), 'whole_row': True, 'left': {60: 'as it was', 61: 'as it was'}, 'goal_told': [0, 0],
+        assert counts == {'cut_in_its_clear': [('Climb every hill', 'active'), False], 'active': ('Plant every tree', 'active'), 'paused': ('Prune every tree', 'paused'), 'whole_row': True, 'left': {60: 'as it was', 61: 'as it was', 63: 'as it was'}, 'goal_told': [0, 0, 0],
                           'not_its_own': True, 'budget_spent': True, 'after_a_stop': [None, 'stopped by the person', 1, 0], 'owner': 'old'}, counts
         report('V8 a move that fails leaves its goals as they were, and after a Stop off and told', counts)
 
@@ -463,7 +473,7 @@ def v10():
 
 
 def leaves(x):
-    """What the old engine keeps unfinished for Garden: two requests of Alpha never started, one cut, and words of the person that a Stop held."""
+    """What the old engine keeps unfinished for Garden: two requests of Alpha never started, one cut, one that had a partial result, and words of the person that a Stop held."""
     [(session,)] = x.j.row('SELECT id FROM sessions WHERE thread_id=60')
     # A Stop that comes while a voice is written down keeps it like this (src/store/stopping.rs, stop_retain_input).
     [(payload,)] = x.j.row("SELECT payload_json FROM incoming_updates WHERE payload_json LIKE '%tamarind%'")
@@ -479,7 +489,7 @@ def leaves(x):
     parent = x.j.instructions(7)[-1][0]
     asked = {}
     for name, text in (('one', 'Count the trees. [fixture:slow=8000,reply=there are nine trees,declare=complete]'), ('two', 'Name the trees. [fixture:reply=they are all lindens,declare=complete]'),
-                       ('cut', 'Cut the hedge. [fixture:reply=the hedge is cut,declare=complete]')):
+                       ('cut', 'Cut the hedge. [fixture:reply=the hedge is cut,declare=complete]'), ('later', 'Paint the fence. [fixture:reply=the fence is painted,declare=complete]')):
         ok, result = x.j.tool(7, 'session_request', {'parent_instruction': parent, 'request_id': name, 'selector': 'Garden', 'text': text})
         assert ok, result
         asked[name] = result['instruction']['id']
@@ -487,10 +497,14 @@ def leaves(x):
     x.j.answer(7, 'Alpha waits for the garden.')
     time.sleep(2)
     x.j.stop()
-    for name, phase in (('one', 'retained_unsent'), ('two', 'retained_unsent'), ('cut', 'uncertain')):
+    for name, phase in (('one', 'retained_unsent'), ('two', 'retained_unsent'), ('cut', 'uncertain'), ('later', 'accepted')):
         sql(x, "UPDATE interaction_instructions SET phase=?1, doc=json_set(doc, '$.phase', ?1) WHERE id=?2", phase, asked[name])
     for name in ('one', 'two'):  # these never started
         sql(x, "UPDATE interaction_instructions SET doc=json_set(doc, '$.local_turn', NULL, '$.native_turn', NULL, '$.native_thread', NULL) WHERE id=?", asked[name])
+    # It put this one off: a result that leaves it open.
+    [(result,)] = x.j.row("SELECT id FROM interaction_results LIMIT 1")
+    sql(x, "INSERT INTO interaction_deliveries(id, result_id, request_id, human_id, phase, doc, instance_id) SELECT 'd-later', ?, id, 100, 'internal', ?, instance_id FROM interaction_instructions WHERE id=?",
+        result, json.dumps({'id': 'd-later', 'request_id': asked['later'], 'request_ids': [asked['later']], 'covered': [asked['later']], 'declared': True, 'completed': False, 'current': True, 'internal': True}), asked['later'])
     sql(x, "UPDATE turns SET status='failed' WHERE session_id=? AND status IN ('queued','running','observing')", session)
     sql(x, 'UPDATE sessions SET busy=0 WHERE id=?', session)
     x.j.start()
@@ -517,18 +531,19 @@ def v11():
         x.j.stop()
         x.j.start()
         wait('both answers are back', lambda: x.old_read('they are all lindens') and x.old_read('there are nine trees'), 180)
-        wait('the cut one is told', lambda: x.old_read('it was cut'), 60)
+        wait('the cut one is told', lambda: x.old_read('was cut'), 60)
         wait('the person reads what was left', lambda: posts(x, 60, 'Water the roses'), 60)
         time.sleep(8)
         # The account brake (#1911) is lifted by a person's message alone: these are the asker's.
         docs = sql_read(h.state / 'daimon-t60/core/core.sqlite', "SELECT json_extract(body, '$.author.kind') FROM docs WHERE kind = 'original' AND json_extract(body, '$.text') LIKE '%asked this at%'")
         said = [t for t in posts(x, 60) if 'tamarind' in t or 'Water the roses' in t]
         counts = {'left': move_of(h, 60)['left'], 'his_first': first, 'one_at_a_time': second, 'answers': [x.old_read('there are nine trees'), x.old_read('they are all lindens')],
-                  'ran': [read(t) for t in ('Count the trees', 'Name the trees', 'Cut the hedge')], 'cut_told': x.old_read('it was cut'),
+                  'ran': [read(t) for t in ('Count the trees', 'Name the trees', 'Cut the hedge', 'Paint the fence')],
+                  'cut_told': [x.old_read('and had started in the one before was cut'), x.old_read('2 in all, the last one first')],
                   'who_and_when': read('#Seed existing native conversation asked this at 20'), 'person': [len(posts(x, 60, 'Water the roses')), 'not run' in said[-1], 'tamarind' in said[0]],
                   'authors': docs, 'open': x.j.row("SELECT count(*) FROM interaction_session_requests WHERE phase='requested'")[0][0], 'seeded': '.left.txt' in str([json.loads(p.read_text()).get('seed') for p in (h.state / 'daimon-t60/core/adapter').glob('native-*.json')])}
-        assert counts == {'left': {'closed': 1, 'asked': 2, 'cut': 1}, 'his_first': 1, 'one_at_a_time': 0, 'answers': [1, 1], 'ran': [1, 1, 0], 'cut_told': 1, 'who_and_when': 2,
-                          'person': [1, True, True], 'authors': [('session',)] * 2, 'open': 1, 'seeded': True}, counts
+        assert counts == {'left': {'closed': 1, 'asked': 2, 'cut': 2, 'told': 1}, 'his_first': 1, 'one_at_a_time': 0, 'answers': [1, 1], 'ran': [1, 1, 0, 0], 'cut_told': [1, 1], 'who_and_when': 2,
+                          'person': [1, True, True], 'authors': [('session',)] * 2, 'open': 2, 'seeded': True}, counts
         report('V11 what it left: his message first, each request once and its answer back, and what he said told once', counts)
 
 
@@ -544,12 +559,39 @@ def v12():
         wait('its rows are closed', lambda: kept(x, asked) != before, 120)
         r = ended(h, 60, 'aborted')
         time.sleep(3)
-        counts = {'as_it_was': kept(x, asked) == before, 'reopened': r['reopened'], 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'cut_told': x.old_read('it was cut')}
-        assert counts == {'as_it_was': True, 'reopened': {'reopened': 4, 'left_alone': 0}, 'owner': 'old', 'cut_told': 0}, counts
+        counts = {'as_it_was': kept(x, asked) == before, 'reopened': r['reopened'], 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'cut_told': x.old_read('was cut')}
+        assert counts == {'as_it_was': True, 'reopened': {'reopened': 5, 'left_alone': 0}, 'owner': 'old', 'cut_told': 0}, counts
         report('V12 a move that does not happen opens again all that it closed', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12}
+def v13():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        asked, active = leaves(x), goal(x, 60, 'Plant every tree', 'active')
+        topic(x, 61, 'Orchard')
+        h.configure(moves={**h.moves, 'only': [f'{x.chat}:60']})
+        leave = movable(x, h, 60)
+        before = kept(x, asked)
+        x.j.admit('Which word?', topic=60)
+        wait('it is at entry', lambda: 'entry' in [s for s, _ in move_of(h, 60)['steps']], 120)
+        off = active(), kept(x, asked) != before
+        # What anybody does when it goes wrong: it is switched off, with one half way.
+        h.crash(units=True)
+        h.over.clear()
+        h.configure()
+        h.start_timer()
+        r = ended(h, 60, 'aborted')
+        wait('the old engine answers', lambda: old(x, 60) == 2, 60)
+        wait('the person is told', lambda: posts(x, 60, 'no se pudo'), 30)
+        time.sleep(4)
+        now = [json.loads(p.read_text()) for p in (h.profile, h.sueno)]
+        counts = {'only': leave == {f'{x.chat}:60'}, 'was_off': off, 'goal': active(), 'goal_left': r['goal_left'], 'rows': kept(x, asked) == before, 'memory': now == [json.loads(t) for t in h.kept],
+                  'units': sorted(p.name for p in h.units.glob('daimon-t60*')), 'answers': old(x, 60), 'told': len(posts(x, 60, 'no se pudo')), 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine']}
+        assert counts == {'only': True, 'was_off': (None, True), 'goal': ('Plant every tree', 'active'), 'goal_left': 'as it was', 'rows': True, 'memory': True, 'units': [], 'answers': 2, 'told': 1, 'owner': 'old'}, counts
+        report('V13 switched off with one half way: it is undone whole, and with `only` no other one has leave', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13}
 
 
 def alone(name):

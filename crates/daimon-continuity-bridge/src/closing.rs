@@ -224,6 +224,9 @@ pub struct Left {
     pub person: String,
     /// For the daimon: each one whole, under the number the person sees.
     pub daimon: String,
+    /// The voices whose words nobody ever had, by file name: kept beside
+    /// that list, which names them.
+    pub sounds: BTreeMap<String, Vec<u8>>,
 }
 
 /// How much of each one the person sees.
@@ -245,7 +248,7 @@ pub fn left_behind(m1: &Value, spanish: bool) -> Left {
     let mut left: Vec<&Entry> = inv
         .entries
         .values()
-        .filter(|e| e.state == "closed" || e.fate == Some("cut"))
+        .filter(|e| e.state == "closed" || e.fate == Some("cut") || e.never_heard())
         .filter(|e| e.fate != Some("elsewhere"))
         .filter(|e| {
             e.origin != "telegram update" || !e.update.is_some_and(|u| dispatched.contains(&u))
@@ -254,6 +257,8 @@ pub fn left_behind(m1: &Value, spanish: bool) -> Left {
     left.sort_by_key(|e| e.written);
     let mut person = String::new();
     let mut daimon = String::new();
+    let mut sounds = BTreeMap::new();
+    let mut apart = String::new();
     for (n, e) in (1..).zip(left.iter().filter(|e| !record(e))) {
         let _ = write!(
             person,
@@ -262,12 +267,20 @@ pub fn left_behind(m1: &Value, spanish: bool) -> Left {
             beginning(e, spanish),
             match (&e.label, spanish) {
                 (Label::Paired { .. }, _) => "",
+                (Label::Person { .. }, true) => " (lo escribió otra persona)",
+                (Label::Person { .. }, false) => " (somebody else wrote it)",
                 (_, true) => " (no quedó registrado quién lo escribió)",
                 (_, false) => " (who wrote it was not recorded)",
             },
-            match (e.fate, spanish) {
-                (Some("cut"), true) => " — empezó, y no sé si se hizo",
-                (Some("cut"), false) => " — it started, and I do not know whether it was done",
+            match (e.fate, e.never_heard(), e.missing.is_some(), spanish) {
+                (Some("cut"), .., true) => " — empezó, y no sé si se hizo",
+                (Some("cut"), .., false) => " — it started, and I do not know whether it was done",
+                (_, true, true, true) =>
+                    " — se perdió antes de la mudanza: no quedó ni el sonido ni el texto",
+                (_, true, true, false) =>
+                    " — lost before the move: neither its sound nor its words are left",
+                (_, true, false, true) => " — nunca se pasó a texto; el sonido está guardado",
+                (_, true, false, false) => " — it was never written down; its sound is kept",
                 _ => "",
             }
         );
@@ -286,6 +299,30 @@ pub fn left_behind(m1: &Value, spanish: bool) -> Left {
             },
             e.text.trim()
         );
+        if let Some(name) = sound_of(e).filter(|_| e.missing.is_none() && e.never_heard()) {
+            let data = m1["files"][format!("voice/{name}")]["data"].as_str();
+            let bytes = data.and_then(|d| {
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, d).ok()
+            });
+            if let Some(bytes) = bytes {
+                let _ = write!(daimon, "Its sound: the file {name}");
+                sounds.insert(name, bytes);
+            }
+        }
+    }
+    // A voice that was answered, whose sound was already gone: its words are
+    // here, and it is named apart.
+    for e in inv.entries.values().filter(|e| {
+        e.missing.is_some()
+            && !left.iter().any(|l| std::ptr::eq::<Entry>(*l, *e))
+            && !e.never_heard()
+    }) {
+        let _ = write!(
+            apart,
+            "\n{}: {}",
+            when_in(e, spanish),
+            beginning(e, spanish)
+        );
     }
     if !person.is_empty() {
         person = format!(
@@ -301,6 +338,17 @@ pub fn left_behind(m1: &Value, spanish: bool) -> Left {
                 "I take nothing up by myself: tell me which one you want. For the whole text of one, ask me by its number."
             }
         );
+    }
+    if !apart.is_empty() {
+        if !person.is_empty() {
+            person.push_str("\n\n");
+        }
+        person.push_str(if spanish {
+            "Aparte, de esto no quedó copia del sonido desde antes de la mudanza; el texto sí está, y tuvo su respuesta:"
+        } else {
+            "Apart from that, of this no copy of the sound is left since before the move; its words are here, and it had its answer:"
+        });
+        person.push_str(&apart);
     }
     let answers: Vec<&&Entry> = left
         .iter()
@@ -323,7 +371,13 @@ pub fn left_behind(m1: &Value, spanish: bool) -> Left {
     Left {
         person,
         daimon: daimon.trim_start().to_owned(),
+        sounds,
     }
+}
+
+/// The capture a voice of the app is kept under.
+fn sound_of(e: &Entry) -> Option<String> {
+    e.row.key.as_str().map(str::to_owned)
 }
 
 fn when_in(e: &Entry, spanish: bool) -> String {
@@ -333,7 +387,11 @@ fn when_in(e: &Entry, spanish: bool) -> String {
 
 /// The beginning of its words, or what it was when it has none.
 fn beginning(e: &Entry, spanish: bool) -> String {
-    let words = e.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = if e.never_heard() {
+        String::new() // Its mark is for whoever reads the history.
+    } else {
+        e.text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
     let sound = e.carried == Some("voice");
     let kind = match (e.carried, spanish) {
         (Some("voice"), _) => "audio",

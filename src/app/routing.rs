@@ -2516,12 +2516,15 @@ const CROSSED_HOLDS: Duration = Duration::from_secs(6 * 3600);
 /// (SabioFable, 2026-12-24). One that never started crosses under its own
 /// obligation, one at a time in each Topic, with who asked it and when: the
 /// new core answers it, or says why it is not needed any more. One that did
-/// start is not repeated: whoever asked is told so, once.
+/// start is not repeated: whoever asked is told so, once, in one message for
+/// all of theirs to that Topic.
 async fn cross_moved(app: &App) -> Result<()> {
     use daimon_engine_flag::{Engine, EventKind};
     let store = &app.shared.store;
     let flag = &app.shared.engine_flag;
     let mut waiting = Vec::new();
+    let mut cut: std::collections::BTreeMap<String, Vec<crate::store::MovedRequest>> =
+        std::collections::BTreeMap::new();
     let mut busy = std::collections::HashSet::new();
     for m in store.moved_requests()? {
         let target = m.instruction.target;
@@ -2536,23 +2539,42 @@ async fn cross_moved(app: &App) -> Result<()> {
         let events = flag.events_of(target)?;
         let mut said = events.iter().filter(|e| e.obligation.id == id);
         if m.started {
-            if !said.any(|e| e.kind != EventKind::Progress) {
-                flag.register_obligation(&m.call.obligation(target, &m.instruction.id))?;
-                let text = "[Gateway] The Topic you asked moved to another engine, and this request had started in the one before: it was cut, and it is not known whether it was done. It is not repeated. Check what it did, and ask again if you still need it.";
-                flag.emit_notice(
-                    &id,
-                    &format!("{id}:moved:cut"),
-                    EventKind::FinalUnconfirmed,
-                    text,
-                )?;
+            let caller = m.call.caller;
+            let one = format!(
+                "moved:cut:{}:{}:{}:{}",
+                target.chat_id, target.thread_id, caller.chat_id, caller.thread_id
+            );
+            if !said.any(|e| e.kind != EventKind::Progress)
+                && !events.iter().any(|e| e.event_id == one)
+            {
+                cut.entry(one).or_default().push(m);
             }
         } else if said.any(|e| e.emitted_by == Engine::New) {
             // The new core gave its word on it: the next one goes.
         } else if flag.door_took(&m.instruction.id, CROSSED_HOLDS) {
             busy.insert(target);
         } else {
+            if flag.door_overdue(&m.instruction.id, CROSSED_HOLDS) {
+                tracing::warn!(instruction = %m.instruction.id, topic = target.thread_id,
+                    "A request that crossed got no word in {} h: the next one of its Topic goes, and it stays open", CROSSED_HOLDS.as_secs() / 3600);
+            }
             waiting.push((m, door));
         }
+    }
+    for (one, mut asked) in cut {
+        asked.reverse(); // The last one first: it is what its asker remembers.
+        let first = &asked[0];
+        let target = first.instruction.target;
+        for m in &asked {
+            flag.register_obligation(&m.call.obligation(target, &m.instruction.id))?;
+        }
+        let name = store.get_session(target)?.and_then(|s| s.session_title);
+        flag.emit_notice(
+            &first.call.id,
+            &one,
+            EventKind::FinalUnconfirmed,
+            &told_cut(name.as_deref(), &asked),
+        )?;
     }
     for (m, door) in waiting {
         let (i, call) = (&m.instruction, &m.call);
@@ -2597,6 +2619,38 @@ async fn cross_moved(app: &App) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What whoever asked reads, once, of all that they asked of a Topic that
+/// moved and that had started there: the last one first, and no more than
+/// `LISTED` by name.
+fn told_cut(topic: Option<&str>, asked: &[crate::store::MovedRequest]) -> String {
+    use std::fmt::Write as _;
+    const LISTED: usize = 40;
+    let mut text = format!(
+        "[Gateway] #{} moved to another engine. What you had asked of it and had started in the one before was cut: it is not known whether it was done, also where you got a partial or unconfirmed answer. Nothing of it is repeated, and nothing else will come of it. Check what was done, and ask again only for what you still need. {} in all, the last one first:",
+        topic.unwrap_or("The Topic you asked"),
+        asked.len()
+    );
+    for m in asked.iter().take(LISTED) {
+        let words = m.instruction.text.split_whitespace();
+        let words = words.collect::<Vec<_>>().join(" ");
+        let begins: String = words.chars().take(80).collect();
+        let _ = write!(
+            text,
+            "\n- {}: {begins}{}",
+            crate::store::utc_minute(&m.at),
+            if begins.len() < words.len() {
+                "…"
+            } else {
+                ""
+            }
+        );
+    }
+    if asked.len() > LISTED {
+        let _ = write!(text, "\n- and {} older", asked.len() - LISTED);
+    }
+    text
 }
 
 pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {

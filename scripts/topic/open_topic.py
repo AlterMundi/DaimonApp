@@ -428,10 +428,10 @@ class Host:
                     record['woke'] = woke
         self.sends(at, record)
 
-    def wake(self, dedup, text):
+    def wake(self, dedup, text, to=None):
         """A turn of whoever repairs (moves.repairs), once for each `dedup`. Whether it was given: it is tried again on the next tick."""
         try:
-            self.flagged('alert', self.conf['moves']['repairs'], f'alert:topic_opening:{dedup}', text)
+            self.flagged('alert', to or self.conf['moves']['repairs'], f'alert:topic_opening:{dedup}', text)
             return True
         except (Broken, KeyError, TypeError) as e:
             self.troubles.append(f'who repairs could not be woken: {e}'[:300])

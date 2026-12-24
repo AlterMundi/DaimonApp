@@ -3,11 +3,15 @@ of its configuration; without them it does nothing.
 
   moves.allow        general and arbiters that may move too, as CHAT:THREAD. Without their name here they never do
   moves.stay         the Topics that do not move. Both lists have to be written, also empty
+  moves.only         optional: the only Topics that may move, whatever the other lists say. For the first real ones: with it none else has leave
   moves.models       {harness: the Topic whose settings one of that harness gets, NAME as in ~/.local/state/daimon-NAME}
   moves.transcripts  {harness: [directories where its native sessions are]}
   moves.own          {CHAT:THREAD: [more arguments of its own acceptance report: --own, --word ...]}, for one that is outside its class
   moves.sueno        the sueno.json of the memory kit, and
   moves.writes       who writes in the memory by hand what its harvest answers
+  moves.media_archive  optional: the directory where the media retention keeps, by digest, the voices that left the old store
+  moves.missing      optional: the exact list of the voices that were already missing (`move_dry.py --missing FILE` measures it). Any other one that
+                     is missing stops its Topic
   moves.repairs      CHAT:THREAD, of the new core: who is woken, by a turn of its own, when one that moved does not open or does not answer. Who
                      answers there reads the cause, repairs it, and only then gives `class-go`. Nobody else does, and nothing does it by itself
 
@@ -112,21 +116,25 @@ class Memory:
             raise Stays(f'the harvest does not know where the {harness} transcripts are (moves.transcripts)')
         return source, there
 
+    def adds(self, key, entry, being, harness, roots):
+        """What `enrol` would put. It is written down before it does: what somebody else had put is theirs, and stays."""
+        sueno, _, profile = self.read()
+        source, there = self.takes(profile, key, entry, being, harness, roots)
+        # Its transcripts have to be found. Antigravity's are in the entry's own state.
+        roots_of = harness != 'antigravity' and not (source.get('transcript_roots') or {}).get(harness)
+        return ['profile'] * (not there) + [f'roots:{harness}'] * roots_of + ['watch'] * (str(entry) not in sueno['watch']['entries'])
+
     def enrol(self, key, name, entry, being, harness, roots, run):
         """Puts it in both files, asks the kit whether it takes them, and reads them again. (the facts, what this added)"""
         sueno, path, profile = self.read()
-        kept, added = (self.sueno.read_text(), path.read_text()), []
-        source, there = self.takes(profile, key, entry, being, harness, roots)
-        if not there:
+        kept, added = (self.sueno.read_text(), path.read_text()), self.adds(key, entry, being, harness, roots)
+        source, _ = self.takes(profile, key, entry, being, harness, roots)
+        if 'profile' in added:
             source['entries'].append({'entry': str(entry), 'name': name, 'conversation': key})
-            added.append('profile')
-        # Its transcripts have to be found. Antigravity's are in the entry's own state.
-        if harness != 'antigravity' and not (source.setdefault('transcript_roots', {}).get(harness)):
-            source['transcript_roots'][harness] = [str(r) for r in roots]
-            added.append(f'roots:{harness}')
-        if str(entry) not in sueno['watch']['entries']:
+        if f'roots:{harness}' in added:
+            source.setdefault('transcript_roots', {})[harness] = [str(r) for r in roots]
+        if 'watch' in added:
             sueno['watch']['entries'].append(str(entry))
-            added.append('watch')
         try:
             self.put(path, profile, kept[1])
             self.put(self.sueno, sueno, kept[0])
@@ -154,13 +162,15 @@ class Memory:
         """Takes out what `enrol` put, of a Topic that stays in the old engine."""
         sueno, path, profile = self.read()
         kept = self.sueno.read_text(), path.read_text()
-        if 'profile' in added:
-            for s in self.sources(profile):
-                for harness in [a[6:] for a in added if a.startswith('roots:')] if len(s.get('entries') or []) and (key, str(entry)) in [(e.get('conversation'), e.get('entry')) for e in s['entries']] else ():
-                    s['transcript_roots'].pop(harness, None)
-                    if not s['transcript_roots']:
-                        s.pop('transcript_roots')
-                s['entries'] = [e for e in s.get('entries') or [] if (e.get('conversation'), e.get('entry')) != (key, str(entry))]
+        for source in self.sources(profile):
+            here = (key, str(entry)) in [(e.get('conversation'), e.get('entry')) for e in source.get('entries') or []]
+            for harness in [a[6:] for a in added if a.startswith('roots:')] if here else ():
+                roots = source.get('transcript_roots') or {}
+                roots.pop(harness, None)
+                if not roots:
+                    source.pop('transcript_roots', None)
+            if 'profile' in added:
+                source['entries'] = [e for e in source.get('entries') or [] if (e.get('conversation'), e.get('entry')) != (key, str(entry))]
         if 'watch' in added:
             sueno['watch']['entries'] = [e for e in sueno['watch']['entries'] if e != str(entry)]
         self.put(path, profile, kept[1])
@@ -172,11 +182,16 @@ class Moves:
         self.host, self.t = host, tools  # open_topic itself: its files, its locks and its words
         self.conf = host.conf.get('moves')
         self.state, self.work = tools.STATE, tools.STATE / 'daimon-open-topic/moves'
+        # Switched off, what one half way needs to be undone is still known: it was written when it began.
+        self.known = self.conf
         if self.conf is None:
-            return
-        if missing := {'allow', 'stay', 'models', 'transcripts', 'sueno', 'writes', 'repairs'} - self.conf.keys():
+            begun = [r['with'] for r in self.records() if r.get('with')]
+            if not begun:
+                return
+            self.known = begun[-1]
+        if missing := {'allow', 'stay', 'models', 'transcripts', 'sueno', 'writes', 'repairs'} - self.known.keys():
             raise tools.Broken(f'moves needs {", ".join(sorted(missing))}')
-        self.memory = Memory(self.conf['sueno'], self.conf['writes'])
+        self.memory = Memory(self.known['sueno'], self.known['writes'])
         self.gateway = pathlib.Path(host.conf['gateway'])
         self.program = host.conf.get('gateway_program') or self.gateway.parent / 'daimon-gateway'
         settings = tomllib.loads(self.gateway.read_text())
@@ -188,6 +203,8 @@ class Moves:
     # ---- which ones ----------------------------------------------------
 
     def excluded(self, key):
+        if key not in self.conf.get('only', [key]):
+            return 'it is not in moves.only'
         if key in self.conf['stay']:
             return 'it is in moves.stay'
         if key in self.named and key not in self.conf['allow']:
@@ -293,7 +310,7 @@ class Moves:
         return harness, session, reads, found, g['sessions']
 
     def copies(self, session):
-        return [p for root in self.conf['transcripts'].get('claude', []) for p in pathlib.Path(root).glob(f'*/{session}.jsonl')]
+        return [p for root in self.known['transcripts'].get('claude', []) for p in pathlib.Path(root).glob(f'*/{session}.jsonl')]
 
     def like(self, harness):
         """The Topic whose settings it gets."""
@@ -322,7 +339,7 @@ class Moves:
         self.t.private(given, json.dumps(reads))
         out.unlink(missing_ok=True)
         try:
-            self.continuity('export', key, '--out', out, '--native-goals', given, '--floor-gb', str(int(self.host.conf['disk_gb'])))
+            self.continuity('export', key, '--out', out, '--native-goals', given, '--floor-gb', str(int(self.host.conf['disk_gb'])), *self.media())
         finally:
             given.unlink()
         done = self.movable(out)
@@ -330,6 +347,11 @@ class Moves:
             raise Stays(f'its export cannot be read: {done.stderr.strip()[-200:]}')
         said = json.loads(done.stdout)
         return said
+
+    def media(self):
+        """Where the voices that left the old store are, and which ones were already missing before any move."""
+        given = (('--media-archive', self.conf.get('media_archive')), ('--already-missing', self.conf.get('missing')))
+        return [a for option, path in given if path for a in (option, path)]
 
     def movable(self, bundle):
         """What of an export would refuse its move. The list of what is pending goes beside it, with words of the conversation."""
@@ -426,7 +448,7 @@ class Moves:
                     continue
                 if r.get('id') != m['id']:
                     r = {'id': m['id'], 'conversation': key, 'name': self.verdict(key).get('name') or name, 'state': 'moving', 'began': m['at'], 'steps': [], 'goals': [],
-                         'cleared': False, 'added': [], 'memory': None, 'class': None, 'why': None, 'scenario': None, 'said': {}}
+                         'with': self.conf, 'cleared': False, 'added': [], 'memory': None, 'class': None, 'why': None, 'scenario': None, 'said': {}}
                     # One that ended by itself long ago, with nobody here: its message has its answer, and a word about it now would only confuse.
                     r['silent'] = m['state'] == 'aborted' and time.time() - m['at'] / 1000 > 2 * LEASE
                     self.keep(r)
@@ -503,8 +525,9 @@ class Moves:
                 self.bundle(key, reads, bundle)
             (at / 'pending.json').unlink(missing_ok=True)
             # Before the flip, so that no Topic can be moved and not enrolled. `ends` takes it out again if there is no flip.
-            self.step(r, 'memory', added=['profile', 'watch'], sueno=[str(self.memory.sueno), self.memory.writes])
-            r['memory'], r['added'] = self.memory.enrol(key, name, at / 'entry.json', model.entry['being'], harness, self.conf['transcripts'].get(harness), self.t.run)
+            roots = self.conf['transcripts'].get(harness)
+            self.step(r, 'memory', added=self.memory.adds(key, at / 'entry.json', model.entry['being'], harness, roots), sueno=[str(self.memory.sueno), self.memory.writes])
+            r['memory'], r['added'] = self.memory.enrol(key, name, at / 'entry.json', model.entry['being'], harness, roots, self.t.run)
             self.step(r, 'goal', goals=goals)
             if goals:
                 self.t.private(at / f'handover-{id}.goals', json.dumps(self.found))
@@ -565,13 +588,17 @@ class Moves:
                 for u in units:
                     (self.t.UNITS / f'{u}.service').unlink(missing_ok=True)
                 self.t.systemctl('daemon-reload')
-            if r['cleared']:
-                self.restore(r, at, now['reason'] == 'human stop')
-            if r['added']:
-                Memory(*r['sueno']).leave(key, at / 'entry.json', r['added'])
             shutil.rmtree(at / 'aborted', ignore_errors=True)
             (at / 'aborted').mkdir(mode=0o700)
-            self.reopen(r, at)
+            # Each by itself: one that cannot be undone holds back none of the others.
+            for what, needed, undo in (('its goal', r['cleared'], lambda: self.restore(r, at, now['reason'] == 'human stop')),
+                                       ('its enrolment in the memory', r['added'], lambda: self.forget(r, at)),
+                                       ('what was closed for it', True, lambda: self.reopen(r, at))):
+                try:
+                    if needed:
+                        undo()
+                except Exception as e:  # noqa: BLE001
+                    h.troubles.append(f'{name} did not move, and {what} is not as it was: {type(e).__name__}: {e}'[:400])
             for path in [at / 'core', at / 'entry.json', at / 'pending.json', at / 'mcp-servers.json', *at.glob('*.next-*'), *at.glob('handover-*')]:
                 if path.exists() and not path.name.endswith('.closed.json'):
                     path.rename(at / 'aborted' / path.name)
@@ -589,6 +616,11 @@ class Moves:
             print(f'{name}: moved')
         self.keep(r)
         self.after(r, now)
+
+    def forget(self, r, at):
+        """Its enrolment in the memory, out again: what this move put, and no more."""
+        Memory(*r['sueno']).leave(r['conversation'], at / 'entry.json', r['added'])
+        r['added'] = []
 
     def restore(self, r, at, stopped):
         """Its goals as they were, or off and told. After a Stop of the person they are off: only the person begins that work again."""
@@ -612,6 +644,9 @@ class Moves:
         if r['state'] == 'aborted' and (at / f'handover-{r["id"]}.closed.json').exists():
             self.reopen(r, at)
             self.keep(r)
+        if r['state'] == 'aborted' and r.get('added'):  # it could not be undone then
+            self.forget(r, at)
+            self.keep(r)
         # The message that moved it is answered first.
         first = r['state'] == 'aborted' or r['scenario'] in ('passed', 'untested') or r.get('let_go') or r['scenario'] == 'failed' and self.answered(r, m)
         if r['cleared'] and first:
@@ -624,7 +659,7 @@ class Moves:
         if r['state'] == 'moved' and r['scenario'] == 'runs':
             self.prove(r, m)
         if r['scenario'] == 'failed' and not r.get('woke'):
-            r['woke'] = self.host.wake(f'move:{r["id"]}', self.wakes(r, 'It is up, and the message that moved it has not one answer.'))
+            r['woke'] = self.host.wake(f'move:{r["id"]}', self.wakes(r, 'It is up, and the message that moved it has not one answer.'), self.known and self.known['repairs'])
             self.keep(r)
         if r['scenario'] == 'failed' and not r.get('let_go'):
             stopped = any(c.get('class') == r['class'] and c.get('stopped') for c in self.host.flagged('classes'))

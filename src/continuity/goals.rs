@@ -36,7 +36,15 @@ pub(super) fn read(args: &Args) -> Result<Value> {
     let selected = conversations(&conn, Some(super::Selector::Topic { chat, thread }))?;
     let c = selected.first().context("no such conversation")?;
     let files = super::files_root_of(&store);
-    let bundle = build(&conn, &tables, c, &files, false, &Value::Null, None)?;
+    let bundle = build(
+        &conn,
+        &tables,
+        c,
+        &files,
+        false,
+        &Value::Null,
+        super::Media::default(),
+    )?;
     let gateway = row(&conn, chat, thread)?;
     let effective = &bundle["contract"]["native"]["effective"];
     let session = effective["session"].as_str();
@@ -117,12 +125,6 @@ pub(super) fn clear(args: &Args) -> Result<Value> {
     if let Some(why) = before["unread"].as_str() {
         ensure!(before["native"]["harness"] == "claude", "not read: {why}");
     }
-    for (session, goal) in before["reads"].as_object().into_iter().flatten() {
-        if !goal["goal"].is_null() {
-            wait(codex(&settings).clear_goal(session))?;
-        }
-    }
-    moving()?;
     let mut conn = Connection::open(store_path(args)?)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -134,6 +136,14 @@ pub(super) fn clear(args: &Args) -> Result<Value> {
     // and `restore` knows by it that nobody took a goal in hand since.
     intend(&tx, chat, thread, &cleared_by(&id))?;
     tx.commit()?;
+    // Its mark is there before the harness's own goal goes: cut from here on,
+    // `restore` still knows that nobody else took it.
+    moving()?;
+    for (session, goal) in before["reads"].as_object().into_iter().flatten() {
+        if !goal["goal"].is_null() {
+            wait(codex(&settings).clear_goal(session))?;
+        }
+    }
     let after = read(args)?;
     let left = after["reads"]
         .as_object()

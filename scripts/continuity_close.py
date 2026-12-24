@@ -210,14 +210,24 @@ def check_held(conn, item, chat, thread):
         raise Refused(f'update {item["key"]}: the turn {row[2]} took it')
 
 
+def answered(conn, key):
+    """Whether a result says that it was done (src/store/session_requests.rs, result_status_on): a partial one, one put off
+    and one that only ended leave its asker waiting."""
+    for (raw,) in conn.execute('SELECT doc FROM interaction_deliveries WHERE request_id=?', (key,)):
+        d = json.loads(raw)
+        if d.get('completed') and (not d.get('declared') or key in (d.get('covered') or ())):
+            return True
+    return False
+
+
 def unanswered(conn, flag, chat, thread, but):
-    """Requests to this conversation that started, or were dropped, with no result and nobody told: (instruction, phase, doc)."""
+    """Requests to this conversation that started, or were dropped, not done and nobody told: (instruction, phase, doc)."""
     rows = conn.execute(
         "SELECT i.id, i.phase, i.doc FROM interaction_session_requests r JOIN interaction_instructions i ON i.id=r.target_instruction "
         "JOIN sessions s ON s.id=i.session_id WHERE r.phase='requested' AND s.chat_id=? AND s.thread_id=? "
-        "AND i.phase NOT IN ('queued','retained_unsent') AND NOT EXISTS(SELECT 1 FROM interaction_deliveries d WHERE d.request_id=i.id)",
+        "AND i.phase NOT IN ('queued','retained_unsent')",
         (chat, thread)).fetchall()
-    return [r for r in rows if r[0] not in but and 'moved' not in json.loads(r[2]) and waited(conn, flag, r[0])]
+    return [r for r in rows if r[0] not in but and 'moved' not in json.loads(r[2]) and waited(conn, flag, r[0]) and not answered(conn, r[0])]
 
 
 def check_row(conn, item, chat, thread, closing, crossing=False):
@@ -364,8 +374,10 @@ def close(store, pending_path, record_path, flag_path, dry, crossing=False, chec
         if flag.in_transaction:
             flag.execute('ROLLBACK')
     if crossing:   # it is read by a program: counts, never a text
+        askers = {conn.execute('SELECT caller_chat, caller_topic FROM interaction_session_requests WHERE target_instruction=?', (r['key'],)).fetchone()
+                  for r in rows if r['as'] == 'cut'} - {None}   # each is told once of all of theirs
         print(json.dumps({'ok': True, 'act': act if not dry else None, 'rows': len(rows),
-                          'as': {k: sum(r['as'] == k for r in rows) for k in ('closed', 'asked', 'cut')}}))
+                          'as': {**{k: sum(r['as'] == k for r in rows) for k in ('closed', 'asked', 'cut')}, 'told': len(askers)}}))
         return
     shown = [{k: r[k] for k in ('table', 'key', 'previous', 'original', 'label', 'line')} for r in rows]
     print(json.dumps({'ok': True, 'dry_run': dry, 'act': act if not dry else None, 'closed': len(rows), 'rows': shown},
