@@ -141,6 +141,7 @@ impl Core {
                 automatic: crate::model::Automatic::default(),
                 untold_pause: None,
                 kept_texts: Vec::new(),
+                untold_cuts: Vec::new(),
                 home_surface: None,
                 told_closed: false,
             });

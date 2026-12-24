@@ -842,9 +842,7 @@ impl Core {
                     self.force_phase(oid, phase);
                     self.release_obligation(oid);
                 }
-                if matches!(cause, InterruptCause::QuotaAfterWork { .. })
-                    && !self.silent_trial(&turn)
-                {
+                if matches!(cause, InterruptCause::QuotaAfterWork { .. }) && !self.owes_cut(&turn) {
                     self.notice_home(
                         &turn.conversation,
                         exposed.clone(),
@@ -865,7 +863,7 @@ impl Core {
                 for oid in &not_sent {
                     self.force_phase(oid, Phase::Queued);
                 }
-                if turn.originals.is_empty() && !self.silent_trial(&turn) {
+                if turn.originals.is_empty() && !self.owes_cut(&turn) {
                     self.tell_lost_step(&turn.conversation);
                 }
             }
@@ -950,7 +948,7 @@ impl Core {
             return;
         };
         if !o.author.is_human() {
-            if !self.silent_trial(turn) && !self.tell_uncertain_item(&o) {
+            if !self.owes_cut(turn) && !self.tell_uncertain_item(&o) {
                 o.phase = Phase::Uncertain { since, told: false };
                 self.put_original(o);
             }
@@ -1049,12 +1047,18 @@ impl Core {
             }
             self.put_original(o);
         }
+        // The step of a silent trial is told in the count of them.
+        let owed = (self.state.conversations.get(&written.conversation))
+            .map_or(Vec::new(), |c| c.untold_cuts.clone());
         let lost_step = |t: &Turn| {
             let uncertain = matches!(
                 &t.state,
                 TurnState::Finished { result, .. } if *result == TurnResult::Uncertain
             );
-            t.conversation == written.conversation && t.originals.is_empty() && uncertain
+            t.conversation == written.conversation
+                && t.originals.is_empty()
+                && uncertain
+                && !owed.contains(&t.id)
         };
         if self.state.turns.values().any(lost_step) {
             self.tell_lost_step(&written.conversation);

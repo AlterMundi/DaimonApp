@@ -708,8 +708,10 @@ episodes are:
   waits when it is due, the next thing that comes is the trial. A goal that is
   paused, or whose last step ended with no known outcome, is not tried. A
   failed trial brings no notice, however it failed; the one that completes lets
-  the rest go on, with one notice that also says how many were cut (if a person
-  lifts the hold first, they are told that number). The notice of the hold and
+  the rest go on, with one notice that also says how many were cut. That
+  number is kept with the conversation until it is told, however the hold ends
+  (a message, a Resume, a turn that completes), and where nobody wrote yet,
+  until the first message. The notice of the hold and
   `/status` say what is tried and when, or why nothing is, and `/status` says
   too if the loop brake holds it as well. Its
   incident is `topic_turns`, open as long as the hold and until a turn

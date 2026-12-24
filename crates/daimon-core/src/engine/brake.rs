@@ -22,9 +22,8 @@ use super::Core;
 use crate::events::EventKind;
 use crate::ids::{ConversationId, OriginalId, Timestamp, TurnId};
 use crate::model::{
-    Author, Automatic, Brake, Conversation, Failures, GoalStatus, InterruptCause, InterruptReason,
-    LoopPause, Original, Phase, RefusalReason, TimeOver, Turn, TurnKind, TurnResult, TurnState,
-    short_time,
+    Author, Automatic, Brake, Conversation, Failures, GoalStatus, InterruptReason, LoopPause,
+    Original, Phase, RefusalReason, TimeOver, Turn, TurnKind, TurnResult, short_time,
 };
 
 /// The return of a consultation, in the consulting conversation's queue.
@@ -144,9 +143,10 @@ impl Core {
                 stalled: false,
             });
         }
-        // The next trial comes later after each failure. A turn that says
-        // nothing (a busy harness, a stop) leaves the one set as it began; one
-        // that met the quota, its reset.
+        // The next trial comes later after each failure. A trial that says
+        // nothing (a busy harness, a stop, a whole turn's limit) is followed
+        // after the same wait, and one that met the quota at its reset. Any
+        // other turn that says nothing leaves the time as it was.
         if c.automatic.failing.is_some() {
             let reset = match result {
                 TurnResult::RefusedBeforeWork {
@@ -157,7 +157,7 @@ impl Core {
             };
             if reset.is_some() {
                 c.automatic.failures.retry_at = reset;
-            } else if outcome.is_some() {
+            } else if outcome.is_some() || turn.trial {
                 c.automatic.failures.retry_at = self.next_trial(c.automatic.failures.count);
             }
         }
@@ -200,12 +200,11 @@ impl Core {
                 let told = self.forget_untold(conversation, &hold);
                 let mut text =
                     String::from("Going on again: a turn completed, and what waited goes on.");
-                text.push_str(&self.cut_trials(conversation, &hold));
                 if self.goal_unknown(conversation) {
                     text.push_str(" The goal goes on after your next message: how its last step ended is not known.");
                 }
                 if told {
-                    self.notice_home(conversation, Vec::new(), text);
+                    self.tell_cuts(conversation, &text);
                 }
             }
         }
@@ -224,36 +223,57 @@ impl Core {
         true
     }
 
-    /// The trials of a hold that were cut, as a sentence: each was silent.
-    fn cut_trials(&self, conversation: &ConversationId, hold: &LoopPause) -> String {
-        let cut = (self.state.turns.values())
-            .filter(|t| t.trial && &t.conversation == conversation && t.started_at >= hold.at)
-            .filter(|t| match &t.state {
-                TurnState::Finished { result, .. } => match result {
-                    TurnResult::Interrupted {
-                        cause: InterruptCause::QuotaAfterWork { .. },
-                        ..
-                    } => true,
-                    TurnResult::RefusedBeforeWork { .. } => false,
-                    _ => failed(t, result) == Some(true),
-                },
-                _ => false,
-            })
-            .count();
-        match cut {
+    /// Whether the notice of what this turn left cut is not given now: it is a
+    /// trial of a hold that lasts. It is owed from here on, once for the turn,
+    /// whatever ends the hold ([`Self::tell_cuts`]).
+    pub(crate) fn owes_cut(&mut self, turn: &Turn) -> bool {
+        let conversation = self.state.conversations.get(&turn.conversation);
+        let Some(mut c) = conversation
+            .filter(|c| turn.trial && c.automatic.failing.is_some())
+            .cloned()
+        else {
+            return false;
+        };
+        if !c.untold_cuts.contains(&turn.id) {
+            c.untold_cuts.push(turn.id.clone());
+            self.put_conversation(c);
+        }
+        true
+    }
+
+    /// Tells what silent trials left cut, after `text`: the one place that
+    /// does, and that forgets it, once it was told. `false`: nowhere yet.
+    fn tell_cuts(&mut self, conversation: &ConversationId, text: &str) -> bool {
+        let owed = (self.state.conversations.get(conversation)).map_or(0, |c| c.untold_cuts.len());
+        let cut = match owed {
             0 => String::new(),
             n => format!(
                 " Tried meanwhile and cut: {n}. I cannot confirm how far that got, and I do not repeat it by myself."
             ),
+        };
+        let told = self.notice_home(conversation, Vec::new(), format!("{text}{cut}"));
+        if told
+            && owed > 0
+            && let Some(mut c) = self.state.conversations.get(conversation).cloned()
+        {
+            c.untold_cuts.clear();
+            self.put_conversation(c);
         }
+        told
     }
 
-    /// Whether a turn is a trial of a hold that lasts: its failure is not
-    /// told, but counted for the notice of the end.
-    pub(crate) fn silent_trial(&self, turn: &Turn) -> bool {
-        turn.trial
-            && (self.state.conversations.get(&turn.conversation))
-                .is_some_and(|c| c.automatic.failing.is_some())
+    /// The hold is over, however it ended, and what its trials left cut is
+    /// still owed: told as soon as there is where. A copy that does not serve
+    /// tells nothing.
+    pub(crate) fn settle_cuts(&mut self, conversation: &ConversationId) {
+        let owed = (self.state.conversations.get(conversation))
+            .is_some_and(|c| !c.untold_cuts.is_empty() && c.automatic.failing.is_none());
+        if owed && self.handover_holds(conversation).is_empty() {
+            self.tell_cuts(
+                conversation,
+                "The conversation was held after failed turns, and goes on.",
+            );
+        }
     }
 
     fn goal_unknown(&self, conversation: &ConversationId) -> bool {
@@ -366,19 +386,8 @@ impl Core {
         if let Some(mut c) = self.state.conversations.get(conversation).cloned()
             && c.automatic != automatic
         {
-            let lifted = c.automatic.failing.clone();
-            let lifted = lifted.filter(|_| automatic.failing.is_none());
             c.automatic = automatic;
             self.put_conversation(c);
-            // A person lifted it: what its trials left cut was not told yet.
-            if let Some(hold) = lifted {
-                let cut = self.cut_trials(conversation, &hold);
-                if !cut.is_empty() {
-                    let text =
-                        format!("The conversation was held after failed turns, and goes on.{cut}");
-                    self.notice_home(conversation, Vec::new(), text);
-                }
-            }
         }
         if let Some(mut g) = self.state.goals.get(conversation).cloned()
             && g.braked.take().is_some()

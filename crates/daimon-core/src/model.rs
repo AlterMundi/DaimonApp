@@ -765,7 +765,7 @@ pub struct Turn {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_line: Option<StatusLine>,
     /// It tried whether a conversation held for its failed turns works again
-    /// (#1833): how it failed is told when the hold ends.
+    /// (#1833): what it left cut is told when the hold ends.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trial: bool,
 }
@@ -1994,6 +1994,10 @@ pub struct Conversation {
     /// certain: never published, shown by `observe` (#1680).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_texts: Vec<KeptText>,
+    /// The trials that left work cut while it was held for its failed turns,
+    /// each silent then (#1833): owed to its human as a count, until told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untold_cuts: Vec<TurnId>,
     /// The surface it lives on, as its host configured it: where what it
     /// makes on its own (a topic) is made, whoever wrote last or if nobody
     /// has written yet.
