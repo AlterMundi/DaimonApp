@@ -146,9 +146,9 @@ def drill():
         settle(x)
         x.r2(x.beta)
         switch(x, True)
-        wait('the menu', lambda: getattr(j, 'command_menu', None))
-        offered = {c['command'] for c in j.command_menu}
-        assert 'resume' in offered and 'login' not in offered, offered
+        def offered():  # the menu of this start, not the one before
+            return {c['command'] for c in getattr(j, 'command_menu', None) or []}
+        wait('the menu of the new core', lambda: 'resume' in offered() and 'login' not in offered())
         start = len(natives(x))
         j.messages.clear()
         # Nothing waits in this Topic yet: a Stop is answered now, not kept.
