@@ -585,7 +585,8 @@ impl Fixture {
                     self.interrupt(&turn);
                 }
             }
-            Request::InterruptAtRest { .. } => {}
+            // Nor does it compact, so it asks for nothing back.
+            Request::InterruptAtRest { .. } | Request::Restore { .. } => {}
             Request::Halt { order, on } => self.halted = on.then_some(order),
             Request::GoalSync { goal } => {
                 let revision = goal.revision;

@@ -24,12 +24,12 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
-    Args, Backend, BackgroundTask, CONTROLLER, End, Kit, Native, Offer, OpenReq, Picture, Proc,
-    Runs, Server, SteerAnswer, Transport, UsageWindow, bridge,
+    Args, Backend, BackgroundTask, CONTROLLER, End, Handed, Kit, Native, Offer, OpenReq, Picture,
+    Proc, RESTORE_HOOK_S, Runs, Server, SteerAnswer, Transport, UsageWindow, bridge,
 };
 use daimon_core::contract::{
-    BackgroundSupport, Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal,
-    TaskEnded,
+    BackgroundSupport, Capabilities, CompactionSupport, ControllerOp, GoalView, InterruptSupport,
+    NativeGoal, TaskEnded,
 };
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::GoalStatus;
@@ -82,6 +82,15 @@ struct Codex {
     trust: Value,
     /// This process runs our `SubagentStart` hook.
     gives_subagents: bool,
+    /// The hook that waits after a compaction, by its token.
+    restore: Option<(String, Sender<Value>)>,
+    /// A compaction is told twice, by its item and by that hook, in either
+    /// order: which of the two came alone so far.
+    noticed: bool,
+    hooked: bool,
+    /// This Codex tells a compaction as an item: its older notice of the same
+    /// one says nothing new.
+    itemized: bool,
     /// The thread was resumed, so it keeps the standing identity it has.
     resumed: bool,
     /// Where Codex keeps the thread's rollout (`thread.path`), once known.
@@ -107,9 +116,14 @@ struct Codex {
     /// whether a turn of it runs. Codex reopens nothing when one ends, so the
     /// core tells the session of one that outlived the turn that started it.
     subagents: BTreeMap<String, Subagent>,
+    /// The project each of them was started for, by its thread.
+    projects: HashMap<String, Option<String>>,
     /// The models Codex listed, until they are reported.
     models: Option<Vec<String>>,
 }
+
+/// What the token of a subagent that compacted begins with, before its thread.
+const SUBAGENT: &str = "subagent:";
 
 /// The names in an answer to `model/list`; none where it is not whole.
 fn models(answer: &Value) -> Vec<String> {
@@ -151,6 +165,7 @@ struct OpenParams {
 struct Hooks {
     tools: String,
     subagents: String,
+    restore: String,
 }
 
 enum Pending {
@@ -546,6 +561,46 @@ impl Codex {
         })
     }
 
+    /// Keeps the project a subagent starts with, whatever its parent works
+    /// for later; and asks for that one, as it is now, when its thread
+    /// compacted.
+    fn subagent_asks(&mut self, v: &Value, project: Option<&str>) -> Option<Native> {
+        let p = &v["params"];
+        if v["method"] == "thread/started" {
+            let id = p["thread"]["id"].as_str().filter(|id| *id != self.thread)?;
+            self.started_for(id, project);
+        }
+        if v["method"] != "item/completed"
+            || p["item"]["type"] != "contextCompaction"
+            || !self.another_thread(p)
+        {
+            return None;
+        }
+        let thread = p["threadId"].as_str()?;
+        Some(Native::SubagentAsk {
+            token: format!("{SUBAGENT}{thread}"),
+            project: self.projects.get(thread).cloned().flatten()?,
+        })
+    }
+
+    fn started_for(&mut self, subagent: &str, project: Option<&str>) {
+        self.projects
+            .entry(subagent.to_string())
+            .or_insert_with(|| project.map(String::from));
+    }
+
+    /// No hook runs in a subagent's thread after a compaction, so it is given
+    /// its project (#1914) as a message of its parent's, which its model reads
+    /// one step later.
+    fn give_subagent(&mut self, thread: &str, project: &str) {
+        let item = json!({ "type": "agent_message", "author": "/root", "recipient": "/root/subagent",
+            "content": [{ "type": "input_text", "text": project }] });
+        let params = json!({ "threadId": thread, "items": [item] });
+        if let Err(e) = self.send("thread/inject_items", &params, None) {
+            eprintln!("a subagent that compacted was not given its project: {e}");
+        }
+    }
+
     /// The subagents at work, as the core is told of them.
     fn running(&self) -> Vec<BackgroundTask> {
         self.subagents
@@ -564,6 +619,8 @@ impl Codex {
     fn runs_on(&mut self, proc: Option<Proc>) {
         self.proc = proc;
         self.subagents.clear();
+        self.projects.clear();
+        (self.restore, self.noticed, self.hooked) = (None, false, false);
     }
 
     /// The exit of a process of the app-server was read.
@@ -772,7 +829,13 @@ impl Codex {
                     "reasoning" | "plan" => out.push(Native::Busy),
                     // Codex compacted the thread: it kept its summary and the
                     // latest user messages, none of its own answers (#1802).
-                    "contextCompaction" => out.push(Native::Compacted),
+                    "contextCompaction" => {
+                        self.itemized = true;
+                        if !std::mem::take(&mut self.hooked) {
+                            self.noticed = true;
+                            out.push(Native::Compacted);
+                        }
+                    }
                     _ => {
                         let id = item["id"].as_str().unwrap_or_default();
                         out.push(Native::ToolEnd(id.to_string()));
@@ -814,9 +877,7 @@ impl Codex {
                     out.push(Native::Usage(told.into_iter().filter_map(window).collect()));
                 }
             }
-            // The older notice of a compaction (a second notice of the same
-            // one only marks the session again).
-            "thread/compacted" => out.push(Native::Compacted),
+            "thread/compacted" if !self.itemized => out.push(Native::Compacted),
             m if m.starts_with("item/") => out.push(Native::Busy),
             "error" if p["willRetry"] != true => self.error = Some(p["error"].clone()),
             "turn/completed" => {
@@ -916,7 +977,14 @@ impl Codex {
         };
         let (tools, subagents) = (ours(&hook.tools), ours(&hook.subagents));
         self.gives_subagents = subagents.is_some();
-        let trusted: serde_json::Map<String, Value> = tools.into_iter().chain(subagents).collect();
+        let restore = ours(&hook.restore);
+        if restore.is_none() {
+            eprintln!(
+                "this Codex does not run the hook after a compaction: what one loses comes with the next prompt"
+            );
+        }
+        let trusted: serde_json::Map<String, Value> =
+            tools.into_iter().chain(subagents).chain(restore).collect();
         self.trust = if trusted.is_empty() {
             Value::Null
         } else {
@@ -1062,13 +1130,22 @@ impl Codex {
         // Words before work (#1687): our hook is asked before each tool.
         // Each subagent is given the turn's project as it starts (#1914).
         if let Some(h) = self.open_req.as_ref().map(|o| o.hook.clone()) {
-            for (event, command, timeout) in [
-                ("PreToolUse", h.tools, 3600),
-                ("SubagentStart", h.subagents, 30),
+            // And what a compaction lost is given before the model goes on:
+            // whole, not cut as the output of a hook is by default.
+            for (event, matcher, command, timeout, more) in [
+                ("PreToolUse", "", h.tools, 3600, ""),
+                ("SubagentStart", "", h.subagents, 30, ""),
+                (
+                    "SessionStart",
+                    "matcher=\"compact\",",
+                    h.restore,
+                    RESTORE_HOOK_S,
+                    ",additionalContextLimit=0",
+                ),
             ] {
                 let command = json!(command);
                 let set = format!(
-                    "hooks.{event}=[{{hooks=[{{type=\"command\",command={command},timeout={timeout}}}]}}]"
+                    "hooks.{event}=[{{{matcher}hooks=[{{type=\"command\",command={command},timeout={timeout}{more}}}]}}]"
                 );
                 extra.extend(["-c".into(), set]);
             }
@@ -1163,6 +1240,7 @@ impl Backend for Codex {
             halt: true,
             attachments: vec!["image/*".into()],
             background: Some(BackgroundSupport { wakes: false }),
+            compaction: Some(CompactionSupport { at_once: true }),
             ..Capabilities::default()
         })
     }
@@ -1177,6 +1255,7 @@ impl Backend for Codex {
             hook: Hooks {
                 tools: bridge::hook_command(&req.helper, &req.socket, "PreToolUse"),
                 subagents: bridge::hook_command(&req.helper, &req.socket, "SubagentStart"),
+                restore: bridge::hook_command(&req.helper, &req.socket, "SessionStart"),
             },
         });
         self.start(kit, &ws)?;
@@ -1308,7 +1387,10 @@ impl Backend for Codex {
         {
             return Vec::new();
         }
-        let out = self.frame(&v);
+        let project = kit.project.as_ref().map(|p| p.id.as_str());
+        let asks = self.subagent_asks(&v, project);
+        let mut out = self.frame(&v);
+        out.extend(asks);
         if let Some(models) = self.models.take() {
             kit.report_models(&models);
         }
@@ -1354,9 +1436,31 @@ impl Backend for Codex {
         reply: Sender<Value>,
     ) -> Vec<Native> {
         if event == "SubagentStart" {
-            let given = bridge::subagent_answer(kit.project.as_deref());
+            let project = kit.project.as_ref();
+            if let Some(id) = input["agent_id"].as_str() {
+                self.started_for(id, project.map(|p| p.id.as_str()));
+            }
+            let given = bridge::subagent_answer(project.map(|p| p.brief.as_str()));
             let _ = reply.send(json!({ "output": given }));
             return Vec::new();
+        }
+        if event == "SessionStart" {
+            if input["source"] != "compact" {
+                let _ = reply.send(json!({}));
+                return Vec::new();
+            }
+            let token = kit.next_id("compacted");
+            // One that nobody answered is let go.
+            if let Some((_, before)) = self.restore.replace((token.clone(), reply)) {
+                let _ = before.send(json!({}));
+            }
+            let mut out = Vec::new();
+            if !std::mem::take(&mut self.noticed) {
+                self.hooked = true;
+                out.push(Native::Compacted);
+            }
+            out.push(Native::RestoreAsk(token));
+            return out;
         }
         let name = input["tool_name"].as_str().unwrap_or_default();
         // A subagent speaks to nobody, and these tools speak to the person.
@@ -1382,6 +1486,25 @@ impl Backend for Codex {
     fn answer_tool(&mut self, _kit: &mut Kit, token: &str, refuse: Option<&str>) {
         if let Some(reply) = self.held_tools.remove(token) {
             let _ = reply.send(json!({ "output": bridge::tool_answer(refuse) }));
+        }
+    }
+
+    fn answer_restore(&mut self, _kit: &mut Kit, token: &str, text: Option<&str>) -> Handed {
+        if let Some(thread) = token.strip_prefix(SUBAGENT) {
+            if let Some(project) = text {
+                self.give_subagent(thread, project);
+            }
+            return Handed::Nothing;
+        }
+        let Some((_, reply)) = self.restore.take_if(|(t, _)| t == token) else {
+            return Handed::Nothing;
+        };
+        let output = bridge::restore_answer(text);
+        let receipt = text.map(|_| token);
+        // The hook's helper says when it passed it on.
+        match reply.send(json!({ "output": output, "receipt": receipt })) {
+            Ok(()) => Handed::Underway,
+            Err(_) => Handed::Nothing,
         }
     }
 

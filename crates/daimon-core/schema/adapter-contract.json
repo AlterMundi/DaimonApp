@@ -718,6 +718,56 @@
           "type": "object"
         },
         {
+          "description": "The harness compacted and waits, before its model goes on, for what\nthe core gives back (1.19): [`Request::Restore`]. An adapter that got\nno answer in its own time lets the harness go on, and the next prompt\ncarries it.",
+          "properties": {
+            "event": {
+              "const": "restore_request",
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId",
+              "description": "Names the answer."
+            },
+            "subagent_of": {
+              "description": "A subagent compacted, not the session: the project it was started\nfor. The answer has that project alone, as it is now, and leaves\nno receipt.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "event",
+            "request"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The harness took all of what that request was answered (1.19): said\nonce the last part of it was handed over, never before.",
+          "properties": {
+            "bytes": {
+              "description": "The bytes given, frames included.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "event": {
+              "const": "restored",
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId",
+              "description": "The request."
+            }
+          },
+          "required": [
+            "event",
+            "request",
+            "bytes"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Input someone wrote directly into the native session. With an id it may\nbe sent again after a reopen, for a core that may have missed it (1.9).",
           "properties": {
             "event": {
@@ -973,6 +1023,17 @@
           ],
           "description": "The adapter reports the harness's own background work (tasks,\nsubagents) and its end ([`AdapterEvent::Background`], 1.14). Absent:\nit does not, and the session is told so when it registers a worker."
         },
+        "compaction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CompactionSupport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The adapter reports the harness's own compactions\n([`AdapterEvent::Compacted`], 1.19). Absent: it does not, and nothing\nis given back after one."
+        },
         "controller_tools": {
           "description": "The session can make controller calls.",
           "type": "boolean"
@@ -1068,6 +1129,19 @@
       "required": [
         "client",
         "id"
+      ],
+      "type": "object"
+    },
+    "CompactionSupport": {
+      "description": "What an adapter does about the harness's own compactions (1.19).",
+      "properties": {
+        "at_once": {
+          "description": "The harness waits after one for what the core gives back\n([`AdapterEvent::RestoreRequest`]), before the model goes on.\nOtherwise the next prompt carries it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "at_once"
       ],
       "type": "object"
     },
@@ -2359,6 +2433,42 @@
             "op",
             "turn",
             "inputs"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The answer to [`AdapterEvent::RestoreRequest`] (1.19): what the harness\nlost when it compacted, given now. Neither of the two: nothing is owed.",
+          "properties": {
+            "continuity": {
+              "description": "As in [`Request::Prepare`].",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "restore",
+              "type": "string"
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectContext"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The project of the work, with its whole guide."
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId",
+              "description": "The request."
+            }
+          },
+          "required": [
+            "op",
+            "request"
           ],
           "type": "object"
         },

@@ -30,7 +30,9 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use daimon_adapter_kit::{Args, Backend, Kit, Offer, OpenReq, Picture, Runs, Server, Transport};
-use daimon_core::contract::{BackgroundSupport, Capabilities, InterruptSupport, NativeGoal};
+use daimon_core::contract::{
+    BackgroundSupport, Capabilities, CompactionSupport, InterruptSupport, NativeGoal,
+};
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::RefusalReason;
 use serde_json::json;
@@ -54,6 +56,7 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         // Claude lists its tasks, says how each ended and reopens its own
         // session then.
         background: Some(BackgroundSupport { wakes: true }),
+        compaction: Some(CompactionSupport { at_once: true }),
         ..Capabilities::default()
     })
 }
@@ -292,7 +295,7 @@ impl Backend for Claude {
         generation: u64,
         value: serde_json::Value,
     ) -> Vec<daimon_adapter_kit::Native> {
-        self.0.translate(generation, &value, kit.project.as_deref())
+        self.0.translate(generation, &value, kit.project.as_ref())
     }
     /// Every process of Claude starts with our `SubagentStart` hook.
     fn gives_subagents(&self) -> bool {
@@ -309,6 +312,14 @@ impl Backend for Claude {
     }
     fn answer_tool(&mut self, _kit: &mut Kit, token: &str, refuse: Option<&str>) {
         self.0.answer_tool(token, refuse);
+    }
+    fn answer_restore(
+        &mut self,
+        _kit: &mut Kit,
+        token: &str,
+        text: Option<&str>,
+    ) -> daimon_adapter_kit::Handed {
+        self.0.answer_restore(token, text)
     }
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
         self.0.relocate(kit, workspace)

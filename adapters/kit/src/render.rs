@@ -334,8 +334,31 @@ pub fn compacted(block: &str) -> String {
     format!("{COMPACTED}\n{}\n{COMPACTED_END}\n\n", block.trim_end())
 }
 
+/// What the model is given at once after a compaction, in its order.
+#[must_use]
+pub fn restored(continuity: Option<&str>, project: Option<&ProjectContext>) -> String {
+    let mut out = continuity.map(compacted).unwrap_or_default();
+    if let Some(p) = project {
+        if p.guide.is_some() {
+            out.push_str(&self::project(p));
+            return out;
+        }
+        // The status is in the brief only where no guide could be read.
+        if p.revision.is_some() {
+            let _ = writeln!(
+                out,
+                "[Project {}: {}]\n",
+                p.id,
+                indented(p.status.trim_end(), MARGIN)
+            );
+        }
+        out.push_str(&project_brief(p).unwrap_or_default());
+    }
+    out.trim_end().to_string()
+}
+
 /// What frames the continuity block (#1802).
-pub const COMPACTED: &str = "[Gateway record after a compaction of your context]";
+pub const COMPACTED: &str = "[Gateway record, given again]";
 /// Its end.
 pub const COMPACTED_END: &str = "[end of the Gateway record]";
 

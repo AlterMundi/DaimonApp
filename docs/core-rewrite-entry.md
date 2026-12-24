@@ -709,7 +709,25 @@ request, `[project: ID]`.
 | A fetch is cut or too large | As an origin that does not answer; nothing of it stays |
 | More links or files than are read | A gap; what is not read is compared by its directory, or the result is `UNVERIFIED` |
 
-`projects_registry` is refused by an earlier entry: `rollback-check` names it.
+### The files that direct a conversation (`direction`)
+
+```json
+"direction": {"role": "ROLE.md", "resume": ["PLAN.md", "/path/to/STATE.md"]}
+```
+
+`role` says what this conversation is for; `resume` lists where its work goes on
+from (at most 8). A relative path is one of the workspace. A new session is given
+them, and after each compaction of the harness again as they are then: the role's text
+up to 3 KiB, any other as its path, size and digest. They are read at that
+moment, so nothing is restarted to change them, and one that is missing is told
+as a gap. Without the setting, the goal, the project and the Gateway's record
+come back all the same. The standing identity and the duties of `role` are the
+session's system text, which a compaction does not touch. `GET /v1/health` has
+the latest receipt and what is pending under `compactions`
+([core-spec](core-spec.md), *Continuity after compaction*).
+
+`projects_registry` and `direction` are refused by an earlier entry:
+`rollback-check` names them.
 The project of what is under way is lost there, not the work
 (`tests/core_routes/project_rollback.py` takes a conversation there and back).
 

@@ -23,6 +23,7 @@ from directives import Native, aside, compose, controller, first_work, mark, par
 
 
 HOOK_KEY, HOOK_HASH = '/<session-flags>/config.toml:pre_tool_use:0:0', 'sha256:fixture'
+BACK_KEY, BACK_HASH = '/<session-flags>/config.toml:session_start:0:0', 'sha256:fixture-compacted'
 SUB_KEY, SUB_HASH = '/<session-flags>/config.toml:subagent_start:0:0', 'sha256:fixture-subagent'
 
 
@@ -66,7 +67,7 @@ class AppServer:
         self.cwd = os.getcwd()
         # One command hook before each tool, as `-c hooks.PreToolUse=...`
         # gives it: it runs only in a thread that trusts its hash.
-        self.hook = self.sub_hook = None
+        self.hook = self.sub_hook = self.back_hook = self.sub = None
         for a in argv:
             # A Codex without hooks: the state directory says so.
             if a.startswith('hooks.') and not (pathlib.Path(state) / 'no-hooks').exists():
@@ -75,7 +76,9 @@ class AppServer:
                     self.hook = command
                 elif a.startswith('hooks.SubagentStart='):
                     self.sub_hook = command
-        self.trusted = self.sub_trusted = False
+                elif a.startswith('hooks.SessionStart=[{matcher="compact",') and 'additionalContextLimit=0' in a:
+                    self.back_hook = command
+        self.trusted = self.sub_trusted = self.back_trusted = False
         self.steps = 0
         self.left = []  # what turns left running: until when, whether a subagent, how
         self.own = None  # the turn that one of those opened: until when, itself, how
@@ -177,6 +180,7 @@ class AppServer:
         state = (params.get('config') or {}).get('hooks.state') or {}
         self.trusted = state.get(HOOK_KEY, {}).get('trusted_hash') == HOOK_HASH
         self.sub_trusted = state.get(SUB_KEY, {}).get('trusted_hash') == SUB_HASH
+        self.back_trusted = state.get(BACK_KEY, {}).get('trusted_hash') == BACK_HASH
         # Full access runs every tool; any other sandbox asks, and `never` refuses.
         # Without one, the fixture's own configuration has no full access.
         self.ask = params.get('approvalPolicy') == 'never' and params.get('sandbox') != 'danger-full-access'
@@ -216,8 +220,11 @@ class AppServer:
                 hooks = [{'key': key, 'eventName': event, 'command': command, 'source': 'sessionFlags',
                           'currentHash': digest, 'trustStatus': 'untrusted'} for key, event, command, digest in (
                               (HOOK_KEY, 'preToolUse', self.hook, HOOK_HASH),
-                              (SUB_KEY, 'subagentStart', self.sub_hook, SUB_HASH)) if command]
+                              (SUB_KEY, 'subagentStart', self.sub_hook, SUB_HASH),
+                              (BACK_KEY, 'sessionStart', self.back_hook, BACK_HASH)) if command]
                 self.ok(msg, {'data': [{'cwd': self.cwd, 'hooks': hooks, 'warnings': [], 'errors': []}]})
+            elif method == 'thread/inject_items':
+                self.injected(msg)
             elif method == 'model/list':
                 self.ok(msg, {'data': [{'id': m, 'model': m, 'hidden': m == 'two'} for m in ('one', 'two')], 'nextCursor': None})
             elif method == 'skills/list':
@@ -414,7 +421,7 @@ class AppServer:
         the parent's spawn and followup are its own tool items; the
         subagent's status, turns, drafts, commentary and answers come in its
         own thread, named by each notification's threadId."""
-        sub = str(uuid.uuid4())
+        sub = self.sub = str(uuid.uuid4())
         parent = self.thread['id']
 
         def of_sub(method, params):
@@ -458,6 +465,12 @@ class AppServer:
         call('sendInput')
         activity('interacted')
         works(2, 'Subagent progress: recomputing', 'Subagent verdict two')
+
+    def injected(self, msg):
+        [item] = msg['params']['items']
+        assert item['type'] == 'agent_message', item
+        self.native.restored([c['text'] for c in item['content']])
+        self.ok(msg, {})
 
     def item(self, turn, item):
         turn['items'].append(item)
@@ -587,12 +600,40 @@ class AppServer:
             # Of one model alone: not the account's.
             self.note('account/rateLimits/updated', {'rateLimits': {
                 'limitId': 'premium', 'primary': {**limits[0], 'usedPercent': 1}, 'secondary': None}})
-        if d.get('compact'):
+        if d.get('compact') == 'sub':
+            # A subagent's thread: no hook runs there.
+            sub = self.sub or str(uuid.uuid4())
+            if not self.sub:
+                self.emit({'method': 'thread/started', 'params': {'thread': {'id': sub}}})
+            self.emit({'method': 'item/completed', 'params': {'threadId': sub, 'turnId': 's', 'item': {
+                'type': 'contextCompaction', 'id': str(uuid.uuid4())}}})
+            until = time.time() + 5
+            while not self.native.record.get('restored') and time.time() < until:
+                msg = self.get(0.2)
+                if msg and msg != 'EOF' and msg.get('method') == 'thread/inject_items':
+                    assert msg['params']['threadId'] == sub, msg
+                    self.injected(msg)
+                elif msg:
+                    self.deferred.append(msg)
+        elif d.get('compact'):
             # Codex 0.177 reports a compaction as an item, then the older notice.
             item = {'type': 'contextCompaction', 'id': str(uuid.uuid4())}
             self.note('item/started', {'turnId': tid, 'item': item})
             self.item(turn, item)
             self.note('thread/compacted', {'threadId': self.thread['id'], 'turnId': tid})
+            if d['compact'] == 'cut':
+                # Nobody reads what the hook prints.
+                read, write = os.pipe()
+                os.close(read)
+                subprocess.run(['/bin/sh', '-c', self.back_hook], stdout=write, stderr=subprocess.DEVNULL, env={}, text=True,
+                               input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'compact'}))
+                os.close(write)
+            elif d['compact'] in ('ask', 'step', 'back') and self.back_hook and self.back_trusted:
+                r = subprocess.run(['/bin/sh', '-c', self.back_hook], capture_output=True, text=True, env={},
+                                   input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'compact',
+                                                     'session_id': self.thread['id'], 'cwd': self.cwd}))
+                out = json.loads(r.stdout or '{}').get('hookSpecificOutput') or {}
+                self.native.restored([out.get('additionalContext')])
         if d.get('lost_outcome_once') and self.native.once('lost_outcome', text):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'x', 'delta': 'Draft of an answer whose outcome will be lost'})
             while True:

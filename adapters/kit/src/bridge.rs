@@ -68,13 +68,30 @@ fn handle(stream: UnixStream, tx: &Sender<Msg>) {
         .recv_timeout(Duration::from_secs(3_600))
         .unwrap_or_else(|_| json!({ "ok": false, "text": "the adapter did not answer" }));
     let mut out = stream;
-    let _ = writeln!(out, "{reply}");
-    let _ = out.flush();
+    let written = writeln!(out, "{reply}").and_then(|()| out.flush());
+    let mut passed_on = String::new();
+    // What a compaction lost counts as given once the helper passed it on.
+    if written.is_ok()
+        && let Some(token) = reply["receipt"].as_str()
+        && out.set_read_timeout(Some(PASSED_ON)).is_ok()
+        && BufReader::new(out)
+            .read_line(&mut passed_on)
+            .is_ok_and(|n| n > 0)
+    {
+        let _ = tx.send(Msg::Taken(token.to_string()));
+    }
 }
+
+/// How long a hook helper has to pass on what it was answered.
+const PASSED_ON: Duration = Duration::from_secs(30);
 
 /// A helper's call: connects (retrying for `connect_ms`, so a restarting
 /// adapter can take the socket over), sends `request` and waits for the reply.
 pub fn call(path: &Path, request: &Value, connect_ms: u64) -> Result<Value, String> {
+    asked(path, request, connect_ms).map(|(reply, _)| reply)
+}
+
+fn asked(path: &Path, request: &Value, connect_ms: u64) -> Result<(Value, UnixStream), String> {
     let deadline = Instant::now() + Duration::from_millis(connect_ms);
     let stream = loop {
         match UnixStream::connect(path) {
@@ -90,7 +107,8 @@ pub fn call(path: &Path, request: &Value, connect_ms: u64) -> Result<Value, Stri
     BufReader::new(stream)
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
-    serde_json::from_str(&line).map_err(|e| e.to_string())
+    let reply = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    Ok((reply, out))
 }
 
 /// Another worker's question, answered within `wait` or not at all.
@@ -124,8 +142,19 @@ pub fn tool_answer(refuse: Option<&str>) -> Value {
 /// the subagent is given beside its brief, or nothing.
 #[must_use]
 pub fn subagent_answer(context: Option<&str>) -> Value {
+    context_answer("SubagentStart", context)
+}
+
+/// The answer of the `SessionStart` hook that runs after a compaction, the
+/// same for both: what the model reads before it goes on, or nothing.
+#[must_use]
+pub fn restore_answer(context: Option<&str>) -> Value {
+    context_answer("SessionStart", context)
+}
+
+fn context_answer(event: &str, context: Option<&str>) -> Value {
     context.map_or(json!({}), |text| {
-        json!({ "hookSpecificOutput": { "hookEventName": "SubagentStart",
+        json!({ "hookSpecificOutput": { "hookEventName": event,
             "additionalContext": text } })
     })
 }
@@ -138,10 +167,14 @@ pub fn hook_main(socket: &Path, event: &str) -> i32 {
     let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
     let input: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
     let request = json!({ "kind": "hook", "event": event, "input": input });
-    if let Ok(reply) = call(socket, &request, 20_000)
+    if let Ok((reply, mut adapter)) = asked(socket, &request, 20_000)
         && let Some(out) = reply.get("output").filter(|o| !o.is_null())
     {
-        println!("{out}");
+        let mut to = std::io::stdout();
+        let passed_on = writeln!(to, "{out}").and_then(|()| to.flush());
+        if passed_on.is_ok() && !reply["receipt"].is_null() {
+            let _ = writeln!(adapter, "{{}}");
+        }
     }
     0
 }
