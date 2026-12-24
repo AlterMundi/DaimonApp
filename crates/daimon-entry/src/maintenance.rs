@@ -138,7 +138,7 @@ fn serve_one(
         return refused("its goal is not going on: nothing to pause".into());
     }
     let key = format!("goal-pause:{}", a.id);
-    let paused = core.apply_once(now, &key, |core, now| {
+    let recorded = core.apply_once(now, &key, |core, now| {
         core.pause_goal(now, conv, &operator())?;
         let revision = core.goal(conv).map_or(0, |g| g.revision);
         let until = now.plus(seconds * 1000);
@@ -160,7 +160,7 @@ fn serve_one(
         tell(core, now, conv, text)?;
         Ok(p)
     })?;
-    match paused {
+    match recorded {
         Some(p) => Ok(json!(p)),
         // Its record was dropped with the oldest.
         None => refused(format!("{} was used before: nothing was changed", a.id)),

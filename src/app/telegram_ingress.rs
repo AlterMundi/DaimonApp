@@ -616,6 +616,11 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
         chat_id: message.chat.id,
         thread_id: message.message_thread_id.unwrap_or(0),
     };
+    // Opening a Topic is no turn: switched off too, this engine records it and
+    // gives it to the new one. Kept in the journal, nobody would open it.
+    if message.forum_topic_created.is_some() && flag.asleep(key)? {
+        return Ok(Route::Here(None));
+    }
     let text = typed_text(update);
     let command =
         text.and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()));
