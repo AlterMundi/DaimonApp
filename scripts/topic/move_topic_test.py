@@ -324,6 +324,7 @@ class Which(unittest.TestCase):
         self.stop = {'by': {'kind': 'human', 'id': '7'}, 'at': 2000}
         self.assertEqual(self.proved(0), 'untested')
         self.assertEqual(self.proved(0, turn='running'), 'runs', 'until the turn ended')
+        self.assertEqual(self.proved(0, turn='withdrawn'), 'untested', 'one that a Stop took back before it began is over')
         self.assertEqual(self.proved(1), 'passed', 'it was answered all the same')
         self.assertEqual((self.proved(2), self.proved(0, state='failed')), ('failed', 'failed'))
         self.host.stops.clear()
