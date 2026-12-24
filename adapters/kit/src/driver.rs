@@ -3373,11 +3373,13 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
 
 #[cfg(test)]
 mod tests {
-    use daimon_core::contract::{ControllerOp, HoldCondition, TopicGoalChange, WaitCondition};
+    use daimon_core::contract::{
+        ControllerOp, HoldCondition, PersonMessage, TopicGoalChange, WaitCondition,
+    };
     use daimon_core::ids::ConversationId;
     use serde_json::json;
 
-    use super::{HOLD_LONGEST_MS, consult, goal_wait, register_worker, report, topic_goal};
+    use super::{HOLD_LONGEST_MS, consult, goal_wait, register_worker, report, topic_goal, which};
 
     #[test]
     fn a_goal_tool_is_anothers_only_when_it_names_it() {
