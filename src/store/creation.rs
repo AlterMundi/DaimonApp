@@ -1614,6 +1614,22 @@ pub(crate) fn interaction_profile_on(
             });
         }
     }
+    // Born on the new engine (#1778): the paired human's too, with no native
+    // thread in this store that discovery could find.
+    let mut born = conn.prepare("SELECT s.thread_id,s.session_title FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id JOIN bot_state b ON b.key='engine_flag_born:'||s.chat_id||':'||s.thread_id WHERE s.creator_user_id=?1 AND u.allowed=1 AND s.chat_id=?2 AND s.thread_id>0 AND s.thread_id!=?3 ORDER BY s.thread_id")?;
+    let rows = born.query_map(params![base.human_id, base.chat_id, base.topic_id], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+    })?;
+    for row in rows {
+        let (topic_id, title) = row?;
+        if !cfg.targets.iter().any(|t| t.topic_id == topic_id) {
+            cfg.targets.push(Target {
+                topic_id,
+                name: topic_selector(topic_id, title),
+                harness: None,
+            });
+        }
+    }
     if base.discover_owned_sessions {
         // Discovery is local metadata only: never enumerate unrelated native
         // history, start workers, or grant a client access to new targets.

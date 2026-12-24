@@ -289,6 +289,9 @@ pub(super) async fn engine_flag_pass(app: &App) {
     {
         deliver_flag_returns(app).await;
         answer_flag_obligations(app);
+        if let Err(error) = know_born_topics(app) {
+            tracing::warn!("Topics of the new engine not known yet: {error:#}");
+        }
         super::session_requests::of_new_engine(app).await;
         super::session_requests::answer_new_engine(app);
         if let Err(error) = app
@@ -662,6 +665,41 @@ fn anchor_handed_over(app: &App, update: &Update) -> anyhow::Result<()> {
     shared
         .store
         .new_engine_anchor(key, from.id, &shared.session_defaults)
+}
+
+/// A topic born on the new engine can be asked at once, by its name (#1778):
+/// it gets the anchor its first message would give it, and is listed. Only
+/// with a door to it: without one there is nothing to ask.
+pub(super) fn know_born_topics(app: &App) -> anyhow::Result<()> {
+    let shared = &app.shared;
+    let Some(cfg) = shared.config.interaction.as_ref() else {
+        return Ok(());
+    };
+    if !shared.engine_flag.takes_new_topics() {
+        return Ok(());
+    }
+    for (id, name) in shared.engine_flag.born()? {
+        let Some(key) = conversation_key(&id) else {
+            continue;
+        };
+        // `interaction_profile_on` lists the ones that have it.
+        let listed = format!("engine_flag_born:{id}");
+        if key.chat_id != cfg.chat_id
+            || key.thread_id <= 0
+            || shared.store.bot_state_value(&listed)?.is_some()
+        {
+            continue;
+        }
+        shared
+            .store
+            .new_engine_anchor(key, cfg.human_id, &shared.session_defaults)?;
+        let source = serde_json::json!({"kind": "create_receipt"});
+        shared
+            .store
+            .observe_topic(key, Some(&name), None, Some("open"), source)?;
+        shared.store.save_bot_state(&listed, "1")?;
+    }
+    Ok(())
 }
 
 pub(super) async fn run_journaled_update(app: &App, update: Update) {

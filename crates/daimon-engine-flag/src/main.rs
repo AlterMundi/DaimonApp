@@ -5,6 +5,7 @@
 //! ```text
 //! daimon-engine-flag STORE owner KEY
 //! daimon-engine-flag STORE owners
+//! daimon-engine-flag STORE waiting
 //! daimon-engine-flag acceptance
 //! daimon-engine-flag acceptance KEY REPORT
 //! daimon-engine-flag STORE assign KEY old
@@ -113,6 +114,7 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
     match cmd {
         "owner" => value(store.owner(&key()?)),
         "owners" => value(store.owners()),
+        "waiting" => value(store.waiting()),
         // A conversation created for an engine owns it from its creation
         // (refused once anything of it is recorded: that moves only by R2).
         "assign" => {

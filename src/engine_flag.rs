@@ -18,7 +18,7 @@
 //! engine owns the conversation again and took the journal item itself.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -88,6 +88,14 @@ pub struct EngineFlagConfig {
     /// #1694). Session requests go through it, with `cross_engine` on or off.
     #[serde(default)]
     pub doors: BTreeMap<String, PathBuf>,
+    /// The door of a topic born on the new engine that `doors` does not name:
+    /// a path with `{thread}`, where `scripts/topic/open_topic.py` puts it
+    /// (#1778). A request to one with no entry yet waits for it, and its
+    /// sender is told. It is also the switch: with it, a topic the paired human
+    /// opens is the new engine's from that moment. Without it (the default) it
+    /// is this engine's.
+    #[serde(default)]
+    pub new_topic_door: Option<String>,
 }
 
 /// What the new engine's door did with a request of this engine.
@@ -121,6 +129,8 @@ pub(crate) struct EngineFlag {
     cross_engine: bool,
     /// `EngineFlagConfig::doors`.
     doors: BTreeMap<String, PathBuf>,
+    /// `EngineFlagConfig::new_topic_door`.
+    new_topic_door: Option<String>,
     /// `EngineFlagConfig::store`: beside it, the files the new core hands to
     /// this Gateway (daimon_engine_flag::gateway_files).
     path: Option<PathBuf>,
@@ -180,6 +190,7 @@ impl EngineFlag {
             topics: std::collections::BTreeSet::new(),
             cross_engine: false,
             doors: BTreeMap::new(),
+            new_topic_door: None,
             path: None,
             handed: Mutex::default(),
             waits: Mutex::default(),
@@ -193,6 +204,13 @@ impl EngineFlag {
         let Some(config) = config else {
             return Ok(Self::disabled());
         };
+        anyhow::ensure!(
+            config
+                .new_topic_door
+                .as_ref()
+                .is_none_or(|door| door.starts_with('/') && door.contains("{thread}")),
+            "[engine_flag] new_topic_door is an absolute path with {{thread}}"
+        );
         let mut store =
             FlagStore::open(&config.store).context("Could not open the engine flag store")?;
         // This process starts: the handlers of an earlier one are gone and
@@ -205,6 +223,7 @@ impl EngineFlag {
             topics: config.topics.iter().cloned().collect(),
             cross_engine: config.cross_engine,
             doors: config.doors.clone(),
+            new_topic_door: config.new_topic_door.clone(),
             path: Some(config.store.clone()),
             handed: Mutex::default(),
             waits: Mutex::default(),
@@ -246,15 +265,67 @@ impl EngineFlag {
     }
 
     /// The door of a conversation another engine owns, when it has one.
-    pub(crate) fn door(&self, k: SessionKey) -> Result<Option<&Path>> {
-        match self.doors.get(key(k).as_str()) {
-            Some(door) if self.foreign(k)? => Ok(Some(door)),
-            _ => Ok(None),
+    pub(crate) fn door(&self, k: SessionKey) -> Result<Option<PathBuf>> {
+        let named = self.doors.get(key(k).as_str());
+        let Some(owner) = (match (named, &self.new_topic_door) {
+            (None, None) => None,
+            _ => self.with(|s| s.owner(&key(k)))?,
+        }) else {
+            return Ok(None);
+        };
+        if owner.engine == Engine::Old {
+            return Ok(None);
         }
+        // One that moved here has its own entry, with a door or with none.
+        Ok(named.cloned().or_else(|| {
+            let born = self
+                .new_topic_door
+                .as_ref()
+                .filter(|_| owner.revision == 0)?;
+            Some(born.replace("{thread}", &k.thread_id.to_string()).into())
+        }))
     }
 
     pub(crate) fn has_doors(&self) -> bool {
-        !self.doors.is_empty()
+        !self.doors.is_empty() || self.new_topic_door.is_some()
+    }
+
+    /// Whether a topic the paired human opens is the new engine's.
+    pub(crate) fn takes_new_topics(&self) -> bool {
+        self.enabled() && self.new_topic_door.is_some()
+    }
+
+    /// Gives a topic just opened to the new engine, before anything of it is
+    /// journaled. Refused when this engine or a move already has it.
+    pub(crate) fn born_there(&self, k: SessionKey, name: &str) -> Result<()> {
+        self.with(|s| {
+            s.assign(&key(k), Engine::New, now())?;
+            s.register_conversation(&key(k), name, now())
+        })?;
+        Ok(())
+    }
+
+    /// Whether a selector (`tID` or a title, as a session writes it) is a
+    /// topic of this chat born on the new engine.
+    pub(crate) fn born_as(&self, chat: i64, selector: &str) -> Result<bool> {
+        let wanted = selector.strip_prefix("/self").unwrap_or(selector);
+        let wanted = wanted.strip_prefix('#').unwrap_or(wanted).to_lowercase();
+        Ok(self.born()?.iter().any(|(id, name)| {
+            id.split_once(':').is_some_and(|(c, thread)| {
+                c == chat.to_string()
+                    && (wanted == format!("t{thread}") || wanted == name.to_lowercase())
+            })
+        }))
+    }
+
+    /// The topics born on the new engine, with their names.
+    pub(crate) fn born(&self) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .with(|s| s.born_here())?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, name)| (k.as_str().to_string(), name))
+            .collect())
     }
 
     /// What its door did with an instruction of this process, if sent.
@@ -911,6 +982,7 @@ mod tests {
             topics: vec![key(K).as_str().to_string()],
             cross_engine: false,
             doors: Default::default(),
+            new_topic_door: None,
         }))
         .unwrap();
         assert_eq!(
@@ -991,6 +1063,7 @@ mod tests {
                 topics: Vec::new(),
                 cross_engine,
                 doors: Default::default(),
+                new_topic_door: None,
             }))
             .unwrap();
             assert!(f.foreign(rewrite).unwrap());
@@ -1028,9 +1101,10 @@ mod tests {
             doors: [rewrite, ours]
                 .map(|k| (key(k).as_str().to_string(), door.clone()))
                 .into(),
+            new_topic_door: None,
         }))
         .unwrap();
-        assert_eq!(f.door(rewrite).unwrap(), Some(door.as_path()));
+        assert_eq!(f.door(rewrite).unwrap(), Some(door));
         assert!(!f.refuses_cross_engine(rewrite).unwrap());
         assert!(f.refuses_cross_engine(other).unwrap());
         assert_eq!(f.door(ours).unwrap(), None);
@@ -1042,6 +1116,44 @@ mod tests {
         assert!(!f.door_due("i1"), "not before the retry interval");
         f.door_answered("i2", Handed::Accepted("o1".into()));
         assert!(!f.door_due("i2"));
+    }
+
+    /// #1778: a topic born on the new engine is asked through the door its
+    /// entry will have; one that moved there with no door still refuses.
+    #[test]
+    fn a_topic_born_on_the_new_engine_has_its_door_by_its_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("flag.sqlite");
+        let topic = |thread_id| SessionKey {
+            chat_id: -1001,
+            thread_id,
+        };
+        let config = |door: Option<&str>| EngineFlagConfig {
+            store: store.clone(),
+            topics: Vec::new(),
+            cross_engine: false,
+            doors: Default::default(),
+            new_topic_door: door.map(str::to_string),
+        };
+        for bad in ["door.sock", "/run/door.sock"] {
+            assert!(EngineFlag::open(Some(&config(Some(bad)))).is_err(), "{bad}");
+        }
+        let off = EngineFlag::open(Some(&config(None))).unwrap();
+        assert!(!off.takes_new_topics() && !off.has_doors());
+        let f = EngineFlag::open(Some(&config(Some("/run/t{thread}/door.sock")))).unwrap();
+        assert!(f.takes_new_topics() && f.has_doors());
+        assert_eq!(f.door(topic(8)).unwrap(), None, "still this engine's");
+        f.born_there(topic(8), "Garden").unwrap();
+        f.born_there(topic(8), "Garden").unwrap(); // the same update again
+        assert_eq!(f.door(topic(8)).unwrap(), Some("/run/t8/door.sock".into()));
+        assert!(!f.refuses_cross_engine(topic(8)).unwrap());
+        assert!(off.refuses_cross_engine(topic(8)).unwrap());
+        assert_eq!(f.born().unwrap(), [("-1001:8".into(), "Garden".into())]);
+        // One this engine already has stays here.
+        let mut driver = FlagStore::open(&store).unwrap();
+        driver.assign(&key(topic(9)), Engine::Old, now()).unwrap();
+        assert!(f.born_there(topic(9), "Other").is_err());
+        assert_eq!(f.door(topic(9)).unwrap(), None);
     }
 
     /// #1694: `session_receive` reads what the ledger gave this requester: a
@@ -1062,6 +1174,7 @@ mod tests {
             topics: Vec::new(),
             cross_engine: false,
             doors: Default::default(),
+            new_topic_door: None,
         }))
         .unwrap();
         let mut answered = |id: &str| {
@@ -1099,6 +1212,7 @@ mod tests {
             topics: Vec::new(),
             cross_engine: false,
             doors: Default::default(),
+            new_topic_door: None,
         }))
         .unwrap();
         const OTHER: SessionKey = SessionKey {

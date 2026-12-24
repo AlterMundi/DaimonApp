@@ -19,7 +19,7 @@ use crate::acceptance::Accepted;
 use crate::commands::{COMMAND_WAIT_MS, take_in, waiting_in};
 use crate::handover::{Handover, Step, StopOutcome, WriterEvidence};
 use crate::journal::{Admission, EntryPoint, IngressKind, JournalEntry};
-use crate::{ConversationKey, Engine, FlagError, Owner};
+use crate::{ConversationKey, Engine, FlagError, Owner, Waiting};
 
 /// 2: `obligations.epoch` and `obligations.withdrawn_at` (review r10)
 /// migrated onto stores created before them, and the ordered
@@ -494,6 +494,21 @@ impl FlagStore {
         Ok(())
     }
 
+    /// The conversations the new engine owns since they were created, with
+    /// the name each was registered under.
+    pub fn born_here(&self) -> Result<Vec<(ConversationKey, String)>, FlagError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.name FROM conversations c JOIN owners o ON o.conversation = c.id
+             WHERE o.engine = 'new' AND o.revision = 0 ORDER BY c.id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((ConversationKey::new(r.get::<_, String>(0)?), r.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// The conversation of the new engine a selector names: its key
     /// (`CHAT:THREAD`) or its name, case-insensitive, with or without a
     /// leading `#`. A selector in the form of a key is only a key, never
@@ -559,6 +574,30 @@ impl FlagStore {
                 owner_in(&self.conn, &key).map(|o| (key, o))
             })
             .collect()
+    }
+
+    /// The conversations of the new engine with journal items not applied.
+    /// Only counts, the moment of the oldest and whether the conversation was
+    /// born there (never moved): what each says stays in the store.
+    pub fn waiting(&self) -> Result<Vec<Waiting>, FlagError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.conversation, o.revision, COUNT(*), MIN(j.at),
+                    (SELECT name FROM conversations c WHERE c.id = o.conversation)
+             FROM owners o JOIN journal j ON j.conversation = o.conversation AND j.applied = 0
+             WHERE o.engine = 'new' GROUP BY o.conversation ORDER BY 4",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Waiting {
+                    conversation: ConversationKey::new(r.get::<_, String>(0)?),
+                    born_here: r.get::<_, i64>(1)? == 0,
+                    items: u(r.get(2)?),
+                    since: u(r.get(3)?),
+                    name: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// The handover in progress for a conversation, if any.

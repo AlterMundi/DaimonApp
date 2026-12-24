@@ -2052,7 +2052,13 @@ impl Store {
             "SELECT s.id FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
              WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1
              AND (?4 OR s.codex_thread_id IS NOT NULL)",
-            params![target.chat_id, target.thread_id, human, route.is_some()],
+            params![
+                target.chat_id,
+                target.thread_id,
+                human,
+                // One born on the new engine never had a native thread here.
+                route.is_some() || across
+            ],
             |r| r.get(0),
         )?;
         let raw: String = tx.query_row(

@@ -1078,8 +1078,14 @@ fn assign_owner(
         .split_once(':')
         .map_or("0", |(c, _)| c);
     let key = ConversationKey::new(format!("{chat}:{thread}"));
-    let error = match flag.with(|s| s.assign(&key, Engine::New, now())) {
-        Some(Ok(_)) => {
+    // Its name too: the topic has no entry yet to say it, and a request to it
+    // by name would find none (#1778).
+    let recorded = |s: &mut daimon_engine_flag::FlagStore| {
+        s.assign(&key, Engine::New, now())?;
+        s.register_conversation(&key, &t.name, now())
+    };
+    let error = match flag.with(recorded) {
+        Some(Ok(())) => {
             reports.hold(Known::TopicCreated(t.id.clone(), thread.clone()));
             return record(handle, reports).unwrap_or(false);
         }
