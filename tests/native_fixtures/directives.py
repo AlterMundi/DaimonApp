@@ -24,7 +24,7 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # clear, set:OBJECTIVE; N?CHANGE only at revision N).
         # worker=LABEL|PATH registers external work whose end is the file PATH.
         'record_add', 'topic_goal', 'worker',
-        'consulted_slow', 'goal', 'goal_clear', 'goal_read', 'hook_delay', 'env_probe', 'skill', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
+        'consulted_slow', 'goal', 'goal_clear', 'goal_read', 'hook_delay', 'env_probe', 'skill', 'mail', 'steer_silent', 'soak', 'hold_file', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
         'nested', 'result_only', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
         # #1680: a tool runs, silent, for the turn's whole wait; work left in
@@ -352,6 +352,24 @@ def shared_skill(spec, name):
     try:
         listed = m.tool('shared_skill', {})
         return f'{listed} {m.tool("shared_skill", {"name": name})}'
+    finally:
+        m.close()
+
+
+def tribe_mail(spec, text, refuses):
+    """mail=TEXT: the session reads the tribe's inbox and replies TEXT to its
+    latest message, with the server of its list. `refuses(tool)` as above."""
+    if not spec:
+        return 'no tribe mail'
+    m = Mcp(spec['command'], spec.get('args', []), refuses)
+    try:
+        ok, inbox = m.tool('messaging_inbox', {'channel_id': 'tribe', 'limit': 5})
+        if not ok:
+            return f'inbox refused: {inbox}'
+        latest = json.loads(inbox)['items'][-1]
+        ok, sent = m.tool('messaging_reply', {'channel_id': 'tribe', 'received_channel_id': 'tribe', 'message_id': latest['message_id'],
+                                              'send_id': str(uuid.uuid4()), 'text': text})
+        return f'read {latest["text"]!r}, reply {"sent" if ok else "refused"}: {sent}'
     finally:
         m.close()
 

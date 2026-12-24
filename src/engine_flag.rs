@@ -493,6 +493,13 @@ impl EngineFlag {
         Ok(self.with(|s| s.admitted(dedup))?.flatten())
     }
 
+    /// What people wrote lately to a conversation, the latest first.
+    pub(crate) fn written_to(&self, k: SessionKey) -> Result<Vec<JournalEntry>> {
+        Ok(self
+            .with(|s| s.written_to(&key(k), 200))?
+            .unwrap_or_default())
+    }
+
     /// The commands no entry takes any more, to answer in the app.
     pub(crate) fn closed_commands(&self) -> Result<Vec<ClosedCommand>> {
         Ok(self.with(|s| s.closed_commands(now()))?.unwrap_or_default())

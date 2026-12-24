@@ -44,7 +44,7 @@ pub(super) const OPERATIONS: &[(&str, &str)] = &[
     ),
     (
         "matrix_request",
-        "Send a signed Matrix request to the tribe.",
+        "Send the person's message, whole and as they wrote it, as a signed request to a member of the tribe ({selector: the member, words: that message or a part only it has, relation: new, amends or context, requests: the earlier request ids it amends or needs}). A message goes to one member, once.",
     ),
     ("matrix_status", "Read the status of a Matrix request."),
     (
@@ -140,6 +140,76 @@ fn conversation(raw: &str) -> Result<SessionKey> {
     Ok(SessionKey::new(chat.parse()?, Some(thread.parse()?)))
 }
 
+/// The one message the paired human wrote to this conversation that is `words`
+/// or has them, as the flag journal keeps it: a conversation of the new core
+/// has no turn of this engine to find an original by. What they forwarded, said
+/// by voice or sent with a file is not their written words alone, and is not
+/// sent on.
+fn written(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    words: &str,
+) -> Result<crate::interaction::SourceInput> {
+    let words = words.trim();
+    anyhow::ensure!(!words.is_empty(), "`words` is empty");
+    let mut found = app.shared.engine_flag.written_to(key)?;
+    let text = |p: &Value| {
+        let text = p["message"]["text"].as_str().or(p["text"].as_str());
+        text.map(str::to_owned)
+    };
+    found.retain(|e| {
+        let p = &e.payload;
+        let by = p["message"]["from"]["id"].as_i64().or(p["author"].as_i64());
+        by == Some(human)
+            && p["forwarded_origin"].is_null()
+            && p["voice"] != true
+            && p["files"].as_array().is_none_or(Vec::is_empty)
+            && text(p).is_some_and(|t| t.contains(words))
+    });
+    if found
+        .iter()
+        .any(|e| text(&e.payload).as_deref().map(str::trim) == Some(words))
+    {
+        found.retain(|e| text(&e.payload).as_deref().map(str::trim) == Some(words));
+    }
+    let [e] = &found[..] else {
+        bail!(
+            "{} of the person's latest messages here have those words: give words that only the one to send has, as they are written",
+            found.len()
+        );
+    };
+    let p = &e.payload;
+    let update = p["update_id"].as_i64();
+    let event = match update {
+        Some(update) => update.to_string(),
+        None => p["client_id"]
+            .as_str()
+            .context("A message with no identity")?
+            .to_owned(),
+    };
+    Ok(crate::interaction::SourceInput {
+        telegram_files: Vec::new(),
+        telegram_album_members: Vec::new(),
+        tribu_source: None,
+        transcription: None,
+        channel: match update {
+            Some(_) => format!("telegram:{}", app.shared.bot_id),
+            None => "conversation".into(),
+        },
+        event_id: event,
+        update_id: update,
+        human_id: human,
+        target_sessions: Vec::new(),
+        origin: crate::interaction::ReturnRoute {
+            chat_id: key.chat_id,
+            thread_id: key.thread_id,
+            message_id: p["message"]["message_id"].as_i64(),
+        },
+        text: text(p).unwrap_or_default(),
+    })
+}
+
 /// One call of a new-core conversation's `interaction_controller`.
 pub(super) async fn command(app: &App, human: i64, raw: &str) -> Result<Value> {
     anyhow::ensure!(raw.len() <= 20000, "Controller request too large");
@@ -208,7 +278,18 @@ pub(super) async fn command(app: &App, human: i64, raw: &str) -> Result<Value> {
             super::matrix::response_tool(app, key, human, &native, &physical, arguments, &closed)
                 .await
         }
-        "matrix_request" | "matrix_status" => {
+        "matrix_request" => {
+            let mut arguments = arguments;
+            let words = arguments
+                .as_object_mut()
+                .and_then(|a| a.remove("words"))
+                .and_then(|w| w.as_str().map(str::to_owned))
+                .context("matrix_request: `words` names the person's message to send")?;
+            let source = written(app, key, human, &words)?;
+            arguments["input_ref"] = match source.update_id {
+                Some(update) => json!(update),
+                None => json!(source.event_id),
+            };
             super::matrix::tool(
                 app,
                 key,
@@ -216,9 +297,13 @@ pub(super) async fn command(app: &App, human: i64, raw: &str) -> Result<Value> {
                 &native,
                 arguments,
                 &closed,
-                operation == "matrix_request",
+                true,
+                Some(source),
             )
             .await
+        }
+        "matrix_status" => {
+            super::matrix::tool(app, key, human, &native, arguments, &closed, false, None).await
         }
         "live_context" => super::dialogue::live_context(app, key, human, arguments).await,
         "goal_inspect" => super::goals::inspect(app, human, arguments).await,

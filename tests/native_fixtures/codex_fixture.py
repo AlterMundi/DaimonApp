@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, usage, working
+from directives import Native, aside, compose, controller, first_work, mark, parse, soak_mark, strip, tribe_mail, usage, working
 
 
 HOOK_KEY, HOOK_HASH = '/<session-flags>/config.toml:pre_tool_use:0:0', 'sha256:fixture'
@@ -180,6 +180,7 @@ class AppServer:
         # Full access runs every tool; any other sandbox asks, and `never` refuses.
         # Without one, the fixture's own configuration has no full access.
         self.ask = params.get('approvalPolicy') == 'never' and params.get('sandbox') != 'danger-full-access'
+        self.servers = servers
         self.use_servers(servers, self.ask)
         if params.get('cwd'):
             self.cwd = params['cwd']
@@ -189,6 +190,12 @@ class AppServer:
         a = tool.get('annotations') or {}
         free = a.get('readOnlyHint') or (a.get('destructiveHint') is False and a.get('openWorldHint') is False)
         return 'MCP tool call requires approval, but approval policy is never' if self.ask and not free else None
+
+    def unapproved(self, tool):
+        """As `refuses`, for a server of the list: its own approval counts."""
+        spec = self.servers['matrix_chat']
+        mode = (spec.get('tools') or {}).get(tool.get('name'), {}).get('approval_mode', spec.get('default_tools_approval_mode'))
+        return None if mode == 'approve' else self.refuses(tool)
 
     def interrupted(self, turn):
         """The input closed under a running turn: stored, never reported."""
@@ -625,6 +632,8 @@ class AppServer:
                            'params': {'threadId': self.thread['id'], 'turnId': tid, 'itemId': kind}})
             (self.state / 'approval.json').write_text(json.dumps([self.get(5) for _ in range(2)]))
         consulted, hook = controller(self.mcp, d, text, self.refuses)
+        if d.get('mail'):
+            hook = tribe_mail(self.servers.get('matrix_chat'), d['mail'], self.unapproved)
         steered, scripted = [], []
         # A held turn ends by itself only where the case restarts the worker.
         hold = bool(d.get('hold'))

@@ -754,7 +754,7 @@ pub(super) fn tool_call(
                 return Ok(capabilities);
             }
             if matches!(request.tool.as_str(),"interaction_matrix_request"|"interaction_matrix_status") {
-                return super::matrix::tool(&app,key,human,&bound.native_session,request.arguments,&closed,request.tool=="interaction_matrix_request").await;
+                return super::matrix::tool(&app,key,human,&bound.native_session,request.arguments,&closed,request.tool=="interaction_matrix_request",None).await;
             }
             if request.tool=="interaction_matrix_response" {
                 return super::matrix::response_tool(&app,key,human,&bound.native_session,&bound.native_turn,request.arguments,&closed).await;

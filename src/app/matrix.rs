@@ -148,6 +148,7 @@ struct Inspect {
     inbox_next: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn tool(
     app: &App,
     key: SessionKey,
@@ -156,6 +157,7 @@ pub(super) async fn tool(
     args: Value,
     closed: &CancellationToken,
     prepare: bool,
+    written: Option<crate::interaction::SourceInput>,
 ) -> Result<Value> {
     let profile = super::routing::profile(&app.shared)?;
     if profile.entry() != key || profile.human_id != human || profile.matrix_transport.is_none() {
@@ -320,7 +322,7 @@ pub(super) async fn tool(
         }
         _ => bail!("Explicit Matrix request relation required"),
     };
-    let selected = app.shared.store.interaction_matrix_prepare(
+    let selected = app.shared.store.interaction_matrix_prepare_of(
         key,
         human,
         native,
@@ -329,6 +331,7 @@ pub(super) async fn tool(
         &target.name,
         &target.destination,
         relation,
+        written,
         closed,
     )?;
     let id = selected["request"]["id"]

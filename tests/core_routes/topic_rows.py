@@ -15,6 +15,8 @@ C. the session itself asks another conversation and sets and ends its own
 M. a topic's sessions have the servers of its list and no other, also after
    a restart and in a new session; one that the old engine gave the topic and
    its list lacks holds the move.
+X. a topic whose list has the tribe's mail reads its inbox and answers, only
+   with the grant of the body the list names; without it its turns go on.
 H. each topic gets its own Home grant: one without a grant has no publisher.
 P. the account pool's seat is the only way to pay a topic's Claude has, and
    it stays with the session across a restart.
@@ -49,6 +51,7 @@ import contextlib
 import json
 import os
 import pathlib
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -412,6 +415,92 @@ def listed(root, servers):
     path.write_text(json.dumps({'servers': servers}))
     path.chmod(0o600)
     return str(path)
+
+
+MAIL = """#!%s
+# The messaging server of a Matrix body, as `daimon_matrix.agent_chat` answers:
+# its inbox has one letter, and it keeps what it is asked with its own command.
+import json, pathlib, sys
+here = pathlib.Path(__file__).parent
+letter = {'message_id': '11111111-1111-4111-8111-111111111111', 'author': {'being_ref': 'dm:being:v1:peer'}, 'text': 'Which rope?'}
+for line in sys.stdin:
+    msg = json.loads(line)
+    if 'id' not in msg:
+        continue
+    said = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'mail', 'version': '1'}}
+    if msg['method'] == 'tools/list':
+        said = {'tools': [{'name': 'messaging_' + n, 'inputSchema': {'type': 'object'}} for n in ('inbox', 'reply', 'send', 'delivery')]}
+    elif msg['method'] == 'tools/call':
+        name, given = msg['params']['name'], msg['params'].get('arguments')
+        ok = name.startswith('messaging_')
+        if ok:
+            with open(here / 'asked.jsonl', 'a') as f:
+                f.write(json.dumps([sys.argv[1:], name, given]) + '\\n')
+        answer = {'items': [letter]} if name == 'messaging_inbox' else {'delivery': 'signed'}
+        said = {'content': [{'type': 'text', 'text': json.dumps(answer) if ok else 'unknown tool'}], 'isError': not ok}
+    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': said}), flush=True)
+"""
+
+
+def tribe_mail():
+    """The mail of the tribe as a topic of the new core has it: the owner's
+    server, given only while its grant is of the body the list names. Another
+    body's grant leaves it out, which the health says, and the turns go on."""
+    with tempfile.TemporaryDirectory(prefix='core-mail-') as tmp:
+        here = pathlib.Path(tmp)
+        door = socket.socket(socket.AF_UNIX)
+        door.bind(str(here / 'matrix.sock'))
+        door.listen()
+        program = here / 'python'
+        program.write_text(MAIL % sys.executable)
+        program.chmod(0o700)
+
+        def private(name, value):
+            path = here / name
+            path.write_text(json.dumps(value))
+            path.chmod(0o600)
+            return str(path)
+
+        def client(name, body):
+            return private(name, {
+                'schema': 'dm.local.client-config/v3', 'runtime_id': 'rt',
+                'expected_server': {'body_ref': 'r', 'embodiment_id': body, 'incarnation_id': 'i', 'principal_id': 'p'},
+                'capability': {'schema': 'dm.local.capability/v2', 'status': 'active',
+                               'methods': [f'messaging.{m}' for m in ('send', 'inbox', 'reply', 'delivery')],
+                               'validity': {'mode': 'until-revoked', 'not_before_ms': 1}}})
+        observation = private('observation.json', {'source': {'being_ref': 'b', 'embodiment_id': 'codex-body'},
+                                                   'observation': {'client_config': client('observed.json', 'codex-body'),
+                                                                   'socket': str(here / 'matrix.sock')}})
+        binding = private('binding.json', {'schema': 'dm.agent-chat.binding/v1', 'socket': str(here / 'matrix.sock'),
+                                           'client_config': client('client.json', 'codex-body')})
+        connection = private('connection.json', {'command': [str(program), '-I', '-m', 'daimon_matrix.agent_chat', '--binding', binding]})
+        chosen = [{'name': 'matrix_chat', 'harnesses': ['codex'], 'custody': {
+            'kind': 'matrix_chat', 'connection': connection, 'observation': observation, 'being_ref': 'b',
+            'embodiment_id': 'codex-body', 'incarnation_id': 'i'}}]
+        with topic('codex', lambda root: {'mcp_servers': listed(root, chosen)}) as x:
+            def server():
+                return next(s for s in x.health()['mcp_servers']['servers'] if s['name'] == 'matrix_chat')
+
+            def asked():
+                path = here / 'asked.jsonl'
+                return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+            for n, when in enumerate(('at first', 'after a restart'), 1):
+                x.say(f'Answer the tribe {when} [fixture:mail=The blue one]')
+                wait('the letter is read and answered', lambda: x.texts(when) and settled(x, when))
+                [said] = x.texts(when)
+                assert "read 'Which rope?', reply sent" in said, said
+                assert server()['state'] == 'configured' and len(asked()) == 2 * n, (server(), asked())
+                x.restart()
+            line, name, sent = asked()[-1]
+            assert line[-3:] == ['--binding', binding, 'mcp'] and name == 'messaging_reply', asked()
+            assert (sent['text'], sent['message_id'][:8]) == ('The blue one', '11111111'), sent
+            client('client.json', 'another-body')
+            x.restart()
+            x.say('With the grant of another body [fixture:mail=The red one]')
+            wait('its turn goes on', lambda: settled(x, 'With the grant of another body'))
+            assert x.texts('no tribe mail') and len(asked()) == 4, asked()
+            assert server()['state'] == 'left_out' and 'not of the selected body' in server()['reason'], server()
+        door.close()
 
 
 def used(x):
@@ -962,6 +1051,7 @@ if __name__ == '__main__':
          ('M Codex: every session of the topic has the servers of its list', lambda: servers('codex')),
          ('M Claude: a server the old engine gave and the entry lacks holds the move', lambda: moved_servers('claude-agent-sdk')),
          ('M Codex: a server the old engine gave and the entry lacks holds the move', lambda: moved_servers('codex')),
+         ("X Codex: its session reads the tribe's inbox and answers as the body it has the grant of, and as no other", tribe_mail),
          ('H Codex: a topic gets its own Home grant, another gets none', home_grants),
          ("P Claude: the pool's seat is the only way to pay, across a restart", seat),
          ('T Claude: a server that does not connect is told to the model each turn and once to the person', lambda: server_down('claude-agent-sdk')),

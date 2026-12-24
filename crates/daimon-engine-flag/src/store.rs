@@ -1319,6 +1319,22 @@ impl FlagStore {
         Ok(found)
     }
 
+    /// What people wrote to a conversation, the latest first, whichever
+    /// engine took it: at most `limit`, of what the journal still keeps.
+    pub fn written_to(
+        &self,
+        key: &ConversationKey,
+        limit: u32,
+    ) -> Result<Vec<JournalEntry>, FlagError> {
+        entries(
+            &self.conn,
+            &format!(
+                "SELECT {ENTRY_COLUMNS} FROM journal WHERE conversation = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT ?3"
+            ),
+            &[&key.as_str(), &IngressKind::Human.as_str(), &limit],
+        )
+    }
+
     /// The engine durably applied the item (its original is accepted, its
     /// control done).
     pub fn ack(&mut self, engine: Engine, seq: u64) -> Result<(), FlagError> {
