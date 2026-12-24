@@ -2698,12 +2698,13 @@ impl App {
                     });
                 }
                 BridgeCommand::Unsupported { command } => {
-                    self.send_status(
-                        message.chat.id,
-                        message.message_thread_id,
-                        &format!("{command} is not applicable in Telegram."),
-                    )
-                    .await?;
+                    let text = match command.as_str() {
+                        "/resume" => "This topic is still on the former engine, which has no /resume. /stop resume lets retained work go on.".to_owned(),
+                        "/renew" => "This topic is still on the former engine, which has no /renew. /new opens a new session here.".to_owned(),
+                        _ => format!("{command} is not applicable in Telegram."),
+                    };
+                    self.send_status(message.chat.id, message.message_thread_id, &text)
+                        .await?;
                 }
             },
         }

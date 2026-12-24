@@ -235,6 +235,20 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the topic of this human has a session here and nothing of it
+    /// runs or is held: only then it moves to the new core at its message.
+    pub(crate) fn topic_at_rest(&self, key: SessionKey, human: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let session: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2 AND creator_user_id=?3",
+                params![key.chat_id, key.thread_id, human],
+                |r| r.get(0),
+            )
+            .optional()?;
+        session.map_or(Ok(false), |id| idle_on(&conn, key, id))
+    }
+
     /// The recorded migration and its current readback, if the ID is known for
     /// this topic and owner.
     pub(crate) fn workspace_migration(

@@ -131,6 +131,10 @@ pub struct Accepted {
     /// The class whose report it was; none under a report of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<String>,
+    /// Under its class's report, the digest of the topic's own, where its uses
+    /// were measured and its class computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_report_sha256: Option<String>,
 }
 
 /// What a topic's report says of its class.
@@ -138,6 +142,8 @@ pub struct Accepted {
 pub struct InClass {
     /// The class: what a topic of it uses, in one spelling.
     pub id: String,
+    /// The digest of the report that says so.
+    pub report_sha256: String,
     /// The class's acceptance, when no topic of it was judged yet: this
     /// report's own judgement, which asks nothing that is only this topic's.
     pub judged: Result<Accepted, String>,
@@ -361,6 +367,7 @@ fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result
             words,
             until: report.made_at.saturating_add(VALID_MS),
             class: None,
+            topic_report_sha256: None,
         });
     }
     Err(format!(
@@ -497,7 +504,11 @@ fn classed(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Resul
         class: Some(id.clone()),
         ..accepted
     });
-    Ok(InClass { id, judged })
+    Ok(InClass {
+        id,
+        report_sha256: catalogue_sha256(text),
+        judged,
+    })
 }
 
 /// The class of the topic a report is of, and what its judgement says for

@@ -241,6 +241,9 @@ pub(crate) struct Socket {
     pub config: Arc<Config>,
     pub flag: Arc<Flag>,
     pub gate: Arc<StartGate>,
+    /// Why the Matrix body the conversation signs as is not verified now
+    /// (binding.rs): nothing new is signed meanwhile.
+    pub unverified: Box<dyn Fn() -> Option<String> + Send + Sync>,
     pub publisher: Arc<Publisher>,
 }
 
@@ -263,6 +266,9 @@ impl Socket {
             Err("a Stop the journal held at start is applied first".to_string())
         };
         let refused = admission.as_ref().err().cloned();
+        let unverified = (self.unverified)();
+        let refused = refused
+            .or(unverified.map(|why| format!("its Matrix body is not verified now ({why})")));
         #[cfg(test)]
         tests::between();
         let (p, selected) = (self.publisher.clone(), command.to_owned());

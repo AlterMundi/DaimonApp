@@ -149,6 +149,23 @@ impl Store {
         let (session, _) = super::super::presentation::entry_on(&conn, human, entry)?;
         daimon_publication::receipt(&conn, human, session, cfg, id)
     }
+    /// Whether this store committed that publication, or a part of that group.
+    pub(crate) fn matrix_publication_held(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        name: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (session, _) = super::super::presentation::entry_on(&conn, human, entry)?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversation_matrix_publications
+             WHERE human_id=?1 AND entry_session=?2
+               AND (publication_id=?3 OR json_extract(request,'$.binding_sha256')=?3))",
+            (human, session, name),
+            |r| r.get(0),
+        )?)
+    }
     pub(crate) fn matrix_publications(
         &self,
         human: i64,

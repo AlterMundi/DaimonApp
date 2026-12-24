@@ -314,6 +314,11 @@ pub struct OpenReq {
 pub trait Backend {
     /// Harness name (informative).
     fn harness(&self) -> &'static str;
+    /// The profile's name in the owner's list ([`crate::HARNESSES`]) and for
+    /// the labels: the kit asks for it here, once, for every use.
+    fn listed_as(&self, _profile: &str) -> &'static str {
+        self.harness()
+    }
     /// The capabilities of a profile, or `None` for an unknown profile.
     fn capabilities(&self, profile: &str) -> Option<Capabilities>;
     /// The profile's harness runs the owner's MCP servers (#1630) and, with
@@ -534,6 +539,8 @@ mod usage_tests;
 pub struct Kit {
     /// The adapter's configuration.
     pub args: Args,
+    /// The harness's name in the owner's list ([`Backend::listed_as`]).
+    pub(crate) listed_as: &'static str,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     backlog: VecDeque<Msg>,
@@ -557,6 +564,10 @@ pub struct Kit {
     /// The servers the harness says that it has not connected now
     /// ([`Kit::mcp_connected`]): each prompt tells the model.
     pub not_connected: Vec<String>,
+    /// When the Matrix body was last checked, and how many looks in a row were
+    /// against it ([`Kit::watch_body`]).
+    pub(crate) body_look: Option<Instant>,
+    pub(crate) body_against: u32,
     /// The session's standing text but the offer ([`Kit::standing_for`]).
     pub(crate) composer: Option<crate::context::Composer>,
     /// The latest reading of each usage window.
@@ -1054,7 +1065,8 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             env,
             secrets,
             tools,
-        }) => launch::main(&command, &env, &secrets, &tools),
+            signs_as,
+        }) => launch::main(&command, &env, &secrets, &tools, signs_as),
         Ok(Mode::Hook { socket, event }) => bridge::hook_main(&socket, &event),
         Ok(Mode::Supervise(program)) => crate::child::supervise(&program),
         Ok(Mode::Adapter(args))
@@ -1062,6 +1074,17 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
         {
             eprintln!(
                 "profile {} takes no MCP server list: its harness is not proven to start only the listed servers",
+                args.profile
+            );
+            2
+        }
+        // A name no list can hold would select nothing, and watch no body.
+        Ok(Mode::Adapter(args))
+            if args.servers.is_some()
+                && !crate::HARNESSES.contains(&backend.listed_as(&args.profile)) =>
+        {
+            eprintln!(
+                "profile {} has no name in the owner's list of MCP servers",
                 args.profile
             );
             2
@@ -1114,6 +1137,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
     let mut kit = Kit {
         wanted_model: args.option("model").map(String::from),
         native_home: None,
+        listed_as: b.listed_as(&args.profile),
         args,
         tx: tx.clone(),
         rx,
@@ -1125,6 +1149,8 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         from_person: false,
         prepared: std::sync::Mutex::new(None),
         not_connected: Vec::new(),
+        body_look: None,
+        body_against: 0,
         composer: None,
         usage: Vec::new(),
     };
@@ -1576,6 +1602,7 @@ impl<B: Backend> Driver<B> {
             }
             self.flush_progress(false);
             self.alive(None);
+            self.kit.watch_body();
         }
     }
 
@@ -1935,9 +1962,7 @@ impl<B: Backend> Driver<B> {
         // for a DMK binding they accepted, and the DMK write line only for a
         // curation route they give; the harness then starts with this same
         // offer.
-        let offer = self
-            .kit
-            .mcp_servers(self.b.harness(), &req.mcp, &req.conversation);
+        let offer = self.kit.mcp_servers(&req.mcp, &req.conversation);
         let taken = self.b.takes_mcp_servers(&self.kit.args.profile);
         let servers = self.kit.args.servers.as_ref();
         let mut composer = crate::context::Composer {
@@ -1947,7 +1972,7 @@ impl<B: Backend> Driver<B> {
                 .clone()
                 .unwrap_or_else(|| self.identity.clone()),
             base: self.config.base_context.clone(),
-            harness: self.b.harness().into(),
+            harness: self.kit.listed_as.into(),
             profile: self.kit.args.profile.clone(),
             version: self.kit.version.clone(),
             model: self.kit.args.option("model").map(String::from),
@@ -2271,7 +2296,7 @@ impl<B: Backend> Driver<B> {
             (!self.journal.taken() && self.b.identity_in_prompt()).then(|| self.standing());
         let served = self.kit.served();
         let to = render::Receiver {
-            harness: self.b.harness(),
+            harness: self.kit.listed_as,
             identity: identity.as_deref(),
             base: served.as_ref(),
         };

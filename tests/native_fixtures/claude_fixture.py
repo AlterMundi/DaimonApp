@@ -18,7 +18,7 @@ import time
 import uuid
 
 from codex_fixture import ask_server
-from directives import Mcp, Native, after_steer, aside, compose, controller, first_work, mark, parse, soak_mark, strip, usage, working
+from directives import Mcp, Native, after_steer, aside, compose, controller, first_work, mark, parse, signed, soak_mark, strip, usage, working
 
 SAMPLE = pathlib.Path(__file__).resolve().parents[2] / 'adapters/claude-contract/tests/samples/claude-tasks.json'
 
@@ -228,6 +228,7 @@ class Harness:
         if continuation and self.native.record.get('tool_steps'):
             self.work()
         consulted, hook = controller(self.mcp, d, text)
+        hook = signed(self.servers, d, hook)
         steered = []
         # A held turn ends by itself only where the case restarts the worker.
         hold = bool(d.get('hold'))

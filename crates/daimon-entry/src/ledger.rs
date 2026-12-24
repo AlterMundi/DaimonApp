@@ -21,15 +21,16 @@
 //!   (`door::take`). No old engine is between them; answers come back as
 //!   the same ledger events.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use daimon_core::engine::{GIVEN_AGAIN, Incoming, ReturnKey};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, Timestamp};
 use daimon_core::model::{
     Audience, Author, CommissionState, ConsultScope, Consultation, ConsultationState, InputKind,
-    ON_ANOTHERS_WORDS, Report, ReportState, ReturnAddress, Surface, Visibility, WordsOf,
+    ON_ANOTHERS_WORDS, Phase, Report, ReportState, ReturnAddress, Surface, Visibility, WordsOf,
 };
 use daimon_core::observe::{LogicalAnswer, Observation, OriginalView};
 use daimon_core::{Core, CoreError};
@@ -38,8 +39,9 @@ use daimon_engine_flag::{
 };
 use serde_json::{Value, json};
 
+use crate::binding::Body;
 use crate::door::{self, SessionRequest};
-use crate::{Config, Flag, call, now};
+use crate::{Config, Flag, Reports, call, now};
 
 static LEDGER: OnceLock<Arc<Flag>> = OnceLock::new();
 
@@ -66,7 +68,13 @@ pub(crate) fn withdraw_requested_by(conv: &str) -> Result<(), CoreError> {
 /// One pass of the ledger's work. The whole history is read only once the
 /// core's outbox went on from `read`, where the last pass that wrote all it
 /// had to left it.
-pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag, read: &mut Option<u64>) {
+pub(crate) fn pass(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    reports: &Reports,
+    read: &mut Option<u64>,
+) {
     let after = *read;
     let asking = LEDGER.get().filter(|_| config.ask_outside).cloned();
     let home = config.conversation.id.clone();
@@ -91,7 +99,7 @@ pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag, read: &mut
     });
     // Both are attempted; the history is read again until both wrote.
     if let Some((at, view, published)) = news.flatten()
-        && emit_answers(&view, flag)
+        && emit_answers_as(&view, flag, || Signer::of(reports))
         && published
     {
         *read = Some(at);
@@ -276,6 +284,75 @@ fn direct_obligation(c: &Consultation, r: &Request, to: &ConversationKey) -> (Ob
     (o, content)
 }
 
+/// Whether the request came over Matrix, from another body of the being (`/we`):
+/// the Gateway wrote it here for the conversation that is the asked body, and
+/// takes its answer back, signed as that body.
+fn over_matrix(o: &Obligation) -> bool {
+    o.requester
+        .as_str()
+        .starts_with(daimon_engine_flag::OVER_MATRIX)
+}
+
+/// Which body this conversation answers as.
+enum Signer {
+    /// Its adapter has not said since it was started (an entry that started
+    /// again before it wrote the answer).
+    Unsaid,
+    /// As its adapter verified it; None: its owner selected none.
+    Said(Option<Body>),
+}
+
+/// How long an answer waits for its adapter to say which body it was.
+const UNSAID: Duration = Duration::from_secs(60);
+
+impl Signer {
+    fn of(reports: &Reports) -> Self {
+        match reports.latest("mcp-servers.json") {
+            Some(report) => Self::Said(crate::binding::of(&report)),
+            // Without a list no adapter reports, and there is no body.
+            None if !reports.lists_servers() => Self::Said(None),
+            None => Self::Unsaid,
+        }
+    }
+
+    /// What the answers to `obligation` say of it: the Gateway signs them only
+    /// as that body, and only when it was verified. None: they wait, as an
+    /// answer never says of its body what nobody knows.
+    fn answered_as(self, obligation: &str) -> Option<Value> {
+        static WAITS: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+        let Ok(mut waits) = WAITS.lock() else {
+            return None;
+        };
+        match self {
+            Self::Said(body) => {
+                waits.remove(obligation);
+                Some(body.map_or(
+                    Value::Null,
+                    |b| json!({"embodiment_id": b.embodiment, "unverified": b.unverified}),
+                ))
+            }
+            Self::Unsaid => {
+                let since = waits.entry(obligation.into()).or_insert_with(Instant::now);
+                (since.elapsed() >= UNSAID).then(|| {
+                    json!({"unverified": "its entry started again before it wrote this answer, and no session of it has verified the body since"})
+                })
+            }
+        }
+    }
+}
+
+/// How the last turn that had a request ended, when it ended with no answer:
+/// nobody works on it any more.
+fn ended(last: &OriginalView) -> Option<&'static str> {
+    match last.phase {
+        Phase::Interrupted => Some("stopped"),
+        Phase::Unanswered { .. } => Some("no_answer"),
+        Phase::Uncertain { .. } => Some("unknown"),
+        Phase::Reconciliation { .. } => Some("quota"),
+        _ => None,
+    }
+}
+
 /// What this entry already took of the direct requests (#1778), and the
 /// last reason one still waits, said once. A restart takes again: the
 /// reception is idempotent under the request's instruction.
@@ -310,10 +387,14 @@ fn take_direct(handle: &HostHandle, config: &Config, flag: &Flag) {
             .with(|s| s.conversation_named(o.requester.as_str()))
             .and_then(Result::ok)
             .flatten()
-            .map(|(_, n)| n);
+            .map(|(_, n)| n)
+            .or_else(|| {
+                let of = o.author["from_name"].as_str();
+                of.filter(|_| over_matrix(&o)).map(str::to_owned)
+            });
         let request: Result<SessionRequest, _> = serde_json::from_value(json!({
             "instruction": o.instruction, "text": content["text"], "from": o.requester.as_str(),
-            "from_name": name, "obligation": o.id, "to": home, "parent": null,
+            "from_name": name, "obligation": o.id, "to": home, "parent": content["parent"],
             "report_to_topic": content["report_to_topic"].as_bool().unwrap_or(false),
         }));
         let Ok(request) = request else { continue };
@@ -815,7 +896,13 @@ fn words_of(mut body: Value, another: bool) -> Value {
 
 /// Executor: one event per logical answer to an attributed request, and one
 /// per report no answer carries. False when one is still to be written.
+#[cfg(test)]
 fn emit_answers(view: &Observation, flag: &Flag) -> bool {
+    emit_answers_as(view, flag, || Signer::Said(None))
+}
+
+/// [`emit_answers`], with the body the conversation is now.
+fn emit_answers_as(view: &Observation, flag: &Flag, signer: impl Fn() -> Signer) -> bool {
     let mut all = true;
     for original in &view.originals {
         let Some(instruction) = original
@@ -846,11 +933,10 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
         let mut events: Vec<(EventKind, String, Value)> = Vec::new();
         let mut carried: Vec<String> = Vec::new();
         // Its own answers, then those to the core's reminders of it.
-        for o in view
-            .originals
-            .iter()
+        let asked: Vec<&OriginalView> = (view.originals.iter())
             .filter(|o| requested(view, o).is_some_and(|r| r.id == original.id))
-        {
+            .collect();
+        for o in &asked {
             for answer in view.logical_answers(&o.id) {
                 if carried.contains(&answer.result) {
                     continue;
@@ -883,8 +969,44 @@ fn emit_answers(view: &Observation, flag: &Flag) -> bool {
                 events.push((reported(r.state), format!("report:{n}"), body));
             }
         }
+        // Between bodies nobody reminds it or asks again: that it ended with
+        // no answer is said, once.
+        let over = (asked.last().filter(|_| over_matrix(&o)))
+            .filter(|last| view.logical_answers(&last.id).is_empty())
+            .and_then(|last| Some((ended(last)?, last.id.as_str())));
+        // As the body it was when it answered: what is written stays so.
+        let written: BTreeSet<String> = if over_matrix(&o) && !(events.is_empty() && over.is_none())
+        {
+            let Some(Ok(written)) = flag.with(|s| s.obligation_events(&o.requester)) else {
+                all = false;
+                continue;
+            };
+            let written: BTreeSet<String> = written.into_iter().map(|e| e.event_id).collect();
+            events.retain(|(_, suffix, _)| !written.contains(&format!("{obligation}:{suffix}")));
+            if !events.is_empty() {
+                if let Some(signed) = signer().answered_as(obligation) {
+                    for (_, _, said) in &mut events {
+                        said["answered_as"] = signed.clone();
+                    }
+                } else {
+                    all = false;
+                    continue;
+                }
+            }
+            if let Some((how, last)) = over {
+                let body =
+                    json!({"text": "", "ended": how, "history": format!("core:{}", original.id)});
+                events.push((EventKind::Completed, format!("ended:{last}"), body));
+            }
+            written
+        } else {
+            BTreeSet::new()
+        };
         for (kind, suffix, body) in events {
             let event = format!("{obligation}:{suffix}");
+            if written.contains(&event) {
+                continue;
+            }
             let r = flag.with(|s| {
                 s.register_obligation(&o, now())?;
                 s.emit(obligation, &event, kind, &body, Engine::New, now())
@@ -1270,6 +1392,72 @@ mod tests {
         let flag = flag();
         assert!(emit_answers(&view, &flag));
         assert_eq!(events(&flag).len(), 1);
+    }
+
+    /// A request over Matrix that ends with no answer is told so once, and how:
+    /// nobody else would ask again. Between conversations nothing is added, as
+    /// the core that asked checks it.
+    #[test]
+    fn a_request_over_matrix_that_ends_with_no_answer_says_so_once() {
+        use daimon_core::model::{InterruptCause, TurnResult};
+        let requested = TurnResult::interrupted(InterruptCause::Requested);
+        let quota = InterruptCause::QuotaAfterWork { observed_spend: 1 };
+        for (asker, result, how) in [
+            ("matrix:e", requested.clone(), Some("stopped")),
+            ("matrix:e", TurnResult::interrupted(quota), Some("quota")),
+            ("matrix:e", TurnResult::Uncertain, Some("unknown")),
+            (
+                "matrix:e",
+                TurnResult::completed(Vec::new()),
+                Some("no_answer"),
+            ),
+            ("100:7", requested, None),
+        ] {
+            let mut s = sim::Sim::new();
+            let sid = s.conversation("100:8", "h");
+            s.request_from("100:8", "is it ready?", asks(asker, "r1"));
+            let (turn, _) = s.start(&sid);
+            let flag = flag();
+            assert!(emit_answers(&s.obs(), &flag));
+            assert!(events(&flag).is_empty(), "it is at work");
+            s.outcome(&sid, &turn, result);
+            for _ in 0..2 {
+                assert!(emit_answers(&s.obs(), &flag));
+            }
+            let got = events(&flag);
+            let got: Vec<_> = got.iter().map(|e| e.body["ended"].as_str()).collect();
+            assert_eq!(got, how.map(Some).into_iter().collect::<Vec<_>>());
+        }
+    }
+
+    /// An answer over Matrix waits until the adapter says which body it was,
+    /// and is not given another reason than the true one if it never does.
+    #[test]
+    fn an_answer_over_matrix_never_says_of_its_body_what_is_not_known() {
+        let mut s = sim::Sim::new();
+        let sid = s.conversation("100:8", "h");
+        s.request_from("100:8", "is it ready?", asks("matrix:e", "r1"));
+        s.serve(&sid, "yes");
+        let flag = flag();
+        assert!(!emit_answers_as(&s.obs(), &flag, || Signer::Unsaid));
+        assert!(events(&flag).is_empty());
+        let body = || {
+            Signer::Said(Some(Body {
+                unverified: None,
+                stale: false,
+                embodiment: Some("b".into()),
+            }))
+        };
+        assert!(emit_answers_as(&s.obs(), &flag, body));
+        // What is written stays so, whatever the adapter says later.
+        assert!(emit_answers_as(&s.obs(), &flag, || Signer::Unsaid));
+        let [e] = &events(&flag)[..] else {
+            panic!("not one event");
+        };
+        assert_eq!(
+            e.body["answered_as"],
+            json!({"embodiment_id": "b", "unverified": null})
+        );
     }
 
     /// #1694: requests of two conversations that waited together get a turn

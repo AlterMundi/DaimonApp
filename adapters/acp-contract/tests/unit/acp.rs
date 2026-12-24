@@ -286,3 +286,16 @@ fn a_daemon_allowed_between_prompts_keeps_a_later_prompt_from_rest() {
         assert!(acp.own_daemons.is_empty(), "{name}");
     }
 }
+
+/// The name the owner's list, the offer and the watch of the Matrix body use
+/// is the one of the harness, never the contract's.
+#[test]
+fn the_owners_list_can_name_every_agent() {
+    use daimon_adapter_kit::HARNESSES;
+    for profile in AGENTS {
+        assert_eq!(Acp::default().listed_as(profile), profile);
+        assert!(HARNESSES.contains(&profile), "{profile}");
+    }
+    let muse = crate::muse::Muse::default().listed_as("muse");
+    assert!(HARNESSES.contains(&muse));
+}

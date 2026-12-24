@@ -156,8 +156,8 @@ impl Store {
         Ok(())
     }
 
-    /// Freeze selected original content, destination and return scope atomically.
-    /// There is no native write or receiving model call at this boundary.
+    /// [`Self::interaction_matrix_prepare_of`] for an original of this engine.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn interaction_matrix_prepare(
         &self,
@@ -169,6 +169,38 @@ impl Store {
         label: &str,
         destination: &MatrixDestination,
         relation: RequestRelation,
+        closed: &tokio_util::sync::CancellationToken,
+    ) -> Result<Value> {
+        self.interaction_matrix_prepare_of(
+            entry,
+            human,
+            native,
+            reference,
+            channel,
+            label,
+            destination,
+            relation,
+            None,
+            closed,
+        )
+    }
+
+    /// Freeze selected original content, destination and return scope atomically.
+    /// There is no native write or receiving model call at this boundary.
+    /// `written`: the original as the flag journal keeps it, for a conversation
+    /// of the new core, which has no turn of this engine to find it by.
+    #[allow(clippy::too_many_arguments)]
+    pub fn interaction_matrix_prepare_of(
+        &self,
+        entry: SessionKey,
+        human: i64,
+        native: &str,
+        reference: &InputReference,
+        channel: &str,
+        label: &str,
+        destination: &MatrixDestination,
+        relation: RequestRelation,
+        written: Option<crate::interaction::SourceInput>,
         closed: &tokio_util::sync::CancellationToken,
     ) -> Result<Value> {
         reference.validate()?;
@@ -211,9 +243,19 @@ impl Store {
             result["new_request"] = json!(false);
             return Ok(result);
         }
-        let (source, _) =
-            super::dialogue::original_on(&tx, entry, human, native, reference, channel, false)?;
-        if let InputReference::Conversation(input) = reference
+        let journaled = written.is_some();
+        let source = match written {
+            Some(source) => {
+                unclaimed_on(&tx, human, &source_channel, &event, reference.update())?;
+                source
+            }
+            None => {
+                super::dialogue::original_on(&tx, entry, human, native, reference, channel, false)?
+                    .0
+            }
+        };
+        if !journaled
+            && let InputReference::Conversation(input) = reference
             && super::conversation_inputs::read_on(&tx, input, human)?
                 .visual
                 .is_some()
@@ -273,7 +315,7 @@ impl Store {
             "label":label,"relation":relation,"parents":parents});
         request["binding"] = json!(digest(&request));
         tx.execute("INSERT INTO interaction_matrix_requests(id,human_id,entry_session,source_channel,source_event,telegram_update,doc,phase,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'awaiting_execution',?8)",params![id,human,session,source_channel,event,reference.update(),request.to_string(),now_string()])?;
-        if let InputReference::Conversation(input) = reference {
+        if !journaled && let InputReference::Conversation(input) = reference {
             // Consuming the original is atomic with the whole external plan.
             tx.execute("UPDATE conversation_inputs SET phase='matrix_requested' WHERE id=?1 AND human_id=?2",params![input,human])?;
         }

@@ -67,6 +67,8 @@ PY
   if (( media_attempt > 0 || added_source )); then
     run_apt 35 update || continue
   fi
+  # An install cut by its time limit leaves dpkg half way, and every later one refuses.
+  if (( media_attempt > 0 )); then timeout 60s sudo dpkg --configure -a || true; fi
   media_attempt=$((media_attempt + 1))
   if run_apt 80 install -y --no-install-recommends ffmpeg; then
     ffmpeg -version >/dev/null

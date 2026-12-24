@@ -56,7 +56,7 @@ use crate::store::{DocWrite, Store};
 use crate::wake::Wake;
 
 pub use arbiter::{ArbiterQuota, ArbiterUse};
-pub use commission::Blocked;
+pub use commission::{Blocked, Ended, Settled};
 pub(crate) use control::renewed_key;
 pub use control::{
     ControllerToken, GoalChange, GoalReport, HumanGoal, NewConversation, human_renew_reason,

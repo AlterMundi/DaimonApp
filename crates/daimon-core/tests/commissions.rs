@@ -10,11 +10,12 @@ use daimon_core::contract::{
     AdapterEvent, BackgroundSupport, Capabilities, ContinuationDecision, ControllerOp,
     ControllerRefusal, ControllerReply, Request, TaskEnded, TurnInput, WaitCondition,
 };
-use daimon_core::engine::Watch;
+use daimon_core::engine::{Ended, Incoming, Watch};
 use daimon_core::ids::{RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
-    Author, CommissionState, ConsultScope, Consultation, ConsultationState, DeliveryKind,
-    InterruptCause, RefusalReason, ReportState, TurnResult, Visibility,
+    Audience, Author, CommissionState, ConsultScope, Consultation, ConsultationState, DeliveryKind,
+    InputKind, InterruptCause, RefusalReason, ReportState, ReturnAddress, Surface, TurnResult,
+    Visibility, WakeClass,
 };
 use daimon_core::{Core, Store};
 use serde_json::json;
@@ -330,6 +331,27 @@ fn for_person(s: &mut Sim, sid: &SessionId, turn: &TurnId, what: &str, why: &str
     }
 }
 
+/// A text of the person's in Telegram, not received yet.
+fn person_says(conv: &str, text: &str, key: &str) -> Incoming {
+    Incoming {
+        conversation: c(conv),
+        author: human(),
+        surface: Surface::Telegram,
+        kind: InputKind::Text,
+        text: text.into(),
+        attachments: Vec::new(),
+        return_address: ReturnAddress {
+            surface: Surface::Telegram,
+            conversation: conv.into(),
+            message: Some(key.into()),
+        },
+        audience: Audience::Everyone,
+        dedup: Some(key.into()),
+        envelope: None,
+        wake: WakeClass::Evidence,
+    }
+}
+
 /// One thing that waits for the person is one blocked commission, shown once:
 /// nobody is reminded of it, a Stop does not end it, and its daimon closes it.
 #[test]
@@ -444,6 +466,109 @@ fn the_person_takes_one_off_and_the_next_turn_is_told_once() {
     s.say("c1", "and then?");
     let (_, input) = next(&mut s, &sid).unwrap();
     assert!(!input.text.contains("took off"), "{}", input.text);
+}
+
+fn quoted(input: &TurnInput) -> &str {
+    match &input.kind {
+        InputKind::QuotedReply { quoted } => quoted,
+        _ => "",
+    }
+}
+
+/// The person ends what waits for them in three ways, each once, and the
+/// history keeps how. An answer is a message of theirs that says what it
+/// answers; what they cancelled is told apart from what is done.
+#[test]
+fn the_person_answers_cancels_or_does_each_once_and_the_history_keeps_how() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "publish it");
+    let (turn, _) = s.start(&sid);
+    let mut opened = |what: &str| for_person(&mut s, &sid, &turn, what, "it is needed");
+    let (pay, name, logo, key) = (opened("pay"), opened("name"), opened("logo"), opened("key"));
+    s.complete(&sid, &turn, "the rest is ready");
+    let at = c("c1");
+    assert!(s.core.settled_items(&at).is_empty());
+
+    let t = s.t();
+    assert!(s.core.take_off(t, &at, &pay).unwrap().is_some());
+    let t = s.t();
+    assert!(s.core.cancel_item(t, &at, &logo).unwrap().is_some());
+    for once in [&pay, &logo] {
+        assert_eq!(s.core.cancel_item(t, &at, once).unwrap(), None);
+        assert_eq!(s.core.take_off(t, &at, once).unwrap(), None);
+    }
+    let t = s.t();
+    let words = |key: &str| person_says("c1", "call it Nube", key);
+    let (given, closed) = s
+        .core
+        .answer_item(t, &at, &name, words("a"))
+        .unwrap()
+        .unwrap();
+    assert_eq!((given.what.as_str(), closed), ("name", true));
+    let again = s.core.answer_item(t, &at, &name, words("b")).unwrap();
+    assert_eq!(again, None, "nothing is received twice");
+    s.drain();
+    let (_, input) = next(&mut s, &sid).unwrap();
+    for said in [
+        "call it Nube",
+        &format!("took off their list, as done: commission {pay}, «pay»"),
+        &format!("cancelled, and does not want done: commission {logo}, «logo»"),
+    ] {
+        assert!(input.text.contains(said), "{said}: {}", input.text);
+    }
+
+    let answers = format!("Commission {name}, which waited for me");
+    assert!(quoted(&input).starts_with(&answers), "{input:?}");
+
+    report(&mut s, &sid, None, &key, ReportState::Done, "they lent it");
+    let kept: Vec<(String, Ended, Option<String>)> = (s.core.settled_items(&at).into_iter())
+        .map(|e| (e.id.0, e.how, e.word))
+        .collect();
+    let expected = [
+        (key, Ended::Closed, Some("they lent it".to_string())),
+        (name, Ended::Answered, None),
+        (logo, Ended::Cancelled, None),
+        (pay, Ended::Done, None),
+    ];
+    assert_eq!(kept, expected);
+    assert!(s.core.blocked_commissions(&at).is_empty());
+    assert!(s.core.settled_items(&c("c2")).is_empty());
+}
+
+/// An answer does not finish the work of others: it stays until its daimon
+/// closes it. Cancelled, what was asked of another conversation is withdrawn.
+#[test]
+fn an_answer_leaves_the_work_of_others_open() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "deploy");
+    let (turn, _) = s.start(&sid);
+    let id = worker(&mut s, &sid, &turn, "deploy", "/w/deploy");
+    report(
+        &mut s,
+        &sid,
+        Some(&turn),
+        &id,
+        ReportState::Blocked,
+        "the key",
+    );
+    s.complete(&sid, &turn, "it waits");
+    let t = s.t();
+    let words = person_says("c1", "here it is", "a");
+    let (_, closed) = s
+        .core
+        .answer_item(t, &c("c1"), &id, words)
+        .unwrap()
+        .unwrap();
+    assert!(!closed);
+    assert_eq!(stand(&s, &id), (CommissionState::Blocked, true));
+    s.drain();
+    let (_, input) = next(&mut s, &sid).unwrap();
+    assert!(quoted(&input).contains("it stays open"), "{input:?}");
+    let t = s.t();
+    assert!(s.core.cancel_item(t, &c("c1"), &id).unwrap().is_some());
+    assert_eq!(stand(&s, &id), (CommissionState::Declined, false));
 }
 
 /// A turn that was cut told it only if its harness had read the message with

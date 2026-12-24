@@ -31,12 +31,7 @@ fixture = given == ['--fixture']
 os.environ.setdefault('CORE_JOURNEY_WAIT_SCALE', '1' if fixture else '6')
 sys.argv[1:] = [str(target / 'daimon-test-entry'), str(target / 'daimon-reference-adapter')]
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from topic_rows import settled, topic, wait  # noqa: E402
-
-
-def words(x, word):
-    """Messages that are that answer, alone."""
-    return [t for t in x.texts(word) if t.strip().strip('.*`') == word]
+from topic_rows import asked_and_cut, topic  # noqa: E402
 
 
 def version(x):
@@ -44,41 +39,15 @@ def version(x):
     return f', by its version {said}' if said else ''
 
 
-def record(x, steps, note):
-    """What is known now, kept at once: the run is not made again."""
+def record(x, steps, note, seen=True):
+    """What is known now, kept at once: the run is not made again. Not
+    `seen`: no entry runs that could be asked."""
+    if not seen:
+        return steps.append({'at': time.strftime('%H:%M:%SZ', time.gmtime()), 'step': note})
     originals = [{k: o[k] for k in ('text', 'outcome', 'answers', 'attempts')} for o in x.observe()['originals']]
     turns = [{k: t.get(k) for k in ('id', 'state', 'result')} for t in x.observe()['turns']]
     steps.append({'at': time.strftime('%H:%M:%SZ', time.gmtime()), 'step': note, 'sent': [m.get('text') for m in list(x.bot.sent)],
                   'originals': originals, 'turns': turns})
-
-
-def run(x, ask, steps):
-    x.say(ask('Answer with this one word and nothing else: BRIDGE', 'reply=BRIDGE'))
-    wait('the first answer', lambda: settled(x, 'BRIDGE') and words(x, 'BRIDGE'))
-    record(x, steps, 'the question is answered')
-    assert len(words(x, 'BRIDGE')) == 1, f'{len(words(x, "BRIDGE"))} answers'
-    print(f'PASS {route}: a question is answered once{version(x)}', flush=True)
-    x.say(ask('Run `sleep 20` in the shell, in the foreground, and wait for its end. Then answer with this one word and '
-              'nothing else: LANTERN', 'slow=5000,reply=LANTERN'))
-    wait('the turn at work', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
-    time.sleep(2 if fixture else 8)
-    record(x, steps, 'the turn is at work; the entry is killed now')
-    x.entry.kill()
-    x.entry.wait(10)
-    assert not words(x, 'LANTERN'), 'it answered before it was cut: this shows nothing'
-    time.sleep(6 if fixture else 25)
-    assert not words(x, 'LANTERN'), 'answered with no entry'
-    steps.append({'at': time.strftime('%H:%M:%SZ', time.gmtime()), 'step': 'nothing was sent with no entry; it is started again now'})
-    x.start()
-    wait('its answer', lambda: words(x, 'LANTERN') and settled(x, 'LANTERN'))
-    record(x, steps, 'the answer of the cut turn is collected')
-    x.restart()
-    time.sleep(3)
-    record(x, steps, 'after one more restart')
-    [original] = [o for o in x.observe()['originals'] if 'LANTERN' in o['text']]
-    assert len(words(x, 'LANTERN')) == 1 and not x.texts('cannot confirm'), 'not once'
-    assert len(original['attempts']) == 1, f'given to the harness {len(original["attempts"])} times'
-    print(f'PASS {route}: the answer of a turn the entry died in is collected once, and nothing is given again', flush=True)
 
 
 def main():
@@ -86,7 +55,9 @@ def main():
     steps = []
     with topic(route, None if fixture else lambda root: {'args': given}) as x:
         try:
-            run(x, ask, steps)
+            asked_and_cut(x, ask, lambda note, seen=True: record(x, steps, note, seen), pause=2 if fixture else 8, gone=6 if fixture else 25)
+            print(f'its harness{version(x)}', flush=True)
+            print(f'PASS {route}: a question is answered once, and so is the turn the entry died in', flush=True)
         except Exception:
             record(x, steps, 'it failed here')
             raise

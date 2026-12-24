@@ -44,6 +44,7 @@
 
 mod alert_store;
 mod alerts;
+mod binding;
 mod body;
 mod commands;
 mod deliveries;
@@ -57,6 +58,7 @@ mod ingress;
 mod labels;
 mod ledger;
 mod leftover;
+mod maintenance;
 mod media;
 mod operator;
 mod pending;
@@ -677,6 +679,15 @@ impl Reports {
         Self::read(&adapter.state.join(file), &harness, since)
     }
 
+    /// Whether the adapter started last, or any before one is, has the
+    /// owner's list of servers: it reports what it gave of it.
+    pub fn lists_servers(&self) -> bool {
+        match self.running() {
+            Some((.., a)) => a.servers,
+            None => self.adapters.values().any(|a| a.servers),
+        }
+    }
+
     /// Adds to the health what the adapter started last reported.
     fn add(&self, health: &mut serde_json::Value) {
         let running = self.running();
@@ -840,6 +851,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("switch-harness") {
         std::process::exit(switch::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("goal-pause") {
+        std::process::exit(maintenance::cli(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("app-stream") {
         std::process::exit(stream_point::cli(&args[1..]));
     }
@@ -852,12 +866,15 @@ fn main() {
     if args.first().map(String::as_str) == Some("rollback-check") {
         std::process::exit(rollback::cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("movable") {
+        std::process::exit(handover::movable(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("publication-hold") {
         std::process::exit(publication::hold_cli(&args[1..]));
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> | movable <bundle.json.gz> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
@@ -1214,6 +1231,14 @@ fn run(mut config: Config) -> Result<(), String> {
         let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || identity.watch(&handle, &config));
     }
+    {
+        let (handle, config, reports) = (handle.clone(), config.clone(), reports.clone());
+        std::thread::spawn(move || binding::watch(&handle, &config, &reports));
+    }
+    {
+        let (handle, config) = (handle.clone(), config.clone());
+        std::thread::spawn(move || maintenance::watch(&handle, &config));
+    }
     if let Some((cfg, path)) = publication::configured(
         config.matrix_publication.as_ref(),
         config.publication_socket.as_ref(),
@@ -1230,6 +1255,10 @@ fn run(mut config: Config) -> Result<(), String> {
             config: config.clone(),
             flag: flag.clone(),
             gate: gate.clone(),
+            unverified: {
+                let reports = reports.clone();
+                Box::new(move || binding::read(&reports)?.unverified)
+            },
             publisher,
         });
         std::thread::spawn(move || publication::serve(&listener, &socket));
@@ -1252,6 +1281,7 @@ fn run(mut config: Config) -> Result<(), String> {
             http::serve(&listener, move |req| {
                 operator::serve(&handle, &home, control.as_deref(), req)
                     .or_else(|| sessions::serve(&handle, &home, control.as_deref(), req))
+                    .or_else(|| maintenance::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| deliveries::serve(&handle, &home, control.as_deref(), req))
                     .or_else(|| {
                         let told = || app_writer(&config)?.told();

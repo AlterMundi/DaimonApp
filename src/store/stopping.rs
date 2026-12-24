@@ -48,6 +48,10 @@ pub(super) const FENCED: &str = "EXISTS(SELECT 1 FROM stop_operations o WHERE o.
 pub(super) fn fenced_on(conn: &Connection, key: SessionKey) -> Result<bool> {
     Ok(conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.chat_id=? AND s.thread_id=? AND {FENCED})"),params![key.chat_id,key.thread_id],|r|r.get(0))?)
 }
+/// The same, for the continuity commands, which open no [`Store`].
+pub(crate) fn stop_fences(conn: &Connection, chat: i64, thread: i64) -> Result<bool> {
+    fenced_on(conn, SessionKey::new(chat, Some(thread)))
+}
 impl Store {
     /// The newest Stop that still fences this conversation, if any.
     pub fn stop_holding(&self, key: SessionKey) -> Result<Option<String>> {

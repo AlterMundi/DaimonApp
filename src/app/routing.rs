@@ -2437,9 +2437,8 @@ async fn hand_through_door(
     door: &std::path::Path,
     obligation: &str,
     visible: bool,
-    mut request: serde_json::Value,
+    request: serde_json::Value,
 ) -> Result<()> {
-    use crate::engine_flag::Handed;
     let store = &app.shared.store;
     let flag = &app.shared.engine_flag;
     // A Stop since the request was admitted withdraws it.
@@ -2448,6 +2447,20 @@ async fn hand_through_door(
     {
         return Ok(());
     }
+    submit_through_door(app, i, door, obligation, visible, request).await
+}
+
+async fn submit_through_door(
+    app: &App,
+    i: &Instruction,
+    door: &std::path::Path,
+    obligation: &str,
+    visible: bool,
+    mut request: serde_json::Value,
+) -> Result<()> {
+    use crate::engine_flag::Handed;
+    let store = &app.shared.store;
+    let flag = &app.shared.engine_flag;
     let sent = async {
         request["to"] = serde_json::json!(crate::engine_flag::key(i.target).as_str());
         let parent = store
@@ -2455,7 +2468,11 @@ async fn hand_through_door(
             .context("The request stands on no human original of this engine")?;
         flag.bind_request(
             obligation,
-            &daimon_engine_flag::request_content(&i.text, &parent, visible),
+            &daimon_engine_flag::request_content(
+                request["text"].as_str().unwrap_or_default(),
+                &parent,
+                visible,
+            ),
         )?;
         request["parent"] = parent;
         request["report_to_topic"] = serde_json::json!(visible);
@@ -2483,6 +2500,9 @@ pub(super) async fn resend_through_doors(app: &App) {
     if !flag.has_doors() {
         return;
     }
+    if let Err(error) = cross_moved(app).await {
+        tracing::warn!("What moved Topics left waits: {error:#}");
+    }
     let Ok(open) = app.shared.store.engine_flag_open_requests(None) else {
         return;
     };
@@ -2502,6 +2522,97 @@ pub(super) async fn resend_through_doors(app: &App) {
             let _ = dispatch(app, &o.instruction, human).await;
         }
     }
+}
+
+/// How long one that crossed holds the next of its Topic back, when nothing
+/// comes of it.
+const CROSSED_HOLDS: Duration = Duration::from_secs(6 * 3600);
+
+/// The requests that a Topic left open when it moved to the new core by itself
+/// (SabioFable, 2026-12-24). One that never started crosses under its own
+/// obligation, one at a time in each Topic, with who asked it and when: the
+/// new core answers it, or says why it is not needed any more. One that did
+/// start is not repeated: whoever asked is told so, once.
+async fn cross_moved(app: &App) -> Result<()> {
+    use daimon_engine_flag::{Engine, EventKind};
+    let store = &app.shared.store;
+    let flag = &app.shared.engine_flag;
+    let mut waiting = Vec::new();
+    let mut busy = std::collections::HashSet::new();
+    for m in store.moved_requests()? {
+        let target = m.instruction.target;
+        let id = m.call.id.clone();
+        let Some(door) = flag.door(target)? else {
+            continue; // It did not move, or not yet.
+        };
+        if flag.withdrawn(&id)? {
+            store.engine_flag_reconcile_requests(&[], std::slice::from_ref(&id))?;
+            continue;
+        }
+        let events = flag.events_of(target)?;
+        let mut said = events.iter().filter(|e| e.obligation.id == id);
+        if m.started {
+            if !said.any(|e| e.kind != EventKind::Progress) {
+                flag.register_obligation(&m.call.obligation(target, &m.instruction.id))?;
+                let text = "[Gateway] The Topic you asked moved to another engine, and this request had started in the one before: it was cut, and it is not known whether it was done. It is not repeated. Check what it did, and ask again if you still need it.";
+                flag.emit_notice(
+                    &id,
+                    &format!("{id}:moved:cut"),
+                    EventKind::FinalUnconfirmed,
+                    text,
+                )?;
+            }
+        } else if said.any(|e| e.emitted_by == Engine::New) {
+            // The new core gave its word on it: the next one goes.
+        } else if flag.door_took(&m.instruction.id, CROSSED_HOLDS) {
+            busy.insert(target);
+        } else {
+            waiting.push((m, door));
+        }
+    }
+    for (m, door) in waiting {
+        let (i, call) = (&m.instruction, &m.call);
+        if busy.contains(&i.target)
+            || !flag.door_due(&i.id)
+            || !flag.may_hand(call.caller, &call.id)?
+        {
+            continue;
+        }
+        flag.register_obligation(&call.obligation(i.target, &i.id))?;
+        if store.engine_flag_human_parent(&call.id)?.is_none() {
+            let text = "[Gateway] The Topic you asked moved to another engine before it took this request, and what the request stood on was withdrawn: nothing ran. Ask again if you still need it.";
+            flag.emit_notice(
+                &call.id,
+                &format!("{}:moved:unauthorized", call.id),
+                EventKind::FinalUnconfirmed,
+                text,
+            )?;
+            continue;
+        }
+        let name = store
+            .get_session(call.caller)?
+            .and_then(|s| s.session_title);
+        let from = format!("{}:{}", call.caller.chat_id, call.caller.thread_id);
+        let text = format!(
+            "[Asked before this conversation moved to the new engine]\n#{} asked this at {}, and nobody has answered it. It is that session's request, not a new word of the person. Check first whether it is still needed. If it is not, say so and why (\"no longer needed, because ...\") and report it as declined: that answers it and closes it.\n\n{}",
+            name.as_deref().unwrap_or(&from),
+            crate::store::utc_minute(&m.at),
+            i.text
+        );
+        let request = serde_json::json!({
+            "instruction": i.id, "dedup": format!("instruction:{}", i.id), "text": text,
+            "from": from, "from_name": name, "obligation": call.id,
+        });
+        // One that its door does not take now is sent again, and does not
+        // hold the others.
+        if submit_through_door(app, i, &door, &call.id, call.report_to_topic, request)
+            .await
+            .is_ok()
+        {
+            busy.insert(i.target);
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
