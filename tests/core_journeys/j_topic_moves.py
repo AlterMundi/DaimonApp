@@ -33,6 +33,7 @@ V10. a move of more than half a minute says so in the Topic, once.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
+import concurrent.futures
 import contextlib
 import json
 import pathlib
@@ -451,8 +452,19 @@ def v10():
         report('V10 a long move says once that the message is kept', counts)
 
 
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10}
+
+
+def alone(name):
+    done = subprocess.run([sys.executable, '-B', __file__, *sys.argv[1:5], name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    print(done.stdout, end='', flush=True)
+    return done.returncode
+
+
 if __name__ == '__main__':
-    only = sys.argv[5:]
-    for name, case in (('V1', v1), ('V2', v2), ('V3', v3), ('V4', v4), ('V5', v5), ('V6', v6), ('V7', v7), ('V8', v8), ('V9', v9), ('V10', v10)):
-        if not only or name in only:
-            case()
+    if len(sys.argv) > 5:
+        for name in sys.argv[5:]:
+            CASES[name]()
+    else:  # each has a host of its own, and most of its time is waiting
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            sys.exit(any(list(pool.map(alone, CASES))))
