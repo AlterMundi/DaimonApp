@@ -8,6 +8,10 @@
 //! conversation's entry says which body it answered as and whether that body
 //! was verified; what is not that body's, or not verified now, is not signed:
 //! whoever asked is told so and why, and gets the answer without a signature.
+//!
+//! It is over with an answer that does not say it goes on (one that says what
+//! blocks it is an answer), and also when its turn ends with none, stopped or
+//! not known how: nobody would ask again, so whoever asked is told, once.
 use super::foreground::{authenticate_foreground_body, settle_return, signed_reply};
 use super::*;
 use crate::interaction::{ForegroundConfig, ForegroundEngine, InteractionConfig};
@@ -228,7 +232,7 @@ pub(in crate::app) fn settle(app: &App) {
     }
 }
 
-async fn advance(app: &App, c: &WeCommission, events: &[ObligationEvent]) -> Result<()> {
+async fn advance(app: &App, listed: &WeCommission, events: &[ObligationEvent]) -> Result<()> {
     let cfg = app
         .shared
         .config
@@ -236,6 +240,11 @@ async fn advance(app: &App, c: &WeCommission, events: &[ObligationEvent]) -> Res
         .as_ref()
         .context("Missing integrating entry")?;
     let (store, flag) = (&app.shared.store, &app.shared.engine_flag);
+    // As it is now: the pass before may have ended it since it was listed.
+    let mut now = store.we_commissions(cfg.human_id)?.into_iter();
+    let Some(c) = &now.find(|c| c.attempt.id == listed.attempt.id) else {
+        return Ok(());
+    };
     let moved = |previous, next, what| {
         let done = store.we_transition(cfg.human_id, cfg.entry(), &c.attempt, previous, next, what);
         done.and_then(|done| {
@@ -264,15 +273,30 @@ async fn advance(app: &App, c: &WeCommission, events: &[ObligationEvent]) -> Res
     }
     for e in events {
         let text = e.body["text"].as_str().unwrap_or_default().trim();
-        if e.kind == EventKind::Progress {
-            if c.input.is_some() {
-                let id = format!("we-{}", e.event_id);
-                show(app, c, &id, text.to_owned())?;
+        // What it says while it goes on; blocked, it does not go on by itself.
+        if e.kind == EventKind::Progress && e.body["report"]["state"] != "blocked" {
+            let told = if c.input.is_some() {
+                show(app, c, &format!("we-{}", e.event_id), text.to_owned())
+            } else {
+                let body = &c.engine;
+                let said = match super::super::silence::spanish(&app.shared) {
+                    true => format!("El cuerpo {body} sigue con lo que le pediste. Dice:"),
+                    false => format!("The {body} body goes on with what you asked. It says:"),
+                };
+                write_to_asker(cfg, c, &e.event_id, &format!("{said}\n\n{text}")).await
+            };
+            if let Err(error) = &told {
+                tracing::warn!(event = %c.original.event_id, "Whoever asked over Matrix is not told how it goes: {error:#}");
             }
-            flag.deliver(&e.event_id, "progress")?;
+            let receipt = told.map_or("progress, not told", |()| "progress");
+            flag.deliver(&e.event_id, receipt)?;
             continue;
         }
-        let refused = match unsigned(cfg, c, e).await {
+        let why = match e.body["ended"].as_str() {
+            Some(how) => Some(Unsigned::Ended(how.to_owned())),
+            None => unsigned(cfg, c, e).await,
+        };
+        let refused = match why {
             None if text.is_empty() => Some(Unsigned::Empty),
             None if text.len() > SIGNED_LIMIT => Some(Unsigned::TooLong),
             why => why,
@@ -356,10 +380,18 @@ fn hand(app: &App, cfg: &InteractionConfig, c: &WeCommission) -> Result<()> {
     };
     let (from, words, parent, routed) = match &c.input {
         Some(input) => (
-            "the paired person, over Matrix",
+            if paired {
+                "the paired person, over Matrix"
+            } else {
+                "the app, over Matrix"
+            },
             if paired { json!("person") } else { Value::Null },
             json!({"instruction":input,"human":cfg.human_id.to_string(),"channel":"conversation"}),
-            "The paired person wrote it in the app to this body.",
+            if paired {
+                "The paired person wrote it in the app to this body."
+            } else {
+                "It was written in the app to this body, and nothing proves that the paired person wrote it."
+            },
         ),
         None => (
             "another body of this being, over Matrix",
@@ -397,6 +429,9 @@ enum Unsigned {
     TooLong,
     /// It was sent, and nobody confirmed it.
     Unconfirmed,
+    /// Its turn ended with no answer: `stopped`, `quota`, `unknown`, or it
+    /// said nothing.
+    Ended(String),
 }
 
 impl Unsigned {
@@ -406,6 +441,12 @@ impl Unsigned {
             Self::Empty => "no_answer",
             Self::TooLong => "answer_too_long",
             Self::Unconfirmed => "author_receipt_unconfirmed",
+            Self::Ended(how) => match how.as_str() {
+                "stopped" => "stopped",
+                "quota" => "quota_after_work",
+                "unknown" => "end_unknown",
+                _ => "no_answer",
+            },
         }
     }
 
@@ -415,6 +456,12 @@ impl Unsigned {
             Self::Empty => "it ended with no answer",
             Self::TooLong => "it is longer than one signed message",
             Self::Unconfirmed => "its delivery is not confirmed",
+            Self::Ended(how) => match how.as_str() {
+                "stopped" => "its turn was stopped while it worked on it",
+                "quota" => "its quota ran out after it had begun",
+                "unknown" => "how its turn ended is not known",
+                _ => "its turn ended with no answer",
+            },
         }
     }
 }
@@ -436,11 +483,12 @@ async fn unsigned(
         return why("another conversation or body is named for it now");
     }
     let by = &e.body["answered_as"];
-    if by["embodiment_id"] != c.source.embodiment_id {
-        return why("the conversation that answered is not that body");
-    }
+    // Why first: it may also be why no body is named.
     if let Some(reason) = by["unverified"].as_str() {
         return why(reason);
+    }
+    if by["embodiment_id"] != c.source.embodiment_id {
+        return why("the conversation that answered is not that body");
     }
     // Its host may only be starting again.
     for wait in [2, 2, 0] {
@@ -474,6 +522,21 @@ async fn tell(
         (Unsigned::Body(why), false) => {
             format!("The {body} body cannot sign today: {why}. Its answer, unsigned:")
         }
+        (Unsigned::Ended(how), true) => {
+            let why = match how.as_str() {
+                "stopped" => "su turno se detuvo mientras trabajaba en eso",
+                "quota" => "se le agotó la cuota después de empezar",
+                "unknown" => "no se sabe cómo terminó su turno",
+                _ => "su turno terminó sin respuesta",
+            };
+            format!(
+                "El cuerpo {body} no va a responder a esto: {why}. Puede haber hecho una parte. Si todavía hace falta, hay que pedírselo de nuevo."
+            )
+        }
+        (why @ Unsigned::Ended(_), false) => format!(
+            "The {body} body will not answer this: {}. It may have done a part of it. If it is still needed, ask it again.",
+            why.detail()
+        ),
         (why, true) => format!(
             "La respuesta del cuerpo {body} no llegó firmada ({}). Dice:",
             why.detail()
@@ -483,11 +546,12 @@ async fn tell(
             why.detail()
         ),
     };
+    let said = format!("{notice}\n\n{text}");
+    let (said, event) = (said.trim_end(), &c.original.event_id);
     let told = if c.input.is_some() {
-        let id = format!("we-{}", c.original.event_id);
-        show(app, c, &id, format!("{notice}\n\n{text}"))
+        show(app, c, &format!("we-{event}"), said.to_owned())
     } else {
-        write_to_asker(cfg, c, &format!("{notice}\n\n{text}")).await
+        write_to_asker(cfg, c, event, said).await
     };
     if let Err(error) = &told {
         tracing::warn!(event = %c.original.event_id, "Whoever asked over Matrix is not told: {error:#}");
@@ -496,8 +560,13 @@ async fn tell(
 }
 
 /// Writes to the body that asked, in its thread, as the body this Gateway
-/// signs its own messages with.
-async fn write_to_asker(cfg: &InteractionConfig, c: &WeCommission, text: &str) -> Result<()> {
+/// signs its own messages with; once for each `of`.
+async fn write_to_asker(
+    cfg: &InteractionConfig,
+    c: &WeCommission,
+    of: &str,
+    text: &str,
+) -> Result<()> {
     let origin = cfg
         .claude_foreground
         .as_ref()
@@ -519,7 +588,7 @@ async fn write_to_asker(cfg: &InteractionConfig, c: &WeCommission, text: &str) -
     *to.command.last_mut().context("Missing origin option")? = c.original.author.clone();
     let id = uuid::Uuid::new_v5(
         &uuid::Uuid::NAMESPACE_OID,
-        format!("we-unsigned:{}", c.original.event_id).as_bytes(),
+        format!("we-unsigned:{of}").as_bytes(),
     )
     .to_string();
     let request = json!({"source":own,"body":observed,"request_id":id,

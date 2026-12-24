@@ -679,6 +679,15 @@ impl Reports {
         Self::read(&adapter.state.join(file), &harness, since)
     }
 
+    /// Whether the adapter started last, or any before one is, has the
+    /// owner's list of servers: it reports what it gave of it.
+    pub fn lists_servers(&self) -> bool {
+        match self.running() {
+            Some((.., a)) => a.servers,
+            None => self.adapters.values().any(|a| a.servers),
+        }
+    }
+
     /// Adds to the health what the adapter started last reported.
     fn add(&self, health: &mut serde_json::Value) {
         let running = self.running();

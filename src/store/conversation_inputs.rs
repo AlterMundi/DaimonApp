@@ -4977,6 +4977,60 @@ mod tests {
         );
     }
 
+    /// So many requests may be open at a time, not in a lifetime: whoever loops
+    /// is stopped, and each one that ends makes room for another.
+    #[test]
+    fn matrix_requests_are_bounded_while_they_are_open() {
+        use crate::interaction::ForegroundEngine;
+        use crate::store::matrix::foreground::WeAttempt;
+        use crate::store::{MatrixAuthor, WeOriginal, WePhase};
+        use serde_json::json;
+        let (_file, store, key, _) = setup();
+        let source = MatrixAuthor {
+            being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
+            embodiment_id: "embodiment:receiver".into(),
+        };
+        let start = |commission: bool| {
+            let original = WeOriginal {
+                schema: "daimon-gateway.matrix-we-original/v1".into(),
+                event_id: Uuid::now_v7().to_string(),
+                author: "embodiment:sender".into(),
+                thread_id: Uuid::now_v7().to_string(),
+                receipt_event_id: Uuid::now_v7().to_string(),
+                text: "Synthetic input".into(),
+            };
+            let kept = commission.then(|| json!({"conversation": "100:8"}));
+            let engine = ForegroundEngine::Claude;
+            store.we_start(
+                100,
+                key,
+                engine,
+                source.clone(),
+                json!({}),
+                original,
+                None,
+                kept,
+            )
+        };
+        let end = |attempt: &WeAttempt| {
+            let why = json!({"reason": "fixture"});
+            let (from, to) = (WePhase::Starting, WePhase::Rejected);
+            assert!(
+                store
+                    .we_transition(100, key, attempt, from, to, why)
+                    .unwrap()
+            );
+        };
+        for n in 0..70 {
+            end(&start(n % 2 == 0).unwrap().unwrap());
+        }
+        let open: Vec<_> = (0..64).map(|_| start(true).unwrap().unwrap()).collect();
+        let full = start(true).err().unwrap();
+        assert!(full.to_string().contains("at capacity"), "{full:#}");
+        end(&open[0]);
+        assert!(start(true).unwrap().is_some());
+    }
+
     #[test]
     fn private_claude_resumes_only_the_latest_confirmed_native_session_after_restart() {
         use crate::interaction::{ForegroundEngine, MatrixDestination};

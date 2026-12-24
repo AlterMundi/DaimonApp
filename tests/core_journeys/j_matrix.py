@@ -39,6 +39,7 @@ X6. signed publications: the Matrix body goes on calling the Gateway's socket,
 usage: j_matrix.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-codex-adapter is taken from beside them)
 """
+import concurrent.futures
 import contextlib
 import datetime
 import hashlib
@@ -389,7 +390,7 @@ def another_body(x):
         assert 'The hemp one' in reply['text'], reply
         author = original['author']
         assert author['id'] == 'matrix:' + OWN['embodiment_id'] and author['parent']['human'] == '100', author
-        assert author['parent']['instruction'] == first and 'The paired person wrote it' in original['text'], original
+        assert author['parent']['instruction'] == first and 'nothing proves that the paired person wrote it' in original['text'], original
         assert not x.originals(lambda o: 'Which rope holds?' in o['text']), 'the general was given it'
 
         # Another body's message, which the operator picks: once.
@@ -415,6 +416,70 @@ def another_body(x):
         [answer] = [e for e in x.signed('codex-body') if e['to'] == 'embodiment:third']
         assert answer['thread_id'] == event['thread_id'] and 'It turned at nine' in answer['text'], answer
 
+        # What says it is blocked is its answer, and goes back signed.
+        event, run_it = picked('Is the mast up? [fixture:report=blocked:The crane is missing,reply=Not yet]')
+        blocked = run_it()
+        [answer] = [e for e in x.signed('codex-body') if e['thread_id'] == event['thread_id']]
+        assert blocked['phase'] == 'delivered' and 'Not yet' in answer['text'] and 'The crane is missing' in answer['text'], (blocked, answer)
+
+        # One it goes on with is told, and the answer comes later.
+        event, run_it = picked('Is the hull dry? [fixture:report=progress:Half of it is,reply=I look]')
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            later = pool.submit(run_it)
+
+            def told_third():
+                return [e['text'] for e in x.signed(OWN['embodiment_id']) if e['thread_id'] == event['thread_id']]
+            [said] = wait('how it goes is told', told_third, 60)
+            assert 'goes on with what you asked' in said and 'Half of it is' in said, said
+
+            # Stopped while it works, by its person: whoever asked is told once.
+            # A request of the app, too.
+            def command(name):
+                t.n += 1
+                update = {'update_id': 900 + t.n, 'x_control': {'command': name, 'args': ''}, 'message': {
+                    'message_id': 900 + t.n, 'chat': {'id': 100}, 'message_thread_id': 8, 'from': {'id': 100}, 'text': name}}
+                bridge.cli(x.store, 'admit', BODY, 'old', 'telegram', 'human', f'tg:{900 + t.n}', json.dumps(update))
+
+            def stop():
+                command('/stop')
+                wait('the stop', lambda: t.observe()['conversations'][0]['stop_state'] == 'stopped')
+
+            def resume():
+                command('/resume')
+                wait('the resume', lambda: not t.observe()['conversations'][0]['stopped'])
+            cut_event, cut = picked('Is the keel sound? [fixture:slow=60000,reply=The cut one]')
+            ended = pool.submit(cut)
+            wait('it works on it', lambda: any(o['outcome'] == 'in_flight' for o in asked('Is the keel sound?')), 60)
+            stop()
+            kept = ended.result(60)
+            assert (kept['phase'], kept['result']['reason'], kept['result']['asker_told']) == ('result_retained', 'stopped', True), kept
+            resume()
+        [notice] = [e['text'] for e in x.signed(OWN['embodiment_id']) if e['thread_id'] == cut_event['thread_id']]
+        assert 'will not answer this' in notice and 'stopped' in notice, notice
+        x.app('Is the rudder sound? [fixture:slow=60000,reply=The cut two]')
+        wait('it works on it', lambda: any(o['outcome'] == 'in_flight' for o in asked('Is the rudder sound?')), 60)
+        stop()
+        wait('the person is told', lambda: x.shown('will not answer this'), 60)
+        resume()
+        x.restart_gateway()
+        time.sleep(3)
+        assert len(x.shown('will not answer this')) == 1 and not [e for e in x.signed() if 'The cut' in e['text'] and e['author'] == 'codex-body']
+
+        # The entry dies between the answer and the ledger: it is signed when
+        # it is up, and nobody is told that another conversation answered.
+        late = x.app('Which block? [fixture:slow=1500,reply=The brass one]')
+        wait('it works on it', lambda: any(o['outcome'] == 'in_flight' for o in asked('Which block?')), 60)
+        with contextlib.closing(sqlite3.connect(x.store, isolation_level=None, timeout=30)) as held:
+            held.execute('BEGIN IMMEDIATE')
+            wait('it answered', lambda: any(o['outcome'] == 'settled' for o in asked('Which block?')), 60)
+            t.entry.kill()
+            t.entry.wait(10)
+            held.execute('ROLLBACK')
+        t.start()
+        wait('it is told or signed', lambda: x.input(late)[0] == 'matrix_replied' or x.shown('The brass one'), 120)
+        assert not x.shown('is not that body'), x.shown('is not that body')
+        late_signed = x.input(late)[0] == 'matrix_replied'
+
         # The body is not verified: nothing is signed as it, and nothing is lost.
         signed = len(x.signed('codex-body'))
         grant('another-body')
@@ -426,8 +491,8 @@ def another_body(x):
         kept = run_it()
         assert (kept['phase'], kept['result']['reason'], kept['result']['asker_told']) == ('result_retained', 'body_unverified', True), kept
         assert 'The small one' in kept['result']['text'], kept
-        [notice] = [e for e in x.signed(OWN['embodiment_id']) if e['to'] == 'embodiment:third']
-        assert notice['thread_id'] == event['thread_id'] and 'cannot sign today' in notice['text'] and 'The small one' in notice['text'], notice
+        [notice] = [e for e in x.signed(OWN['embodiment_id']) if e['thread_id'] == event['thread_id']]
+        assert notice['to'] == 'embodiment:third' and 'cannot sign today' in notice['text'] and 'The small one' in notice['text'], notice
         assert len(x.signed('codex-body')) == signed, x.signed('codex-body')
         # Verified again, with nothing restarted.
         grant('codex-body')
@@ -451,7 +516,7 @@ def another_body(x):
         assert 'nothing was sent' in refused and len(x.signed()) == before, refused
         assert not asked('Which chart?') and x.native_starts() == x.old_starts
     report('X5 a body of the being that is a conversation of the new core answers signed, and unsigned says why',
-           signed=signed + 1, told=2, refused=1)
+           signed=signed + 1, told=5, refused=1, signed_after_a_cut=late_signed)
 
 
 def published(x):

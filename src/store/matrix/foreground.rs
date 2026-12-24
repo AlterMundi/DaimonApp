@@ -3,9 +3,10 @@ use super::*;
 use crate::interaction::ForegroundEngine;
 use serde_json::Value;
 
-// Each entry may run one undispatched foreground turn at a time. Bound the
-// catalog without removing originals or uncertain effects.
-const MAX_REQUESTS: i64 = 64;
+// Each entry may run one undispatched foreground turn at a time, and have so
+// many requests that are not over: whoever loops is stopped, and a request that
+// ends makes room for another. No original is removed.
+const MAX_OPEN: i64 = 64;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
@@ -315,15 +316,16 @@ impl Store {
             return Ok(None);
         }
         let (count, busy): (i64, i64) = tx.query_row(
-            "SELECT count(*), COALESCE(sum(CASE WHEN phase IN ('starting','provider_exposed','returning')
-                AND json_extract(doc,'$.instance')=?3
-                AND json_extract(submission,'$.conversation') IS NULL THEN 1 ELSE 0 END),0)
-                FROM interaction_matrix_requests WHERE human_id=?1 AND entry_session=?2 AND source_channel='/we'",
+            // A commission outlives the Gateway that took it; a turn does not.
+            "SELECT count(*), COALESCE(sum(json_extract(submission,'$.conversation') IS NULL),0)
+                FROM interaction_matrix_requests WHERE human_id=?1 AND entry_session=?2 AND source_channel='/we'
+                AND phase IN ('starting','provider_exposed','returning')
+                AND (json_extract(doc,'$.instance')=?3 OR json_extract(submission,'$.conversation') IS NOT NULL)",
             params![owner, session, self.instance_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         anyhow::ensure!(
-            count < MAX_REQUESTS && (busy == 0 || commission.is_some()),
+            count < MAX_OPEN && (busy == 0 || commission.is_some()),
             "Foreground Matrix destination is at capacity"
         );
         let entry_generation = presentation::entry_binding(&tx, owner, entry, session)?;

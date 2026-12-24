@@ -47,7 +47,14 @@ through the engine flag's journal, and no turn of the old engine runs:
   Gateway's own body (`interaction_origin`).
 - The person's message returns at once and is followed in the app. The
   operator's `run` waits up to 30 minutes and may be repeated; `interrupt`
-  withdraws a commission that has not started.
+  withdraws a commission, also one at work: what it still answers is signed by
+  nobody, and whoever asked is not told.
+- An answer that says it is blocked is its answer, and goes back signed. One
+  that says it goes on is given to whoever asked, and the commission stays open.
+- When its turn is stopped, its quota runs out or it ends with no answer, or
+  how it ended is not known, whoever asked is told once and the commission is
+  over (`result_retained`, with `stopped`, `quota_after_work`, `no_answer` or
+  `end_unknown`). At most 64 may be open at a time.
 
 With no conversation named, or one the new core does not own, while the old
 engine is off, the request is refused before anything is sent, and says so.
