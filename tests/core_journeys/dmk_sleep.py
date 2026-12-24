@@ -93,6 +93,10 @@ class DmkSleep:
         return self.dmk('sueno_watch.py', 'check', '--config', self.sueno), \
             self.dmk('harvest_sueno.py', 'night', '--config', self.sueno)
 
+    def report(self):
+        """What the owner reads of the last night."""
+        return max(self.root.glob('harvest/nights/*/report.md')).read_text()
+
     def keep(self, request):
         """What the owner runs in the morning: the answer is read, then written."""
         got = self.waits('the answer', lambda: (lambda r: r if r['state'] != 'pending' else None)(

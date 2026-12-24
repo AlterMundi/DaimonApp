@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
 """A conversation of the real old engine, with history, moves to the
 production entry of the new core, and DaimonMemoryKit's own sleep harvests it
-there (#1828). It shows what the harvest gets of what was lived before the
-move, as it is today: this is the limit of the row `mem-moved-harvest`, not
-its proof.
+there from its first day (row `mem-moved-harvest`, #1828).
 
-M1. Eight exchanges on the old engine, none harvested; the move; two more on
-    the new core; silence. The sleep counts the two new ones and asks the new
-    session. That session holds the last six old exchanges, from its seed; the
-    two before them are in no session that is asked, and nothing says so.
-M2. One old exchange was harvested before the move and is within the seed. The
-    question asks for everything since days before the move, so it covers that
-    exchange again. It also asks to check the memory first; a model that
-    answers with it all the same is written again, as a second record: DMK's
-    possible duplicate is a note and stops nothing.
-
+M1. Eight exchanges on the old engine, the move, two more on the new core;
+    silence. The first sleep asks the new session about those two and nothing
+    before: the question starts at the move and says so, and so does the
+    night's report. The session still holds the last six old exchanges, from
+    its seed. What was lived before the move is not harvested.
+M2. An old exchange is already in the memory, and a model answers with it all
+    the same, beside something new. The new one is written; the old one is held
+    before its write, named in the report of the next sleep, and never written
+    a second time: whoever runs the hand consolidate drops it.
 usage: j_harvest_move.py <daimon-entry> <daimon-reference-adapter> <old engine> <daimon-engine-flag> <daimon-memory-kit checkout>
 """
+import contextlib
 import datetime as dt
 import json
 import pathlib
 import re
+import sqlite3
 import sys
 
 from dmk_sleep import BEING, DmkSleep
@@ -33,6 +32,11 @@ OLD = ['The first dam broke', 'We moved the stones by hand', 'The second dam hel
 NEW = ['The bakers came from the next valley', 'They asked how the dam was made']
 
 
+def since(question):
+    [at] = re.findall(r'since (\S+) is worth', question)
+    return dt.datetime.fromisoformat(at)
+
+
 class Moved(DmkSleep, Rig):
     """The conversation, once it moved: the old engine served OLD, the new core NEW."""
 
@@ -43,12 +47,12 @@ class Moved(DmkSleep, Rig):
                 self.old.admit(text)
                 wait(f'the old engine answers {text!r}', lambda n=n: self.old_answers() == n)
                 self.old.idle()
+            self.old_lived = dt.datetime.now(dt.timezone.utc)
             self.r2_until('positioned')
             self.start()
             self.prepare(DMK, FLAG, KEY, self.old.root / 'state.sqlite', wait)
             for text in NEW:
-                update = self.old.admit(text)
-                wait(f'the new core answers {text!r}', lambda u=update: self.original(f'tg:{u}')['outcome'] == 'settled', 60)
+                self.lives(text)
         except BaseException:
             print(self.tail())
             self.close()
@@ -59,6 +63,16 @@ class Moved(DmkSleep, Rig):
 
     def __exit__(self, *_):
         self.close()
+
+    def lives(self, text):
+        update = self.old.admit(text)
+        wait(f'the new core answers {text!r}', lambda: self.original(f'tg:{update}')['outcome'] == 'settled', 60)
+
+    def first_turn(self):
+        """When the first turn lived in the new core started, as its store says."""
+        with contextlib.closing(sqlite3.connect(self.root / 'entry' / 'core.sqlite', timeout=10)) as db:
+            [(at,)] = db.execute("SELECT min(json_extract(body, '$.started_at')) FROM docs WHERE kind = 'turn'")
+        return dt.datetime.fromtimestamp(at / 1000, dt.timezone.utc)
 
     def asks(self):
         """One sleep: its request, and what the session that is asked holds."""
@@ -71,34 +85,46 @@ class Moved(DmkSleep, Rig):
         return night['requests'][0], question['text'], holds
 
 
-def not_harvested():
+def from_the_move():
     with Moved() as x:
         x.remembers(('Bread', 'A mill by the river brings the neighbours.'))
-        _, _, holds = x.asks()
+        request, question, holds = x.asks()
         assert [t for t in OLD if t in holds] == OLD[-6:] and all(t in holds for t in NEW), holds[:3000]
+        first = x.first_turn()  # the whole of it is in the question, not only the turns after it
+        assert x.old_lived < since(question) <= first, (x.old_lived, question[:300], first)
+        assert 'Nothing said before that moment is asked' in question, question[:600]
         [plan] = x.root.glob('harvest/nights/*/plan.json')
         plan = json.loads(plan.read_text())
-        assert [r['new_turns'] for r in plan['requests']] == [len(NEW)], plan
-        # Nothing tells that there was more: the Topic counts as covered.
-        assert plan['coverage'].startswith('Coverage: 1 of 1 ') and not plan['skipped'], plan
-        assert all('native transcript' in note for note in plan['notes']), plan['notes']
+        assert [r['new_turns'] for r in plan['requests']] == [len(NEW)] and not plan['skipped'], plan
+        assert 'the first question of its session. What was said before' in x.report(), x.report()[:1500]
+        x.keep(request)
+        assert len(x.records()) == 1, x.records()
 
 
 def harvested_before():
     lesson = ('The mill ground its first flour', 'The mill ground its first flour once the second dam held the water.')
+    new = ('Bread', 'A mill by the river brings the neighbours from the next valley.')
     with Moved() as x:
         x.dmk('memoryctl.py', 'add-text', '--shelf', 'library', '--title', lesson[0], '--raw', lesson[1],
               HMK_DB_PATH=str(x.pool), HMK_AGENT_MEMORY_BASE=str(x.pool.parent))
-        assert len(x.records()) == 1
-        x.remembers(lesson)
-        request, question, _ = x.asks()
-        [since] = re.findall(r'since (\S+) is worth', question)
-        assert dt.datetime.fromisoformat(since) < x.at - dt.timedelta(days=1), since
+        x.remembers(lesson, new)
+        request, _, _ = x.asks()
         x.keep(request)
-        same = [text for text, _ in x.records() if lesson[1] in text]
-        assert len(same) == 2 and x.records()[1][1] == f'{BEING}.reference@testhost', x.records()
+
+        def written():
+            return [sum(text in raw for raw, _ in x.records()) for _, text in (lesson, new)]
+        assert written() == [1, 1], x.records()
+        x.lives('They took a loaf home')
+        x.later(6)
+        x.dmk('sueno_watch.py', 'check', '--config', x.sueno)  # the first sleep ends
+        x.sleep()
+        assert f'possible duplicate {request}#1 of ' in x.report() and lesson[1] not in x.report(), x.report()[-900:]
+        x.dmk('session_harvest.py', 'consolidate', '--profile', x.profile, '--apply', '--sueno-config', x.sueno,
+              '--drop', f'{request}#1')
+        assert x.dmk('session_harvest.py', 'consolidate', '--profile', x.profile, '--apply', '--sueno-config', x.sueno) == {}
+        assert written() == [1, 1], x.records()
 
 
 if __name__ == '__main__':
-    run([('M1 of a moved conversation the harvest gets the last six old exchanges and what came after, and no more', not_harvested),
-         ('M2 an old exchange harvested before the move can be written a second time after it', harvested_before)])
+    run([('M1 a moved conversation is harvested from its first day, and nothing from before is asked', from_the_move),
+         ('M2 what was harvested before the move is not written a second time after it', harvested_before)])
