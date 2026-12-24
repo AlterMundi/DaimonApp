@@ -2812,8 +2812,8 @@ mod mapping {
         );
         assert!(!left.daimon.contains("the other Topic") && !left.daimon.contains("count them"));
         let core = old_to_core(&b, &target()).unwrap();
-        assert!(core.docs["original"].get("o-instr-i-d").is_none());
-        assert!(core.docs["original"].get("o-instr-i-c").is_some());
+        assert!(!core.docs["original"].contains_key("o-instr-i-d"));
+        assert!(core.docs["original"].contains_key("o-instr-i-c"));
     }
 
     #[test]
