@@ -1133,7 +1133,7 @@ pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
     } else {
         " It goes on after your next message."
     };
-    match r.change {
+    let said: String = match r.change {
         GoalChange::NoGoal => {
             "No goal is set. /goal OBJECTIVE sets one. Nothing was changed.".into()
         }
@@ -1174,7 +1174,13 @@ pub(crate) fn goal_answer(config: &Config, r: &GoalReport) -> String {
             "Nothing was paused: the goal is active (revision {revision}). Nothing was changed."
         ),
         GoalChange::Cleared => format!("Goal cleared at revision {revision}."),
+    };
+    if !r.for_another {
+        return said;
     }
+    format!(
+        "{said}\n\nThis conversation heard somebody other than its paired human. Until the paired human's words arrive again, in a turn with nobody else's, it changes no other topic's goal; a /goal is not enough."
+    )
 }
 
 /// Applies a `/goal` command and answers it at `reply`, in one write (the

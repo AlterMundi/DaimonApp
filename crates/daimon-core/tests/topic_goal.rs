@@ -317,21 +317,75 @@ fn a_turn_that_heard_two_people_changes_no_goal() {
     }
 }
 
-/// The person decided the goal while the turn ran, and somebody else was
-/// heard in it after that: theirs came last.
+/// Nothing the person does with the goal clears somebody else's words, the
+/// goal being the session's own or theirs: only their message there does.
 #[test]
-fn a_decision_before_somebody_elses_words_does_not_clear_them() {
-    let (mut s, sid) = paired(caps());
-    s.say("c1", "hello");
-    let (turn, _) = s.start(&sid);
-    person(&mut s, HumanGoal::Set("the person's".into()));
+fn only_the_persons_message_clears_somebody_elses_words() {
+    let set_goal = || HumanGoal::Set("the person's".into());
+    for (own, ops) in [
+        (true, vec![HumanGoal::Pause]),
+        (true, vec![HumanGoal::Clear]),
+        (true, vec![set_goal()]),
+        (true, vec![HumanGoal::Pause, HumanGoal::Resume]),
+        (false, vec![set_goal()]),
+    ] {
+        let (mut s, sid) = paired(caps());
+        stranger_says(&mut s);
+        let (turn, _) = s.start(&sid);
+        if own {
+            let token = s.core.controller_token(&c("c1")).unwrap();
+            let t = s.t();
+            let objective = "theirs".into();
+            let reply = (s.core)
+                .controller(t, &token, ControllerOp::GoalSet { objective })
+                .unwrap();
+            assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+            s.drain();
+        }
+        s.complete(&sid, &turn, "heard");
+        for op in ops {
+            let t = s.t();
+            let did = (s.core.human_goal(t, &c("c1"), op.clone(), human())).unwrap();
+            assert!(did.for_another, "{op:?}");
+            s.drain();
+            assert_eq!(outside_a_turn(&mut s, "c1"), NO_AUTHORITY, "{op:?}");
+        }
+        s.say("c1", "now give c9 its goal");
+        s.serve(&sid, "a turn of the person's");
+        let t = s.t();
+        let shown = (s.core.human_goal(t, &c("c1"), HumanGoal::Show, human())).unwrap();
+        assert!(!shown.for_another);
+        let reply = outside_a_turn(&mut s, "c1");
+        assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    }
+}
+
+/// What a conversation that acts for somebody else asks from a turn of its
+/// goal, the person's goal too, brings the other one no word of the person's.
+#[test]
+fn a_request_from_a_goal_turn_of_somebody_elses_clears_nothing() {
+    let (mut s, sid) = paired(Capabilities {
+        native_goal: None,
+        steer: false,
+        ..caps()
+    });
+    let c8 = s.conversation("c8", "beta");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c8")]).unwrap();
+    s.drain();
+    let there = Audience::Everyone;
+    let (kind, by) = (InputKind::Text, stranger());
+    s.say_as("c8", "give c9 mine", Surface::Telegram, kind, by, there);
+    s.serve(&c8, "heard");
     stranger_says(&mut s);
-    steered(&mut s, &sid, true);
-    s.complete(&sid, &turn, "heard");
-    assert_eq!(outside_a_turn(&mut s, "c1"), NO_AUTHORITY);
-    person(&mut s, HumanGoal::Set("the person's, again".into()));
-    let reply = outside_a_turn(&mut s, "c1");
-    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    s.serve(&sid, "heard");
+    person(&mut s, HumanGoal::Set("the person's".into()));
+    let (turn, inputs) = s.start(&sid);
+    assert_eq!(inputs[0].author, "core", "a turn of the goal");
+    let asked = consult(&mut s, &sid, &turn, "c8");
+    assert_eq!(asked.words(), Some(WordsOf::Another));
+    let (served, _) = s.start(&c8);
+    assert_eq!(ask(&mut s, &c8, &served, set("theirs")), NO_AUTHORITY);
 }
 
 /// The answer to what was asked for somebody else is still theirs when the
@@ -355,7 +409,7 @@ fn a_late_answer_keeps_whom_it_was_asked_for() {
 }
 
 /// The goal's own turns, on the person's goal, after somebody else wrote:
-/// still theirs, until the person decides the goal again.
+/// still theirs, whatever the person decides of the goal, until they write.
 #[test]
 fn a_goal_turn_after_somebody_elses_words_changes_no_goal() {
     let (mut s, sid) = paired(Capabilities {
@@ -373,6 +427,10 @@ fn a_goal_turn_after_somebody_elses_words_changes_no_goal() {
     assert_eq!(inputs[0].author, "core", "a turn of the goal");
     assert_eq!(ask(&mut s, &sid, &turn, set("theirs")), NO_AUTHORITY);
     person(&mut s, HumanGoal::Set("the person's, again".into()));
+    s.complete(&sid, &turn, "step");
+    let (turn, _) = s.start(&sid);
+    assert_eq!(ask(&mut s, &sid, &turn, set("theirs")), NO_AUTHORITY);
+    s.say("c1", "ship it, and tell c9");
     s.complete(&sid, &turn, "step");
     let (turn, _) = s.start(&sid);
     let reply = ask(&mut s, &sid, &turn, set("ship it"));
