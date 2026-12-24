@@ -146,6 +146,8 @@ def drill():
         settle(x)
         x.r2(x.beta)
         switch(x, True)
+        offered = {c['command'] for c in wait('the menu', lambda: getattr(j, 'command_menu', None))}
+        assert 'resume' in offered and 'login' not in offered, offered
         start = len(natives(x))
         j.messages.clear()
         # Nothing waits in this Topic yet: a Stop is answered now, not kept.

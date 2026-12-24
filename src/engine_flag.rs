@@ -273,6 +273,13 @@ impl EngineFlag {
         Ok(self.off && !self.foreign(k)?)
     }
 
+    /// The new core serves here: a conversation of it at least, or this
+    /// engine is switched off.
+    pub(crate) fn new_core_serves(&self) -> Result<bool> {
+        let owners = self.with(|s| s.owners())?.unwrap_or_default();
+        Ok(self.off || owners.iter().any(|(_, o)| o.engine == Engine::New))
+    }
+
     /// Whether requests across engines are taken (`cross_engine`).
     pub(crate) fn cross_engine(&self) -> bool {
         self.cross_engine

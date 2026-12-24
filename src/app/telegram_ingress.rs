@@ -2,7 +2,7 @@
 use super::*;
 use crate::engine_flag::{EntryPoint, IngressKind, Route};
 use crate::{
-    commands::default_bot_commands,
+    commands::{default_bot_commands, new_core_bot_commands},
     store::TelegramUpdateAdmission,
     tele_daimon::{
         self, GATEWAY_CLIENT_API, GatewayClientOffer, GatewayClientReply, GatewayClientRequest,
@@ -55,6 +55,11 @@ pub(super) async fn connect(
 
 impl App {
     fn telegram_menu(&self) -> Vec<crate::telegram::BotCommand> {
+        match self.shared.engine_flag.new_core_serves() {
+            Ok(true) => return new_core_bot_commands(),
+            Ok(false) => {}
+            Err(error) => tracing::warn!("Who serves is not known for the menu: {error:#}"),
+        }
         let mut menu = default_bot_commands();
         if self.shared.config.nexus.is_some() {
             menu.push(crate::telegram::BotCommand {

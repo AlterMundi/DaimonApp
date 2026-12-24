@@ -780,21 +780,24 @@ def quotes_arrive(x):
 
 
 def menu_is_set(x):
-    """2m. The Gateway, at each start, gives Telegram the menu of commands,
-    with those of it that a Topic of the new core answers. (It has no
-    /resume, /renew nor /effort yet, and it has others that only a Topic of the
-    old engine takes.)"""
-    served = {'status', 'goal', 'stop', 'model', 'new', 'clear', 'rename', 'icon', 'pending'}
+    """2m. The Gateway, at each start, gives Telegram the menu of commands.
+    Where the new core serves it is that core's: Telegram has one for a whole
+    chat and none for a topic of it. Each command it offers is answered in a
+    Topic of the new core, none as not available."""
     x.j.stop()
     x.j.command_menu = None
     x.j.start()
     menu = wait('the menu', lambda: x.j.command_menu, 60)
     names = [c['command'] for c in menu]
-    assert served <= set(names) and len(names) == len(set(names)) and all(c['description'] for c in menu), (served - set(names), names)
-    before = len(x.posts('Status of Rewrite'))
-    x.say('/status')
-    wait('a command of the menu is answered', lambda: len(x.posts('Status of Rewrite')) == before + 1, 60)
-    report('2m the command menu is set at each start', {'commands': len(names), 'missing': 0})
+    assert {'resume', 'renew', 'effort'} <= set(names) and len(names) == len(set(names)), names
+    assert all(c['description'].startswith(f"/{c['command']}") for c in menu), menu
+    # As it is offered: a Stop just before what lifts it.
+    for name in names:
+        before = len(x.posts(''))
+        x.say(f'/{name}')
+        wait(f'/{name} is answered', lambda b=before: len(x.posts('')) > b, 90)
+    assert not x.posts('not available in this conversation'), x.posts('not available in this conversation')
+    report('2m the command menu is set at each start', {'commands': len(names), 'not_available': 0})
 
 
 def settled_by_the_operator(x, lost):
