@@ -34,6 +34,11 @@ W. the worker of each harness gives it what the old engine's worker gave it:
    the original once; one worker serves the turns of the session. Claude is
    sent no picture here (K65 does); every option that the old engine's own
    `runClaudeTurn` gives it is compared, and one not named fails.
+O. a question is answered once; then the entry dies during a turn, and that
+   answer is collected once, with nothing given again. The five routes, as
+   `real_turn.py` runs them by hand with a real harness.
+E. what a message replies to is told also where it carries a file, or where
+   it quotes a file or part of a text.
 F. failed turns in a row: the person is told once in the topic, with the
    cause, across a restart, and once that it answers again.
 
@@ -106,6 +111,50 @@ def given(x, needle):
 
 def settled(x, needle):
     return any(needle in o['text'] and o['outcome'] == 'settled' for o in x.observe()['originals'])
+
+
+def words(x, word):
+    """Messages that are that answer, alone."""
+    return [t for t in x.texts(word) if t.strip().strip('.*`') == word]
+
+
+def fixture_words(text, how):
+    return f'{text} [fixture:{how}]'
+
+
+def asked_and_cut(x, ask=fixture_words, note=lambda what, seen=True: None, pause=2, gone=6):
+    """A question is answered once; then the entry is killed while a turn
+    works, and its answer is collected once at the next start, with nothing
+    given to the harness again. `real_turn.py` runs this with a real harness."""
+    x.say(ask('Answer with this one word and nothing else: BRIDGE', 'reply=BRIDGE'))
+    wait('the first answer', lambda: settled(x, 'BRIDGE') and words(x, 'BRIDGE'))
+    note('the question is answered')
+    assert len(words(x, 'BRIDGE')) == 1, f'{len(words(x, "BRIDGE"))} answers'
+    x.say(ask('Run `sleep 20` in the shell, in the foreground, and wait for its end. Then answer with this one word and '
+              'nothing else: LANTERN', 'slow=5000,reply=LANTERN'))
+    wait('the turn at work', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+    time.sleep(pause)
+    note('the turn is at work; the entry is killed now')
+    x.entry.kill()
+    x.entry.wait(10)
+    assert not words(x, 'LANTERN'), 'it answered before it was cut: this shows nothing'
+    time.sleep(gone)
+    assert not words(x, 'LANTERN'), 'answered with no entry'
+    note('nothing was sent with no entry; it is started again now', seen=False)
+    x.start()
+    wait('its answer', lambda: words(x, 'LANTERN') and settled(x, 'LANTERN'))
+    note('the answer of the cut turn is collected')
+    x.restart()
+    time.sleep(3)
+    note('after one more restart')
+    [original] = [o for o in x.observe()['originals'] if 'LANTERN' in o['text']]
+    assert len(words(x, 'LANTERN')) == 1 and not x.texts('cannot confirm'), 'not once'
+    assert len(original['attempts']) == 1, f'given to the harness {len(original["attempts"])} times'
+
+
+def answered_once(route):
+    with topic(route) as x:
+        asked_and_cut(x)
 
 
 def goals(route):
@@ -898,4 +947,9 @@ if __name__ == '__main__':
           lambda: quotes('acp-antigravity')),
          ('E Muse: what a message with a file replies to is told, and which file or part of a text is quoted',
           lambda: quotes('acp-muse')),
+         ('O Claude: a question is answered once, and so is the turn the entry died in', lambda: answered_once('claude-agent-sdk')),
+         ('O Codex: a question is answered once, and so is the turn the entry died in', lambda: answered_once('codex')),
+         ('O Antigravity: a question is answered once, and so is the turn the entry died in', lambda: answered_once('acp-antigravity')),
+         ('O Antigravity SDK: a question is answered once, and so is the turn the entry died in', lambda: answered_once('agy-sdk')),
+         ('O Muse: a question is answered once, and so is the turn the entry died in', lambda: answered_once('acp-muse')),
          ('F a failure streak is told once to the person, and its end', told_of_failures)])
