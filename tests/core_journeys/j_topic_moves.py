@@ -908,8 +908,14 @@ def v21():
         movable(x, h, 60)
         took = x.root / 'gateway-alerts.jsonl'
         adapter = x.root / 'gateway_alerts.py'
-        adapter.write_text('import json, sys\np = json.loads(sys.stdin.read())\nopen(sys.argv[1], "a").write(json.dumps(p) + "\\n")\n'
+        # The service's own check of what it is given: one that it refuses, retained before, does not hold the ones behind it.
+        adapter.write_text(f'import json, sys\nsys.path.append({str(REPO / "dashboard")!r})\nfrom alerts_contract import validate\np = json.loads(sys.stdin.read())\n'
+                           'try:\n    validate(p, "IncidentInput")\nexcept Exception:\n    open(sys.argv[1] + ".refused", "a").write(p["incident_id"] + "\\n")\n    sys.exit(1)\n'
+                           'open(sys.argv[1], "a").write(json.dumps(p) + "\\n")\n'
                            'print(json.dumps({"schema": "daimon-alerts/v1", **{k: p[k] for k in ("producer_id", "incident_id", "revision")}, "accepted_at": 1, "idempotent": False}))\n')
+        bad = {'producer_id': 'gateway-journey', 'incident_id': 'refused', 'revision': 1, 'receiving_scope': 'fictional-human', 'resource_ref': 'fictional-topics',
+               'problem_code': 'not_of_the_contract'}
+        sql_write(x.store, f"INSERT INTO goal_recovery_alert_outbox VALUES ('gateway-journey', 'refused', 1, '{json.dumps(bad)}', NULL)")
         since = sleeps(x, more=f'\n[goal_recovery]\ninterval_seconds = 5\n[goal_recovery.alerts]\ncommand = {json.dumps([sys.executable, "-I", str(adapter), str(took)])}\n'
                                'human_id = 100\nproducer_id = "gateway-journey"\nreceiving_scope = "fictional-human"\nresource_ref = "fictional-topics"\n')
 
@@ -939,8 +945,9 @@ def v21():
         h.start_timer()
         wait('it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 200)
         wait('and the alert ends', lambda: alerts() == [(1, 'open'), (2, 'resolved')], 30)
-        counts = {**silent, 'told': len(shut()), 'alerts': alerts(), 'answers': len(posts(x, 60, 'the word is tamarind')), 'old_turns': turns(x, since)}
-        assert counts == {**silent, 'told': 1, 'alerts': [(1, 'open'), (2, 'resolved')], 'answers': 1, 'old_turns': 0}, counts
+        refused = set(took.with_name(took.name + '.refused').read_text().split())
+        counts = {**silent, 'told': len(shut()), 'alerts': alerts(), 'refused': sorted(refused), 'answers': len(posts(x, 60, 'the word is tamarind')), 'old_turns': turns(x, since)}
+        assert counts == {**silent, 'told': 1, 'alerts': [(1, 'open'), (2, 'resolved')], 'refused': ['refused'], 'answers': 1, 'old_turns': 0}, counts
         report('V21 with the old engine off, whoever opens the Topics stops: the Gateway says it once and raises one alert', counts)
 
 

@@ -198,12 +198,13 @@ impl Store {
         let summary: String =
             format!("A global Stop could not resume by itself and was reverted. {detail}")
                 .chars()
-                .take(1500)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(280)
                 .collect();
         let payload = json!({"schema":"daimon-alerts/v1","producer_id":settings.producer_id,
             "incident_id":incident,"operation_id":operation,"revision":1,
             "receiving_scope":settings.receiving_scope,"phase":"global_stop",
-            "resource_ref":settings.resource_ref,"severity":"error","problem_code":"global_stop_reverted",
+            "resource_ref":settings.resource_ref,"severity":"error","problem_code":"dispatch_unresolved",
             "summary":summary,
             "action":"Inspect /stop status for the operation and the heartbeat status. The fence was released and nothing was replayed; work that did not continue is retained in its topic.",
             "source_at":now,"updated_at":now,"processing_state":"open","work_preserved":true});
