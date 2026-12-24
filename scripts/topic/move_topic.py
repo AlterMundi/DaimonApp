@@ -613,7 +613,7 @@ class Moves:
             self.reopen(r, at)
             self.keep(r)
         # The message that moved it is answered first.
-        first = r['state'] == 'aborted' or r['scenario'] in ('passed', 'untested') or r.get('let_go')
+        first = r['state'] == 'aborted' or r['scenario'] in ('passed', 'untested') or r.get('let_go') or r['scenario'] == 'failed' and self.answered(r, m)
         if r['cleared'] and first:
             goals = [g['objective'] for g in r['goals'] if g['status'] not in ('complete', 'native')]  # `native`: the Gateway's note of one of its harness's own
             parts = [t[i:i + PART] for t in goals for i in range(0, len(t), PART)]
@@ -668,17 +668,30 @@ class Moves:
                 said['next'] = int(time.time() + (wait or self.t.AGAIN))
             self.keep(r)
 
+    def answers(self, r, m):
+        """(what came since it moved, how many published answers of the new core the message that moved it has)"""
+        core = self.state / f'daimon-t{r["conversation"].split(":")[1]}/core/core.sqlite'
+        came = [e for e in self.host.flagged('journal', r['conversation']) if e['at'] >= m['at']]
+        first = next(e['dedup'] for e in came if e['kind'] == 'human')
+        answers = self.host.read(core, "SELECT count(DISTINCT json_extract(d.body, '$.turn')) FROM docs d, json_each(d.body, '$.covers') c JOIN docs o ON o.kind = 'original' AND o.id = c.value"
+                                 " WHERE d.kind = 'delivery' AND json_extract(d.body, '$.kind') = 'answer' AND json_extract(d.body, '$.state.state') = 'published'"
+                                 " AND json_extract(o.body, '$.dedup') = ?", first)[0][0]
+        return came, answers
+
+    def answered(self, r, m):
+        """One that failed, and was repaired since."""
+        try:
+            return self.answers(r, m)[1] > 0
+        except (StopIteration, sqlite3.Error):
+            return False
+
     def prove(self, r, m):
         """The scenario of its class, on the Topic itself: the message that moved it has one answer, published, of the new core.
         Every move is one, and until it ends no other Topic has leave."""
         at = self.state / f'daimon-t{r["conversation"].split(":")[1]}'
         core, down = at / 'core/core.sqlite', self.opening(r) == 'failed'
         try:
-            came = [e for e in self.host.flagged('journal', r['conversation']) if e['at'] >= m['at']]
-            first = next(e['dedup'] for e in came if e['kind'] == 'human')
-            answers = self.host.read(core, "SELECT count(DISTINCT json_extract(d.body, '$.turn')) FROM docs d, json_each(d.body, '$.covers') c JOIN docs o ON o.kind = 'original' AND o.id = c.value"
-                                     " WHERE d.kind = 'delivery' AND json_extract(d.body, '$.kind') = 'answer' AND json_extract(d.body, '$.state.state') = 'published'"
-                                     " AND json_extract(o.body, '$.dedup') = ?", first)[0][0]
+            came, answers = self.answers(r, m)
             runs = self.host.read(core, "SELECT count(*) FROM docs WHERE kind = 'turn' AND json_extract(body, '$.state.state') IS NOT 'finished'")[0][0]
             asked = [(e['payload'] or {}).get('x_control') or {} for e in came if e['kind'] == 'control']
             stopped = any(c.get('command') in ('/stop', '/interrupt') or c.get('stop_phrase') for c in asked) or bool(self.host.read(

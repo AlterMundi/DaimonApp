@@ -348,6 +348,7 @@ def v7():
     with moving() as (x, h):
         topic(x, 60, 'Garden')
         topic(x, 61, 'Orchard')
+        goal(x, 60, 'Plant every tree', 'paused')
         h.configure(moves=h.moves)
         movable(x, h, 60, 61)
         back = replaced(h, 'bin/daimon-reference-adapter', '#!/bin/sh\nexit 1\n')
@@ -360,9 +361,11 @@ def v7():
         held = {'told': [('quedó guardado' in t) for t in posts(x, 60, 'no pudo abrirse')], 'woken': x.harness_read('there is no way back'), 'says_how': x.harness_read(f'class-go {r["class"]}'),
                 'answers': old(x, 60) - 1 + len(posts(x, 60, 'the word is tamarind')), 'alerts': [a[2] for a in h.told()], 'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine']}
         assert held == {'told': [True], 'woken': 1, 'says_how': 1, 'answers': 0, 'alerts': held['alerts'], 'owner': 'new'} and 'open' in held['alerts'], held
+        assert not posts(x, 60, 'Plant every tree'), 'the goal is told before its answer'
         back()
         assert h.do('retry', 't60').returncode == 0, h.said[-1]
         wait('it answers', lambda: posts(x, 60, 'the word is tamarind'), 150)
+        wait('and then its goal is told', lambda: len(posts(x, 60, 'Plant every tree')) == 1, 60)
         time.sleep(8)
         still = events(x, 61)
         cli(x.store, 'class-go', r['class'])
@@ -502,13 +505,14 @@ def kept(x, asked):
 def v11():
     with moving() as (x, h):
         topic(x, 60, 'Garden')
-        asked = leaves(x)
+        leaves(x)
+        read = lambda needle: sum(needle in (i.get('text') or '') for p in (h.state / 'daimon-t60/core/adapter').glob('native-*.json') for i in json.loads(p.read_text())['history'])  # noqa: E731
         h.configure(moves=h.moves)
         movable(x, h, 60)
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
-        wait('the first request is at work', lambda: x.harness_read('Count the trees'), 150)
+        wait('the first request is at work', lambda: read('Count the trees'), 150)
         first = len(posts(x, 60, 'the word is tamarind'))
-        second = x.harness_read('Name the trees')
+        second = read('Name the trees')
         # The old engine is cut with one taken and one to go.
         x.j.stop()
         x.j.start()
@@ -516,13 +520,15 @@ def v11():
         wait('the cut one is told', lambda: x.old_read('it was cut'), 60)
         wait('the person reads what was left', lambda: posts(x, 60, 'Water the roses'), 60)
         time.sleep(8)
+        # The account brake (#1911) is lifted by a person's message alone: these are the asker's.
+        docs = sql_read(h.state / 'daimon-t60/core/core.sqlite', "SELECT json_extract(body, '$.author.kind') FROM docs WHERE kind = 'original' AND json_extract(body, '$.text') LIKE '%asked this at%'")
         said = [t for t in posts(x, 60) if 'tamarind' in t or 'Water the roses' in t]
         counts = {'left': move_of(h, 60)['left'], 'his_first': first, 'one_at_a_time': second, 'answers': [x.old_read('there are nine trees'), x.old_read('they are all lindens')],
-                  'ran': [x.harness_read(t) for t in ('Count the trees', 'Name the trees', 'Cut the hedge')], 'cut_told': x.old_read('it was cut'),
-                  'who_and_when': x.harness_read('#Alpha asked this at 20'), 'person': [len(posts(x, 60, 'Water the roses')), 'not run' in said[-1], 'tamarind' in said[0]],
-                  'open': x.j.row("SELECT count(*) FROM interaction_session_requests WHERE phase='requested'")[0][0], 'seeded': '.left.txt' in str([json.loads(p.read_text()).get('seed') for p in (h.state / 'daimon-t60/core/adapter').glob('native-*.json')])}
+                  'ran': [read(t) for t in ('Count the trees', 'Name the trees', 'Cut the hedge')], 'cut_told': x.old_read('it was cut'),
+                  'who_and_when': read('#Seed existing native conversation asked this at 20'), 'person': [len(posts(x, 60, 'Water the roses')), 'not run' in said[-1], 'tamarind' in said[0]],
+                  'authors': docs, 'open': x.j.row("SELECT count(*) FROM interaction_session_requests WHERE phase='requested'")[0][0], 'seeded': '.left.txt' in str([json.loads(p.read_text()).get('seed') for p in (h.state / 'daimon-t60/core/adapter').glob('native-*.json')])}
         assert counts == {'left': {'closed': 1, 'asked': 2, 'cut': 1}, 'his_first': 1, 'one_at_a_time': 0, 'answers': [1, 1], 'ran': [1, 1, 0], 'cut_told': 1, 'who_and_when': 2,
-                          'person': [1, True, True], 'open': 1, 'seeded': True}, counts
+                          'person': [1, True, True], 'authors': [('session',)] * 2, 'open': 1, 'seeded': True}, counts
         report('V11 what it left: his message first, each request once and its answer back, and what he said told once', counts)
 
 
