@@ -7,6 +7,7 @@
 //! daimon-engine-flag STORE owners
 //! daimon-engine-flag STORE waiting
 //! daimon-engine-flag STORE opener-worked
+//! daimon-engine-flag STORE new-topics
 //! daimon-engine-flag STORE bot-write BOT
 //! daimon-engine-flag STORE bot-limited BOT SECONDS
 //! daimon-engine-flag acceptance
@@ -274,6 +275,10 @@ fn main() {
     };
     let result = if path == "acceptance" {
         judged(&args)
+    } else if args.get(1).is_some_and(|a| a == "new-topics") {
+        // Whether they open by themselves here, as `/v1/health` says it. A
+        // report asks it of the live store, before its release is installed.
+        value(FlagStore::read_only(Path::new(path)).and_then(|s| s.new_topics(now())))
     } else {
         FlagStore::open(Path::new(path))
             .map_err(|e| e.to_string())

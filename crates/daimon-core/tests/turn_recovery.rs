@@ -376,6 +376,53 @@ fn the_conversation_goes_on_after_its_worker_died_in_a_turn() {
     }
 }
 
+/// The core and its harness die together in a turn on a person's message: they
+/// are told what is unfinished and what they can ask. The message is not given
+/// again, and their goal, which that turn was no step of, goes on by itself.
+/// A step of the goal cut that way waits for them instead.
+#[test]
+fn what_a_forced_end_left_unfinished_is_named_and_the_goal_goes_on() {
+    for step in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+        let sid = s.conversation("c1", "x");
+        s.say("c1", "Hello");
+        s.serve(&sid, "Hi");
+        if step {
+            goal_step(&mut s, &sid);
+        } else {
+            let t = s.t();
+            let goal = "the report".to_string();
+            s.core.set_goal(t, &c("c1"), goal, human()).unwrap();
+            s.drain();
+            s.say("c1", &format!("Paint\nthe hull{}", " well".repeat(60)));
+            s.start(&sid);
+        }
+        let now = s.now;
+        drop(s);
+        let mut s = Sim::reopen(&path, config(), caps(), now);
+        s.boot(&sid);
+        s.advance(60_000);
+        let told = notices(&s);
+        assert_eq!(told.len(), 1, "{told:?}");
+        let named = if step {
+            "goal (\u{201c}the report\u{201d}) was cut"
+        } else {
+            "message (\u{201c}Paint the hull well"
+        };
+        assert!(told[0].contains(named), "{told:?}");
+        assert!(told[0].contains("sk me to go on"), "{told:?}");
+        assert!(told[0].chars().count() < 600, "{told:?}");
+        let next = s.take_prepare(&sid);
+        assert_eq!(next.is_some(), !step, "{next:?}");
+        if let Some((_, inputs)) = next {
+            assert!(inputs[0].text.contains("the report"), "{inputs:?}");
+            assert!(!inputs[0].text.contains("Paint"), "{inputs:?}");
+        }
+    }
+}
+
 /// The answer to a steer crosses the end of its turn (J16 under load): the
 /// worker is left to give it, and nothing is served or told meanwhile.
 #[test]
@@ -449,7 +496,7 @@ fn a_steer_whose_answer_never_comes_is_told_once() {
         s.advance(60_000);
         let told = notices(&s);
         assert_eq!(told.len(), 1, "{how}");
-        assert!(told[0].ends_with("still needed.\n\nAnd this"), "{told:?}");
+        assert!(told[0].ends_with("send it again.\n\nAnd this"), "{told:?}");
         assert_eq!(s.outcome_of(&steer), "uncertain");
     }
 }

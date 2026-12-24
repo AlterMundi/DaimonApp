@@ -419,6 +419,18 @@ impl FlagStore {
         Self::init(conn)
     }
 
+    /// The store as it is, for a reader that changes nothing in it: neither its
+    /// schema, which another release may own, nor its file. One that is not
+    /// there yet is empty.
+    pub fn read_only(path: &Path) -> Result<Self, FlagError> {
+        if !path.exists() {
+            return Self::memory();
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(10))?;
+        Ok(Self { conn })
+    }
+
     /// An in-memory store for tests.
     pub fn memory() -> Result<Self, FlagError> {
         Self::init(Connection::open_in_memory()?)
@@ -525,6 +537,28 @@ impl FlagStore {
         Ok(at
             .and_then(|at| at.parse::<u64>().ok())
             .is_some_and(|at| now < at.saturating_add(OPENER_MS)))
+    }
+
+    /// What the old engine runs with, its `new_topic_door`: it says so as it
+    /// starts, and only when that changed.
+    pub fn new_topic_door(&self, on: bool) -> Result<(), FlagError> {
+        if self.gateway_opens()? != on {
+            self.keep("new_topic_door", &json!(on))?;
+        }
+        Ok(())
+    }
+
+    fn gateway_opens(&self) -> Result<bool, FlagError> {
+        Ok(self.kept("new_topic_door")? == Some(Value::Bool(true)))
+    }
+
+    /// The switch of a topic that opens by itself (#1778), as it is on this
+    /// host now: `on` with both halves, the running Gateway's
+    /// `new_topic_door` and the opener's ticks. `/v1/health` shows it, and the
+    /// gate reads it for the setting `new_topic_door` of the catalog.
+    pub fn new_topics(&self, now: u64) -> Result<Value, FlagError> {
+        let (gateway, opener) = (self.gateway_opens()?, self.opener_works(now)?);
+        Ok(json!({"on": gateway && opener, "gateway": gateway, "opener": opener}))
     }
 
     /// Whether the conversation is the new engine's since it was created: it

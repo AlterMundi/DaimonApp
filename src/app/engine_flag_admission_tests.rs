@@ -2691,7 +2691,7 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
 /// its name before anyone writes in it.
 #[tokio::test]
 async fn a_topic_the_new_engine_created_is_known_by_its_name() {
-    let (mut app, _db, dir, mut driver) = flagged_app();
+    let (mut app, db, dir, mut driver) = flagged_app();
     let shared = Arc::get_mut(&mut app.shared).unwrap();
     shared.config.interaction = super::tests::cold_interaction_config(
         dir.path().join("unused.sqlite"),
@@ -2721,6 +2721,9 @@ async fn a_topic_the_new_engine_created_is_known_by_its_name() {
         // With the switch off nothing here changes: it is not known.
         assert_eq!(flag.refuses_cross_engine(k).unwrap(), !on);
         assert_eq!(flag.door(k).unwrap().is_some(), on);
+        // As it starts, this Gateway says for the gate what it runs with.
+        flag.name_store(db.path()).unwrap();
+        assert_eq!(driver.new_topics(now()).unwrap()["gateway"], json!(on));
         let session = app.shared.store.get_session(k).unwrap();
         assert_eq!(session.is_some(), on);
         let Some(session) = session else { continue };

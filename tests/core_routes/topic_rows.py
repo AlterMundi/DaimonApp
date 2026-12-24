@@ -9,7 +9,11 @@ L. a harness with no native goal, and so no stop hook that asks: the core
    gives the goal one turn after each completed one, until the loop brake
    holds it (told once), a person writes again, or the session ends the goal.
 N. the entry dies during a turn: the harness ends it with nobody there, and
-   the next start publishes that answer once. The input is given once.
+   the next start publishes that answer once. The harness goes on and writes
+   it in its own store with the entry dead, and is given nothing again.
+K. the entry and its harness die together in a turn: the message is not given
+   again, the person is told which work is unfinished and that they can ask to
+   go on, and their goal goes on by itself.
 C. the session itself asks another conversation and sets and ends its own
    goal, with the controller's tools.
 M. a topic's sessions have the servers of its list and no other, also after
@@ -53,6 +57,8 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -263,16 +269,35 @@ def goal_loop(route):
         assert len(x.texts('Paused: ')) == 2, x.texts('Paused: ')
 
 
+def of_the_harness(x):
+    """What runs for the entry and its harness: all of this topic but its relay."""
+    return [p for p in own_processes.find(x.root) if p not in (x.procs[0].pid, x.entry.pid)]
+
+
+def at_work(x, needle):
+    wait('the turn at work', lambda: given(x, needle) and any(t['state'] == 'running' for t in x.observe()['turns']))
+
+
+def written(x, answer):
+    """The harness's own files (its session store, not the adapter's) that have
+    the answer, and not only the message that asks for it."""
+    own = [p for p in (x.root / 'entry' / 'adapter').glob('*/**/*') if p.is_file()]
+    return [p for p in own if re.search(f'(?<!reply=){answer}', p.read_text(errors='replace'))]
+
+
 def cut_by_a_crash(route):
     with topic(route) as x:
         x.say('Before [fixture:reply=First]')
         wait('the first answer', lambda: x.texts('First'))
-        x.say('Long work [fixture:slow=2500,reply=Finished while nobody was there]')
-        wait('the turn at work', lambda: given(x, 'Long work') and any(
-            t['state'] == 'running' for t in x.observe()['turns']))
+        x.say('Long work [fixture:slow=5000,reply=Finished while nobody was there]')
+        at_work(x, 'Long work')
         x.entry.kill()
         x.entry.wait(10)
-        time.sleep(5)
+        assert not written(x, 'Finished while nobody was there'), 'it ended before the entry died: this shows nothing'
+        time.sleep(1)
+        assert of_the_harness(x), 'nothing goes on with the entry dead'
+        wait('its output, with the entry dead', lambda: written(x, 'Finished while nobody was there'), 30)
+        time.sleep(1)
         assert not x.texts('Finished while'), 'answered with no entry'
         x.start()
         wait('its answer', lambda: x.texts('Finished while'))
@@ -281,8 +306,40 @@ def cut_by_a_crash(route):
         wait('the next answer', lambda: x.texts('And it goes on'))
         x.restart()
         time.sleep(2)
-        counts = given(x, 'Long work'), len(x.texts('Finished while')), len(x.texts('cannot confirm'))
-        assert counts == (1, 1, 0), counts
+        [original] = [o for o in x.observe()['originals'] if 'Long work' in o['text']]
+        counts = given(x, 'Long work'), len(original['attempts']), len(history(x)), len(x.texts('Finished while')), len(x.texts('cannot confirm'))
+        assert counts == (1, 1, 3, 1, 0), counts
+
+
+def cut_with_its_harness(route):
+    """The entry and its harness die together, as no release does it."""
+    with topic(route, core={'human_goal_limit': 2, 'wait_backoff_ms': 0}) as x:
+        x.say('Before [fixture:reply=First]')
+        wait('the first answer', lambda: x.texts('First'))
+        x.say('Paint the hull [fixture:slow=60000,reply=Painted]')
+        at_work(x, 'Paint the hull')
+        x.say('/goal Tidy the shed', control={'command': '/goal', 'args': 'Tidy the shed'})
+        wait('the goal', lambda: x.texts('Goal set'))
+        assert not given(x, 'goal: Tidy the shed'), 'it did not wait for the turn'
+        x.entry.kill()
+        x.entry.wait(10)
+        while left := of_the_harness(x):
+            for pid in left:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            time.sleep(0.1)
+        x.start()
+        [told] = wait('the notice', lambda: x.texts('cannot confirm'), 40)
+        assert 'Paint the hull' in told and 'was cut before its end' in told and 'ask me to go on with it' in told, told
+        wait('the goal goes on by itself', lambda: given(x, 'goal: Tidy the shed'), 40)
+        # A message in one of its steps would be steered into it.
+        wait('the loop brake', lambda: x.texts('Paused: ') and all(t['result'] for t in x.observe()['turns']), 40)
+        x.say('Go on with the hull [fixture:reply=The hull is done]')
+        wait('it goes on when it is asked', lambda: x.texts('The hull is done'), 40)
+        [original] = [o for o in x.observe()['originals'] if o['text'].startswith('Paint the hull')]
+        counts = (given(x, 'Paint the hull'), len(original['attempts']), original['outcome'], len(x.texts('cannot confirm')),
+                  sum(t.startswith('Painted') for t in x.texts('Painted')))
+        assert counts == (1, 1, 'uncertain', 1, 0), counts
 
 
 def lean_seed():
@@ -755,12 +812,15 @@ def home_grants():
         home = {'name': 'home', **SERVER, 'custody': {
             'kind': 'home_publisher', 'chat_id': CHAT, 'base': 'https://home.example.org', 'grants': str(grants)}}
         for thread, state in ((8, 'configured'), (9, 'left_out')):
-            with topic('codex', lambda root: {'mcp_servers': listed(root, [home])}, thread=thread) as x:
+            with topic('codex', lambda root: {'mcp_servers': listed(root, [home])}, thread=thread, standing_identity=standing) as x:
                 x.say('Publish it')
                 wait('the answer', lambda x=x: settled(x, 'Publish it'))
                 report = json.loads((x.root / 'entry' / 'adapter' / 'mcp-servers.json').read_text())['servers']
                 assert [(s['name'], s['state']) for s in report] == [('home', state)], report
                 assert ('home' in used(x)) == (state == 'configured'), used(x)
+                # The one without it is told that it has none.
+                [native] = [json.loads(p.read_text()) for p in (x.root / 'entry' / 'adapter').glob('native-*.json')]
+                assert ('this topic has no Home publisher' in native['identity']) == (state == 'left_out'), native['identity']
                 if state == 'configured':
                     line = used(x)['home']['command']
                     assert line[-4:] == ['--base', 'https://home.example.org', '--credential', str(grant)], line
@@ -1193,6 +1253,12 @@ if __name__ == '__main__':
          ('N Codex: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('codex')),
          ('N Antigravity: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('acp-antigravity')),
          ('N Muse: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('acp-muse')),
+         ('N Antigravity SDK: a turn the entry died in is collected once at the next start', lambda: cut_by_a_crash('agy-sdk')),
+         ('K Claude: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('claude-agent-sdk')),
+         ('K Codex: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('codex')),
+         ('K Antigravity: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('acp-antigravity')),
+         ('K Antigravity SDK: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('agy-sdk')),
+         ('K Muse: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('acp-muse')),
          ('N Muse: past its threshold a session goes on in a new one with the checkpoint and the goal, also after a restart', lean_seed),
          ('C Claude: its session asks another conversation and rules its own goal', lambda: controller('claude-agent-sdk')),
          ('C Codex: its session asks another conversation and rules its own goal', lambda: controller('codex')),

@@ -531,3 +531,37 @@ fn the_standing_text_follows_the_final_offer() {
     assert!(!text.contains("dmk_remember"), "{text}");
     assert!(text.contains("cannot write memory"), "{text}");
 }
+
+/// What the session is told of its Home publisher is what this start gives:
+/// one whose topic has no grant is left out, and the session is told so.
+#[test]
+fn a_topic_is_told_of_the_home_publisher_its_start_gives() {
+    let dir = tempfile::tempdir().expect("dir");
+    let grants = dir.path().join("grants");
+    std::fs::create_dir(&grants).expect("grants");
+    private(
+        &grants,
+        "8.json",
+        &json!({ "schema": "daimon.home-topic-publisher/v1", "topic": "0".repeat(24),
+                 "authorization": "k", "expires": 4_000_000_000_u64 })
+        .to_string(),
+    );
+    let list = json!({ "servers": [{ "name": "home", "command": "/bin/sh", "custody": {
+        "kind": "home_publisher", "chat_id": 100, "base": "https://home.example.org", "grants": grants } }] });
+    let file = private(dir.path(), "list.json", &list.to_string());
+    let args = crate::Args {
+        servers: Some(Servers::load(&file).expect("list")),
+        ..crate::Args::default()
+    };
+    let mut composer = crate::context::Composer {
+        base: Some(daimon_core::contract::BaseContext::default()),
+        taken: true,
+        ..crate::context::Composer::default()
+    };
+    let none = crate::context::NO_HOME_PUBLISHER;
+    for (key, has) in [("100:8", true), ("100:9", false), ("101:8", false)] {
+        let offer = offer_for(&args, "g2", &["/helper".into()], &ConversationId::new(key));
+        assert_eq!(offer.publishes_home(), has, "{key}");
+        assert_eq!(!composer.standing(&offer).contains(none), has, "{key}");
+    }
+}
