@@ -571,14 +571,14 @@ def told_late(x, t, _grant):
     wait('the person reads it', lambda: x.shown('The paint dried'), 60)
 
     # The operator withdraws one that is blocked: what comes later goes to nobody.
-    event, run = pick(x, 'Is the sail mended? [fixture:report=blocked:No thread,reply=Not yet]')
+    sail, run = pick(x, 'Is the sail mended? [fixture:report=blocked:No thread,reply=Not yet]')
     assert run()['phase'] == 'delivered'
-    done = [we(x, 'interrupt', event['message_id'])['interruption_requested'] for _ in range(2)]
-    ends(event, 'The sail is whole')
-    wait('it is done there', lambda: any('Is the sail mended?' not in o['text'] and event['message_id'] in o['text'] and o['outcome'] == 'settled'
+    done = [we(x, 'interrupt', sail['message_id'])['interruption_requested'] for _ in range(2)]
+    ends(sail, 'The sail is whole')
+    wait('it is done there', lambda: any('Is the sail mended?' not in o['text'] and sail['message_id'] in o['text'] and o['outcome'] == 'settled'
                                          for o in t.observe()['originals']), 60)
     time.sleep(3)
-    assert done == [True, False] and len(in_thread(event, ASKED)) == 1, (done, in_thread(event, ASKED))
+    assert done == [True, False] and len(in_thread(sail, ASKED)) == 1, (done, in_thread(sail, ASKED))
 
     # Stopped, and how one goes, with this Gateway's own host away.
     with concurrent.futures.ThreadPoolExecutor() as pool:
@@ -614,7 +614,7 @@ def told_late(x, t, _grant):
     counts = [len(in_thread(e, by)) for e in (event, cut, going) for by in (ASKED, own)]
     assert counts == [2, 0, 0, 1, 1, 1] and len(x.shown('The paint dried')) == 1, counts
     report('X7 what comes after the first word, or while a host refuses or is away, reaches whoever asked over /we once',
-           later=2, waited_for_a_host=3)
+           later=2, waited_for_a_host=3, withdrawn=1)
 
 
 def published(x):
