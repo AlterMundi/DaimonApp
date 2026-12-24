@@ -1205,7 +1205,13 @@ async fn command_input_inner(app: &App, human: i64, args: &str) -> Result<Value>
             OWN_COMMANDS.contains(&name.as_str()),
             "{name} is not available from the app for this Topic: send it there in Telegram. Nothing was changed"
         );
-        return own_command(app, human, cfg, &request, target, &format!("{name} {args}")).await;
+        // A Topic of this engine has `/clear` as `/new` with no name.
+        let command = if name == "/clear" {
+            "/new".to_owned()
+        } else {
+            format!("{name} {args}")
+        };
+        return own_command(app, human, cfg, &request, target, &command).await;
     }
     let control_item = |op: &str| {
         serde_json::json!({
@@ -1502,7 +1508,9 @@ async fn stop_general(app: &App, input: &ConversationInput) -> Result<bool> {
 /// the person would read a journaled message as unconfirmed.
 /// The commands of a Topic of this engine that the app gives it as Telegram
 /// does.
-const OWN_COMMANDS: [&str; 6] = ["/status", "/model", "/effort", "/think", "/rename", "/new"];
+const OWN_COMMANDS: [&str; 7] = [
+    "/status", "/model", "/effort", "/think", "/rename", "/new", "/clear",
+];
 
 /// A command for a Topic of this engine selected in the app: its Telegram
 /// handler runs, once per request, and its answer is shown in the app.

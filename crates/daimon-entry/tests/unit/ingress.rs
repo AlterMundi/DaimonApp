@@ -1537,8 +1537,8 @@ fn only_the_paired_human_changes_model_name_or_session() {
             ));
         }
         assert!(matches!(is("/rename", "Plan B"), Item::Rename { name, .. } if name == "Plan B"));
-        for new in ["/new", "/clear"] {
-            assert!(matches!(is(new, "Plan B"), Item::New { name, .. } if name == "Plan B"));
+        for (new, called) in [("/new", "Plan B"), ("/clear", "")] {
+            assert!(matches!(is(new, "Plan B"), Item::New { name, .. } if name == called));
             assert!(matches!(is(new, ""), Item::New { name, .. } if name.is_empty()));
         }
         for (name, args) in [
