@@ -12,12 +12,19 @@
 //! It is over with an answer that does not say it goes on (one that says what
 //! blocks it is an answer), and also when its turn ends with none, stopped or
 //! not known how: nobody would ask again, so whoever asked is told, once.
+//!
+//! What its conversation says after that, as when what blocked it is solved,
+//! goes to them too, as a later answer. And what their host does not take now
+//! waits and is tried again, also after a restart: under an identity of its
+//! own, so that it never arrives twice.
 use super::foreground::{authenticate_foreground_body, settle_return, signed_reply};
 use super::*;
 use crate::interaction::{ForegroundConfig, ForegroundEngine, InteractionConfig};
 use crate::store::{ConversationInput, WeCommission, WeOriginal, WePhase, WeSelection};
 use daimon_engine_flag::{ConversationKey, EventKind, OVER_MATRIX, Obligation, ObligationEvent};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The most a `/we` message carries.
 const SIGNED_LIMIT: usize = 16384;
@@ -129,16 +136,26 @@ pub(super) async fn start(
 }
 
 /// The operator withdraws one: its conversation owes nothing any more, and
-/// what it still answers is signed by nobody.
+/// what it still answers is signed by nobody. Of one that is over, what
+/// whoever asked was still to be told is dropped.
 pub(super) fn withdraw(app: &App, cfg: &InteractionConfig, event: &str) -> Result<bool> {
-    let store = &app.shared.store;
-    let Some(c) = store
-        .we_commissions(cfg.human_id)?
-        .into_iter()
-        .find(|c| c.original.event_id == event && c.phase != WePhase::Returning)
-    else {
+    let (store, flag) = (&app.shared.store, &app.shared.engine_flag);
+    let Some(c) = store.we_commission(cfg.human_id, event)? else {
         return Ok(false);
     };
+    if c.ended() {
+        let mut dropped = store.we_settle_owed(&c.attempt, false)?;
+        for e in flag.pending_events()? {
+            if e.obligation.id == obligation_id(event) {
+                flag.deliver(&e.event_id, "suppressed:dropped by the operator")?;
+                dropped = true;
+            }
+        }
+        return Ok(dropped);
+    }
+    if !matches!(c.phase, WePhase::Starting | WePhase::ProviderExposed) {
+        return Ok(false);
+    }
     let phase = match c.phase {
         WePhase::Starting => WePhase::Rejected,
         _ => WePhase::ProviderUncertain,
@@ -154,10 +171,37 @@ pub(super) fn withdraw(app: &App, cfg: &InteractionConfig, event: &str) -> Resul
     )? {
         return Ok(false);
     }
-    app.shared
-        .engine_flag
-        .withdraw(&asker(&c.original.author), &[obligation_id(event)])?;
+    flag.withdraw(&asker(&c.original.author), &[obligation_id(event)])?;
     Ok(true)
+}
+
+/// When each request that waits is tried again, and what it had then to say.
+static AGAIN: Mutex<Option<HashMap<String, Wait>>> = Mutex::new(None);
+/// The longest a request waits for a host that does not answer.
+const LONGEST: Duration = Duration::from_secs(300);
+
+struct Wait {
+    at: Instant,
+    after: Duration,
+    events: usize,
+}
+
+/// Something new to say is tried at once.
+fn waits(id: &str, events: usize) -> bool {
+    let all = AGAIN.lock().unwrap_or_else(PoisonError::into_inner);
+    (all.as_ref().and_then(|all| all.get(id)))
+        .is_some_and(|w| w.events == events && Instant::now() < w.at)
+}
+
+fn went(id: &str, events: usize, well: bool) {
+    let mut all = AGAIN.lock().unwrap_or_else(PoisonError::into_inner);
+    let all = all.get_or_insert_default();
+    let before = all.remove(id);
+    if !well {
+        let after = before.map_or(Duration::from_secs(1), |w| (w.after * 2).min(LONGEST));
+        let at = Instant::now() + after;
+        all.insert(id.to_owned(), Wait { at, after, events });
+    }
 }
 
 /// One pass: what is not handed yet is, and the answers that came are signed
@@ -166,73 +210,87 @@ pub(in crate::app) fn settle(app: &App) {
     let Some(cfg) = app.shared.config.interaction.as_ref() else {
         return;
     };
+    let store = &app.shared.store;
     let found = app.shared.engine_flag.pending_events().and_then(|events| {
-        let events: Vec<ObligationEvent> = events
-            .into_iter()
-            .filter(|e| e.obligation.requester.as_str().starts_with(OVER_MATRIX))
-            .collect();
-        Ok((events, app.shared.store.we_commissions(cfg.human_id)?))
+        let mut said: HashMap<String, Vec<ObligationEvent>> = HashMap::new();
+        for e in events {
+            if e.obligation.requester.as_str().starts_with(OVER_MATRIX) {
+                said.entry(e.obligation.id.clone()).or_default().push(e);
+            }
+        }
+        Ok((said, store.we_commissions(cfg.human_id)?))
     });
-    let (events, commissions) = match found {
+    let (mut said, commissions) = match found {
         Ok(found) => found,
         Err(error) => {
             tracing::warn!("Requests over Matrix unreadable: {error:#}");
             return;
         }
     };
-    let mut open = Vec::new();
     for c in commissions {
-        let id = c.original.event_id.clone();
-        open.push(obligation_id(&id));
-        let engine = engine_named(&c.engine).unwrap_or(ForegroundEngine::Claude);
-        {
-            let mut active = app
-                .shared
-                .matrix_foreground_runs
-                .lock()
-                .expect("Matrix foreground mutex poisoned");
-            if active.contains_key(&id) {
-                continue;
-            }
-            active.insert(id.clone(), (engine, app.shared.shutdown.child_token()));
-        }
-        let mine: Vec<ObligationEvent> = events
-            .iter()
-            .filter(|e| e.obligation.id == obligation_id(&id))
-            .cloned()
-            .collect();
-        let app = app.clone();
-        tokio::spawn(async move {
-            let _run = super::foreground::ForegroundRun {
-                shared: &app.shared,
-                event: &id,
-            };
-            if let Err(error) = advance(&app, &c, &mine).await {
-                tracing::warn!(event = %id, "A request over Matrix waits: {error:#}");
-            }
-        });
+        let events = said
+            .remove(&obligation_id(&c.original.event_id))
+            .unwrap_or_default();
+        go(app, &c.original.event_id, &c.engine, events);
     }
     // What a conversation still says of a request that is over.
-    let running = |id: &str| {
-        app.shared
-            .matrix_foreground_runs
-            .lock()
-            .is_ok_and(|active| active.keys().any(|event| obligation_id(event) == id))
-    };
-    for e in events {
-        if !open.contains(&e.obligation.id)
-            && !running(&e.obligation.id)
-            && let Err(error) = app
-                .shared
-                .engine_flag
-                .deliver(&e.event_id, "suppressed:the request is over")
-        {
-            tracing::warn!(event = %e.event_id, "Its receipt is not recorded yet: {error:#}");
+    for (id, events) in said {
+        let event = id.strip_prefix("we:").unwrap_or(&id);
+        match store.we_commission(cfg.human_id, event) {
+            Ok(Some(c)) if c.ended() => go(app, event, &c.engine, events),
+            // One that ended meanwhile is seen in the next pass.
+            Ok(Some(c)) if !matches!(c.phase, WePhase::Rejected | WePhase::ProviderUncertain) => {}
+            Ok(_) => {
+                for e in events {
+                    let done = app
+                        .shared
+                        .engine_flag
+                        .deliver(&e.event_id, "suppressed:the request is withdrawn");
+                    if let Err(error) = done {
+                        tracing::warn!(event = %e.event_id, "Its receipt is not recorded yet: {error:#}");
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(event, "A request over Matrix is unreadable: {error:#}"),
         }
     }
 }
 
-async fn advance(app: &App, listed: &WeCommission, events: &[ObligationEvent]) -> Result<()> {
+/// Advances one request by itself, one step at a time.
+fn go(app: &App, event: &str, engine: &str, events: Vec<ObligationEvent>) {
+    if waits(event, events.len()) {
+        return;
+    }
+    let engine = engine_named(engine).unwrap_or(ForegroundEngine::Claude);
+    {
+        let mut active = app
+            .shared
+            .matrix_foreground_runs
+            .lock()
+            .expect("Matrix foreground mutex poisoned");
+        if active.contains_key(event) {
+            return;
+        }
+        active.insert(
+            event.to_owned(),
+            (engine, app.shared.shutdown.child_token()),
+        );
+    }
+    let (app, event) = (app.clone(), event.to_owned());
+    tokio::spawn(async move {
+        let _run = super::foreground::ForegroundRun {
+            shared: &app.shared,
+            event: &event,
+        };
+        let done = advance(&app, &event, &events).await;
+        went(&event, events.len(), done.is_ok());
+        if let Err(error) = done {
+            tracing::warn!(event, "A request over Matrix waits: {error:#}");
+        }
+    });
+}
+
+async fn advance(app: &App, event: &str, events: &[ObligationEvent]) -> Result<()> {
     let cfg = app
         .shared
         .config
@@ -241,8 +299,7 @@ async fn advance(app: &App, listed: &WeCommission, events: &[ObligationEvent]) -
         .context("Missing integrating entry")?;
     let (store, flag) = (&app.shared.store, &app.shared.engine_flag);
     // As it is now: the pass before may have ended it since it was listed.
-    let mut now = store.we_commissions(cfg.human_id)?.into_iter();
-    let Some(c) = &now.find(|c| c.attempt.id == listed.attempt.id) else {
+    let Some(c) = &store.we_commission(cfg.human_id, event)? else {
         return Ok(());
     };
     let moved = |previous, next, what| {
@@ -261,99 +318,218 @@ async fn advance(app: &App, listed: &WeCommission, events: &[ObligationEvent]) -
         // sent again without knowing.
         WePhase::Returning => {
             let text = c.text.as_deref().unwrap_or_default();
-            tell(app, cfg, c, &Unsigned::Unconfirmed, text).await;
-            moved(
-                WePhase::Returning,
-                WePhase::ReturnUncertain,
-                json!({"reason":"author_receipt_unconfirmed"}),
-            )?;
-            return over(app, c, events, "return uncertain");
-        }
-        _ => {}
-    }
-    for e in events {
-        let text = e.body["text"].as_str().unwrap_or_default().trim();
-        // What it says while it goes on; blocked, it does not go on by itself.
-        if e.kind == EventKind::Progress && e.body["report"]["state"] != "blocked" {
-            let told = if c.input.is_some() {
-                show(app, c, &format!("we-{}", e.event_id), text.to_owned())
-            } else {
-                let body = &c.engine;
-                let said = match super::super::silence::spanish(&app.shared) {
-                    true => format!("El cuerpo {body} sigue con lo que le pediste. Dice:"),
-                    false => format!("The {body} body goes on with what you asked. It says:"),
-                };
-                write_to_asker(cfg, c, &e.event_id, &format!("{said}\n\n{text}")).await
+            let told = tell(app, cfg, c, &Unsigned::Unconfirmed, text).await;
+            let mut end = json!({"reason":"author_receipt_unconfirmed"});
+            told.keep(&mut end);
+            moved(WePhase::Returning, WePhase::ReturnUncertain, end)?;
+            let by = |e: &&ObligationEvent| Some(&e.event_id) == c.event.as_ref();
+            return match events.iter().find(by) {
+                Some(e) => over(app, c, e, "return uncertain"),
+                None => Ok(()),
             };
-            if let Err(error) = &told {
-                tracing::warn!(event = %c.original.event_id, "Whoever asked over Matrix is not told how it goes: {error:#}");
+        }
+        WePhase::Rejected | WePhase::ProviderUncertain => return Ok(()),
+        WePhase::Delivered | WePhase::ReturnUncertain | WePhase::ResultRetained => {
+            return late(app, cfg, c, events).await;
+        }
+        WePhase::ProviderExposed => {}
+    }
+    // How it goes does not hold back the answer.
+    let mut untold = Vec::new();
+    for e in events {
+        let text = said(e);
+        // What it says while it goes on; blocked, it does not go on by itself.
+        if goes_on(e) {
+            match progress(app, cfg, c, e).await {
+                Told::Not => untold.push(e),
+                told => flag.deliver(&e.event_id, told.receipt("progress"))?,
             }
-            let receipt = told.map_or("progress, not told", |()| "progress");
-            flag.deliver(&e.event_id, receipt)?;
             continue;
         }
-        let why = match e.body["ended"].as_str() {
-            Some(how) => Some(Unsigned::Ended(how.to_owned())),
-            None => unsigned(cfg, c, e).await,
-        };
-        let refused = match why {
-            None if text.is_empty() => Some(Unsigned::Empty),
-            None if text.len() > SIGNED_LIMIT => Some(Unsigned::TooLong),
-            why => why,
-        };
-        if let Some(why) = refused {
+        if let Some(why) = refusal(cfg, c, e).await {
             let told = tell(app, cfg, c, &why, text).await;
-            moved(
-                WePhase::ProviderExposed,
-                WePhase::ResultRetained,
-                json!({"text":text,"reason":why.name(),"detail":why.detail(),"asker_told":told}),
-            )?;
-            return over(app, c, events, "not signed");
+            let mut end = json!({"text":text,"event":e.event_id,"reason":why.name(),
+                "detail":why.detail()});
+            told.keep(&mut end);
+            moved(WePhase::ProviderExposed, WePhase::ResultRetained, end)?;
+            obsolete(app, &untold)?;
+            return over(app, c, e, "not signed");
         }
-        let config = engine_named(&c.engine)
-            .and_then(|engine| cfg.matrix_foreground(engine))
-            .context("Selected native foreground route is unavailable")?;
-        let (observed, _) = authenticate_foreground_body(&config.transport, &c.source).await?;
-        let send_id = uuid::Uuid::now_v7().to_string();
-        let host = json!({"source":c.source,"body":observed,"text":text,"send_id":send_id,
-            "original":{"event_id":c.original.event_id,"author":c.original.author,
-                "thread_id":c.original.thread_id,"cursor":c.cursor}});
+        let send_id = send_id(e);
+        let (config, host) = signing(cfg, c, text, &send_id).await?;
         moved(
             WePhase::ProviderExposed,
             WePhase::Returning,
-            json!({"send_id":send_id,"text":text}),
+            json!({"send_id":send_id,"text":text,"event":e.event_id}),
         )?;
         let sent = tokio::select! {
             biased;
             _ = app.shared.shutdown.cancelled() => None,
             sent = host_command_mode(&config.transport, &host, Some("--we-return")) => sent.ok(),
         };
-        let (phase, delivery) = settle_return(sent, &send_id, &c.original.thread_id);
+        let (phase, mut delivery) = settle_return(sent, &send_id, &c.original.thread_id);
         // Read back as its sender has it, or shown as this Gateway knows it.
         let read = match (&c.input, phase) {
             (Some(input), WePhase::Delivered) => read_back(app, cfg, c, input, &delivery).await,
             _ => Ok(()),
         };
         if phase != WePhase::Delivered {
-            tell(app, cfg, c, &Unsigned::Unconfirmed, text).await;
+            let told = tell(app, cfg, c, &Unsigned::Unconfirmed, text).await;
+            told.keep(&mut delivery);
         } else if let Err(error) = read {
             tracing::warn!(event = %c.original.event_id, "The signed answer could not be read back: {error:#}");
             let id = format!("we-{}", c.original.event_id);
             show(app, c, &id, text.to_owned())?;
         }
         moved(WePhase::Returning, phase, delivery)?;
-        return over(app, c, events, "returned");
+        obsolete(app, &untold)?;
+        return over(app, c, e, "returned");
+    }
+    anyhow::ensure!(untold.is_empty(), "Whoever asked is not told how it goes");
+    Ok(())
+}
+
+/// The request is over: what whoever asked was not told, first, and then what
+/// its conversation said later. Each is tried again until their host takes it.
+async fn late(
+    app: &App,
+    cfg: &InteractionConfig,
+    c: &WeCommission,
+    events: &[ObligationEvent],
+) -> Result<()> {
+    let (store, flag) = (&app.shared.store, &app.shared.engine_flag);
+    if let Some(owed) = &c.owed {
+        let told = say(app, cfg, c, &c.original.event_id, owed).await;
+        anyhow::ensure!(told != Told::Not, "Whoever asked is not told how it ended");
+        store.we_settle_owed(&c.attempt, told == Told::Yes)?;
+    }
+    for e in events {
+        // The Gateway ended before it wrote the receipt.
+        if c.event.as_ref() == Some(&e.event_id) {
+            over(app, c, e, "returned")?;
+            continue;
+        }
+        let text = said(e);
+        let told = if goes_on(e) {
+            progress(app, cfg, c, e).await
+        } else if let Some(why) = refusal(cfg, c, e).await {
+            // That nobody will answer is told once.
+            let known = ["stopped", "quota_after_work", "end_unknown", "no_answer"];
+            let again = matches!(why, Unsigned::Ended(_))
+                && c.reason.as_deref().is_some_and(|r| known.contains(&r));
+            if again {
+                Told::Never
+            } else {
+                let notice = notice(app, c, &why, text);
+                say(app, cfg, c, &e.event_id, &notice).await
+            }
+        } else {
+            let text = format!("{}\n\n{text}", later(app));
+            let send_id = send_id(e);
+            let (config, host) = signing(cfg, c, &text, &send_id).await?;
+            let sent = host_command_mode(&config.transport, &host, Some("--we-return")).await?;
+            let (phase, _) = settle_return(Some(sent), &send_id, &c.original.thread_id);
+            anyhow::ensure!(
+                phase == WePhase::Delivered,
+                "The later answer has no receipt"
+            );
+            if c.input.is_some() {
+                show(app, c, &format!("we-{}", e.event_id), text)?;
+            }
+            Told::Yes
+        };
+        anyhow::ensure!(
+            told != Told::Not,
+            "Whoever asked is not told what came later"
+        );
+        let receipt = told.receipt("later");
+        if goes_on(e) {
+            flag.deliver(&e.event_id, receipt)?;
+        } else {
+            over(app, c, e, receipt)?;
+        }
     }
     Ok(())
 }
 
-/// Its conversation answered: every event has its receipt and nothing is owed.
-fn over(app: &App, c: &WeCommission, events: &[ObligationEvent], receipt: &str) -> Result<()> {
-    let flag = &app.shared.engine_flag;
-    for e in events {
-        flag.deliver(&e.event_id, receipt)?;
+fn later(app: &App) -> &'static str {
+    match super::super::silence::spanish(&app.shared) {
+        true => "Respuesta posterior a lo que pediste en este hilo:",
+        false => "A later answer to what you asked in this thread:",
     }
-    flag.close_asked(&asker(&c.original.author), &c.original.event_id)
+}
+
+fn said(e: &ObligationEvent) -> &str {
+    e.body["text"].as_str().unwrap_or_default().trim()
+}
+
+fn blocked(e: &ObligationEvent) -> bool {
+    e.body["report"]["state"] == "blocked"
+}
+
+fn goes_on(e: &ObligationEvent) -> bool {
+    e.kind == EventKind::Progress && !blocked(e)
+}
+
+/// The identity an answer is sent under: the host takes each once.
+fn send_id(e: &ObligationEvent) -> String {
+    let name = format!("we-answer:{}", e.event_id);
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).to_string()
+}
+
+/// What the asked body's host is given to sign `text`, once it is verified.
+async fn signing<'a>(
+    cfg: &'a InteractionConfig,
+    c: &WeCommission,
+    text: &str,
+    send_id: &str,
+) -> Result<(&'a ForegroundConfig, Value)> {
+    let config = engine_named(&c.engine)
+        .and_then(|engine| cfg.matrix_foreground(engine))
+        .context("Selected native foreground route is unavailable")?;
+    let (observed, _) = authenticate_foreground_body(&config.transport, &c.source).await?;
+    let host = json!({"source":c.source,"body":observed,"text":text,"send_id":send_id,
+        "original":{"event_id":c.original.event_id,"author":c.original.author,
+            "thread_id":c.original.thread_id,"cursor":c.cursor}});
+    Ok((config, host))
+}
+
+async fn progress(
+    app: &App,
+    cfg: &InteractionConfig,
+    c: &WeCommission,
+    e: &ObligationEvent,
+) -> Told {
+    let (body, text) = (&c.engine, said(e));
+    let said = match (&c.input, super::super::silence::spanish(&app.shared)) {
+        (Some(_), _) => text.to_owned(),
+        (None, true) => {
+            format!("El cuerpo {body} sigue con lo que le pediste. Dice:\n\n{text}")
+        }
+        (None, false) => {
+            format!("The {body} body goes on with what you asked. It says:\n\n{text}")
+        }
+    };
+    say(app, cfg, c, &e.event_id, &said).await
+}
+
+/// Its answer came first: how it went is not told any more.
+fn obsolete(app: &App, untold: &[&ObligationEvent]) -> Result<()> {
+    for e in untold {
+        let flag = &app.shared.engine_flag;
+        flag.deliver(&e.event_id, "progress, not told: its answer came first")?;
+    }
+    Ok(())
+}
+
+/// Its conversation answered with `e`, which has its receipt, and owes nothing
+/// more; what is blocked is still its own to end.
+fn over(app: &App, c: &WeCommission, e: &ObligationEvent, receipt: &str) -> Result<()> {
+    let flag = &app.shared.engine_flag;
+    if !blocked(e) {
+        flag.close_asked(&asker(&c.original.author), &c.original.event_id)?;
+    }
+    flag.deliver(&e.event_id, receipt)
 }
 
 /// Writes the request in the ledger, where its conversation takes it. By its
@@ -466,6 +642,23 @@ impl Unsigned {
     }
 }
 
+/// Why this event is no answer the asked body can sign; None: it is.
+async fn refusal(
+    cfg: &InteractionConfig,
+    c: &WeCommission,
+    e: &ObligationEvent,
+) -> Option<Unsigned> {
+    if let Some(how) = e.body["ended"].as_str() {
+        return Some(Unsigned::Ended(how.to_owned()));
+    }
+    match (unsigned(cfg, c, e).await, said(e)) {
+        (None, "") => Some(Unsigned::Empty),
+        // With room for the words that begin a later one.
+        (None, text) if text.len() > SIGNED_LIMIT - 256 => Some(Unsigned::TooLong),
+        (why, _) => why,
+    }
+}
+
 /// Why this answer cannot be signed as the asked body; None: it can.
 async fn unsigned(
     cfg: &InteractionConfig,
@@ -503,16 +696,54 @@ async fn unsigned(
     why("its Matrix host does not confirm that body now")
 }
 
-/// Tells whoever asked that the answer has no signature, why, and what it
-/// says: the person in the app, another body in its thread, signed as the
-/// Gateway's own. False: only the operator's command says it.
+/// Whether whoever asked was told something.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Told {
+    Yes,
+    /// Nothing can tell them: only the operator's command says it.
+    Never,
+    /// Their host did not take it now.
+    Not,
+}
+
+impl Told {
+    fn receipt(self, said: &'static str) -> &'static str {
+        match self {
+            Self::Yes => said,
+            _ => "not told: only the operator reads it",
+        }
+    }
+}
+
+/// How a notice went, with its words where it has to be tried again.
+struct Notice {
+    told: Told,
+    said: String,
+}
+
+impl Notice {
+    fn keep(self, outcome: &mut Value) {
+        outcome["asker_told"] = json!(self.told == Told::Yes);
+        if self.told == Told::Not {
+            outcome["owed"] = json!(self.said);
+        }
+    }
+}
+
+/// Tells whoever asked that the answer has no signature, why, and what it says.
 async fn tell(
     app: &App,
     cfg: &InteractionConfig,
     c: &WeCommission,
     why: &Unsigned,
     text: &str,
-) -> bool {
+) -> Notice {
+    let said = notice(app, c, why, text);
+    let told = say(app, cfg, c, &c.original.event_id, &said).await;
+    Notice { told, said }
+}
+
+fn notice(app: &App, c: &WeCommission, why: &Unsigned, text: &str) -> String {
     let body = &c.engine;
     let spanish = super::super::silence::spanish(&app.shared);
     let notice = match (why, spanish) {
@@ -546,27 +777,40 @@ async fn tell(
             why.detail()
         ),
     };
-    let said = format!("{notice}\n\n{text}");
-    let (said, event) = (said.trim_end(), &c.original.event_id);
-    let told = if c.input.is_some() {
-        show(app, c, &format!("we-{event}"), said.to_owned())
-    } else {
-        write_to_asker(cfg, c, event, said).await
-    };
-    if let Err(error) = &told {
-        tracing::warn!(event = %c.original.event_id, "Whoever asked over Matrix is not told: {error:#}");
-    }
-    told.is_ok()
+    format!("{notice}\n\n{text}").trim_end().to_owned()
 }
 
-/// Writes to the body that asked, in its thread, as the body this Gateway
-/// signs its own messages with; once for each `of`.
-async fn write_to_asker(
-    cfg: &InteractionConfig,
+/// Says it to whoever asked, once for each `of`: the person in the app,
+/// another body in its thread, signed as the Gateway's own.
+async fn say(app: &App, cfg: &InteractionConfig, c: &WeCommission, of: &str, text: &str) -> Told {
+    let told = if c.input.is_some() {
+        show(app, c, &format!("we-{of}"), text.to_owned())
+    } else {
+        match writer(cfg, c) {
+            Ok((origin, own)) => write_to_asker(origin, own, c, of, text).await,
+            Err(error) => {
+                tracing::warn!(event = %c.original.event_id, "Whoever asked over Matrix cannot be told: {error:#}");
+                return Told::Never;
+            }
+        }
+    };
+    match told {
+        Ok(()) => Told::Yes,
+        Err(error) => {
+            tracing::warn!(event = %c.original.event_id, "Whoever asked over Matrix is not told yet: {error:#}");
+            Told::Not
+        }
+    }
+}
+
+/// The body this Gateway signs its own messages with, for one that asked.
+fn writer<'a>(
+    cfg: &'a InteractionConfig,
     c: &WeCommission,
-    of: &str,
-    text: &str,
-) -> Result<()> {
+) -> Result<(
+    &'a crate::interaction::MatrixTransportConfig,
+    crate::store::MatrixAuthor,
+)> {
     let origin = cfg
         .claude_foreground
         .as_ref()
@@ -577,6 +821,17 @@ async fn write_to_asker(
         own.embodiment_id != c.original.author && own.embodiment_id != c.source.embodiment_id,
         "It was asked by this Gateway's own body: its operator reads it here"
     );
+    Ok((origin, own))
+}
+
+/// Writes to the body that asked, in its thread; once for each `of`.
+async fn write_to_asker(
+    origin: &crate::interaction::MatrixTransportConfig,
+    own: crate::store::MatrixAuthor,
+    c: &WeCommission,
+    of: &str,
+    text: &str,
+) -> Result<()> {
     let mut text = text.to_owned();
     let mut end = text.len().min(SIGNED_LIMIT);
     while !text.is_char_boundary(end) {

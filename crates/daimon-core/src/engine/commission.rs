@@ -2132,6 +2132,6 @@ fn report_note(id: &str, state: ReportState, with_answer: bool) -> String {
             "Commission {id}: {state}. It goes to whoever asked with this turn's answer, as one result, when the turn ends."
         )
     } else {
-        format!("Commission {id}: {state}. Whoever asked is told now.")
+        format!("Commission {id}: {state}. It goes to whoever asked.")
     }
 }

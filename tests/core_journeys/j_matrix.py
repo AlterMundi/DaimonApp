@@ -31,6 +31,11 @@ X5. `/we`: a body of the being is a conversation of the new core (a second
     nothing is signed as it: the person reads the answer and why in the app,
     and another body is told in its thread. A body with no conversation of the
     new core to run it is refused before anything is sent.
+X7. what whoever asked over `/we` was told is not the last word: when what
+    blocked it is solved, the conversation's later answer goes to them signed,
+    in the same thread. And a host that refuses, or is away, only delays: the
+    later answer, a stopped request's end and how it goes are each told once
+    when it takes them, also after a restart of the Gateway.
 X6. signed publications: the Matrix body goes on calling the Gateway's socket,
     which its installation names; the entry that serves the general commits and
     signs, the Gateway finishes the group it had begun, and nothing is
@@ -105,7 +110,8 @@ else:
 print(json.dumps(said))
 '''
 # The same being's bodies in one place: what each signed, in the shape of
-# `matrix_operator.py --we-*`. A body named in `lost` is not verified.
+# `matrix_operator.py --we-*`. A body named in `lost` is not verified: its host
+# is away. One in `refuses` answers, and signs nothing.
 WE = '''import hashlib, json, pathlib, sys, uuid
 root, body, mode = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 asked = json.loads(sys.stdin.buffer.read(65537))
@@ -117,6 +123,8 @@ status = {'schema': 'dm.runtime.status/v1', 'integrity': 'ok', 'being_ref': aske
           'manifest_hash': 'c' * 64, 'local_origin': {'embodiment_id': body, 'incarnation_id': 'i'}}
 assert asked['source']['embodiment_id'] == body
 def sign(schema, request, to, thread_id, text):
+    if body in json.loads((root / 'refuses.json').read_text()):
+        return {'schema': schema, 'request_id': request, 'thread_id': thread_id, 'state': 'refused'}
     [known] = [e for e in thread if e['request'] == request] or [None]
     if known is None:
         known = {'request': request, 'author': body, 'to': to, 'thread_id': thread_id, 'text': text,
@@ -179,6 +187,7 @@ class Rig(bridge.Rig):
         script = self.tribe / 'we.py'
         script.write_text(WE)
         self.put('lost.json', [])
+        self.put('refuses.json', [])
         (self.tribe / 'thread.jsonl').touch()
 
         def body(name, *fixed):
@@ -295,7 +304,9 @@ def main():
         batch(x, first)
         disposed(x, first, second)
         requested(x)
-        another_body(x)
+        with conversation_of(x) as (t, grant):
+            another_body(x, t, grant)
+            told_late(x, t, grant)
         published(x)
     except BaseException:
         print(x.tail(), file=sys.stderr)
@@ -374,149 +385,230 @@ def body_state(t):
     return said['body'].get('now', said['body'])['state'], 'now' in said['body']
 
 
-def another_body(x):
-    with conversation_of(x) as (t, grant):
-        def asked(needle):
-            return [o for o in t.observe()['originals'] if needle in o['text']]
-        # The person, from the app; the Gateway restarts while it works.
-        first = x.app('Which rope holds? [fixture:slow=6000,reply=The hemp one]')
-        [original] = wait('the body has it', lambda: asked('Which rope holds?'), 60)
-        x.restart_gateway()
-        wait('the signed answer is where the person wrote', lambda: x.input(first)[0] == 'matrix_replied', 60)
-        reply = x.input(first)[1]['private_matrix_reply']
-        [sent], [back] = x.signed(OWN['embodiment_id']), x.signed('codex-body')
-        assert (sent['to'], sent['text']) == ('codex-body', 'Which rope holds? [fixture:slow=6000,reply=The hemp one]'), sent
-        assert (reply['author'], reply['event_id'], back['to']) == ('codex-body', back['message_id'], OWN['embodiment_id']), reply
-        assert 'The hemp one' in reply['text'], reply
-        author = original['author']
-        assert author['id'] == 'matrix:' + OWN['embodiment_id'] and author['parent']['human'] == '100', author
-        assert author['parent']['instruction'] == first and 'nothing proves that the paired person wrote it' in original['text'], original
-        assert not x.originals(lambda o: 'Which rope holds?' in o['text']), 'the general was given it'
+def pick(x, text):
+    """Another body's message, which the operator picks: it, and its run."""
+    event = {'request': str(uuid.uuid4()), 'author': 'embodiment:third', 'to': 'codex-body', 'thread_id': str(uuid.uuid4()),
+             'text': text, 'message_id': str(uuid.uuid4()), 'receipt_event_id': str(uuid.uuid4())}
+    with open(x.tribe / 'thread.jsonl', 'a') as f:
+        f.write(json.dumps(event) + '\n')
+    chosen = json.dumps({'event_id': event['message_id'], 'author': event['author'], 'thread_id': event['thread_id'], 'cursor': None})
+    return event, lambda: we(x, 'run', chosen)
 
-        # Another body's message, which the operator picks: once.
-        def picked(text):
-            event = {'request': str(uuid.uuid4()), 'author': 'embodiment:third', 'to': 'codex-body', 'thread_id': str(uuid.uuid4()),
-                     'text': text, 'message_id': str(uuid.uuid4()), 'receipt_event_id': str(uuid.uuid4())}
-            with open(x.tribe / 'thread.jsonl', 'a') as f:
-                f.write(json.dumps(event) + '\n')
-            chosen = json.dumps({'event_id': event['message_id'], 'author': event['author'], 'thread_id': event['thread_id'], 'cursor': None})
 
-            def run():
-                p = subprocess.run([x.j.binary, '--control', str(x.j.config), 'matrix', 'claude', 'run', chosen],
-                                   capture_output=True, text=True, timeout=90)
-                assert p.returncode == 0, p.stderr
-                return json.loads(p.stdout)['result']
-            return event, run
-        event, run_it = picked('Is the tide high? [fixture:reply=It turned at nine]')
-        done = [run_it(), run_it()]
-        assert done[0] == done[1] and done[0]['phase'] == 'delivered', done
-        [original] = asked('Is the tide high?')
-        assert original['author']['id'] == 'matrix:embodiment:third' and original['author']['parent'] is None, original['author']
-        assert original['author']['words'] == 'another' and 'did not write it' in original['text'], original
-        [answer] = [e for e in x.signed('codex-body') if e['to'] == 'embodiment:third']
-        assert answer['thread_id'] == event['thread_id'] and 'It turned at nine' in answer['text'], answer
+def we(x, act, what):
+    p = subprocess.run([x.j.binary, '--control', str(x.j.config), 'matrix', 'claude', act, what], capture_output=True, text=True, timeout=90)
+    assert p.returncode == 0, p.stderr
+    return json.loads(p.stdout)['result']
 
-        # What says it is blocked is its answer, and goes back signed.
-        event, run_it = picked('Is the mast up? [fixture:report=blocked:The crane is missing,reply=Not yet]')
-        blocked = run_it()
-        [answer] = [e for e in x.signed('codex-body') if e['thread_id'] == event['thread_id']]
-        assert blocked['phase'] == 'delivered' and 'Not yet' in answer['text'] and 'The crane is missing' in answer['text'], (blocked, answer)
 
-        # One it goes on with is told, and the answer comes later.
-        event, run_it = picked('Is the hull dry? [fixture:report=progress:Half of it is,reply=I look]')
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            later = pool.submit(run_it)
+def person(x, t, text, control=None):
+    """The person writes in the topic of the body."""
+    t.n += 1
+    update = {'update_id': 900 + t.n, 'message': {
+        'message_id': 900 + t.n, 'chat': {'id': 100}, 'message_thread_id': 8, 'from': {'id': 100}, 'text': text}}
+    if control:
+        update['x_control'] = {'command': control, 'args': ''}
+    bridge.cli(x.store, 'admit', BODY, 'old', 'telegram', 'human', f'tg:{900 + t.n}', json.dumps(update))
 
-            def told_third():
-                return [e['text'] for e in x.signed(OWN['embodiment_id']) if e['thread_id'] == event['thread_id']]
-            [said] = wait('how it goes is told', told_third, 60)
-            assert 'goes on with what you asked' in said and 'Half of it is' in said, said
 
-            # Stopped while it works, by its person: whoever asked is told once.
-            # A request of the app, too.
-            def command(name):
-                t.n += 1
-                update = {'update_id': 900 + t.n, 'x_control': {'command': name, 'args': ''}, 'message': {
-                    'message_id': 900 + t.n, 'chat': {'id': 100}, 'message_thread_id': 8, 'from': {'id': 100}, 'text': name}}
-                bridge.cli(x.store, 'admit', BODY, 'old', 'telegram', 'human', f'tg:{900 + t.n}', json.dumps(update))
+def stop(x, t):
+    person(x, t, '/stop', '/stop')
+    wait('the stop', lambda: t.observe()['conversations'][0]['stop_state'] == 'stopped')
 
-            def stop():
-                command('/stop')
-                wait('the stop', lambda: t.observe()['conversations'][0]['stop_state'] == 'stopped')
 
-            def resume():
-                command('/resume')
-                wait('the resume', lambda: not t.observe()['conversations'][0]['stopped'])
-            cut_event, cut = picked('Is the keel sound? [fixture:slow=60000,reply=The cut one]')
-            ended = pool.submit(cut)
-            wait('it works on it', lambda: any(o['outcome'] == 'in_flight' for o in asked('Is the keel sound?')), 60)
-            stop()
-            kept = ended.result(60)
-            assert (kept['phase'], kept['result']['reason'], kept['result']['asker_told']) == ('result_retained', 'stopped', True), kept
-            resume()
-        [notice] = [e['text'] for e in x.signed(OWN['embodiment_id']) if e['thread_id'] == cut_event['thread_id']]
-        assert 'will not answer this' in notice and 'stopped' in notice, notice
-        x.app('Is the rudder sound? [fixture:slow=60000,reply=The cut two]')
-        wait('it works on it', lambda: any(o['outcome'] == 'in_flight' for o in asked('Is the rudder sound?')), 60)
-        stop()
-        wait('the person is told', lambda: x.shown('will not answer this'), 60)
-        resume()
-        x.restart_gateway()
-        time.sleep(3)
-        assert len(x.shown('will not answer this')) == 1 and not [e for e in x.signed() if 'The cut' in e['text'] and e['author'] == 'codex-body']
+def resume(x, t):
+    person(x, t, '/resume', '/resume')
+    wait('the resume', lambda: not t.observe()['conversations'][0]['stopped'])
 
-        # The entry dies between the answer and the ledger: it is signed when
-        # it is up, and nobody is told that another conversation answered.
-        late = x.app('Which block? [fixture:slow=1500,reply=The brass one]')
-        wait('it works on it', lambda: any(o['outcome'] == 'in_flight' for o in asked('Which block?')), 60)
-        with contextlib.closing(sqlite3.connect(x.store, isolation_level=None, timeout=30)) as held:
-            held.execute('BEGIN IMMEDIATE')
-            wait('it answered', lambda: any(o['outcome'] == 'settled' for o in asked('Which block?')), 60)
-            t.entry.kill()
-            t.entry.wait(10)
-            held.execute('ROLLBACK')
-        t.start()
-        wait('it is told or signed', lambda: x.input(late)[0] == 'matrix_replied' or x.shown('The brass one'), 120)
-        assert not x.shown('is not that body'), x.shown('is not that body')
-        late_signed = x.input(late)[0] == 'matrix_replied'
 
-        # The body is not verified: nothing is signed as it, and nothing is lost.
-        signed = len(x.signed('codex-body'))
-        grant('another-body')
-        wait('its adapter sees it', lambda: (body_state(t) or ' ')[0] == 'unverified', 60)
-        x.app('Which knot? [fixture:reply=A bowline]')
-        [told] = wait('the person is told', lambda: x.shown('A bowline'), 60)
-        assert 'cannot sign today' in told and 'not of the selected body' in told, told
-        event, run_it = picked('Which sail? [fixture:reply=The small one]')
-        kept = run_it()
-        assert (kept['phase'], kept['result']['reason'], kept['result']['asker_told']) == ('result_retained', 'body_unverified', True), kept
-        assert 'The small one' in kept['result']['text'], kept
-        [notice] = [e for e in x.signed(OWN['embodiment_id']) if e['thread_id'] == event['thread_id']]
-        assert notice['to'] == 'embodiment:third' and 'cannot sign today' in notice['text'] and 'The small one' in notice['text'], notice
-        assert len(x.signed('codex-body')) == signed, x.signed('codex-body')
-        # Verified again, with nothing restarted.
-        grant('codex-body')
-        wait('its adapter sees it', lambda: body_state(t) == ('verified', False), 60)
-        again = x.app('Which anchor? [fixture:reply=The heavy one]')
-        wait('it is signed again', lambda: x.input(again)[0] == 'matrix_replied', 60)
-        assert len(x.signed('codex-body')) == signed + 1
+def works_on(t, needle):
+    wait('it works on it', lambda: any(o['outcome'] == 'in_flight' for o in t.observe()['originals'] if needle in o['text']), 60)
 
-        # The Matrix host itself does not know the body: nothing is sent.
-        x.put('lost.json', ['codex-body'])
-        before = len(x.signed())
-        unsent = x.app('Which flag? [fixture:reply=None]')
-        wait('the person is told', lambda: x.shown('Nothing was sent'), 60)
-        assert x.input(unsent)[0] == 'retained_unsent' and len(x.signed()) == before, x.input(unsent)
-        x.put('lost.json', [])
-        # No conversation of the new core runs it: refused before anything is sent.
-        text = x.j.config.read_text()
-        x.j.config.write_text(text.replace(f'new_core_conversation = "{BODY}"', 'new_core_conversation = "100:9"'))
-        x.restart_gateway()
-        refused = x.app('Which chart?', ok=False)
-        assert 'nothing was sent' in refused and len(x.signed()) == before, refused
-        assert not asked('Which chart?') and x.native_starts() == x.old_starts
+
+def another_body(x, t, grant):
+    def asked(needle):
+        return [o for o in t.observe()['originals'] if needle in o['text']]
+    # The person, from the app; the Gateway restarts while it works.
+    first = x.app('Which rope holds? [fixture:slow=6000,reply=The hemp one]')
+    [original] = wait('the body has it', lambda: asked('Which rope holds?'), 60)
+    x.restart_gateway()
+    wait('the signed answer is where the person wrote', lambda: x.input(first)[0] == 'matrix_replied', 60)
+    reply = x.input(first)[1]['private_matrix_reply']
+    [sent], [back] = x.signed(OWN['embodiment_id']), x.signed('codex-body')
+    assert (sent['to'], sent['text']) == ('codex-body', 'Which rope holds? [fixture:slow=6000,reply=The hemp one]'), sent
+    assert (reply['author'], reply['event_id'], back['to']) == ('codex-body', back['message_id'], OWN['embodiment_id']), reply
+    assert 'The hemp one' in reply['text'], reply
+    author = original['author']
+    assert author['id'] == 'matrix:' + OWN['embodiment_id'] and author['parent']['human'] == '100', author
+    assert author['parent']['instruction'] == first and 'nothing proves that the paired person wrote it' in original['text'], original
+    assert not x.originals(lambda o: 'Which rope holds?' in o['text']), 'the general was given it'
+
+    # Another body's message, which the operator picks: once.
+    event, run_it = pick(x, 'Is the tide high? [fixture:reply=It turned at nine]')
+    done = [run_it(), run_it()]
+    assert done[0] == done[1] and done[0]['phase'] == 'delivered', done
+    [original] = asked('Is the tide high?')
+    assert original['author']['id'] == 'matrix:embodiment:third' and original['author']['parent'] is None, original['author']
+    assert original['author']['words'] == 'another' and 'did not write it' in original['text'], original
+    [answer] = [e for e in x.signed('codex-body') if e['to'] == 'embodiment:third']
+    assert answer['thread_id'] == event['thread_id'] and 'It turned at nine' in answer['text'], answer
+
+    # What says it is blocked is its answer, and goes back signed.
+    event, run_it = pick(x, 'Is the mast up? [fixture:report=blocked:The crane is missing,reply=Not yet]')
+    blocked = run_it()
+    [answer] = [e for e in x.signed('codex-body') if e['thread_id'] == event['thread_id']]
+    assert blocked['phase'] == 'delivered' and 'Not yet' in answer['text'] and 'The crane is missing' in answer['text'], (blocked, answer)
+
+    # One it goes on with is told, and the answer comes later.
+    event, run_it = pick(x, 'Is the hull dry? [fixture:report=progress:Half of it is,reply=I look]')
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        later = pool.submit(run_it)
+
+        def told_third():
+            return [e['text'] for e in x.signed(OWN['embodiment_id']) if e['thread_id'] == event['thread_id']]
+        [said] = wait('how it goes is told', told_third, 60)
+        assert 'goes on with what you asked' in said and 'Half of it is' in said, said
+
+        # Stopped while it works, by its person: whoever asked is told once.
+        # A request of the app, too.
+        cut_event, cut = pick(x, 'Is the keel sound? [fixture:slow=60000,reply=The cut one]')
+        ended = pool.submit(cut)
+        wait('it works on it', lambda: any(o['outcome'] == 'in_flight' for o in asked('Is the keel sound?')), 60)
+        stop(x, t)
+        kept = ended.result(60)
+        assert (kept['phase'], kept['result']['reason'], kept['result']['asker_told']) == ('result_retained', 'stopped', True), kept
+        resume(x, t)
+    [notice] = [e['text'] for e in x.signed(OWN['embodiment_id']) if e['thread_id'] == cut_event['thread_id']]
+    assert 'will not answer this' in notice and 'stopped' in notice, notice
+    x.app('Is the rudder sound? [fixture:slow=60000,reply=The cut two]')
+    wait('it works on it', lambda: any(o['outcome'] == 'in_flight' for o in asked('Is the rudder sound?')), 60)
+    stop(x, t)
+    wait('the person is told', lambda: x.shown('will not answer this'), 60)
+    resume(x, t)
+    x.restart_gateway()
+    time.sleep(3)
+    assert len(x.shown('will not answer this')) == 1 and not [e for e in x.signed() if 'The cut' in e['text'] and e['author'] == 'codex-body']
+
+    # The entry dies between the answer and the ledger: it is signed when
+    # it is up, and nobody is told that another conversation answered.
+    late = x.app('Which block? [fixture:slow=1500,reply=The brass one]')
+    wait('it works on it', lambda: any(o['outcome'] == 'in_flight' for o in asked('Which block?')), 60)
+    with contextlib.closing(sqlite3.connect(x.store, isolation_level=None, timeout=30)) as held:
+        held.execute('BEGIN IMMEDIATE')
+        wait('it answered', lambda: any(o['outcome'] == 'settled' for o in asked('Which block?')), 60)
+        t.entry.kill()
+        t.entry.wait(10)
+        held.execute('ROLLBACK')
+    t.start()
+    wait('it is told or signed', lambda: x.input(late)[0] == 'matrix_replied' or x.shown('The brass one'), 120)
+    assert not x.shown('is not that body'), x.shown('is not that body')
+    late_signed = x.input(late)[0] == 'matrix_replied'
+
+    # The body is not verified: nothing is signed as it, and nothing is lost.
+    signed = len(x.signed('codex-body'))
+    grant('another-body')
+    wait('its adapter sees it', lambda: (body_state(t) or ' ')[0] == 'unverified', 60)
+    x.app('Which knot? [fixture:reply=A bowline]')
+    [told] = wait('the person is told', lambda: x.shown('A bowline'), 60)
+    assert 'cannot sign today' in told and 'not of the selected body' in told, told
+    event, run_it = pick(x, 'Which sail? [fixture:reply=The small one]')
+    kept = run_it()
+    assert (kept['phase'], kept['result']['reason'], kept['result']['asker_told']) == ('result_retained', 'body_unverified', True), kept
+    assert 'The small one' in kept['result']['text'], kept
+    [notice] = [e for e in x.signed(OWN['embodiment_id']) if e['thread_id'] == event['thread_id']]
+    assert notice['to'] == 'embodiment:third' and 'cannot sign today' in notice['text'] and 'The small one' in notice['text'], notice
+    assert len(x.signed('codex-body')) == signed, x.signed('codex-body')
+    # Verified again, with nothing restarted.
+    grant('codex-body')
+    wait('its adapter sees it', lambda: body_state(t) == ('verified', False), 60)
+    again = x.app('Which anchor? [fixture:reply=The heavy one]')
+    wait('it is signed again', lambda: x.input(again)[0] == 'matrix_replied', 60)
+    assert len(x.signed('codex-body')) == signed + 1
+
+    # The Matrix host itself does not know the body: nothing is sent.
+    x.put('lost.json', ['codex-body'])
+    before = len(x.signed())
+    unsent = x.app('Which flag? [fixture:reply=None]')
+    wait('the person is told', lambda: x.shown('Nothing was sent'), 60)
+    assert x.input(unsent)[0] == 'retained_unsent' and len(x.signed()) == before, x.input(unsent)
+    x.put('lost.json', [])
+    # No conversation of the new core runs it: refused before anything is sent.
+    text = x.j.config.read_text()
+    x.j.config.write_text(text.replace(f'new_core_conversation = "{BODY}"', 'new_core_conversation = "100:9"'))
+    x.restart_gateway()
+    refused = x.app('Which chart?', ok=False)
+    assert 'nothing was sent' in refused and len(x.signed()) == before, refused
+    assert not asked('Which chart?') and x.native_starts() == x.old_starts
+    x.j.config.write_text(text)
+    x.restart_gateway()
     report('X5 a body of the being that is a conversation of the new core answers signed, and unsigned says why',
            signed=signed + 1, told=5, refused=1, signed_after_a_cut=late_signed)
+
+
+def told_late(x, t, _grant):
+    own = OWN['embodiment_id']
+
+    def ends(event, words):
+        person(x, t, f"On commission we:{event['message_id']}, which is still open [fixture:report=done:{words}]")
+
+    def in_thread(event, by):
+        return [e['text'] for e in x.signed(by) if e['thread_id'] == event['thread_id']]
+
+    # Blocked, which is told, and later solved while its host refuses to sign.
+    event, run = pick(x, 'Is the mast up now? [fixture:report=blocked:The crane is missing,reply=Not yet]')
+    assert run()['phase'] == 'delivered'
+    [first] = in_thread(event, 'codex-body')
+    assert 'The crane is missing' in first, first
+    x.put('refuses.json', ['codex-body'])
+    ends(event, 'The mast stands')
+    time.sleep(4)
+    assert in_thread(event, 'codex-body') == [first]
+    x.restart_gateway()
+    x.put('refuses.json', [])
+    [_, solved] = wait('the later answer', lambda: (lambda all: len(all) > 1 and all)(in_thread(event, 'codex-body')), 60)
+    assert 'later answer' in solved and 'The mast stands' in solved and not in_thread(event, own), solved
+    # The person of the app reads it where they read the first.
+    asked = x.app('Is the hull painted? [fixture:report=blocked:No paint,reply=Not yet]')
+    wait('the block is told', lambda: x.input(asked)[0] == 'matrix_replied', 60)
+    [painted] = [e for e in x.signed(own) if e['text'].startswith('Is the hull painted?')]
+    ends(painted, 'The paint dried')
+    wait('the person reads it', lambda: x.shown('The paint dried'), 60)
+
+    # Stopped, and how one goes, with this Gateway's own host away.
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        cut, run = pick(x, 'Is the bow sound? [fixture:slow=60000,reply=The cut three]')
+        ended = pool.submit(run)
+        works_on(t, 'Is the bow sound?')
+        x.put('lost.json', [own])
+        stop(x, t)
+        kept = ended.result(60)['result']
+        assert (kept['reason'], kept['asker_told'], kept['owed']) == ('stopped', False, True), kept
+        resume(x, t)
+        going, run = pick(x, 'Is the deck dry? [fixture:report=progress:Half of the deck,reply=I look]')
+        answer = pool.submit(run)
+        wait('it said how it goes', lambda: any(o['outcome'] == 'settled' for o in t.observe()['originals'] if 'Is the deck dry?' in o['text']), 60)
+        time.sleep(3)
+        assert not in_thread(cut, own) and not in_thread(going, own)
+        x.j.stop()
+        x.put('lost.json', [])
+        assert isinstance(answer.exception(60), AssertionError)
+        x.j.start()
+        x.j.wait_control_socket(x.j.socket)
+        [notice] = wait('the end is told', lambda: in_thread(cut, own), 60)
+        [goes] = wait('how it goes is told', lambda: in_thread(going, own), 60)
+        assert 'will not answer this' in notice and 'Half of the deck' in goes, (notice, goes)
+    now = we(x, 'status', cut['message_id'])['result']
+    assert now['asker_told'] is True and 'owed' not in now, now
+    # That one was open still: its answer is no later one.
+    ends(going, 'The deck is dry')
+    [last] = wait('its answer', lambda: in_thread(going, 'codex-body'), 60)
+    assert 'The deck is dry' in last and 'later answer' not in last, last
+    x.restart_gateway()
+    time.sleep(4)
+    counts = [len(in_thread(e, by)) for e in (event, cut, going) for by in ('codex-body', own)]
+    assert counts == [2, 0, 0, 1, 1, 1] and len(x.shown('The paint dried')) == 1, counts
+    report('X7 what comes after the first word, or while a host refuses or is away, reaches whoever asked over /we once',
+           later=2, waited_for_a_host=3)
 
 
 def published(x):

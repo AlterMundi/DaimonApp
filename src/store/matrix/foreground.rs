@@ -114,8 +114,8 @@ pub(crate) fn valid_claude_scope(scope: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// A request a conversation of the new core runs (`new_core_conversation`),
-/// not over yet: it survives a restart of the Gateway.
+/// A request a conversation of the new core runs (`new_core_conversation`):
+/// it survives a restart of the Gateway.
 pub(crate) struct WeCommission {
     pub attempt: WeAttempt,
     pub phase: WePhase,
@@ -130,6 +130,20 @@ pub(crate) struct WeCommission {
     pub cursor: Option<String>,
     pub sender_cursor: Option<String>,
     pub text: Option<String>,
+    /// The event of its conversation that ended it, and why when it was not
+    /// with a signed answer.
+    pub event: Option<String>,
+    pub reason: Option<String>,
+    /// What whoever asked has to be told still: their host did not take it.
+    pub owed: Option<String>,
+}
+
+impl WeCommission {
+    /// It is over, and what its conversation says still goes to whoever asked.
+    pub(crate) fn ended(&self) -> bool {
+        use WePhase::*;
+        matches!(self.phase, Delivered | ReturnUncertain | ResultRetained)
+    }
 }
 
 /// What a commission keeps through its phases.
@@ -199,6 +213,10 @@ fn view(request: &Request, mut phase: WePhase, mut result: Value, instance: &str
         }
         outcome.remove("cursor");
         outcome.remove("sender_cursor");
+        outcome.remove("event");
+        if let Some(owed) = outcome.get_mut("owed") {
+            *owed = json!(true);
+        }
         outcome.remove("native_session_scope");
         outcome.remove("native_session_id")
     });
@@ -433,17 +451,37 @@ impl Store {
         }))
     }
 
-    /// The commissions of `/we` that are not over.
+    /// The commissions of `/we` that are not over, or are and whoever asked
+    /// has to be told something still.
     pub(crate) fn we_commissions(&self, owner: i64) -> Result<Vec<WeCommission>> {
+        self.we_commissions_where(
+            owner,
+            "(phase IN ('starting','provider_exposed','returning')
+               OR json_extract(submission,'$.owed') IS NOT NULL) AND ?2=''",
+            "",
+        )
+    }
+
+    /// The commission that `original` began, over or not.
+    pub(crate) fn we_commission(&self, owner: i64, original: &str) -> Result<Option<WeCommission>> {
+        let found = self.we_commissions_where(owner, "source_event=?2", original)?;
+        Ok(found.into_iter().next())
+    }
+
+    fn we_commissions_where(
+        &self,
+        owner: i64,
+        which: &str,
+        original: &str,
+    ) -> Result<Vec<WeCommission>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut query = conn.prepare(
+        let mut query = conn.prepare(&format!(
             "SELECT doc,phase,submission,claude_input,entry_session FROM interaction_matrix_requests
-             WHERE human_id=?1 AND source_channel='/we'
-               AND phase IN ('starting','provider_exposed','returning')
-               AND json_extract(submission,'$.conversation') IS NOT NULL ORDER BY rowid",
-        )?;
+             WHERE human_id=?1 AND source_channel='/we' AND {which}
+               AND json_extract(submission,'$.conversation') IS NOT NULL ORDER BY rowid"
+        ))?;
         let rows = query
-            .query_map([owner], |r| {
+            .query_map(params![owner, original], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -466,6 +504,9 @@ impl Store {
                     cursor: text("cursor"),
                     sender_cursor: text("sender_cursor"),
                     text: text("text"),
+                    event: text("event"),
+                    reason: text("reason"),
+                    owed: text("owed"),
                     input,
                     attempt: WeAttempt {
                         id: request.id,
@@ -480,6 +521,17 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    /// Whoever asked was told what they were owed (`told`), or will not be.
+    pub(crate) fn we_settle_owed(&self, attempt: &WeAttempt, told: bool) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE interaction_matrix_requests
+             SET submission=json_set(json_remove(submission,'$.owed'),'$.asker_told',json(?2))
+             WHERE id=?1 AND json_extract(submission,'$.owed') IS NOT NULL",
+            params![attempt.id, told.to_string()],
+        )? == 1)
     }
 
     /// Advance only one owner-held attempt from its exact previous phase.
@@ -560,7 +612,16 @@ impl Store {
             prepared
         } else if previous == Returning {
             // Retain the selected send UUID and model result alongside readback.
-            json!({"send_id":retained["send_id"],"text":retained["text"],"delivery":outcome})
+            let mut delivery = outcome;
+            let mut kept = json!({"send_id":retained["send_id"],"text":retained["text"]});
+            for field in ["event", "owed", "asker_told"] {
+                let said = delivery.as_object_mut().and_then(|d| d.remove(field));
+                if let Some(value) = said.or_else(|| retained.get(field).cloned()) {
+                    kept[field] = value;
+                }
+            }
+            kept["delivery"] = delivery;
+            kept
         } else {
             outcome
         };

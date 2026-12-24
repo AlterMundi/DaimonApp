@@ -55,6 +55,13 @@ through the engine flag's journal, and no turn of the old engine runs:
   how it ended is not known, whoever asked is told once and the commission is
   over (`result_retained`, with `stopped`, `quota_after_work`, `no_answer` or
   `end_unknown`). At most 64 may be open at a time.
+- What the conversation says after its commission is over (what blocked it is
+  solved, or it answers after a Stop) goes to whoever asked too, signed, in the
+  same thread, as a later answer; in the app, under the person's message.
+- What a Matrix host does not take, because it refuses or is away, is tried
+  again, at most every five minutes and also after a restart, under one identity,
+  so it arrives once. `status` says `owed` meanwhile. `interrupt` of a commission
+  that is over drops what was still to be told.
 
 With no conversation named, or one the new core does not own, while the old
 engine is off, the request is refused before anything is sent, and says so.
