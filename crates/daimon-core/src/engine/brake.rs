@@ -264,15 +264,20 @@ impl Core {
 
     /// The hold is over, however it ended, and what its trials left cut is
     /// still owed: told as soon as there is where. A copy that does not serve
-    /// tells nothing.
+    /// tells nothing, and where nobody wrote yet it is not looked for again
+    /// until a person does.
     pub(crate) fn settle_cuts(&mut self, conversation: &ConversationId) {
         let owed = (self.state.conversations.get(conversation))
             .is_some_and(|c| !c.untold_cuts.is_empty() && c.automatic.failing.is_none());
-        if owed && self.handover_holds(conversation).is_empty() {
-            self.tell_cuts(
+        if owed
+            && !self.nowhere.contains(conversation)
+            && self.handover_holds(conversation).is_empty()
+            && !self.tell_cuts(
                 conversation,
                 "The conversation was held after failed turns, and goes on.",
-            );
+            )
+        {
+            self.nowhere.insert(conversation.clone());
         }
     }
 
@@ -667,5 +672,81 @@ impl Core {
         ) {
             self.put_conversation(c);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::{Core, CoreConfig, Incoming, NewConversation};
+    use crate::ids::{ConversationId, HumanId, Timestamp, TurnId};
+    use crate::model::{
+        Audience, Author, Embodiment, InputKind, ReturnAddress, Surface, WakeClass,
+    };
+    use crate::store::Store;
+
+    /// What is owed where nobody wrote is looked for once, and not at every
+    /// operation, until a person's message arrives.
+    #[test]
+    fn a_count_with_nowhere_to_go_is_looked_for_again_only_when_a_person_writes() {
+        let at = |n: u64| Timestamp(1_000 + n);
+        let store = Store::memory().unwrap_or_else(|e| panic!("{e}"));
+        let mut core =
+            Core::open(store, CoreConfig::default(), at(0)).unwrap_or_else(|e| panic!("{e}"));
+        let id = ConversationId::new("c1");
+        let new = NewConversation {
+            id: id.clone(),
+            owner: "test".into(),
+            participants: vec![HumanId::new("100")],
+            workspace: "/w".into(),
+            embodiment: Embodiment {
+                being: "b".into(),
+                embodiment: "e".into(),
+            },
+            arbiter: false,
+        };
+        assert!(core.create_conversation(at(1), new).is_ok());
+        let owe = |core: &mut Core| {
+            let mut c = core.state.conversations[&id].clone();
+            c.untold_cuts = vec![TurnId::new("t1")];
+            core.put_conversation(c);
+        };
+        let owed = |core: &Core| core.state.conversations[&id].untold_cuts.len();
+        let write = |core: &mut Core, n, author| {
+            let message = Incoming {
+                conversation: id.clone(),
+                author,
+                surface: Surface::Telegram,
+                kind: InputKind::Text,
+                text: "hello".into(),
+                attachments: Vec::new(),
+                return_address: ReturnAddress {
+                    surface: Surface::Telegram,
+                    conversation: "7".into(),
+                    message: None,
+                },
+                audience: Audience::Everyone,
+                dedup: Some(format!("m{n}")),
+                envelope: None,
+                wake: WakeClass::Evidence,
+            };
+            assert!(core.receive(at(n), message).is_ok());
+        };
+        owe(&mut core);
+        assert!(core.tick(at(2)).is_ok());
+        assert!(core.nowhere.contains(&id), "looked for once");
+        write(&mut core, 3, Author::Module { name: "ci".into() });
+        assert!(core.nowhere.contains(&id) && owed(&core) == 1);
+        let person = || Author::Human {
+            id: HumanId::new("100"),
+        };
+        write(&mut core, 4, person());
+        assert!(!core.nowhere.contains(&id) && owed(&core) == 0, "told");
+        // Marked so, it is not looked for, though there is a place now.
+        owe(&mut core);
+        core.nowhere.insert(id.clone());
+        assert!(core.tick(at(5)).is_ok());
+        assert_eq!(owed(&core), 1, "looked for with no word of a person");
+        write(&mut core, 6, person());
+        assert_eq!(owed(&core), 0);
     }
 }

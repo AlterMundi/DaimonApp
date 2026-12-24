@@ -520,6 +520,9 @@ pub struct Core {
     store: Store,
     pub(crate) config: CoreConfig,
     pub(crate) links: BTreeMap<SessionId, Link>,
+    /// The conversations that owe a count of cut trials and have nowhere to
+    /// tell it, until a person's message arrives (not stored).
+    pub(crate) nowhere: BTreeSet<ConversationId>,
     /// The sessions that did not open, and how often in a row (not stored).
     pub(crate) failures: BTreeMap<SessionId, crate::model::Failures>,
     /// How many tools each live turn runs, by its adapter's last word (not
@@ -739,6 +742,7 @@ impl Core {
             store,
             config,
             links: BTreeMap::new(),
+            nowhere: BTreeSet::new(),
             failures: BTreeMap::new(),
             tools: BTreeMap::new(),
             to_take_out: BTreeSet::new(),
@@ -1023,6 +1027,9 @@ impl Core {
     /// import restores history, which wakes no goal (#1823 review).
     pub(crate) fn store_original(&mut self, v: Original) {
         self.dirty.insert(("original", v.id.0.clone()));
+        if v.author.is_human() {
+            self.nowhere.remove(&v.conversation);
+        }
         if let Some(key) = &v.dedup {
             self.state
                 .dedup
