@@ -749,8 +749,8 @@ stored before the class existed) or `routine` (a heartbeat, a report digest,
 a journaled alert or mailbox return). A routine original runs as its own
 outside-asked turn, while the goal is braked too, and never resets the count,
 lifts the pause or ends a goal's wait: the history that decides a goal's
-resume looks through a turn that carried only routine originals, so an
-uncertain step, a quota after work, a provider's reset or the core's backoff
+resume looks through a turn that carried only routine originals, so a
+quota after work, a provider's reset or the core's backoff
 before it still holds after it, a restart, a renewal or a handover. A stop
 hook is refused `waiting` (as for a goal's own wait, ADR 0010) while a human or reconciliation wait or an explicit future reset
 holds; the core's own backoff after a refusal without a reset is not the
@@ -846,7 +846,10 @@ up to a depth. An entry may let a human settle it or send it again
 `reconciliation` or `unanswered`, nor for an uncertain delivery. An original
 that no human wrote (a request, a question, a module's) is told at the
 conversation's home, or at the first human message where there was none; a goal
-continuation left `uncertain` is told at the home.
+continuation left `uncertain` is told at the home. Whichever it was, an active
+goal then goes on once in a new turn of the core's that says so, and two in a
+row with no finished step stop it (`core-rewrite-entry.md`, "A goal that
+outlives a restart").
 A session that does not open (`open_failed`, a worker that ends before it opens,
 an adapter that does not start) is tried again with a new worker after
 `retry_backoff_ms`, doubled each time up to `retry_backoff_max_ms`, and at once

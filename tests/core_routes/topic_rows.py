@@ -13,7 +13,9 @@ N. the entry dies during a turn: the harness ends it with nobody there, and
    it in its own store with the entry dead, and is given nothing again.
 K. the entry and its harness die together in a turn: the message is not given
    again, the person is told which work is unfinished and that they can ask to
-   go on, and their goal goes on by itself.
+   go on, and their goal goes on by itself in a new turn that says what was
+   cut. The same when the cut turn was a step of the goal; two cuts in a row
+   with no step finished stop it, told once, until the person writes.
 C. the session itself asks another conversation and sets and ends its own
    goal, with the controller's tools.
 M. a topic's sessions have the servers of its list and no other, also after
@@ -311,6 +313,23 @@ def cut_by_a_crash(route):
         assert counts == (1, 1, 3, 1, 0), counts
 
 
+def both_die(x):
+    """The entry and all it and its harness run; then the entry starts again."""
+    x.entry.kill()
+    x.entry.wait(10)
+    while left := of_the_harness(x):
+        for pid in left:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        time.sleep(0.1)
+    x.start()
+
+
+def steps_of(x, objective):
+    """The goal's own turns: each one's input, in order."""
+    return [text for text in history(x) if f'goal: {objective}' in text]
+
+
 def cut_with_its_harness(route):
     """The entry and its harness die together, as no release does it."""
     with topic(route, core={'human_goal_limit': 2, 'wait_backoff_ms': 0}) as x:
@@ -321,17 +340,11 @@ def cut_with_its_harness(route):
         x.say('/goal Tidy the shed', control={'command': '/goal', 'args': 'Tidy the shed'})
         wait('the goal', lambda: x.texts('Goal set'))
         assert not given(x, 'goal: Tidy the shed'), 'it did not wait for the turn'
-        x.entry.kill()
-        x.entry.wait(10)
-        while left := of_the_harness(x):
-            for pid in left:
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGKILL)
-            time.sleep(0.1)
-        x.start()
+        both_die(x)
         [told] = wait('the notice', lambda: x.texts('cannot confirm'), 40)
         assert 'Paint the hull' in told and 'was cut before its end' in told and 'ask me to go on with it' in told, told
-        wait('the goal goes on by itself', lambda: given(x, 'goal: Tidy the shed'), 40)
+        [first, *_] = wait('the goal goes on by itself', lambda: steps_of(x, 'Tidy the shed'), 40)
+        assert 'was cut' in first and 'check before you repeat' in first, first
         # A message in one of its steps would be steered into it.
         wait('the loop brake', lambda: x.texts('Paused: ') and all(t['result'] for t in x.observe()['turns']), 40)
         x.say('Go on with the hull [fixture:reply=The hull is done]')
@@ -340,6 +353,41 @@ def cut_with_its_harness(route):
         counts = (given(x, 'Paint the hull'), len(original['attempts']), original['outcome'], len(x.texts('cannot confirm')),
                   sum(t.startswith('Painted') for t in x.texts('Painted')))
         assert counts == (1, 1, 'uncertain', 1, 0), counts
+
+
+def step_cut_with_its_harness(route):
+    """The cut turn is a step of the goal. It is not given again: a new one
+    says that it was cut. A second cut with no step finished stops the goal."""
+    with topic(route, core={'human_goal_limit': 9, 'wait_backoff_ms': 0}) as x:
+        def step_at_work(n):
+            wait(f'step {n} at work', lambda: len(steps_of(x, 'Tidy the shed')) == n and any(
+                t['state'] == 'running' for t in x.observe()['turns']), 40)
+        def noted():
+            p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(x.root / 'entry.json')], capture_output=True, text=True, timeout=60)
+            return [n for n in json.loads(p.stdout).get('notes', []) if 'an earlier entry leaves it waiting' in n]
+        x.say('Before [fixture:reply=First]')
+        wait('the first answer', lambda: x.texts('First'))
+        x.say('/goal Tidy the shed', control={'command': '/goal', 'args': 'Tidy the shed [fixture:slow=60000]'})
+        step_at_work(1)
+        both_die(x)
+        step_at_work(2)
+        [told] = x.texts('cannot confirm')
+        assert 'A step of the goal' in told and 'Tidy the shed' in told and 'goes on by itself' in told, told
+        assert len(noted()) == 1, 'a rollback now is not told what that goal does there'
+        both_die(x)
+        wait('the goal stops', lambda: x.texts('Paused: 2 turns in a row were cut'), 40)
+        assert not noted(), noted()
+        time.sleep(3)
+        x.restart()
+        time.sleep(3)
+        steps = steps_of(x, 'Tidy the shed')
+        assert ['was cut' in text for text in steps] == [False, True], steps
+        counts = len(x.texts('cannot confirm')), len(x.texts('Paused: ')), len(x.texts('goes on by itself'))
+        assert counts == (2, 1, 1), counts
+        x.say('Go on, please [fixture:reply=On it]')
+        wait('the answer', lambda: x.texts('On it'), 40)
+        step_at_work(3)
+        assert 'was cut' not in steps_of(x, 'Tidy the shed')[2], steps_of(x, 'Tidy the shed')
 
 
 def lean_seed():
@@ -1334,6 +1382,11 @@ if __name__ == '__main__':
          ('K Antigravity: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('acp-antigravity')),
          ('K Antigravity SDK: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('agy-sdk')),
          ('K Muse: a turn cut with its harness is told as unfinished, not given again, and the goal goes on', lambda: cut_with_its_harness('acp-muse')),
+         ('K Claude: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('claude-agent-sdk')),
+         ('K Codex: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('codex')),
+         ('K Antigravity: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('acp-antigravity')),
+         ('K Antigravity SDK: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('agy-sdk')),
+         ('K Muse: a goal goes on once after a cut step, told of it, and two cuts in a row stop it', lambda: step_cut_with_its_harness('acp-muse')),
          ('N Muse: past its threshold a session goes on in a new one with the checkpoint and the goal, also after a restart', lean_seed),
          ('C Claude: its session asks another conversation and rules its own goal', lambda: controller('claude-agent-sdk')),
          ('C Codex: its session asks another conversation and rules its own goal', lambda: controller('codex')),

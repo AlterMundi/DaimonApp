@@ -728,6 +728,7 @@ impl Core {
             return;
         };
         let hold = self.count_failure(&turn, result);
+        let stops = self.count_cut(&turn, result);
         self.wake_ended(&turn, result);
         self.resume_ended(
             &turn,
@@ -741,6 +742,12 @@ impl Core {
         if matches!(result, TurnResult::Completed { .. })
             && self.link(&turn.session).caps().native_goal.is_none()
         {
+            self.arm_resume(&turn.conversation);
+        }
+        // After a cut nothing is repeated, and an active goal goes on by itself
+        // in a turn that says so: the core's, for no stop hook is let past it.
+        // It is owed also after routine attention took a turn in between.
+        if self.cut_untold(&turn.conversation) && !self.resume.contains_key(&turn.conversation) {
             self.arm_resume(&turn.conversation);
         }
         if *result == TurnResult::Uncertain {
@@ -881,12 +888,15 @@ impl Core {
                     self.force_phase(oid, Phase::Queued);
                 }
                 if turn.originals.is_empty() && !self.owes_cut(&turn) {
-                    self.tell_lost_step(&turn.conversation);
+                    self.tell_lost_step(&turn);
                 }
             }
         }
         self.commissions_after(&turn, result);
         self.tell_hold(&turn.conversation, hold);
+        if stops {
+            self.pause_cut(&turn.conversation);
+        }
         let link = self.link(&turn.session);
         if !link.opened || link.leaving().is_some() {
             return;
@@ -1010,14 +1020,29 @@ impl Core {
         )
     }
 
-    fn tell_lost_step(&mut self, conversation: &crate::ids::ConversationId) {
-        let goal = self.state.goals.get(conversation);
-        let what = goal.map_or_else(String::new, |g| quoted(&g.objective));
+    /// Names the goal the step was for, not one that took its place since, and
+    /// says that a goal goes on by itself only when it does. What stops it is
+    /// told apart, by what does.
+    fn tell_lost_step(&mut self, step: &Turn) {
+        let conversation = &step.conversation;
+        let now = self.state.goals.get(conversation);
+        let of_it = (step.replaced_goal.as_deref()).or(now.map(|g| g.objective.as_str()));
+        let what = of_it.map_or_else(String::new, quoted);
+        let goes_on = if self.goal_goes_on(conversation) {
+            let which = if step.replaced_goal.is_some() {
+                "The goal set since"
+            } else {
+                "The goal"
+            };
+            format!(" {which} goes on by itself, in a new turn that is told to check first.")
+        } else {
+            String::new()
+        };
         self.notice_home(
             conversation,
             Vec::new(),
             format!(
-                "A step of the goal{what} was cut before its end, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on; the goal goes on after your next message. Ask me to go on, if that is what you want."
+                "A step of the goal{what} was cut before its end, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on.{goes_on}"
             ),
         );
     }
@@ -1084,8 +1109,9 @@ impl Core {
                 && uncertain
                 && !owed.contains(&t.id)
         };
-        if self.state.turns.values().any(lost_step) {
-            self.tell_lost_step(&written.conversation);
+        let lost = self.state.turns.values().filter(|t| lost_step(t));
+        if let Some(step) = lost.max_by_key(|t| (t.started_at, &t.id)).cloned() {
+            self.tell_lost_step(&step);
         }
     }
 

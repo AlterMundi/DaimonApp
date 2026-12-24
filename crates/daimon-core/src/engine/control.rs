@@ -977,6 +977,9 @@ impl Core {
             .clone()
             .ok_or_else(|| CoreError::NoHarness(conversation.clone()))?;
         let previous = self.state.goals.get(conversation).cloned();
+        if let Some(previous) = &previous {
+            self.keep_goal_of_steps(conversation, &previous.objective);
+        }
         let goal = Goal {
             conversation: conversation.clone(),
             session,
@@ -1004,6 +1007,26 @@ impl Core {
         self.sync_goal(&goal.session);
         self.became_eligible(conversation, "the goal was set", None);
         Ok(view)
+    }
+
+    /// Another goal takes the place of this one: its steps whose end nobody
+    /// knows, or that still run, keep what they were for.
+    fn keep_goal_of_steps(&mut self, conversation: &ConversationId, objective: &str) {
+        let open = |t: &&Turn| {
+            let cut = matches!(
+                &t.state,
+                TurnState::Finished { result, .. } if *result == TurnResult::Uncertain
+            );
+            &t.conversation == conversation
+                && matches!(t.kind, TurnKind::Continuation { .. })
+                && t.replaced_goal.is_none()
+                && (cut || t.is_live())
+        };
+        let steps: Vec<Turn> = self.state.turns.values().filter(open).cloned().collect();
+        for mut turn in steps {
+            turn.replaced_goal = Some(objective.to_string());
+            self.put_turn(turn);
+        }
     }
 
     /// Pauses the goal. The pause is durable: it survives restart and the
@@ -1112,8 +1135,8 @@ impl Core {
     /// after a restart). A stop hook that asks first takes the wake
     /// (`native`), and the core waits a grace after a turn ends for it, so the
     /// goal goes on exactly once either way. The core's continuation still
-    /// passes the pre-continuation check: a spent brake, a step that ended
-    /// uncertain or a refusal's backoff hold it as before. A goal that
+    /// passes the pre-continuation check: a spent brake, a step kept for
+    /// reconciliation or a refusal's backoff hold it as before. A goal that
     /// `waited` is told why it had waited; any other gets the plain
     /// continuation.
     fn became_eligible(
@@ -1399,9 +1422,11 @@ impl Core {
     ) {
         // With the harness's background work pending the goal waits for its
         // end instead of continuing.
+        // After a cut the goal's next turn is the core's own, which says so.
         let checked = self
             .continuation_check(sid, goal_revision)
-            .and_then(|()| self.background_check(sid));
+            .and_then(|()| self.background_check(sid))
+            .and_then(|()| self.no_cut_to_tell(sid));
         let decision = match checked {
             Ok(()) => {
                 let Some(session) = self.state.sessions.get(sid).cloned() else {
@@ -1435,6 +1460,7 @@ impl Core {
                     status_line: None,
                     trial,
                     for_another: false,
+                    replaced_goal: None,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -1476,6 +1502,66 @@ impl Core {
             });
         }
         self.send(sid, Request::Continuation { request, decision });
+    }
+
+    /// Whether the goal's next turn has nothing to say of a cut one.
+    fn no_cut_to_tell(&self, sid: &SessionId) -> Result<(), ContinuationRefusal> {
+        let session = self.state.sessions.get(sid);
+        if session.is_some_and(|s| self.cut_untold(&s.conversation)) {
+            return Err(ContinuationRefusal::Waiting);
+        }
+        Ok(())
+    }
+
+    /// Whether the conversation's last turn was cut, whoever asked for it, so
+    /// that the goal's next one says it: once, for that one is then the last.
+    /// A turn refused before any work and one of routine attention that ended
+    /// well are looked through: the goal was told nothing by them.
+    pub(crate) fn cut_untold(&self, conversation: &ConversationId) -> bool {
+        self.last_cut(conversation).is_some()
+    }
+
+    /// The cut turn that [`Self::cut_untold`] is about.
+    fn last_cut(&self, conversation: &ConversationId) -> Option<&Turn> {
+        let cut = |t: &Turn| match &t.state {
+            TurnState::Finished { result, .. } => match result {
+                TurnResult::Uncertain => Some(true),
+                TurnResult::RefusedBeforeWork { .. } => None,
+                _ if self.routine_only(t) => None,
+                _ => Some(false),
+            },
+            _ => None,
+        };
+        (self.state.turns.values())
+            .filter(|t| &t.conversation == conversation)
+            .filter_map(|t| Some((t, cut(t)?)))
+            .max_by_key(|(t, _)| (t.started_at, &t.id))
+            .and_then(|(t, cut)| cut.then_some(t))
+    }
+
+    /// Whether the active goal goes on with nobody writing: it does not wait,
+    /// and no stop, hold, brake or cut keeps it.
+    pub(crate) fn goal_goes_on(&self, conversation: &ConversationId) -> bool {
+        let goal = self.state.goals.get(conversation);
+        let conv = self.state.conversations.get(conversation);
+        goal.is_some_and(|g| {
+            g.status == GoalStatus::Active && g.waiting.is_none() && g.braked.is_none()
+        }) && conv.is_some_and(|c| {
+            c.stop.is_none() && c.session.as_ref().is_some_and(|s| !self.held(&c.id, s))
+        }) && !self.brake_holds(conversation)
+            && !self.cuts_stop(conversation)
+    }
+
+    /// The goals that go on by themselves here after a cut step, which an
+    /// entry from before that leaves waiting for the person's next message
+    /// (the rollback notes).
+    pub fn goals_after_a_cut_step(&self) -> Vec<ConversationId> {
+        let waits = |c: &&ConversationId| {
+            self.goal_goes_on(c)
+                && (self.last_cut(c))
+                    .is_some_and(|t| matches!(t.kind, TurnKind::Continuation { .. }))
+        };
+        self.state.goals.keys().filter(waits).cloned().collect()
     }
 
     // ---- goal resume ----------------------------------------------------
@@ -1532,9 +1618,10 @@ impl Core {
     }
 
     /// What the stored turns of a conversation say of resuming its goal.
-    /// `None` when the goal's last step is uncertain or kept for
-    /// reconciliation: the core said it does not repeat it, and the goal
-    /// goes on after the human's next message. Otherwise when the resume is
+    /// `None` when the goal's last step is kept for reconciliation: the core
+    /// said it does not repeat it, and the goal goes on after the human's next
+    /// message. One that was cut is not repeated either: the goal goes on in a
+    /// new turn that says so ([`Self::cut_untold`]). Otherwise when the resume is
     /// due and how many continuations were refused before work in a row: a
     /// refusal's reset, or its backoff, holds across restarts.
     pub(crate) fn resume_record(&self, conversation: &ConversationId) -> Option<(Timestamp, u32)> {
@@ -1654,8 +1741,7 @@ impl Core {
                 }
                 TurnState::Finished {
                     result:
-                        TurnResult::Uncertain
-                        | TurnResult::Interrupted {
+                        TurnResult::Interrupted {
                             cause: InterruptCause::QuotaAfterWork { .. },
                             ..
                         },
@@ -1718,8 +1804,8 @@ impl Core {
         if native_wake && hooked && hook_due {
             return;
         }
-        // A step that ended uncertain or under reconciliation since it was
-        // armed (a recovered turn, say) waits for a human.
+        // A step that ended under reconciliation since it was armed (a
+        // recovered turn, say) waits for a human.
         if self.resume_record(conversation).is_none() {
             self.resume.remove(conversation);
             return;
@@ -1784,6 +1870,9 @@ impl Core {
                 .unwrap_or_else(|| continuation_prompt(&goal.objective)),
             attachments: Vec::new(),
         };
+        if self.cut_untold(conversation) {
+            input.text.push_str(super::queue::CUT_BEFORE);
+        }
         if let Some(note) = self.taken_off_note(conversation, &turn) {
             input.text.push_str(&note);
         }
@@ -1813,6 +1902,7 @@ impl Core {
             status_line: None,
             trial,
             for_another: false,
+            replaced_goal: None,
         });
         if self.wake_binds(conversation) {
             self.wake_carried(conversation, &turn);

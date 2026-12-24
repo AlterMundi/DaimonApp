@@ -839,6 +839,10 @@ pub struct Turn {
     /// person ([`crate::engine::Core`]'s `acts_for`): so does its answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub for_another: bool,
+    /// The objective this step of the goal was for, once another goal took its
+    /// place while nobody knew how the step ended: a notice names this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_goal: Option<String>,
 }
 
 /// The last line of a turn's progress message: state, time and tools (#1931).
@@ -2349,6 +2353,11 @@ pub struct Automatic {
     /// other.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failing: Option<LoopPause>,
+    /// Steps of the goal and turns of a person in a row that were cut, with
+    /// none finished since: how far they got is not known. At the second an
+    /// active goal stops.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub cuts: u32,
     /// What the last continuation that ran no tool said, reduced to its
     /// letters: one that says the same again made no progress.
     #[serde(skip_serializing_if = "Option::is_none")]
