@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, aside, compose, controller, first_work, mark, parse, remember, soak_mark, strip, tribe_mail, usage, working
+from directives import Native, aside, compose, controller, first_work, mark, parse, signed, soak_mark, strip, usage, working
 
 
 HOOK_KEY, HOOK_HASH = '/<session-flags>/config.toml:pre_tool_use:0:0', 'sha256:fixture'
@@ -632,10 +632,7 @@ class AppServer:
                            'params': {'threadId': self.thread['id'], 'turnId': tid, 'itemId': kind}})
             (self.state / 'approval.json').write_text(json.dumps([self.get(5) for _ in range(2)]))
         consulted, hook = controller(self.mcp, d, text, self.refuses)
-        if d.get('mail'):
-            hook = tribe_mail(self.servers.get('matrix_chat'), d['mail'], self.unapproved)
-        if d.get('remember'):
-            hook = '; '.join(filter(None, [hook, remember(self.servers.get('dmk_curate'), d['remember'], self.unapproved)]))
+        hook = signed(self.servers, d, hook, self.unapproved)
         steered, scripted = [], []
         # A held turn ends by itself only where the case restarts the worker.
         hold = bool(d.get('hold'))

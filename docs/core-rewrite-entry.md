@@ -1000,7 +1000,9 @@ a list, even an empty one, the adapter reads that configuration before it
 starts or resumes a thread and turns every server of it off, and the plugins
 and apps with them. A listed server that Codex's configuration defines too, with the
 same command, arguments and variables (or the same `url`) and nothing else, runs once: Codex's stays
-on, with the owner's approval, and the health says so. Any other listed server
+on, with the owner's approval, and the health says so. Not one that signs as the
+Matrix body (`matrix_chat`, `dmk_curate`, `matrix_foundation`): Codex's own
+definition has no check before each call, so the listed one runs over it. Any other listed server
 whose name Codex's configuration also defines is left out (the two would be merged); the controller's name there
 refuses the start. Without a list nothing changes. The owner's selection also
 approves the listed tools (`approval_mode`): under `never`, the default, stock
@@ -1018,7 +1020,8 @@ directory above it. Otherwise the session does not open, and the reason names
 the place. `agy` 1.6.0 starts the servers of those files with its default
 customizations or without them (below), so a server the list names (`daimon_drive` in the owner's
 `HOME`, for example) is left to it: it is not given again in the session, and
-its tools are granted like the others. The list selects by name: where agy's
+its tools are granted like the others. A listed server that signs as the Matrix body is not left to it: agy's own
+would sign with no check, so the session does not open. The list selects by name: where agy's
 file defines a name the list also names, agy's definition (its command, its
 environment) is the one that runs, not the owner's. The look is taken at each start, not
 while the agent runs. Where

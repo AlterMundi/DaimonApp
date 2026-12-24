@@ -310,7 +310,7 @@ impl Acp {
     /// servers in them.
     fn session_params(&self, kit: &Kit, cwd: &str) -> (Value, Offer) {
         let conversation = ConversationId::new(&self.conversation);
-        let mut offer = kit.mcp_servers(&kit.args.profile, &self.mcp, &conversation);
+        let mut offer = kit.mcp_servers(&self.mcp, &conversation);
         let mut servers = Vec::new();
         for s in offer.servers.clone() {
             if self.own.contains(&s.name) {
@@ -446,8 +446,13 @@ impl Acp {
             return Ok(());
         }
         let conversation = ConversationId::new(&self.conversation);
-        let offer = kit.mcp_servers(&kit.args.profile, &self.mcp, &conversation);
-        let listed = |name: &str| offer.selected().iter().any(|s| s.name == name);
+        let offer = kit.mcp_servers(&self.mcp, &conversation);
+        // One that signs is never left to the agent's own definition, which
+        // has no check before each call.
+        let listed = |name: &str| {
+            let mut given = offer.selected().iter();
+            given.any(|s| s.name == name && !s.signs())
+        };
         match antigravity::own_servers(&kit.native_args(), cwd, &listed) {
             Ok(names) => {
                 self.own = names;
@@ -767,6 +772,12 @@ impl Acp {
 impl Backend for Acp {
     fn harness(&self) -> &'static str {
         "acp"
+    }
+
+    /// One contract, several harnesses: the profile says which.
+    fn listed_as(&self, profile: &str) -> &'static str {
+        let named = AGENTS.into_iter().find(|a| *a == profile);
+        named.unwrap_or_else(|| self.harness())
     }
 
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {

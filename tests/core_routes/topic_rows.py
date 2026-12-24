@@ -551,8 +551,8 @@ for line in sys.stdin:
 
 
 @contextlib.contextmanager
-def matrix_body():
-    """A Matrix body as Codex's topic selects it: its server (MAIL), its grant,
+def matrix_body(harness='codex'):
+    """A Matrix body as a harness's topic selects it: its server (MAIL), its grant,
     the runtime's socket. Gives what the list names, how to give the grant to
     another body, and what its server was asked."""
     with tempfile.TemporaryDirectory(prefix='core-mail-') as tmp:
@@ -588,10 +588,10 @@ def matrix_body():
         binding = private('binding.json', {'schema': 'dm.agent-chat.binding/v1', 'socket': str(here / 'matrix.sock'),
                                            'client_config': client('client.json', 'codex-body')})
         connection = private('connection.json', {'command': [str(program), '-I', '-m', 'daimon_matrix.agent_chat', '--binding', binding]})
-        chosen = [{'name': 'matrix_chat', 'harnesses': ['codex'], 'custody': {
+        chosen = [{'name': 'matrix_chat', 'harnesses': [harness], 'custody': {
             'kind': 'matrix_chat', 'connection': connection, 'observation': observation, 'being_ref': 'b',
             'embodiment_id': 'codex-body', 'incarnation_id': 'i'}},
-            {'name': 'dmk_curate', 'harnesses': ['codex'], 'command': str(program)}]
+            {'name': 'dmk_curate', 'harnesses': [harness], 'command': str(program)}]
         yield chosen, binding, lambda body: client('client.json', body), asked
         door.close()
 
@@ -627,16 +627,30 @@ def tribe_mail():
         assert server()['state'] == 'left_out' and 'not of the selected body' in server()['reason'], server()
 
 
-def body_unverified():
+# The harness each route's body is of, as the owner's list names it.
+BODIES = {'claude-agent-sdk': 'claude', 'codex': 'codex', 'acp-antigravity': 'antigravity',
+          'agy-sdk': 'antigravity', 'acp-muse': 'muse'}
+
+
+def body_unverified(route='codex', defined_too=False):
     """The binding of the topic's Matrix body is lost and verified again while
     the topic serves (F11). The conversation goes on; nothing goes out signed
     as that body, from the first call on and memory writes included; the
     session knows what it cannot do and why, and names no body; the person is
     told once each way, besides /status, the health and operations' alert; and
-    it comes back by itself, with the same entry."""
+    it comes back by itself, with the same entry. `defined_too`: Codex's own
+    configuration defines the memory writer the very same, and it makes no
+    difference."""
+    def adapter(root):
+        if defined_too:
+            state = root / 'entry' / 'adapter'
+            state.mkdir(parents=True, exist_ok=True)
+            [writer] = [s for s in chosen if s['name'] == 'dmk_curate']
+            (state / 'codex-ambient.json').write_text(json.dumps({'user': {'dmk_curate': {'command': writer['command']}}}))
+        return {'mcp_servers': listed(root, chosen)}
     both = '[fixture:mail=The blue one,remember=A rope is blue]'
-    with matrix_body() as (chosen, _, grant, asked), \
-            topic('codex', lambda root: {'mcp_servers': listed(root, chosen)}, alerts=alerts_config(),
+    with matrix_body(BODIES[route]) as (chosen, _, grant, asked), \
+            topic(route, adapter, alerts=alerts_config(),
                   standing_identity=standing) as x:
         entry = x.entry.pid
 
@@ -1397,7 +1411,13 @@ if __name__ == '__main__':
          ('M Claude: a server the old engine gave and the entry lacks holds the move', lambda: moved_servers('claude-agent-sdk')),
          ('M Codex: a server the old engine gave and the entry lacks holds the move', lambda: moved_servers('codex')),
          ("X Codex: its session reads the tribe's inbox and answers as the body it has the grant of, and as no other", tribe_mail),
-         ('Y Codex: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', body_unverified),
+         ('Y Claude: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('claude-agent-sdk')),
+         ('Y Codex: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('codex')),
+         ('Y Antigravity: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('acp-antigravity')),
+         ('Y Antigravity SDK: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('agy-sdk')),
+         ('Y Muse: while its Matrix body is not verified it goes on, signs nothing and says so, and comes back by itself', lambda: body_unverified('acp-muse')),
+         ('Y Codex: a memory writer its own configuration defines too signs nothing either while the body is not verified',
+          lambda: body_unverified('codex', defined_too=True)),
          ('H Codex: a topic gets its own Home grant, another gets none', home_grants),
          ("P Claude: the pool's seat is the only way to pay, across a restart", seat),
          ("P Claude: a call of an owner's component is served by its pool, and the topic keeps its seat", owner_call),

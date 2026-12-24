@@ -551,6 +551,38 @@ fn the_standing_text_follows_the_final_offer() {
     assert!(text.contains("cannot write memory"), "{text}");
 }
 
+/// One that signs stays given, whatever the harness defines: a definition of
+/// its own has no check before each call.
+#[test]
+fn a_server_that_signs_is_never_left_to_the_harness() {
+    let dir = tempfile::tempdir().expect("dir");
+    let list = private(
+        dir.path(),
+        "list.json",
+        &json!({ "servers": [{ "name": "matrix_foundation", "command": "/bin/sh" }] }).to_string(),
+    );
+    let list = Servers::load(&list).expect("list");
+    let line = |signs_as: Option<&str>| {
+        let here = ConversationId::new("100:8");
+        list.list[0]
+            .ready("/helper", None, &here, signs_as)
+            .expect("ready")
+            .expect("a server")
+    };
+    for (server, left) in [(line(None), true), (line(Some("codex=/list")), false)] {
+        assert_eq!(server.signs(), !left);
+        let mut offer = offer_for(
+            &crate::Args::default(),
+            "codex",
+            &["/helper".into()],
+            &ConversationId::new("100:8"),
+        );
+        offer.servers.push(server);
+        offer.leave_to_harness("matrix_foundation");
+        assert_eq!(offer.selected().is_empty(), left);
+    }
+}
+
 /// What the session is told of its Home publisher is what this start gives:
 /// one whose topic has no grant is left out, and the session is told so.
 #[test]

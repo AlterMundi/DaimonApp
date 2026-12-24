@@ -42,4 +42,4 @@ pub use driver::{
 pub use driver::{Handed, RESTORE_HOOK_S};
 pub use files::Picture;
 pub use journal::{JTurn, Journal};
-pub use servers::{CONTROLLER, Offer, Server, Transport};
+pub use servers::{CONTROLLER, HARNESSES, Offer, Server, Transport};

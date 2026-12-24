@@ -960,9 +960,10 @@ impl Codex {
         timeout: Duration,
     ) -> Result<(Value, Offer), Value> {
         const TAKEN: &str = "Codex's own configuration defines an MCP server with this name";
-        let mut offer = kit.mcp_servers("codex", &req.mcp, &req.conversation);
+        let mut offer = kit.mcp_servers(&req.mcp, &req.conversation);
         let mut config = json!({});
         let mut servers = serde_json::Map::new();
+        let mut over: Vec<String> = Vec::new();
         if kit.args.servers.is_some() {
             let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
             let params = json!({ "cwd": cwd, "includeLayers": true });
@@ -973,7 +974,12 @@ impl Codex {
             // The two definitions would be merged, the other's variables too.
             for s in offer.servers.clone() {
                 if servers.contains_key(&s.name) {
-                    if offer.selected().contains(&s) && same(read, &s) {
+                    let selected = offer.selected().contains(&s);
+                    if selected && s.signs() && same(read, &s) {
+                        // Codex's own would sign with no check before each
+                        // call: ours stands over the very same definition.
+                        over.push(s.name.clone());
+                    } else if selected && same(read, &s) {
                         // The same server twice: Codex's own stays on, with
                         // the approval the owner's selection gives.
                         servers.insert(
@@ -981,7 +987,7 @@ impl Codex {
                             json!({ "enabled": true, "default_tools_approval_mode": "approve" }),
                         );
                         offer.leave_to_harness(&s.name);
-                    } else if offer.selected().contains(&s) {
+                    } else if selected {
                         // Merged, the two would mix their commands and
                         // variables: the owner's is left out, and said, so
                         // that the clash is resolved (one of them renamed or
@@ -1030,6 +1036,10 @@ impl Codex {
                     let approve = |t| (t, json!({ "approval_mode": "approve" }));
                     config["tools"] = s.tools.into_iter().map(approve).collect();
                 }
+            }
+            // Codex may define the same one turned off.
+            if over.contains(&s.name) {
+                config["enabled"] = json!(true);
             }
             (s.name, config)
         }));
@@ -1613,6 +1623,12 @@ mod tests {
                 json!({ "harness": "codex", "error": "skills/list failed" })
             );
         }
+    }
+
+    #[test]
+    fn the_owners_list_can_name_codex() {
+        let named = Codex::default().listed_as("app-server");
+        assert!(daimon_adapter_kit::HARNESSES.contains(&named));
     }
 
     /// Codex's own server is the owner's only when nothing differs, in any

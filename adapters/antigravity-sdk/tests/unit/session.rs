@@ -577,3 +577,9 @@ fn a_compaction_is_told_once_when_it_is_done() {
     assert_eq!(told("cid", "STATE_DONE"), 1);
     assert_eq!(told("cid", "STATE_DONE"), 0);
 }
+
+#[test]
+fn the_owners_list_can_name_this_harness() {
+    let named = daimon_adapter_kit::Backend::listed_as(&crate::AgySdk::default(), "sdk");
+    assert!(daimon_adapter_kit::HARNESSES.contains(&named));
+}

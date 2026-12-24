@@ -26,7 +26,7 @@ pub const CONTROLLER: &str = "daimon";
 /// The report of the latest native start, in the state directory.
 pub const REPORT: &str = "mcp-servers.json";
 /// The harnesses a server can be limited to.
-pub(crate) const HARNESSES: [&str; 5] = ["claude", "codex", "goose", "antigravity", "muse"];
+pub const HARNESSES: [&str; 5] = ["claude", "codex", "goose", "antigravity", "muse"];
 
 /// How a harness reaches a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +162,17 @@ impl Server {
         command_line(&ours) == (variables, line)
     }
 
+    /// Its calls go out as the Matrix body, checked before each one: the
+    /// harness never runs it by a definition of its own, which has no check.
+    #[must_use]
+    pub fn signs(&self) -> bool {
+        let Transport::Stdio { args, .. } = &self.transport else {
+            return false;
+        };
+        let own = args.iter().take_while(|a| *a != "--mcp-exec");
+        own.into_iter().any(|a| a == "--signs-as")
+    }
+
     /// What it takes of an argument that gives all servers: its entry in the
     /// configuration, as JSON, and its name in the approvals.
     fn size(&self) -> usize {
@@ -183,8 +194,12 @@ impl Offer {
 
     /// Leaves a server to the harness, whose own configuration defines the
     /// very same one: it is not given again, and the report says whose it is.
+    /// One that signs ([`Server::signs`]) stays given.
     pub fn leave_to_harness(&mut self, name: &str) {
-        let left = self.servers.iter().position(|s| s.name == name);
+        let left = (self.servers.iter()).position(|s| s.name == name && !s.signs());
+        if left.is_none() {
+            return;
+        }
         self.theirs.extend(left.map(|at| self.servers.remove(at)));
         for entry in self.report.iter_mut().filter(|e| e["name"] == name) {
             entry["provided_by"] = json!("harness");
@@ -529,16 +544,12 @@ impl Selected {
 }
 
 impl Kit {
-    /// The MCP servers to configure in `harness` for a native start of
+    /// The MCP servers to configure in the harness for a native start of
     /// `conversation`: the controller (its command line is `OpenReq::mcp`),
     /// then the owner's servers for this harness and conversation that can run
     /// now. Once the harness runs with them, [`Kit::mcp_applied`] reports it.
-    pub fn mcp_servers(
-        &self,
-        harness: &str,
-        controller: &[String],
-        conversation: &ConversationId,
-    ) -> Offer {
+    pub fn mcp_servers(&self, controller: &[String], conversation: &ConversationId) -> Offer {
+        let harness = self.listed_as;
         // The offer an open prepared for this same start, once: the body
         // block was told from it, so the harness starts with that result.
         if let Ok(mut prepared) = self.prepared.lock()
@@ -715,7 +726,8 @@ impl Kit {
     /// the entry then starts it again at rest, with or without what signs. A
     /// verdict against it counts once it lasts, as its host may only be
     /// starting again; until then each call is refused by itself.
-    pub(crate) fn watch_body(&mut self, harness: &str) {
+    pub(crate) fn watch_body(&mut self) {
+        let harness = self.listed_as;
         if self.body_look.is_some_and(|at| at.elapsed() < LOOK) {
             return;
         }

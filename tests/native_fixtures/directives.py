@@ -420,6 +420,15 @@ def remember(spec, text, refuses):
         m.close()
 
 
+def signed(servers, d, hook, refuses=None):
+    """mail and remember, with the servers this session was given."""
+    if d.get('mail'):
+        hook = tribe_mail(servers.get('matrix_chat'), d['mail'], refuses)
+    if d.get('remember'):
+        hook = '; '.join(filter(None, [hook, remember(servers.get('dmk_curate'), d['remember'], refuses)]))
+    return hook
+
+
 def usage(d):
     """(minutes, percent used, reset in seconds) of each limit it is told."""
     used = [int(n) for n in str(d.get('usage') or '').split('+') if n]
