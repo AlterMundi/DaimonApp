@@ -3874,7 +3874,7 @@ def k96(route):
         a.open()
         a.run('t1', 'Long work [fixture:compact]')
         told = [e for e in a.seen if e['event'] == 'compacted']
-        assert told and told[0].get('turn') == 't1', f'the compaction was not told with its turn: {told}'
+        assert told and told[0].get('turn') == 't1', f'the compaction was not told with its turn: {told}, of {a.seen}'
         prepare, commit = turn('t2', 'And now?')
         prepare['continuity'] = 'Last exchanges with the human:\n- human:1 wrote: Carbon plans [fixture:reply_empty]'
         a.w.send(prepare)
