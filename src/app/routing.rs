@@ -2639,7 +2639,7 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         payload
     };
     if let (Some(door), Some((_, obligation, visible))) = (door, &request) {
-        return hand_through_door(app, &i, door, obligation, *visible, payload()).await;
+        return hand_through_door(app, &i, &door, obligation, *visible, payload()).await;
     }
     let route = app.shared.engine_flag.admit(
         i.target,

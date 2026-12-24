@@ -16,7 +16,7 @@ use super::continuity::when;
 use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConversationId, SessionId, Timestamp};
-use crate::model::{Author, GoalStatus, RefusalReason, Session, SessionState};
+use crate::model::{Author, BoundAfter, GoalStatus, RefusalReason, Session, SessionState};
 
 /// One session of a conversation: ids, state and counts, no text.
 #[derive(Debug, Clone, Serialize)]
@@ -178,8 +178,8 @@ impl Core {
     }
 
     /// What the first prompt of a bound session says before the record.
-    pub(super) fn bound_head(&self, replaced: &SessionId, at: Timestamp) -> String {
-        let replaced = self.state.sessions.get(replaced);
+    pub(super) fn bound_head(&self, bound: &BoundAfter) -> String {
+        let replaced = self.state.sessions.get(&bound.session);
         let native = replaced
             .and_then(|s| s.native_session.as_deref())
             .map_or_else(String::new, |n| format!(": native session {n}"));
@@ -190,7 +190,7 @@ impl Core {
             });
         format!(
             "The owner bound this conversation back to this native session at {}. After your last turn here another one served it{native}, and what happened there is not in your context.{transcript}\nBelow is the Gateway's record, verbatim and trimmed, the time of the other session included. Do not ask again for what the human already decided, and treat their requests as theirs.\n",
-            when(at)
+            when(bound.at)
         )
     }
 }

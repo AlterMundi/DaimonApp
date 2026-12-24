@@ -729,7 +729,12 @@ pub(super) fn tool_call(
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
                             "reason":"Supply parent_instruction from inputs, a stable request_id, the destination and scoped text."}));
                     }
-                    let targets=selected(&app.shared.store,&cfg,&args.selector)?;
+                    let mut targets=selected(&app.shared.store,&cfg,&args.selector)?;
+                    // One just born on the new engine, not listed yet (#1778).
+                    if targets.is_empty() && app.shared.engine_flag.waits_for_new_topics() {
+                        super::telegram_ingress::know_born_topics(&app)?;
+                        targets=selected(&app.shared.store,&super::routing::profile(&app.shared)?,&args.selector)?;
+                    }
                     if targets.len()!=1{ return Ok(json!({"kind":"clarification_required","selector":args.selector,"candidates":targets,"admitted":false})); }
                     if targets[0]!=cfg.entry() && app.shared.store.session_archived(targets[0])? {
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,

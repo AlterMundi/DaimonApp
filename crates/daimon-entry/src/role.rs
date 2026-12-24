@@ -8,6 +8,7 @@
 //! (custody `gateway_controller`), which the Gateway serves only for its
 //! configured general while the new core owns it.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -67,7 +68,7 @@ impl Role {
 
 /// The text a session is given: the standing identity, the body's
 /// orientation (body.rs), what every conversation does with its commissions,
-/// then the role's duties. None when there is no identity and no role: the
+/// what a topic born here lacks, then the role's duties. None when there is no identity and no role: the
 /// common text never stands in for an identity. A duties file that turned invalid after the start is replaced by the
 /// packaged duties of its role, and said.
 pub(crate) fn compose(config: &Config, identity: Option<String>) -> Option<String> {
@@ -80,14 +81,34 @@ pub(crate) fn compose(config: &Config, identity: Option<String>) -> Option<Strin
             }
         })
     });
-    join(identity, duties)
+    join(identity, lacks(&config.open_at_birth), duties)
 }
 
-fn join(identity: Option<String>, duties: Option<String>) -> Option<String> {
+/// What a topic born on the new core does not have yet, so that it promises
+/// none of it: one line each, whole in `/v1/health`.
+fn lacks(open: &BTreeMap<String, String>) -> Option<String> {
+    if open.is_empty() {
+        return None;
+    }
+    let lines = open.iter().map(|(row, why)| {
+        let why = why
+            .split_once(". ")
+            .map_or(why.as_str(), |(first, _)| first);
+        format!("- {row}: {}", why.trim_start_matches("open: "))
+    });
+    Some(format!(
+        "## What this topic may not have yet\n\nIt was born on the new core, where each of these is missing, works in part or was \
+         not shown to work yet. Promise none of them: when one is asked, try it, or say that it may not be here. The whole \
+         list is `open_at_birth` in this entry's `/v1/health`.\n\n{}",
+        lines.collect::<Vec<_>>().join("\n")
+    ))
+}
+
+fn join(identity: Option<String>, lacks: Option<String>, duties: Option<String>) -> Option<String> {
     if identity.is_none() && duties.is_none() {
         return None;
     }
-    let all = [identity, Some(COMMON.trim_end().to_owned()), duties];
+    let all = [identity, Some(COMMON.trim_end().to_owned()), lacks, duties];
     Some(all.into_iter().flatten().collect::<Vec<_>>().join("\n\n"))
 }
 

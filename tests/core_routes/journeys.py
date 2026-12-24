@@ -1073,7 +1073,7 @@ def j18(route):
 
 
 # ---- J21: after a native compaction the record comes back (#1802) ----------
-RECORD = '[Gateway record after a compaction of your context]'
+RECORD = '[Gateway record, given again]'
 
 
 def j21_compaction(route):

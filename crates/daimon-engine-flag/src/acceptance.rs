@@ -7,6 +7,11 @@
 //! configured with, the acceptance run of the commit and the person's words.
 //! `scripts/topic_acceptance.py` writes it; the decision is made here, by the
 //! command that moves. Going back and aborting never ask for a report.
+//!
+//! A topic born on the new core moves nothing, so it cannot lose a row:
+//! [`born`] keeps every refusal but that of a row not shown, which is open at
+//! its birth ([`open_at_birth`]). It is no birth when the old engine has
+//! history of the conversation.
 
 use std::collections::BTreeMap;
 
@@ -99,6 +104,10 @@ struct Report {
     evidence: BTreeMap<String, u64>,
     /// Which entry settings are on.
     settings: BTreeMap<String, bool>,
+    /// How much of the conversation, and of the one it takes over, the old
+    /// engine served itself.
+    #[serde(default)]
+    old_history: Option<u64>,
     /// The person's word per row, as a citation.
     #[serde(default)]
     words: BTreeMap<String, String>,
@@ -140,15 +149,12 @@ fn count(evidence: &BTreeMap<String, u64>, used: &str) -> Result<u64, String> {
     Ok(least)
 }
 
-/// Why a used row is not shown for this conversation; empty when it is.
-fn lacks(row: &Row, report: &Report) -> Result<Vec<String>, String> {
+/// Why a row is not shown on the surfaces that `there` says are used; empty
+/// when it is.
+fn unshown(row: &Row, there: impl Fn(&str) -> Result<bool, String>) -> Result<Vec<String>, String> {
     let mut why = Vec::new();
     for (surface, shown) in &row.surfaces {
-        // Telegram, the daimon and its owner are always there; the other
-        // surfaces count when the conversation is used from them.
-        let there = matches!(surface.as_str(), "telegram" | "daimon" | "owner")
-            || count(&report.evidence, &format!("surface:{surface}"))? > 0;
-        if there && !shown {
+        if there(surface)? && !shown {
             why.push(format!("no production scenario on {surface}"));
         }
     }
@@ -158,6 +164,12 @@ fn lacks(row: &Row, report: &Report) -> Result<Vec<String>, String> {
     if !row.open.is_empty() {
         why.push(format!("open: {}", row.open));
     }
+    Ok(why)
+}
+
+/// The settings a row needs that the entry's configuration does not have.
+fn unset(row: &Row, report: &Report) -> Result<Vec<String>, String> {
+    let mut why = Vec::new();
     for s in &row.settings {
         match report.settings.get(s) {
             Some(true) => {}
@@ -166,6 +178,52 @@ fn lacks(row: &Row, report: &Report) -> Result<Vec<String>, String> {
         }
     }
     Ok(why)
+}
+
+/// A used row that this conversation would not have whole: how it is used, and
+/// why it is not shown and which settings it lacks.
+struct Lack {
+    id: String,
+    uses: Vec<String>,
+    unshown: Vec<String>,
+    unset: Vec<String>,
+}
+
+fn lacks(rows: &[Row], report: &Report) -> Result<Vec<Lack>, String> {
+    let mut out = Vec::new();
+    for row in rows {
+        let mut uses = Vec::new();
+        for u in &row.used {
+            let n = count(&report.evidence, u)?;
+            if n > 0 {
+                uses.push(if u == "always" {
+                    u.clone()
+                } else {
+                    format!("{u} {n}")
+                });
+            }
+        }
+        // A row that does not say when it is used is used.
+        if uses.is_empty() && !row.used.is_empty() {
+            continue;
+        }
+        // Telegram, the daimon and its owner are always there; the other
+        // surfaces count when the conversation is used from them.
+        let unshown = unshown(row, |surface| {
+            Ok(matches!(surface, "telegram" | "daimon" | "owner")
+                || count(&report.evidence, &format!("surface:{surface}"))? > 0)
+        })?;
+        let unset = unset(row, report)?;
+        if !(unshown.is_empty() && unset.is_empty()) {
+            out.push(Lack {
+                id: row.id.clone(),
+                uses,
+                unshown,
+                unset,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// The person's message it cites, and which numbered answer of it:
@@ -207,7 +265,8 @@ fn decided(catalog: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
-fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result<Accepted, String> {
+/// The report, when it is of `key`, of this release and of the last day.
+fn read(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result<Report, String> {
     let again = "make it again with scripts/topic_acceptance.py";
     let report: Report = serde_json::from_str(text)
         .map_err(|e| format!("not an acceptance report ({e}); {again}"))?;
@@ -238,6 +297,11 @@ fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result
     {
         return Err(format!("the report is not of the last 24 hours; {again}"));
     }
+    Ok(report)
+}
+
+fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result<Accepted, String> {
+    let report = read(catalog, built, key, text, now)?;
     let rows = rows(catalog);
     let (decided, mut cited) = (decided(catalog), Vec::<&String>::new());
     for (id, citation) in &report.words {
@@ -262,34 +326,15 @@ fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result
         cited.push(citation);
     }
     let (mut missing, mut words) = (Vec::new(), BTreeMap::new());
-    for row in &rows {
-        let mut uses = Vec::new();
-        for u in &row.used {
-            let n = count(&report.evidence, u)?;
-            if n > 0 {
-                uses.push(if u == "always" {
-                    u.clone()
-                } else {
-                    format!("{u} {n}")
-                });
-            }
-        }
-        // A row that does not say when it is used is used.
-        if uses.is_empty() && !row.used.is_empty() {
-            continue;
-        }
-        let why = lacks(row, &report)?;
-        if why.is_empty() {
-            continue;
-        }
-        if let Some(citation) = report.words.get(&row.id) {
-            words.insert(row.id.clone(), citation.clone());
+    for lack in lacks(&rows, &report)? {
+        if let Some(citation) = report.words.get(&lack.id) {
+            words.insert(lack.id, citation.clone());
         } else {
             missing.push(format!(
                 "- {} (used: {}): {}",
-                row.id,
-                uses.join(", "),
-                why.join("; ")
+                lack.id,
+                lack.uses.join(", "),
+                [lack.unshown, lack.unset].concat().join("; ")
             ));
         }
     }
@@ -316,6 +361,98 @@ fn judged(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result
 /// what is wrong with the report.
 pub fn accepted(key: &str, report: &str, now: u64) -> Result<Accepted, String> {
     judged(CATALOG, commit(), key, report, now)
+}
+
+/// The acceptance of a topic at its birth on the new core.
+#[derive(Debug, Clone, Serialize)]
+pub struct Born {
+    /// The commit accepted, this binary's.
+    pub commit: String,
+    /// The report's digest.
+    pub report_sha256: String,
+    /// The rows it uses that are not shown, and why.
+    pub open_at_birth: BTreeMap<String, String>,
+}
+
+fn birth(catalog: &str, built: &str, key: &str, text: &str, now: u64) -> Result<Born, String> {
+    let report = read(catalog, built, key, text, now)?;
+    match report.old_history {
+        Some(0) => {}
+        Some(n) => {
+            return Err(format!(
+                "{key} was not born on the new core: the old engine served it ({n}). It moves, with the report of a move"
+            ));
+        }
+        None => return Err("the report does not say whether the old engine served it".into()),
+    }
+    if !report.words.is_empty() {
+        return Err("a topic at its birth loses nothing: no word lets go of a row".into());
+    }
+    let (mut unset, mut open_at_birth) = (Vec::new(), BTreeMap::new());
+    for lack in lacks(&rows(catalog), &report)? {
+        if !lack.unset.is_empty() {
+            unset.push(format!("- {}: {}", lack.id, lack.unset.join("; ")));
+        }
+        if !lack.unshown.is_empty() {
+            open_at_birth.insert(lack.id, lack.unshown.join("; "));
+        }
+    }
+    if !unset.is_empty() {
+        return Err(format!(
+            "{key} would be born without what this release has:\n{}",
+            unset.join("\n")
+        ));
+    }
+    Ok(Born {
+        commit: built.to_string(),
+        report_sha256: catalogue_sha256(text),
+        open_at_birth,
+    })
+}
+
+/// Judges a report for a topic born on the new core. That it was is the flag
+/// store's to say ([`crate::FlagStore::born`]), and the report's: with history
+/// in the old engine it is a move.
+///
+/// # Errors
+///
+/// Why it does not open: the settings it lacks, or what is wrong with the
+/// report.
+pub fn born(key: &str, report: &str, now: u64) -> Result<Born, String> {
+    birth(CATALOG, commit(), key, report, now)
+}
+
+/// The rows of this release's catalog that are not shown yet and that a topic
+/// served by `harness` may come to use, with why. Always read from the catalog
+/// of the binary that serves, never kept: a row leaves when a release shows it.
+#[must_use]
+pub fn open_at_birth(harness: &str) -> BTreeMap<String, String> {
+    open_rows(CATALOG, harness)
+}
+
+fn open_rows(catalog: &str, harness: &str) -> BTreeMap<String, String> {
+    let rows = rows(catalog);
+    let of = |part: &str| part.strip_prefix("harness:").map(|h| harness.contains(h));
+    // One of no family that the catalog names may be any, as in the report.
+    let known = rows
+        .iter()
+        .flat_map(|r| &r.used)
+        .flat_map(|used| used.split('+'))
+        .any(|part| of(part) == Some(true));
+    // Not of the general's, nor of another harness, nor of the host alone.
+    let its = |used: &String| {
+        used.split('+').all(|part| match part {
+            "none" | "general" => false,
+            _ => !known || of(part) != Some(false),
+        })
+    };
+    rows.iter()
+        .filter(|r| r.used.is_empty() || r.used.iter().any(its))
+        .filter_map(|r| {
+            let why = unshown(r, |_| Ok(true)).unwrap_or_default();
+            (!why.is_empty()).then(|| (r.id.clone(), why.join("; ")))
+        })
+        .collect()
 }
 
 /// The refusal of a move with no report: how to make one, and what is not

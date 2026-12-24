@@ -92,6 +92,7 @@ fn conv(session: &str, session_state: &str) -> ConversationView {
         goal_waiting: None,
         kept_texts: Vec::new(),
         compacted: None,
+        restorations: Vec::new(),
     }
 }
 

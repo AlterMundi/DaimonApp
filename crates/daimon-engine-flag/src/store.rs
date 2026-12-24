@@ -19,7 +19,7 @@ use crate::acceptance::Accepted;
 use crate::commands::{COMMAND_WAIT_MS, take_in, waiting_in};
 use crate::handover::{Handover, Step, StopOutcome, WriterEvidence};
 use crate::journal::{Admission, EntryPoint, IngressKind, JournalEntry};
-use crate::{ConversationKey, Engine, FlagError, Owner};
+use crate::{ConversationKey, Engine, FlagError, Owner, Waiting};
 
 /// 2: `obligations.epoch` and `obligations.withdrawn_at` (review r10)
 /// migrated onto stores created before them, and the ordered
@@ -29,6 +29,10 @@ use crate::{ConversationKey, Engine, FlagError, Owner};
 /// `gateway_answers` an entry hands to the old Gateway (#1785), likewise, and
 /// the `commands` of the app with who takes them (#1922).
 const SCHEMA_VERSION: &str = "3";
+
+/// How long one act of the opener speaks for it ([`FlagStore::opener_works`]):
+/// longer than its longest one.
+const OPENER_MS: u64 = 60 * 60 * 1_000;
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
         revision INTEGER NOT NULL, position INTEGER NOT NULL, changed_at INTEGER NOT NULL);
@@ -494,6 +498,79 @@ impl FlagStore {
         Ok(())
     }
 
+    /// Whoever opens the entries of the topics born here worked at `now`
+    /// (`scripts/topic/open_topic.py`, #1778).
+    pub fn opener_worked(&mut self, now: u64) -> Result<(), FlagError> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES('opener_worked_at', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether somebody opens those entries: it is switched on, and worked in
+    /// the last hour. Without it a topic with no entry is served by nobody.
+    pub fn opener_works(&self, now: u64) -> Result<bool, FlagError> {
+        let at: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'opener_worked_at'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(at
+            .and_then(|at| at.parse::<u64>().ok())
+            .is_some_and(|at| now < at.saturating_add(OPENER_MS)))
+    }
+
+    /// Whether the conversation is the new engine's since it was created: it
+    /// has its record, never flipped, and no handover of it ever began. The
+    /// old engine may still have served one that was assigned by hand: its
+    /// report says so (`old_history`).
+    pub fn born(&self, key: &ConversationKey) -> Result<bool, FlagError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM owners WHERE conversation = ?1 AND engine = 'new' AND revision = 0)
+                AND NOT EXISTS(SELECT 1 FROM history WHERE conversation = ?1 AND json_extract(event, '$.event') = 'begun')",
+            [key.as_str()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether a common topic, one a person opens, may be born here now: the
+    /// acceptance report of its class is valid (the one a dormant topic of
+    /// that class moves with). No release makes that report yet, so until then
+    /// such a topic is the old engine's.
+    pub fn common_topic_accepted(&self, now: u64) -> Result<bool, FlagError> {
+        let until: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'common_topic_accepted_until'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(until
+            .and_then(|until| until.parse::<u64>().ok())
+            .is_some_and(|until| now < until))
+    }
+
+    /// The conversations the new engine owns since they were created, with
+    /// the name each was registered under.
+    pub fn born_here(&self) -> Result<Vec<(ConversationKey, String)>, FlagError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.name FROM conversations c JOIN owners o ON o.conversation = c.id
+             WHERE o.engine = 'new' AND o.revision = 0 ORDER BY c.id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((ConversationKey::new(r.get::<_, String>(0)?), r.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// The conversation of the new engine a selector names: its key
     /// (`CHAT:THREAD`) or its name, case-insensitive, with or without a
     /// leading `#`. A selector in the form of a key is only a key, never
@@ -559,6 +636,30 @@ impl FlagStore {
                 owner_in(&self.conn, &key).map(|o| (key, o))
             })
             .collect()
+    }
+
+    /// The conversations of the new engine with journal items not applied.
+    /// Only counts, the moment of the oldest and whether the conversation was
+    /// born there (never moved): what each says stays in the store.
+    pub fn waiting(&self) -> Result<Vec<Waiting>, FlagError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.conversation, o.revision, COUNT(*), MIN(j.at),
+                    (SELECT name FROM conversations c WHERE c.id = o.conversation)
+             FROM owners o JOIN journal j ON j.conversation = o.conversation AND j.applied = 0
+             WHERE o.engine = 'new' GROUP BY o.conversation ORDER BY 4",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Waiting {
+                    conversation: ConversationKey::new(r.get::<_, String>(0)?),
+                    born_here: r.get::<_, i64>(1)? == 0,
+                    items: u(r.get(2)?),
+                    since: u(r.get(3)?),
+                    name: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// The handover in progress for a conversation, if any.

@@ -356,6 +356,7 @@ async function run(o) {
     PreToolUse: [{ hooks: [hook('tool')] }, ...guard.hooks.PreToolUse],
     Stop: [{ hooks: [hook('stop')] }],
     UserPromptSubmit: [{ hooks: [hook('prompt')] }],
+    SessionStart: [{ matcher: 'compact', timeout: 60, hooks: Array.from({ length: 8 }, (_, n) => hook(`restore${n}`)) }],
   };
 
   // Streaming input. A message is `queued` here, then handed to the SDK; it

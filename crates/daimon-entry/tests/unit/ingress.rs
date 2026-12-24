@@ -1333,6 +1333,7 @@ fn the_goal_answers_say_what_happened() {
         goes_on,
         dormant: false,
         away: false,
+        for_another: false,
     };
     let a = |r| goal_answer(&c, &r);
     let kept = a(GoalReport {
@@ -1349,6 +1350,20 @@ fn the_goal_answers_say_what_happened() {
         kept.contains("/goal resume starts it") && !kept.contains("/goal pause"),
         "{kept}"
     );
+    // Somebody else wrote last: a /goal of the person's says what it is not.
+    let set = |for_another| {
+        a(GoalReport {
+            for_another,
+            ..report(
+                GoalChange::Set,
+                goal(GoalStatus::Active, None),
+                false,
+                false,
+                true,
+            )
+        })
+    };
+    assert!(set(true).starts_with(&set(false)) && set(true).ends_with("a /goal is not enough."));
     // No worker runs: what it says of the goal is what will happen.
     let away = |change| {
         let on = change == GoalChange::Resumed;

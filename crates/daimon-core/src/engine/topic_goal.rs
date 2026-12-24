@@ -201,18 +201,17 @@ impl Core {
 
     /// Who, not the paired person, a conversation acts for in `turn` (`None`:
     /// now): whoever's words it had last, until the person's own come there
-    /// again or they decide its goal. The turns between, the goal's own and those
-    /// other conversations asked for, are still theirs: what they asked stays
-    /// in the session. A turn that heard both, in either order, is theirs too:
-    /// nothing tells whose words a call in it follows.
+    /// again (written there, or what another conversation asks on a message of
+    /// theirs), in a turn with nobody else's. Nothing they do with its goal
+    /// ends it. The turns between, the goal's own included, are still that
+    /// other's: what they asked stays in the session. A turn that heard both,
+    /// in either order, is theirs too: nothing tells whose words a call in it
+    /// follows.
     pub(super) fn acts_for(
         &self,
         conversation: &ConversationId,
         turn: Option<&Turn>,
     ) -> Option<Author> {
-        let decided = (self.state.goals.get(conversation))
-            .filter(|g| g.updated_by.is_human())
-            .and_then(|g| g.decided_at);
         let mut turns: Vec<&Turn> = (self.state.turns.values())
             .filter(|t| &t.conversation == conversation && t.state != TurnState::Withdrawn)
             .filter(|t| turn.is_none_or(|now| (t.started_at, &t.id) <= (now.started_at, &now.id)))
@@ -233,9 +232,8 @@ impl Core {
                 .filter(|o| !self.words_of_the_person(o))
                 .filter_map(|o| Some((o.receipts.reception, self.words_of_another(o)?)))
                 .max_by_key(|(at, _)| *at);
-            if let Some((at, by)) = others {
-                let since = decided.is_some_and(|d| d > at.max(t.started_at));
-                return (t.is_live() || !since).then_some(by);
+            if let Some((_, by)) = others {
+                return Some(by);
             }
             if persons {
                 return None;

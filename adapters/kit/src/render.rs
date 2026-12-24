@@ -295,7 +295,7 @@ pub fn compacted(block: &str) -> String {
 }
 
 /// What frames the continuity block (#1802).
-pub const COMPACTED: &str = "[Gateway record after a compaction of your context]";
+pub const COMPACTED: &str = "[Gateway record, given again]";
 /// Its end.
 pub const COMPACTED_END: &str = "[end of the Gateway record]";
 

@@ -39,6 +39,7 @@ pub use driver::{
     Backend, BackgroundTask, Continues, End, Kit, Msg, Native, OpenReq, Runs, SteerAnswer,
     UsageWindow, Waited, main_with,
 };
+pub use driver::{Handed, RESTORE_HOOK_S};
 pub use files::Picture;
 pub use journal::{JTurn, Journal};
 pub use servers::{CONTROLLER, Offer, Server, Transport};

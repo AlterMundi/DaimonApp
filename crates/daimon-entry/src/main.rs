@@ -47,6 +47,7 @@ mod alerts;
 mod body;
 mod commands;
 mod deliveries;
+mod direction;
 mod door;
 mod gateway;
 mod handover;
@@ -149,6 +150,15 @@ pub(crate) struct Config {
     pub being: String,
     /// The body.
     pub embodiment: String,
+    /// Written by `scripts/topic/open_topic.py` for a topic that it opens at
+    /// its birth. Only such a topic is told what it lacks (`open_at_birth`);
+    /// one set up by hand is served as it always was.
+    #[serde(default)]
+    pub opened_by_itself: bool,
+    /// What a topic opened at its birth lacks (role.rs): from this release's
+    /// catalog at each start, never configured. Empty for every other.
+    #[serde(skip)]
+    pub open_at_birth: std::collections::BTreeMap<String, String>,
     /// The owner's standing identity, given to the harness (#1605). None: it
     /// is told its name only.
     #[serde(default)]
@@ -255,6 +265,11 @@ pub(crate) struct Config {
     /// None: the app does not show this conversation's turns.
     #[serde(default)]
     pub app_stream: Option<stream::AppStream>,
+    /// The files that direct this conversation (#1914, direction.rs): given
+    /// back each time its harness compacts. None: the goal and the
+    /// record alone are.
+    #[serde(default)]
+    pub direction: Option<direction::Files>,
 }
 
 impl Config {
@@ -891,6 +906,10 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             daily: a.daily_requests_per_caller,
             weekly: a.weekly_requests_per_caller,
         }),
+        direction: config
+            .direction
+            .clone()
+            .map(|d| Arc::new(d) as Arc<dyn daimon_core::direction::Direction>),
         adapter: AdapterConfig {
             outputs: Some(config.dir.join("outputs").display().to_string()),
             base_context: Some(body::base_context(config)),
@@ -1014,7 +1033,7 @@ fn writer_lock(
     }
 }
 
-fn run(config: Config) -> Result<(), String> {
+fn run(mut config: Config) -> Result<(), String> {
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
     let settings = Arc::new(settings::Settings::open(&config.dir)?);
     let launcher = EntryLauncher::of(&config, &settings)?;
@@ -1056,6 +1075,10 @@ fn run(config: Config) -> Result<(), String> {
             ));
         }
     };
+    if config.opened_by_itself && store.born(&key).map_err(|e| e.to_string())? {
+        config.open_at_birth =
+            daimon_engine_flag::acceptance::open_at_birth(&config.conversation.harness);
+    }
     // No valid standing identity refuses the start. Not silent: holding the
     // writer lock, and with the flag naming this engine the owner, its
     // identity episode is opened first (#1848); a blocked duplicate never
@@ -1243,6 +1266,7 @@ fn run(config: Config) -> Result<(), String> {
                             standing.as_deref(),
                             role.as_ref(),
                             app,
+                            &config.open_at_birth,
                             req,
                         )
                     })
@@ -1288,11 +1312,15 @@ fn status(
     standing: Option<&identity::Identity>,
     role: Option<&role::Role>,
     app: Option<&stream_point::Switch>,
+    open_at_birth: &std::collections::BTreeMap<String, String>,
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/health") => {
             let mut h = health(reports, standing, role);
+            if !open_at_birth.is_empty() {
+                h["open_at_birth"] = json!(open_at_birth);
+            }
             if let Some(app) = app {
                 h["app_stream"] = app.health();
             }
@@ -1307,6 +1335,8 @@ fn status(
                 }),
                 None => json!({ "safe": false, "error": "the core did not answer" }),
             };
+            // What each compaction lost and was given back (#1914).
+            h["compactions"] = json!(call(handle, |core, _| core.compactions()));
             (200, h.to_string())
         }
         ("GET", "/v1/observe") => {
