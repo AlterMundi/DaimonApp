@@ -47,7 +47,7 @@ A12. three automatic rounds fail in a row: the next ones wait, also across a
     restart of the entry, the person is told once, and one incident opens; a
     person's message is answered, then what waited, and the incident resolves.
 A13. held so, one thing that waits is tried now and then, also across a restart:
-    a failed trial is not told; when the provider is back, with nobody writing,
+    a failed trial brings no notice at all; when the provider is back, with nobody writing,
     one completes, the rest goes on, that is told once and the incident
     resolves. Under a Stop nothing is tried.
 
@@ -475,6 +475,9 @@ def trials():
                 wait('it failed', lambda: ended() == before + 1, 30)
             wait('held', lambda: view().get('failures_held'))
 
+        def notices():
+            return sum(1 for d in x.observe()['deliveries'] if d['kind'] == 'notice')
+
         def told():
             return len(x.texts('automatic turns in a row failed')), len(x.texts('Going on again'))
         fail('First')
@@ -486,12 +489,15 @@ def trials():
         opened = wait('the incident', lambda: published(x), 30)
         recorded(x)
         assert ended() == before and told() == (1, 0), told()
+        quiet = notices()
         x.restart()
         wait('a trial failed', lambda: ended() > before, 40)
         assert ended() == before + 1 and view().get('failures_held') and told() == (1, 0), told()
+        assert notices() == quiet, 'a failed trial was told'
         wait('the rest is served', lambda: ended() >= before + 3, 40)
         assert not view().get('failures_held')
         wait('told that it is back', lambda: told() == (1, 1))
+        assert notices() == quiet + 1 and 'cut: 1.' in x.texts('Going on again')[0], x.texts('Going on')
         wait('resolved', lambda: [(o['incident_id'], o['revision']) for o in published(x)] == [
             (opened[0]['incident_id'], n) for n in (1, 2)], 30)
 

@@ -703,10 +703,15 @@ episodes are:
   (`core.failure_trials_ms`, the last one repeated; the time is stored, so a
   restart keeps it). A trial counts as any turn of its kind, passes no Stop,
   hold, loop brake or limit of the account, and chooses no account; one that
-  meets the quota waits for its reset. If nothing waits when it is due, the
-  next thing that comes is the trial. A goal that is paused is not tried.
-  A failed trial is not told; the one that completes lets the rest go on, with
-  one notice. `/status` says since when it is held and the next trial. Its
+  meets the quota waits for its reset. The next one is set as a trial begins,
+  so that one withdrawn before it began is followed by another. If nothing
+  waits when it is due, the next thing that comes is the trial. A goal that is
+  paused, or whose last step ended with no known outcome, is not tried. A
+  failed trial brings no notice, however it failed; the one that completes lets
+  the rest go on, with one notice that also says how many were cut (if a person
+  lifts the hold first, they are told that number). The notice of the hold and
+  `/status` say what is tried and when, or why nothing is, and `/status` says
+  too if the loop brake holds it as well. Its
   incident is `topic_turns`, open as long as the hold and until a turn
   completes.
 - `goal_recovery`: the active goal's own continuations (its revision, its

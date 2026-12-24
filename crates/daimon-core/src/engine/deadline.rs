@@ -242,6 +242,7 @@ impl Core {
         }
         let mut answers = self.told_at(&own, false);
         let mut notices = self.told_at(&own, true);
+        let silent = self.silent_trial(turn);
         if turn.originals.is_empty()
             && let Some(home) = self.home_address(&turn.conversation)
         {
@@ -279,6 +280,9 @@ impl Core {
             for oid in covers.iter().filter(|_| published) {
                 self.publication_receipt(oid);
             }
+        }
+        if silent {
+            return;
         }
         for ((_, _, audience, _), (address, covers)) in notices {
             let wrote = !written(&audience).is_empty();

@@ -73,17 +73,11 @@ pub(crate) fn text(
                 m => format!("{doing}, for {m} min"),
             }
         }
-        (Some(c), _) if let Some(held) = &c.failures_held => {
-            let since = held.at.rfc3339();
-            let next = match c.failures_retry_at {
-                Some(at) if at > now => {
-                    format!("; it tries one thing that waits at {}", at.rfc3339())
-                }
-                Some(_) => "; it tries the next thing that comes".into(),
-                None => String::new(),
-            };
-            format!("held after failed turns since {since}, until your next message{next}")
-        }
+        (Some(c), _) if let Some(held) = &c.failures_held => held_words(
+            held.at,
+            c.failures_trial.as_deref(),
+            c.loop_paused.is_some(),
+        ),
         (Some(c), _) if c.loop_paused.is_some() => {
             "held by the loop brake until your next message".into()
         }
@@ -112,6 +106,21 @@ pub(crate) fn text(
         lines.push(format!("Session: {session} (revision {})", c.revision));
     }
     lines.join("\n")
+}
+
+/// A conversation held for its failed turns: since when, what it tries by
+/// itself, and whether the loop brake holds it as well.
+fn held_words(since: Timestamp, trial: Option<&str>, braked: bool) -> String {
+    let since: String = since.rfc3339().chars().take(19).collect();
+    let mut words = format!("held after failed turns since {since}Z, until your next message");
+    for more in trial
+        .into_iter()
+        .chain(braked.then_some("the loop brake holds it too"))
+    {
+        words.push_str("; ");
+        words.push_str(more);
+    }
+    words
 }
 
 /// The model, the effort and the seat the harness runs with.

@@ -717,7 +717,7 @@ impl Core {
         let TurnState::Finished { result, .. } = &turn.state else {
             return;
         };
-        self.count_failure(&turn, result);
+        let hold = self.count_failure(&turn, result);
         self.wake_ended(&turn, result);
         self.resume_ended(
             &turn,
@@ -842,7 +842,9 @@ impl Core {
                     self.force_phase(oid, phase);
                     self.release_obligation(oid);
                 }
-                if let InterruptCause::QuotaAfterWork { .. } = cause {
+                if matches!(cause, InterruptCause::QuotaAfterWork { .. })
+                    && !self.silent_trial(&turn)
+                {
                     self.notice_home(
                         &turn.conversation,
                         exposed.clone(),
@@ -863,12 +865,13 @@ impl Core {
                 for oid in &not_sent {
                     self.force_phase(oid, Phase::Queued);
                 }
-                if turn.originals.is_empty() {
+                if turn.originals.is_empty() && !self.silent_trial(&turn) {
                     self.tell_lost_step(&turn.conversation);
                 }
             }
         }
         self.commissions_after(&turn, result);
+        self.tell_hold(&turn.conversation, hold);
         let link = self.link(&turn.session);
         if !link.opened || link.leaving().is_some() {
             return;
@@ -947,7 +950,7 @@ impl Core {
             return;
         };
         if !o.author.is_human() {
-            if !self.tell_uncertain_item(&o) {
+            if !self.silent_trial(turn) && !self.tell_uncertain_item(&o) {
                 o.phase = Phase::Uncertain { since, told: false };
                 self.put_original(o);
             }

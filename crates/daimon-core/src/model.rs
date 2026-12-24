@@ -764,6 +764,10 @@ pub struct Turn {
     /// The status line of its progress message (#1931).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_line: Option<StatusLine>,
+    /// It tried whether a conversation held for its failed turns works again
+    /// (#1833): how it failed is told when the hold ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trial: bool,
 }
 
 /// The last line of a turn's progress message: state, time and tools (#1931).

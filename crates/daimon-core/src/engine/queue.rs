@@ -470,7 +470,7 @@ impl Core {
 
     /// A return, or a request of another engine's conversation, kept in the
     /// queue by the loop brake (#1636, #1694).
-    fn waits_for_input(&self, o: &Original) -> bool {
+    pub(crate) fn waits_for_input(&self, o: &Original) -> bool {
         waits_on_brake(o)
             && self
                 .state
@@ -651,7 +651,7 @@ impl Core {
         if !(routine && timed) {
             self.resume.remove(conv);
         }
-        self.trial_starts(conv);
+        let trial = self.trial_starts(conv);
         let cut = self.last_was_cut(conv);
         let rested = self.rested_spans(conv);
         let turn_id = TurnId::new(self.next_id("t"));
@@ -712,6 +712,7 @@ impl Core {
             heard: Vec::new(),
             messages: 0,
             status_line: None,
+            trial,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),
@@ -817,6 +818,7 @@ impl Core {
                     && o.phase == Phase::Queued
                     && first_class(o)
                     && !self.waits_for_input(o)
+                    && !self.waits_on_failures(o)
                     && o.audience == turn_audience
                     && !self.answered_elsewhere(turn, o)
                     && turn_destination

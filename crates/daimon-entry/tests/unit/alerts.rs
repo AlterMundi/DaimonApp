@@ -88,6 +88,7 @@ fn conv(session: &str, session_state: &str) -> ConversationView {
         loop_paused: None,
         failures_held: None,
         failures_retry_at: None,
+        failures_trial: None,
         goal_waiting: None,
         kept_texts: Vec::new(),
         compacted: None,

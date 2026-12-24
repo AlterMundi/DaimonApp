@@ -1747,6 +1747,32 @@ fn retry_at(s: &Sim) -> Option<u64> {
 
 const MINUTE: u64 = 60 * 1000;
 
+/// Every notice, whatever it says.
+fn every_notice(s: &Sim) -> Vec<String> {
+    let all = s.obs().deliveries.into_iter();
+    all.filter(|d| d.kind == DeliveryKind::Notice)
+        .map(|d| d.text)
+        .collect()
+}
+
+/// What the hold says it does by itself.
+fn trial_told(s: &Sim) -> String {
+    let mut all = s.obs().conversations.into_iter();
+    all.find(|v| v.id == c("c1"))
+        .and_then(|v| v.failures_trial)
+        .unwrap_or_default()
+}
+
+/// A person heard and answered, then three failed rounds.
+fn held_after_rounds(s: &mut Sim) -> SessionId {
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "hello");
+    s.serve(&sid, "hi");
+    rounds_fail(s, &sid, 3);
+    assert!(failing(s).is_some());
+    sid
+}
+
 /// A failure that ends by itself needs no person: one thing that waits is
 /// tried, later after each failure, also after a restart, with no word of the
 /// failed trials. The one that completes lets the rest go on, told once.
@@ -1763,6 +1789,7 @@ fn a_held_conversation_tries_one_thing_now_and_then() {
     let waiting: Vec<_> = (0..7)
         .map(|n| s.routine("c1", &format!("waits {n}")))
         .collect();
+    let notices_then = every_notice(&s);
     for (n, wait) in [30, 60, 120, 360, 360].into_iter().enumerate() {
         if n == 2 {
             let now = s.now;
@@ -1778,23 +1805,25 @@ fn a_held_conversation_tries_one_thing_now_and_then() {
             .unwrap_or_else(|| panic!("no trial {n}"));
         let tried: Vec<_> = inputs.iter().map(|i| i.original.clone()).collect();
         assert_eq!(tried, [waiting[n].clone()], "one, the first");
-        assert_eq!(retry_at(&s), None, "no other while it runs");
+        assert!(retry_at(&s) > Some(s.now), "no other is due while it runs");
         s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
         s.outcome(&sid, &turn, TurnResult::Uncertain);
         s.exit(&sid);
         s.boot(&sid);
         assert!(failing(&s).is_some());
     }
-    assert_eq!(
-        (notices(&s), back(&s)),
-        (told + 1, 0),
-        "failed trials are not told"
-    );
+    assert_eq!(every_notice(&s), notices_then, "a failed trial was told");
     s.advance(360 * MINUTE);
     let (turn, _) = s.start(&sid);
     s.complete(&sid, &turn, "done");
     assert_eq!((failing(&s), retry_at(&s)), (None, None));
     assert_eq!((notices(&s), back(&s)), (told + 1, 1));
+    let now = every_notice(&s);
+    assert_eq!(now.len(), notices_then.len() + 1);
+    assert!(
+        now.last().unwrap().contains("Tried meanwhile and cut: 5."),
+        "{now:?}"
+    );
     let (_, inputs) = s.take_prepare(&sid).expect("the rest goes on");
     assert_eq!(inputs[0].original, waiting[6]);
 }
@@ -1891,4 +1920,197 @@ fn a_trial_is_the_goals_when_nothing_else_waits() {
         s.advance(MINUTE);
         assert!(s.take_prepare(&sid).is_some(), "the goal goes on");
     }
+}
+
+/// #1989 review: a trial withdrawn before it began, because its worker died
+/// or the core did, is followed by another.
+#[test]
+fn a_withdrawn_trial_is_followed_by_another() {
+    for core_dies in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let mut s = Sim::reopen(&path, limited(), caps(), 1_000_000);
+        let sid = held_after_rounds(&mut s);
+        let round = s.routine("c1", "waits");
+        for _ in 0..3 {
+            s.advance(31 * MINUTE);
+            let (_, inputs) = s.take_prepare(&sid).expect("a trial");
+            assert_eq!(inputs[0].original, round);
+            if core_dies {
+                let now = s.now;
+                drop(s);
+                s = Sim::reopen(&path, limited(), caps(), now);
+            } else {
+                s.exit(&sid);
+            }
+            s.boot(&sid);
+            assert!(s.take_prepare(&sid).is_none(), "tried again at once");
+            assert!(failing(&s).is_some() && retry_at(&s) > Some(s.now));
+        }
+        s.advance(31 * MINUTE);
+        let (turn, _) = s.start(&sid);
+        s.complete(&sid, &turn, "done");
+        assert_eq!(failing(&s), None);
+    }
+}
+
+/// #1989 review: however a trial fails, nothing is told until the hold ends:
+/// a goal's step with no known end, a turn the core cut, a quota after work.
+#[test]
+fn no_failed_trial_is_told_however_it_fails() {
+    // A step of the goal.
+    let mut s = Sim::with(config(), Store::memory().unwrap(), caps());
+    let sid = goal_held(&mut s);
+    let before = every_notice(&s);
+    s.advance(31 * MINUTE);
+    let (turn, _) = s.start(&sid);
+    s.outcome(&sid, &turn, TurnResult::Uncertain);
+    s.exit(&sid);
+    s.boot(&sid);
+    assert_eq!(every_notice(&s), before);
+    assert!(trial_told(&s).contains("its goal waits for your message"));
+    // The next round goes, and with it the hold; what was cut is told then.
+    s.routine("c1", "a round");
+    s.advance(61 * MINUTE);
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "done");
+    let now = every_notice(&s);
+    assert_eq!(now.len(), before.len() + 1);
+    let last = now.last().unwrap();
+    assert!(last.contains("cut: 1.") && last.contains("goal goes on after your next message"));
+
+    // A turn the core cut for its silence, and one the quota cut.
+    let mut s = sim(caps());
+    let sid = held_after_rounds(&mut s);
+    let before = every_notice(&s);
+    s.routine("c1", "silent");
+    s.routine("c1", "costly");
+    s.advance(31 * MINUTE);
+    let (turn, _) = s.start(&sid);
+    s.advance(config().turn_deadline_ms + 1_000);
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::interrupted(InterruptCause::Requested),
+    );
+    s.advance(61 * MINUTE);
+    let (turn, _) = s.start(&sid);
+    let spent = InterruptCause::QuotaAfterWork { observed_spend: 1 };
+    s.outcome(&sid, &turn, TurnResult::interrupted(spent));
+    assert_eq!(every_notice(&s), before);
+    // A person lifts it: they are told, once, of what was cut.
+    s.say("c1", "are you there?");
+    let now = every_notice(&s);
+    assert_eq!(now.len(), before.len() + 1);
+    assert!(now.last().unwrap().contains("cut: 2."), "{now:?}");
+}
+
+/// A conversation held for three refused steps of its goal, with nothing in
+/// the queue.
+fn goal_held(s: &mut Sim) -> SessionId {
+    let sid = with_goal(s);
+    steps_refused(s, &sid);
+    sid
+}
+
+fn steps_refused(s: &mut Sim, sid: &SessionId) {
+    s.exit(sid);
+    s.boot(sid);
+    for n in 0..3 {
+        s.advance(20_000);
+        let (turn, _) = s.take_prepare(sid).unwrap_or_else(|| panic!("no step {n}"));
+        let refused = TurnResult::RefusedBeforeWork {
+            reason: RefusalReason::Unavailable,
+            reset: None,
+        };
+        s.outcome(sid, &turn, refused);
+        s.exit(sid);
+        s.boot(sid);
+    }
+    assert!(failing(s).is_some());
+}
+
+/// #1989 review: the hold promises a trial only where there is one, and says
+/// what it waits for where there is none.
+#[test]
+fn the_hold_says_what_it_tries_or_why_nothing() {
+    // Its goal.
+    let mut s = Sim::with(config(), Store::memory().unwrap(), caps());
+    goal_held(&mut s);
+    assert!(trial_told(&s).starts_with("it tries its goal's next step at "));
+    let notice = every_notice(&s).pop().unwrap();
+    assert!(
+        notice.contains("Meanwhile it tries its goal's next step at "),
+        "{notice}"
+    );
+    let t = s.t();
+    s.core.pause_goal(t, &c("c1"), &human()).unwrap();
+    assert!(trial_told(&s).starts_with("nothing is tried: its goal is paused"));
+    s.routine("c1", "a round");
+    assert!(trial_told(&s).starts_with("it tries one thing that waits at "));
+
+    // Nothing at all, and then a round.
+    let mut s = sim(caps());
+    held_after_rounds(&mut s);
+    assert!(
+        trial_told(&s).starts_with("nothing waits, and the next thing that comes is tried at ")
+    );
+    let notice = every_notice(&s).pop().unwrap();
+    assert!(notice.contains("Meanwhile nothing waits, and"), "{notice}");
+
+    // A step with no known end, the last of the streak.
+    let mut s = Sim::with(config(), Store::memory().unwrap(), caps());
+    let sid = with_goal(&mut s);
+    s.exit(&sid);
+    s.boot(&sid);
+    s.advance(MINUTE);
+    let (turn, _) = s.start(&sid);
+    s.outcome(&sid, &turn, TurnResult::Uncertain);
+    s.exit(&sid);
+    s.boot(&sid);
+    rounds_fail(&mut s, &sid, 2);
+    let notice = every_notice(&s).pop().unwrap();
+    assert!(
+        notice.contains("Meanwhile nothing is tried: its goal waits for your message"),
+        "{notice}"
+    );
+
+    // The loop brake as well.
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    continue_times(&mut s, &sid, LIMIT);
+    assert!(ask(&mut s, &sid).is_err());
+    rounds_fail(&mut s, &sid, 3);
+    s.request_from("c1", "the request", session());
+    assert_eq!(
+        trial_told(&s),
+        "nothing is tried: the loop brake holds what waits"
+    );
+}
+
+/// While a trial runs, what the hold keeps is not steered into it.
+#[test]
+fn nothing_held_joins_a_running_trial() {
+    let limits = CoreConfig {
+        failure_trials_ms: vec![MINUTE],
+        consultation_deadline_ms: 1_000 * MINUTE,
+        ..config()
+    };
+    let mut s = Sim::with(limits, Store::memory().unwrap(), caps());
+    let sid = with_goal(&mut s);
+    let other = consultable(&mut s);
+    s.say("c1", "ask them");
+    let (turn, _) = s.start(&sid);
+    consult(&mut s, &sid, &turn);
+    s.complete(&sid, &turn, "asked");
+    steps_refused(&mut s, &sid);
+    s.advance(MINUTE + 1_000);
+    let (turn, _) = s.start(&sid);
+    let all = s.obs().turns;
+    let trial = all.iter().find(|t| t.id == turn).unwrap();
+    assert!(trial.continuation, "{trial:?}");
+    s.serve(&other, "their answer");
+    s.advance(1_000);
+    let joined = s.take_request(&sid, |r| matches!(r, Request::Steer { .. }));
+    assert!(joined.is_none(), "{joined:?}");
 }
