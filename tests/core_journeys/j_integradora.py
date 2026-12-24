@@ -73,11 +73,16 @@ def routes_an_original():
         wait('what the general says of it', lambda: back['id'] in {
             o for t in alpha.observe()['turns'] if t['result'] for o in t['originals']}, 30)
         assert len(rows(flag, 'SELECT 1 FROM obligations')) == 1
+        # By its name and by its key it is one conversation: the message goes there once.
+        alpha.say(f'And at the south well [fixture:consult=Beta+{beta.key},hand_over]')
+        wait('it is told', lambda: [o for o in alpha.observe()['originals'] if f'Nothing was sent to {beta.key}' in o['text']], 30)
+        time.sleep(2)
+        assert len(asked(beta)) == 2 and len(rows(flag, 'SELECT 1 FROM obligations')) == 2, asked(beta)
         # Another person's words are not handed over as the paired human's.
         alpha.say('Look at mine too [fixture:consult=Beta,hand_over]', person=200)
         wait('that turn', lambda: all(t['result'] for t in alpha.observe()['turns']) and read(alpha, 'Look at mine too'))
         time.sleep(2)
-        assert len(asked(beta)) == 1 and not read(beta, 'Look at mine too'), asked(beta)
+        assert len(asked(beta)) == 2 and not read(beta, 'Look at mine too'), asked(beta)
 
 
 def keeps_the_destination():

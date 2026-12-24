@@ -2142,7 +2142,13 @@ somebody closes it.
   one; with several, or in the turn of an answer, nothing goes: the tool lists
   them with their ids, and the session calls again with `message` (contract
   1.26, `hand_over`). Each goes once to each conversation, also when it waits
-  for room, and the tool says how the one that went begins.
+  for room (it says then that it is not delivered yet), and by whichever name
+  it is asked for: where a second name turns out to be a conversation that has
+  it, nothing is sent and the session is told. The tool says how the one that
+  went begins. **Way back**: a core older than 1.26 drops the `hand_over` call
+  and never answers it, so the tool waits until its turn is cut. Core and
+  adapter go back together, as `deploy-topic.sh REL --rollback` does: never
+  one of them alone.
 - **A held request** (contract 1.22) is `consult` with `hold`: what must hold
   before it is sent (`seconds`, `unit`, `file`, `after` other commissions of
   its own, all of them together) and `expires_seconds`, at most

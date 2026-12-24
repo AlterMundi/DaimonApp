@@ -430,6 +430,14 @@ fn unresolvable(c: &Consultation) -> Option<String> {
 /// take: the one its obligation names. `None` while nobody took it, or when
 /// the old engine cannot be asked for it by its key.
 fn executor_of(c: &Consultation, flag: &Flag) -> Result<Option<String>, ()> {
+    let key = taker(c, flag)?.and_then(|k| daimon_engine_flag::explicit_key(k.as_str()));
+    Ok(key
+        .filter(|(chat, _)| home_chat(c) == Some(*chat))
+        .map(|(_, thread)| format!("t{thread}")))
+}
+
+/// The conversation that took a question, by its key; `None` while nobody did.
+fn taker(c: &Consultation, flag: &Flag) -> Result<Option<ConversationKey>, ()> {
     for state in ["open", "returned"] {
         let Some(Ok(all)) = flag.with(|s| s.obligations_in(state)) else {
             return Err(());
@@ -439,10 +447,7 @@ fn executor_of(c: &Consultation, flag: &Flag) -> Result<Option<String>, ()> {
                 && o.author["consultation"].as_str() == Some(c.id.as_str())
         });
         if let Some(o) = of {
-            let key = daimon_engine_flag::explicit_key(o.executor.as_str());
-            return Ok(key
-                .filter(|(chat, _)| home_chat(c) == Some(*chat))
-                .map(|(_, thread)| format!("t{thread}")));
+            return Ok(Some(o.executor));
         }
     }
     Ok(None)
@@ -518,6 +523,26 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
             all &= receive(core, now, told, of, None, None).is_ok();
             continue;
         }
+        // A message handed over goes once to a conversation, by whichever of
+        // its names it was asked for.
+        let key = daimon_engine_flag::canonical_key(c.to.as_str());
+        let there = direct.as_ref().map(|(to, _)| to.0.clone()).or(key);
+        if let Some((_, there)) = c.handed.as_ref().zip(there) {
+            let Ok(first) = handed_before(c, &there, view, flag) else {
+                all = false;
+                continue;
+            };
+            if let Some(first) = first {
+                let text = format!(
+                    "Nothing was sent to {}: it is the conversation that already has that message, as commission {first}.",
+                    c.to
+                );
+                let told = internal(home, "session_request", text, format!("handed:{}", c.id));
+                let of = Some((&c.id, CommissionState::Declined));
+                all &= receive(core, now, told, of, None, None).is_ok();
+                continue;
+            }
+        }
         let held = match direct {
             Some((to, _)) => {
                 let (o, content) = direct_obligation(c, &request, &to);
@@ -531,6 +556,28 @@ fn publish(core: &mut Core, now: Timestamp, view: &Observation, home: &str, flag
         };
     }
     all
+}
+
+/// The commission that already took the message `c` hands over to the
+/// conversation of this key.
+fn handed_before(
+    c: &Consultation,
+    there: &str,
+    view: &Observation,
+    flag: &Flag,
+) -> Result<Option<ConsultationId>, ()> {
+    for other in &view.consultations {
+        let same = other.id != c.id && other.from == c.from && other.handed == c.handed;
+        let declined =
+            (other.commission.as_ref()).is_some_and(|m| m.state == CommissionState::Declined);
+        if !same || other.withdrawn || other.chain_revoked || declined {
+            continue;
+        }
+        if taker(other, flag)?.is_some_and(|k| k.as_str() == there) {
+            return Ok(Some(other.id.clone()));
+        }
+    }
+    Ok(None)
 }
 
 /// Asks the old engine once more for a consultation its conversation answered
@@ -1440,12 +1487,14 @@ mod tests {
     #[test]
     fn an_answer_made_on_somebody_elses_words_is_received_as_theirs() {
         for theirs in [false, true] {
-            let (mut s, cid) = asking(daimon_core::Store::memory().unwrap());
+            let memory = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+            let (mut s, cid) = asking(memory);
             for n in [1, 2] {
                 let mut e = answer(&cid, n, EventKind::Completed, "noon");
                 e.body = words_of(e.body, theirs);
                 let t = s.t();
-                receive_event(&mut s.core, t, &e, None, None).unwrap();
+                let taken = receive_event(&mut s.core, t, &e, None, None);
+                assert!(taken.is_ok(), "{taken:?}");
             }
             let view = s.obs();
             assert_eq!(view.consultations[0].answered_for.is_some(), theirs);
