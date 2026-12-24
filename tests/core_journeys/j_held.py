@@ -13,6 +13,9 @@ H3. the conditions come after it expired, with Alpha's entry down: not sent,
     `rollback-check` names it.
 H4. one that Alpha withdraws, or that waits when the person stops Alpha, is
     never sent; of the stopped one Alpha is told once, when it goes on.
+H5. an earlier release would take a message given again, to resume a goal, for
+    a new one: `rollback-check` names it while it waits and in its turn, and
+    not once that turn ended.
 
 usage: j_held.py <daimon-test-entry> <daimon-reference-adapter>
 """
@@ -23,6 +26,8 @@ from harness import run
 from j_commissions import commissions, stands
 from j_direct import answers, asked, pair, rows
 from j_files import BIN, wait
+from j_integradora import general
+from j_topic_goal import command, goal
 
 
 def held(alpha, seconds, *when):
@@ -92,6 +97,13 @@ def follows():
             assert stands(commissions(alpha)[cid]) == ('declined', False)
 
 
+def rollback(node):
+    """What `rollback-check` says of an entry that is down."""
+    p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(node.root / 'entry.json')],
+                       capture_output=True, text=True, timeout=30)
+    return p.returncode, p.stdout + p.stderr
+
+
 def expires():
     with pair() as (alpha, beta, flag):
         mark = alpha.root.parent / 'mark'
@@ -99,9 +111,8 @@ def expires():
         alpha.entry.kill()
         alpha.entry.wait(10)
         # An earlier release would never send it.
-        p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(alpha.root / 'entry.json')],
-                           capture_output=True, text=True, timeout=30)
-        assert p.returncode == 1 and f'commission {cid} is a request held' in p.stdout + p.stderr, p
+        code, said = rollback(alpha)
+        assert code == 1 and f'commission {cid} is a request held' in said, said
         mark.write_text('0\n')
         time.sleep(4)
         alpha.start()
@@ -136,10 +147,41 @@ def never():
         nothing_asked(beta, flag)
 
 
+def given_again():
+    with general() as (alpha, beta, _, _):
+        command(beta, '/goal Mind the store')
+        wait("Beta's goal", lambda: goal(beta).get('status') == 'active')
+        command(beta, '/goal pause')
+        wait('paused', lambda: goal(beta)['status'] == 'paused')
+        command(alpha, '/goal Tidy the shelves [fixture:slow=5000]')
+        wait("the goal's turn", lambda: any(t['continuation'] and t['state'] == 'running' for t in alpha.observe()['turns']), 30)
+        alpha.say('Let Beta go on [fixture:topic_goal=Beta/resume,acts,slow=6000]')
+
+        def again():
+            return [(o['id'], any(o['id'] in t['originals'] for t in alpha.observe()['turns']))
+                    for o in alpha.observe()['originals'] if o.get('again')]
+        # Waiting for its turn, and in it.
+        for running in (False, True):
+            [(given, _)] = wait(f'given again, in a turn: {running}', lambda r=running: [a for a in again() if a[1] == r], 60)
+            alpha.entry.kill()
+            alpha.entry.wait(10)
+            code, said = rollback(alpha)
+            assert code == 1 and f'message {given} is given again' in said, said
+            alpha.start()
+        command(alpha, '/goal clear')
+        wait('it ended', lambda: all(t['result'] for t in alpha.observe()['turns'] if given in t['originals'])
+             and not any(o['outcome'] in ('queued', 'in_flight') for o in alpha.observe()['originals']), 60)
+        alpha.entry.kill()
+        alpha.entry.wait(10)
+        code, said = rollback(alpha)
+        assert code == 0 and 'given again' not in said, said
+
+
 if __name__ == '__main__':
     raise SystemExit(run([
         ('H1 it is sent once when its time and file are there, with no turn of the asker', conditions),
         ('H2 it follows another commission, or is told why it does not', follows),
         ('H3 one that expired is not sent and is told once, across restarts', expires),
         ('H4 withdrawn or stopped it is never sent', never),
+        ('H5 a message given again that is not finished keeps the entry from going back', given_again),
     ]))
