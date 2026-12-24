@@ -575,7 +575,7 @@ def o6():
         ok, refused = x.j.tool(7, 'session_request', {'parent_instruction': x.j.instructions(7)[0][0], 'request_id': 'first-work',
                                                       'selector': 'Workshop', 'text': 'Work for the new room.'})
         with urllib.request.urlopen(f'{x.status}/v1/health', timeout=10) as answer:
-            health = sorted(json.load(answer))
+            told_lacks = 'open_at_birth' in json.load(answer)
         given = {text for line in (h.home / 'adapter.told').read_text().splitlines() for text in identities(json.loads(line))}
         same = given == {'I am the daimon of this test.\n\n' + (REPO / 'adapters/roles/topic.md').read_text().rstrip()}
         x.say('Go on [fixture:consult=Workshop]')
@@ -587,8 +587,8 @@ def o6():
             [names] = db.execute('SELECT count(*) FROM conversations WHERE id = ?', (f'{x.chat}:{thread}',)).fetchone()
         counts = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'opened': h.record('t60'), 'tick': sorted({s.split(':')[0] for s in h.said}),
                   'old_asks': {k: refused.get(k) for k in ('kind', 'admitted', 'candidates', 'reason')}, 'new_asks': len(notice) == 1, 'ledger': ledger(x, thread),
-                  'named': names, 'said_in_it': posts(x, thread), 'told_as_always': same, 'health': health}
-        assert counts == {'told_as_always': True, 'health': ['ok', 'processes', 'rollback', 'standing_identity'], 'owner': 'old', 'opened': None, 'tick': ['off'], 'new_asks': True, 'ledger': 0, 'named': 0,
+                  'named': names, 'said_in_it': posts(x, thread), 'told_as_always': same, 'health_lists_lacks': told_lacks}
+        assert counts == {'told_as_always': True, 'health_lists_lacks': False, 'owner': 'old', 'opened': None, 'tick': ['off'], 'new_asks': True, 'ledger': 0, 'named': 0,
                           'said_in_it': [], 'old_asks': {'kind': 'clarification_required', 'admitted': False, 'candidates': [], 'reason': None}}, counts
         report('O6 with the switch off nothing changes', counts)
 

@@ -274,6 +274,13 @@ class Report(unittest.TestCase):
         self.assertEqual((r['settings']['mcp_servers'], r['evidence']['mcp:home']), (False, 1))
         self.assertIn('antigravity', r['mcp_servers']['lost'][0])
 
+    def test_a_host_with_no_codex_configuration_cannot_say_what_codex_had(self):
+        (self.dir / 'codex/config.toml').unlink()
+        self.assertEqual(self.make()['mcp_servers']['lost'], [], 'a topic that never ran Codex is not held')
+        self.db.execute("INSERT INTO turns(session_id, execution_harness) VALUES(1, 'codex')")
+        r = self.make()
+        self.assertEqual((r['settings']['mcp_servers'], r['mcp_servers']['lost']), (False, ['unreadable: the Codex configuration of this host']))
+
     def test_a_word_is_a_message_the_person_wrote(self):
         mine, theirs = self.say(topic=9, text='x'), self.say(who=7, text='x')
         self.assertEqual(self.make([f'cmd-status={mine}'])['words'], {'cmd-status': f'telegram:{mine}'})
