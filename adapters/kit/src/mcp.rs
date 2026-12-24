@@ -17,17 +17,18 @@ fn tools() -> Value {
     // tools (Codex, refused under `never`) runs these without asking.
     let reads = json!({ "readOnlyHint": true, "openWorldHint": false });
     let writes = json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false });
+    let other = json!({ "type": "string", "description": "Another conversation, by name, whose goal to change instead of yours. You are recorded as who changed it and your paired human sees it there; not in a turn that serves somebody else. What came of it returns as a message. A goal a person paused stays as they left it." });
     json!([
         { "name": "goal_get", "description": "Read this conversation's goal (objective, revision, status).", "annotations": reads,
           "inputSchema": obj(json!({}), &[]) },
         { "name": "goal_set", "description": "Set or replace this conversation's goal, whatever its state (also a paused one, whoever paused it). You manage your own goal: the core continues it once the conversation may run, and the human sees the change in the conversation.", "annotations": writes,
-          "inputSchema": obj(json!({ "objective": { "type": "string" } }), &["objective"]) },
+          "inputSchema": obj(json!({ "objective": { "type": "string" }, "conversation": other }), &["objective"]) },
         { "name": "goal_pause", "description": "Pause this conversation's goal: no continuation runs until goal_resume (yours or the human's /goal resume). The human sees the change.", "annotations": writes,
-          "inputSchema": obj(json!({}), &[]) },
+          "inputSchema": obj(json!({ "conversation": other }), &[]) },
         { "name": "goal_resume", "description": "Resume this conversation's goal: a paused goal (whoever paused it), a waiting one or one the loop brake stopped goes on, and the core continues it once the conversation may run. The human sees the change. A Stop of the whole conversation is the human's: only their /resume lifts it.", "annotations": writes,
-          "inputSchema": obj(json!({}), &[]) },
+          "inputSchema": obj(json!({ "conversation": other }), &[]) },
         { "name": "goal_clear", "description": "Mark this conversation's goal complete, whatever its state. The human sees the change.", "annotations": writes,
-          "inputSchema": obj(json!({}), &[]) },
+          "inputSchema": obj(json!({ "conversation": other }), &[]) },
         { "name": "goal_wait", "description": "Wait, instead of ending turns only to check again or keeping a turn busy in a blocking wait. Then end your turn. With an active goal the goal is parked (no continuation runs while it waits); without one the conversation itself waits, and needs a condition or a deadline. The core wakes you with a new turn that carries the evidence when the condition holds, checked by the core without any model: `seconds` (a time), `unit` (a systemd unit that is no longer active; `user_unit` for the user's manager), or `file` (an absolute path that appears or changes), checked every `every_seconds` (default 30). Give several with `units` and `files`: any of them wakes you, or only all of them with `all`. `deadline_seconds` wakes you anyway. Any human message, session request, worker's end or consultation result also wakes you: with only workers or commissions pending, park the goal with no condition. For external work you started, use register_worker instead.", "annotations": writes,
           "inputSchema": obj(json!({
               "reason": { "type": "string", "maxLength": 300, "description": "What you wait for, as the human will see it." },

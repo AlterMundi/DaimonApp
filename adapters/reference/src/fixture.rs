@@ -28,6 +28,7 @@
 //! | `wait_files=PATH\|PATH` | wait for all those files (`goal_wait`) |
 //! | `script=FILE` | the directives (and text) in FILE, read when the input comes |
 //! | `consulted_script=FILE` | the consulted side follows the script FILE |
+//! | `topic_goal=TO/CHANGE` / `topic_goal=TO/set:OBJECTIVE` | change another conversation's goal (`pause`, `resume`, `clear`) |
 //! | `create_topic=NAME` | ask the core to create a topic named NAME (#1778) |
 //! | `hook_delay=MS` | the stop hook asks to continue only after MS |
 //! | `external=TEXT` | after the turn, someone types TEXT into the console |
@@ -68,7 +69,7 @@ use std::time::{Duration, Instant};
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, ContinuationDecision, ControllerOp,
     ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn, Request,
-    SteerAck, TaskEnded, TurnInput, WaitCondition,
+    SteerAck, TaskEnded, TopicGoalChange, TurnInput, WaitCondition,
 };
 use daimon_core::ids::{AttemptId, ConversationId, HumanId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
@@ -100,6 +101,7 @@ struct Directives {
     goal: Option<String>,
     goal_clear: bool,
     create_topic: Option<String>,
+    topic_goal: Option<String>,
     workers: Vec<String>,
     report: Option<String>,
     person: Option<String>,
@@ -168,6 +170,7 @@ fn parse(text: &str) -> Directives {
                 "wait_files" => d.wait_files = Some(value),
                 "consulted_script" => d.consulted_script = Some(value),
                 "create_topic" => d.create_topic = Some(value),
+                "topic_goal" => d.topic_goal = Some(value),
                 "hook_delay" => d.hook_delay_ms = value.parse().ok(),
                 "external" => d.external = Some(value),
                 "env_probe" => d.env_probe = true,
@@ -254,6 +257,19 @@ fn own_work(c: &Current) -> Vec<ControllerOp> {
         ops.push(ControllerOp::ForPerson {
             what: what.into(),
             why: why.into(),
+        });
+    }
+    if let Some((to, change)) = (c.directives.topic_goal.as_ref()).and_then(|g| g.split_once('/')) {
+        ops.push(ControllerOp::TopicGoal {
+            to: ConversationId::new(to),
+            change: match change.split_once(':') {
+                Some((_, objective)) => TopicGoalChange::Set {
+                    objective: objective.into(),
+                },
+                None if change == "pause" => TopicGoalChange::Pause,
+                None if change == "resume" => TopicGoalChange::Resume,
+                None => TopicGoalChange::Clear,
+            },
         });
     }
     if let Some(report) = &c.directives.report {

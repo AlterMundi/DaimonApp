@@ -916,7 +916,7 @@ impl Core {
         })
     }
 
-    fn set_goal_inner(
+    pub(super) fn set_goal_inner(
         &mut self,
         conversation: &ConversationId,
         objective: String,
@@ -971,7 +971,7 @@ impl Core {
         })
     }
 
-    fn pause_goal_inner(&mut self, conversation: &ConversationId, by: &Author) {
+    pub(super) fn pause_goal_inner(&mut self, conversation: &ConversationId, by: &Author) {
         if let Some(mut g) = self.state.goals.get(conversation).cloned() {
             if g.status == GoalStatus::Active {
                 g.status = GoalStatus::Paused;
@@ -1011,7 +1011,7 @@ impl Core {
     /// A goal that is paused, waits or was braked goes on, at a new
     /// revision; true when it changed. Whoever resumes it (the human, or the
     /// session itself, which manages its own goal: Nicolás, 2026-12-22).
-    fn resume_goal_inner(&mut self, conversation: &ConversationId, by: Author) -> bool {
+    pub(super) fn resume_goal_inner(&mut self, conversation: &ConversationId, by: Author) -> bool {
         let Some(mut g) = self.state.goals.get(conversation).cloned() else {
             return false;
         };
@@ -1208,7 +1208,11 @@ impl Core {
         })
     }
 
-    fn clear_goal_inner(&mut self, conversation: &ConversationId, by: Author) -> GoalView {
+    pub(super) fn clear_goal_inner(
+        &mut self,
+        conversation: &ConversationId,
+        by: Author,
+    ) -> GoalView {
         if let Some(mut g) = self.state.goals.get(conversation).cloned() {
             g.status = GoalStatus::Complete;
             g.waiting = None;
@@ -2105,6 +2109,9 @@ impl Core {
             ControllerOp::CreateTopic { name } => {
                 self.request_topic(&conv, named.map(|t| &t.id), call, name)
             }
+            ControllerOp::TopicGoal { to, change } => {
+                self.ask_topic_goal(&conv, live.as_ref(), named, to, change)
+            }
         }
     }
 
@@ -2133,7 +2140,7 @@ impl Core {
         self.put_turn(t);
     }
 
-    fn chain_authority(&self, conv: &Conversation, turn: &Turn) -> Authority {
+    pub(super) fn chain_authority(&self, conv: &Conversation, turn: &Turn) -> Authority {
         let goal = |revision: u64| {
             self.state
                 .goals
@@ -2214,7 +2221,7 @@ impl Core {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_consultation(
+    pub(super) fn open_consultation(
         &mut self,
         conv: &Conversation,
         live: Option<&Turn>,
@@ -2304,6 +2311,7 @@ impl Core {
             stopped_early: None,
             commission: None,
             withdrawn: false,
+            goal_change: None,
         });
         if let Some(h) = original {
             if let Some(mut o) = self.state.originals.get(&h).cloned() {
@@ -3026,7 +3034,7 @@ pub(crate) fn goal_view(goal: Option<&Goal>) -> GoalView {
 }
 
 /// The human authority a turn consults under (`Core::chain_authority`).
-enum Authority {
+pub(super) enum Authority {
     /// A human original: in the turn, or the one a chain's result refers to.
     Human(OriginalId),
     /// The goal a human set, at this revision, and that human.

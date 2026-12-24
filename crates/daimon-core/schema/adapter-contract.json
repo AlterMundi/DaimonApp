@@ -1447,6 +1447,29 @@
             "name"
           ],
           "type": "object"
+        },
+        {
+          "description": "Change another conversation's goal (1.21). The authority is a\nperson's, on whose message or goal the turn stands, or the scope the\nowner gave this conversation. Its core applies the change and the\noutcome comes back as a consultation's answer does. An earlier core\ndrops the call and changes nothing.",
+          "properties": {
+            "change": {
+              "$ref": "#/$defs/TopicGoalChange",
+              "description": "The change."
+            },
+            "op": {
+              "const": "topic_goal",
+              "type": "string"
+            },
+            "to": {
+              "$ref": "#/$defs/ConversationId",
+              "description": "The other conversation."
+            }
+          },
+          "required": [
+            "op",
+            "to",
+            "change"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1506,6 +1529,11 @@
         {
           "const": "goal_changed",
           "description": "The call comes from a continuation of a goal revision that is no\nlonger current: the goal was replaced or cleared while the turn ran.\nNothing was changed (review of #1798, round 4).",
+          "type": "string"
+        },
+        {
+          "const": "no_authority",
+          "description": "Another conversation's goal changes only by a person's word or by the\nscope the owner gave to coordinate, and the call has neither (1.21).",
           "type": "string"
         },
         {
@@ -2627,6 +2655,68 @@
     "TopicCreationId": {
       "description": "A topic a conversation asked the core to create on its surface (#1778).",
       "type": "string"
+    },
+    "TopicGoalChange": {
+      "description": "A change one conversation asks of another's goal (1.21).",
+      "oneOf": [
+        {
+          "description": "Set or replace it.",
+          "properties": {
+            "change": {
+              "const": "set",
+              "type": "string"
+            },
+            "objective": {
+              "description": "Objective.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "change",
+            "objective"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Pause it.",
+          "properties": {
+            "change": {
+              "const": "pause",
+              "type": "string"
+            }
+          },
+          "required": [
+            "change"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Resume it.",
+          "properties": {
+            "change": {
+              "const": "resume",
+              "type": "string"
+            }
+          },
+          "required": [
+            "change"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Mark it complete.",
+          "properties": {
+            "change": {
+              "const": "clear",
+              "type": "string"
+            }
+          },
+          "required": [
+            "change"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "TurnFile": {
       "description": "A file a turn made (contract 1.9, #1555). The digest binds the content:\nthe core sends exactly these bytes or none.",

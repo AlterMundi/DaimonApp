@@ -29,7 +29,7 @@ pub struct ContractVersion {
 /// The contract version this core implements.
 pub const CONTRACT_VERSION: ContractVersion = ContractVersion {
     major: 1,
-    minor: 17,
+    minor: 21,
 };
 
 impl ContractVersion {
@@ -542,6 +542,34 @@ pub enum ControllerOp {
         /// The topic's name.
         name: String,
     },
+    /// Change another conversation's goal (1.21). The authority is a
+    /// person's, on whose message or goal the turn stands, or the scope the
+    /// owner gave this conversation. Its core applies the change and the
+    /// outcome comes back as a consultation's answer does. An earlier core
+    /// drops the call and changes nothing.
+    TopicGoal {
+        /// The other conversation.
+        to: ConversationId,
+        /// The change.
+        change: TopicGoalChange,
+    },
+}
+
+/// A change one conversation asks of another's goal (1.21).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum TopicGoalChange {
+    /// Set or replace it.
+    Set {
+        /// Objective.
+        objective: String,
+    },
+    /// Pause it.
+    Pause,
+    /// Resume it.
+    Resume,
+    /// Mark it complete.
+    Clear,
 }
 
 /// What wakes a goal parked by `goal_wait`, relative to the call; the core
@@ -642,6 +670,9 @@ pub enum ControllerRefusal {
     /// longer current: the goal was replaced or cleared while the turn ran.
     /// Nothing was changed (review of #1798, round 4).
     GoalChanged,
+    /// Another conversation's goal changes only by a person's word or by the
+    /// scope the owner gave to coordinate, and the call has neither (1.21).
+    NoAuthority,
     /// No commission of this conversation, asked or served, has that id; or
     /// the turn serves none, or several, and the call names none.
     NoCommission,

@@ -713,6 +713,12 @@ pub(crate) fn receive_request(
         None,
         format!("instruction:{}", request.instruction),
     );
+    // Its core changes the goal and shows it; the harness is asked nothing.
+    if let Some(change) = request.goal.clone() {
+        return call(handle, move |core, now| {
+            core.take_topic_goal(now, incoming, &change).map(|o| o.0)
+        });
+    }
     let home = home(config, None);
     let post = request.visible.then(|| visible(request));
     let key = format!("request:{}", request.instruction);

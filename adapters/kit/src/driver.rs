@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use daimon_core::contract::{
     AdapterConfig, AdapterEvent, CONTRACT_VERSION, Capabilities, ContinuationDecision,
     ControllerOp, ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn,
-    Request, SteerAck, TaskEnded, TurnInput, WaitCondition,
+    Request, SteerAck, TaskEnded, TopicGoalChange, TurnInput, WaitCondition,
 };
 use daimon_core::files::Root;
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
@@ -1238,6 +1238,25 @@ fn register_worker(args: &Value) -> Result<ControllerOp, String> {
         on,
         check_ms: millis(args, "check_seconds"),
         every_ms: millis(args, "every_seconds"),
+    })
+}
+
+/// A goal tool that names another conversation, as a controller call; `None`
+/// when it is about this conversation's own goal.
+fn topic_goal(tool: &str, args: &Value) -> Option<ControllerOp> {
+    let to = args["conversation"].as_str().filter(|to| !to.is_empty())?;
+    let change = match tool {
+        "goal_set" => TopicGoalChange::Set {
+            objective: args["objective"].as_str().unwrap_or_default().into(),
+        },
+        "goal_pause" => TopicGoalChange::Pause,
+        "goal_resume" => TopicGoalChange::Resume,
+        "goal_clear" => TopicGoalChange::Clear,
+        _ => return None,
+    };
+    Some(ControllerOp::TopicGoal {
+        to: ConversationId::new(to),
+        change,
     })
 }
 
@@ -2970,47 +2989,53 @@ impl<B: Backend> Driver<B> {
     fn tool(&mut self, request: &Value, reply: Sender<Value>) {
         let args = &request["args"];
         let s = |k: &str| args[k].as_str().unwrap_or_default().to_string();
-        let op = match request["tool"].as_str().unwrap_or_default() {
-            "status" => {
-                let _ = reply.send(json!({ "ok": true, "text": "reachable" }));
-                return;
-            }
-            "goal_get" => ControllerOp::GoalGet,
-            "goal_set" => ControllerOp::GoalSet {
-                objective: s("objective"),
-            },
-            "goal_clear" => ControllerOp::GoalClear,
-            "goal_pause" => ControllerOp::GoalPause,
-            "goal_resume" => ControllerOp::GoalResume,
-            name @ ("goal_wait" | "register_worker" | "report") => match match name {
-                "goal_wait" => goal_wait(args),
-                "register_worker" => register_worker(args),
-                _ => report(args),
-            } {
-                Ok(op) => op,
-                Err(why) => {
-                    let _ = reply.send(json!({ "ok": false, "text": why }));
+        let tool = request["tool"].as_str().unwrap_or_default();
+        let op = if let Some(op) = topic_goal(tool, args) {
+            op
+        } else {
+            match tool {
+                "status" => {
+                    let _ = reply.send(json!({ "ok": true, "text": "reachable" }));
                     return;
                 }
-            },
-            "create_topic" => ControllerOp::CreateTopic { name: s("name") },
-            "consult" => ControllerOp::Consult {
-                to: ConversationId::new(s("to")),
-                question: s("question"),
-                scope: if s("scope") == "arbiter" {
-                    ConsultScope::Arbiter
-                } else {
-                    ConsultScope::Conversation
+                "goal_get" => ControllerOp::GoalGet,
+                "goal_set" => ControllerOp::GoalSet {
+                    objective: s("objective"),
                 },
-                visibility: if s("visibility") == "shared" {
-                    Visibility::Shared
-                } else {
-                    Visibility::Private
+                "goal_clear" => ControllerOp::GoalClear,
+                "goal_pause" => ControllerOp::GoalPause,
+                "goal_resume" => ControllerOp::GoalResume,
+                name @ ("goal_wait" | "register_worker" | "report") => match match name {
+                    "goal_wait" => goal_wait(args),
+                    "register_worker" => register_worker(args),
+                    _ => report(args),
+                } {
+                    Ok(op) => op,
+                    Err(why) => {
+                        let _ = reply.send(json!({ "ok": false, "text": why }));
+                        return;
+                    }
                 },
-            },
-            other => {
-                let _ = reply.send(json!({ "ok": false, "text": format!("unknown tool {other}") }));
-                return;
+                "create_topic" => ControllerOp::CreateTopic { name: s("name") },
+                "consult" => ControllerOp::Consult {
+                    to: ConversationId::new(s("to")),
+                    question: s("question"),
+                    scope: if s("scope") == "arbiter" {
+                        ConsultScope::Arbiter
+                    } else {
+                        ConsultScope::Conversation
+                    },
+                    visibility: if s("visibility") == "shared" {
+                        Visibility::Shared
+                    } else {
+                        Visibility::Private
+                    },
+                },
+                other => {
+                    let _ =
+                        reply.send(json!({ "ok": false, "text": format!("unknown tool {other}") }));
+                    return;
+                }
             }
         };
         if !self.caps.controller_tools {
@@ -3057,6 +3082,9 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
             "The human stopped this conversation (or the loop brake is spent for calls made while no turn runs): nothing runs until the human sends /resume, or until the next message or result; goal_resume lifts a braked goal from any turn."
         }
         R::ConsultationChainTooLong => "Answer this question yourself, without forwarding it.",
+        R::NoAuthority => {
+            "This turn serves somebody who is not your paired human, or your paired human took this from this conversation: another conversation's goal changes only in a turn that answers their own message. You can ask that conversation with consult."
+        }
         R::InvalidArguments => "Fix the arguments and call again.",
         R::NoGoal => {
             "There is no active goal: goal_set sets one (goal_resume resumes a paused one). Without a goal, goal_wait needs a condition or deadline_seconds."
@@ -3072,10 +3100,36 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
 
 #[cfg(test)]
 mod tests {
-    use daimon_core::contract::{ControllerOp, WaitCondition};
+    use daimon_core::contract::{ControllerOp, TopicGoalChange, WaitCondition};
+    use daimon_core::ids::ConversationId;
     use serde_json::json;
 
-    use super::{goal_wait, register_worker, report};
+    use super::{goal_wait, register_worker, report, topic_goal};
+
+    #[test]
+    fn a_goal_tool_is_anothers_only_when_it_names_it() {
+        let to = json!({ "conversation": "Beta", "objective": "ship" });
+        let is = |change| {
+            Some(ControllerOp::TopicGoal {
+                to: ConversationId::new("Beta"),
+                change,
+            })
+        };
+        let set = TopicGoalChange::Set {
+            objective: "ship".into(),
+        };
+        assert_eq!(topic_goal("goal_set", &to), is(set));
+        assert_eq!(topic_goal("goal_pause", &to), is(TopicGoalChange::Pause));
+        assert_eq!(topic_goal("goal_resume", &to), is(TopicGoalChange::Resume));
+        assert_eq!(topic_goal("goal_clear", &to), is(TopicGoalChange::Clear));
+        for own in [
+            json!({ "objective": "ship" }),
+            json!({ "conversation": "" }),
+        ] {
+            assert_eq!(topic_goal("goal_set", &own), None);
+        }
+        assert_eq!(topic_goal("goal_wait", &to), None);
+    }
 
     #[test]
     fn goal_wait_takes_conditions_and_no_command() {

@@ -1071,6 +1071,7 @@ impl Core {
                 ..Commission::default()
             }),
             withdrawn: false,
+            goal_change: None,
         });
         self.emit(EventKind::ConsultationOpened {
             consultation: cid.clone(),
