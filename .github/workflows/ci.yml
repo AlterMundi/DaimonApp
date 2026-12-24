@@ -1188,7 +1188,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
-        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-engine-flag -p daimon-continuity-bridge
+        run: cargo build --locked -p daimon-adapter-reference -p daimon-entry -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-adapter-agy-sdk -p daimon-engine-flag -p daimon-continuity-bridge
       - name: M3 journeys, J4 Claude and Codex both ways, J8-J15 per route (M3 gate)
         if: matrix.part == 'journeys-old'
         run: |
