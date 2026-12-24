@@ -3157,7 +3157,7 @@ pub(crate) fn way_out(reason: daimon_core::contract::ControllerRefusal) -> &'sta
         }
         R::ConsultationChainTooLong => "Answer this question yourself, without forwarding it.",
         R::NoAuthority => {
-            "The last person heard here is not your paired human, or your paired human took this from this conversation: another conversation's goal changes from here only after your paired human writes here. You can ask that conversation with consult."
+            "You can tell them: \"I did not change that goal, because this conversation is not acting on my paired human's words alone; their next message here, in a turn with nobody else's, clears it.\""
         }
         R::InvalidArguments => "Fix the arguments and call again.",
         R::NoGoal => {
@@ -3203,6 +3203,15 @@ mod tests {
             assert_eq!(topic_goal("goal_set", &own), None);
         }
         assert_eq!(topic_goal("goal_wait", &to), None);
+    }
+
+    /// One sentence the model can pass on, with what clears it.
+    #[test]
+    fn a_goal_refused_for_somebody_elses_words_says_what_clears_it() {
+        let said = super::way_out(daimon_core::contract::ControllerRefusal::NoAuthority);
+        assert!(said.contains("I did not change that goal"), "{said}");
+        assert!(said.contains("next message here") && said.contains("clears it"));
+        assert_eq!(said.matches('.').count(), 1, "{said}");
     }
 
     #[test]

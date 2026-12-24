@@ -1039,12 +1039,12 @@ impl Core {
     ) -> ConsultationId {
         let cid = ConsultationId::new(self.next_id("c"));
         let live = self.live_turn_of(conversation);
-        let (goal, another) = self.asked_for(conversation, live.as_ref(), original.as_ref(), goal);
+        let (goal, another) = self.asked_for(conversation, live.as_ref(), goal);
         let effective_author = original
             .as_ref()
             .and_then(|o| self.state.originals.get(o))
             .map(Original::effective_author)
-            .or(another)
+            .or_else(|| another.clone())
             .or_else(|| goal.as_ref().map(|(_, author)| author.clone()))
             .unwrap_or(Author::Conversation {
                 id: conversation.clone(),
@@ -1057,6 +1057,7 @@ impl Core {
             id: cid.clone(),
             from: conversation.clone(),
             to: conversation.clone(),
+            also_for: another.filter(|_| original.is_some()),
             original,
             effective_author,
             return_to: conversation.clone(),

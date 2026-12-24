@@ -534,8 +534,8 @@ def j22_surface(route):
         assert 'DaimonApp web, device not known' in app.split('From the app')[0].splitlines()[-1], app
         for n, (client, voice, told) in enumerate([
                 ({'surface': 'daimonapp-web', 'device': 'phone'}, False, 'DaimonApp web on a phone'),
-                ({'surface': 'holodeck', 'device': 'headset'}, False, 'Holodeck on a headset'),
-                ({'surface': 'voice'}, True, 'voice, device not known')]):
+                ({'surface': 'holodeck', 'device': 'headset'}, False, 'DaimonApp web with Holodeck on a headset'),
+                ({'surface': 'voice'}, True, 'DaimonApp web with voice, device not known')]):
             e.flag('admit', e.key, 'old', 'web', 'human', f'web:c{n}', json.dumps({
                 'client_id': f'c{n}', 'text': f'Written with {n}', 'author': '100', 'client': client, 'voice': voice,
                 'return': {'surface': 'web', 'conversation': e.key, 'message': f'c{n}'}}))

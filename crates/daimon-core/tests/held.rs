@@ -306,6 +306,12 @@ fn what_cannot_be_held_is_refused() {
             vec![after("c-none", false)],
             ControllerRefusal::InvalidArguments,
         ),
+        // It would expire first.
+        (
+            "c2",
+            vec![mark(), HoldCondition::Time { after_ms: HOUR }],
+            ControllerRefusal::InvalidArguments,
+        ),
         // Another conversation's commission is not told of.
         (
             "c2",

@@ -10,8 +10,8 @@ use crate::contract::{ControllerRefusal, ControllerReply, TopicGoalChange};
 use crate::error::CoreError;
 use crate::ids::{ConversationId, OriginalId, Timestamp};
 use crate::model::{
-    Author, ConsultScope, Conversation, GoalStatus, Original, Phase, Report, ReportState,
-    ReturnAddress, Turn, TurnState, Visibility, WordsOf,
+    AttemptState, AttemptVia, Author, ConsultScope, Conversation, GoalStatus, Original, Phase,
+    Report, ReportState, ReturnAddress, Turn, TurnState, Visibility, WordsOf,
 };
 
 use super::Core;
@@ -71,10 +71,10 @@ impl Core {
         }
         let (original, goal) = match named.map(|t| self.chain_authority(conv, t)) {
             Some(Authority::Revoked) => return refused(ControllerRefusal::ChainRevoked),
-            Some(Authority::Human(o)) => (Some(o), None),
             _ if self.acts_for(&conv.id, named).is_some() => {
                 return refused(ControllerRefusal::NoAuthority);
             }
+            Some(Authority::Human(o)) => (Some(o), None),
             Some(Authority::Goal(revision, author)) => (None, Some((revision, author))),
             Some(Authority::None) | None if self.config.coordinates => (None, None),
             Some(Authority::None) | None => return refused(ControllerRefusal::NoAuthority),
@@ -146,7 +146,7 @@ impl Core {
     fn words_of_the_person(&self, o: &Original) -> bool {
         let request = || {
             let c = self.state.consultations.get(o.consultation.as_ref()?)?;
-            let on = (c.request == o.id).then_some(c.original.as_ref()?)?;
+            let on = (c.request == o.id && c.also_for.is_none()).then_some(c.original.as_ref()?)?;
             self.state.originals.get(on)
         };
         match &o.author {
@@ -160,7 +160,8 @@ impl Core {
     /// now): whoever's words it had last, until the person's own come there
     /// again or they decide its goal. The turns between, the goal's own and those
     /// other conversations asked for, are still theirs: what they asked stays
-    /// in the session.
+    /// in the session. A turn that heard both, in either order, is theirs too:
+    /// nothing tells whose words a call in it follows.
     pub(super) fn acts_for(
         &self,
         conversation: &ConversationId,
@@ -174,34 +175,41 @@ impl Core {
             .filter(|t| turn.is_none_or(|now| (t.started_at, &t.id) <= (now.started_at, &now.id)))
             .collect();
         turns.sort_by(|a, b| (b.started_at, &b.id).cmp(&(a.started_at, &a.id)));
+        // A steer nobody said was read, or not sent, may have been heard.
+        let on_the_way: Vec<_> = (self.state.attempts.values())
+            .filter(|a| a.via == AttemptVia::Steer)
+            .filter(|a| !matches!(a.state, AttemptState::NotSent | AttemptState::Incorporated))
+            .collect();
         for t in turns {
-            let originals = || (t.originals.iter()).filter_map(|o| self.state.originals.get(o));
-            if originals().any(|o| self.words_of_the_person(o)) {
-                return None;
+            let original = |o: &OriginalId| self.state.originals.get(o);
+            let persons =
+                (t.originals.iter().filter_map(original)).any(|o| self.words_of_the_person(o));
+            let sent = on_the_way.iter().filter(|a| a.turn == t.id);
+            let others = (t.originals.iter().chain(sent.map(|a| &a.original)))
+                .filter_map(original)
+                .filter(|o| !self.words_of_the_person(o))
+                .filter_map(|o| Some((o.receipts.reception, self.words_of_another(o)?)))
+                .max_by_key(|(at, _)| *at);
+            if let Some((at, by)) = others {
+                let since = decided.is_some_and(|d| d > at.max(t.started_at));
+                return (t.is_live() || !since).then_some(by);
             }
-            if !t.is_live() && decided.is_some_and(|at| at > t.started_at) {
+            if persons {
                 return None;
-            }
-            if let Some(by) = originals().find_map(|o| self.words_of_another(o)) {
-                return Some(by);
             }
         }
         None
     }
 
-    /// What a consultation opened in `turn` stands on: with the person's
-    /// original, that; for somebody else, their words alone, also in the turn
-    /// of a goal of the person's; the goal otherwise.
+    /// What a consultation opened in `turn` stands on besides the person's
+    /// original: for somebody else, their words alone, also in the turn of a
+    /// goal of the person's; the goal otherwise.
     pub(super) fn asked_for(
         &self,
         conversation: &ConversationId,
         turn: Option<&Turn>,
-        original: Option<&OriginalId>,
         goal: Option<(u64, Author)>,
     ) -> (Option<(u64, Author)>, Option<Author>) {
-        if original.is_some() {
-            return (goal, None);
-        }
         match self.acts_for(conversation, turn) {
             Some(by) => (None, Some(by)),
             None => (goal, None),

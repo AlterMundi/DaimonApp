@@ -67,7 +67,7 @@ fn tools() -> Value {
                   "properties": {
                       "after": { "type": "array", "items": { "type": "string" }, "description": "Commissions of yours that must be done first, by their ids." },
                       "after_any": { "type": "boolean", "description": "Closed in any way is enough, also declined." },
-                      "seconds": { "type": "integer", "minimum": 1 },
+                      "seconds": { "type": "integer", "minimum": 1, "description": "Less than expires_seconds." },
                       "file": { "type": "string" }, "files": { "type": "array", "items": { "type": "string" } },
                       "unit": { "type": "string" }, "units": { "type": "array", "items": { "type": "string" } },
                       "user_unit": { "type": "boolean" },
