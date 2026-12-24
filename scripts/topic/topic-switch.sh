@@ -5,6 +5,14 @@
 # 2. The way back is checked. With the entry stopped, `daimon-entry rollback-check` says whether the earlier entry may take over.
 # 3. A session counts as open only when its adapter stays up (adapter_up).
 # 4. A switch copies the whole core/, so its copies have a bound (join_backups): after one that ended well.
+# 5. One act at a time on a Topic (lock_topic): an upgrade, a way back, an opening and a stop never cross.
+# lock_topic SECONDS: waits that long for the Topic's lock, held until this process and what it started end. Whoever calls with it already
+# held (open_topic.py) passes its descriptor in DAIMON_TOPIC_LOCK_FD.
+lock_topic() {
+  local fd=${DAIMON_TOPIC_LOCK_FD:-}
+  [ -n "$fd" ] && [ "$(readlink -f /proc/$$/fd/$fd)" = "$(readlink -f "$S/switch.lock")" ] && return 0
+  exec 9>>"$S/switch.lock" && flock -w "$1" 9
+}
 relay_pid() { systemctl --user show -p MainPID --value daimon-$N-relay; }
 relay_script() { { tr '\0' '\n' </proc/"$(relay_pid)"/cmdline; } 2>/dev/null | grep -m1 '/telegram_relay\.py$'; }
 # start_relay RELEASE: RELEASE is what its script must resolve to (`current` is followed). 20 s.
@@ -27,12 +35,13 @@ adapter_up() {
   for _ in 1 2 3; do a=$(adapter_of); sleep 6; b=$(adapter_of); [ -n "$a" ] && [ "$a" = "$b" ] && return 0; done
   log "the adapter does not stay up"; return 1
 }
-# way_back_ok: only with the entry stopped. WAY_BACK_ACCEPTED="reason" goes back in spite of a blocker, and is recorded.
+# way_back_ok [RELEASE CONF]: only with the entry stopped. Asks RELEASE, which wrote the state (REL), whether what runs with CONF (the
+# configuration before REL) may take over. WAY_BACK_ACCEPTED="reason" goes back in spite of a blocker, and is recorded.
 way_back_ok() {
-  local t ok
+  local t ok was=${1:-$REL} conf=${2:-$S/entry.json.before-$REL}
   t=$(mktemp -d "${DAIMON_WAY_BACK_TMP:-/srv/development/debian/build}/way-back.XXXXXX") || return 1
-  TMPDIR=$t timeout 300 $R/$REL/bin/daimon-entry rollback-check $S/entry.json >$t/checked 2>$t/err
-  python3 -I "$HERE/way-back-ok.py" $t/checked $S/entry.json.before-$REL >$t/said 2>&1; ok=$?
+  TMPDIR=$t timeout 300 $R/$was/bin/daimon-entry rollback-check $S/entry.json >$t/checked 2>$t/err
+  python3 -I "$HERE/way-back-ok.py" $t/checked $conf >$t/said 2>&1; ok=$?
   while read -r line; do log "way back: $line"; done <$t/said
   rm -rf "${t:?}"
   [ $ok = 0 ] && return 0

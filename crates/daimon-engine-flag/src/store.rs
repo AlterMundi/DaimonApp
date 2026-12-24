@@ -30,6 +30,10 @@ use crate::{ConversationKey, Engine, FlagError, Owner, Waiting};
 /// the `commands` of the app with who takes them (#1922).
 const SCHEMA_VERSION: &str = "3";
 
+/// How long one act of the opener speaks for it ([`FlagStore::opener_works`]):
+/// longer than its longest one.
+const OPENER_MS: u64 = 60 * 60 * 1_000;
+
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
         revision INTEGER NOT NULL, position INTEGER NOT NULL, changed_at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
@@ -492,6 +496,33 @@ impl FlagStore {
             params![key.as_str(), name, i(now)],
         )?;
         Ok(())
+    }
+
+    /// Whoever opens the entries of the topics born here worked at `now`
+    /// (`scripts/topic/open_topic.py`, #1778).
+    pub fn opener_worked(&mut self, now: u64) -> Result<(), FlagError> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES('opener_worked_at', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![now.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether somebody opens those entries: it is switched on, and worked in
+    /// the last hour. Without it a topic with no entry is served by nobody.
+    pub fn opener_works(&self, now: u64) -> Result<bool, FlagError> {
+        let at: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'opener_worked_at'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(at
+            .and_then(|at| at.parse::<u64>().ok())
+            .is_some_and(|at| now < at.saturating_add(OPENER_MS)))
     }
 
     /// The conversations the new engine owns since they were created, with

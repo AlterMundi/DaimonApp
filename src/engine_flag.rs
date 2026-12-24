@@ -290,9 +290,17 @@ impl EngineFlag {
         !self.doors.is_empty() || self.new_topic_door.is_some()
     }
 
-    /// Whether a topic the paired human opens is the new engine's.
-    pub(crate) fn takes_new_topics(&self) -> bool {
+    /// Whether requests to the topics born on the new engine wait for their
+    /// door (`new_topic_door`).
+    pub(crate) fn waits_for_new_topics(&self) -> bool {
         self.enabled() && self.new_topic_door.is_some()
+    }
+
+    /// Whether a topic the paired human opens is the new engine's: with the
+    /// switch, and only while somebody opens the entries of those topics.
+    /// Otherwise it is this engine's, and served.
+    pub(crate) fn takes_new_topics(&self) -> Result<bool> {
+        Ok(self.waits_for_new_topics() && self.with(|s| s.opener_works(now()))?.unwrap_or(false))
     }
 
     /// Gives a topic just opened to the new engine, before anything of it is
@@ -303,19 +311,6 @@ impl EngineFlag {
             s.register_conversation(&key(k), name, now())
         })?;
         Ok(())
-    }
-
-    /// Whether a selector (`tID` or a title, as a session writes it) is a
-    /// topic of this chat born on the new engine.
-    pub(crate) fn born_as(&self, chat: i64, selector: &str) -> Result<bool> {
-        let wanted = selector.strip_prefix("/self").unwrap_or(selector);
-        let wanted = wanted.strip_prefix('#').unwrap_or(wanted).to_lowercase();
-        Ok(self.born()?.iter().any(|(id, name)| {
-            id.split_once(':').is_some_and(|(c, thread)| {
-                c == chat.to_string()
-                    && (wanted == format!("t{thread}") || wanted == name.to_lowercase())
-            })
-        }))
     }
 
     /// The topics born on the new engine, with their names.
@@ -1139,9 +1134,9 @@ mod tests {
             assert!(EngineFlag::open(Some(&config(Some(bad)))).is_err(), "{bad}");
         }
         let off = EngineFlag::open(Some(&config(None))).unwrap();
-        assert!(!off.takes_new_topics() && !off.has_doors());
+        assert!(!off.waits_for_new_topics() && !off.has_doors());
         let f = EngineFlag::open(Some(&config(Some("/run/t{thread}/door.sock")))).unwrap();
-        assert!(f.takes_new_topics() && f.has_doors());
+        assert!(f.waits_for_new_topics() && f.has_doors());
         assert_eq!(f.door(topic(8)).unwrap(), None, "still this engine's");
         f.born_there(topic(8), "Garden").unwrap();
         f.born_there(topic(8), "Garden").unwrap(); // the same update again

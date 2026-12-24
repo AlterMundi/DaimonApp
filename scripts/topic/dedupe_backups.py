@@ -37,10 +37,14 @@ def replace(path, by):
     new = f'{path}.dedupe-tmp'
     try:
         os.link(by, new)
+    except FileExistsError:
+        return False  # one of that name that was there is not ours: it stays, and so does this file
+    try:
         os.replace(new, path)
-    finally:
-        if os.path.lexists(new):
-            os.unlink(new)
+    except BaseException:
+        os.unlink(new)
+        raise
+    return True
 
 
 def dedupe(state, apply):
@@ -71,7 +75,8 @@ def dedupe(state, apply):
             if inode == kept or kept in held[backup]:
                 continue
             if apply:
-                replace(path, kept_path)
+                if not replace(path, kept_path):
+                    continue
                 held[backup].add(kept)
             linked += 1
             freed += key[1] if links == 1 else 0

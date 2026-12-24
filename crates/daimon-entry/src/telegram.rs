@@ -146,11 +146,7 @@ struct Account {
 }
 
 impl Account {
-    const BUDGET: BotBudget = BotBudget {
-        window_ms: 60_000,
-        capacity: 40,
-        projection_share: 24,
-    };
+    const BUDGET: BotBudget = BotBudget::TELEGRAM;
     /// How long an unreadable store holds the writes.
     const UNREADABLE: Duration = Duration::from_secs(1);
 
@@ -1078,11 +1074,15 @@ fn assign_owner(
         .split_once(':')
         .map_or("0", |(c, _)| c);
     let key = ConversationKey::new(format!("{chat}:{thread}"));
-    // Its name too: the topic has no entry yet to say it, and a request to it
-    // by name would find none (#1778).
+    // Its name too, where somebody opens the entry it has not yet (#1778): a
+    // request to it by name waits for that entry. Where nobody does, it has
+    // no name until its entry says it, and such a request is declined at once.
     let recorded = |s: &mut daimon_engine_flag::FlagStore| {
         s.assign(&key, Engine::New, now())?;
-        s.register_conversation(&key, &t.name, now())
+        if s.opener_works(now()).unwrap_or(false) {
+            s.register_conversation(&key, &t.name, now())?;
+        }
+        Ok::<_, daimon_engine_flag::FlagError>(())
     };
     let error = match flag.with(recorded) {
         Some(Ok(())) => {

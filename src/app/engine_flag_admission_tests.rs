@@ -2537,12 +2537,18 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
         serde_json::from_value(json!({"update_id":id,"message":message})).unwrap()
     };
     let created = json!({"forum_topic_created":{"name":"Garden","icon_color":123}});
-    for (on, entry, born) in [
-        (true, false, true),
-        (true, true, false),
-        (false, false, false),
+    // On with nobody to open it (no timer), it stays here too: it is served.
+    for (on, opener, entry, born) in [
+        (true, true, false, true),
+        (true, true, true, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, false, false),
     ] {
-        let (mut app, _db, dir, driver) = flagged_app();
+        let (mut app, _db, dir, mut driver) = flagged_app();
+        if opener {
+            driver.opener_worked(now()).unwrap();
+        }
         let shared = Arc::get_mut(&mut app.shared).unwrap();
         let entry_topic = if entry { 88 } else { 7 };
         shared.config.interaction = super::tests::cold_interaction_config(
@@ -2565,7 +2571,7 @@ async fn a_topic_the_human_opens_is_born_on_the_new_engine_only_with_the_switch(
             .unwrap();
         let k = SessionKey::new(100, Some(88));
         let owner = driver.owner(&key(k)).unwrap();
-        assert_eq!(owner.engine == Engine::New, born, "{on} {entry}");
+        assert_eq!(owner.engine == Engine::New, born, "{on} {opener} {entry}");
         assert!(app.shared.store.get_session(k).unwrap().is_some());
         let named = driver.conversation_named("garden").unwrap();
         assert_eq!(named.is_some(), born);
@@ -2617,14 +2623,9 @@ async fn a_topic_the_new_engine_created_is_known_by_its_name() {
         .unwrap();
         telegram_ingress::know_born_topics(&app).unwrap();
         let flag = &app.shared.engine_flag;
-        // With the switch off nothing here changes, and a request to it is
-        // refused with its reason, not answered that nothing has that name.
+        // With the switch off nothing here changes: it is not known.
         assert_eq!(flag.refuses_cross_engine(k).unwrap(), !on);
         assert_eq!(flag.door(k).unwrap().is_some(), on);
-        for name in ["garden", "/self#Garden", "t88"] {
-            assert!(flag.born_as(100, name).unwrap(), "{name}");
-        }
-        assert!(!flag.born_as(100, "Other").unwrap() && !flag.born_as(7, "Garden").unwrap());
         let session = app.shared.store.get_session(k).unwrap();
         assert_eq!(session.is_some(), on);
         let Some(session) = session else { continue };

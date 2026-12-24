@@ -10,8 +10,9 @@ commit that passed its run) is a stub that answers yes or no, and so is
 topic-unfinished.py, which reads the transcripts of real harnesses.
 
 O1. a person opens a Topic and writes: they are answered in it.
-O2. a daimon creates a Topic, and a conversation of the old engine passes it
-    work at once, by its name: the sender is told that it waits, the Topic
+O2. a daimon creates a Topic and asks it something at once, by its name: that
+    alone opens it, and the answer comes back. A conversation of the old engine
+    does the same with another: the sender is told that it waits, the Topic
     opens, and one answer comes back.
 O3. a limit does not let one open: the person reads why in the Topic, once,
     with one alert; when there is room it opens, answers and closes the alert.
@@ -21,7 +22,17 @@ O5. one that nobody uses is stopped and does not count; the next message opens
     it again, with its conversation, and its old backups share their files.
 O6. with the switch off a Topic the person opens is the old engine's, as
     always, and the tick does nothing; a request to one a daimon created is
-    refused, and the sender is told why.
+    declined at once, from the new core and from the old engine. The binaries of
+    before this change, given to this case, print the same line.
+O7. its harness does not stay up: the entry has taken the message from the
+    queue when it is stopped, and it is tried again, told, and served by `retry`.
+O8. the host stops in the middle of an opening, with its files and units half
+    there or its entry running: the next tick goes on from there.
+O9. an upgrade and a way back of a Topic opened here, each with a message in
+    the middle: nothing starts its entry meanwhile, and it is answered once. A
+    copy that fails (a full disk) changes nothing.
+O10. one stopped with something it did not finish is opened again; one whose
+    last release does not let the one of now take its state opens on its own.
 
 usage: j_topic_open.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
@@ -29,6 +40,7 @@ import contextlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -100,7 +112,7 @@ elif verb == 'list-units':
     for unit in sorted(UNITS.glob(args[1])):
         if pid(unit.stem):
             print(f'{unit.name} loaded active running')
-elif verb != 'daemon-reload':
+elif verb not in ('daemon-reload', 'reset-failed'):
     sys.exit(f'fake systemctl: {sys.argv[1:]}')
 '''
 ALERT = '''import json, pathlib, sys
@@ -212,9 +224,41 @@ WantedBy=default.target
     def start_timer(self):
         def ticks():
             while not self.over.wait(1):
-                self.do('tick')
+                self.ticking = subprocess.Popen([sys.executable, '-B', str(REPO / 'scripts/topic/open_topic.py'), 'tick'], stdout=subprocess.PIPE,
+                                                stderr=subprocess.STDOUT, text=True, env=self.env, start_new_session=True)
+                if (said := self.ticking.communicate(timeout=400)[0]).strip():
+                    self.said.append(said)
         self.timer = threading.Thread(target=ticks)
         self.timer.start()
+
+    def slow(self, tool, how):
+        """`cp -a` of a core/, or every `mv`, that takes some seconds or fails; None: as always."""
+        path = self.x.root / 'tools' / tool
+        real, only = shutil.which(tool, path='/usr/bin:/bin'), 'case "$*" in *copying-*)' if tool == 'cp' else 'case x in x)'
+        # Once there it stays: a script that runs keeps the path of its tools.
+        act = ':'
+        if how:  # what it does first is done already when it waits: half a copy
+            act = 'echo "No space left on device" >&2; mkdir -p "$3"; exit 1' if how == 'fail' else f'mkdir -p "$3"; sleep {how}; rmdir "$3"' if tool == 'cp' else f'sleep {how}'
+        path.with_name(f'{tool}.new').write_text(f'#!/bin/bash\n{only} {act};; esac\nexec {real} "$@"\n')
+        path.with_name(f'{tool}.new').chmod(0o755)
+        path.with_name(f'{tool}.new').replace(path)
+
+    def deploy(self, *args):
+        return subprocess.run(['bash', str(REPO / 'scripts/topic/deploy-topic.sh'), *args], capture_output=True, text=True, env=self.env, timeout=300)
+
+    def release_of(self, name):
+        """The release that its configuration and its two units name."""
+        found = [(self.state / f'daimon-{name}/entry.json'), *(self.units / f'daimon-{name}{u}.service' for u in ('', '-relay'))]
+        return [re.search(r'/releases/([^/]+)/', p.read_text())[1] for p in found]
+
+    def crash(self, units):
+        """The host stops: the timer and what it had started, and with `units` those too."""
+        self.over.set()
+        os.killpg(self.ticking.pid, signal.SIGKILL)
+        self.timer.join()
+        for path in (self.home / 'units').glob('daimon-t*') if units else ():
+            with contextlib.suppress(OSError, ValueError):
+                os.killpg(int(path.read_text()), signal.SIGKILL)
 
     def running(self, name):
         return self.systemctl('is-active', f'daimon-{name}').stdout.strip() == 'active'
@@ -227,11 +271,12 @@ WantedBy=default.target
         return json.loads(path.read_text()) if path.exists() else None
 
     def told(self):
-        """Every alert, each a valid one of the contract."""
+        """Every alert of the opener, each a valid one of the contract. An entry that cannot serve raises its own."""
         out = [json.loads(line) for line in self.alerts.read_text().splitlines()] if self.alerts.exists() else []
         for value in out:
             validate(value, 'IncidentInput')
-        return [(v['problem_code'], v['revision'], v['processing_state']) for v in out]
+        self.of_entries = {v['incident_id']: v['processing_state'] for v in out if not v['incident_id'].startswith('topic-')}
+        return [(v['problem_code'], v['revision'], v['processing_state']) for v in out if v['incident_id'].startswith('topic-')]
 
     def close(self):
         self.over.set()
@@ -261,6 +306,8 @@ def host(on=True):
         if on:
             h.configure()
         h.start_timer()
+        if on:  # before its first tick a Topic is still the old engine's
+            wait('it works', lambda: worked(x), 30)
         yield x, h
     except BaseException:
         if h:
@@ -273,9 +320,29 @@ def host(on=True):
         short.cleanup()
 
 
+def worked(x):
+    with contextlib.closing(rw.sqlite3.connect(x.store)) as db:
+        return db.execute("SELECT 1 FROM meta WHERE key = 'opener_worked_at'").fetchone()
+
+
 def posts(x, thread, needle=''):
     with x.bot.lock:
         return [m['text'] for m in x.bot.sent if m.get('message_thread_id') == thread and needle in m.get('text', '')]
+
+
+def room(x, name):
+    """The daimon creates a Topic: its thread, once it belongs to the new core."""
+    before = len(x.bot.topics)
+    x.say(f'Open a room [fixture:create_topic={name}]')
+    wait('the Topic', lambda: len(x.bot.topics) > before)
+    made = list(x.bot.topics)[-1]
+    wait('its owner', lambda: cli(x.store, 'owner', f'{x.chat}:{made["message_thread_id"]}')['engine'] == 'new')
+    return made['message_thread_id'], made
+
+
+def ledger(x, thread):
+    with contextlib.closing(rw.sqlite3.connect(x.store)) as db:
+        return db.execute('SELECT count(*) FROM obligations WHERE executor = ?', (f'{x.chat}:{thread}',)).fetchone()[0]
 
 
 def person_opens(x, thread, name):
@@ -287,7 +354,7 @@ def ask(x, h, thread, answer, seconds=90, times=1):
     x.j.admit(f'A question [fixture:reply={answer}]', topic=thread)
     wait('the answer in the Topic', lambda: posts(x, thread, answer), seconds)
     # It answers before its script has seen for some seconds that it stays up.
-    wait('it is recorded open', lambda: len((h.record(f't{thread}') or {}).get('opened', [])) == times and h.running(f't{thread}'), 60)
+    wait('it is recorded served', lambda: (h.record(f't{thread}') or {}).get('state') == 'served' and len(h.record(f't{thread}')['opened']) == times and h.running(f't{thread}'), 60)
     time.sleep(1)
     assert len(posts(x, thread, answer)) == 1
 
@@ -313,11 +380,17 @@ def o1():
 def o2():
     with host() as (x, h):
         h.configure(running=0)  # until it was asked: the sender is told before it opens
-        x.say('Open a room [fixture:create_topic=Workshop]')
-        [made] = wait('the Topic', lambda: list(x.bot.topics))
-        thread = made['message_thread_id']
-        key = f'{x.chat}:{thread}'
-        wait('its owner', lambda: cli(x.store, 'owner', key)['engine'] == 'new')
+        answered = lambda: [(c.get('commission') or {}).get('state') for c in x.observe()['consultations']]  # noqa: E731
+        first, _ = room(x, 'Studio')
+        x.say('Go on [fixture:consult=Studio]')
+        wait('its question', answered, 30)
+        wait('it waits in the ledger, and nowhere else', lambda: ledger(x, first) and not cli(x.store, 'waiting'), 30)
+        wait('the Topic says why it waits', lambda: posts(x, first, 'Todavía no puedo abrirlo'), 30)
+        h.configure()
+        wait('the answer of the first', lambda: answered()[0] in ('answered', 'done'), 90)
+        wait('the first alert closed', lambda: len(h.told()) == 2, 60)
+        h.configure(running=0)
+        thread, _ = room(x, 'Workshop')
         wait('the old engine knows it', lambda: x.j.row('SELECT 1 FROM sessions WHERE thread_id=?', (thread,)))
         parent = x.j.instructions(7)[0][0]
         ok, result = x.j.tool(7, 'session_request', {'parent_instruction': parent, 'request_id': 'first-work', 'selector': 'Workshop',
@@ -328,17 +401,13 @@ def o2():
         waits = result['request']
         h.configure()
         wait('the answer came back', lambda: x.old_read('the room worked') >= 1, 120)
-        wait('the alert closed', lambda: len(h.told()) == 2, 60)
+        wait('the alert closed', lambda: len(h.told()) == 4, 60)
         time.sleep(2)
         mine = [e for e in x.events(x.alpha) if e['obligation']['id'] == waits['id']]
         counts = {'sender_told': result['new_engine']['next'], 'answers': x.old_read('the room worked'),
                   'events': [e['kind'] for e in mine], 'opened': len(h.record(f't{thread}')['opened']), 'alerts': [a[2] for a in h.told()]}
         assert counts['answers'] == 1 and counts['events'] == ['completed'] and counts['opened'] == 1, counts
-        assert counts['alerts'] == ['open', 'resolved'] and 'kept and sent again by itself' in counts['sender_told'], counts
-        # So does the daimon that created it, which is on the new core too.
-        x.say('Go on [fixture:consult=Workshop]')
-        wait('its question', lambda: x.observe()['consultations'], 30)
-        wait('its answer', lambda: (x.observe()['consultations'][0].get('commission') or {}).get('state') in ('answered', 'done'), 60)
+        assert counts['alerts'] == ['open', 'resolved'] * 2 and 'kept and sent again by itself' in counts['sender_told'], counts
         # A person writes there too.
         ask(x, h, thread, 'the room talks')
         report('O2 a daimon creates a Topic and it is given work at once', counts)
@@ -355,7 +424,7 @@ def o3():
         time.sleep(4)
         held = {'said': len(posts(x, 61)), 'alerts': h.told(), 'gate_asked': len(h.asked.read_text().split())}
         assert held == {'said': 1, 'alerts': [('dispatch_unresolved', 1, 'open')], 'gate_asked': 1}, held
-        assert '1 Topics corriendo' in said and 'no need to repeat it' in said, said
+        assert 'corriendo a la vez es 1' in said and 'no need to repeat it' in said, said
         assert h.do('close', 't60').returncode == 0, h.said[-1]
         wait('it opened and answered', lambda: posts(x, 61, 'the second answers'), 90)
         wait('the alert closed', lambda: len(h.told()) == 2, 20)
@@ -395,6 +464,7 @@ def o5():
         person_opens(x, 60, 'Garden')
         ask(x, h, 60, 'the first time')
         h.configure(idle_days=0)
+        time.sleep(3)  # a tick that began before reads no new setting
         (h.state / 'daimon-open-topic/looked').unlink()
         wait('it is stopped', lambda: not h.running('t60') and not (h.home / 'units/daimon-t60.enabled').exists(), 60)
         assert not h.running('t60-relay')
@@ -425,21 +495,133 @@ def o6():
         x.j.admit('A question of always', topic=60)
         served = lambda: [t for t, in x.j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=60') if t and x.old_read('A question of always', t)]  # noqa: E731
         wait('the old engine serves it', served, 30)
-        x.say('Open a room [fixture:create_topic=Workshop]')
-        [made] = wait('the Topic', lambda: list(x.bot.topics))
-        wait('its owner', lambda: cli(x.store, 'owner', f'{x.chat}:{made["message_thread_id"]}')['engine'] == 'new')
+        thread, _ = room(x, 'Workshop')
         time.sleep(2)
         ok, refused = x.j.tool(7, 'session_request', {'parent_instruction': x.j.instructions(7)[0][0], 'request_id': 'first-work',
                                                       'selector': 'Workshop', 'text': 'Work for the new room.'})
-        assert ok and refused['admitted'] is False and 'runs on the new engine' in refused['reason'], refused
-        counts = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'opened': h.record('t60'),
-                  'tick': sorted({s.split(':')[0] for s in h.said})}
-        assert counts == {'owner': 'old', 'opened': None, 'tick': ['off']}, counts
+        x.say('Go on [fixture:consult=Workshop]')
+        [asked] = wait('its question', lambda: x.observe()['consultations'], 30)
+        state = lambda: x.observe()['consultations'][0]  # noqa: E731
+        wait('it is declined', lambda: (state().get('commission') or {}).get('state') == 'declined', 30)
+        notice = [o['text'] for o in x.originals() if 'No topic is named "Workshop". Nothing was sent.' in o.get('text', '')]
+        with contextlib.closing(rw.sqlite3.connect(x.store)) as db:
+            [names] = db.execute('SELECT count(*) FROM conversations WHERE id = ?', (f'{x.chat}:{thread}',)).fetchone()
+        counts = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'opened': h.record('t60'), 'tick': sorted({s.split(':')[0] for s in h.said}),
+                  'old_asks': {k: refused.get(k) for k in ('kind', 'admitted', 'candidates', 'reason')}, 'new_asks': len(notice) == 1, 'ledger': ledger(x, thread),
+                  'named': names, 'said_in_it': posts(x, thread)}
+        assert counts == {'owner': 'old', 'opened': None, 'tick': ['off'], 'new_asks': True, 'ledger': 0, 'named': 0,
+                          'said_in_it': [], 'old_asks': {'kind': 'clarification_required', 'admitted': False, 'candidates': [], 'reason': None}}, counts
         report('O6 with the switch off nothing changes', counts)
+
+
+def o7():
+    with host() as (x, h):
+        program = h.releases / 'core-one/bin/daimon-reference-adapter'
+        program.unlink()
+        program.write_text('#!/bin/sh\nexit 1\n')
+        program.chmod(0o755)
+        person_opens(x, 60, 'Garden')
+        x.j.admit('A question [fixture:reply=late but here]', topic=60)
+        wait('it was tried', lambda: (h.record('t60') or {}).get('tries') == 1 and h.said, 180)
+        [said] = wait('the person is told', lambda: posts(x, 60, 'no pudo abrirse'), 240)
+        time.sleep(4)
+        held = {'waits_in_the_queue': len(cli(x.store, 'waiting')), 'state': h.record('t60')['state'], 'tries': h.record('t60')['tries'],
+                'alerts': h.told(), 'told': len(posts(x, 60, 'no pudo abrirse')), 'units_left': sorted(p.name for p in h.units.glob('daimon-t60*'))}
+        assert held == {'waits_in_the_queue': 0, 'state': 'failed', 'tries': 2, 'alerts': [('service_unavailable', 1, 'open')], 'told': 1, 'units_left': []}, held
+        h.model('core-two')
+        assert h.do('retry', 't60').returncode == 0, h.said[-1]
+        wait('it opened and answered', lambda: posts(x, 60, 'late but here'), 120)
+        wait('the alert closed', lambda: len(h.told()) == 2, 30)
+        time.sleep(1)
+        counts = {**held, 'answers': len(posts(x, 60, 'late but here')), 'after': h.record('t60')['state'], 'alerts_after': h.told()[1:],
+                  'of_its_entry': sorted(set(h.of_entries.values()))}
+        assert counts['answers'] == 1 and counts['after'] == 'served' and counts['alerts_after'] == [('service_unavailable', 2, 'resolved')], counts
+        report('O7 its harness does not stay up: tried again, told, and served by hand', counts)
+
+
+def o8():
+    out = {}
+    for case, broke in (('half its files', lambda h: (h.units / 'daimon-t60.service').exists()), ('its entry runs', lambda h: h.running('t60'))):
+        with host() as (x, h):
+            person_opens(x, 60, 'Garden')
+            h.slow('mv', '0.4') if case == 'half its files' else None
+            x.j.admit('A question [fixture:reply=after all]', topic=60)
+            wait(case, lambda: broke(h), 60)
+            h.crash(units=case == 'half its files')
+            before = h.record('t60')
+            h.slow('mv', None)
+            h.over.clear()
+            h.start_timer()
+            wait('it is answered', lambda: posts(x, 60, 'after all'), 120)
+            wait('it is recorded served', lambda: h.record('t60')['state'] == 'served', 60)
+            time.sleep(1)
+            counts = {'cut': [before['state'], before['tries']], 'answers': len(posts(x, 60, 'after all')), 'opened': len(h.record('t60')['opened']),
+                      'enabled': (h.home / 'units/daimon-t60.enabled').exists(), 'alerts': h.told()}
+            assert counts == {'cut': ['opening', 1], 'answers': 1, 'opened': 1, 'enabled': True, 'alerts': []}, (case, counts)
+            out[case] = counts
+    report('O8 the host stops in the middle of an opening: the next tick goes on', out)
+
+
+def o9():
+    with host() as (x, h):
+        person_opens(x, 60, 'Garden')
+        ask(x, h, 60, 'the first time')
+        at = h.state / 'daimon-t60'
+        ran = lambda: (h.home / 'units/daimon-t60').read_text()  # noqa: E731
+        for f in ('entry.json', 'mcp-servers.json'):
+            (at / f'{f}.next-core-two').write_text((at / f).read_text().replace('/core-one/', '/core-two/'))
+        # A full disk: nothing changes, and no copy counts that is not whole.
+        h.slow('cp', 'fail')
+        full = h.deploy('core-two', 't60')
+        after = {'exit': full.returncode, 'release': h.release_of('t60'), 'runs': h.running('t60'), 'backups': len(list(at.glob('backup-*'))),
+                 'left': len(list(at.glob('copying-*')))}
+        assert after == {'exit': 1, 'release': ['core-one'] * 3, 'runs': True, 'backups': 0, 'left': 0}, (after, full.stdout)
+        out = {'full_disk': after}
+        for way, release, args in (('upgrade', 'core-two', ('core-two', 't60')), ('back', 'core-one', ('core-two', '--rollback', 't60'))):
+            h.slow('cp', '8')
+            done, before = [], ran()
+            thread = threading.Thread(target=lambda: done.append(h.deploy(*args)))
+            thread.start()
+            wait('it is stopped, and copied', lambda: not h.running('t60') and list(at.glob('copying-*')), 60)
+            x.j.admit(f'A question [fixture:reply=after the {way}]', topic=60)
+            wait('it waits', lambda: cli(x.store, 'waiting'), 10)
+            time.sleep(4)
+            started = ran() != before or h.running('t60')
+            h.slow('cp', None)
+            thread.join()
+            wait('it is answered', lambda: posts(x, 60, f'after the {way}'), 60)
+            time.sleep(3)
+            out[way] = {'exit': done[0].returncode, 'started_in_the_middle': started, 'release': h.release_of('t60'), 'answers': len(posts(x, 60, f'after the {way}')),
+                        'opened': len(h.record('t60')['opened'])}
+            assert out[way] == {'exit': 0, 'started_in_the_middle': False, 'release': [release] * 3, 'answers': 1, 'opened': 1}, (out[way], done[0].stdout + done[0].stderr)
+        assert not h.told() and len(list(at.glob('backup-*'))) == 2, h.told()
+        report('O9 an upgrade, a way back and an opening never cross, and a failed copy changes nothing', out)
+
+
+def o10():
+    with host() as (x, h):
+        person_opens(x, 60, 'Garden')
+        ask(x, h, 60, 'the first time')
+        # Its entry is gone for good, with its relay up: what is written still opens it.
+        h.systemctl('stop', 'daimon-t60')
+        assert h.running('t60-relay')
+        ask(x, h, 60, 'the second time', times=2)
+        assert h.do('close', 't60').returncode == 0, h.said[-1]
+        assert h.record('t60')['state'] == 'closed'
+        # What it ran last says no to the release of now.
+        entry = h.releases / 'core-one/bin/daimon-entry'
+        entry.unlink()
+        entry.write_text(f'#!/bin/sh\n[ "$1" = rollback-check ] && {{ echo \'{{"blockers": ["a store of later"], "notes": []}}\'; exit 0; }}\nexec {ENTRY} "$@"\n')
+        entry.chmod(0o755)
+        h.model('core-two')
+        ask(x, h, 60, 'the third time', times=3)
+        counts = {'release': h.release_of('t60'), 'recorded': h.record('t60')['release'], 'alerts': h.told()}
+        assert counts == {'release': ['core-one'] * 3, 'recorded': 'core-one', 'alerts': []}, counts
+        report('O10 one whose entry is gone opens again, and never on a release that cannot take its state', counts)
 
 
 if __name__ == '__main__':
     only = sys.argv[5:]
-    for name, case in (('O1', o1), ('O2', o2), ('O3', o3), ('O4', o4), ('O5', o5), ('O6', o6)):
+    for name, case in (('O1', o1), ('O2', o2), ('O3', o3), ('O4', o4), ('O5', o5), ('O6', o6), ('O7', o7), ('O8', o8), ('O9', o9), ('O10', o10)):
         if not only or name in only:
             case()

@@ -3033,7 +3033,7 @@ impl App {
     }
 
     /// A topic the paired human just opened goes to the new engine when the
-    /// flag takes new topics (#1778). What they write there waits in the
+    /// flag takes new topics and somebody opens them (#1778). What they write there waits in the
     /// journal for its entry, which `scripts/topic/open_topic.py` opens. One
     /// that this configuration names stays here, and so does one whose owner
     /// cannot be recorded: it is served as always.
@@ -3044,13 +3044,15 @@ impl App {
                 || cfg.targets.iter().any(|t| t.topic_id == key.thread_id)
                 || cfg.arbiter(key).is_some()
         };
-        let takes = flag.takes_new_topics()
-            && self.shared.config.interaction.as_ref().is_some_and(|cfg| {
-                cfg.chat_id == key.chat_id
-                    && cfg.human_id == user
-                    && key.thread_id > 0
-                    && !named(cfg)
-            });
+        let works = || {
+            flag.takes_new_topics().unwrap_or_else(|error| {
+                tracing::warn!("New topic stays on this engine: {error:#}");
+                false
+            })
+        };
+        let takes = self.shared.config.interaction.as_ref().is_some_and(|cfg| {
+            cfg.chat_id == key.chat_id && cfg.human_id == user && key.thread_id > 0 && !named(cfg)
+        }) && works();
         if !takes {
             return false;
         }

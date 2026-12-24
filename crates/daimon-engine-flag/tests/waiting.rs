@@ -57,3 +57,14 @@ fn only_what_waits_for_the_new_engine_is_counted_and_nothing_said_is_shown() {
     assert_eq!(s.waiting().unwrap(), waiting[..1]);
     assert_eq!(s.born_here().unwrap(), [(born, "Garden".to_string())]);
 }
+
+/// A topic with no entry is served only where somebody opens them: said by the
+/// opener itself, for an hour.
+#[test]
+fn the_opener_works_only_while_it_says_so() {
+    let mut s = FlagStore::memory().unwrap();
+    assert!(!s.opener_works(5).unwrap());
+    s.opener_worked(5).unwrap();
+    assert!(s.opener_works(6).unwrap());
+    assert!(!s.opener_works(5 + 60 * 60 * 1_000).unwrap());
+}

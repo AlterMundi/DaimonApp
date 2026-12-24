@@ -729,11 +729,11 @@ pub(super) fn tool_call(
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
                             "reason":"Supply parent_instruction from inputs, a stable request_id, the destination and scoped text."}));
                     }
-                    let targets=selected(&app.shared.store,&cfg,&args.selector)?;
-                    // One born on the new engine with no door is not listed
-                    // here (#1778): it is there, and it cannot be asked.
-                    if targets.is_empty() && app.shared.engine_flag.born_as(cfg.chat_id,&args.selector)? {
-                        return Ok(json!({"kind":"session_request_rejected","admitted":false,"reason":ACROSS_REFUSED}));
+                    let mut targets=selected(&app.shared.store,&cfg,&args.selector)?;
+                    // One just born on the new engine, not listed yet (#1778).
+                    if targets.is_empty() && app.shared.engine_flag.waits_for_new_topics() {
+                        super::telegram_ingress::know_born_topics(&app)?;
+                        targets=selected(&app.shared.store,&super::routing::profile(&app.shared)?,&args.selector)?;
                     }
                     if targets.len()!=1{ return Ok(json!({"kind":"clarification_required","selector":args.selector,"candidates":targets,"admitted":false})); }
                     if targets[0]!=cfg.entry() && app.shared.store.session_archived(targets[0])? {
@@ -748,7 +748,7 @@ pub(super) fn tool_call(
                     let across=app.shared.engine_flag.door(targets[0])?.is_some();
                     if app.shared.engine_flag.refuses_cross_engine(targets[0])? || (across && goal_call) {
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
-                            "reason":ACROSS_REFUSED}));
+                            "reason":"The selected topic runs on the new engine, which does not take requests from conversations on this engine yet. Nothing was sent; tell the human to write to that topic directly."}));
                     }
                     if args.continuation.as_deref().is_some_and(|text| {
                         text.trim().is_empty() || text.trim().len() > crate::store::MAX_CONTINUATION_BYTES
@@ -883,9 +883,6 @@ pub(super) fn tool_call(
     });
     recv
 }
-
-/// Why a topic of the new engine with no door to it takes no request.
-const ACROSS_REFUSED: &str = "The selected topic runs on the new engine, which does not take requests from conversations on this engine yet. Nothing was sent; tell the human to write to that topic directly.";
 
 /// The topics a selector names, as `session_request` reads it: the
 /// profile's selector, else a target's whole title (`interaction_select`).

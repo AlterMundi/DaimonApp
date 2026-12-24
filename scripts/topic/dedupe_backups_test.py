@@ -76,6 +76,15 @@ class Case(unittest.TestCase):
         self.run_it()
         self.assertEqual([(self.state / b / 'workspace/big').stat().st_nlink for b in BACKUPS], [4, 4, 4, 4, 1])
 
+    def test_a_file_with_the_name_it_uses_for_its_link_stays(self):
+        mine = self.state / BACKUPS[1] / 'workspace/big.dedupe-tmp'
+        mine.write_text('of the person')
+        before = self.seen()
+        self.assertIn(' 4 files linked', self.run_it())
+        self.assertEqual(self.seen(), before)
+        self.assertEqual(mine.read_text(), 'of the person')
+        self.assertEqual((self.state / BACKUPS[1] / 'workspace/big').stat().st_nlink, 1)
+
     def test_a_workspace_that_is_a_link_are_left_alone(self):
         for name in BACKUPS[:3]:
             shutil.rmtree(self.state / name / 'workspace')

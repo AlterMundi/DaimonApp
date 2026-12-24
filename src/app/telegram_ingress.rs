@@ -669,13 +669,13 @@ fn anchor_handed_over(app: &App, update: &Update) -> anyhow::Result<()> {
 
 /// A topic born on the new engine can be asked at once, by its name (#1778):
 /// it gets the anchor its first message would give it, and is listed. Only
-/// with a door to it: without one there is nothing to ask.
+/// with the switch (`new_topic_door`): without it nothing changes here.
 pub(super) fn know_born_topics(app: &App) -> anyhow::Result<()> {
     let shared = &app.shared;
     let Some(cfg) = shared.config.interaction.as_ref() else {
         return Ok(());
     };
-    if !shared.engine_flag.takes_new_topics() {
+    if !shared.engine_flag.waits_for_new_topics() {
         return Ok(());
     }
     for (id, name) in shared.engine_flag.born()? {

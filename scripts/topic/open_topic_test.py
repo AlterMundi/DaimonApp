@@ -12,6 +12,7 @@ import urllib.error
 from unittest import mock
 
 import open_topic
+from owed import owed
 
 UNIT = '''[Unit]
 Description=Model on the new core
@@ -25,6 +26,9 @@ Description=Telegram relay of Model: only its own topic
 EnvironmentFile={s}/relay.env
 ExecStart=/usr/bin/python3 -I {r}/current/scripts/telegram_relay.py --token-file {h}/token --listen 127.0.0.1:18801 --chat 100 --thread ${{THREAD}} --secret-file {s}/relay.secret
 '''
+
+NEW = open_topic.new_record
+ALERTS = {'command': ['x'], 'producer_id': 'p', 'receiving_scope': 's', 'resource_ref': 'r'}
 
 
 class Case(unittest.TestCase):
@@ -63,7 +67,7 @@ class Case(unittest.TestCase):
 
     def test_a_new_topic_takes_the_settings_of_its_model_and_nothing_that_is_its_own(self):
         at = self.at()
-        self.host().stage('t60', at, '100:60', 'Garden')
+        self.host().stage('t60', at, NEW('100:60', 'Garden'), 'core-new')
         staged = {p.name: p.read_text() for p in at.glob('*.next-core-new')}
         self.assertEqual(sorted(staged), sorted(f'{f}.next-core-new' for f in (
             'entry.json', 'mcp-servers.json', 'daimon-t60.service', 'daimon-t60-relay.service')))
@@ -82,34 +86,158 @@ class Case(unittest.TestCase):
     def test_a_model_whose_files_name_it_in_another_way_opens_nothing(self):
         (self.model / 'mcp-servers.codex.json').write_text('{"mcpServers": {"x": {"env": {"TOPIC": "77001"}}}}')
         with self.assertRaises(open_topic.Refused):
-            self.host().stage('t60', self.at(), '100:60', 'Garden')
+            self.host().stage('t60', self.at(), NEW('100:60', 'Garden'), 'core-new')
         self.assertFalse(list(self.at().glob('*.next-*')))
 
     def test_two_topics_never_share_ports(self):
         host = self.host()
         for name, key in (('t60', '100:60'), ('t61', '100:61')):
-            host.stage(name, self.at(name), key, 'Garden')
+            host.stage(name, self.at(name), NEW(key, 'Garden'), 'core-new')
         ports = [json.loads((self.at(n) / 'entry.json.next-core-new').read_text())['status'] for n in ('t60', 't61')]
         self.assertEqual(len(set(ports)), 2)
 
-    def test_what_is_said_is_said_once_and_a_topic_that_is_gone_raises_no_alert(self):
-        self.entry['alerts'] = {'command': ['x'], 'producer_id': 'p', 'receiving_scope': 's', 'resource_ref': 'r'}
-        gone = urllib.error.HTTPError('u', 400, 'm', {}, io.BytesIO(b'Bad Request: message thread not found'))
-        refused = urllib.error.URLError(ConnectionRefusedError())
-        for answer, posts, told, alert in ((None, 1, ['failed'], True), (gone, 1, ['failed'], False), (refused, 2, [], True), (TimeoutError(), 1, ['failed'], True)):
-            host, at = self.host(), self.at()
-            record = {'told': [], 'alert': None}
-            sent = mock.MagicMock() if answer is None else mock.Mock(side_effect=answer)
-            with mock.patch.object(open_topic.urllib.request, 'urlopen', sent), mock.patch.object(host, 'publish', return_value=True) as publish:
-                host.tell(at, '100:60', record, 'failed')
-                host.tell(at, '100:60', record, 'failed')
-            self.assertEqual((sent.call_count, record['told'], publish.call_count), (posts, told, int(alert)), answer)
+    def refused(self, code, body):
+        return urllib.error.HTTPError('u', code, 'm', {}, io.BytesIO(body))
+
+    def test_what_is_said_is_bounded_and_the_alert_says_whether_the_person_was_told(self):
+        self.entry['alerts'] = ALERTS
+        lost, off = TimeoutError(), urllib.error.URLError(ConnectionRefusedError())
+        gone = lambda: self.refused(400, b'{"description": "Bad Request: message thread not found"}')  # noqa: E731
+        closed = lambda: self.refused(400, b'{"description": "Bad Request: TOPIC_CLOSED"}')  # noqa: E731
+        limit = lambda: self.refused(429, b'{"parameters": {"retry_after": 700}}')  # noqa: E731
+        # One day of ticks, one each minute.
+        for what, answer, posts, end, words in (
+                ('taken', None, 1, 'said', 'the person was told'), ('lost', lambda: lost, 1, 'said', 'the person was told'), ('gone', gone, 1, 'gone', None),
+                ('closed', closed, open_topic.POSTS, 'refused', 'was NOT told'), ('limited', limit, 24 * 3600 // 720, None, 'not told yet'), ('no net', lambda: off, 1440, None, 'not told yet')):
+            host, at, record, clock, flagged = self.host(), self.at(), NEW('100:60', 'Garden'), [1000000.0], []
+            record['state'] = 'failed'
+            sent = mock.MagicMock() if answer is None else mock.Mock(side_effect=lambda *a, **k: (_ for _ in ()).throw(answer()))
+            with mock.patch.object(open_topic.urllib.request, 'urlopen', sent), mock.patch.object(open_topic, 'publish', return_value=True) as publish, \
+                    mock.patch.object(host, 'flagged', side_effect=lambda *a: flagged.append(a)), mock.patch.object(open_topic.time, 'time', lambda: clock[0]):
+                for _ in range(1440):
+                    if record['state'] == 'gone':
+                        break
+                    host.tell(at, record, 'failed')
+                    clock[0] += 60
+            self.assertEqual((sent.call_count, record['said']['failed']['end']), (posts, end), what)
+            self.assertEqual(('bot-limited', 'telegram', 700) in flagged, what == 'limited')
+            if words:
+                self.assertIn(words, record['alert']['value']['summary'], what)
+                self.assertEqual({c.args[1]['incident_id'] for c in publish.call_args_list}, {record['alert']['value']['incident_id']})
+            else:
+                self.assertEqual((publish.call_count, record['alert'], record['state']), (0, None, 'gone'))
+
+    def test_nothing_is_said_past_the_budget_of_the_bot(self):
+        host, record = self.host(), NEW('100:60', 'Garden')
+        with mock.patch.object(host, 'flagged', return_value=(time.time() + 30) * 1000), mock.patch.object(open_topic.urllib.request, 'urlopen') as sent:
+            host.tell(self.at(), record, 'failed')
+        self.assertEqual((sent.call_count, record['said']['failed']['end'], record['said']['failed']['posts']), (0, None, 0))
+        self.assertGreater(record['said']['failed']['next'], time.time() + 20)
+
+    def test_the_one_alert_says_how_it_is_now(self):
+        """A limit held it first; then it did not open twice: the alert that said that it opens by itself says that it does not."""
+        self.entry['alerts'] = ALERTS
+        host, record, at = self.host(), NEW('100:60', 'Garden'), self.at()
+        with mock.patch.object(host, 'post', return_value=('said', None)), mock.patch.object(open_topic, 'publish', return_value=True) as publish:
+            host.tell(at, record, 'full', {'es': 'x', 'en': 'the limit'})
+            host.tell(at, record, 'full', {'es': 'x', 'en': 'the limit'})
+            host.tell(at, record, 'failed')
+            record['alert'] = open_topic.ended(record['alert'], 'taken')
+            publish.return_value = False
+            host.sends(at, record)  # its answer was lost: it is given again as it was
+            publish.return_value = True
+            host.sends(at, record)
+        self.assertIsNone(record['alert'])
+        sent = [c.args[1] for c in publish.call_args_list]
+        self.assertEqual([(p['problem_code'], p['revision'], p['processing_state']) for p in sent],
+                         [('dispatch_unresolved', 1, 'open'), ('service_unavailable', 2, 'open'), ('service_unavailable', 3, 'resolved'), ('service_unavailable', 3, 'resolved')])
+        self.assertEqual(sent[2], sent[3])
+        self.assertEqual(len({p['incident_id'] for p in sent}), 1)
+        self.assertIn('by itself', sent[0]['action'])
+        self.assertIn('retry', sent[1]['action'])
+
+    def tick(self, host, waiting=(), units=(), release=None):
+        """One tick, with the queue and the units given; the Topics it opened."""
+        opened = []
+        (self.state / 'daimon-open-topic').mkdir(exist_ok=True)
+
+        def opens(name, at, record, lock):
+            if name == 't60':
+                raise OSError('its directory is broken')
+            opened.append(name)
+            return False
+        with mock.patch.object(host, 'waiting', return_value=[{'conversation': k, 'born_here': True, 'since': 1, 'name': 'x'} for k in waiting]), \
+                mock.patch.object(host, 'units', return_value=set(units)), mock.patch.object(host, 'open', side_effect=opens), \
+                mock.patch.object(host, 'flagged'), mock.patch.object(host, 'unused'), contextlib.redirect_stderr(io.StringIO()):
+            open_topic.tick(host)
+        return opened
+
+    def test_one_topic_that_breaks_holds_no_other_and_is_told(self):
+        (self.at('t61') / 'opening.json').write_text('{damaged')
+        host = self.host()
+        self.assertEqual(self.tick(host, ['100:60', '100:61', '100:62']), ['t62'])
+        self.assertEqual(len([t for t in host.troubles if 't60' in t]), 1)
+        self.assertTrue([t for t in host.troubles if 't61' in t])
+
+    def test_when_it_breaks_itself_there_is_one_alert_until_it_works(self):
+        (self.state / 'daimon-open-topic').mkdir()
+        self.host()  # the model is there, with no release that this knows
+        self.entry['alerts'] = ALERTS
+        self.entry['adapter']['program'] = '/elsewhere/bin/daimon-claude-adapter'
+        (self.model / 'entry.json').write_text(json.dumps(self.entry))
+        with mock.patch.object(open_topic, 'publish', return_value=True) as publish, contextlib.redirect_stderr(io.StringIO()):
+            for conf in ({'model': 'model'}, {'model': 'model'}, {'model': 'renamed'}):
+                self.assertEqual(open_topic.ticks(conf), 1)
+            with mock.patch.object(open_topic, 'Host'), mock.patch.object(open_topic, 'tick'):
+                open_topic.Host.return_value.troubles = []
+                self.assertEqual((open_topic.ticks({'model': 'model'}), open_topic.ticks({'model': 'model'})), (0, 0))
+        self.assertEqual([(c.args[1]['revision'], c.args[1]['processing_state']) for c in publish.call_args_list], [(1, 'open'), (2, 'open'), (3, 'resolved')])
+
+    def core(self, at, *docs):
+        (at / 'core').mkdir()
+        with contextlib.closing(sqlite3.connect(at / 'core/core.sqlite')) as db:
+            db.execute('CREATE TABLE docs(kind, id, body)')
+            db.executemany('INSERT INTO docs VALUES(?, ?, ?)', [(k, str(n), json.dumps(b)) for n, (k, b) in enumerate(docs)])
+            db.commit()
+
+    def test_one_that_took_a_message_and_did_not_finish_is_opened_again_with_nothing_waiting(self):
+        queued, answered = ('original', {'phase': {'phase': 'queued'}}), ('original', {'phase': {'phase': 'answered'}})
+        half = ('turn', {'state': {'state': 'running'}})
+        for name, state, docs, up in (('t61', 'served', [queued], 'relay'), ('t62', 'served', [answered], ''), ('t63', 'served', [half], ''), ('t64', 'closed', [], ''),
+                                      ('t65', 'served', [queued], 'both'), ('t66', 'opening', [], '')):
+            at = self.at(name)
+            self.core(at, *docs)
+            (at / 'opening.json').write_text(json.dumps({**NEW(f'100:{name[1:]}', 'x'), 'state': state, 'opened': [5], 'tries': int(state == 'opening')}))
+        units = {'daimon-t61-relay', 'daimon-t65-relay', 'daimon-t65'}
+        self.assertEqual(self.tick(self.host(), units=units), ['t61', 't63', 't66'])
+        self.assertEqual(owed(self.at('t61') / 'core/core.sqlite'), {'not_taken': 1, 'turns': 0, 'unpublished': 0})
+
+    def test_a_topic_whose_lock_is_held_and_one_set_up_by_hand_are_left(self):
+        (self.at('t62') / 'entry.json').write_text('{}')
+        with open(self.at('t61') / 'switch.lock', 'a') as lock:
+            open_topic.fcntl.flock(lock, open_topic.fcntl.LOCK_EX)
+            self.assertEqual(self.tick(self.host(), ['100:61', '100:62', '100:63']), ['t63'])
+
+    def test_one_that_runs_and_does_not_give_what_came_is_told_after_its_time(self):
+        host, at, clock = self.host(), self.at(), [1000000.0]
+        self.core(at)
+        record = {**NEW('100:60', 'x'), 'state': 'served', 'opened': [5]}
+        with mock.patch.object(host, 'tell') as tell, mock.patch.object(open_topic.time, 'time', lambda: clock[0]):
+            host.look(at, record, {'conversation': '100:60'})
+            clock[0] += open_topic.TAKES - 1
+            host.look(at, record, {'conversation': '100:60'})
+            self.assertEqual(tell.call_count, 0)
+            clock[0] += 2
+            host.look(at, record, {'conversation': '100:60'})
+            self.assertEqual((tell.call_args.args[2], record['state']), ('stuck', 'open'))
+            host.look(at, record, None)
+        self.assertEqual((record['state'], record['seen']), ('served', 0))
 
     def test_one_with_a_goal_or_used_lately_is_not_stopped_and_one_unreadable_does_not_stop_the_rest(self):
         now, long_ago = time.time(), time.time() - 30 * 86400
         for name, turn, goal in (('t60', long_ago, None), ('t61', now, None), ('t62', long_ago, 'active'), ('t63', long_ago, 'done'), ('t64', None, None)):
             at = self.at(name)
-            (at / 'opening.json').write_text(json.dumps({'conversation': f'100:{name[1:]}', 'opened': [long_ago]}))
+            (at / 'opening.json').write_text(json.dumps({**NEW(f'100:{name[1:]}', 'x'), 'state': 'served', 'opened': [long_ago]}))
             (at / 'core').mkdir()
             if turn is None:
                 (at / 'core/core.sqlite').write_text('not a store, and long enough to be read as one' * 20)
@@ -128,7 +256,7 @@ class Case(unittest.TestCase):
         self.assertEqual([c.args[2] for c in deploy.call_args_list], ['t60', 't63'])
 
     def test_each_limit_says_which_it_is(self):
-        for conf, word in (({'running': 1}, '1 Topics run already'), ({'per_day': 0}, 'limit for a day'),
+        for conf, word in (({'running': 1}, 'running at once is 1'), ({'per_day': 0}, 'in 24 hours is 0'),
                            ({'memory_gb': 10 ** 6}, 'memory'), ({'disk_gb': 10 ** 6}, 'disk'), ({}, None)):
             self.releases.mkdir(exist_ok=True)
             host = self.host(**{'memory_gb': 0, 'disk_gb': 0, **conf})

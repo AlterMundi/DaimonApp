@@ -51,6 +51,9 @@ import unicodedata
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import v1_acceptance  # noqa: E402
 
+# A release carries its own, with the files of scripts/topic/release-files.txt: there is no repository there to ask.
+RECORD = v1_acceptance.ROOT / 'v1-acceptance-record.json'
+
 MEDIA = ('photo', 'document', 'video', 'audio', 'animation', 'video_note', 'sticker')
 # What each evidence counts, `:chat`, `:topic` and `:human` bound. `S` is the
 # topic's sessions. An evidence that needs the messages themselves is in seen().
@@ -581,8 +584,9 @@ def main():
                    help="the native Claude sessions of the topic, all of them, each with its copy in every account: a server"
                         " that one used counts too. With one not given, mcp_servers is not set")
     p.add_argument('--consoles', default=CONSOLES, help="the old engine's selection of consoles (%(default)s)")
-    p.add_argument('--record', help='the acceptance record, when it is already here (else fetched with gh)')
+    p.add_argument('--record', help='the acceptance record, when it is already here (else the one its release carries, or fetched with gh)')
     a = p.parse_args()
+    a.record = a.record or (RECORD if RECORD.is_file() else None)
     try:
         _, wanted = flag(a.flag)
         v1_acceptance.stamped(pathlib.Path(a.flag).parent, wanted['commit'])
