@@ -245,7 +245,8 @@ class Moves:
     # ---- which ones ----------------------------------------------------
 
     def excluded(self, key):
-        if key not in self.conf.get('only', [key]):
+        # Switched off, one with no turn there is no move: its person opened it now, and nobody else would answer.
+        if key not in self.conf.get('only', [key]) and not (self.off and self.turn(key) is None):
             return 'it is not in moves.only'
         if key in self.conf['stay']:
             return 'it is in moves.stay'

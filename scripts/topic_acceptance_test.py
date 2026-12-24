@@ -196,6 +196,11 @@ class Report(unittest.TestCase):
         # The stream writes nothing for a topic with no session of the person.
         self.db.execute('UPDATE sessions SET creator_user_id = 7')
         self.assertFalse(self.make()['settings']['app_stream'])
+        # The common topic is none that exists, so it never has one: only the entry's own setting is asked of it.
+        self.db.execute('DELETE FROM sessions')
+        self.assertEqual({w: self.make(given_to=w)['settings']['app_stream'] for w in ('common', 'birth', None)}, {'common': True, 'birth': False, None: False})
+        del self.entry['app_stream']
+        self.assertFalse(self.make(given_to='common')['settings']['app_stream'])
 
     def test_a_setting_of_the_gateway_is_read_there(self):
         self.wanted['rows'].append({'used': ['matrix'], 'settings': ['gateway.new_core_conversation', 'gateway.matrix_publication_socket'], 'surfaces': {}})

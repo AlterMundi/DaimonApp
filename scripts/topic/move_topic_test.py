@@ -217,6 +217,14 @@ class Which(unittest.TestCase):
             self.moves.leave()
         self.assertEqual((self.measured, self.host.given), (['100:60'], ['100:60']), 'nor one of `only` that stays, nor the general without its name in allow')
         self.assertIn('moves.only', self.moves.excluded('100:61'))
+        # With the old engine off, one that never had a turn there is no move: it opens for who opened it. The others still wait.
+        self.moves.off = True
+        self.assertIsNone(self.moves.excluded('100:61'))
+        self.assertIn('moves.stay', self.moves.excluded('100:62'))
+        with contextlib.closing(sqlite3.connect(self.at / 'old')) as db, db:
+            db.execute("INSERT INTO turns VALUES(5, 61, 'completed')")
+        self.assertIn('moves.only', self.moves.excluded('100:61'))
+        self.moves.off = False
         self.moves.conf['only'] = []
         self.moves.leave()
         self.assertEqual(self.host.given, [], 'an empty one lets none')

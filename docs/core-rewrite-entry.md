@@ -1645,7 +1645,9 @@ whose words were never written down keeps its sound in `handover/ID.left-voices`
 words but no copy of its sound is named apart. The new core lets no voice note go that nobody wrote
 down (`Core::attached`).
 
-**The first ones.** With `moves.only`, no topic outside that list moves, whatever the others say.
+**The first ones.** With `moves.only`, no topic outside that list moves, whatever the others say. With `old_engine_off`, one that never
+had a turn in the old engine is no move and is not held by that list: a person who opens a topic
+while the class of new topics is not accepted would have nobody to answer there.
 Only words, a file or a voice of the person begin a move: a rename, an icon or a pin do not, and
 none begins while a voice is still being written down. Switching `moves` off with one half way
 undoes it whole: each move keeps the settings it began with.

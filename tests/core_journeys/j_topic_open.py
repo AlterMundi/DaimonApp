@@ -8,9 +8,10 @@ timer's: `open_topic.py tick` every second.
 Not real here, and said: the report of acceptance is made by the real script
 and judged by the real binary, but it says that the run of this commit passed
 and that the entry has every setting and lost no server (a development build
-has no such run, and both engines' harnesses are fake ones). That the class of the Topics a person opens is
-accepted is written by hand in the flag store: no release makes that report
-yet, and without it they are the old engine's. topic-unfinished.py, which reads
+has no such run, and both engines' harnesses are fake ones), but for the switch
+and `app_stream`, which are as they are here. The class of the Topics a person
+opens is accepted by the report that the opener itself makes of it at its first
+tick, with that same script; without it they are the old engine's. topic-unfinished.py, which reads
 the transcripts of real harnesses, is a stub.
 
 O1. a person opens a Topic and writes: they are answered in it. The Topic is
@@ -152,18 +153,19 @@ import topic_acceptance as gate
 gate.old_servers = lambda *_: set()
 key, given = sys.argv[1], sys.argv[2:]
 at = lambda name: given[given.index(name) + 1] if name in given else None
-if at('--for') == 'common':
-    sys.exit('written by hand in this journey')
-with open('ASKED', 'a') as out:
-    out.write(key + '\\n')
+if at('--for') == 'common' and not COMMON:
+    sys.exit('a row is not shown, in this case of the journey')
+if at('--for') != 'common':
+    with open('ASKED', 'a') as out:
+        out.write(key + '\\n')
 wanted, entry = gate.flag(at('--flag'))[1], json.loads(pathlib.Path(at('--entry')).read_text())
 passed = {{**wanted, 'commit': '0' * 40}}
 report = gate.make(key, entry, at('--store'), at('--gateway'), passed, passed, given_to=at('--for'),
                    new_topics=gate.flag(at('--flag'), 'new-topics', store=entry['flag_store'])[1])
-# The switch is the host's own; the rest of what the model has is not of this journey.
-real = {{'new_topic_door': report['settings']['new_topic_door']}}
+# The switch and what the app reads are the host's own; the rest of what the model has is not of this journey.
+real = {{k: report['settings'][k] for k in ('new_topic_door', 'app_stream')}}
 report.update(commit=wanted['commit'], accepted_commit=wanted['commit'], settings={{**dict.fromkeys(report['settings'], True), **real}})
-if at('--for') != 'birth':  # one that moves: its harness, which is a fake one here, counts as the one it had
+if at('--for') not in ('birth', 'common'):  # one that moves: its harness, which is a fake one here, counts as the one it had
     with gate.open_store(at('--store')) as db:
         had = gate.harnesses(db, None, *map(int, key.split(':')))
     report['evidence'].update({{e: int(e in had) for e in report['evidence'] if e.startswith('harness:')}})
@@ -177,8 +179,8 @@ sys.exit(code)
 class Host:
     """This host's own part: releases, the model Topic, units, the timer."""
 
-    def __init__(self, x, home):
-        self.x, self.home, self.releases = x, home, x.root / 'releases'
+    def __init__(self, x, home, accepted=True):
+        self.accepted, self.x, self.home, self.releases = accepted, x, home, x.root / 'releases'
         self.state = self.home / '.local/state'
         self.units = self.home / '.config/systemd/user'
         self.alerts = x.root / 'alerts.jsonl'
@@ -206,6 +208,8 @@ class Host:
             'ready_file': str(s / 'ready.json'), 'human': '100', 'being': 'test-being', 'embodiment': 'test-body',
             'core': {'turn_deadline_ms': 20000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
             'cross_engine': False, 'ask_outside': True, 'door': str(s / 'door/door.sock'),
+            # As the model of a real host: the app reads its Topics.
+            'app_stream': {'store': str(x.j.root / 'state.sqlite')},
             'relay_secret': str(s / 'relay.secret'), 'control_secret': str(s / 'control.secret'),
             'alerts': {'command': [sys.executable, str(tools / 'alert.py'), str(self.alerts)], 'producer_id': 'daimon-journey',
                        'receiving_scope': 'body', 'resource_ref': 'daimon-journey'}}
@@ -250,7 +254,7 @@ WantedBy=default.target
             (self.releases / name / 'bin' / binary).symlink_to(to)
         shutil.copy(REPO / 'scripts/m5/telegram_relay.py', self.releases / name / 'scripts')
         # The gate of this release: what it measures is real, and what this journey cannot have is given.
-        (self.releases / name / 'scripts/topic_acceptance.py').write_text(ACCEPT.replace('ASKED', str(self.asked)))
+        (self.releases / name / 'scripts/topic_acceptance.py').write_text(ACCEPT.replace('ASKED', str(self.asked)).replace('COMMON', str(self.accepted)))
 
     def model(self, release):
         self.entry['adapter']['program'] = str(self.releases / release / 'bin/daimon-reference-adapter')
@@ -368,17 +372,14 @@ def host(on=True, accepted=True, flag=''):
         f'new_topic_door = "{home}/.local/state/daimon-t{{thread}}/door/door.sock"\n{flag}' if on else ''))
     h = None
     try:
-        h = Host(x, home)
+        h = Host(x, home, accepted)
         if on:
             h.configure()
-        if on and accepted:
-            # As the opener's `common` leaves it when the catalog shows all that such a Topic uses.
-            write(x, "INSERT INTO meta VALUES('common_topic', ?)", json.dumps({'class': 'class:always'}))
-            write(x, "INSERT INTO meta VALUES('class:always', ?)", json.dumps({
-                'commit': cli('acceptance')['commit'], 'report_sha256': '', 'words': {}, 'class': 'class:always', 'until': int(time.time() * 1000) + 3600_000}))
         h.start_timer()
         if on:  # before its first tick a Topic is still the old engine's
             wait('it works', lambda: worked(x), 30)
+            if accepted:  # the opener's own report of the class of a Topic that a person opens
+                wait('such a Topic is accepted', lambda: common(x, h), 60)
         yield x, h
     except BaseException:
         if h:
@@ -399,6 +400,17 @@ def write(x, sql, *args):
 def worked(x):
     with contextlib.closing(rw.sqlite3.connect(x.store)) as db:
         return db.execute("SELECT 1 FROM meta WHERE key = 'opener_worked_at'").fetchone()
+
+
+def common(x, h):
+    """The verdict of the class of the Topics that a person opens, once the store has it."""
+    path = h.state / 'daimon-open-topic/common.verdict'
+    if not path.exists():
+        return False
+    verdict = json.loads(path.read_text())
+    assert verdict['passed'], verdict['said']
+    with contextlib.closing(rw.sqlite3.connect(x.store)) as db:
+        return db.execute("SELECT 1 FROM meta WHERE key = 'common_topic'").fetchone()
 
 
 def posts(x, thread, needle=''):
@@ -455,6 +467,7 @@ def o1():
         assert health['new_topic_door'] == {'on': True, 'gateway': True, 'opener': True}, health['new_topic_door']
         assert {k: switch[k] for k in ('on', 'gateway', 'opener', 'born', 'asked')} == {**health['new_topic_door'], 'born': True, 'asked': True}, switch
         given = pathlib.Path(f'{program}.told').read_text()
+        assert health['app_stream']['ok'] and 'app_stream' in entry, health
         assert lacks and 'tg-topic-conversation' not in lacks and 'What this topic may not have yet' in given and all(f'- {row}: ' in given for row in lacks), lacks
         assert set(json.loads(verdict['said'])['open_at_birth']) <= set(lacks), verdict
         counts = {'opened': len(r['opened']), 'tries': r['tries'], 'gate': h.asked.read_text().split(), 'verdict': verdict['passed'],

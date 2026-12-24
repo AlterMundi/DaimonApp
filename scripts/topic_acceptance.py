@@ -613,7 +613,7 @@ def is_arbiter(gateway, chat, topic):
     return config.get('chat_id') == chat and any(a['topic_id'] == topic for a in config.get('arbiter_topics') or [])
 
 
-def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door=None, gateway=None, echo=False):
+def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door=None, gateway=None, echo=False, common=False):
     if name.startswith('gateway.'):
         # Of the Gateway, not of the entry: in its `[interaction]`, or for one of its bodies.
         config = tomllib.loads(pathlib.Path(gateway).read_text()).get('interaction') or {}
@@ -638,8 +638,9 @@ def is_set(name, entry, db, human, chat, topic, missing=(), publisher=None, door
     value = entry
     for part in name.split('.'):
         value = value.get(part) if isinstance(value, dict) else None
-    if name == 'app_stream' and value:
-        # The app reads the topic through its session of the paired human.
+    if name == 'app_stream' and value and not common:
+        # The app reads the topic through its session of the paired human. The common one is no topic
+        # that exists: each has its session, asked for here, before its own entry starts.
         return bool(db.execute('SELECT count(*) FROM sessions WHERE chat_id = ? AND thread_id = ? AND creator_user_id = ?',
                                (chat, topic, human)).fetchone()[0])
     return bool(value)
@@ -881,7 +882,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
             'catalogue_sha256': wanted['catalogue_sha256'], 'accepted_commit': record['commit'],
             'made_at': int(time.time() * 1000) if now is None else now,
             'measured': [f'{c}:{t}' for c, t in measured], 'evidence': {t: max(f.get(t, 0) for f in found) for t in sorted(terms)},
-            'settings': {s: is_set(s, entry, db, human, chat, topic, missing, publisher, door, gateway, echo)
+            'settings': {s: is_set(s, entry, db, human, chat, topic, missing, publisher, door, gateway, echo, given_to == 'common')
                          for s in sorted({s for r in wanted['rows'] for s in r['settings']})},
             'own': bool(own or let_go or replaces),
             'words': let_go,

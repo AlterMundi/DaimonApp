@@ -80,6 +80,11 @@ V25. the Topic of the deploy canary, made with one harness and answered since by
     reference adapter with the profile `canary`, and with the old engine off
     the canary of daimon-deploy passes there. With another command in that
     slot it does not move.
+V26. with the old engine off, and new Topics not accepted on the new core, one
+    that its person opens then is still answered: without `moves` its message is
+    kept and they are told that nobody works on it yet; with `moves`, also with
+    an `only` that does not name it, it opens and answers once. One of before
+    that `only` leaves out is told that it is moved by hand.
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
@@ -1032,7 +1037,7 @@ def v25():
         gate = h.releases / 'core-one/scripts/topic_acceptance.py'
         text = gate.read_text()
         for was, now in (('gate.old_servers = lambda *_: set()\n', ''),
-                         ("real = {'new_topic_door': report['settings']['new_topic_door']}", "real = {k: report['settings'][k] for k in ('new_topic_door', 'mcp_servers', 'mcp:home')}")):
+                         ("in ('new_topic_door', 'app_stream')}", "in ('new_topic_door', 'app_stream', 'mcp_servers', 'mcp:home')}")):
             assert text.count(was) == 1, was
             text = text.replace(was, now)
         gate.write_text(text)
@@ -1065,7 +1070,35 @@ def v25():
         report('V25 the Topic of the deploy canary moves with its history, and the canary passes with the old engine off', counts)
 
 
-CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25}
+def v26():
+    with moving() as (x, h):
+        topic(x, 60, 'Garden')
+        since = sleeps(x)
+        verdict = h.state / 'daimon-open-topic/common.verdict'
+        wait('new Topics are not accepted', lambda: verdict.exists() and not json.loads(verdict.read_text())['passed'], 60)
+        x.j.admit(None, topic=62, message_fields={'forum_topic_created': {'name': 'Meadow', 'icon_color': 7322096}})
+        x.j.admit('Hello [fixture:reply=the meadow is here]', topic=62)
+        wait('it is told that nobody works on it', lambda: gateway(x, 62, 'nothing is working on it yet'), 30)
+        owner = cli(x.store, 'owner', f'{x.chat}:62')
+        time.sleep(3)
+        early = len(posts(x, 62))
+        h.configure(moves={**h.moves, 'only': [], 'transcripts': {**h.moves['transcripts'], 'reference': [str(h.home / 'kit')]}})
+        wait('it answers once it is looked at', lambda: posts(x, 62, 'the meadow is here'), 200)
+        x.j.admit(None, topic=63, message_fields={'forum_topic_created': {'name': 'Creek', 'icon_color': 7322096}})
+        x.j.admit('Hello [fixture:reply=the creek is here]', topic=63)
+        wait('the next one too', lambda: posts(x, 63, 'the creek is here'), 200)
+        x.j.admit('And you?', topic=60)
+        by_hand = lambda: posts(x, 60, 'moved by hand')  # noqa: E731
+        wait('the one that `only` leaves out is told', by_hand, 120)
+        time.sleep(3)
+        counts = {'was': owner and owner['engine'], 'early': early, 'answers': [len(posts(x, 62, 'the meadow is here')), len(posts(x, 63, 'the creek is here'))],
+                  'owners': [cli(x.store, 'owner', f'{x.chat}:{t}')['engine'] for t in (62, 63)], 'by_hand': [len(by_hand()), len(posts(x, 62, 'moved by hand')), len(posts(x, 63, 'moved by hand'))],
+                  'old_turns': turns(x, since)}
+        assert counts == {'was': 'old', 'early': 0, 'answers': [1, 1], 'owners': ['new', 'new'], 'by_hand': [1, 0, 0], 'old_turns': 0}, counts
+        report('V26 with the old engine off, a Topic opened while new ones are not accepted is answered, whatever `only` says', counts)
+
+
+CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26}
 
 
 def alone(name):

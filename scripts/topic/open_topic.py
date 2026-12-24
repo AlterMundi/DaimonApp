@@ -378,7 +378,7 @@ class Host:
         except (OSError, ValueError, KeyError):
             pass
         key = f'{self.chat}:{2 ** 40}'  # no Topic has this number
-        private(at / 'common-entry.json', json.dumps({**self.entry, 'conversation': {**self.entry['conversation'], 'id': key}}))
+        private(at / 'common-entry.json', json.dumps({**{k: v for k, v in self.entry.items() if k not in self.conf['drop']}, 'conversation': {**self.entry['conversation'], 'id': key}}))
         done = self.report(key, at / 'common-entry.json', at / 'common.json', self.release, 'common')
         private(at / 'common.verdict', json.dumps({'release': self.release, 'on': on, 'next': int(time.time()) + DAY // 2, 'passed': done.returncode == 0,
                                                    'said': (done.stdout + done.stderr).strip()[-40000:]}, indent=1) + '\n')
