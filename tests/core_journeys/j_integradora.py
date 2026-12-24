@@ -13,6 +13,12 @@ B. more work than the bound: what is over it waits, in order, and goes out by
    itself as each answer comes, with no message and no turn for that.
 G. the person asks for another topic's goal to be paused, resumed or
    completed: each is applied there once, with its receipt, and told to them.
+U. a goal the person paused in its own topic goes on when they ask the
+   general for it themselves, from Telegram or the app, and the topic is told
+   who asked and through where. On anything else (a heartbeat, what was said
+   in a voice dialogue, a workflow's result, what comes back of an earlier
+   request, another conversation, another person) it stays as they left it,
+   and so does a topic they stopped.
 P. by the person's standing grant it reads and changes another topic's goal by
    itself, only at the revision it read; without the grant, or on somebody
    else's words, it does not.
@@ -161,6 +167,88 @@ def the_persons_word():
         wait('every receipt', lambda: rows(flag, 'SELECT count(*), count(receipt) FROM obligation_events') == [(3, 3)])
 
 
+def the_persons_pause():
+    with general('Gamma') as (alpha, beta, gamma, flag, root):
+        command(beta, '/goal Mind the store')
+        wait("Beta's goal", lambda: goal(beta).get('objective') == 'Mind the store')
+        resume = '[fixture:topic_goal=Beta/resume,reply=Asked]'
+
+        def paused():
+            command(beta, '/goal pause')
+            wait('paused by the person', lambda: goal(beta).get('status') == 'paused' and goal(beta)['paused_by']['kind'] == 'human')
+            return goal(beta)
+
+        def at_rest(node, text):
+            wait(f'{text!r} is read', lambda: read(node, text) and all(t['result'] for t in node.observe()['turns']), 40)
+
+        def stays(before, why):
+            time.sleep(2)
+            assert goal(beta) == before, (why, goal(beta))
+            assert not shown(beta, 'resumed the goal'), (why, shown(beta, 'resumed the goal'))
+
+        def back(node, n):
+            return wait('what came of it', lambda: len(answers(node, 'Beta')) == n and answers(node, 'Beta')[-1]['text'], 30)
+
+        def comes(ident, entry, payload):
+            flag_cli(flag, 'admit', alpha.key, 'old', entry, 'return', ident, json.dumps({**payload, 'dedup': ident}))
+
+        before = paused()
+        # The producer's batch, with nobody's words: it is asked, and declined with the way out.
+        comes('heartbeat:1', 'heartbeat', {'heartbeat': {'return_id': 'r1', 'revision': '1', 'lane': 'reports'},
+                                           'text': f'A report changed {resume}'})
+        text = back(alpha, 1)
+        assert 'a person paused that goal' in text and "they ask the daimon's general conversation" in text and '/goal resume' in text, text
+        stays(before, 'a heartbeat')
+        # What may be anybody's words asks nothing at all.
+        comes('live-voice:1', 'mailbox', {'text': f'Said in the dialogue: let Beta go on {resume}'})
+        at_rest(alpha, 'Said in the dialogue')
+        comes('workflow:w1', 'mailbox', {'return': 'workflow_attention', 'id': 'w1', 'text': f'The survey ended {resume}'})
+        at_rest(alpha, 'The survey ended')
+        alpha.say(f'Somebody else asks for Beta {resume}', person=200)
+        at_rest(alpha, 'Somebody else asks')
+        assert len(asked(beta)) == 1, asked(beta)
+        stays(before, "somebody else's words")
+        # Another conversation, on the person's own message there, and asked by the general on one of theirs.
+        gamma.say(f'Let Beta go on {resume}')
+        assert 'a person paused that goal' in back(gamma, 1)
+        path = script(root, 'g', 'topic_goal=Beta/resume', 'reply=Tried')
+        alpha.say(f'Work [fixture:consult=Gamma,consulted_script={path}]')
+        assert 'a person paused that goal' in back(gamma, 2)
+        stays(before, 'another conversation')
+        # What comes back of an earlier request of theirs is not their asking for it.
+        wait('at rest', lambda: all(t['result'] for t in alpha.observe()['turns']) and answers(alpha, 'Gamma'), 30)
+        (alpha.root / 'entry' / 'adapter' / 'directives.json').write_text(json.dumps({'The count is done': resume}))
+        alpha.say(f"Ask it [fixture:consult=Gamma,consulted_script={script(root, 'h', 'reply=The count is done')}]")
+        assert 'a person paused that goal' in back(alpha, 2)
+        stays(before, 'a return')
+        wait('at rest', lambda: all(t['result'] for t in alpha.observe()['turns']), 30)
+        # They ask for it themselves: from Telegram, then from the app.
+        alpha.say(f'Let Beta go on {resume}')
+        wait('it goes on', lambda: goal(beta)['status'] == 'active', 30)
+        assert 'The goal was resumed' in back(alpha, 3)
+        assert goal(beta)['updated_by']['id'] == alpha.key, goal(beta)
+        wait('the topic is told', lambda: len(shown(
+            beta, '#Alpha resumed the goal of this conversation, asked by your paired human, through Telegram')) == 1)
+        wait('told to the person', lambda: len(answered(alpha, 'The goal was resumed')) == 1, 30)
+        paused()
+        flag_cli(flag, 'admit', alpha.key, 'old', 'web', 'human', 'web:u1', json.dumps({
+            'client_id': 'u1', 'text': f'Beta may go on {resume}', 'author': 100,
+            'client': {'surface': 'daimonapp-web', 'device': 'phone'},
+            'return': {'surface': 'web', 'conversation': alpha.key, 'message': 'u1'}}))
+        wait('it goes on again', lambda: goal(beta)['status'] == 'active', 30)
+        wait('the topic is told', lambda: len(shown(beta, 'asked by your paired human, through DaimonApp')) == 1)
+        back(alpha, 4)
+        # A Stop is not a pause.
+        paused()
+        command(beta, '/stop')
+        wait('stopped', lambda: beta.observe()['conversations'][0]['stop_state'] == 'stopped', 30)
+        before = goal(beta)
+        alpha.say(f'And now let Beta go on {resume}')
+        assert 'a person stopped that conversation' in back(alpha, 5)
+        time.sleep(2)
+        assert goal(beta) == before and len(shown(beta, 'resumed the goal')) == 2, goal(beta)
+
+
 def the_grant():
     for own in ({}, {'coordinates': False}):
         with general(**({'Beta': own} if own else {})) as (alpha, beta, _, root):
@@ -264,8 +352,10 @@ def end_to_end():
         alpha.say(f'The north one, on commission {item["id"]}, which is still open [fixture:report=done:The north one,reply=The north one it is]')
         wait('taken', lambda: answered(alpha, 'The north one it is'), 30)
         command(alpha, '/pending')
+        # The entry may have been ended before it knew that the first list was
+        # shown: this one then names that list below, as not confirmed.
         wait('nothing waits for them', lambda: [m for m in shown(alpha, 'Waiting for you')[before:]
-                                                if 'Choose the first site' not in m['text']], 60)
+                                                if 'Choose the first site' not in m['text'].split('Not confirmed')[0]], 60)
         # The result comes with what the person wrote meanwhile, directives too:
         # from here that script is what the general does with the result.
         script(root, 'asks', 'reply=It is ready and starts at the north one')
@@ -285,6 +375,7 @@ if __name__ == '__main__':
          ('D the destination picked is kept across renames, restarts and a repeated message', keeps_the_destination),
          ('B requests over the bound wait and go out by themselves in order', bounded),
          ('G the person has the general pause, resume and complete another topic\'s goal, once each', the_persons_word),
+         ('U a goal the person paused goes on at their own word to the general, and on nothing else', the_persons_pause),
          ('P by the grant a topic reads and changes another\'s goal at the revision it read', the_grant),
          ('A an arbiter counts what each one asks and declines over the quota', an_arbiter),
          ('E the general dispatches, follows, asks the person and brings the results', end_to_end)])

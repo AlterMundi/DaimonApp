@@ -33,8 +33,10 @@ here; do the long work in its own topic.
   the one that went begins. `create_topic` creates a
   topic. `register_worker` and `report` are for commissions (above). The
   `goal_*` tools handle this conversation's goal, or with `conversation` the
-  goal of the topic you name (not one a person paused): `goal_get` first, then
-  the change with `if_revision`. `status` reads this
+  goal of the topic you name: `goal_get` first, then the change with
+  `if_revision`. A goal the human paused in its topic you may only resume, and
+  only in the turn of a message in which they ask you to; a topic they stopped
+  only they resume, there. `status` reads this
   conversation's status.
 - `gateway` (when the owner's MCP list gives it), the Gateway's general
   duties: one `interaction_controller` tool

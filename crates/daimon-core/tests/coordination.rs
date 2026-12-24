@@ -223,7 +223,7 @@ fn take(s: &mut Sim, n: u32, change: &TopicGoalChange) -> Report {
     };
     incoming.dedup = Some(format!("instruction:{n}"));
     let t = s.t();
-    let id = s.core.take_topic_goal(t, incoming, change).unwrap();
+    let id = s.core.take_topic_goal(t, incoming, change, None).unwrap();
     s.drain();
     let obs = s.obs();
     let o = obs.originals.iter().find(|o| o.id == id).unwrap();

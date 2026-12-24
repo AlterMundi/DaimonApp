@@ -898,6 +898,7 @@ pub(crate) fn core_config(config: &Config) -> CoreConfig {
             .unwrap_or(d.consultation_deadline_ms),
         outside_consult: config.ask_outside,
         coordinates: config.coordinates.unwrap_or(d.coordinates),
+        general: matches!(&config.role, Some(r) if r.name == role::Name::General),
         open_requests_limit: t
             .open_requests_limit
             .unwrap_or(d.open_requests_limit)

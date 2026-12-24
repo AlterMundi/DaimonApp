@@ -1087,6 +1087,7 @@ impl Core {
             withdrawn: false,
             goal_change: None,
             goal_ask: None,
+            person_asked: None,
             handed: None,
             answered_for: None,
         });
