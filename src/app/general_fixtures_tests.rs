@@ -589,6 +589,15 @@ async fn claude_general_routed_returns_survive_a_restart_without_replay() {
         tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
         workflows::recover_unsent(&restarted).await.unwrap();
     }
+    // The last pass may just have begun an attempt: the retry delay is kept in
+    // whole seconds. It has to end; one that stays queued fails here.
+    wait_for("the end of every attempt of the unsent return", || {
+        phases(&restarted, entry)
+            .iter()
+            .all(|(source, _, phase)| source != &unsent || phase != "queued")
+            .then_some(())
+    })
+    .await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let starts = fixture.starts();
     assert_eq!(starts.len(), 2, "{starts:#?}");
