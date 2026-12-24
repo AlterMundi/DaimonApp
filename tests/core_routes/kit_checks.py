@@ -284,6 +284,11 @@ K100 The adapter reports the models that the harness itself lists, for the entry
 K101 The report tool, called by the harness, opens something for the person
     and closes it; it stays in /pending when the entry starts again, and what
     they take off is told to the harness once.
+K102 A harness that waits after a compaction is given the core's answer whole
+    before its model goes on, in as many parts as it takes, tells one compaction
+    and says how much it took; with no answer it goes on (#1914).
+K103 A subagent that compacts is no compaction of its conversation: the core is
+    asked for nothing, and the subagent is given nothing (#1914).
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -3872,11 +3877,89 @@ def k96(route):
         a.w.send(commit)
         assert answer(a.outcome('t2')), 'a directive quoted by the record was acted on'
         given = next(t for t in history(a) if 'And now?' in t)
-        head = '[Gateway record after a compaction of your context]\nLast exchanges with the human:'
+        head = '[Gateway record, given again]\nLast exchanges with the human:'
         assert given.startswith(head), given
         assert given.index('[end of the Gateway record]') < given.index('human:1: And now?'), given
         a.run('t3', 'Plain')
         assert 'Gateway record' not in next(t for t in history(a) if 'Plain' in t)
+
+
+def wait_for(a, found, n):
+    """At least `n` of what the adapter told so far."""
+    until = time.monotonic() + 10
+    while len(found()) < n and time.monotonic() < until:
+        a.w.wait('restore_request', 0.2, a.seen)
+    assert len(found()) >= n, a.seen
+    return found()
+
+
+def k103(route):
+    with Agy((), route) as a:
+        a.open()
+        assert answer(a.run('t1', 'Work [fixture:compact=sub]'))
+        a.run('t2', 'Plain')
+        assert not [e for e in a.seen if e['event'] in ('restore_request', 'restored', 'compacted')], a.seen
+        record = json.loads(next(a.state.glob('native-*.json')).read_text())
+        assert not any(r['parts'] for r in record.get('restored', [])), record['restored']
+
+
+def k102(route):
+    lost = '\n'.join(f'- human:1 wrote: line {n} of what was lost' for n in range(560))
+    for how in ('ask', 'step'):
+        with Agy((), route) as a:
+            a.open()
+            for m in turn('t1', f'Long work [fixture:compact={how}]'):
+                a.w.send(m)
+            asked = a.w.wait('restore_request', 10, a.seen)
+            assert asked, 'the harness did not ask for what it lost'
+            a.w.send({'op': 'restore', 'request': asked['request'], 'continuity': lost})
+            assert answer(a.outcome('t1'))
+            told = [e for e in a.seen if e['event'] == 'compacted']
+            assert len(told) == 1 and told[0].get('turn') == 't1', f'one compaction, told as {told}'
+            [taken] = [e for e in a.seen if e['event'] == 'restored']
+            [given] = [r['parts'] for r in json.loads(next(a.state.glob('native-*.json')).read_text())['restored']]
+            text = '\n'.join(given)
+            assert all(f'line {n} of' in text for n in range(560)), len(text)
+            assert taken['request'] == asked['request'] and taken['bytes'] > 20_000, taken
+            if route == 'codex':
+                assert len(given) == 1
+            else:
+                assert len(given) == 3 and all(len(p.encode()) < 9_800 and f'part {n} of 3' in p for n, p in enumerate(given, 1))
+            a.run('t2', 'Plain')
+    # Cut before all of it was handed over: no receipt, and the next compaction
+    # gets its own whole, also when its last hook comes first.
+    with Agy((), route) as a:
+        a.open()
+        for tid, how, word in (('t1', 'cut', 'EARLIER'), ('t2', 'back', 'LATER')):
+            for m in turn(tid, f'Long work [fixture:compact={how}]'):
+                a.w.send(m)
+            asks = wait_for(a, lambda: [e for e in a.seen if e['event'] == 'restore_request'], int(tid[1]))
+            a.w.send({'op': 'restore', 'request': asks[-1]['request'],
+                      'continuity': '\n'.join(f'- {word} {n} of what was lost' for n in range(900))})
+            assert answer(a.outcome(tid))
+            taken = [e['request'] for e in a.seen if e['event'] == 'restored']
+            assert taken == ([] if how == 'cut' else [asks[-1]['request']]), (how, taken)
+        text = '\n'.join(json.loads(next(a.state.glob('native-*.json')).read_text())['restored'][-1]['parts'])
+        assert 'EARLIER' not in text and all(f'LATER {n} of' in text for n in range(900)), len(text)
+    with Agy(['--option', 'restore-wait-ms=700'], route) as a:
+        a.open()
+        a.run('t1', 'Long work [fixture:compact=ask]')  # nobody answers
+        assert not [e for e in a.seen if e['event'] == 'restored']
+        [r] = json.loads(next(a.state.glob('native-*.json')).read_text())['restored']
+        assert r['parts'] == [], r
+    # A Stop does not wait for an answer that has not come.
+    for stop in ({'op': 'interrupt', 'turn': 't1'}, {'op': 'halt', 'order': 1, 'on': True}):
+        with Agy((), route) as a:
+            a.open()
+            for m in turn('t1', 'Long work [fixture:compact=ask,slow=300]'):
+                a.w.send(m)
+            assert a.w.wait('restore_request', 10, a.seen), 'the harness did not ask for what it lost'
+            began = time.monotonic()
+            a.w.send(stop)
+            a.outcome('t1')
+            assert time.monotonic() - began < 8, 'the Stop waited for the answer'
+            [r] = json.loads(next(a.state.glob('native-*.json')).read_text())['restored']
+            assert r['parts'] == [], r
 
 
 def k97(route):
@@ -3903,6 +3986,17 @@ def k97(route):
         a.run('t2', 'Work on [fixture:compact]')
         assert objective in go_on('c3'), 'after a compaction the objective was not given again'
         assert objective not in go_on('c4')
+        # Also after one that was given back at once, which may have cut the goal.
+        asked = a.w.wait('continuation_request', 10, a.seen)
+        a.w.send({'op': 'continuation', 'request': asked['request'], 'decision': {'decision': 'refuse', 'reason': 'busy'}})
+        for m in turn('t5', 'Work on [fixture:compact=ask]'):
+            a.w.send(m)
+        lost = a.w.wait('restore_request', 10, a.seen)
+        a.w.send({'op': 'restore', 'request': lost['request'], 'continuity': 'The goal, cut.'})
+        a.outcome('t5')
+        assert [e for e in a.seen if e['event'] == 'restored']
+        assert objective in go_on('c7'), 'a goal given back with a compaction passed for the goal itself'
+        assert objective not in go_on('c8')
         asked = a.w.wait('continuation_request', 10, a.seen)
         a.w.send({'op': 'continuation', 'request': asked['request'], 'decision': {'decision': 'refuse', 'reason': 'busy'}})
         a.w.send(goal(2, 'A new objective'))
@@ -4700,6 +4794,10 @@ def main():
                      ('K94 a harness that opens no file gets a long request whole', k94_inline),
                      *((f'K96 {r}: a compaction is told, and the record comes first in the next prompt',
                         lambda r=r: k96(r)) for r in ('codex', 'claude-sdk')),
+                     *((f'K102 {r}: a harness that waits after a compaction is given what it lost, or let go',
+                        lambda r=r: k102(r)) for r in ('codex', 'claude-sdk')),
+                     *((f'K103 {r}: a subagent that compacts is no compaction of its conversation',
+                        lambda r=r: k103(r)) for r in ('codex', 'claude-sdk')),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),

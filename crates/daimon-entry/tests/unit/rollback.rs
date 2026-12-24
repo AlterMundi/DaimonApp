@@ -12,7 +12,7 @@ fn the_base_context_settings_block_a_downgrade() {
         "body_orientation": "/o", "doctrine": "/d", "dmk_writer": "/w",
         "display_name": "n", "embodiment_label": {"being": "b", "host": "h"},
         "labels_registry": "/l",
-        "human_identity": "/h", "adapters": {},
+        "human_identity": "/h", "direction": {}, "adapters": {},
         "core": {"automatic_limit": 9, "wait_background_grace_ms": 1, "failure_trials_ms": [1]}
     });
     let blockers = refused_settings(&raw);
@@ -26,6 +26,7 @@ fn the_base_context_settings_block_a_downgrade() {
         "embodiment_label",
         "labels_registry",
         "human_identity",
+        "direction",
         "core.wait_background_grace_ms",
         "core.failure_trials_ms",
     ] {

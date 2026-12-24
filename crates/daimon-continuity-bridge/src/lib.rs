@@ -552,6 +552,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             relocating_to: None,
             compacted: None,
             transcript: None,
+            restorations: Vec::new(),
         },
     )?;
     put(
@@ -572,6 +573,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             relocating_to: None,
             compacted: None,
             transcript: None,
+            restorations: Vec::new(),
         },
     )?;
     let workspace = session_row

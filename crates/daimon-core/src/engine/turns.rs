@@ -111,7 +111,7 @@ impl Core {
                     return;
                 }
                 let mut s = session;
-                s.native_session = Some(native_session);
+                let again = s.native_session.replace(native_session).is_some();
                 s.identity = Some(format!("{kind}:{reported}"));
                 // A worker that said why it did not open may wait for that to
                 // end, and open then.
@@ -139,6 +139,7 @@ impl Core {
                 self.left.remove(sid);
                 if let Some(link) = self.links.get_mut(sid) {
                     link.opened = true;
+                    link.restarted = again.then_some(self.now);
                 }
                 if let Some(workspace) = relocating {
                     self.send(sid, Request::Relocate { workspace });
@@ -273,6 +274,8 @@ impl Core {
                 told,
             } => self.on_background(sid, tasks, &ids, &ended, &told),
             AdapterEvent::Compacted { .. } => self.on_compacted(sid),
+            AdapterEvent::RestoreRequest { request } => self.restore(sid, request),
+            AdapterEvent::Restored { request, bytes } => self.on_restored(sid, &request, bytes),
         }
     }
 

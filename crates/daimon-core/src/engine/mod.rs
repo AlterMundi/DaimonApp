@@ -167,6 +167,9 @@ pub struct CoreConfig {
     /// ([`Core::ingress_accounted`]), so neither the human nor a Stop is
     /// overtaken by it. False (no journal): it goes on at once.
     pub ingress_gate: bool,
+    /// The owner's files that direct this conversation, given back after a
+    /// compaction.
+    pub direction: Option<std::sync::Arc<dyn crate::direction::Direction>>,
 }
 
 impl Default for CoreConfig {
@@ -201,6 +204,7 @@ impl Default for CoreConfig {
             wait_background_grace_ms: 10 * 60 * 1000,
             wait_background_max_ms: 2 * 60 * 60 * 1000,
             ingress_gate: false,
+            direction: None,
         }
     }
 }
@@ -447,9 +451,15 @@ pub(crate) struct Link {
     pub halt: Option<Halt>,
     /// It is ended by a Stop, for what it ran by itself.
     pub stays_ended: bool,
-    /// The prepared turn that carries a continuity block, and the compaction
-    /// it repairs (1.13): given once that turn is committed.
-    pub reseed: Option<(TurnId, Timestamp)>,
+    /// The prepared turn that carries a continuity block, and its receipt
+    /// (1.13): given once that turn is committed.
+    pub reseed: Option<(TurnId, crate::model::Restoration)>,
+    /// The request whose answer the harness is taking, and its receipt
+    /// (1.18).
+    pub restoring: Option<(crate::ids::RequestId, crate::model::Restoration)>,
+    /// It was started again with the session it had, then: its next prompt
+    /// carries the owner's files as they are now.
+    pub restarted: Option<Timestamp>,
 }
 
 /// What a harness was asked by a Stop, and what it answered.

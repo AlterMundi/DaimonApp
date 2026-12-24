@@ -1911,6 +1911,76 @@ pub struct Session {
     /// adapter told it: named in the seed of the session that follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
+    /// What this native session was given back after its latest compactions,
+    /// oldest first (1.18, #1914).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restorations: Vec<Restoration>,
+}
+
+/// The receipt of what a session was given back after a compaction: it is
+/// read without asking any model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Restoration {
+    /// Why it was owed.
+    #[serde(default, skip_serializing_if = "RestoreCause::is_compaction")]
+    pub cause: RestoreCause,
+    /// When the harness compacted, or was started again.
+    pub compacted: Timestamp,
+    /// When this was given.
+    pub at: Timestamp,
+    /// By which way.
+    pub route: RestoreRoute,
+    /// The revision of the goal it names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<u64>,
+    /// The owner's files it names, with the digest of each as it was read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<RestoredFile>,
+    /// What could not be read, in words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<String>,
+    /// Its size.
+    pub bytes: u64,
+}
+
+/// Why the direction of the work was given again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreCause {
+    /// The harness compacted its context.
+    #[default]
+    Compacted,
+    /// The harness was started again with the session it had.
+    Restarted,
+}
+
+impl RestoreCause {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde asks for this shape
+    const fn is_compaction(&self) -> bool {
+        matches!(self, Self::Compacted)
+    }
+}
+
+/// How what a compaction lost was given back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreRoute {
+    /// Before the model went on.
+    AtOnce,
+    /// With the next prompt.
+    NextPrompt,
+    /// Not at all: the harness compacted again before it was.
+    NotGiven,
+}
+
+/// A file of the owner's a session was pointed to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RestoredFile {
+    /// Its path.
+    pub path: String,
+    /// The digest of what it held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// A conversation stop requested by the human (C8).

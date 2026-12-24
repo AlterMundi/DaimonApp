@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{
-    BackgroundTask, Continues, End, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, Server,
+    BackgroundTask, Continues, End, Handed, Kit, Msg, Native, OpenReq, Picture, Proc, Runs, Server,
     SteerAnswer, Waited, bridge,
 };
 use daimon_core::contract::TaskEnded;
@@ -213,6 +213,11 @@ pub struct Sdk {
     held: Option<Value>,
     /// Claude is in a turn, ours or one its background work woke.
     working: bool,
+    /// The latest compaction whose hooks wait for what it lost, or were
+    /// given it.
+    restore: Option<Restore>,
+    /// Those hooks said it: the boundary that follows tells nothing new.
+    hooked: bool,
     /// What Claude last said of its session (`session_state_changed`): idle,
     /// once a turn and all that follows it is over, or running, from the
     /// moment work in the background wakes it, seconds before its first word.
@@ -235,6 +240,57 @@ pub struct Sdk {
     context: Option<(String, u64)>,
     /// The pictures of this turn's messages, by the text they go with.
     pictures: HashMap<String, Vec<Value>>,
+}
+
+/// What Claude is given back after a compaction. It takes about 10,000
+/// characters from one hook and puts a longer text in a file, so several are
+/// registered, each for one part.
+#[derive(Default)]
+struct Restore {
+    token: String,
+    /// The callbacks that came, by part, and the request of those that wait.
+    came: [Option<Value>; RESTORE_PARTS],
+    /// What each part says, once the core answered.
+    parts: Option<Vec<String>>,
+    /// The parts that Claude was handed.
+    handed: usize,
+}
+
+/// Enough for the record, the goal, the requests of the turn and the owner's
+/// files, each at its bound.
+const RESTORE_PARTS: usize = 8;
+const RESTORE_PART: usize = 9_500;
+
+/// The text in parts of at most [`RESTORE_PART`] bytes, cut at line ends.
+/// `None`: it does not fit in the hooks there are.
+fn in_parts(text: &str) -> Option<Vec<String>> {
+    let mut parts = vec![String::new()];
+    for line in text.split_inclusive('\n') {
+        let mut rest = line;
+        while !rest.is_empty() {
+            let last = parts.last_mut()?;
+            if !last.is_empty() && last.len() + rest.len() > RESTORE_PART {
+                parts.push(String::new());
+                continue;
+            }
+            let mut end = rest.len().min(RESTORE_PART);
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            last.push_str(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    let n = parts.len();
+    if n > 1 {
+        for (i, part) in parts.iter_mut().enumerate() {
+            part.insert_str(
+                0,
+                &format!("[Given back after the compaction, part {} of {n}]\n", i + 1),
+            );
+        }
+    }
+    (n <= RESTORE_PARTS).then_some(parts)
 }
 
 /// The most picture bytes one message carries, as in the old engine. Claude
@@ -298,6 +354,7 @@ impl Sdk {
         self.cancels = false;
         self.background.clear();
         self.over.clear();
+        (self.restore, self.hooked) = (None, false);
         self.agents.clear();
         self.inside.clear();
         self.ends.clear();
@@ -395,7 +452,9 @@ impl Sdk {
             "request": { "subtype": "initialize", "hooks": {
                 "PreToolUse": [{ "matcher": null, "hookCallbackIds": ["tool"] }],
                 "Stop": [{ "matcher": null, "hookCallbackIds": ["stop"] }],
-                "UserPromptSubmit": [{ "matcher": null, "hookCallbackIds": ["prompt"] }] } } });
+                "UserPromptSubmit": [{ "matcher": null, "hookCallbackIds": ["prompt"] }],
+                "SessionStart": [{ "matcher": "compact", "timeout": daimon_adapter_kit::RESTORE_HOOK_S,
+                    "hookCallbackIds": (0..RESTORE_PARTS).map(|n| format!("restore{n}")).collect::<Vec<_>>() }] } } });
         if !p.send(&init) {
             return Err("the harness does not read".into());
         }
@@ -1012,11 +1071,12 @@ impl Sdk {
         }
     }
 
-    fn respond(&mut self, id: &Value, response: &Value) {
-        if let Some(p) = self.proc.as_mut() {
+    /// False: Claude no longer reads.
+    fn respond(&mut self, id: &Value, response: &Value) -> bool {
+        self.proc.as_mut().is_some_and(|p| {
             p.send(&json!({ "type": "control_response",
-                "response": { "subtype": "success", "request_id": id, "response": response } }));
-        }
+                "response": { "subtype": "success", "request_id": id, "response": response } }))
+        })
     }
 
     /// Its seat may be out since the turn began, or the pool cannot say. A
@@ -1067,6 +1127,84 @@ impl Sdk {
         self.respond(&json!(token), &r);
     }
 
+    /// A hook that runs once Claude compacted, before its model goes on, asks
+    /// for its part of what that lost.
+    fn restore_asked(&mut self, part: usize, v: &Value) -> Vec<Native> {
+        let (id, input) = (&v["request_id"], &v["request"]["input"]);
+        // A subagent's own compaction is not the session's.
+        let session = input["agent_id"].is_null();
+        if input["source"] != "compact" || !session || part >= RESTORE_PARTS {
+            self.respond(id, &json!({}));
+            return Vec::new();
+        }
+        if let Some(r) = self.restore.as_mut().filter(|r| r.came[part].is_none()) {
+            r.came[part] = Some(id.clone());
+            if r.parts.is_some() {
+                return self.hand_over(part).into_iter().collect();
+            }
+            return Vec::new();
+        }
+        // The first of its hooks: another compaction.
+        let token = id.as_str().unwrap_or_default().to_string();
+        let before = self.restore.replace(Restore {
+            token: token.clone(),
+            ..Restore::default()
+        });
+        for id in before
+            .filter(|r| r.parts.is_none())
+            .iter()
+            .flat_map(|r| r.came.iter().flatten())
+        {
+            self.respond(id, &json!({}));
+        }
+        if let Some(r) = self.restore.as_mut() {
+            r.came[part] = Some(id.clone());
+        }
+        self.hooked = true;
+        vec![Native::Compacted, Native::RestoreAsk(token)]
+    }
+
+    /// Hands Claude one part of what the core answered. A hook may come only
+    /// once the one before it was answered, so none waits for the others; that
+    /// all were handed over is told with the last one.
+    fn hand_over(&mut self, part: usize) -> Option<Native> {
+        let r = self.restore.as_ref()?;
+        let (id, parts) = (r.came[part].clone()?, r.parts.as_ref()?);
+        let (text, n) = (parts.get(part).cloned(), parts.len());
+        let sent = self.respond(&id, &bridge::restore_answer(text.as_deref()));
+        let r = self.restore.as_mut()?;
+        r.handed += usize::from(sent && text.is_some());
+        (sent && text.is_some() && r.handed == n).then(|| Native::RestoreTaken(r.token.clone()))
+    }
+
+    /// The hooks of a compaction are over: what one of them did not come for
+    /// is given to no later compaction, and was not given.
+    fn restore_over(&mut self) {
+        let left = self.restore.take().filter(|r| r.parts.is_none());
+        for id in left.iter().flat_map(|r| r.came.iter().flatten()) {
+            self.respond(id, &json!({}));
+        }
+    }
+
+    pub fn answer_restore(&mut self, token: &str, text: Option<&str>) -> Handed {
+        let Some(r) = self
+            .restore
+            .as_mut()
+            .filter(|r| r.token == token && r.parts.is_none())
+        else {
+            return Handed::Nothing;
+        };
+        let parts = text.and_then(in_parts);
+        let given = parts.is_some();
+        r.parts = Some(parts.unwrap_or_default());
+        let all = (0..RESTORE_PARTS).filter_map(|n| self.hand_over(n)).count() > 0;
+        match (all, given && self.proc.is_some()) {
+            (true, _) => Handed::All,
+            (_, true) => Handed::Underway,
+            _ => Handed::Nothing,
+        }
+    }
+
     pub fn translate(&mut self, generation: u64, v: &Value) -> Vec<Native> {
         if self
             .proc
@@ -1101,6 +1239,10 @@ impl Sdk {
                         out.extend(self.read(r["input"]["prompt"].as_str().unwrap_or_default()));
                         self.respond(&v["request_id"], &json!({}));
                     }
+                    (Some("hook_callback"), Some(id)) if id.starts_with("restore") => {
+                        let part = id["restore".len()..].parse().unwrap_or(RESTORE_PARTS);
+                        out.extend(self.restore_asked(part, v));
+                    }
                     // A subagent speaks to nobody: its tools are not held.
                     (Some("hook_callback"), Some("tool")) if r["input"]["agent_id"].is_null() => {
                         out.push(Native::ToolAsk {
@@ -1116,7 +1258,9 @@ impl Sdk {
                             &json!({ "behavior": "deny", "message": "no one can grant this here" }),
                         );
                     }
-                    _ => self.respond(&v["request_id"], &json!({})),
+                    _ => {
+                        self.respond(&v["request_id"], &json!({}));
+                    }
                 }
             }
             "control_response" => out.extend(self.stopped(&v["response"])),
@@ -1148,9 +1292,15 @@ impl Sdk {
                 self.idles = Some(v["state"] == "idle");
                 self.woken &= v["state"] != "idle";
             }
-            // Claude compacted its context (auto or /compact): the core
-            // gives the next prompt what the summary lost (#1802).
-            "system" if v["subtype"] == "compact_boundary" => out.push(Native::Compacted),
+            // Claude compacted its context (auto or /compact): what the
+            // summary lost goes with the next prompt (#1802), unless its
+            // hooks asked for it already.
+            "system" if v["subtype"] == "compact_boundary" => {
+                self.restore_over();
+                if !std::mem::take(&mut self.hooked) {
+                    out.push(Native::Compacted);
+                }
+            }
             "system"
                 if v["subtype"] == "task_notification"
                     || v["subtype"] == "background_tasks_changed" =>
@@ -1247,6 +1397,7 @@ impl Sdk {
                 }
             }
             "result" => {
+                self.restore_over();
                 self.working = false;
                 self.woken = false;
                 let ids: Vec<&str> = v["user_message_uuids"]
