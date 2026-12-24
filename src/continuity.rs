@@ -7,8 +7,9 @@
 //! file present with its digest. 'restore' writes a bundle into an empty
 //! scratch store created by this engine, for the isolated restore check.
 //! None of these writes the source store or calls the owner socket. 'goals'
-//! reads a conversation's goals; 'goal-clear' clears them, and is the one that
-//! writes it, only while that conversation moves (`continuity/goals.rs`).
+//! reads a conversation's goals; 'goal-clear' clears them, only while
+//! that conversation moves, and 'goal-restore' puts them back when it did not:
+//! those two write it (`continuity/goals.rs`).
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
@@ -3211,6 +3212,7 @@ const USAGE: &str = "Usage:
   continuity prepare-r2 --config CFG --topic CHAT:THREAD
   continuity goals --config CFG --topic CHAT:THREAD
   continuity goal-clear --config CFG --topic CHAT:THREAD
+  continuity goal-restore --config CFG --topic CHAT:THREAD --from GOALS --move ID
 Every write must leave the storage floor free (default 100 GiB).";
 
 struct Args {
@@ -3368,6 +3370,7 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
         }
         "goals" => print(&goals::read(&args)?),
         "goal-clear" => print(&goals::clear(&args)?),
+        "goal-restore" => print(&goals::restore(&args)?),
         "snapshot" => {
             let out = PathBuf::from(args.options.get("out").context(USAGE)?);
             let bytes = snapshot(&store_path(&args)?, &out, floor(&args)?)?;

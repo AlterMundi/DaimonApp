@@ -417,7 +417,22 @@ class Host:
             record['alert'] = raised(self.entry.get('alerts'), record['alert'], f'topic-not-open-{at.name.removeprefix("daimon-t")}', code,
                                      f'The new Topic {at.name.removeprefix("daimon-")} {how.format(**(why or {}))}. What came to it is kept, and {told}.',
                                      action, 'topic_opening')
+            # A Topic that moved has no way back: whoever repairs is woken, a list is not enough.
+            woke = f'{at.name}:{record["since"]}:{cause}'
+            if record.get('moved') and cause != 'full' and record.get('woke') != woke:
+                moves = move_topic.Moves(self, sys.modules[__name__])
+                if moves.conf and self.wake(woke, moves.wakes(moves.last(record['conversation']), f'It {how}: {record["why"]}. The person was told that the message is kept.')):
+                    record['woke'] = woke
         self.sends(at, record)
+
+    def wake(self, dedup, text):
+        """A turn of whoever repairs (moves.repairs), once for each `dedup`. Whether it was given: it is tried again on the next tick."""
+        try:
+            self.flagged('alert', self.conf['moves']['repairs'], f'alert:topic_opening:{dedup}', text)
+            return True
+        except (Broken, KeyError, TypeError) as e:
+            self.troubles.append(f'who repairs could not be woken: {e}'[:300])
+            return False
 
     def sends(self, at, record):
         """Keeps the record, then gives its alert: one whose answer was lost is given again as it was."""

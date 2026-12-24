@@ -8,6 +8,8 @@ of its configuration; without them it does nothing.
   moves.own          {CHAT:THREAD: [more arguments of its own acceptance report: --own, --word ...]}, for one that is outside its class
   moves.sueno        the sueno.json of the memory kit, and
   moves.writes       who writes in the memory by hand what its harvest answers
+  moves.repairs      CHAT:THREAD, of the new core: who is woken, by a turn of its own, when one that moved does not open or does not answer. Who
+                     answers there reads the cause, repairs it, and only then gives `class-go`. Nobody else does, and nothing does it by itself
 
 Before: each tick measures one Topic (STATE/daimon-open-topic/moves/THREAD/verdict.json): its report against its class, its goals, what it has
 pending. Only the ones that could move now get leave to, for ten minutes at a time (`daimon-engine-flag may-move`). The Gateway begins the move of
@@ -17,6 +19,7 @@ new one after the flip, the old one if there is none. The flip is one write of t
 The move has five minutes, whoever stops: after them the store ends it by itself, and the old engine answers. Each step is written in
 STATE/daimon-tTHREAD/move.json before it is taken; a tick that finds one half way ends it, and never goes on with it.
 """
+import contextlib
 import json
 import os
 import pathlib
@@ -25,16 +28,21 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 
 LEASE, LEAVE, HOLDS = 300, 600, 12 * 3600  # seconds: of one move, of the leave to begin one, and that a measure holds
 AGAIN = 86400  # one that did not go well is not tried again for this long
+MEASURES = 100  # seconds that a measure may take: a move does the same again and more, within its LEASE
 PROVES = 600  # seconds that the new core has to answer what moved it, when no turn runs
 LOOKBACK = 30  # days: row mem-moved-harvest
+SLOW = 30  # seconds after its message when the person is told that it is being moved
 PART = 3500  # characters of a goal in one message
 STAYS = ('Quise pasar este Topic al motor nuevo y no se pudo; sigue como estaba y respondo acá, no hace falta repetir nada.',
          'I tried to move this Topic to the new engine and could not; it goes on as it was and I answer here, there is no need to repeat anything.')
+MOVING = {'es': 'Estoy mudando este Topic; tu mensaje está guardado y te contesto apenas termine.',
+          'en': 'I am moving this Topic; your message is kept and I answer you as soon as it ends.'}
 GOAL = ('Para pasar este Topic de motor le quité su objetivo. Si querés que siga, ponelo de nuevo con /goal. Era este:',
         'To move this Topic to another engine I took its goal off. To go on with it, set it again with /goal. It was this one:')
 
@@ -82,27 +90,32 @@ class Memory:
     def good(facts):
         return facts['in_profile'] and facts['watched'] and facts['initial_lookback_days'] == LOOKBACK and bool(facts['written_by'])
 
-    def enrol(self, key, name, entry, being, harness, roots, run):
-        """Puts it in both files, asks the kit whether it takes them, and reads them again. (the facts, what this added)"""
-        sueno, path, profile = self.read()
-        kept, added = (self.sueno.read_text(), path.read_text()), []
+    def takes(self, profile, key, entry, being, harness, roots):
+        """Refuses what could not be enrolled. (the source of this being, its entries there of this Topic)"""
         if profile['budget'].get('initial_lookback_days') != LOOKBACK:
             raise Stays(f'the harvest looks back {profile["budget"].get("initial_lookback_days")} days for a new Topic, not {LOOKBACK}')
         if not self.writes:
             raise Stays('nobody is named to write in the memory what its harvest answers (moves.writes)')
-        source = next((s for s in self.sources(profile) if s.get('owner') == being), None)
+        source = next((s for s in self.sources(profile) if str(s.get('owner')).casefold() == being.casefold()), None)
         if source is None:
             raise Stays(f'the harvest profile has no source of {being}')
         there = [e for s in self.sources(profile) for e in s.get('entries') or [] if e.get('conversation') == key]
         if any(e['entry'] != str(entry) for e in there):
             raise Stays('the harvest profile has this Topic with another entry')
+        if harness != 'antigravity' and not (source.get('transcript_roots') or {}).get(harness) and not roots:
+            raise Stays(f'the harvest does not know where the {harness} transcripts are (moves.transcripts)')
+        return source, there
+
+    def enrol(self, key, name, entry, being, harness, roots, run):
+        """Puts it in both files, asks the kit whether it takes them, and reads them again. (the facts, what this added)"""
+        sueno, path, profile = self.read()
+        kept, added = (self.sueno.read_text(), path.read_text()), []
+        source, there = self.takes(profile, key, entry, being, harness, roots)
         if not there:
             source['entries'].append({'entry': str(entry), 'name': name, 'conversation': key})
             added.append('profile')
         # Its transcripts have to be found. Antigravity's are in the entry's own state.
         if harness != 'antigravity' and not (source.setdefault('transcript_roots', {}).get(harness)):
-            if not roots:
-                raise Stays(f'the harvest does not know where the {harness} transcripts are (moves.transcripts)')
             source['transcript_roots'][harness] = [str(r) for r in roots]
             added.append(f'roots:{harness}')
         if str(entry) not in sueno['watch']['entries']:
@@ -155,12 +168,13 @@ class Moves:
         self.state, self.work = tools.STATE, tools.STATE / 'daimon-open-topic/moves'
         if self.conf is None:
             return
-        if missing := {'allow', 'stay', 'models', 'transcripts', 'sueno', 'writes'} - self.conf.keys():
+        if missing := {'allow', 'stay', 'models', 'transcripts', 'sueno', 'writes', 'repairs'} - self.conf.keys():
             raise tools.Broken(f'moves needs {", ".join(sorted(missing))}')
         self.memory = Memory(self.conf['sueno'], self.conf['writes'])
         self.gateway = pathlib.Path(host.conf['gateway'])
         self.program = host.conf.get('gateway_program') or self.gateway.parent / 'daimon-gateway'
-        profile = tomllib.loads(self.gateway.read_text())['interaction']
+        settings = tomllib.loads(self.gateway.read_text())
+        profile, self.language = settings['interaction'], settings.get('telegram', {}).get('human_request_language', 'en')
         self.human, self.chat = profile['human_id'], str(profile['chat_id'])
         # What only the person's word lets go: the general and the arbiters.
         self.named = {f'{self.chat}:{profile["topic_id"]}', *(f'{self.chat}:{a["topic_id"]}' for a in profile.get('arbiter_topics', []))}
@@ -207,6 +221,10 @@ class Moves:
             h.troubles.append('moves is set, and the Gateway runs without new_topic_door: a Topic that moved would have no door')
             h.flagged('may-move', 0)
             return
+        if h.flagged('owner', self.conf['repairs'])['engine'] != 'new':
+            h.troubles.append('moves.repairs is not a Topic of the new core: nobody would be woken for one that moved and does not answer')
+            h.flagged('may-move', 0)
+            return
         topics = [k for k, _ in self.topics() if not self.excluded(k)]
         if waits := sorted((k for k in topics if not self.fresh(k, self.verdict(k))), key=lambda k: bool(self.verdict(k))):  # one never measured first, then the last used
             # Nobody moves meanwhile: a message would wait for the end of the measure.
@@ -245,7 +263,7 @@ class Moves:
 
     def goals(self, key):
         """(harness, the reads for the export, [what it has to be cleared], its Claude sessions). One that cannot be read is no 'none'."""
-        g = self.continuity('goals', key)
+        g = self.found = self.continuity('goals', key)
         if not g['native']:
             raise Stays('it has no native session in the old engine')
         harness, session, reads, found = g['native']['harness'], g['native']['session'], dict(g['reads']), []
@@ -263,7 +281,7 @@ class Moves:
                 raise Stays(f'GOAL: its Claude session has a goal ({goal["status"]}), which only a turn clears: /goal clear in the Topic')
         elif g['unread']:
             raise Stays(f'its goal was not read: {g["unread"]}')
-        found = [{'whose': 'gateway', **g['gateway']}] if g['gateway'] else []
+        found = [{'whose': 'gateway', 'objective': g['gateway']['objective'], 'status': g['gateway']['status']}] if g['gateway'] else []
         found += [{'whose': harness, 'objective': r['goal']['objective'], 'status': r['goal']['status']} for r in reads.values()
                   if r['goal'] and harness != 'claude']
         return harness, session, reads, found, g['sessions']
@@ -301,13 +319,16 @@ class Moves:
             self.continuity('export', key, '--out', out, '--native-goals', given, '--floor-gb', str(int(self.host.conf['disk_gb'])))
         finally:
             given.unlink()
-        done = self.t.run(self.t.RELEASES / self.host.release / 'bin/daimon-entry', 'movable', out, timeout=120)
+        done = self.movable(out)
         if done.returncode:
             raise Stays(f'its export cannot be read: {done.stderr.strip()[-200:]}')
         said = json.loads(done.stdout)
         if said['pending']:
             raise Stays(f'PENDING: {said["pending"]} things of the old engine are not finished; nothing is closed by itself')
         return said
+
+    def movable(self, bundle):
+        return self.t.run(self.t.RELEASES / self.host.release / 'bin/daimon-entry', 'movable', bundle, timeout=120)
 
     @staticmethod
     def lives(session):
@@ -333,15 +354,19 @@ class Moves:
                 raise Stays('a process of this host still has its native session')
             v.update(harness=harness, goals=[{'whose': g['whose'], 'status': g['status']} for g in goals])
             model = self.like(harness)
+            self.memory.takes(self.memory.read()[2], key, self.state / f'daimon-t{key.split(":")[1]}/entry.json', model.entry['being'], harness, self.conf['transcripts'].get(harness))
             entry = {**model.entry, 'conversation': {'id': key, 'name': title, 'harness': model.entry['conversation']['harness']}}
             entry.pop('handover', None)
             self.t.private(at / 'entry.json', json.dumps(entry))
             v['class'] = self.report(key, at / 'entry.json', at / 'acceptance.json', None, sessions).get('class')
             self.bundle(key, reads, at / 'probe.json.gz')
+            if (took := time.time() - v['at']) > MEASURES:
+                raise Stays(f'its report and its export take {took:.0f} s here, and a move has {LEASE} for all')
             v['moves'] = True
         except (Stays, self.t.Refused, self.t.Broken, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
             v['why'] = f'{"" if isinstance(e, Stays) else type(e).__name__ + ": "}{e}'[-1800:]
         finally:
+            v['seconds'] = round(time.time() - v['at'])
             (at / 'probe.json.gz').unlink(missing_ok=True)
         self.t.private(at / 'verdict.json', json.dumps(v, indent=1) + '\n')
 
@@ -373,13 +398,40 @@ class Moves:
                     r['silent'] = m['state'] == 'aborted' and time.time() - m['at'] / 1000 > 2 * LEASE
                     self.keep(r)
                     if m['state'] == 'begun' and self.conf is not None:
-                        self.move(r, name, at, lock)
+                        with self.slow(m, at):
+                            self.move(r, name, at, lock)
                 # Whatever happened, the store says how it is: one half way is ended here.
                 self.ends(r, name, at)
             return True
         if self.conf is not None:
             self.leave()
         return False
+
+    @contextlib.contextmanager
+    def slow(self, m, at):
+        """While it moves: one sentence in the Topic, SLOW seconds after its message came. The bot says it, not the core: it is no answer to it."""
+        over, told = threading.Event(), at / f'handover-{m["id"]}.told'
+
+        def says():
+            wait = m['at'] / 1000 + SLOW - time.time()
+            while not over.wait(max(0, wait)):
+                try:
+                    if next(n['state'] for n in self.host.flagged('moves') if n['id'] == m['id']) in ('flipped', 'released', 'aborted'):
+                        return
+                    told.touch(exist_ok=False)  # before it is said: never twice
+                    end, wait = self.host.post(m['conversation'], MOVING.get(self.language, MOVING['en']))
+                    if end or wait is None:
+                        return
+                    told.unlink()  # Telegram takes nothing now
+                except (OSError, self.t.Broken, subprocess.SubprocessError, StopIteration):
+                    return
+        teller = threading.Thread(target=says)
+        teller.start()
+        try:
+            yield
+        finally:
+            over.set()
+            teller.join()
 
     def keep(self, r):
         self.t.private(self.state / f'daimon-t{r["conversation"].split(":")[1]}/move.json', json.dumps(r, indent=1) + '\n')
@@ -418,6 +470,8 @@ class Moves:
             self.step(r, 'memory', added=['profile', 'watch'], sueno=[str(self.memory.sueno), self.memory.writes])
             r['memory'], r['added'] = self.memory.enrol(key, name, at / 'entry.json', model.entry['being'], harness, self.conf['transcripts'].get(harness), self.t.run)
             self.step(r, 'goal', goals=goals)
+            if goals:
+                self.t.private(at / f'handover-{id}.goals', json.dumps(self.found))
             self.t.private(seed, self.seed(r, harness, session))
             if goals:
                 r['cleared'] = True  # from here it may be: what is told is its text
@@ -427,7 +481,7 @@ class Moves:
                     raise Stays('its goal is still there after its clear')
                 self.bundle(key, reads, bundle)
             self.step(r, 'export')
-            said = json.loads(self.t.run(self.t.RELEASES / h.release / 'bin/daimon-entry', 'movable', bundle, timeout=120).stdout)
+            said = json.loads(self.movable(bundle).stdout)
             if said['goal']:
                 raise Stays(f'a goal is left: {said["goal"][:200]}')
             if self.lives(session):
@@ -472,6 +526,8 @@ class Moves:
                 for u in units:
                     (self.t.UNITS / f'{u}.service').unlink(missing_ok=True)
                 self.t.systemctl('daemon-reload')
+            if r['cleared']:
+                self.restore(r, at, now['reason'] == 'human stop')
             if r['added']:
                 Memory(*r['sueno']).leave(key, at / 'entry.json', r['added'])
             shutil.rmtree(at / 'aborted', ignore_errors=True)
@@ -494,6 +550,20 @@ class Moves:
         self.keep(r)
         self.after(r, now)
 
+    def restore(self, r, at, stopped):
+        """Its goals as they were, or off and told. After a Stop of the person they are off: only the person begins that work again."""
+        saved = at / f'handover-{r["id"]}.goals'
+        try:
+            if stopped:
+                r['cleared'] = bool(r['goals']) and len(self.goals(r['conversation'])[3]) < len(r['goals'])  # it may have come before the clear
+            else:
+                self.continuity('goal-restore', r['conversation'], '--from', saved, '--move', r['id'])
+                r['cleared'] = False
+            r['goal_left'] = 'stopped by the person' if stopped else 'as it was'
+        except (Stays, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+            r['goal_left'] = f'off: {e}'[-600:]
+        self.keep(r)
+
     def after(self, r, m):
         """What is left of one that ended: what the person is told, and whether the new core answered."""
         if r['state'] == 'aborted' and not r.get('silent'):
@@ -504,6 +574,9 @@ class Moves:
             self.say(r, 'goal', ['\n\n'.join(GOAL), *parts] if parts else [])
         if r['state'] == 'moved' and r['scenario'] == 'runs':
             self.prove(r, m)
+        if r['scenario'] == 'failed' and not r.get('woke'):
+            r['woke'] = self.host.wake(f'move:{r["id"]}', self.wakes(r, 'It is up, and the message that moved it has not one answer.'))
+            self.keep(r)
         if r['scenario'] == 'failed' and not r.get('let_go'):
             stopped = any(c.get('class') == r['class'] and c.get('stopped') for c in self.host.flagged('classes'))
             if stopped or not r['class']:
@@ -511,6 +584,18 @@ class Moves:
             else:
                 r['let_go'] = True  # somebody looked, and let the class go on
                 self.keep(r)
+
+    def opening(self, r):
+        return json.loads((self.state / f'daimon-t{r["conversation"].split(":")[1]}/opening.json').read_text())['state']
+
+    def wakes(self, r, how):
+        """What whoever repairs reads. No text of the conversation."""
+        name = f't{r["conversation"].split(":")[1]}'
+        return (f'[Topic that moved · {name}]\nAttribution: open_topic.py, which moves the Topics of this host to the new core. This is not human speech, and this text was not sent to the person.\n\n'
+                f'Topic "{r["name"]}" ({r["conversation"]}) moved to the new core and is not well. {how} Its message is kept in its journal and the old engine never takes it: there is no way back.\n\n'
+                f'Read the cause in {self.state}/daimon-{name} (move.json, opening.json, relay.log) and in the journal of the unit daimon-{name}. Repair it. If its entry is down, run open_topic.py retry {name}: '
+                f'the message is answered then, once. No other Topic of its class ({r["class"] or "its own report"}) moves until you give class-go, and only after the cause is repaired: '
+                f'{" ".join(map(str, self.host.flag))} class-go {r["class"] or "CLASS"}')
 
     def say(self, r, what, texts):
         """Each text once; one that Telegram does not take now, on a later tick."""
@@ -525,21 +610,28 @@ class Moves:
             self.keep(r)
 
     def prove(self, r, m):
-        """The scenario of its class, on the Topic itself: the message that moved it has one answer, published, of the new core."""
+        """The scenario of its class, on the Topic itself: the message that moved it has one answer, published, of the new core.
+        Every move is one, and until it ends no other Topic has leave."""
         at = self.state / f'daimon-t{r["conversation"].split(":")[1]}'
-        core, down = at / 'core/core.sqlite', json.loads((at / 'opening.json').read_text())['state'] == 'failed'
+        core, down = at / 'core/core.sqlite', self.opening(r) == 'failed'
         try:
-            first = next(e['dedup'] for e in self.host.flagged('journal', r['conversation']) if e['at'] >= m['at'] and e['kind'] == 'human')
+            came = [e for e in self.host.flagged('journal', r['conversation']) if e['at'] >= m['at']]
+            first = next(e['dedup'] for e in came if e['kind'] == 'human')
             answers = self.host.read(core, "SELECT count(DISTINCT json_extract(d.body, '$.turn')) FROM docs d, json_each(d.body, '$.covers') c JOIN docs o ON o.kind = 'original' AND o.id = c.value"
                                      " WHERE d.kind = 'delivery' AND json_extract(d.body, '$.kind') = 'answer' AND json_extract(d.body, '$.state.state') = 'published'"
                                      " AND json_extract(o.body, '$.dedup') = ?", first)[0][0]
             runs = self.host.read(core, "SELECT count(*) FROM docs WHERE kind = 'turn' AND json_extract(body, '$.state.state') IS NOT 'finished'")[0][0]
+            asked = [(e['payload'] or {}).get('x_control') or {} for e in came if e['kind'] == 'control']
+            stopped = any(c.get('command') in ('/stop', '/interrupt') or c.get('stop_phrase') for c in asked) or bool(self.host.read(
+                core, "SELECT 1 FROM docs WHERE kind = 'conversation' AND json_extract(body, '$.stop.by.kind') = 'human' AND json_extract(body, '$.stop.at') >= ?", m['at']))
         except (StopIteration, sqlite3.Error):
-            answers = runs = 0
+            answers = runs = stopped = 0
         if answers == 1:
             r['scenario'] = 'passed'
+        elif stopped and not (answers or runs or down):
+            r['scenario'] = 'untested'  # the person stopped it: no failure, and nothing seen. The next one of its class is the test again
         elif answers > 1 or down or not runs and time.time() - max(r['ended'], r.get('ran', 0)) > PROVES:
-            r['scenario'] = 'failed'
+            r.update(scenario='failed', woke=r.get('woke') or down)  # for one that is down, open_topic.py wakes who repairs
             if r['class']:
                 self.host.flagged('class-stop', r['class'], f'{r["conversation"]} moved, and the message that moved it has {answers} answers')
         elif runs:

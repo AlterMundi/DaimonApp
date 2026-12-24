@@ -34,7 +34,7 @@ class Kit(unittest.TestCase):
         self.m = Memory(self.sueno, 'somebody')
 
     def enrol(self, code=0, roots=('/t',), key=KEY):
-        return self.m.enrol(key, 't60', self.entry, 'b', 'codex', roots, lambda *a, **k: done(code, err='no'))
+        return self.m.enrol(key, 't60', self.entry, 'B', 'codex', roots, lambda *a, **k: done(code, err='no'))
 
     def same(self):
         return [json.loads(p.read_text()) for p in (self.profile, self.sueno)] == self.before
@@ -75,16 +75,27 @@ class Host:
     def __init__(self, at, conf):
         self.at, self.conf, self.troubles, self.given, self.stops = at, conf, [], None, []
         self.classes, self.gateway_on, self.no_room = [], True, None
-        self.entry = {}
+        self.flag, self.entry, self.journal, self.woken, self.posted = ['flag', 'store'], {}, [], [], []
+
+    def wake(self, dedup, text):
+        self.woken.append((dedup, text))
+        return True
+
+    def post(self, key, text):
+        self.posted.append(text)
+        return 'said', None
 
     def flagged(self, what, *args):
+        if what == 'owner':
+            return {'engine': 'new' if args[0] == '100:9' else 'old'}
         if what == 'new-topics':
             return {'gateway': self.gateway_on}
         if what == 'may-move':
             self.given = list(args[1:])
         if what == 'class-stop':
             self.stops.append(args)
-        return {'owners': [[{'id': '100:9'}, {'engine': 'new'}]], 'classes': self.classes, 'journal': [{'dedup': 'tg:5', 'at': 1000, 'kind': 'human'}]}.get(what)
+        return {'owners': [[{'id': '100:9'}, {'engine': 'new'}]], 'classes': self.classes, 'journal': [{'dedup': 'tg:5', 'at': 1000, 'kind': 'human'}, *self.journal],
+                'moves': [{'id': 'hv', 'state': 'at_rest'}]}.get(what)
 
     def full(self):
         return self.no_room
@@ -103,7 +114,7 @@ class Which(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(at / 'old')) as db, db:
             db.executescript('CREATE TABLE sessions(id INTEGER, chat_id INTEGER, thread_id INTEGER, session_title TEXT, creator_user_id INTEGER, updated_at TEXT); CREATE TABLE turns(id, session_id)')
             db.executemany("INSERT INTO sessions VALUES(?, 100, ?, 'T' || ?, 7, printf('%03d', ?))", [(t, t, t, t) for t in (1, 2, 9, 60, 61, 62)])
-        self.at, moves = at, {'allow': [], 'stay': ['100:62'], 'models': {}, 'transcripts': {'claude': [str(at / 'claude')]}, 'sueno': '/s', 'writes': 'w'}
+        self.at, moves = at, {'allow': [], 'stay': ['100:62'], 'models': {}, 'transcripts': {'claude': [str(at / 'claude')]}, 'sueno': '/s', 'writes': 'w', 'repairs': '100:9'}
         self.host = Host(at, {'moves': moves, 'gateway': str(at / 'gateway.toml'), 'old_store': str(at / 'old'), 'disk_gb': 0})
         self.moves = Moves(self.host, open_topic)
         self.measured = []
@@ -155,6 +166,10 @@ class Which(unittest.TestCase):
         self.host.gateway_on = False
         self.moves.leave()
         self.assertIn('new_topic_door', self.host.troubles[0])
+        self.host.gateway_on, self.host.no_room, self.host.given = True, None, None
+        self.moves.conf = {**self.moves.conf, 'repairs': '100:60'}
+        self.moves.leave()
+        self.assertEqual(self.host.given, [], 'who repairs would not be woken')
 
     def claude(self, goal, code=0):
         root = self.at / 'claude/project'
@@ -177,6 +192,8 @@ class Which(unittest.TestCase):
         with self.assertRaisesRegex(Stays, 'not there'):
             self.moves.goals(KEY)
 
+    stop = None
+
     def proved(self, answers, state='open', turn='finished', **more):
         r = self.record(60, **more)
         at = self.at / 'daimon-t60'
@@ -187,6 +204,7 @@ class Which(unittest.TestCase):
             db.execute('CREATE TABLE docs(kind, id, body)')
             db.execute("INSERT INTO docs VALUES('original', 'o1', ?)", (json.dumps({'dedup': 'tg:5'}),))
             db.execute("INSERT INTO docs VALUES('turn', 't1', ?)", (json.dumps({'state': {'state': turn}}),))
+            db.execute("INSERT INTO docs VALUES('conversation', '100:60', ?)", (json.dumps({'stop': self.stop}),))
             for n in range(answers):
                 for part in (0, 1):  # an answer in two parts is one
                     db.execute("INSERT INTO docs VALUES('delivery', ?, ?)", (f'd{n}{part}', json.dumps({'kind': 'answer', 'turn': f't{n}', 'covers': ['o1'], 'state': {'state': 'published'}})))
@@ -202,6 +220,46 @@ class Which(unittest.TestCase):
         self.assertEqual(self.proved(2), 'failed')
         self.assertEqual(self.proved(0, state='failed'), 'failed')
         self.assertEqual({s[0] for s in self.host.stops}, {'class:a'})
+
+    def test_a_stop_of_the_person_is_no_failure_and_no_proof(self):
+        self.stop = {'by': {'kind': 'human', 'id': '7'}, 'at': 2000}
+        self.assertEqual(self.proved(0), 'untested')
+        self.assertEqual(self.proved(0, turn='running'), 'runs', 'until the turn ended')
+        self.assertEqual(self.proved(1), 'passed', 'it was answered all the same')
+        self.assertEqual((self.proved(2), self.proved(0, state='failed')), ('failed', 'failed'))
+        self.host.stops.clear()
+        self.stop['at'] = 500
+        self.assertEqual(self.proved(0), 'runs', 'one from before the move')
+        self.stop = {'by': {'kind': 'module', 'name': 'brake'}, 'at': 2000}
+        self.assertEqual(self.proved(0), 'runs', 'not of a person')
+        self.stop, self.host.journal = None, [{'dedup': 'tg:6', 'at': 1500, 'kind': 'control', 'payload': {'x_control': {'command': '/stop', 'args': ''}}}]
+        self.assertEqual(self.proved(0), 'untested', 'one that was resumed since')
+        self.assertEqual(self.host.stops, [])
+        self.verdict('100:61')
+        self.record(60, scenario='untested', ended=time.time())
+        self.moves.measure = lambda *_: None
+        self.moves.leave()
+        self.assertIn('100:61', self.host.given, 'the next one of its class is the test')
+
+    def test_who_repairs_is_woken_once_for_one_that_is_up_and_did_not_answer(self):
+        self.proved(0, ended=1)
+        for _ in range(2):
+            self.moves.after(json.loads((self.at / 'daimon-t60/move.json').read_text()), {'at': 1000})
+        [(dedup, text)] = self.host.woken
+        self.assertEqual(dedup, 'move:hv')
+        self.assertIn('class-go class:a', text)
+
+    def test_the_wait_is_said_once_and_only_while_it_moves(self):
+        at = self.at / 'daimon-t60'
+        at.mkdir()
+        m = {'id': 'hv', 'state': 'begun', 'conversation': KEY, 'at': (time.time() - 60) * 1000}
+        for _ in range(2):
+            with self.moves.slow(m, at):
+                time.sleep(0.2)
+        self.assertEqual(self.host.posted, [move_topic.MOVING['en']])
+        with self.moves.slow({**m, 'id': 'other', 'at': time.time() * 1000}, at):
+            pass
+        self.assertEqual(len(self.host.posted), 1, 'a quick one says nothing')
 
     def test_a_process_with_its_native_session_is_seen(self):
         name = f'session-{os.getpid()}-{time.time_ns()}'

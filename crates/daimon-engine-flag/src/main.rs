@@ -41,6 +41,7 @@
 //! daimon-engine-flag STORE abort ID REASON
 //! daimon-engine-flag STORE stop KEY
 //! daimon-engine-flag STORE admit KEY old|new ENTRY human|return|control DEDUP PAYLOAD_JSON
+//! daimon-engine-flag STORE alert KEY DEDUP TEXT
 //! daimon-engine-flag STORE recover
 //! ```
 //!
@@ -59,6 +60,10 @@
 //! the class of one that a person opens. `accepted` gives a handover that began
 //! without a report its acceptance: that of the topic's class, or, with a report
 //! of its own (`--own`), the topic's alone.
+//!
+//! `alert` gives a conversation something to act on, as the alerts module's
+//! message: it waits in the journal of whichever engine owns it and begins a
+//! turn there. The same DEDUP is given once.
 
 #![forbid(unsafe_code)]
 
@@ -273,6 +278,14 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
             let payload: Value = serde_json::from_str(arg(args, 6)?).map_err(|e| e.to_string())?;
             value(store.admit(&key()?, receiving, entry, kind, arg(args, 5)?, &payload, t))
         }
+        "alert" => value(store.journal_for_owner(
+            &key()?,
+            daimon_engine_flag::EntryPoint::Alert,
+            daimon_engine_flag::IngressKind::Return,
+            arg(args, 2)?,
+            &json!({"module": "alerts", "kind": "alert", "dedup": arg(args, 2)?, "text": arg(args, 3)?}),
+            t,
+        )),
         "recover" => value(store.recover(t)),
         other => Err(format!("unknown command {other}")),
     }

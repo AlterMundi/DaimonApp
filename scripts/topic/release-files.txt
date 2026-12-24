@@ -1,5 +1,6 @@
 scripts/topic/open_topic.py
 scripts/topic/move_topic.py
+scripts/topic/move_dry.py
 scripts/topic/owed.py
 scripts/topic/deploy-topic.sh
 scripts/topic/topic-switch.sh
