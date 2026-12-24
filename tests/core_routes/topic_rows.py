@@ -32,6 +32,7 @@ import json
 import os
 import pathlib
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -382,6 +383,12 @@ def another_version():
         wait('the answer', lambda: settled(x, 'Work three'))
         time.sleep(6)
         assert len(published(x)) == 1, 'an alert for each start'
+        # It is no reason not to go back to an earlier entry.
+        x.entry.kill()
+        x.entry.wait(10)
+        p = subprocess.run([str(BIN / 'daimon-entry'), 'rollback-check', str(x.root / 'entry.json')], capture_output=True, text=True, timeout=60)
+        assert json.loads(p.stdout) == {'ok': True, 'blockers': []}, p.stdout
+        assert 'harness_version' not in (x.root / 'entry' / 'alerts.json').read_text()
         (state / 'claude-version').unlink()
         x.restart()
         x.say('Work four')

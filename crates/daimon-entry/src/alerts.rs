@@ -161,6 +161,9 @@ pub(crate) struct Active {
     /// The bounded reason class it opened with (what the person is told).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// For a harness's version: the harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
     /// The general this incident's notices go to, decided with its open and
     /// kept for its whole life, its resolution included (#1848 r3): `to`
     /// None with `pinned` is a decision to tell no general. A general named
@@ -426,15 +429,18 @@ fn turns_failing(
 
 /// Another version than the qualified one, from the harness's `report`: the two,
 /// and in a second line what the adapter says to do about it. With no report
-/// since the adapter started, an open episode stays as it is.
-pub(crate) fn version(report: Option<&Value>, state: &State) -> Option<String> {
+/// since the adapter started, an open episode stays as it is, while the
+/// conversation is `on` the harness it is of.
+pub(crate) fn version(report: Option<&Value>, state: &State, on: Option<&str>) -> Option<String> {
     if let Some(r) = report {
         crate::status::other_version(r).map(|(runs, qualified)| {
             let todo = r["requalify"].as_str().unwrap_or_default();
             format!("{runs} runs, {qualified} is qualified\n{todo}")
         })
     } else {
-        state.active.get(&Kind::HarnessVersion)?.reason.clone()
+        let open = state.active.get(&Kind::HarnessVersion)?;
+        let moved = on.is_some() && open.harness.is_some() && open.harness.as_deref() != on;
+        open.reason.clone().filter(|_| !moved)
     }
 }
 
@@ -602,6 +608,7 @@ pub(crate) fn decide(
                     .then_some(newest_failure)
                     .flatten(),
                 reason: Some(reason.clone()),
+                harness: None,
                 pinned: true,
                 to: topic.general.map(str::to_string),
             },
@@ -998,16 +1005,20 @@ pub(crate) fn run(
                 goal_after_ms,
             );
             let newest = newest_failure(&obs, &conv);
-            (found, newest, next, now)
+            let on = obs.conversations.iter().find(|c| c.id.as_str() == conv);
+            (found, newest, next, now, on.and_then(|c| c.harness.clone()))
         }) else {
             return;
         };
-        let (mut found, newest, mut next, at) = observed;
+        let (mut found, newest, mut next, at, on) = observed;
         let harness = reports.latest("harness.json");
-        if let Some(why) = version(harness.as_ref(), &next) {
+        if let Some(why) = version(harness.as_ref(), &next, on.as_deref()) {
             found.insert(Kind::HarnessVersion, why);
         }
         decide(a, &topic, &mut next, &found, newest, at);
+        if let (Some(open), Some(report)) = (next.active.get_mut(&Kind::HarnessVersion), harness) {
+            open.harness = report["harness"].as_str().map(str::to_string);
+        }
         if next != state {
             state = next;
             dirty = true;

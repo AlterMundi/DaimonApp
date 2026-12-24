@@ -1023,7 +1023,7 @@ fn a_version_that_is_not_qualified_is_one_episode() {
     let mut at = 1_000;
     let mut look = |state: &mut State, r: Option<&Value>| {
         at += 1_000;
-        let found = version(r, state).map(|why| (Kind::HarnessVersion, why));
+        let found = version(r, state, None).map(|why| (Kind::HarnessVersion, why));
         decide(
             &alerts(),
             &topic(),
@@ -1044,6 +1044,13 @@ fn a_version_that_is_not_qualified_is_one_episode() {
     assert!(summary.contains("3 runs, 2 is qualified"), "{open}");
     assert_eq!(open["action"], "Record it again.");
     assert_eq!(person(&state, None), None);
+    // The conversation moved to another harness, which reports none: it ends.
+    let mut moved = state.clone();
+    for open in moved.active.values_mut() {
+        open.harness = Some("one".into());
+    }
+    assert!(version(None, &moved, Some("one")).is_some() && version(None, &moved, None).is_some());
+    assert_eq!(version(None, &moved, Some("other")), None);
     assert_eq!(look(&mut state, Some(&report("2"))), 2);
     assert!(state.active.is_empty());
 }

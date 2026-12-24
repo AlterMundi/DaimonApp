@@ -689,8 +689,8 @@ episodes are:
   qualified with (for Claude, the one its recorded sample names, `claude` in
   `adapters/claude-contract/tests/samples/claude-tasks.json`). The turns run.
   It goes to operations, with what to do; the person is not told. It ends when
-  the two match; a restart that has not started the harness yet leaves it as
-  it is. `/status` and the `harness` of `GET /v1/health` show both versions.
+  the two match, or when the conversation goes to another harness; a restart
+  that has not started the harness yet leaves it as it is. `/status` and the `harness` of `GET /v1/health` show both versions.
 
 The contract is the old engine's `[goal_recovery.alerts]`:
 
