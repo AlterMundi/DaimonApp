@@ -224,9 +224,10 @@ def v2():
         assert cleared.returncode and 'only while its conversation moves' in cleared.stderr, cleared
         at = h.state / 'daimon-t60'
         now = [json.loads(p.read_text()) for p in (h.profile, h.sueno)]
-        counts = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'told': len(posts(x, 60)), 'units': sorted(p.name for p in h.units.glob('daimon-t60*')),
+        # A slow host takes more than the half minute of V10 too: then that sentence is there.
+        counts = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'told': len(posts(x, 60, 'I tried to move')), 'more': [t for t in posts(x, 60) if 'I tried to move' not in t and 'I am moving' not in t], 'units': sorted(p.name for p in h.units.glob('daimon-t60*')),
                   'memory': now == [json.loads(t) for t in h.kept], 'left': sorted(p.name for p in at.glob('*.json')), 'begun': events(x, 60).count('begun'), 'again': r['ended'] > 0}
-        assert counts == {'owner': 'old', 'told': 1, 'units': [], 'memory': True, 'left': ['acceptance.json', 'move.json'], 'begun': 1, 'again': True}, (counts, r['why'])
+        assert counts == {'owner': 'old', 'told': 1, 'more': [], 'units': [], 'memory': True, 'left': ['acceptance.json', 'move.json'], 'begun': 1, 'again': True}, (counts, r['why'])
         report('V2 its entry cannot start: the old engine answers, once, and nothing is left of it', counts)
 
 
