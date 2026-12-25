@@ -119,7 +119,8 @@ for example `ai003`.
   `projects/<workspace>/<session>.jsonl` and the session directory
   (subagents) into the target slot, verifies the copy, moves the pin and
   records a transition. The same native session resumes with `--resume` on
-  the new slot. The original copy stays in place. A diverged target copy
+  the new slot. The original copy stays in place until
+  [it is surplus](#copies-left-by-moves). A diverged target copy
   that cannot have a writer (the pin is on the origin, nobody holds it open,
   nothing wrote it for 10 minutes: a copy left by a process cut mid-line) is
   set aside as `<session>.jsonl.diverged-<UTC stamp>`, never deleted, and the
@@ -131,7 +132,8 @@ for example `ai003`.
   transcript copy. The receipt follows consecutive moves and matches only
   the latest transition, exact worker profile and current slot. Legacy moves can
   still be proved by the same native session's latest transition and an exact
-  transcript prefix.
+  transcript prefix, while the slot it left keeps its copy
+  ([below](#copies-left-by-moves)).
 - **Console quota countdown.** When the pool offers another verified slot,
   the adapter can cancel the retry countdown on the exact owned console.
   It requires an empty composer, the quota-only footer, and no reported
@@ -302,6 +304,61 @@ new slot without a second transition.
 - a crash at each step;
 - a stale decision;
 - a pre-work refusal against an already accepted effect.
+
+## Copies left by moves
+
+Each move copies the whole history, so the slots a session has left keep old
+copies of it. `account-pool.py remove-copies POOL [--dry-run]` removes them and
+prints how many files and bytes, and what it left and why. Of every file of a
+session (its transcript and its session directory) two copies stay: the one in
+the pinned slot and the longest. Another goes only when it is byte for byte
+the beginning of the longest, nothing wrote it for a day and nobody holds it
+open (Claude Code may open its transcript only to write, so this last one
+proves little; the pin and the quiet day are what protect). What stays and why
+is counted in `left`:
+
+| | |
+|---|---|
+| `unpinned` | the session has no transcript in its pinned slot: all of it is left |
+| `differs`, `recent`, `open` | as above |
+| `same_file` | one file under two names, as a directory mounted in two slots |
+| `mode` | not a private regular file, as one that others can read |
+| `changed`, `moving` | it changed after the comparison, or a move is under way |
+
+A `.diverged-` copy, a link and whatever is not of a session with a pin are
+never touched.
+
+**Paths that the history names.** Claude Code writes full paths of the slot of
+then in the history, and a move does not change them. `tool-results` are named
+that way when an output is too long, so they are never removed. After a
+compaction the history can also name the full transcript ("read the full
+transcript at ..."), and a subagent's is named the same way: that copy may be
+gone. The same file is then in the slot that serves the session, under the
+same path from `projects/` on (`$CLAUDE_CONFIG_DIR/projects/...`).
+
+It cannot cross a move. A move copies the history and changes the pin in one
+host transaction; the last check and the removal run in that same transaction.
+There, the pin and the files must still be the ones compared (`changed`), and
+the session's latest transfer must not be `decided`, `writer_retired` or
+`committed` (`moving`): such a session waits for a later run. A pool that is
+busy for ten seconds ends the run with `"stopped": "busy"`, and the next one
+does the rest; an error in writing the pool ends it too, with exit 1. Each session
+with a removal has one `copies_removed` entry in the pool journal.
+
+**Who else reads these files.** The seat choice, the workers, the new core and
+a daimon's tools read the pinned slot. The memory harvest and the capture of
+the paired conversation (DMK), the move of a Topic and `limit-waste` look for
+the session's id in every slot and take the newest or the longest copy, or all.
+Only two read the copy in a slot that was left: the proof of a legacy move
+above, and the first start of a console through the seat proxy, which adopts
+the transcript the console last ran. Old-engine moves leave a receipt, so the
+first matters only to a session that the new core moved and that goes back to an
+old-engine console: its next move is refused. The second keeps the input
+`not_submitted` (`claude_continuation_history_unverified`).
+Neither way back is in use; for one, copy the pinned slot's files there first.
+
+[`deploy/claude-pool/`](../deploy/claude-pool/) has an example service and daily
+timer. Nothing installs them. Start with `--dry-run`.
 
 ## Account owner
 
