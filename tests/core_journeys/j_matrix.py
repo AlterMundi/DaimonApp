@@ -112,11 +112,13 @@ print(json.dumps(said))
 # The same being's bodies in one place: what each signed, in the shape of
 # `matrix_operator.py --we-*`. A body named in `lost` is not verified: its host
 # is away. One in `refuses` answers, and signs nothing.
-WE = '''import hashlib, json, pathlib, sys, uuid
+WE = '''import fcntl, hashlib, json, pathlib, sys, uuid
 root, body, mode = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 asked = json.loads(sys.stdin.buffer.read(65537))
 if body in json.loads((root / 'lost.json').read_text()):
     sys.exit(1)
+turn = open(root / 'turn.lock', 'w')
+fcntl.flock(turn, fcntl.LOCK_EX)  # one of a Gateway that ended and one of the next can come at once
 path = root / 'thread.jsonl'
 thread = [json.loads(line) for line in path.read_text().splitlines()]
 status = {'schema': 'dm.runtime.status/v1', 'integrity': 'ok', 'being_ref': asked['source']['being_ref'],
