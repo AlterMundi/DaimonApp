@@ -914,6 +914,7 @@ def v19():
 
 def v20():
     with moving() as (x, h):
+        long_turns(h)
         for thread, name in ((60, 'Garden'), (61, 'Meadow'), (62, 'Orchard')):
             topic(x, thread, name)
         since = sleeps(x)
