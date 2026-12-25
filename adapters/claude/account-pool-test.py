@@ -667,6 +667,76 @@ class BrokerTest(unittest.TestCase):
             pooler.remove_copies(slots.pool, home=slots.home)
             self.assertEqual([p.exists() for p in (first, second, third)], [False, True, True])
 
+    def test_one_file_under_two_names_is_no_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots, _, _, (first, second, third) = self.moved_twice(directory)
+            first.unlink()
+            # As one directory mounted in two slots: no path tells that it is the same.
+            projects = second.parents[1]
+            projects.rename(projects.with_name("away"))
+            projects.symlink_to(third.parents[1])
+            with patch.object(Path, "resolve", lambda path, strict=False: path):
+                done = pooler.remove_copies(slots.pool, home=slots.home)
+            self.assertTrue(third.exists() and (third.with_suffix("") / "subagents" / "agent-a.jsonl").exists())
+            self.assertEqual(done["left"], {"same_file": 2})
+
+    def test_a_pin_that_reaches_its_slot_through_a_link_keeps_that_slot_s_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots, _, _, (first, second, third) = self.moved_twice(directory)
+            Path(slots.home).mkdir()
+            (Path(slots.home) / ".claude").symlink_to(third.parents[2])
+            with pooler.closing(pooler.database(slots.pool)) as db:
+                db.execute("UPDATE pins SET config=NULL")  # as a session from before the pool
+            private_write(first, third.read_bytes() + b'{"turn":3}\n')
+            self.aged(directory)
+            pooler.remove_copies(slots.pool, home=slots.home)
+            self.assertEqual([p.exists() for p in (first, second, third)], [True, False, True])
+
+    def test_a_session_with_no_history_in_its_pinned_slot_is_left_whole(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots, _, _, (first, second, third) = self.moved_twice(directory)
+            third.unlink()
+            done = pooler.remove_copies(slots.pool, home=slots.home)
+            self.assertEqual((done["files"], done["left"]), (0, {"unpinned": 3}))
+            self.assertTrue(first.exists() and second.exists())
+
+    def test_tool_results_stay_where_the_history_names_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots, _, _, paths = self.moved_twice(directory)
+            saved = [p.with_suffix("") / "tool-results" / "b1.txt" for p in paths]
+            for path in saved:
+                private_write(path, b"the whole output")
+            self.aged(directory)
+            self.assertEqual(pooler.remove_copies(slots.pool, home=slots.home)["files"], 4)
+            self.assertTrue(all(p.exists() for p in saved))
+
+    def test_a_busy_pool_ends_the_run_and_the_next_one_goes_on(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots, _, _, (first, second, _) = self.moved_twice(directory)
+            enter = pooler.Transaction.__enter__
+
+            def held(transaction):
+                transaction.db.execute("PRAGMA busy_timeout=100")
+                return enter(transaction)
+            with pooler.closing(pooler.database(slots.pool)) as other, \
+                    patch.object(pooler.Transaction, "__enter__", held):
+                other.execute("BEGIN IMMEDIATE")
+                done = pooler.remove_copies(slots.pool, home=slots.home)
+                self.assertEqual((done["files"], done["stopped"], first.exists()), (0, "busy", True))
+                other.execute("ROLLBACK")
+            with patch.object(pooler, "journal", side_effect=sqlite3.OperationalError("database or disk is full")):
+                done = pooler.remove_copies(slots.pool, home=slots.home)
+            self.assertEqual((done["files"], done["stopped"]), (4, "database or disk is full"))
+            self.assertIsNone(pooler.remove_copies(slots.pool, home=slots.home)["stopped"])
+            self.assertFalse(second.exists())
+
+    def test_a_copy_that_others_can_read_stays_and_is_counted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots, _, _, (first, second, _) = self.moved_twice(directory)
+            second.chmod(0o664)
+            done = pooler.remove_copies(slots.pool, home=slots.home)
+            self.assertEqual((done["files"], done["left"], second.exists()), (3, {"mode": 1}, True))
+
     def test_a_move_that_commits_after_the_comparison_keeps_the_copy_it_made(self):
         with tempfile.TemporaryDirectory() as directory:
             slots, native, move, (first, second, third) = self.moved_twice(directory)
