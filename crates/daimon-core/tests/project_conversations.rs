@@ -1,0 +1,1004 @@
+//! Each project a conversation is asked about has one of its own (#1784):
+//! where a request goes, what binds them together, what each is given, and the
+//! ways back.
+
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use common::{Sim, c, caps, config, human};
+use daimon_core::contract::{
+    AdapterEvent, CompactionSupport, ControllerOp, ControllerReply, HoldCondition, ProjectContext,
+    Request, TurnInput,
+};
+use daimon_core::engine::ProjectView;
+use daimon_core::ids::{HarnessName, HumanId, OriginalId, RequestId, SessionId, Timestamp, TurnId};
+use daimon_core::model::{
+    Audience, Author, ConsultScope, DeliveryKind, InputKind, InterruptCause, Phase, RefusalReason,
+    ReportState, Surface, TurnResult, Visibility,
+};
+use daimon_core::project::{Guide, KnownProject, Look, Projects};
+use daimon_core::{CoreConfig, Store};
+
+#[derive(Debug)]
+struct List;
+
+impl Projects for List {
+    fn known(&self) -> Result<Vec<KnownProject>, String> {
+        let one = |id: &str| KnownProject {
+            id: id.into(),
+            aliases: vec![format!("{id} net")],
+        };
+        Ok(["alpha", "beta", "gamma"].map(one).into())
+    }
+
+    fn look(&self, project: &str, since: &[String]) -> Look {
+        let revision = format!("{project}-0");
+        Look {
+            guide: Some(Guide {
+                text: format!("whole guide of {project}"),
+                brief: format!("brief of {project}"),
+                gaps: Vec::new(),
+                changed: since.iter().map(|r| (r.clone(), Vec::new())).collect(),
+                revision,
+            }),
+            unverified: None,
+        }
+    }
+}
+
+fn with(parallel: usize) -> CoreConfig {
+    CoreConfig {
+        projects: Some(Arc::new(List)),
+        project_conversations: parallel,
+        turn_deadline_ms: 600_000,
+        ..config()
+    }
+}
+
+/// The asked conversation `s`, up and open.
+fn arbiter(parallel: usize) -> (Sim, SessionId) {
+    let mut s = Sim::with(with(parallel), Store::memory().unwrap(), caps());
+    let sid = s.conversation("s", "x");
+    (s, sid)
+}
+
+/// Another entry's request `r{n}` about a project.
+fn ask(s: &mut Sim, n: u32, project: Option<&str>, text: &str) -> OriginalId {
+    let t = s.t();
+    let received = s
+        .core
+        .receive_about(t, request(n, text), project.map(Into::into))
+        .unwrap();
+    s.drain();
+    received.original
+}
+
+fn request(n: u32, text: &str) -> daimon_core::engine::Incoming {
+    daimon_core::engine::Incoming {
+        conversation: c("s"),
+        author: Author::Session {
+            id: "100:7".into(),
+            name: Some("Asker".into()),
+            request: format!("r{n}"),
+            parent: None,
+            depth: 0,
+            arbiter: true,
+            words: None,
+        },
+        surface: Surface::Internal,
+        kind: InputKind::Text,
+        text: text.into(),
+        attachments: Vec::new(),
+        return_address: daimon_core::model::ReturnAddress {
+            surface: Surface::Internal,
+            conversation: "100:7".into(),
+            message: None,
+        },
+        audience: Audience::Everyone,
+        dedup: Some(format!("instruction:{n}")),
+        envelope: None,
+        wake: daimon_core::model::WakeClass::Evidence,
+    }
+}
+
+fn view(s: &Sim, project: &str) -> ProjectView {
+    let mut all = s.obs().projects;
+    all.retain(|p| p.project == project);
+    assert_eq!(all.len(), 1, "one conversation for {project}");
+    all.remove(0)
+}
+
+/// The project's session, its worker up.
+fn up(s: &mut Sim, project: &str) -> SessionId {
+    let sid = view(s, project).session.expect("a session");
+    s.boot(&sid);
+    sid
+}
+
+fn begin(s: &mut Sim, sid: &SessionId) -> (TurnId, Vec<TurnInput>, Option<ProjectContext>) {
+    let project = s.sent.iter().find_map(|(of, r)| match r {
+        Request::Prepare { project, .. } if of == sid => Some(project.clone()),
+        _ => None,
+    });
+    let (turn, inputs) = s.start(sid);
+    (turn, inputs, project.flatten().map(|p| *p))
+}
+
+fn waits(s: &Sim, sid: &SessionId) -> bool {
+    let to = |r: &Request| matches!(r, Request::Prepare { .. });
+    !s.sent.iter().any(|(of, r)| of == sid && to(r))
+}
+
+fn call(s: &mut Sim, sid: &SessionId, turn: Option<&TurnId>, op: ControllerOp) -> ControllerReply {
+    let call = RequestId::new("k");
+    let turn = turn.cloned();
+    s.event(sid, AdapterEvent::ControllerCall { call, turn, op });
+    match s.take_request(sid, |r| matches!(r, Request::Controller { .. })) {
+        Some(Request::Controller { reply, .. }) => reply,
+        other => panic!("no reply: {other:?}"),
+    }
+}
+
+/// The words of a call that was done, or of one that was not.
+fn words(reply: ControllerReply) -> Result<String, String> {
+    match reply {
+        ControllerReply::Ok { note, .. } => Ok(note.unwrap_or_default()),
+        ControllerReply::NotDone { why } => Err(why),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What is passed on to the conversation of a project.
+fn pass(project: &str) -> ControllerOp {
+    ControllerOp::HandOver {
+        to: c(""),
+        message: None,
+        scope: ConsultScope::Conversation,
+        visibility: Visibility::Shared,
+        project: Some(project.into()),
+    }
+}
+
+fn consult(to: &str, question: &str, project: Option<&str>) -> ControllerOp {
+    ControllerOp::Consult {
+        to: c(to),
+        question: question.into(),
+        scope: ConsultScope::Conversation,
+        visibility: Visibility::Shared,
+        project: project.map(Into::into),
+    }
+}
+
+/// What the `project` call says of them.
+fn index(s: &mut Sim, sid: &SessionId) -> String {
+    words(call(s, sid, None, ControllerOp::Project { renew: None })).unwrap()
+}
+
+fn report(state: ReportState, text: &str) -> ControllerOp {
+    ControllerOp::Report {
+        commission: String::new(),
+        state,
+        text: text.into(),
+    }
+}
+
+fn posts(s: &Sim, kind: DeliveryKind) -> Vec<String> {
+    let mut all = s.obs().deliveries;
+    all.retain(|d| d.kind == kind && d.destination.surface == Surface::Telegram);
+    all.into_iter().map(|d| d.text).collect()
+}
+
+/// Two projects are asked about at once: two sessions, each with its own
+/// guide and none of the other's words; a second round lands where the first
+/// was; the asked conversation goes on meanwhile and knows it all by index.
+#[test]
+fn two_projects_at_once_never_mix_and_a_second_round_finds_the_first() {
+    let (mut s, main) = arbiter(3);
+    let first = ask(&mut s, 1, Some("alpha"), "judge the red tree");
+    ask(&mut s, 2, Some("beta"), "judge the blue tree");
+    let (alpha, beta) = (up(&mut s, "alpha"), up(&mut s, "beta"));
+    assert!(alpha != beta && alpha != main);
+    let (a, inputs, guide) = begin(&mut s, &alpha);
+    assert!(inputs[0].text.contains("red tree"));
+    assert_eq!(
+        guide.unwrap().guide.as_deref(),
+        Some("whole guide of alpha")
+    );
+    let (b, inputs, guide) = begin(&mut s, &beta);
+    assert!(!inputs[0].text.contains("red tree"));
+    assert_eq!(guide.unwrap().guide.as_deref(), Some("whole guide of beta"));
+    // Whoever is asked is free meanwhile.
+    s.say("s", "how is it going?");
+    let (turn, _, _) = begin(&mut s, &main);
+    let seen = index(&mut s, &main);
+    for project in ["- alpha: working", "- beta: working"] {
+        assert!(seen.contains(project), "{seen}");
+    }
+    s.complete(&main, &turn, "both at work");
+    s.complete(&alpha, &a, "# ALIGNED\nthe red one");
+    s.complete(&beta, &b, "Not yet: the blue one");
+    assert_eq!(s.outcome_of(&first), "settled");
+    // The same request again is the same one, asked by its own address.
+    let t = s.t();
+    let again = s.core.receive(t, request(1, "judge the red tree")).unwrap();
+    assert!(again.duplicate && again.original == first);
+    // Round two.
+    ask(&mut s, 3, Some("alpha"), "and now?");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    s.complete(&alpha, &turn, "still ALIGNED");
+    // Nobody sees them as conversations, and nothing of them is posted.
+    assert_eq!(s.obs().conversations.len(), 1);
+    assert_eq!(posts(&s, DeliveryKind::Answer), ["both at work"]);
+    // With no project named, it is the asked conversation's, and says so.
+    ask(&mut s, 4, None, "in general?");
+    s.serve(&main, "in general, yes");
+    let said = s.obs().turns.pop().unwrap().provenance;
+    let said = serde_json::to_string(&said).unwrap();
+    assert!(said.contains("No project was named"), "{said}");
+}
+
+/// So many turns at once, the asked conversation's among them; it is never
+/// kept waiting itself, and the oldest request goes first.
+#[test]
+fn the_projects_share_one_bound_and_the_oldest_goes_first() {
+    let (mut s, main) = arbiter(2);
+    s.say("s", "work");
+    let (turn, _, _) = begin(&mut s, &main);
+    ask(&mut s, 1, Some("gamma"), "one");
+    ask(&mut s, 2, Some("alpha"), "two");
+    ask(&mut s, 3, Some("beta"), "three");
+    let gamma = up(&mut s, "gamma");
+    let (g, _, _) = begin(&mut s, &gamma);
+    let (alpha, beta) = (up(&mut s, "alpha"), up(&mut s, "beta"));
+    assert!(waits(&s, &alpha) && waits(&s, &beta));
+    let why = view(&s, "alpha").waits_for.unwrap();
+    assert!(why.contains("2 turns of this being"), "{why}");
+    // One place is free: the oldest that waits takes it.
+    s.complete(&main, &turn, "done");
+    assert!(!waits(&s, &alpha) && waits(&s, &beta));
+    // The asked conversation never waits for its projects.
+    s.say("s", "and this?");
+    assert!(!waits(&s, &main));
+    s.complete(&gamma, &g, "ok");
+    assert!(waits(&s, &beta), "two run: the main one and alpha");
+    s.serve(&main, "yes");
+    assert!(!waits(&s, &beta));
+}
+
+/// The loop brake counts them together with the asked one: three projects
+/// have one allowance, not three.
+#[test]
+fn the_projects_spend_one_allowance_of_the_loop_brake() {
+    let config = CoreConfig {
+        automatic_limit: 6,
+        consult_chain_limit: 100,
+        consultation_deadline_ms: 100_000_000,
+        ..with(3)
+    };
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+    s.conversation("s", "x");
+    let other = s.conversation("o", "y");
+    let t = s.t();
+    s.core.set_reachable(t, &c("s"), vec![c("o")]).unwrap();
+    let mut sids = Vec::new();
+    for (n, project) in [(1, "alpha"), (2, "beta"), (3, "gamma")] {
+        let mut incoming = request(n, "work it out with the other");
+        if let Author::Session { arbiter, .. } = &mut incoming.author {
+            *arbiter = false;
+        }
+        let t = s.t();
+        s.core
+            .receive_about(t, incoming, Some(project.into()))
+            .unwrap();
+        s.drain();
+        sids.push(up(&mut s, project));
+    }
+    // Each consults again on every answer: rounds that feed themselves.
+    let consult = |s: &mut Sim, sid: &SessionId| {
+        let Some((turn, _)) = s.take_prepare(sid) else {
+            return false;
+        };
+        s.event(sid, AdapterEvent::Prepared { turn: turn.clone() });
+        s.take_request(sid, |r| matches!(r, Request::Commit { .. }));
+        let op = consult("o", "again?", None);
+        call(s, sid, Some(&turn), op);
+        s.complete(sid, &turn, "asked");
+        true
+    };
+    let mut rounds = 0;
+    loop {
+        let went = sids.iter().filter(|sid| consult(&mut s, sid)).count();
+        if went == 0 {
+            break;
+        }
+        rounds += went;
+        assert!(rounds < 40, "nothing stops them");
+        let mut n = 0;
+        while let Some((turn, _)) = s.take_prepare(&other) {
+            s.event(&other, AdapterEvent::Prepared { turn: turn.clone() });
+            s.take_request(&other, |r| matches!(r, Request::Commit { .. }));
+            n += 1;
+            s.complete(&other, &turn, &format!("no {rounds} {n}"));
+        }
+    }
+    // Three first questions and six rounds in all, whoever took them.
+    assert_eq!(rounds, 3 + 6);
+    let paused = s.obs().conversations;
+    let paused = paused.iter().find(|v| v.id == c("s")).unwrap();
+    assert!(paused.loop_paused.is_some());
+}
+
+/// The account is out for one of them: the others do not spend a try each.
+/// Once any of them is served again, they go on.
+#[test]
+fn an_account_that_is_out_for_one_is_out_for_all() {
+    let (mut s, main) = arbiter(3);
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _) = s.take_prepare(&alpha).unwrap();
+    s.event(&alpha, AdapterEvent::Prepared { turn: turn.clone() });
+    let reset = Some(Timestamp(s.now + 3_600_000));
+    let result = TurnResult::RefusedBeforeWork {
+        reason: RefusalReason::Quota,
+        reset,
+    };
+    s.outcome(&alpha, &turn, result);
+    ask(&mut s, 2, Some("beta"), "two");
+    let beta = up(&mut s, "beta");
+    assert!(waits(&s, &beta));
+    let why = view(&s, "beta").waits_for.unwrap();
+    assert!(why.contains("quota"), "{why}");
+    // The human writes, and the account serves again (another seat).
+    s.say("s", "hello");
+    s.serve(&main, "hi");
+    assert!(!waits(&s, &beta));
+    s.serve(&beta, "ok");
+    s.advance(3_600_000);
+    s.serve(&alpha, "ok too");
+    assert!(view(&s, "alpha").open.is_empty());
+}
+
+/// A person's words are passed on as they wrote them, by an arbiter too, and
+/// the answer comes back to be told to them.
+#[test]
+fn a_persons_words_are_passed_on_and_the_answer_comes_back() {
+    let (mut s, main) = arbiter(3);
+    let asked = s.say("s", "alpha stays small, no plugins");
+    let (turn, _, _) = begin(&mut s, &main);
+    let said = words(call(&mut s, &main, Some(&turn), pass("alpha net"))).unwrap();
+    assert!(
+        said.contains("your conversation of project alpha"),
+        "{said}"
+    );
+    let twice = words(call(&mut s, &main, Some(&turn), pass("alpha"))).unwrap();
+    assert!(twice.contains("already"), "{twice}");
+    s.complete(&main, &turn, "");
+    let alpha = up(&mut s, "alpha");
+    let (turn, inputs, guide) = begin(&mut s, &alpha);
+    assert!(guide.unwrap().guide.is_some());
+    assert!(inputs[0].text.contains("alpha stays small, no plugins"));
+    // It asks nobody of its own being, and has no goal nor topics.
+    for op in [
+        pass("beta"),
+        ControllerOp::GoalSet {
+            objective: "x".into(),
+        },
+    ] {
+        words(call(&mut s, &alpha, Some(&turn), op)).unwrap_err();
+    }
+    call(&mut s, &alpha, Some(&turn), report(ReportState::Done, ""));
+    s.complete(&alpha, &turn, "Noted: small");
+    let (turn, inputs, guide) = begin(&mut s, &main);
+    assert!(guide.is_none(), "the main conversation has no project");
+    let text = &inputs[0].text;
+    assert!(
+        text.contains("Noted: small") && text.contains("[Project alpha, guide at"),
+        "{text}"
+    );
+    s.complete(&main, &turn, "alpha has it: small");
+    assert_eq!(s.outcome_of(&asked), "settled");
+    let answers = posts(&s, DeliveryKind::Answer);
+    assert_eq!(answers, ["alpha has it: small"]);
+}
+
+/// What only its writer may see is not passed on: the asked conversation
+/// answers it, with no guide, and the person is told so.
+#[test]
+fn a_private_message_is_answered_in_the_main_conversation_without_a_guide() {
+    let (mut s, main) = arbiter(3);
+    let id = HumanId::new("100");
+    let asked = s.say_as(
+        "s",
+        "between us, is alpha any good?",
+        Surface::Telegram,
+        InputKind::Text,
+        human(),
+        Audience::Human { id: id.clone() },
+    );
+    let (turn, inputs, guide) = begin(&mut s, &main);
+    assert!(guide.is_none());
+    assert!(inputs[0].text.contains("no project guide was applied"));
+    for op in [pass("alpha"), consult("", "is it?", Some("alpha"))] {
+        let why = words(call(&mut s, &main, Some(&turn), op)).unwrap_err();
+        assert!(why.contains("not passed on"), "{why}");
+    }
+    s.complete(&main, &turn, "between us, yes");
+    assert_eq!(s.outcome_of(&asked), "settled");
+    assert!(s.obs().projects.is_empty() && s.obs().consultations.is_empty());
+    let own = |s: &Sim, kind| {
+        let mut all = s.obs().deliveries;
+        all.retain(|d| d.kind == kind);
+        all
+    };
+    let (answer, notice) = (own(&s, DeliveryKind::Answer), own(&s, DeliveryKind::Notice));
+    assert_eq!(answer[0].text, "between us, yes");
+    assert_eq!(notice.len(), 1, "{notice:?}");
+    assert!(notice[0].text.contains("no project guide was applied"));
+    assert!(notice[0].text.contains("no ruling of the project"));
+    for d in [&answer[0], &notice[0]] {
+        assert_eq!(d.audience, Audience::Human { id: id.clone() });
+    }
+}
+
+/// A private request of another entry keeps that: neither a list nor a notice
+/// quotes it.
+#[test]
+fn what_is_open_is_named_without_the_words_of_a_private_request() {
+    let (mut s, main) = arbiter(3);
+    s.say("s", "ask alpha");
+    let (turn, _, _) = begin(&mut s, &main);
+    for (visibility, question) in [
+        (Visibility::Shared, "the open matter"),
+        (Visibility::Private, "the closed matter"),
+    ] {
+        let op = ControllerOp::Consult {
+            to: c(""),
+            question: question.into(),
+            scope: ConsultScope::Conversation,
+            visibility,
+            project: Some("alpha".into()),
+        };
+        words(call(&mut s, &main, Some(&turn), op)).unwrap();
+    }
+    let open = view(&s, "alpha").open.join("\n");
+    assert!(
+        open.contains("the open matter") && !open.contains("closed matter"),
+        "{open}"
+    );
+    assert_eq!(open.matches("commission").count(), 2, "{open}");
+}
+
+/// A Stop is of all of them, said once, when nothing of any runs; Resume too.
+#[test]
+fn a_stop_stops_the_projects_with_it() {
+    let (mut s, main) = arbiter(3);
+    s.say("s", "hello");
+    s.serve(&main, "hi");
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    ask(&mut s, 2, Some("alpha"), "two");
+    let t = s.t();
+    s.core.stop(t, &c("s"), &human()).unwrap();
+    s.drain();
+    assert!(
+        s.take_request(&alpha, |r| matches!(r, Request::Interrupt { .. }))
+            .is_some()
+    );
+    let notices = posts(&s, DeliveryKind::Notice);
+    assert!(
+        notices.last().unwrap().starts_with("Stopping"),
+        "{notices:?}"
+    );
+    let t = s.t();
+    let early = s.core.resume_as(t, &c("s"), human()).unwrap_err();
+    assert!(early.to_string().contains("alpha"), "{early}");
+    let cut = TurnResult::Interrupted {
+        cause: InterruptCause::Requested,
+        parts: Vec::new(),
+    };
+    s.outcome(&alpha, &turn, cut);
+    let notices = posts(&s, DeliveryKind::Notice);
+    let stopped = notices.iter().filter(|n| n.starts_with("Stopped")).count();
+    assert_eq!(stopped, 1, "{notices:?}");
+    assert!(view(&s, "alpha").stopped && waits(&s, &alpha));
+    let t = s.t();
+    s.core.resume_as(t, &c("s"), human()).unwrap();
+    s.drain();
+    s.serve(&alpha, "two");
+}
+
+/// What a project's harness runs by itself holds the Stop as the main
+/// conversation's does: "Stopped" waits for it, names what goes on, and is
+/// taken back when work is found later.
+#[test]
+fn a_stop_waits_for_what_a_projects_harness_runs_by_itself() {
+    let halts = daimon_core::contract::Capabilities {
+        halt: true,
+        ..caps()
+    };
+    let mut s = Sim::with(with(3), Store::memory().unwrap(), halts);
+    let main = s.conversation("s", "x");
+    s.say("s", "hello");
+    s.serve(&main, "hi");
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    s.serve(&alpha, "ruled");
+    let halted = |s: &mut Sim, sid: &SessionId, runs: Option<&str>, background: &[&str]| {
+        let event = AdapterEvent::Halted {
+            order: s.halts.get(sid).copied().expect("it was asked to stop"),
+            runs: runs.map(Into::into),
+            background: background.iter().map(ToString::to_string).collect(),
+        };
+        s.event(sid, event);
+    };
+    let last = |s: &Sim| posts(s, DeliveryKind::Notice).pop().unwrap_or_default();
+    let t = s.t();
+    s.core.stop(t, &c("s"), &human()).unwrap();
+    s.drain();
+    halted(&mut s, &main, None, &[]);
+    halted(&mut s, &alpha, Some("a subagent"), &["make"]);
+    assert!(
+        last(&s).contains("alpha") && last(&s).contains("a subagent"),
+        "{}",
+        last(&s)
+    );
+    let t = s.t();
+    assert!(s.core.resume_as(t, &c("s"), human()).is_err());
+    halted(&mut s, &alpha, None, &["make"]);
+    let told = last(&s);
+    assert!(
+        told.starts_with("Stopped. No turn runs") && told.contains("project alpha: make"),
+        "{told}"
+    );
+    // Work found after that: the Stop is not confirmed any more.
+    halted(&mut s, &alpha, Some("a wake"), &[]);
+    let t = s.t();
+    assert!(s.core.resume_as(t, &c("s"), human()).is_err());
+    halted(&mut s, &alpha, None, &[]);
+    let told = last(&s);
+    assert!(
+        told.contains("After \"Stopped\"") && told.contains("project alpha: a wake"),
+        "{told}"
+    );
+    // One that does not end is ended, and starts again with its next work.
+    halted(&mut s, &alpha, Some("a wake"), &["make"]);
+    s.advance(config().interrupt_grace_ms + 1);
+    assert_eq!(s.ended, std::slice::from_ref(&alpha));
+    s.exit(&alpha);
+    assert!(last(&s).contains("make"), "{}", last(&s));
+    let t = s.t();
+    s.core.resume_as(t, &c("s"), human()).unwrap();
+    s.drain();
+    ask(&mut s, 2, Some("alpha"), "two");
+    assert_eq!(up(&mut s, "alpha"), alpha);
+    s.serve(&alpha, "ruled again");
+}
+
+/// A restart in the middle of a ruling: the turn is the project's still, the
+/// session is the same, and a worker is started only where there is work.
+#[test]
+fn a_restart_keeps_every_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(with(3), Store::open(&path).unwrap(), caps());
+    s.conversation("s", "x");
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    s.serve(&alpha, "ALIGNED");
+    ask(&mut s, 2, Some("beta"), "two");
+    let beta = up(&mut s, "beta");
+    let (turn, _, _) = begin(&mut s, &beta);
+    let before = s.obs();
+    let now = s.now;
+    drop(s);
+    let mut s = again(&path, now);
+    let mut started: Vec<&str> = s.started.iter().map(|(sid, _)| sid.as_str()).collect();
+    started.sort_unstable();
+    assert_eq!(started, [beta.as_str(), "s~1"], "alpha has nothing to do");
+    s.boot(&SessionId::new("s~1"));
+    let done = daimon_core::contract::RecoveredTurn {
+        turn,
+        given: None,
+        attempts: Vec::new(),
+        outcome: Some(TurnResult::completed(vec![
+            daimon_core::model::ResultPart {
+                text: "NOT YET".into(),
+                audience: None,
+            },
+        ])),
+        stopped_early: None,
+    };
+    s.boot_with(&beta, vec![done]);
+    assert!(
+        s.resumed
+            .contains(&(beta.clone(), Some(format!("native-{beta}"))))
+    );
+    ask(&mut s, 3, Some("alpha"), "three");
+    assert!(s.started.iter().any(|(sid, _)| sid == &alpha));
+    s.boot(&alpha);
+    s.serve(&alpha, "still");
+    assert_eq!(before.projects.len(), 2);
+    assert!(s.core.indexes_consistent());
+}
+
+fn again(path: &Path, now: u64) -> Sim {
+    Sim::reopen(path, with(3), caps(), now)
+}
+
+/// The harness compacts in the middle of a ruling: the guide comes back whole,
+/// not a summary of it, at once and only once; the main conversation's own
+/// compaction is given none.
+#[test]
+fn a_compaction_gives_the_guide_back_whole() {
+    let mut able = caps();
+    able.compaction = Some(CompactionSupport { at_once: true });
+    let mut s = Sim::with(with(3), Store::memory().unwrap(), able);
+    let main = s.conversation("s", "x");
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    s.serve(&alpha, "ALIGNED on the first tree");
+    ask(&mut s, 2, Some("alpha"), "two");
+    let (turn, _, guide) = begin(&mut s, &alpha);
+    assert!(guide.unwrap().guide.is_none(), "it has it");
+    let back = |s: &mut Sim, sid: &SessionId, turn: Option<TurnId>| {
+        s.event(sid, AdapterEvent::Compacted { turn });
+        let request = RequestId::new("back");
+        s.event(
+            sid,
+            AdapterEvent::RestoreRequest {
+                request: request.clone(),
+            },
+        );
+        let given = s.take_request(sid, |r| matches!(r, Request::Restore { .. }));
+        let Some(Request::Restore { project, .. }) = given else {
+            panic!("{given:?}");
+        };
+        s.event(sid, AdapterEvent::Restored { request, bytes: 9 });
+        project
+    };
+    let project = back(&mut s, &alpha, Some(turn.clone())).unwrap();
+    assert_eq!(project.guide.as_deref(), Some("whole guide of alpha"));
+    s.complete(&alpha, &turn, "ALIGNED again");
+    ask(&mut s, 3, Some("alpha"), "three");
+    let (turn, _, guide) = begin(&mut s, &alpha);
+    assert!(guide.unwrap().guide.is_none(), "it is not given twice");
+    s.complete(&alpha, &turn, "fine");
+    assert!(back(&mut s, &main, None).is_none());
+}
+
+/// Another harness for the being is another for its projects, each when its
+/// own turn ends; and a session that serves no more is renewed on request.
+#[test]
+fn a_projects_session_changes_when_it_is_at_rest() {
+    let (mut s, main) = arbiter(3);
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    let renew = |of: &str| ControllerOp::Project {
+        renew: Some(of.into()),
+    };
+    words(call(&mut s, &main, None, renew("beta"))).unwrap_err();
+    let said = words(call(&mut s, &main, None, renew("alpha"))).unwrap();
+    assert!(said.contains("once nothing runs"), "{said}");
+    ask(&mut s, 2, Some("alpha"), "two");
+    assert_eq!(view(&s, "alpha").session.as_ref(), Some(&alpha));
+    s.complete(&alpha, &turn, "ALIGNED");
+    assert!(s.ended.contains(&alpha) && waits(&s, &alpha));
+    s.exit(&alpha);
+    let second = up(&mut s, "alpha");
+    assert_ne!(second, alpha);
+    let (_, seed) = s.seeds.last().unwrap();
+    let seed = seed.clone().unwrap();
+    assert!(seed.contains("project alpha alone") && seed.contains(&format!("native-{alpha}")));
+    s.serve(&second, "two");
+    // The asked conversation moves to another harness.
+    let t = s.t();
+    let harness = HarnessName::new("z");
+    s.exit(&main);
+    s.core
+        .select_harness(t, &c("s"), harness.clone(), Some(human()), None)
+        .unwrap();
+    s.drain();
+    s.exit(&second);
+    let third = view(&s, "alpha").session.unwrap();
+    assert_ne!(third, second);
+    ask(&mut s, 3, Some("alpha"), "three");
+    assert!(s.started.contains(&(third.clone(), harness)));
+    s.boot(&third);
+    s.serve(&third, "three");
+    assert!(s.obs().originals.iter().all(|o| o.phase == Phase::Answered));
+}
+
+/// With nothing to do for as long as the setting says, a project's harness
+/// ends and is not started again; its next request takes the same session up.
+/// The main conversation's stays.
+#[test]
+fn a_projects_harness_at_rest_is_ended_and_starts_with_its_next_request() {
+    let (mut s, main) = arbiter(3);
+    let rest = s.core.config().project_rest_ms;
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    // A turn that takes longer is no rest.
+    let quarter = rest / 4;
+    for _ in 0..3 {
+        s.advance(quarter);
+    }
+    call(&mut s, &alpha, Some(&turn), report(ReportState::Done, ""));
+    s.complete(&alpha, &turn, "ruled");
+    s.advance(quarter);
+    // Nor is what its harness runs by itself.
+    let works = |s: &mut Sim, tasks: &[&str]| {
+        let tasks = tasks.iter().map(ToString::to_string).collect();
+        s.event(
+            &alpha,
+            AdapterEvent::Background {
+                tasks,
+                ids: Vec::new(),
+                ended: Vec::new(),
+                told: Vec::new(),
+            },
+        );
+    };
+    works(&mut s, &["make"]);
+    s.advance(2 * rest);
+    assert!(s.ended.is_empty());
+    works(&mut s, &[]);
+    let (turn, _, _) = begin(&mut s, &alpha);
+    let mut op = report(ReportState::Done, "made");
+    if let ControllerOp::Report { commission, .. } = &mut op {
+        *commission = s.obs().consultations[0].id.0.clone();
+    }
+    call(&mut s, &alpha, Some(&turn), op);
+    s.complete(&alpha, &turn, "it is made");
+    s.advance(quarter);
+    assert!(s.ended.is_empty() && view(&s, "alpha").resident);
+    for _ in 0..5 {
+        s.advance(quarter);
+    }
+    assert_eq!(s.ended, std::slice::from_ref(&alpha));
+    let started = s.started.len();
+    s.exit(&alpha);
+    s.advance(rest);
+    assert_eq!(s.started.len(), started, "nothing asks for it");
+    assert!(!view(&s, "alpha").resident);
+    ask(&mut s, 2, Some("alpha"), "two");
+    assert_eq!(up(&mut s, "alpha"), alpha);
+    let native = Some(format!("native-{alpha}"));
+    assert_eq!(s.resumed.last(), Some(&(alpha.clone(), native)));
+    let (_, _, guide) = begin(&mut s, &alpha);
+    assert!(guide.unwrap().guide.is_none(), "the session has it");
+    s.say("s", "you are there?");
+    s.serve(&main, "yes");
+}
+
+/// The harness no longer has the history of a project's session: it begins
+/// again by itself, once, with the guide; its answer and its main
+/// conversation's person say so. A new one that does not open either is a
+/// failure like any other.
+#[test]
+fn a_history_that_is_gone_is_begun_again_once_and_told() {
+    let (mut s, main) = arbiter(3);
+    s.say("s", "hello");
+    s.serve(&main, "hi");
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    s.serve(&alpha, "ruled");
+    s.exit(&alpha);
+    ask(&mut s, 2, Some("alpha"), "two");
+    let gone = |s: &mut Sim, sid: &SessionId| {
+        s.describe(sid);
+        assert!(s.take_open(sid));
+        s.event(
+            sid,
+            AdapterEvent::OpenFailed {
+                reason: "no such session".into(),
+                ended: true,
+                gone: true,
+            },
+        );
+        s.exit(sid);
+    };
+    gone(&mut s, &alpha);
+    let second = view(&s, "alpha").session.unwrap();
+    assert_ne!(second, alpha);
+    let told = posts(&s, DeliveryKind::Notice);
+    let told: Vec<_> = told.iter().filter(|n| n.contains("history")).collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("alpha"), "{told:?}");
+    // The new one does not open either: no third.
+    gone(&mut s, &second);
+    assert_eq!(view(&s, "alpha").session.as_ref(), Some(&second));
+    s.advance(600_000);
+    s.boot(&second);
+    let (_, seed) = s.seeds.last().unwrap();
+    assert!(seed.as_ref().unwrap().contains("is gone"));
+    for (n, says) in [(0, true), (1, false)] {
+        if n == 1 {
+            ask(&mut s, 3, Some("alpha"), "three");
+        }
+        let (turn, _, guide) = begin(&mut s, &second);
+        assert_eq!(guide.unwrap().guide.is_some(), says);
+        s.complete(&second, &turn, "ruled again");
+        let said = s.obs().turns.pop().unwrap().provenance;
+        let said = serde_json::to_string(&said).unwrap();
+        assert_eq!(said.contains("history of this conversation is gone"), says);
+    }
+    assert!(s.obs().originals.iter().all(|o| o.phase == Phase::Answered));
+}
+
+/// The settings give a conversation that works another project: it changes
+/// nothing of what is open, which is named once to its person, and then by
+/// itself with a new session. Meanwhile the project has its own conversation.
+#[test]
+fn a_configured_project_changes_when_nothing_is_open() {
+    let (mut s, main) = arbiter(3);
+    let set = |s: &mut Sim, project: Option<&str>| {
+        let t = s.t();
+        let project = project.map(Into::into);
+        s.core.set_project(t, &c("s"), project).unwrap();
+        s.drain();
+    };
+    set(&mut s, Some("alpha"));
+    assert_eq!(s.core.project_of(&c("s")).as_deref(), Some("alpha"));
+    s.say("s", "work");
+    let (turn, _, guide) = begin(&mut s, &main);
+    assert_eq!(guide.unwrap().id, "alpha");
+    // Again at each start of the entry: told once.
+    set(&mut s, Some("beta"));
+    set(&mut s, Some("beta"));
+    let told = posts(&s, DeliveryKind::Notice);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("Open: a turn runs"), "{told:?}");
+    assert_eq!(s.core.project_stands(&c("s")).open.len(), 2);
+    // What names beta has beta's own conversation; what names alpha is here.
+    ask(&mut s, 1, Some("beta"), "for beta");
+    let beta = up(&mut s, "beta");
+    s.serve(&beta, "done for beta");
+    s.complete(&main, &turn, "worked");
+    let last = s.obs().turns;
+    let last = last.iter().find(|t| t.id == turn).unwrap();
+    assert_eq!(last.project.as_ref().unwrap().id, "alpha");
+    assert!(s.ended.contains(&main));
+    s.exit(&main);
+    let stands = s.core.project_stands(&c("s"));
+    assert_eq!(stands.project.as_deref(), Some("beta"));
+    assert!(stands.wanted.is_none() && stands.open.is_empty());
+    let second = s.obs().conversations[0].session.clone().unwrap();
+    assert_ne!(second, main);
+    s.boot(&second);
+    s.say("s", "and now?");
+    let (_, _, guide) = begin(&mut s, &second);
+    let guide = guide.unwrap();
+    assert_eq!((guide.id.as_str(), guide.guide.is_some()), ("beta", true));
+}
+
+/// The way back to an earlier release: only the project's conversation is set
+/// aside, whoever asked is told, nothing starts there, and it goes on by
+/// itself when this release is back.
+#[test]
+fn a_project_set_aside_waits_for_this_release_and_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(with(3), Store::open(&path).unwrap(), caps());
+    let main = s.conversation("s", "x");
+    let asked = ask(&mut s, 1, Some("alpha"), "one long matter");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    let open = s.core.project_work(&c("s"));
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].0, c("s#alpha"));
+    assert!(open[0].1.join(" ").contains("commission r1"), "{open:?}");
+    let t = s.t();
+    assert!(s.core.set_aside(t, &c("s")).is_err(), "it has no parent");
+    let said = s.core.set_aside(t, &c("s#alpha")).unwrap();
+    s.drain();
+    assert!(said.contains("wait until it has"), "{said}");
+    let cut = TurnResult::Interrupted {
+        cause: InterruptCause::Requested,
+        parts: Vec::new(),
+    };
+    s.outcome(&alpha, &turn, cut);
+    s.advance(600_000);
+    assert!(waits(&s, &alpha));
+    assert!(s.core.project_work(&c("s")).is_empty());
+    // Nobody else is stopped.
+    s.say("s", "and you?");
+    s.serve(&main, "here");
+    let of = s.obs().originals;
+    let of = of.iter().find(|o| o.id == asked).unwrap();
+    let reports = &of.commission.as_ref().unwrap().reports;
+    assert!(reports[0].text.contains("goes on by itself"), "{reports:?}");
+    let now = s.now;
+    drop(s);
+    let mut s = again(&path, now);
+    assert!(view(&s, "alpha").aside, "until the entry says it serves");
+    let t = s.t();
+    s.core.bring_back(t).unwrap();
+    s.drain();
+    up(&mut s, "alpha");
+    let (turn, inputs, _) = begin(&mut s, &alpha);
+    assert!(inputs[0].text.contains("one long matter"));
+    s.complete(&alpha, &turn, "ruled");
+    assert_eq!(s.outcome_of(&asked), "settled");
+}
+
+/// A request held for later goes to the project's conversation when its time
+/// comes, and a conversation is not handed over while one of them works.
+#[test]
+fn a_held_request_keeps_its_project_and_a_handover_waits_for_it() {
+    let (mut s, main) = arbiter(3);
+    s.say("s", "later, ask alpha");
+    let (turn, _, _) = begin(&mut s, &main);
+    let op = ControllerOp::HeldConsult {
+        to: c(""),
+        question: "is it time?".into(),
+        scope: ConsultScope::Conversation,
+        visibility: Visibility::Shared,
+        project: Some("alpha".into()),
+        when: vec![HoldCondition::Time { after_ms: 60_000 }],
+        until_ms: 3_600_000,
+    };
+    words(call(&mut s, &main, Some(&turn), op)).unwrap();
+    s.complete(&main, &turn, "it will be asked");
+    s.advance(61_000);
+    let watches = std::mem::take(&mut s.watches);
+    assert!(watches.is_empty(), "a time asks nobody");
+    let alpha = up(&mut s, "alpha");
+    let (turn, inputs, _) = begin(&mut s, &alpha);
+    assert!(inputs[0].text.contains("is it time?"));
+    let t = s.t();
+    assert!(s.core.end_writer(t, &c("s")).is_err());
+    call(&mut s, &alpha, Some(&turn), report(ReportState::Done, ""));
+    s.complete(&alpha, &turn, "it is");
+    s.serve(&main, "alpha says it is time");
+}
+
+/// What was found in #1924: the project changed in the middle of a turn, and
+/// a request that left after that was another project's. Now nothing that is
+/// born in the turn, nor what comes back to it, has any but the one its
+/// conversation has.
+#[test]
+fn a_change_in_the_middle_of_a_turn_reaches_nothing_born_in_it() {
+    let (mut s, main) = arbiter(3);
+    s.conversation("o", "y");
+    let t = s.t();
+    s.core.set_reachable(t, &c("s"), vec![c("o")]).unwrap();
+    s.core
+        .set_project(t, &c("s"), Some("alpha".into()))
+        .unwrap();
+    s.say("s", "work");
+    let (turn, _, _) = begin(&mut s, &main);
+    let t = s.t();
+    s.core.set_project(t, &c("s"), Some("beta".into())).unwrap();
+    s.drain();
+    words(call(
+        &mut s,
+        &main,
+        Some(&turn),
+        consult("o", "is it right?", None),
+    ))
+    .unwrap();
+    let sent = s.obs().consultations.remove(0);
+    assert_eq!((sent.to, sent.project), (c("o"), None));
+    assert_eq!(sent.left_at.as_deref(), Some("alpha-0"));
+    s.complete(&main, &turn, "asked");
+    // The answer comes to the project that asked, before any change.
+    let other = SessionId::new("o~1");
+    let (answers, _, _) = begin(&mut s, &other);
+    call(
+        &mut s,
+        &other,
+        Some(&answers),
+        report(ReportState::Done, ""),
+    );
+    s.complete(&other, &answers, "it is");
+    let (turn, _, guide) = begin(&mut s, &main);
+    assert_eq!(guide.unwrap().id, "alpha");
+    s.complete(&main, &turn, "it is right");
+    let open = s.core.project_stands(&c("s")).open;
+    assert!(s.ended.contains(&main), "nothing is open: {open:?}");
+}

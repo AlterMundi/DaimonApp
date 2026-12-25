@@ -13,6 +13,7 @@ fn the_base_context_settings_block_a_downgrade() {
         "display_name": "n", "embodiment_label": {"being": "b", "host": "h"},
         "labels_registry": "/l",
         "human_identity": "/h", "direction": {}, "adapters": {}, "opened_by_itself": true,
+        "projects_registry": "/p", "project": "p", "project_conversations": 2, "project_rest_ms": 1,
         "core": {"automatic_limit": 9, "wait_background_grace_ms": 1, "failure_trials_ms": [1]}
     });
     let blockers = refused_settings(&raw);
@@ -28,6 +29,10 @@ fn the_base_context_settings_block_a_downgrade() {
         "human_identity",
         "direction",
         "opened_by_itself",
+        "projects_registry",
+        "project",
+        "project_conversations",
+        "project_rest_ms",
         "core.wait_background_grace_ms",
         "core.failure_trials_ms",
     ] {

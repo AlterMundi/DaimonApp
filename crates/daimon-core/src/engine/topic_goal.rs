@@ -21,6 +21,7 @@ use crate::model::{
 
 use super::Core;
 use super::control::{Authority, goal_view};
+use super::held::Ask;
 use super::queue::Incoming;
 
 /// What is said beside a refusal whose message is given again.
@@ -189,16 +190,15 @@ impl Core {
             self.pause_spent(&conv.id);
             return refused(ControllerRefusal::Paused);
         }
-        let cid = self.open_consultation(
-            conv,
-            live,
-            original,
-            goal,
+        let ask = Ask {
             to,
-            change.words_for(person.as_ref()),
-            ConsultScope::Conversation,
-            Visibility::Shared,
-        );
+            question: change.words_for(person.as_ref()),
+            scope: ConsultScope::Conversation,
+            visibility: Visibility::Shared,
+            project: None,
+            handed: None,
+        };
+        let cid = self.open_consultation(conv, live, original, goal, ask);
         if let Some(mut c) = self.state.consultations.get(&cid).cloned() {
             match change {
                 TopicGoalChange::Show | TopicGoalChange::IfRevision { .. } => {

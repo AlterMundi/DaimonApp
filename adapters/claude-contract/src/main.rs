@@ -303,11 +303,15 @@ impl Backend for Claude {
     }
     fn translate(
         &mut self,
-        _kit: &mut Kit,
+        kit: &mut Kit,
         generation: u64,
         value: serde_json::Value,
     ) -> Vec<daimon_adapter_kit::Native> {
-        self.0.translate(generation, &value)
+        self.0.translate(generation, &value, kit.project.as_deref())
+    }
+    /// Every process of Claude starts with our `SubagentStart` hook.
+    fn gives_subagents(&self) -> bool {
+        true
     }
     fn exited(&mut self, _kit: &mut Kit, generation: u64) -> Vec<daimon_adapter_kit::Native> {
         self.0.exited(generation)

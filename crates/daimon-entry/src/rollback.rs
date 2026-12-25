@@ -26,7 +26,7 @@ use crate::ingress::{Item, item};
 use crate::{Config, alert_store, core_config, media};
 
 /// Settings of this release that an earlier entry refuses.
-const NEW_SETTINGS: [&str; 14] = [
+const NEW_SETTINGS: [&str; 18] = [
     "max_file_bytes",
     "incoming_max_bytes",
     "adapters",
@@ -43,6 +43,11 @@ const NEW_SETTINGS: [&str; 14] = [
     "direction",
     // A topic that opened by itself (#1778).
     "opened_by_itself",
+    // One project for each conversation (#1784).
+    "projects_registry",
+    "project",
+    "project_conversations",
+    "project_rest_ms",
 ];
 
 pub(crate) fn cli(args: &[String]) -> i32 {
@@ -140,8 +145,18 @@ pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
         applied,
         bound,
         held,
+        projects,
         ..
     } = core_view(&config, &keys)?;
+    // It would neither run nor answer what is open there (#1784). It stays in
+    // the store, for the release that knows it.
+    for (id, open) in projects {
+        blockers.push(format!(
+            "conversation {id}, kept for one project, has open work that an earlier entry does not serve: {}. Start this release and let it finish, or set it aside with `daimon-entry set-aside {} '{id}'`: whoever asked is told, all of it stays open, and it goes on when this release is back",
+            open.join("; "),
+            path.display()
+        ));
+    }
     // An earlier entry reads it as a wait of the conversation, and never
     // sends it.
     blockers.extend(held);
@@ -416,6 +431,8 @@ struct CoreView {
     held: Vec<String>,
     /// The conversations whose goal is to go on after a cut step.
     after_a_cut: Vec<String>,
+    /// What is open in the conversations kept for projects.
+    projects: Vec<(String, Vec<String>)>,
 }
 
 /// Read from a snapshot of the store. A log without its store is an error.
@@ -492,6 +509,9 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             bound,
             held,
             after_a_cut: after_a_cut.collect(),
+            projects: (core.project_work(&home).into_iter())
+                .map(|(id, open)| (id.0, open))
+                .collect(),
         })
     })
 }
