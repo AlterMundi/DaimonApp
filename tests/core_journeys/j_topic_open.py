@@ -188,6 +188,8 @@ elif verb in ('enable', 'disable'):
     for name in names:
         mark = RUN / f'{name}.enabled'
         mark.touch() if verb == 'enable' else mark.unlink(missing_ok=True)
+elif verb == 'is-enabled':
+    print('enabled' if (RUN / f'{names[0]}.enabled').exists() else 'disabled')
 elif verb == 'show':
     print({'ControlGroup': '', 'MainPID': pid(names[0]), 'ActiveState': 'active' if pid(names[0]) else 'activating' if supervised(names[0]) else 'inactive'}[prop])
 elif verb == 'cat':
@@ -249,8 +251,7 @@ class Host:
             'relay_secret': str(s / 'relay.secret'), 'control_secret': str(s / 'control.secret'),
             'alerts': {**real['alerts'], 'command': [sys.executable, str(tools / 'alert.py'), str(self.alerts)], 'producer_id': 'daimon-journey',
                        'receiving_scope': 'body', 'resource_ref': 'daimon-journey'}}
-        for f in ('relay.secret', 'control.secret', 'seed.md'):
-            host_entry.private(s / f, 'k' * 48 + '\n')
+        host_entry.private(s / 'seed.md', 'k' * 48 + '\n')  # and no secrets: it is files that others are made from, and never started
         self.model()
         (self.units / 'daimon-model.service').write_text(f'''[Unit]
 Description=Model on the new core
@@ -329,8 +330,7 @@ WantedBy=default.target
             at.mkdir(exist_ok=True)
             lacks = {k: v for k, v in self.entry.items() if k != 'app_stream'}
             host_entry.servers(at / 'mcp-servers.json')
-            for f in ('relay.secret', 'control.secret', 'seed.md'):
-                shutil.copy(self.state / 'daimon-model' / f, at / f)
+            shutil.copy(self.state / 'daimon-model/seed.md', at / 'seed.md')
             (at / 'entry.json').write_text(self.of_births(json.dumps(lacks)))
 
     @staticmethod

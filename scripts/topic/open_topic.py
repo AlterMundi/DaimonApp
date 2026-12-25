@@ -44,7 +44,8 @@ OFF unless its configuration exists (default ~/.config/daimon-core/open-topic.js
 
 How many run is not a number set here: one opens while the machine has room for it, measured each time. Its memory is taken to be `topic_gb`, and
 one that runs and uses less still has the rest of that kept for it. One that uses more has nothing more kept: what it holds is not available
-already, and `memory_gb` is for what grows from there. Its disk is taken to be that of the largest.
+already, and `memory_gb` is for what grows from there. Its disk is taken to be what a crossing copies of the
+largest: core/ without workspace/.
 
 One that opens again keeps its own files. It opens on the release of `current` if that one can take its state; otherwise on the last one that opened
 there (start-topic).
@@ -265,7 +266,8 @@ class Host:
 
     @staticmethod
     def size(path):
-        return int(run('du', '-s', '--block-size=1', path, timeout=300).stdout.split()[0]) if path.is_dir() else 0
+        """What a crossing copies of a core/."""
+        return int(run('du', '-s', '--block-size=1', f'--exclude={path}/workspace', path, timeout=300).stdout.split()[0]) if path.is_dir() else 0
 
     def full(self):
         """Why no Topic can open now (in both languages, and for memory what was `measured`), or None: what the machine has, less what is kept and what one more takes."""

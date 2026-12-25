@@ -140,6 +140,7 @@ impl Core {
                 self.left.remove(sid);
                 if let Some(link) = self.links.get_mut(sid) {
                     link.opened = true;
+                    link.since = Some(self.now);
                     let cause = if again {
                         RestoreCause::Restarted
                     } else {

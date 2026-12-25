@@ -7,10 +7,13 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "common/place.rs"]
+mod place;
+
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{AdapterEvent, ContinuationDecision, ContinuationRefusal, Request};
 use daimon_core::ids::{RequestId, SessionId};
-use daimon_core::{CoreConfig, Store, Successor};
+use daimon_core::{CoreConfig, Stands, Store, Successor};
 
 #[derive(Debug, Default)]
 struct Link {
@@ -252,4 +255,41 @@ fn a_message_that_telegram_has_not_answered_for_holds_the_end_and_one_not_sent_d
     let t = s.t();
     s.core.delivery_unsent(t, &sent).unwrap();
     assert!(s.core.leaves());
+}
+
+/// Minutes, for a large one: what is written meanwhile is answered here.
+#[test]
+fn a_file_that_is_being_sent_holds_the_crossing_and_no_message() {
+    let link = Arc::new(Link::default());
+    let mut p = place::place_of(caps(), false, |config| {
+        config.successor = Some(link.clone());
+    });
+    let f = place::file_at(&p.ws().join("a.glb"), b"large");
+    p.run(place::done("Here it is", vec![f]));
+    let d = p.one();
+    p.sending(&d);
+    moves(&mut p.s, &link);
+    assert_eq!(asked(&mut p.s), 0);
+    assert!(p.s.core.crossing_waits().unwrap().contains("file"));
+    p.run(place::done("answered here", Vec::new()));
+    let t = p.s.t();
+    p.s.core.delivery_published(t, &d.id, None).unwrap();
+    p.s.advance(10);
+    assert_eq!(asked(&mut p.s), 1);
+}
+
+/// What a release that is tried has to show: its session open, the same worker.
+#[test]
+fn a_session_stands_from_its_opening_until_its_worker_ends() {
+    let (mut s, sid, _) = sim();
+    let Stands::Since(first) = s.core.stands(&c("c1")) else {
+        panic!("it does not serve");
+    };
+    s.advance(1_000);
+    assert_eq!(s.core.stands(&c("c1")), Stands::Since(first));
+    s.exit(&sid);
+    assert_eq!(s.core.stands(&c("c1")), Stands::Opens);
+    s.boot(&sid);
+    assert!(matches!(s.core.stands(&c("c1")), Stands::Since(at) if at > first));
+    assert_eq!(s.core.stands(&c("nobody")), Stands::Alone);
 }

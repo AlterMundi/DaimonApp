@@ -42,6 +42,6 @@ pub mod segment;
 pub mod store;
 pub mod wake;
 
-pub use engine::{Core, CoreConfig, Effect, Successor};
+pub use engine::{Core, CoreConfig, Effect, Stands, Successor};
 pub use error::CoreError;
 pub use store::Store;

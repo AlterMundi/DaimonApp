@@ -62,7 +62,7 @@ pub(crate) use control::renewed_key;
 pub use control::{
     ControllerToken, GoalChange, GoalReport, HumanGoal, NewConversation, human_renew_reason,
 };
-pub use crossing::Successor;
+pub use crossing::{Stands, Successor};
 pub use handover::{
     BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
     ReturnKey, WriterYield,
@@ -456,6 +456,8 @@ pub(crate) struct Link {
     pub descriptor: Option<Descriptor>,
     pub open_sent: bool,
     pub opened: bool,
+    /// When it opened.
+    pub since: Option<Timestamp>,
     pub probe: Option<ProbeResult>,
     /// When the last probe answered.
     pub probe_at: Option<Timestamp>,

@@ -9,8 +9,8 @@
 
 use super::Core;
 use crate::contract::{AdapterEvent, ContinuationRefusal, Request};
-use crate::ids::{ConversationId, Listened, SessionId};
-use crate::model::{DeliveryState, TopicCreationState};
+use crate::ids::{ConversationId, Listened, SessionId, Timestamp};
+use crate::model::{DeliveryKind, DeliveryState, TopicCreationState};
 
 /// What only the entry knows of its own replacement. Called on the core's
 /// thread, at each step.
@@ -21,6 +21,20 @@ pub trait Successor: Send + Sync + std::fmt::Debug {
     fn waits(&self) -> Option<String>;
     /// Nothing of the entry's own begins any more; false where some goes on.
     fn closes(&self) -> bool;
+}
+
+/// Whether the session of a conversation serves here, for a release that is
+/// tried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stands {
+    /// It opened then, and its worker has not ended since.
+    Since(Timestamp),
+    /// It has none that is to run now.
+    Alone,
+    /// It has not opened yet.
+    Opens,
+    /// It did not, more than once.
+    Fails,
 }
 
 /// What an adapter was asked, and what its harness runs by its answer.
@@ -45,7 +59,32 @@ impl Core {
     /// What the core or the entry knows to run, in words.
     fn runs_here(&self, id: &ConversationId, sid: &SessionId) -> Option<String> {
         let own = || self.config.successor.as_ref()?.waits();
-        self.restart_waits(id, sid).or_else(own)
+        // It may take minutes, and no message waits for it.
+        let file = |d: &crate::model::Delivery| {
+            d.kind == DeliveryKind::File && matches!(d.state, DeliveryState::Sending { .. })
+        };
+        let sends = || {
+            (self.state.deliveries.values().any(file)).then(|| "a file that is being sent".into())
+        };
+        self.restart_waits(id, sid).or_else(sends).or_else(own)
+    }
+
+    /// See [`Stands`].
+    #[must_use]
+    pub fn stands(&self, id: &ConversationId) -> Stands {
+        let conv = self.state.conversations.get(id);
+        let session = conv.and_then(|c| self.state.sessions.get(c.session.as_ref()?));
+        let Some(sid) = session.filter(|s| self.has_worker(s)).map(|s| &s.id) else {
+            return Stands::Alone;
+        };
+        let failed = self.failures.get(sid).map(|f| f.count);
+        match (self.links.get(sid), failed) {
+            (Some(link), _) if link.opened => link.since.map_or(Stands::Opens, Stands::Since),
+            (_, Some(2..)) => Stands::Fails,
+            // A Stop may end it.
+            (None, None) if conv.is_some_and(|c| c.stop.is_some()) => Stands::Alone,
+            _ => Stands::Opens,
+        }
     }
 
     /// Whether the queue of the conversation holds still for the crossing.

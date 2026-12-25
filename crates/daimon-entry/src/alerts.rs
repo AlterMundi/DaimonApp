@@ -23,6 +23,7 @@
 //!   another release (crossing.rs); it says what it waits for;
 //! - `release_refused`: the release that `current` names did not open here:
 //!   the one before serves, or nothing does ([`not_opened`]);
+//! - `relay_down`: its relay has not listened for a minute;
 //! - `loop_brake`: the loop brake paused the conversation or its goal;
 //! - `harness_version`: the harness runs a version other than the one its
 //!   adapter was qualified with, by the adapter's own report. The turns run;
@@ -142,6 +143,7 @@ pub(crate) enum Kind {
     MatrixBody,
     ReleaseBehind,
     ReleaseRefused,
+    RelayDown,
 }
 
 impl Kind {
@@ -156,6 +158,7 @@ impl Kind {
             Kind::MatrixBody => "matrix_body",
             Kind::ReleaseBehind => "release_behind",
             Kind::ReleaseRefused => "release_refused",
+            Kind::RelayDown => "relay_down",
         }
     }
 }
@@ -514,6 +517,10 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         Kind::ReleaseRefused => (
             format!("The new-core topic {name} is not on the release that serves the others: {reason}."),
             "Look at the log of its unit. `daimon-release status` says whether it goes on with the release before or is stopped. It is tried again when `daimon-release use` sets a release again.".into(),
+        ),
+        Kind::RelayDown => (
+            format!("The relay of the new-core topic {name} does not listen ({reason}): nothing reaches Telegram from it. The topic goes on, in the app and with its goal."),
+            "Look at the log of its relay's unit, daimon-NAME-relay: its token, its environment file and its port. What is owed is sent once it is back.".into(),
         ),
         Kind::LoopBrake => (
             format!("The loop brake paused the new-core topic {name} or its goal (repetition or spend without progress)."),
@@ -1025,6 +1032,7 @@ pub(crate) fn run(
             general.unwrap_or("none")
         );
     }
+    let mut relay = Relay::of(config);
     let mut dirty = alert_store::misplaced(config).is_ok_and(|kinds| !kinds.is_empty());
     loop {
         let invalid = identity.and_then(|i| i.invalid());
@@ -1070,6 +1078,7 @@ pub(crate) fn run(
                     (kind, why)
                 }),
         );
+        found.extend(relay.silent().map(|why| (Kind::RelayDown, why)));
         decide(a, &topic, &mut next, &found, newest, at);
         if let (Some(open), Some(report)) = (next.active.get_mut(&Kind::HarnessVersion), harness) {
             open.harness = report["harness"].as_str().map(str::to_string);
@@ -1103,6 +1112,35 @@ pub(crate) fn run(
         );
         dirty |= unwritten;
         std::thread::sleep(EVERY);
+    }
+}
+
+/// The relay of this entry, where it is one of this host.
+struct Relay {
+    at: Option<std::net::SocketAddr>,
+    /// Since when it does not listen.
+    since: Option<Instant>,
+}
+
+impl Relay {
+    /// A restart of it, which a crossing does, is none.
+    const SILENT: Duration = Duration::from_secs(60);
+
+    fn of(config: &Config) -> Self {
+        let url = config.telegram.strip_prefix("http://");
+        let at = url.and_then(|u| u.split('/').next()?.parse().ok());
+        Self { at, since: None }
+    }
+
+    /// Why it counts as down now.
+    fn silent(&mut self) -> Option<String> {
+        let wait = Duration::from_secs(1);
+        if std::net::TcpStream::connect_timeout(&self.at?, wait).is_ok() {
+            self.since = None;
+            return None;
+        }
+        let since = *self.since.get_or_insert_with(Instant::now);
+        (since.elapsed() >= Self::SILENT).then(|| "no connection for a minute".into())
     }
 }
 

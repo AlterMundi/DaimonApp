@@ -1188,6 +1188,14 @@ impl Core {
         });
     }
 
+    /// Whether a session is one that a worker serves.
+    pub(crate) fn has_worker(&self, s: &Session) -> bool {
+        let held = Some(super::handover::HANDOVER_HOLD);
+        s.state != SessionState::Archived
+            && !self.dormant(&s.conversation)
+            && self.holds_owned(&s.conversation, held).is_empty()
+    }
+
     /// Starts every worker the stored sessions need (called at open).
     pub(crate) fn start_workers(&mut self) {
         let sessions: Vec<Session> = self
@@ -1197,13 +1205,7 @@ impl Core {
             // A conversation under a handover hold had its worker ended for
             // the handover (R2/R3 one writer): it comes back only when the
             // handover is aborted (release_handover).
-            .filter(|s| {
-                s.state != SessionState::Archived
-                    && !self.dormant(&s.conversation)
-                    && self
-                        .holds_owned(&s.conversation, Some(super::handover::HANDOVER_HOLD))
-                        .is_empty()
-            })
+            .filter(|s| self.has_worker(s))
             .cloned()
             .collect();
         for s in sessions {

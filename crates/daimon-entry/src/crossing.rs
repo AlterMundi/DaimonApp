@@ -11,10 +11,12 @@
 use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use daimon_core::host::HostHandle;
+use daimon_core::ids::{ConversationId, Timestamp};
+use daimon_core::{Core, Stands};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -25,6 +27,9 @@ pub(crate) const CROSSES: i32 = 75;
 /// How long a release that is tried has to open before its process ends,
 /// which counts as one that did not.
 const OPENS_WITHIN: Duration = Duration::from_secs(5 * 60);
+/// How long it answers with its session open, the same worker all the time,
+/// before it counts as opened: one that ends in its first seconds did not.
+const STAYS: Duration = Duration::from_secs(20);
 /// How long after `current` was set a conversation that has not crossed is
 /// alerted.
 const LATE_MS: u64 = 24 * 3600 * 1000;
@@ -133,8 +138,8 @@ impl Crossing {
         refused.filter(|r| r.release == name(&to) && r.since == set)
     }
 
-    /// This entry is ready and answers: its release opened.
-    pub(crate) fn opened(&self) -> Result<(), String> {
+    /// Its release opened.
+    fn opened(&self) -> Result<(), String> {
         let mut record = read(&self.record)?;
         let own = name(&self.own);
         record.refused = record.refused.filter(|r| r.release != own);
@@ -143,11 +148,47 @@ impl Crossing {
         write(&self.record, &record)
     }
 
+    /// This entry serves now. Its release opened once it stays so for
+    /// [`STAYS`]; one whose session does not open ends this process.
+    pub(crate) fn watch_serving(self: &Arc<Self>, handle: &HostHandle, conversation: &str) {
+        let (this, handle) = (self.clone(), handle.clone());
+        let (id, began) = (ConversationId::new(conversation), Instant::now());
+        std::thread::spawn(move || {
+            while this.is_tried().unwrap_or(true) {
+                std::thread::sleep(Duration::from_millis(500));
+                let id = id.clone();
+                let ask = move |core: &mut Core, now: Timestamp| (core.stands(&id), now);
+                let up = match crate::call(&handle, ask) {
+                    None => return, // It ends.
+                    Some((Stands::Since(at), now)) => began
+                        .elapsed()
+                        .min(Duration::from_millis(now.0.saturating_sub(at.0))),
+                    Some((Stands::Alone, _)) => began.elapsed(),
+                    Some((Stands::Opens, _)) => continue,
+                    Some((Stands::Fails, _)) => {
+                        eprintln!("daimon-entry: its session does not open");
+                        std::process::exit(1);
+                    }
+                };
+                if up >= STAYS
+                    && let Err(e) = this.opened()
+                {
+                    eprintln!("daimon-entry: that it opened is not written yet: {e}");
+                }
+            }
+        });
+    }
+
+    /// Whether its release has not opened here yet.
+    fn is_tried(&self) -> Result<bool, String> {
+        Ok(read(&self.record)?.opened != Some(name(&self.own)))
+    }
+
     /// Ends this process if it has not opened in time, unless it opened
     /// before.
     pub(crate) fn watch_opening(&self) -> Result<(), String> {
         let own = Some(name(&self.own));
-        if read(&self.record)?.opened == own {
+        if !self.is_tried()? {
             return Ok(());
         }
         let record = self.record.clone();

@@ -3,10 +3,13 @@
 start-topic N relay ARGS...  what daimon-N-relay.service runs: becomes its Telegram relay, of the same release
 
 The first time a Topic gets another release, that one says whether it reads the Topic as it is, core/ is copied, and its relay is started before
-it. A release has opened once its entry is ready and answers (the entry writes that down). One that did not in three tries, or that does not read the
-Topic, is left: the last one that opened goes on, if the other left nothing that it cannot take; the entry that serves gives the one alert. With
-nobody who can take it the Topic stays stopped, with its alert. Either way it is not tried again until `current` is set again (daimon-release use).
-A Topic with no release that opened there has nobody to go back to: whoever opens it (deploy-topic.sh --open) sees that it does not.
+it. A release has opened once its entry answers and its session stays open for some seconds (the entry writes that down). One that did not in three
+tries, or that does not read the Topic, is left: the last one that opened goes on, if the last one that ran left nothing that it cannot take; the
+entry that serves gives the one alert. With nobody who can take it the Topic stays stopped, with its alert. Either way it is not tried again until
+`current` is set again (daimon-release use). The way back by `use` is asked the same: whoever ran last wrote the store, opened or not.
+A Topic with no release that opened there has nobody to go back to: whoever opens it (deploy-topic.sh --open) waits for that, and stops it if not.
+
+A relay that does not listen is one that did not open, while a release is tried. After that the entry serves without it, and gives the alert.
 
 No lock is taken: systemd runs one of each, and whoever opens a Topic holds its lock while this starts."""
 import os
@@ -39,15 +42,23 @@ def serving(kept, now):
 
 def refuse(at, kept, now, why):
     """`current` is not for this Topic: the last one that opened goes on. None where it cannot either."""
-    before, wrote = kept['opened'], kept.pop('trying', None)
-    blocked = releases.not_taken(before, at, wrote=now[0] if wrote else None, tmp=at)
-    kept['refused'] = {'release': now[0], 'since': now[1], 'why': f'{why}. {blocked}' if blocked else why, 'stopped': bool(blocked)}
+    before = kept.get('opened')
+    kept.pop('trying', None)
+    if before == now[0]:
+        blocked = True  # it is the one that was asked
+    elif before is None:
+        blocked, why = True, f'{why}. No other opened here'
+    elif blocked := releases.not_taken(before, at, wrote=kept['ran'], tmp=at):
+        why = f'{why}. {blocked}'
+    kept['refused'] = {'release': now[0], 'since': now[1], 'why': why, 'stopped': bool(blocked)}
+    if not blocked:
+        kept['ran'] = before
     releases.keep(at, kept)
-    say(f'{now[0]} did not open: {kept["refused"]["why"]}. ' + ('Nobody can take this Topic: it stays stopped' if blocked else f'{before} goes on'))
+    say(f'{now[0]} did not open: {why}. ' + ('Nobody can take this Topic: it stays stopped' if blocked else f'{before} goes on'))
     if not blocked:
         return before
-    for release in (now[0], before):
-        told = releases.entry(release, 'not-opened', at / 'entry.json', f'{now[0]} did not open, and it is stopped: {kept["refused"]["why"]}')
+    for release in filter(None, (now[0], before)):
+        told = releases.entry(release, 'not-opened', at / 'entry.json', f'{now[0]} did not open, and it is stopped: {why}')
         if told.returncode == 0:
             return None
         say(f'the alert was not given: {told.stderr.strip()[-300:]}')
@@ -55,26 +66,29 @@ def refuse(at, kept, now, why):
 
 
 def choose(at, now):
+    """The release that starts now, or None. `ran`, in the record, is the last one that did: it wrote the store last."""
     kept = releases.record(at)
     if releases.names(kept.get('refused'), now):
         return None if kept['refused']['stopped'] else kept['opened']
-    before = kept.get('opened')
-    if before in (None, now[0]):
-        return now[0]
-    trying = kept.get('trying')
+    kept.pop('refused', None)
+    opened, ran = kept.get('opened'), kept.setdefault('ran', kept.get('opened'))
+    trying = kept.pop('trying', None)
     tries = trying['tries'] if releases.names(trying, now) else 0
     if tries >= TRIES:
-        return refuse(at, kept, now, f'its entry was not ready in {TRIES} tries')
-    if not tries:
-        kept.pop('trying', None)
-        if why := releases.not_taken(now[0], at, wrote=before, tmp=at):
-            return refuse(at, kept, now, why)
-        try:
-            releases.copy_core(at, before)
-        except (OSError, subprocess.SubprocessError) as e:
-            return refuse(at, kept, now, f'core/ could not be copied: {e}')
-    releases.keep(at, {**kept, 'trying': {'release': now[0], 'since': now[1], 'tries': tries + 1}})
-    say(f'{before} served until now; {now[0]}, try {tries + 1}')
+        return refuse(at, kept, now, f'its relay, its entry or its session did not stay open in {TRIES} tries')
+    if ran not in (None, now[0]) and (why := releases.not_taken(now[0], at, wrote=ran, tmp=at)):
+        return refuse(at, kept, now, why)
+    if opened not in (None, now[0]):
+        if ran == opened:
+            try:
+                releases.copy_core(at, opened)
+            except (OSError, subprocess.SubprocessError) as e:
+                return refuse(at, kept, now, f'core/ could not be copied: {e}')
+        kept['trying'] = {'release': now[0], 'since': now[1], 'tries': tries + 1}
+        say(f'{opened} opened here last; {now[0]}, try {tries + 1}')
+    kept['ran'] = now[0]
+    if kept != releases.record(at):
+        releases.keep(at, kept)
     return now[0]
 
 
@@ -117,7 +131,8 @@ def main(name, *args):
         return 0  # stopped, and told: systemd does not start it again
     if not relay_runs(name, release):
         say(f'the relay of {release} does not listen')
-        return 1
+        if releases.record(at).get('opened') != release:
+            return 1
     become(releases.RELEASES / release / 'bin/daimon-entry', at / 'entry.json', DAIMON_RELEASE_RECORD=str(at / 'release.json'))
 
 

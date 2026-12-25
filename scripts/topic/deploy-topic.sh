@@ -11,7 +11,7 @@
 # final message (topic-unfinished.py beside this script, whose only use is this one; DAIMON_TOPIC_UNFINISHED names another). What cannot be read counts as busy.
 # Nothing is killed. The unit is KillMode=process: detached work (tmux, nohup, setsid) in its cgroup goes on.
 # BUSY_ONLY=1 with --close prints what the gate sees now and exits; it changes nothing.
-# A session counts as open only when its adapter stays up.
+# A session counts as open only when its adapter stays up, and a release that is new here only when it says that it opened (start-topic).
 set -u
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
 HERE=$(dirname "$(readlink -f "$0")")
@@ -110,7 +110,14 @@ fi
 systemctl --user daemon-reload
 st=unknown
 systemctl --user start daimon-$N; tries=30  # its relay is started first by start-topic
-for i in $(seq 1 $tries); do sleep 3; st=$(state); [ "$st" = open ] && break; done
+# A release that opens here for the first time says so once it stayed open; one that is tried again, or back to the last one, is waited for.
+settled() { python3 -I -c "import json,sys;r=json.load(open('$S/release.json'));sys.exit(not r.get('opened') or 'trying' in r)" 2>/dev/null; }
+for i in $(seq 1 120); do
+  sleep 3; st=$(state)
+  settled && { [ "$st" = open ] && break; [ $i -ge $tries ] && break; }
+  [ $i -ge 40 ] && ! grep -q '"trying"' "$S/release.json" 2>/dev/null && break
+done
+[ "$st" = open ] && ! settled && st=did-not-stay-open
 [ "$st" = open ] && { adapter_up || st=adapter-does-not-stay; }
 log "$(systemctl --user is-active daimon-$N daimon-$N-relay | tr '\n' ' ') session=$st exe=$(readlink /proc/$(systemctl --user show -p MainPID --value daimon-$N)/exe) health=$(curl -s --max-time 5 http://127.0.0.1:$P/v1/health | head -c 300)"
 if [ "$st" = open ]; then systemctl --user enable daimon-$N-relay daimon-$N 2>/dev/null; fi

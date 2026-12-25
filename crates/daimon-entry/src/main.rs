@@ -1334,7 +1334,7 @@ fn run(mut config: Config) -> Result<(), String> {
         json!({ "status": addr.to_string(), "pid": std::process::id() })
     );
     if let Some(c) = &crossing {
-        c.opened()?;
+        c.watch_serving(&handle, &config.conversation.id);
     }
     host.run(|| false).map_err(|e| e.to_string())?;
     // Everything of it is in its stores; its other threads end with it.
