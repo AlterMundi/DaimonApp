@@ -2236,6 +2236,10 @@ mod mapping {
             ("uncertain", None, "uncertain"),
             ("sending", None, "uncertain"),
             ("submitting", None, "uncertain"),
+            ("steering", Some(2), "uncertain"),
+            ("accepted", Some(2), "uncertain"),
+            ("settled", Some(2), "answered"),
+            ("superseded", None, "interrupted"),
             ("a state nobody wrote", None, "refused"),
         ] {
             let mut b = base();
@@ -2248,6 +2252,15 @@ mod mapping {
                 phase(&mut b, "o-general-g"),
                 want,
                 "general delivery {state} turn {turn:?}"
+            );
+            // The look before a move names what the import would refuse.
+            assert_eq!(
+                daimon_continuity_bridge::unrepresented(&b),
+                if want == "refused" {
+                    vec![format!("general delivery {state}")]
+                } else {
+                    Vec::new()
+                }
             );
         }
         for (state, routed, want) in [
