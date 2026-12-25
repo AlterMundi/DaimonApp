@@ -828,7 +828,7 @@ class Moves:
                         undo()
                 except Exception as e:  # noqa: BLE001
                     h.troubles.append(f'{name} did not move, and {what} is not as it was: {type(e).__name__}: {e}'[:400])
-            for path in [at / 'core', at / 'entry.json', at / 'pending.json', at / 'mcp-servers.json', *at.glob('*.next'), *at.glob('handover-*')]:
+            for path in [at / 'core', at / 'release.json', at / 'entry.json', at / 'pending.json', at / 'mcp-servers.json', *at.glob('*.next'), *at.glob('handover-*')]:
                 if path.exists() and not path.name.endswith('.closed.json'):
                     path.rename(at / 'aborted' / path.name)
             r.update(state='aborted', ended=int(time.time()), silent=r.get('silent') or now['reason'] == 'human stop')

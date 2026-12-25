@@ -115,6 +115,7 @@ settled() { python3 -I -c "import json,sys;r=json.load(open('$S/release.json'));
 for i in $(seq 1 120); do
   sleep 3; st=$(state)
   settled && { [ "$st" = open ] && break; [ $i -ge $tries ] && break; }
+  case "$(systemctl --user show -p ActiveState --value daimon-$N)" in inactive|failed) break;; esac # nobody starts it again
   [ $i -ge 40 ] && ! grep -q '"trying"' "$S/release.json" 2>/dev/null && break
 done
 [ "$st" = open ] && ! settled && st=did-not-stay-open

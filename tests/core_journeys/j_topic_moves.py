@@ -143,6 +143,12 @@ def moving(**more):
         yield x, h
 
 
+def long_turns(h):
+    """A turn may go on for longer than its entry needs to have opened."""
+    h.entry['core']['turn_deadline_ms'] = 90000
+    h.model()
+
+
 def topic(x, thread, name):
     """A Topic of the old engine, with a turn of it."""
     x.j.admit(None, topic=thread, message_fields={'forum_topic_created': {'name': name, 'icon_color': 7322096}})
@@ -369,16 +375,15 @@ def v5():
 
 def v6():
     with moving() as (x, h):
+        long_turns(h)
         topic(x, 60, 'Garden')
         topic(x, 61, 'Orchard')
         h.configure(moves=h.moves)
         movable(x, h, 60, 61)
-        x.j.admit('Which word? [fixture:slow=19000,reply=the word is tamarind]', topic=60)
+        x.j.admit('Which word? [fixture:slow=45000,reply=the word is tamarind]', topic=60)
         ended(h, 60, 'moved')
         # Its entry stops with the turn at work, and cannot come back.
-        broken = h.releases / 'core-one/scripts/telegram_relay.py'
-        broken.unlink()
-        broken.write_text('raise SystemExit(1)\n')
+        replaced(h, 'bin/daimon-entry', '#!/bin/sh\nexit 1\n')
         h.systemctl('stop', 'daimon-t60', 'daimon-t60-relay')
         r = move_of(h, 60)
         try:
@@ -515,11 +520,12 @@ def v8():
 
 def v9():
     with moving() as (x, h):
+        long_turns(h)
         topic(x, 60, 'Garden')
         topic(x, 61, 'Orchard')
         h.configure(moves=h.moves)
         movable(x, h, 60, 61)
-        x.j.admit('Which word? [fixture:slow=15000,reply=the word is tamarind]', topic=60)
+        x.j.admit('Which word? [fixture:slow=45000,reply=the word is tamarind]', topic=60)
         r = ended(h, 60, 'moved')
         x.j.admit('/stop', topic=60)
         wait('it is no proof', lambda: move_of(h, 60)['scenario'] == 'untested', 60)

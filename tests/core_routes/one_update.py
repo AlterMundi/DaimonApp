@@ -45,14 +45,14 @@ def u11():
         native = {t: one.seen(h, f't{t}')['conversations'][0] for t in harnesses}
         assert [c['harness'] for c in native.values()] == ['claude', 'codex', 'muse'], native
         before = {t: one.files(h, f't{t}') for t in harnesses}
-        x.j.admit('Work behind [fixture:background=20000,reply=it goes on behind]', topic=60)
+        x.j.admit('Work behind [fixture:background=60000,reply=it goes on behind]', topic=60)
         wait('it is behind', lambda: posts(x, 60, 'it goes on behind'), 40)
         h.used('core-two')
         for t in (61, 62):
             wait(f'{t} crossed', lambda: crossed(h, f't{t}', 'core-two'), 60)
         waits = one.status(h)[0]['t60']
         assert waits['state'] == 'has not crossed' and 'background work' in waits['why'], waits
-        wait('and the first, when its work ended', lambda: crossed(h, 't60', 'core-two'), 90)
+        wait('and the first, when its work ended', lambda: crossed(h, 't60', 'core-two'), 120)
         for t in harnesses:
             x.j.admit(f'And now [fixture:reply=on the other side {t}]', topic=t)
             wait('it answers', lambda: posts(x, t, f'on the other side {t}'), 40)
