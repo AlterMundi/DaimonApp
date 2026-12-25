@@ -30,9 +30,7 @@ U9. what the new release wrote cannot be read by the one before, and the new
 U10. the first crossing: a Topic whose files name a release is not moved by
     `use`, and is by first-crossing.py, once; one that does not open there is
     put back as it was.
-U11. (a) Claude, Codex and Muse, by their production adapters over the stand-ins
-    of tests/core_routes: they cross with one act, each once its harness says
-    that it is at rest.
+U11, the same with the production adapters, is tests/core_routes/one_update.py.
 
 usage: j_one_update.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [U1 ...]
 """
@@ -47,9 +45,7 @@ import sys
 import time
 import urllib.request
 
-sys.path.insert(1, str(pathlib.Path(__file__).resolve().parents[1] / 'core_routes'))
 import j_rewrite_entry as rw
-import routes
 from j_rewrite_entry import report, wait
 from j_topic_open import ask, crossed, host, person_opens, posts
 
@@ -378,51 +374,7 @@ def u10():
         report('U10 the first crossing takes one whose files name a release, once, and puts back one that does not open', {'counts': counts})
 
 
-def u11():
-    # Each production adapter over the stand-in of its harness (tests/core_routes/routes.py).
-    harnesses = {60: ('claude-agent-sdk', 'claude'), 61: ('codex', 'codex'), 62: ('acp-muse', 'muse')}
-    with host() as (x, h):
-        for release in ('core-one', 'core-two'):
-            for program in {routes.ALL_ROUTES[route][0] for route, _ in harnesses.values()}:
-                subprocess.run(['strip', '-o', h.releases / release / 'bin' / program, pathlib.Path(rw.ADAPTER).with_name(program)], check=True)
-            h.sums(release)
-        servers = h.entry['adapter']['mcp_servers']
-        listed = json.loads(pathlib.Path(servers).read_text())
-        for server in listed['servers']:
-            server['harnesses'] = [harness for _, harness in harnesses.values()]
-        pathlib.Path(servers).write_text(json.dumps(listed))
-        for thread, (route, harness) in harnesses.items():
-            program, profile, _ = routes.ALL_ROUTES[route]
-            h.entry['adapter'] = {'program': f'{{release}}/bin/{program}', 'profile': profile, 'args': routes.adapter_args(route, test_faults=False), 'mcp_servers': servers}
-            h.entry['conversation']['harness'] = harness
-            h.model()
-            try:
-                topics(x, h, thread)
-            except AssertionError:
-                print((h.state / f'daimon-t{thread}/acceptance.verdict').read_text()[-1500:], file=sys.stderr)
-                raise
-        native = {t: seen(h, f't{t}')['conversations'][0] for t in harnesses}
-        assert [c['harness'] for c in native.values()] == ['claude', 'codex', 'muse'], native
-        before = {t: files(h, f't{t}') for t in harnesses}
-        x.j.admit('Work behind [fixture:background=20000,reply=it goes on behind]', topic=60)
-        wait('it is behind', lambda: posts(x, 60, 'it goes on behind'), 40)
-        h.used('core-two')
-        for t in (61, 62):
-            wait(f'{t} crossed', lambda: crossed(h, f't{t}', 'core-two'), 60)
-        waits = status(h)[0]['t60']
-        assert waits['state'] == 'has not crossed' and 'background work' in waits['why'], waits
-        wait('and the first, when its work ended', lambda: crossed(h, 't60', 'core-two'), 90)
-        for t in harnesses:
-            x.j.admit(f'And now [fixture:reply=on the other side {t}]', topic=t)
-            wait('it answers', lambda: posts(x, t, f'on the other side {t}'), 40)
-        time.sleep(2)
-        counts = {'answers': [len(posts(x, t, f'on the other side {t}')) for t in harnesses], 'same_files': before == {t: files(h, f't{t}') for t in harnesses},
-                  'same_sessions': all(seen(h, f't{t}')['conversations'][0]['native_session'] == native[t]['native_session'] for t in harnesses)}
-        assert counts == {'answers': [1, 1, 1], 'same_files': True, 'same_sessions': True}, counts
-        report('U11 a Topic of Claude, one of Codex and one of Muse cross with one act, each when its harness is at rest', {**counts, 'waits': waits['why']})
-
-
-CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10, 'U11': u11}
+CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10}
 
 
 def alone(name):

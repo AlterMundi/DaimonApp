@@ -786,6 +786,7 @@ jobs:
           set -o pipefail
           python3 -B tests/core_journeys/j_topic_open.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_topic_open
           python3 -B tests/core_journeys/j_one_update.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_one_update
+          python3 -B tests/core_routes/one_update.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" one_update
       # The same commit of DMK as in core-routes (kit).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -1407,7 +1408,7 @@ jobs:
           TEXT: ${{ needs.scope.outputs.text }}
         run: |
           not_run=
-          if [ "$TEXT" != true ]; then not_run=j_flip_old,j_rewrite_entry,j_publication,j_app_stream,j_entry_handover,j_integradora_bridge,j_integradora_duties,j_matrix,j_shutdown,j_reverse_door,j_unattended_asks,j_topic_open,j_one_update,j_topic_moves,j_harvest_move; fi
+          if [ "$TEXT" != true ]; then not_run=j_flip_old,j_rewrite_entry,j_publication,j_app_stream,j_entry_handover,j_integradora_bridge,j_integradora_duties,j_matrix,j_shutdown,j_reverse_door,j_unattended_asks,j_topic_open,j_one_update,one_update,j_topic_moves,j_harvest_move; fi
           python3 -B scripts/v1_acceptance.py --summary --not-run "$not_run" --record "$RUNNER_TEMP/v1-acceptance-record.json" --ran v1-ran/*/*.txt
       # What a release and a topic's move ask for (scripts/v1_acceptance.py
       # --release, scripts/topic_acceptance.py): only a complete run writes it.

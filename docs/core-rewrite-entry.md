@@ -1480,7 +1480,7 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
 - **The first crossing** of a Topic whose files name a release:
   `scripts/topic/first-crossing.py`, deleted after it.
 
-Journeys `tests/core_journeys/j_one_update.py`; each adapter's word,
+Journeys `tests/core_journeys/j_one_update.py` and `tests/core_routes/one_update.py`; each adapter's word,
 `tests/core_routes/rest_checks.py`.
 
 | Harness | What it does not tell |
