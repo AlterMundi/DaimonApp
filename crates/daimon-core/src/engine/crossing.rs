@@ -83,10 +83,13 @@ impl Core {
             },
         };
         if ask {
-            let answers = link.descriptor.as_ref().is_some_and(|d| d.contract.rests());
-            let said = (!answers).then(|| Err(SILENT.to_string()));
-            link.rest = Some(Rest { at: now, said });
-            if !answers {
+            let able = link.descriptor.as_ref().is_some_and(|d| d.contract.rests());
+            let silent = (!able).then(|| Err(SILENT.to_string()));
+            link.rest = Some(Rest {
+                at: now,
+                said: silent,
+            });
+            if !able {
                 return false;
             }
             self.send(&sid, Request::Rest);

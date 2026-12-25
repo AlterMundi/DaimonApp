@@ -999,7 +999,7 @@ def o14():
         h.do('tick')
         wait('it is said', lambda: any(code == 'service_unavailable' and state == 'open' for code, _, state in h.told()), 30)
         h.entry['conversation']['harness'] = host_entry.OTHER
-        h.model('core-one')
+        h.model()
         h.over.clear()
         h.start_timer()
         wait('and that both agree', lambda: h.told()[-1][2] == 'resolved', 30)

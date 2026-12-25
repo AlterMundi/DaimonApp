@@ -994,13 +994,15 @@ pub(crate) fn deliver(
 pub(crate) fn run(
     handle: &HostHandle,
     config: &Config,
-    a: &AlertsConfig,
     flag: &Flag,
     identity: Option<&Arc<Identity>>,
     reports: &Arc<Reports>,
     crossing: Option<&crate::crossing::Crossing>,
     mut state: State,
 ) {
+    let Some(a) = config.alerts.as_ref() else {
+        return;
+    };
     let id = config.conversation.id.clone();
     let general = a.general.as_deref().filter(|g| *g != id);
     let topic = Topic {

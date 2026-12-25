@@ -33,6 +33,7 @@ U10. the first crossing: a Topic whose files name a release is not moved by
 
 usage: j_one_update.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [U1 ...]
 """
+import concurrent.futures
 import contextlib
 import json
 import os
@@ -372,8 +373,19 @@ def u10():
         report('U10 the first crossing takes one whose files name a release, once, and puts back one that does not open', {'counts': counts})
 
 
+CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10}
+
+
+def alone(name):
+    done = subprocess.run([sys.executable, '-B', __file__, *sys.argv[1:5], name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    print(done.stdout, end='', flush=True)
+    return done.returncode
+
+
 if __name__ == '__main__':
-    only = sys.argv[5:]
-    for name, case in (('U1', u1), ('U2', u2), ('U3', u3), ('U4', u4), ('U5', u5), ('U6', u6), ('U7', u7), ('U8', u8), ('U9', u9), ('U10', u10)):
-        if not only or name in only:
-            case()
+    if len(sys.argv) > 5:
+        for case in sys.argv[5:]:
+            CASES[case]()
+    else:  # each has a host of its own, and most of its time is waiting
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            sys.exit(any(list(pool.map(alone, CASES))))

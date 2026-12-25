@@ -1245,7 +1245,7 @@ fn run(mut config: Config) -> Result<(), String> {
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
         std::thread::spawn(move || gateway::run(&handle, &config, &flag));
     }
-    if let Some(a) = config.alerts.clone() {
+    if config.alerts.is_some() {
         let state = alert_store::load(&config)?;
         let (handle, config, flag, identity, reports, crossing) = (
             handle.clone(),
@@ -1259,7 +1259,6 @@ fn run(mut config: Config) -> Result<(), String> {
             alerts::run(
                 &handle,
                 &config,
-                &a,
                 &flag,
                 identity.as_ref(),
                 &reports,
