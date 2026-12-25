@@ -1056,16 +1056,18 @@ pub(crate) fn run(
             None => (next.active.get(&Kind::MatrixBody)).and_then(|open| open.reason.clone()),
         };
         found.extend(body.map(|why| (Kind::MatrixBody, why)));
-        found.extend(crossing.and_then(|c| c.failing(handle, at)).map(
-            |(refused, why)| {
-                let kind = if refused {
-                    Kind::ReleaseRefused
-                } else {
-                    Kind::ReleaseBehind
-                };
-                (kind, why)
-            },
-        ));
+        found.extend(
+            crossing
+                .and_then(|c| c.failing(handle, at))
+                .map(|(refused, why)| {
+                    let kind = if refused {
+                        Kind::ReleaseRefused
+                    } else {
+                        Kind::ReleaseBehind
+                    };
+                    (kind, why)
+                }),
+        );
         decide(a, &topic, &mut next, &found, newest, at);
         if let (Some(open), Some(report)) = (next.active.get_mut(&Kind::HarnessVersion), harness) {
             open.harness = report["harness"].as_str().map(str::to_string);

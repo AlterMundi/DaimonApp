@@ -80,7 +80,10 @@ fn what_comes_while_it_asks_stays_in_the_queue_and_is_served_when_something_runs
     moves(&mut s, &link);
     assert_eq!(asked(&mut s), 1);
     s.say("c1", "now");
-    assert!(s.take_prepare(&sid).is_none(), "given to the one that leaves");
+    assert!(
+        s.take_prepare(&sid).is_none(),
+        "given to the one that leaves"
+    );
     rests(&mut s, &sid, Some("a subagent"));
     assert!(!s.core.leaves());
     assert!(s.core.crossing_waits().unwrap().contains("turn"));
@@ -236,7 +239,9 @@ fn a_word_of_rest_is_over_when_the_harness_moves() {
 #[test]
 fn a_message_that_telegram_has_not_answered_for_holds_the_end_and_one_not_sent_does_not() {
     let (mut s, sid, link) = sim();
-    let pending = s.core.pending_deliveries(daimon_core::model::Surface::Telegram);
+    let pending = s
+        .core
+        .pending_deliveries(daimon_core::model::Surface::Telegram);
     let sent = pending.last().unwrap().id.clone();
     let t = s.t();
     s.core.delivery_sending(t, &sent).unwrap();

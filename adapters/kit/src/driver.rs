@@ -419,6 +419,11 @@ pub trait Backend {
     fn runs_program(&self, _kit: &Kit, _exe: &Path) -> bool {
         false
     }
+    /// Whether the harness runs behind a program of this adapter's: what
+    /// that one starts is the harness.
+    fn bridged(&self, _kit: &Kit) -> bool {
+        false
+    }
     /// Stops whatever turn the harness runs by itself.
     fn halt(&mut self, kit: &mut Kit) {
         self.interrupt(kit);

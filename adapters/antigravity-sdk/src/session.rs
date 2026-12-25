@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use daimon_adapter_kit::{End, Kit, Native, OpenReq, Picture, Proc, SteerAnswer, Runs};
+use daimon_adapter_kit::{End, Kit, Native, OpenReq, Picture, Proc, Runs, SteerAnswer};
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::{EarlyStop, RefusalReason, Spend};
 use serde_json::{Value, json};

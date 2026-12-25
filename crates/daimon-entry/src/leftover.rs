@@ -7,8 +7,8 @@
 //! who it is, and nothing is written. Exit 0 ended, 1 refused, 2 a bad
 //! invocation.
 
-use std::path::Path;
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use daimon_core::ids::HarnessName;
 use daimon_core::lease;

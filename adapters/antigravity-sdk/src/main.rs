@@ -31,7 +31,6 @@ mod session;
 mod token;
 mod ua;
 
-use std::path::Path;
 use std::sync::Arc;
 
 use daimon_adapter_kit::{Backend, Kit, Native, OpenReq, Picture, Runs};
@@ -113,8 +112,8 @@ impl Backend for AgySdk {
     fn runs(&mut self, _kit: &mut Kit) -> Runs {
         self.0.runs()
     }
-    fn runs_program(&self, _kit: &Kit, exe: &Path) -> bool {
-        exe.ends_with("localharness")
+    fn bridged(&self, _kit: &Kit) -> bool {
+        true // The relay.
     }
     fn translate(&mut self, kit: &mut Kit, generation: u64, value: Value) -> Vec<Native> {
         self.0.translate(kit, generation, &value)

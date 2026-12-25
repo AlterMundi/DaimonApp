@@ -920,7 +920,11 @@ fn resolved_cli(args: &[String]) -> i32 {
     let read = std::fs::read(path).map_err(|e| e.to_string());
     let said = read
         .and_then(daimon_core::release::resolved)
-        .and_then(|body| std::io::stdout().write_all(&body).map_err(|e| e.to_string()));
+        .and_then(|body| {
+            std::io::stdout()
+                .write_all(&body)
+                .map_err(|e| e.to_string())
+        });
     match said {
         Ok(()) => 0,
         Err(e) => {
@@ -1164,9 +1168,10 @@ fn run(mut config: Config) -> Result<(), String> {
 
     let core_store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
     let mut serving = core_config(&config);
-    serving.successor = crossing.clone().map(|c| c as Arc<dyn daimon_core::Successor>);
-    let mut core = Core::open(core_store, serving, Timestamp::now())
-        .map_err(|e| e.to_string())?;
+    serving.successor = crossing
+        .clone()
+        .map(|c| c as Arc<dyn daimon_core::Successor>);
+    let mut core = Core::open(core_store, serving, Timestamp::now()).map_err(|e| e.to_string())?;
     if held {
         let ended = handover::incoming(
             &mut core,

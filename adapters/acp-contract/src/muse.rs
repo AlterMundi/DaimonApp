@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::journal::safe;
-use daimon_adapter_kit::{Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, SteerAnswer, Transport, Waited, Runs};
+use daimon_adapter_kit::{
+    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Runs, SteerAnswer, Transport, Waited,
+};
 use daimon_core::contract::{
     AdapterEvent, Capabilities, CompactionSupport, ControllerOp, ControllerReply, GoalView,
     InterruptSupport, Request, TurnInput,

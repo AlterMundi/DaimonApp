@@ -583,3 +583,22 @@ fn the_owners_list_can_name_this_harness() {
     let named = daimon_adapter_kit::Backend::listed_as(&crate::AgySdk::default(), "sdk");
     assert!(daimon_adapter_kit::HARNESSES.contains(&named));
 }
+
+/// What it runs is told by the state of each trajectory, the main one's and
+/// those of its subagents (contract 1.27, `rest`).
+#[test]
+fn what_runs_behind_is_told_until_it_ends() {
+    let (mut s, _) = wired(1);
+    s.native = "main".into();
+    let mut at = |id: &str, state: &str| {
+        s.trajectory(&json!({ "trajectoryId": id, "state": format!("STATE_{state}") }));
+        s.runs().works
+    };
+    assert!(at("main", "RUNNING").is_some_and(|w| w.contains("turn")));
+    assert!(at("main", "WAITING_FOR_TASKS").is_some_and(|w| w.contains("task")));
+    assert_eq!(at("main", "FULLY_IDLE"), None);
+    assert!(at("child", "RUNNING").is_some_and(|w| w.contains("subagent")));
+    assert!(at("main", "WAITING_FOR_SUBAGENTS").is_some_and(|w| w.contains("subagent")));
+    assert!(at("child", "FULLY_IDLE").is_some_and(|w| w.contains("subagent")));
+    assert_eq!(at("main", "FULLY_IDLE"), None);
+}

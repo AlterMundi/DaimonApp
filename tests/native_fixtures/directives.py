@@ -55,6 +55,9 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # processes); list_anon: its list names no tool, only its
         # notification does.
         'task_type', 'task_id', 'list_anon',
+        # leaves=SECONDS: a command of the model's leaves a process behind, of
+        # which the harness says nothing.
+        'leaves',
         # sub_command: that subagent left a command of its own, for MS (#1951);
         # sub_fails: it fails as it ends, instead of waiting for it.
         'sub_command', 'sub_fails',
@@ -129,6 +132,9 @@ def mark(state, what):
         f.write(what + '\n')
 
 
+LEFT = {}  # what a prompt left behind, once for each
+
+
 def parse(text):
     d = {}
     text = RECORD.sub('', text)
@@ -138,6 +144,8 @@ def parse(text):
             key = key.strip()
             if key in KEYS:
                 d[key] = value.strip() if value else True
+    if 'leaves' in d and text not in LEFT:
+        LEFT[text] = subprocess.Popen(['sleep', d['leaves']], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return d
 
 

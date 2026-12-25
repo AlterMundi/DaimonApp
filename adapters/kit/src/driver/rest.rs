@@ -77,7 +77,8 @@ impl<B: Backend> Driver<B> {
         if spoke {
             return Some("a harness that is still telling what it does".into());
         }
-        match self.kit.left_running(|exe| self.b.runs_program(&self.kit, exe)) {
+        let own = |exe: &Path| self.b.runs_program(&self.kit, exe);
+        match self.kit.left_running(self.b.bridged(&self.kit), own) {
             Ok(found) if found.is_empty() => None,
             Ok(found) => Some(format!("processes of the harness: {}", found.join(", "))),
             Err(e) => Some(format!("its processes cannot be seen: {e}")),
@@ -97,8 +98,8 @@ impl Below {
     /// None: it ended meanwhile.
     fn read(id: &ProcessId) -> std::io::Result<Option<Self>> {
         let at = |what: &str| format!("/proc/{}/{what}", id.pid);
-        let read = std::fs::read_link(at("exe"))
-            .and_then(|exe| Ok((exe, std::fs::read(at("cmdline"))?)));
+        let read =
+            std::fs::read_link(at("exe")).and_then(|exe| Ok((exe, std::fs::read(at("cmdline"))?)));
         match read {
             Ok((exe, line)) => {
                 let line = String::from_utf8_lossy(&line);
@@ -130,7 +131,11 @@ impl Kit {
     /// The processes that end with this worker and are neither the harness,
     /// a program it runs for itself (`own`), a helper of this adapter nor an MCP
     /// server.
-    fn left_running(&self, own: impl Fn(&Path) -> bool) -> std::io::Result<Vec<String>> {
+    fn left_running(
+        &self,
+        bridged: bool,
+        own: impl Fn(&Path) -> bool,
+    ) -> std::io::Result<Vec<String>> {
         let this = std::env::current_exe()?;
         let Some(root) = ProcessId::own()? else {
             return Err(std::io::Error::other("this process is not there"));
@@ -157,10 +162,11 @@ impl Kit {
                 harness.push(p);
             }
         }
-        while let Some(parent) = harness.pop() {
+        let mut harness: Vec<_> = harness.into_iter().map(|p| (p, bridged)).collect();
+        while let Some((parent, bridge)) = harness.pop() {
             for p in below(parent.pid)? {
-                if p.exe == parent.exe || own(&p.exe) {
-                    harness.push(p);
+                if bridge || p.exe == parent.exe || own(&p.exe) {
+                    harness.push((p, false));
                 } else if p.exe != this && !self.is_server(&p.line) && !p.exe.ends_with(SHARED) {
                     found.push(p);
                 }

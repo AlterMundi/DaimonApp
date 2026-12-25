@@ -33,7 +33,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use daimon_adapter_kit::{Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport, Waited, Runs};
+use daimon_adapter_kit::{
+    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Runs, Server, Transport, Waited,
+};
 use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
 use daimon_core::ids::ConversationId;
 use daimon_core::model::{EarlyStop, RefusalReason, Spend};
@@ -939,7 +941,8 @@ impl Backend for Acp {
         }
         let mut left = self.left.iter().chain(&self.now);
         if left.any(|l| l.unfinished || !l.daemons.is_empty()) {
-            runs.background = vec!["work of an earlier turn whose end the agent does not tell".into()];
+            runs.background =
+                vec!["work of an earlier turn whose end the agent does not tell".into()];
         }
         runs
     }

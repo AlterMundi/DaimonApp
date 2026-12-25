@@ -108,10 +108,34 @@ pub(crate) fn takes_over_cli(args: &[String]) -> i32 {
     i32::from(!ok)
 }
 
+/// The files of the release that a text of the Topic names, as `{release}/X`,
+/// and that this release does not have.
+fn missing(text: &str, release: &Path) -> Vec<String> {
+    let named = text.split(daimon_core::release::RELEASE).skip(1);
+    let end = |c: char| c.is_whitespace() || "\"\\,:;'".contains(c);
+    let files = named.filter_map(|t| t.strip_prefix('/')?.split(end).next());
+    let lost = files.filter(|f| !f.is_empty() && !release.join(f).exists());
+    lost.map(String::from).collect()
+}
+
 fn takes_over(path: &Path) -> Result<(), String> {
     let config = Config::read(path)?;
     let settings = std::sync::Arc::new(crate::settings::Settings::open(&config.dir)?);
     let launcher = crate::EntryLauncher::of(&config, &settings)?;
+    let release = daimon_core::release::dir().ok_or("this program is of no release")?;
+    let lists = launcher
+        .adapters
+        .values()
+        .filter_map(|a| a.mcp_servers.as_deref());
+    for file in lists.chain([path]) {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if let Some(lost) = missing(&text, &release).first() {
+            return Err(format!(
+                "{} names {lost}, which it does not have",
+                file.display()
+            ));
+        }
+    }
     for (harness, adapter) in &launcher.adapters {
         if !adapter.program.is_file() {
             let program = adapter.program.display();
@@ -131,7 +155,9 @@ fn takes_over(path: &Path) -> Result<(), String> {
     alert_store::load(&config)?;
     let bound = core_view(&config, &[])?.bound;
     match bound.filter(|h| !launcher.adapters.contains_key(h)) {
-        Some(h) => Err(format!("the conversation is on {h}, which is not configured")),
+        Some(h) => Err(format!(
+            "the conversation is on {h}, which is not configured"
+        )),
         None => Ok(()),
     }
 }

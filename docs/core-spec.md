@@ -953,7 +953,8 @@ or the adapter's configuration, never from the harness's ambient environment
 `silent(turn)` (1.7, optional), `steer_read(attempt)` and the `unread` flag
 of a steer's answer (1.12, optional, *Words before work* above),
 `compacted(turn?)` (1.13, optional), `halted(order, runs?, background[])` (1.15),
-`restore_request(request)`, `restored(request, bytes)` and `not_restored(why)` (1.24, optional). The
+`restore_request(request)`, `restored(request, bytes)` and `not_restored(why)` (1.24, optional),
+`rests(runs?)` (1.27). The
 `for_person(what, why)` controller call opens a commission that waits for the
 person, and an allowed continuation may carry a `note` for the end of its
 prompt (1.17); the core does not count one as told to an adapter of an older
@@ -981,7 +982,9 @@ provider.
 `held_consult`; 1.23 an input's `client`; 1.24 the `compaction` capability,
 `restore_request`, `restore`, `restored` and `not_restored`; 1.25 an input's
 `quoted`; 1.26 a `topic_goal` change that shows or names a revision,
-and `hand_over` with its answer `which_message`. 1.18 to 1.20 are of no release.
+and `hand_over` with its answer `which_message`; 1.27 `rest`: whether the end of the
+adapter now would cut or lose something, answered with `rests` and what runs, in
+words, or nothing. Silence, or an older adapter, is no rest. 1.18 to 1.20 are of no release.
 
 ### Long requests of other conversations by reference (#1802)
 
