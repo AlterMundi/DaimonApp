@@ -227,8 +227,8 @@ class Host:
         return out
 
     def units(self):
-        """The daimon units that run or are about to."""
-        done = systemctl('list-units', '--state=active,activating,reloading', '--plain', '--no-legend', 'daimon-*.service')
+        """The daimon units that run or are about to: a crossing starts the relay again, and it is not down meanwhile."""
+        done = systemctl('list-units', '--state=active,activating,reloading,deactivating', '--plain', '--no-legend', 'daimon-*.service')
         if done.returncode:
             raise Broken('systemctl does not say what runs')
         return {line.split()[0].removesuffix('.service') for line in done.stdout.splitlines() if line.strip()}

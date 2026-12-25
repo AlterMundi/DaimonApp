@@ -50,6 +50,8 @@ U18. a release that had opened and then keeps ending: one alert, until it has
     not for an hour.
 U19. one that the first crossing leaves stopped is counted and says why, and
     crosses once there is a release that can take it.
+U20. it crosses while the opener looks whether it stays open: it is open, and
+    keeps its units.
 U11, the same with the production adapters, is tests/core_routes/one_update.py.
 
 usage: j_one_update.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [U1 ...]
@@ -563,6 +565,20 @@ def u16():
         report('U16 a Topic that is down is counted, also with no units', {'counts': counts})
 
 
+def u20():
+    with host() as (x, h):
+        topics(x, h, 60)
+        look = subprocess.Popen(['/bin/bash', str(h.releases / 'current/scripts/topic/deploy-topic.sh'), '--open', 't60'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=h.env)
+        time.sleep(5)  # three until its first look, and then it watches the adapter
+        h.used('core-two')
+        said = look.communicate(timeout=200)[0]
+        assert look.returncode == 0 and h.running('t60') and (h.units / 'daimon-t60.service').exists(), said
+        wait('it crossed', lambda: crossed(h, 't60', 'core-two'), 60)
+        x.j.admit('And now [fixture:reply=still here]', topic=60)
+        wait('it answers', lambda: posts(x, 60, 'still here'), 40)
+        report('U20 a crossing while the opener looks is no failure of it', {'code': look.returncode})
+
+
 # In front of an adapter: with nobody signed in, its harness says that and does not open.
 SIGNED_OUT = """#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys  # the entry gives it no HOME
@@ -654,7 +670,7 @@ def u19():
         report('U19 one that the first crossing leaves stopped is counted, and crosses when it can', {'why': told['t61']['why']})
 
 
-CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U19': u19}
+CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U19': u19, 'U20': u20}
 
 if __name__ == '__main__':
     run_cases(CASES, 4)
