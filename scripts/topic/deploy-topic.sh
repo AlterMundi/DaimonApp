@@ -35,7 +35,7 @@ CONV=$(python3 -I -c "import json;print(json.load(open('$CONF'))['conversation']
 obs() { curl -s --max-time 5 http://127.0.0.1:$P/v1/observe; }
 turns_busy() { obs | python3 -c "import json,sys;d=json.load(sys.stdin);print(sum(1 for t in d['turns'] if t.get('state')!='finished')+sum(1 for x in d['deliveries'] if x['state'].get('state') not in ('published','uncertain','resolved')))" 2>/dev/null || echo 99; }
 # Processes the entry tracks (/v1/health processes), except the harness itself (codex app-server, the Claude
-# bridge supervisor), which stays up while the Topic is idle. An unreadable record counts as busy.
+# bridge supervisor, the relay of Antigravity), which stays up while the Topic is idle. An unreadable record counts as busy.
 procs_busy() { curl -s --max-time 5 http://127.0.0.1:$P/v1/health | python3 -I -c "
 import json,sys
 n=0
@@ -43,7 +43,7 @@ for p in json.load(sys.stdin)['processes'] or []:
     try: c=open('/proc/%d/cmdline'%p['pid']).read().replace('\0',' ')
     except FileNotFoundError: continue
     except Exception: n+=1; continue
-    n+=not (' app-server' in c or 'agent-sdk-bridge.mjs' in c)
+    n+=not (' app-server' in c or 'agent-sdk-bridge.mjs' in c or 'daimon-agy-sdk-adapter --relay ' in c)
 print(n)" 2>/dev/null || echo 99; }
 # The session's own turn and its subagents have no process of their own: the harness's transcripts tell.
 unfinished() {
@@ -64,7 +64,7 @@ native_busy() {
   for p in $all; do
     case "$(cat /proc/$p/comm 2>/dev/null)" in bash|sh|zsh|dash) n=$((n+1)); continue;; esac # whatever it runs
     case "$({ tr '\0' ' ' </proc/$p/cmdline; } 2>/dev/null)" in
-      *daimon-entry*|*daimon-*-adapter*|*app-server*|*codex-code-mode-host*|*mcp*|*dmk_*|*daimon_drive*|*curate*|*/node\ *agent-sdk*|*sccache*|"") ;;
+      *daimon-entry*|*daimon-*-adapter*|*/bin/localharness\ |*app-server*|*codex-code-mode-host*|*mcp*|*dmk_*|*daimon_drive*|*curate*|*/node\ *agent-sdk*|*sccache*|"") ;;
       *) n=$((n+1));;
     esac
   done
