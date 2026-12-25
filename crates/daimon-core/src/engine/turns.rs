@@ -153,12 +153,19 @@ impl Core {
                 }
                 self.sync_goal(sid);
             }
-            AdapterEvent::OpenFailed { reason, ended } => {
+            AdapterEvent::OpenFailed {
+                reason,
+                ended,
+                account,
+            } => {
                 if ended {
                     self.left.remove(sid);
                     self.links.entry(sid.clone()).or_default().alone = true;
                 }
                 self.did_not_open(sid, &reason);
+                if let Some(f) = self.failures.get_mut(sid) {
+                    f.account = account;
+                }
                 self.fence(sid, FenceReason::OpenFailed { reason });
             }
             AdapterEvent::Prepared { turn } => self.on_prepared(sid, &turn),
@@ -1729,6 +1736,7 @@ impl Core {
     fn did_not_open_told(&mut self, sid: &SessionId, reason: &str, tell_from: u32) {
         let mut f = self.failures.remove(sid).unwrap_or_default();
         f.count += 1;
+        f.account = false;
         let wait = self.backoff(f.count);
         f.retry_at = Some(self.now.plus(wait));
         let reason: String = reason.chars().take(200).collect();

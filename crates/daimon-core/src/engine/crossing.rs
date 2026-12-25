@@ -35,6 +35,9 @@ pub enum Stands {
     Opens,
     /// It did not, more than once.
     Fails,
+    /// It did not, and its harness says that it is for its account: no
+    /// release changes that.
+    Account,
 }
 
 /// What an adapter was asked, and what its harness runs by its answer.
@@ -77,10 +80,11 @@ impl Core {
         let Some(sid) = session.filter(|s| self.has_worker(s)).map(|s| &s.id) else {
             return Stands::Alone;
         };
-        let failed = self.failures.get(sid).map(|f| f.count);
+        let failed = self.failures.get(sid).map(|f| (f.count, f.account));
         match (self.links.get(sid), failed) {
             (Some(link), _) if link.opened => link.since.map_or(Stands::Opens, Stands::Since),
-            (_, Some(2..)) => Stands::Fails,
+            (_, Some((_, true))) => Stands::Account,
+            (_, Some((2.., _))) => Stands::Fails,
             // A Stop may end it.
             (None, None) if conv.is_some_and(|c| c.stop.is_some()) => Stands::Alone,
             _ => Stands::Opens,

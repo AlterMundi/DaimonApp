@@ -879,8 +879,13 @@ fn main() {
     if args.first().map(String::as_str) == Some("takes-over") {
         std::process::exit(rollback::takes_over_cli(&args[1..]));
     }
-    if args.first().map(String::as_str) == Some("not-opened") {
-        std::process::exit(alerts::not_opened(&args[1..]));
+    for (command, kind) in [
+        ("not-opened", alerts::Kind::ReleaseRefused),
+        ("keeps-ending", alerts::Kind::EntryEnds),
+    ] {
+        if args.first().is_some_and(|a| a == command) {
+            std::process::exit(alerts::told_by_start(kind, &args[1..]));
+        }
     }
     if args.first().map(String::as_str) == Some("movable") {
         std::process::exit(handover::movable(&args[1..]));
@@ -890,7 +895,7 @@ fn main() {
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> [--for N] | takes-over <config.json> | not-opened <config.json> WHY | movable <bundle.json.gz> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> [--for N] | takes-over <config.json> | not-opened <config.json> WHY | keeps-ending <config.json> WHY | movable <bundle.json.gz> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });

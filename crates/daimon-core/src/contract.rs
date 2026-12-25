@@ -1030,6 +1030,10 @@ pub enum AdapterEvent {
         /// session is this one's, though it cannot open. Absent: not known.
         #[serde(default)]
         ended: bool,
+        /// The harness says that its account does not serve, for example a
+        /// login that expired (1.27): no other release would open it.
+        #[serde(default)]
+        account: bool,
     },
     /// The turn is prepared; nothing has reached the model.
     Prepared {

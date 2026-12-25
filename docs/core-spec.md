@@ -984,7 +984,7 @@ provider.
 `quoted`; 1.26 a `topic_goal` change that shows or names a revision,
 and `hand_over` with its answer `which_message`; 1.27 `rest`: whether the end of the
 adapter now would cut or lose something, answered with `rests` and what runs, in
-words, or nothing. Silence, or an older adapter, is no rest. 1.18 to 1.20 are of no release.
+words, or nothing, and `account` in `open_failed`: the harness says that nobody is signed in. Silence, or an older adapter, is no rest. 1.18 to 1.20 are of no release.
 
 ### Long requests of other conversations by reference (#1802)
 

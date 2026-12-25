@@ -9,6 +9,8 @@ entry that serves gives the one alert. With nobody who can take it the Topic sta
 `current` is set again (daimon-release use). The way back by `use` is asked the same: whoever ran last wrote the store, opened or not.
 A Topic with no release that opened there has nobody to go back to: whoever opens it (deploy-topic.sh --open) waits for that, and stops it if not.
 
+A release that had opened and is started five times in an hour is one that keeps ending: it is started again, and there is one alert until that is over.
+
 A relay that does not listen is one that did not open, while a release is tried. After that the entry serves without it, and gives the alert.
 
 No lock is taken: systemd runs one of each, and whoever opens a Topic holds its lock while this starts."""
@@ -23,6 +25,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import releases  # noqa: E402
 
 TRIES = 3
+STARTS, HOUR = 5, 3600  # as the entry has them (crossing.rs)
 
 
 def say(text):
@@ -92,6 +95,21 @@ def choose(at, now):
     return now[0]
 
 
+def ends_often(at, release):
+    """Counts this start of a release that opened here. The entry says it too while it lives, and when it is over."""
+    kept = releases.record(at)
+    if kept.get('opened') != release:
+        return  # its tries are counted
+    last = kept.get('starts') or {}
+    starts = [*(last['at'] if last.get('of') == release else []), int(time.time())][-STARTS:]
+    releases.keep(at, {**kept, 'starts': {'of': release, 'at': starts}})
+    if len(starts) == STARTS and starts[0] > starts[-1] - HOUR:
+        why = f'{release} started {STARTS} times in an hour'
+        say(why)
+        if (told := releases.entry(release, 'keeps-ending', at / 'entry.json', why)).returncode:
+            say(f'the alert was not given: {told.stderr.strip()[-300:]}')
+
+
 def relay_runs(name, release):
     """The relay of this release runs and listens: an entry adds to its messages by edits that an older relay may refuse, so it comes first."""
     unit = f'daimon-{name}-relay'
@@ -133,6 +151,7 @@ def main(name, *args):
         say(f'the relay of {release} does not listen')
         if releases.record(at).get('opened') != release:
             return 1
+    ends_often(at, release)
     become(releases.RELEASES / release / 'bin/daimon-entry', at / 'entry.json', DAIMON_RELEASE_RECORD=str(at / 'release.json'))
 
 

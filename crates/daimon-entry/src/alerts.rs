@@ -22,8 +22,10 @@
 //! - `release_behind`: a day after `current` was set this entry still runs
 //!   another release (crossing.rs); it says what it waits for;
 //! - `release_refused`: the release that `current` names did not open here:
-//!   the one before serves, or nothing does ([`not_opened`]);
+//!   the one before serves, or nothing does ([`told_by_start`]);
 //! - `relay_down`: its relay has not listened for a minute;
+//! - `entry_ends`: the entry ended and was started five times in an hour, of a
+//!   release that had opened ([`told_by_start`]);
 //! - `loop_brake`: the loop brake paused the conversation or its goal;
 //! - `harness_version`: the harness runs a version other than the one its
 //!   adapter was qualified with, by the adapter's own report. The turns run;
@@ -144,6 +146,7 @@ pub(crate) enum Kind {
     ReleaseBehind,
     ReleaseRefused,
     RelayDown,
+    EntryEnds,
 }
 
 impl Kind {
@@ -159,6 +162,7 @@ impl Kind {
             Kind::ReleaseBehind => "release_behind",
             Kind::ReleaseRefused => "release_refused",
             Kind::RelayDown => "relay_down",
+            Kind::EntryEnds => "entry_ends",
         }
     }
 }
@@ -521,6 +525,10 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         Kind::RelayDown => (
             format!("The relay of the new-core topic {name} does not listen ({reason}): nothing reaches Telegram from it. The topic goes on, in the app and with its goal."),
             "Look at the log of its relay's unit, daimon-NAME-relay: its token, its environment file and its port. What is owed is sent once it is back.".into(),
+        ),
+        Kind::EntryEnds => (
+            format!("The entry of the new-core topic {name} keeps ending and is started again each time: {reason}. What runs when it ends is cut."),
+            "Look at the log of its unit, daimon-NAME. The way back for all is `daimon-release use` of the release before. This ends once it has not happened so often for an hour.".into(),
         ),
         Kind::LoopBrake => (
             format!("The loop brake paused the new-core topic {name} or its goal (repetition or spend without progress)."),
@@ -1079,6 +1087,8 @@ pub(crate) fn run(
                 }),
         );
         found.extend(relay.silent().map(|why| (Kind::RelayDown, why)));
+        let ends = crossing.and_then(|c| c.keeps_ending(at));
+        found.extend(ends.map(|why| (Kind::EntryEnds, why)));
         decide(a, &topic, &mut next, &found, newest, at);
         if let (Some(open), Some(report)) = (next.active.get_mut(&Kind::HarnessVersion), harness) {
             open.harness = report["harness"].as_str().map(str::to_string);
@@ -1160,10 +1170,12 @@ pub(crate) fn startup_refused(config: &Config, a: &AlertsConfig, flag: &Flag, wh
 
 /// `daimon-entry not-opened CONFIG WHY`: `start-topic` leaves the Topic
 /// stopped, as no release can take it, and nothing else would say so.
-pub(crate) fn not_opened(args: &[String]) -> i32 {
+/// `daimon-entry keeps-ending CONFIG WHY`: it starts it once more, and the
+/// entry may not live to say it.
+pub(crate) fn told_by_start(kind: Kind, args: &[String]) -> i32 {
     let done = (|| {
         let [path, why] = args else {
-            return Err("usage: daimon-entry not-opened <config.json> WHY".into());
+            return Err("usage: daimon-entry not-opened|keeps-ending <config.json> WHY".into());
         };
         let config = Config::read(std::path::Path::new(path))?;
         let a = config.alerts.as_ref().ok_or("no alerts are configured")?;
@@ -1172,12 +1184,12 @@ pub(crate) fn not_opened(args: &[String]) -> i32 {
         let key = ConversationKey::new(&config.conversation.id);
         let _writer = crate::writer_lock(&config.flag_store, &key)?;
         let flag = Flag(std::sync::Mutex::new(store));
-        unserved(&config, a, &flag, Kind::ReleaseRefused, why.clone());
+        unserved(&config, a, &flag, kind, why.clone());
         Ok::<(), String>(())
     })();
     done.map_or_else(
         |e| {
-            eprintln!("daimon-entry not-opened: {e}");
+            eprintln!("daimon-entry: {} is not told: {e}", kind.name());
             1
         },
         |()| 0,

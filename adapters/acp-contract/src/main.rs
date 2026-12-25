@@ -148,6 +148,8 @@ struct Acp {
     /// The owner's accounts (Antigravity), and why none served last.
     accounts: Option<Accounts>,
     refusal: Option<Refusal>,
+    /// The agent refused to open the session as nobody is signed in.
+    unsigned: bool,
     proc: Option<Proc>,
     session: String,
     workspace: PathBuf,
@@ -482,6 +484,12 @@ impl Acp {
         self.outside = None;
         self.own_messages.clear();
         self.load(kit, cwd, START)
+    }
+
+    /// ACP has a code of its own for that nobody is signed in.
+    fn not_opened(&mut self, asked: &str, e: &Value) -> String {
+        self.unsigned = e["code"] == -32000;
+        format!("{asked}: {e}")
     }
 
     /// Starts the agent, with the session.
@@ -868,13 +876,12 @@ impl Backend for Acp {
                 return Err("the agent cannot load a session".into());
             }
             self.session.clone_from(id);
-            self.reload(kit, &req.workspace)
-                .map_err(|e| format!("session/load: {e}"))?;
+            let loaded = self.reload(kit, &req.workspace);
+            loaded.map_err(|e| self.not_opened("session/load", &e))?;
         } else {
             let (params, offer) = self.session_params(kit, &req.workspace);
-            let r = self
-                .call(kit, "session/new", &params, START)
-                .map_err(|e| format!("session/new: {e}"))?;
+            let r = self.call(kit, "session/new", &params, START);
+            let r = r.map_err(|e| self.not_opened("session/new", &e))?;
             self.session = r["sessionId"]
                 .as_str()
                 .ok_or("session/new returned no session")?
@@ -901,6 +908,10 @@ impl Backend for Acp {
 
     fn elsewhere(&mut self, kit: &mut Kit) -> Result<bool, String> {
         self.revive(kit).map(|()| true)
+    }
+
+    fn no_account(&self) -> bool {
+        self.unsigned
     }
 
     fn refusal(&self) -> (RefusalReason, Option<u64>) {

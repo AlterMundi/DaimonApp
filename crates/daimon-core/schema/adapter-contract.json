@@ -124,6 +124,11 @@
         {
           "description": "The session could not be opened.",
           "properties": {
+            "account": {
+              "default": false,
+              "description": "The harness says that its account does not serve, for example a\nlogin that expired (1.27): no other release would open it.",
+              "type": "boolean"
+            },
             "ended": {
               "default": false,
               "description": "All that an earlier worker of the session ran has ended (1.10): the\nsession is this one's, though it cannot open. Absent: not known.",

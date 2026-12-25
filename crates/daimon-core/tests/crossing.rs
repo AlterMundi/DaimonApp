@@ -293,3 +293,31 @@ fn a_session_stands_from_its_opening_until_its_worker_ends() {
     assert!(matches!(s.core.stands(&c("c1")), Stands::Since(at) if at > first));
     assert_eq!(s.core.stands(&c("nobody")), Stands::Alone);
 }
+
+/// Its harness says why it does not open: of its account, it is no failure of
+/// the release that is tried; of anything else, the second time it is.
+#[test]
+fn a_session_that_its_account_does_not_open_is_told_apart() {
+    let (mut s, sid, _) = sim();
+    let fails = |s: &mut Sim, account| {
+        s.exit(&sid);
+        s.advance(60_000);
+        let (reason, ended) = ("not signed in".to_string(), true);
+        s.event(
+            &sid,
+            AdapterEvent::OpenFailed {
+                reason,
+                ended,
+                account,
+            },
+        );
+        s.core.stands(&c("c1"))
+    };
+    for _ in 0..4 {
+        assert_eq!(fails(&mut s, true), Stands::Account);
+    }
+    assert_eq!(fails(&mut s, false), Stands::Fails);
+    s.exit(&sid);
+    s.boot(&sid);
+    assert!(matches!(s.core.stands(&c("c1")), Stands::Since(_)));
+}

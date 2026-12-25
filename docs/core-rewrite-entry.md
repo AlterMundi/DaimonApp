@@ -1468,15 +1468,22 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
   what the one before wrote (`core/` without `workspace/`, of the last three);
   starts its relay, and becomes the entry. A release has *opened* when the entry
   answers with its configuration loaded and its session has stayed open for 20 seconds, the same adapter all the time;
-  it writes that in `STATE/release.json`. Until then an entry or a relay that ends, and an adapter that does twice, is one try.
+  it writes that in `STATE/release.json`. Until then an entry or a relay that ends, an adapter that ends twice before it opens or three times
+  after, and a session that takes five minutes to open, is one try. A session that is open is never ended by a limit.
+- **A login that expired is not of the release.** Claude Code and Codex open a session without one. Antigravity (ACP) refuses with
+  a code of its own, and Muse's adapter reads the account first: both say so (`open_failed` with `account`), the release that is tried
+  stays, no try is spent, and it has opened once the login is back. A provider that is down holds no opening of
+  those; where an adapter gives another reason, it counts as a failure of the release.
 - **One that does not open** in three tries goes back by itself to the last
   that opened, with one alert (`release_refused`), and is not tried again until
   `current` is set again. If neither can take the Topic it stays stopped, with
   the alert. `status` and `/v1/health` (`release`) say `did not open`.
+- **One that keeps ending** after it opened, five starts in an hour, is started again each time, with one alert (`entry_ends`)
+  until an hour passes without that.
 - **A relay that does not come up** later, in the release that already opened, keeps nothing down: the entry serves without
   it, and after a minute there is one alert (`relay_down`), until it is back.
 - **`status`** counts the Topics on another release, those that did not open, those that are down (they do not run or do not
-  answer, and nobody closed them) and those that are stopped with nobody who can take them. Whoever watches the host reads those counts (`--json`).
+  answer, and nobody closed them) and those that are stopped with nobody who can take them, also when the first crossing left them so. Whoever watches the host reads those counts (`--json`).
 - **One that has not crossed** after a day has one alert (`release_behind`), with
   what it waits for. It is never forced, and it goes on working.
 - **What outlives a crossing**: whatever runs in a session or unit of its own
@@ -1485,14 +1492,15 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
 - **A release changes what an earlier one would read wrong without an error**:
   it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back.
 - **The first crossing** of a Topic whose files name a release:
-  `scripts/topic/first-crossing.py`, deleted after it. It makes the opener's unit follow `current` first.
+  `scripts/topic/first-crossing.py`, deleted after it. It makes the opener's unit follow `current` first. What it puts back
+  runs the release that `entry.json` named, also where the units named `current`, and it looks that this one runs.
 
 Journeys `tests/core_journeys/j_one_update.py` and `tests/core_routes/one_update.py`; each adapter's word,
 `tests/core_routes/rest_checks.py`.
 
 | Harness | What it does not tell |
 |---|---|
-| Claude | A job left by a foreground shell (`nohup`, `setsid`): it is seen as a process, by its program's name only. A timer of the session (a scheduled wake-up) is seen by nobody, and a crossing ends it as any restart does |
+| Claude | A job left by a foreground shell (`nohup`, `setsid`): it is seen as a process, by its program's name only. A timer holds no crossing: those of `CronCreate` come back with the session, by Claude itself; a wake-up (`ScheduleWakeup`) ends with the process, as at any restart, and the next prompt says which (`session_crons` of its Stop hook, seen in 2.1.354). Nothing wakes the Topic for that |
 | Codex | A process that left its tree (`setsid`): not seen; it outlives the crossing |
 | Antigravity (SDK) | Commands left behind: seen as processes. Tasks and subagents are told by the state of each trajectory |
 | Muse | What it runs is told by its session (`quiescent`), not which work it is |

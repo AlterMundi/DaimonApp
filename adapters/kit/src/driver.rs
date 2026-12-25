@@ -349,6 +349,11 @@ pub trait Backend {
     }
     /// Opens or resumes the native session; returns its id.
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String>;
+    /// The last opening failed as the harness says that its account does not
+    /// serve: it is not signed in.
+    fn no_account(&self) -> bool {
+        false
+    }
     /// Before a turn: restarts a native process that went away, or one that
     /// runs another model than the option `model` names now.
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String>;
@@ -2085,6 +2090,7 @@ impl<B: Backend> Driver<B> {
         Kit::emit(&AdapterEvent::OpenFailed {
             reason,
             ended: self.alone,
+            account: self.b.no_account(),
         });
     }
 

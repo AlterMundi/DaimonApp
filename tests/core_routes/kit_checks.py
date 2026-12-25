@@ -292,6 +292,12 @@ K103 A subagent that compacts is no compaction of its conversation: the core is
     asked for nothing, and the subagent is given nothing (#1914).
 K104 Codex may run the hooks of two compactions after the second: the core is told
     of two, not three, and gives back once (#1914).
+K105 A session that does not open as nobody is signed in says so, and one that
+    does not for anything else does not (agy by ACP's own code, Muse by its
+    account). Claude Code and Codex open without a login.
+K106 Claude's wake-ups (ScheduleWakeup) end with its process: the next prompt
+    of a resumed session brings which, once. Its CronCreate timers come back by
+    themselves, and nothing is said of them.
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -2922,6 +2928,42 @@ def k40():
         assert a.run('t6', 'Who are you') == {'result': 'uncertain'}, a.seen
 
 
+def k106(route):
+    with Agy((), route) as a:
+        def told():
+            return json.loads(next(a.state.glob('native-*.json')).read_text()).get('prompt_context', [])
+        native = a.open()['native_session']
+        a.run('t1', 'Wait [fixture:wakeup=look at the build]')
+        a.run('t2', 'And now')
+        assert not told(), told()
+        a.open(native)
+        a.run('t3', 'After a restart')
+        a.run('t4', 'And then')
+        [once] = told()
+        assert 'look at the build' in once and '43 15 * * *' in once and 'comes back' not in once, once
+        a.open(native)
+        a.run('t5', 'After another')
+        assert len(told()) == 1, told()
+
+
+def k105(route):
+    with (Muse() if route == 'acp-muse' else Agy((), route)) as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Hello')
+        out = a.state / ('muse-account.json' if route == 'acp-muse' else 'signed-out')
+        out.write_text(json.dumps({'state': 'loggedOut', 'credentialRequired': True}))
+        said = a.open(native)
+        assert said['event'] == 'open_failed' and said['account'] is True, said
+        out.unlink()
+        assert a.open(native)['event'] == 'opened', a.seen
+        # Anything else that does not open is not of the account.
+        a.w.send({'op': 'shutdown'})
+        with contextlib.suppress(FileNotFoundError):
+            next(a.state.glob('adapter-*.json')).write_text('{')
+        said = a.open(native)
+        assert said['event'] == 'open_failed' and said['account'] is False, said
+
+
 def k41():
     with Muse() as a:
         servers = [*listed(a.root), {'name': 'elsewhere', 'command': sys.executable, 'harnesses': ['claude']}]
@@ -4833,6 +4875,10 @@ def main():
                      *((f'K103 {r}: a subagent that compacts is no compaction of its conversation',
                         lambda r=r: k103(r)) for r in ('codex', 'claude-sdk')),
                      ('K104 Codex: two compactions before the hook of either are two', k104),
+                     *((f'K105 {r}: a session that does not open as nobody is signed in is told apart',
+                        lambda r=r: k105(r)) for r in ('acp-antigravity', 'acp-muse')),
+                     *((f'K106 {r}: a wake-up that ended with the process is told once', lambda r=r: k106(r))
+                       for r in ('claude-sdk', 'claude-agent-sdk')),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),

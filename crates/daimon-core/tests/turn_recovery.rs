@@ -52,6 +52,7 @@ fn open_failed(s: &mut Sim, sid: &SessionId) {
         AdapterEvent::OpenFailed {
             reason,
             ended: false,
+            account: false,
         },
     );
 }

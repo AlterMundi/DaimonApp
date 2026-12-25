@@ -57,6 +57,8 @@ const MAX_PAGES: usize = 200;
 #[derive(Default)]
 pub(crate) struct Muse {
     proc: Option<Proc>,
+    /// It was not opened as nobody is signed in with the subscription.
+    unsigned: bool,
     /// The session Muse runs, its durable log and whether it has a user message.
     session: String,
     /// Whether no prompt was sent to it, and the session it goes on from.
@@ -266,7 +268,9 @@ impl Muse {
             let account = kit
                 .rpc(&mut p, "account/read", &json!({}), START)
                 .map_err(|e| format!("account/read: {e}"))?;
-            Self::subscribed(&account)?;
+            let signed = Self::subscribed(&account);
+            self.unsigned = signed.is_err();
+            signed?;
         }
         let mut session = session.map(str::to_string);
         let mut opened = Self::open_session(kit, &mut p, cwd, session.as_deref(), timeout);
@@ -953,6 +957,10 @@ impl Backend for Muse {
 
     fn takes_mcp_servers(&self, _profile: &str) -> bool {
         true
+    }
+
+    fn no_account(&self) -> bool {
+        self.unsigned
     }
 
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
