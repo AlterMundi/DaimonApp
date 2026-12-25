@@ -939,11 +939,14 @@ def o14():
 
         before = len(x.bot.topics)
         j.admit('/new_topic Intruder', topic=8, message_fields={'from': {'id': 999, 'is_bot': False, 'first_name': 'Other'}})
-        j.admit('/new_topic Harbour', topic=8)
+        typed = j.admit('/new_topic Harbour', topic=8)
         wait('the Topic', lambda: len(x.bot.topics) > before)
         wait('it is said where it was asked', lambda: posts(x, 8, 'Creating the topic "Harbour"'))
         harbour = list(x.bot.topics)[-1]
         assert harbour['name'] == 'Harbour', harbour
+        with j.lock:  # Telegram gives the same update again
+            j.updates.append({'update_id': typed, 'message': {'message_id': typed, 'message_thread_id': 8, 'text': '/new_topic Harbour', 'chat': {'id': 100, 'type': 'private'},
+                                                              'from': {'id': 100, 'is_bot': False, 'first_name': 'Fixture'}}})
         wait('its owner', lambda: cli(x.store, 'owner', f'{x.chat}:{harbour["message_thread_id"]}')['engine'] == 'new')
         quay, made = room(x, 'Quay')
         seen = {}

@@ -331,6 +331,21 @@ class Report(unittest.TestCase):
             used = {'message': {'content': [{'type': 'tool_use', 'id': 'u', 'name': 'mcp__plugin_x_drive__get'}]}}
             file.write_text('\n'.join(map(json.dumps, (asks, end, used))))
             self.assertEqual(self.make(sessions=[file])['mcp_servers']['lost'], ['plugin_x_drive'])
+        # Only by its whole name, and only where no other tool of the server was ever there: in any of its sessions, offered or called.
+        self.db.execute("INSERT INTO turns(session_id, execution_harness, native_thread_id) VALUES(1, 'claude', 'two')")
+        two = self.dir / 'two.jsonl'
+
+        def of(tool, *offered):
+            file.write_text(json.dumps({'message': {'content': [{'type': 'tool_use', 'id': 's', 'name': tool}]}}))
+            two.write_text(json.dumps({'attachment': {'addedNames': list(offered)}}))
+            r = self.make(sessions=[file, two])['mcp_servers']
+            return r['lost'], r['never_signed_in'], r['offered_unused']
+        self.assertEqual(of('mcp__shop__authenticate', 'mcp__shop__authenticate'), ([], {'shop': 1}, []))
+        self.assertEqual(of('mcp__shop__authenticate', 'mcp__shop__buy'), (['shop'], {}, []))
+        self.assertEqual(of('mcp__bank__user__authenticate'), (['bank'], {}, []))
+        self.assertEqual(of('Read', 'mcp__shop__authenticate', 'mcp__shop__buy'), ([], {}, ['shop']))
+        self.db.execute("DELETE FROM turns WHERE native_thread_id = 'two'")
+        judge((no, True))
         # Declared for the topic, it is asked whatever became of its calls.
         self.owner.write_text(json.dumps({'mcpServers': {'plugin_x_drive': {}}}))
         self.assertEqual(judge((no, True))[:3], (['plugin_x_drive'], {}, False))

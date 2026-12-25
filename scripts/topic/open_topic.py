@@ -155,6 +155,7 @@ class Host:
     def __init__(self, conf):
         self.conf = {**DEFAULTS, **conf}
         self.troubles = []  # what this tick could not do, for the alert
+        self.notes = []  # what does not agree in the configuration and holds nothing back, for the same alert
         self.model = STATE / f'daimon-{self.conf["model"]}'
         self.entry = json.loads((self.model / 'entry.json').read_text())
         found = re.fullmatch(re.escape(str(RELEASES)) + r'/([^/]+)/bin/[^/]+', self.entry['adapter']['program'])
@@ -384,9 +385,14 @@ class Host:
 
     def of_the_owner(self):
         """Whether a new Topic is born on the harness that the owner gives new ones. One that is not is served, and it is said."""
-        asked, has = tomllib.loads(pathlib.Path(self.conf['gateway']).read_text()).get('interaction', {}).get('new_topic_harness', 'codex'), self.entry['conversation']['harness']
+        has = self.entry['conversation']['harness']
+        try:
+            asked = tomllib.loads(pathlib.Path(self.conf['gateway']).read_text()).get('interaction', {}).get('new_topic_harness', 'codex')
+        except (OSError, ValueError, AttributeError) as e:  # what waits is opened all the same
+            self.troubles.append(f'the harness that the owner gives new Topics cannot be read: {type(e).__name__}: {e}'[:300])
+            return
         if asked != has:
-            self.troubles.append(f'new Topics are born on {has}, the harness of the model {self.conf["model"]}, and the owner gives them {asked} (new_topic_harness)')
+            self.notes.append(f'new Topics are born on {has}, the harness of the model {self.conf["model"]}, and the owner gives them {asked} (new_topic_harness)')
 
     def common(self, now=False):
         """The report of the class of a Topic that a person opens, while the switch is on: with it valid, such a Topic is born on the new core.
@@ -693,22 +699,25 @@ def publish(a, payload):
     return False
 
 
-def broken(conf, troubles):
-    """The alert of this itself: open while a tick could not do all of its work, with the first of what it was."""
+def broken(conf, troubles, notes=()):
+    """The alert of this itself: open while a tick could not do all of its work, with the first of what it was, and while
+    its configuration does not agree (`notes`), which holds nothing back and comes after that."""
     path = STATE / 'daimon-open-topic/trouble.json'
     held = None
     with contextlib.suppress(OSError, ValueError):
         held = json.loads(path.read_text())
-    if not troubles and not held:
+    if not troubles and not notes and not held:
         return
     a = conf.get('alerts')
     for entry in () if a else sorted(STATE.glob('daimon-*/entry.json'), key=lambda p: p.parent.name != f'daimon-{conf.get("model")}'):
         with contextlib.suppress(OSError, ValueError, AttributeError):
             if a := json.loads(entry.read_text()).get('alerts'):
                 break
-    if troubles:
-        held = raised(a, held, 'topic-opener', 'service_unavailable', f'What opens the new Topics could not do all of its work ({len(troubles)}). First: {troubles[0]}',
-                      'Run open_topic.py status. What came to a Topic is kept.', 'topic_opener')
+    said = [f'What opens the new Topics could not do all of its work ({len(troubles)}). First: {troubles[0]}'] if troubles else []
+    said += [f'Its configuration does not agree: {note}' for note in notes]
+    if said:
+        held = raised(a, held, 'topic-opener', 'service_unavailable', '. '.join(said),
+                      'Run open_topic.py status. What came to a Topic is kept.' if troubles else 'Make both say the same. Topics open meanwhile.', 'topic_opener')
     else:
         held = ended(held, 'What opens the new Topics works again.')
     if held and not held['taken']:
@@ -774,7 +783,7 @@ def ticks(conf):
         traceback.print_exc()
         troubles = [f'{type(e).__name__}: {e}'[:300]]
     troubles += host.troubles if host else []
-    broken(conf, list(dict.fromkeys(troubles)))
+    broken(conf, list(dict.fromkeys(troubles)), list(dict.fromkeys(host.notes)) if host else [])
     return 1 if troubles else 0
 
 

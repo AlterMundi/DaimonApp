@@ -126,10 +126,37 @@ class Case(unittest.TestCase):
     def test_a_new_topic_on_another_harness_than_the_owner_gives_is_said(self):
         host = self.host()
         host.of_the_owner()
-        self.assertEqual(host.troubles, [])
+        self.assertEqual((host.troubles, host.notes), ([], []))
         self.gateway.write_text('[interaction]\n')  # codex, as the Gateway reads it
         host.of_the_owner()
-        self.assertIn('born on claude, the harness of the model model, and the owner gives them codex', host.troubles[0])
+        self.assertIn('born on claude, the harness of the model model, and the owner gives them codex', host.notes[0])
+        self.assertEqual(host.troubles, [], 'it holds nothing back')
+
+    def test_what_waits_is_opened_with_a_gateway_toml_that_cannot_be_read(self):
+        for n, damage in enumerate((lambda: self.gateway.write_text('[interaction'), lambda: self.gateway.write_text('interaction = 3\n'), self.gateway.unlink)):
+            damage()
+            host = self.host()
+            self.assertEqual(self.tick(host, [f'100:{70 + n}']), [f't{70 + n}'])
+            self.assertEqual(len([t for t in host.troubles if 'the owner gives new Topics cannot be read' in t]), 1)
+
+    def test_a_configuration_that_does_not_agree_is_told_and_hides_no_trouble(self):
+        (self.state / 'daimon-open-topic').mkdir()
+        self.entry['alerts'] = ALERTS
+        (self.model / 'entry.json').write_text(json.dumps(self.entry))
+        troubles, notes = [], ['the harness is another']
+        with mock.patch.object(open_topic, 'publish', return_value=True) as publish, mock.patch.object(open_topic, 'Host') as made, mock.patch.object(open_topic, 'tick'):
+            made.return_value.troubles, made.return_value.notes = troubles, notes
+            ends = [open_topic.ticks({'model': 'model'}), open_topic.ticks({'model': 'model'})]
+            troubles.append('t61: its directory is broken')
+            ends.append(open_topic.ticks({'model': 'model'}))
+            troubles.clear()
+            notes.clear()
+            ends.append(open_topic.ticks({'model': 'model'}))
+        self.assertEqual(ends, [0, 0, 1, 0])
+        said = [c.args[1] for c in publish.call_args_list]
+        self.assertEqual([(v['revision'], v['processing_state']) for v in said], [(1, 'open'), (2, 'open'), (3, 'resolved')])
+        self.assertTrue(said[0]['summary'].endswith('the harness is another') and 'could not do' not in said[0]['summary'])
+        self.assertLess(said[1]['summary'].index('t61: its directory is broken'), said[1]['summary'].index('the harness is another'))
 
     def test_what_the_model_has_beside_its_own_files_is_one_for_all_and_another_harness_of_it_is_left_out(self):
         (self.model / 'login/home').mkdir(parents=True)
@@ -271,7 +298,7 @@ class Case(unittest.TestCase):
             for conf in ({'model': 'model'}, {'model': 'model'}, {'model': 'renamed'}):
                 self.assertEqual(open_topic.ticks(conf), 1)
             with mock.patch.object(open_topic, 'Host'), mock.patch.object(open_topic, 'tick'):
-                open_topic.Host.return_value.troubles = []
+                open_topic.Host.return_value.troubles = open_topic.Host.return_value.notes = []
                 self.assertEqual((open_topic.ticks({'model': 'model'}), open_topic.ticks({'model': 'model'})), (0, 0))
         self.assertEqual([(c.args[1]['revision'], c.args[1]['processing_state']) for c in publish.call_args_list], [(1, 'open'), (2, 'open'), (3, 'resolved')])
 

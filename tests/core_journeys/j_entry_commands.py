@@ -53,8 +53,8 @@ C19. /status tells the paired human how many wait for them in this topic, with
     a button that opens its list; nothing of it when none does, or to another.
 C20. a text that answers and a Stop behind it, both while the entry is down: it
     is that answer, read after the Resume; a text after the Stop is not.
-C21. /topic NAME (also /new_topic) from the paired human creates one topic, also
-    across a restart; with a name no topic can have, or while the conversation
+C21. /topic NAME (also /new_topic) from the paired human creates one topic, with
+    one answer, also when its update comes again and across a restart; with a name no topic can have, or while the conversation
     is stopped, it creates none and says so.
 
 usage: j_entry_commands.py <daimon-test-entry> <daimon-reference-adapter>
@@ -356,7 +356,14 @@ def new_topic():
         [text] = wait('answered', lambda: replies(x, asked))
         assert text.startswith('Creating the topic "Harbour"'), text
         wait('the topic', made)
-        x.restart()
+        for _ in range(2):  # the same update again, and once more after a restart
+            x.flag('admit', x.key, 'old', 'telegram', 'human', f'tg:{asked}', json.dumps({'update_id': asked, 'message': {
+                'message_id': asked, 'chat': {'id': CHAT}, 'message_thread_id': x.thread, 'from': {'id': 100}, 'text': '/new_topic Harbour'},
+                'x_control': {'command': '/new_topic', 'args': 'Harbour'}}))
+            # What comes behind it is answered, so it was taken by then.
+            wait('the next one', lambda after=command(x, '/status'): replies(x, after))
+            x.restart()
+        assert (made(), len(replies(x, asked))) == (['Harbour'], 1), (made(), replies(x, asked))
         [text] = wait('refused', lambda asked=command(x, '/topic ' + 'x' * 129): replies(x, asked))
         assert 'No topic was created' in text, text
         x.say('/stop', control={'command': '/stop', 'args': ''})

@@ -1447,9 +1447,11 @@ took nothing yet. Only when the harness has what came is it served.
 
 - `~/.config/daimon-core/open-topic.json` (its keys: `open_topic.py --help`),
   and the timer below. The harness of its `model` is the one that new topics
-  get: it has to be the Gateway's `[interaction] new_topic_harness`, and each tick
-  raises the owner's alert while it is another. Each tick says in the flag store that it works, and that
-  holds for an hour. Only then does an entry register the name of a topic that
+  get: it has to be the Gateway's `[interaction] new_topic_harness`. While it is
+  another, new topics open all the same, on the harness of `model`, and the
+  owner's alert says so until both agree; the tick ends well, and what a tick
+  could not do is said before it in the same alert. Each tick says in the flag
+  store that it works, and that holds for an hour. Only then does an entry register the name of a topic that
   it creates; otherwise a request to it is declined at once, as always;
 - the Gateway's `[engine_flag] new_topic_door`, a path with `{thread}`
   (`HOME/.local/state/daimon-t{thread}/door/door.sock`). With it, a request to a
