@@ -83,6 +83,7 @@ impl Core {
             return;
         };
         self.saw_work(sid, &event);
+        self.after_rest(sid, &event);
         match event {
             AdapterEvent::Descriptor { descriptor } => self.on_descriptor(&session, descriptor),
             AdapterEvent::Opened {
@@ -272,6 +273,7 @@ impl Core {
                 runs,
                 background,
             } => self.on_halted(sid, order, runs, background),
+            AdapterEvent::Rests { runs } => self.on_rests(sid, runs),
             AdapterEvent::Background {
                 tasks,
                 ids,

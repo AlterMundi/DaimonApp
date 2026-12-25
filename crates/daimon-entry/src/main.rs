@@ -275,6 +275,15 @@ pub(crate) struct Config {
 }
 
 impl Config {
+    /// The configuration in a file, of the release that reads it.
+    pub fn read(path: &Path) -> Result<Self, String> {
+        std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(daimon_core::release::resolved)
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+            .map_err(|e| format!("bad config: {e}"))
+    }
+
     /// Where the files of messages are, each named by its SHA-256.
     pub fn attachments(&self) -> PathBuf {
         self.dir.join("attachments")
@@ -878,13 +887,10 @@ fn main() {
         );
         std::process::exit(2);
     });
-    let config: Config = match std::fs::read(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-    {
+    let config = match Config::read(Path::new(&path)) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("bad config: {e}");
+            eprintln!("{e}");
             std::process::exit(2);
         }
     };

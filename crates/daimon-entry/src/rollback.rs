@@ -89,9 +89,8 @@ fn refused_settings(raw: &Value) -> Vec<String> {
 
 fn configuration(path: &Path) -> Result<(Value, Config), String> {
     let body = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let raw: Value = serde_json::from_slice(&body).map_err(|e| format!("bad config: {e}"))?;
-    let config = serde_json::from_value(raw.clone()).map_err(|e| format!("bad config: {e}"))?;
-    Ok((raw, config))
+    let raw = serde_json::from_slice(&body).map_err(|e| format!("bad config: {e}"))?;
+    Ok((raw, Config::read(path)?))
 }
 
 /// What does not block, and is to be known: the alerts still owed that an

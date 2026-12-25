@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use daimon_adapter_kit::{End, Kit, Native, OpenReq, Picture, Proc, SteerAnswer};
+use daimon_adapter_kit::{End, Kit, Native, OpenReq, Picture, Proc, SteerAnswer, Runs};
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::{EarlyStop, RefusalReason, Spend};
 use serde_json::{Value, json};
@@ -150,6 +150,10 @@ pub struct Session {
     started_tools: HashSet<String>,
     texts: HashMap<String, String>,
     parted: HashSet<String>,
+    /// The trajectories that are not at rest, the main one and those of the
+    /// subagents, each in the state that localharness told last. It says
+    /// that one is fully idle only once no task nor subagent of it is left.
+    at_work: HashMap<String, String>,
     /// The model step written last.
     step: Option<String>,
     spend: u64,
@@ -735,6 +739,7 @@ impl Session {
             self.tools.clear();
             self.texts.clear();
             self.parted.clear();
+            self.at_work.clear();
             self.step = None;
         }
     }
@@ -945,7 +950,12 @@ impl Session {
     }
 
     fn trajectory(&mut self, t: &Value) -> Vec<Native> {
+        self.incarnation();
         let s = |k: &str| t[k].as_str().unwrap_or_default();
+        match s("state") {
+            "STATE_FULLY_IDLE" | "STATE_CANCELLED" => self.at_work.remove(s("trajectoryId")),
+            state => (self.at_work).insert(s("trajectoryId").into(), state.into()),
+        };
         if !self.main(s("trajectoryId"), s("parentTrajectoryId")) {
             if !s("error").is_empty() {
                 let trajectory = s("trajectoryId").to_string();
@@ -1008,6 +1018,26 @@ impl Session {
             }
             _ => vec![Native::Busy],
         }
+    }
+
+    /// What localharness runs, by what it said of each trajectory.
+    pub fn runs(&self) -> Runs {
+        let mut runs = Runs::default();
+        if self.proc.is_none() {
+            return runs;
+        }
+        let state = |known: &str| self.at_work.values().any(|s| s == known);
+        let subagent = self.at_work.keys().any(|t| !self.main(t, ""));
+        runs.works = if subagent || state("STATE_WAITING_FOR_SUBAGENTS") {
+            Some("a subagent of Antigravity is at work".into())
+        } else if state("STATE_WAITING_FOR_TASKS") {
+            Some("Antigravity has a task in the background".into())
+        } else if self.prompt.is_some() || self.stop_open || !self.at_work.is_empty() {
+            Some("Antigravity is in a turn".into())
+        } else {
+            None
+        };
+        runs
     }
 
     pub fn exited(&mut self, generation: u64) -> Vec<Native> {

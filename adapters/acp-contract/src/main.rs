@@ -33,9 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use daimon_adapter_kit::{
-    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport, Waited,
-};
+use daimon_adapter_kit::{Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport, Waited, Runs};
 use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
 use daimon_core::ids::ConversationId;
 use daimon_core::model::{EarlyStop, RefusalReason, Spend};
@@ -924,6 +922,26 @@ impl Backend for Acp {
     fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
         self.held = Some(text.to_string());
         Ok(())
+    }
+
+    /// An agent over ACP tells of its prompts and tool calls, and of nothing
+    /// that outlives them: what it was allowed to leave in the background is
+    /// taken to run until its process ends.
+    fn runs(&mut self, _kit: &mut Kit) -> Runs {
+        let mut runs = Runs::default();
+        if self.proc.is_none() {
+            return runs;
+        }
+        if self.prompt.is_some() || self.held.is_some() || self.outside.is_some() {
+            runs.works = Some("the agent is in a turn".into());
+        } else if !self.granted.is_empty() || !self.own_daemons.is_empty() {
+            runs.works = Some("a tool of the agent whose end it did not tell".into());
+        }
+        let mut left = self.left.iter().chain(&self.now);
+        if left.any(|l| l.unfinished || !l.daemons.is_empty()) {
+            runs.background = vec!["work of an earlier turn whose end the agent does not tell".into()];
+        }
+        runs
     }
 
     fn interrupt(&mut self, _kit: &mut Kit) {

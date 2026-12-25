@@ -345,6 +345,11 @@ impl Backend for Claude {
     fn runs(&mut self, _kit: &mut Kit) -> Runs {
         self.0.runs()
     }
+    /// Claude itself, behind the bridge.
+    fn runs_program(&self, kit: &Kit, exe: &Path) -> bool {
+        let claude = kit.args.option("claude").map(std::fs::canonicalize);
+        claude.is_some_and(|c| c.is_ok_and(|c| c == exe))
+    }
     fn shutdown(&mut self, _kit: &mut Kit) {
         self.0.shutdown();
     }

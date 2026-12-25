@@ -235,7 +235,9 @@ impl Core {
             self.halt(&id);
             self.confirm_stop(&id);
             self.settle_cuts(&id);
-            self.pump_conversation(&id);
+            if !self.crosses(&id) {
+                self.pump_conversation(&id);
+            }
         }
     }
 

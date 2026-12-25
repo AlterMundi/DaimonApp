@@ -36,6 +36,7 @@ pub mod margin;
 pub mod model;
 pub mod observe;
 pub mod process;
+pub mod release;
 pub mod report;
 pub mod segment;
 pub mod store;

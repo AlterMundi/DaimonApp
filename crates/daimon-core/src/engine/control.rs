@@ -1461,7 +1461,8 @@ impl Core {
         let checked = self
             .continuation_check(sid, goal_revision)
             .and_then(|()| self.background_check(sid))
-            .and_then(|()| self.no_cut_to_tell(sid));
+            .and_then(|()| self.no_cut_to_tell(sid))
+            .and_then(|()| self.crosses_first(sid));
         let decision = match checked {
             Ok(()) => {
                 let Some(session) = self.state.sessions.get(sid).cloned() else {
