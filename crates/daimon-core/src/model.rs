@@ -2215,7 +2215,10 @@ impl FenceReason {
     pub const fn next_worker_opens(&self) -> bool {
         matches!(
             self,
-            Self::IdentityMismatch { .. } | Self::OpenFailed { .. } | Self::Uncertain { .. }
+            Self::IdentityMismatch { .. }
+                | Self::OpenFailed { .. }
+                | Self::Uncertain { .. }
+                | Self::NeedsProbe
         )
     }
 }

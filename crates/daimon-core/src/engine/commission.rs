@@ -85,6 +85,11 @@ fn outside_request(o: &Original) -> Option<&str> {
     }
 }
 
+/// Whether nothing works on it, nor will by itself.
+fn rests(o: &Original) -> bool {
+    o.phase.is_terminal() || matches!(o.phase, Phase::Unanswered { .. })
+}
+
 fn is_reminder(o: &Original) -> bool {
     o.dedup.as_deref().is_some_and(|d| d.starts_with(REMINDER))
 }
@@ -230,13 +235,10 @@ impl Core {
         c.commission = Some(m);
         self.put_consultation(c.clone());
         // One nobody works on any more is its executor's to finish.
-        let rests = here
-            && self.state.originals.get(&c.request).is_some_and(|o| {
-                o.phase.is_terminal() || matches!(o.phase, Phase::Unanswered { .. })
-            });
-        if rests {
+        if here && self.state.originals.get(&c.request).is_some_and(rests) {
             let request = c.request.clone();
-            return self.remind(&request, &id, checks, state);
+            let m = c.commission.unwrap_or_default();
+            return self.remind(&request, &id, &m);
         }
         // Neither is one answered from outside this core: its own entry reminds
         // it, or the ledger pass asks the old engine once more.
@@ -772,7 +774,7 @@ impl Core {
             .dedup
             .get(&(conversation.clone(), key.to_string()))
             .and_then(|o| self.state.originals.get(o))
-            .is_some_and(|o| !o.phase.is_terminal() && !matches!(o.phase, Phase::Unanswered { .. }))
+            .is_some_and(|o| !rests(o))
     }
 
     /// Whether external work of this conversation, registered for that
@@ -803,7 +805,9 @@ impl Core {
         else {
             return;
         };
-        if self.unread_check(&o.conversation, &format!("{REMINDER}{id}:{}", m.checks))
+        // It waits for its turn or runs: that turn may close it.
+        if !rests(&o)
+            || self.unread_check(&o.conversation, &format!("{REMINDER}{id}:{}", m.checks))
             || self.works_for(&o.conversation, &id)
         {
             m.check_at = Some(self.check_after(0));
@@ -811,7 +815,7 @@ impl Core {
             return self.put_original(o);
         }
         m.checks += 1;
-        let (checks, state) = (m.checks, m.state);
+        let checks = m.checks;
         if checks >= self.config.commission_checks {
             // Whoever asked is told, and shows it to its human.
             m.state = CommissionState::Blocked;
@@ -833,19 +837,20 @@ impl Core {
             return self.commission_moved(&conversation, &id, CommissionState::Blocked);
         }
         m.check_at = Some(self.check_after(checks));
-        o.commission = Some(m);
+        o.commission = Some(m.clone());
         self.put_original(o);
-        self.remind(oid, &id, checks, state);
+        self.remind(oid, &id, &m);
     }
 
     /// Wakes the executor of a commission that it did not close: the request
     /// once more, as a request, so what it answers goes to whoever asked.
-    fn remind(&mut self, request: &OriginalId, id: &str, n: u32, state: CommissionState) {
+    fn remind(&mut self, request: &OriginalId, id: &str, m: &Commission) {
         let Some(mut o) = self.state.originals.get(request).cloned() else {
             return;
         };
-        let last = match state {
-            CommissionState::Progress => "you reported progress",
+        let n = m.checks;
+        let last = match m.state {
+            CommissionState::Progress if !self.cut_since(&o, m) => "you reported progress",
             CommissionState::Answered => "you answered without a report",
             _ => "the turn that had it was cut, and may have done part of it",
         };
@@ -877,6 +882,22 @@ impl Core {
             conversation: o.conversation.clone(),
         });
         self.put_original(o);
+    }
+
+    /// Whether the turn that had the request was cut and no later one said
+    /// where it stands: what the core reported of it meanwhile, or that turn
+    /// itself, is no word of what was done.
+    fn cut_since(&self, o: &Original, m: &Commission) -> bool {
+        let cut = matches!(
+            o.phase,
+            Phase::Interrupted | Phase::Uncertain { .. } | Phase::Reconciliation { .. }
+        );
+        let had = |t: &TurnId| {
+            let mut given = o.attempts.iter().filter_map(|a| self.state.attempts.get(a));
+            given.any(|a| &a.turn == t)
+        };
+        let last = m.reports.last().and_then(|r| r.turn.as_ref());
+        cut && last.is_none_or(had)
     }
 
     // ---- results --------------------------------------------------------

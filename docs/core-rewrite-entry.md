@@ -2372,6 +2372,10 @@ somebody closes it.
 | `blocked` | needs somebody, or its checks ran out; shown to the human | any later answer, report or end of the work reopens it; the owner's `report` closes it |
 | `done`, `declined` | closed | a new consultation that names it (a `follow` that reopens the same one is a later change); the owner's `report` with `declined`, while its executor is not done |
 
+A request served here is reminded only while nothing works on it: while it waits
+for its turn or runs, its check is put off. The reminder of one whose turn was
+cut says that part of it may be done.
+
 - **What waits for the person** is the same record in the same state: a
   commission of the conversation to itself, `blocked` from the start, that
   the daimon opens with `report` (`blocked`, `what` and why, no `commission`).

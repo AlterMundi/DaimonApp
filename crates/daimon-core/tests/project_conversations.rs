@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
-    AdapterEvent, CompactionSupport, ControllerOp, ControllerReply, HoldCondition, ProjectContext,
-    Request, TurnInput,
+    AdapterEvent, CompactionSupport, ControllerOp, ControllerReply, HoldCondition, IdentityCheck,
+    ProbeResult, ProjectContext, RecoveredTurn, Request, TurnInput,
 };
 use daimon_core::engine::{ArbiterQuota, ProjectView};
 use daimon_core::ids::{HarnessName, HumanId, OriginalId, RequestId, SessionId, Timestamp, TurnId};
@@ -1056,9 +1056,8 @@ fn edited(path: &Path, id: &str, edit: impl Fn(&mut serde_json::Value)) {
     assert_eq!(db.execute(write, [id, &v.to_string()]).unwrap(), 1);
 }
 
-/// A person stops the conversation while its project is at rest. Its stored
-/// Stop, and when it was.
-fn stopped_at_rest(path: &Path) -> (SessionId, serde_json::Value, u64) {
+/// A project that did its work and is at rest.
+fn at_rest(path: &Path) -> (Sim, SessionId) {
     let mut s = Sim::with(with(3), Store::open(path).unwrap(), caps());
     let main = s.conversation("s", "x");
     s.say("s", "hello");
@@ -1068,13 +1067,8 @@ fn stopped_at_rest(path: &Path) -> (SessionId, serde_json::Value, u64) {
     let (turn, _, _) = begin(&mut s, &alpha);
     call(&mut s, &alpha, Some(&turn), report(ReportState::Done, ""));
     s.complete(&alpha, &turn, "ruled");
-    let t = s.t();
-    s.core.stop(t, &c("s"), &human()).unwrap();
-    s.drain();
-    assert!(view(&s, "alpha").stopped);
     assert!(s.core.project_work(&c("s")).is_empty());
-    let stop = serde_json::json!({ "by": human(), "at": t, "confirmed_at": t });
-    (alpha, stop, s.now)
+    (s, alpha)
 }
 
 /// An earlier release knows nothing of the projects: a Stop that a person
@@ -1083,7 +1077,13 @@ fn stopped_at_rest(path: &Path) -> (SessionId, serde_json::Value, u64) {
 fn a_resume_in_an_earlier_release_reaches_the_projects() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("core.sqlite");
-    let (alpha, _, now) = stopped_at_rest(&path);
+    let (mut s, alpha) = at_rest(&path);
+    let t = s.t();
+    s.core.stop(t, &c("s"), &human()).unwrap();
+    s.drain();
+    assert!(view(&s, "alpha").stopped);
+    let now = s.now;
+    drop(s);
     edited(&path, "s", |v| v["stop"] = serde_json::Value::Null);
     let mut s = again(&path, now);
     assert!(!view(&s, "alpha").stopped);
@@ -1092,16 +1092,15 @@ fn a_resume_in_an_earlier_release_reaches_the_projects() {
     s.serve(&alpha, "ruled again");
 }
 
-/// And one made there holds them.
+/// And one made there holds them, where none was ever made here.
 #[test]
 fn a_stop_in_an_earlier_release_holds_the_projects() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("core.sqlite");
-    let (alpha, stop, now) = stopped_at_rest(&path);
-    edited(&path, "s", |v| v["stop"] = serde_json::Value::Null);
-    let s = again(&path, now);
-    let now = s.now;
+    let (mut s, alpha) = at_rest(&path);
+    let (at, now) = (s.t(), s.now);
     drop(s);
+    let stop = serde_json::json!({ "by": human(), "at": at, "confirmed_at": at });
     edited(&path, "s", |v| v["stop"] = stop.clone());
     let mut s = again(&path, now);
     s.boot(&SessionId::new("s~1"));
@@ -1211,6 +1210,136 @@ fn what_was_cut_is_taken_back_once_its_turn_has_ended() {
     assert!(text.contains("one") && text.contains("cut for a change of release"));
     s.complete(&alpha, &turn, "ruled");
     assert_eq!(s.outcome_of(&one), "settled");
+}
+
+fn cut(s: &mut Sim, sid: &SessionId, turn: &TurnId) {
+    let cause = InterruptCause::Requested;
+    let parts = Vec::new();
+    s.outcome(sid, turn, TurnResult::Interrupted { cause, parts });
+}
+
+/// However long the earlier release served, nobody is reminded of what waits
+/// for its turn or runs: each request is given once, and answered once.
+#[test]
+fn what_is_taken_back_is_not_reminded_too() {
+    let (mut s, _main) = arbiter(3);
+    let one = ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    let two = ask(&mut s, 2, Some("alpha"), "two");
+    let t = s.t();
+    s.core.set_aside(t, &c("s#alpha")).unwrap();
+    s.drain();
+    cut(&mut s, &alpha, &turn);
+    s.advance(500_000);
+    let t = s.t();
+    s.core.bring_back(t).unwrap();
+    s.drain();
+    s.advance(1_000);
+    // While it runs the date of the next one comes again.
+    while !waits(&s, &alpha) {
+        let (turn, _, _) = begin(&mut s, &alpha);
+        s.advance(100_000);
+        call(&mut s, &alpha, Some(&turn), report(ReportState::Done, ""));
+        s.complete(&alpha, &turn, "ruled");
+    }
+    s.advance(3_600_000);
+    assert!(waits(&s, &alpha));
+    let all = s.obs().originals;
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!([one, two].map(|o| s.outcome_of(&o)), ["settled"; 2]);
+}
+
+/// The reminder of a request whose turn was cut says so, whatever the core
+/// told whoever asked since, until its conversation says where it stands.
+#[test]
+fn the_reminder_of_a_cut_turn_says_it_may_have_done_part() {
+    let part = "was cut, and may have done part of it";
+    for reported in [false, true] {
+        let (mut s, main) = arbiter(3);
+        s.say("s", "hello");
+        s.serve(&main, "hi");
+        ask(&mut s, 1, Some("alpha"), "publish it");
+        let alpha = up(&mut s, "alpha");
+        let (turn, _, _) = begin(&mut s, &alpha);
+        if reported {
+            let op = report(ReportState::Progress, "half of it");
+            call(&mut s, &alpha, Some(&turn), op);
+        }
+        let t = s.t();
+        s.core.set_aside(t, &c("s#alpha")).unwrap();
+        s.drain();
+        s.outcome(&alpha, &turn, TurnResult::Uncertain);
+        s.exit(&alpha);
+        let t = s.t();
+        s.core.bring_back(t).unwrap();
+        s.drain();
+        s.advance(400_000);
+        s.boot(&alpha);
+        let (turn, inputs, _) = begin(&mut s, &alpha);
+        assert!(inputs[0].text.contains("Reminder 1"), "{inputs:?}");
+        assert!(inputs[0].text.contains(part), "{inputs:?}");
+        let op = ControllerOp::Report {
+            commission: "r1".into(),
+            state: ReportState::Progress,
+            text: "it waits for the build".into(),
+        };
+        call(&mut s, &alpha, Some(&turn), op);
+        s.complete(&alpha, &turn, "it waits");
+        s.advance(400_000);
+        let (_, inputs, _) = begin(&mut s, &alpha);
+        let text = &inputs[0].text;
+        assert!(text.contains("Reminder 2") && text.contains("you reported progress"));
+        assert!(!text.contains(part), "{text}");
+    }
+}
+
+/// Set aside again before the turn that was cut has ended: it is given again
+/// all the same.
+#[test]
+fn a_second_time_aside_forgets_nothing_of_the_first() {
+    let (mut s, _main) = arbiter(3);
+    let one = ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    aside_and_back(&mut s);
+    let t = s.t();
+    s.core.set_aside(t, &c("s#alpha")).unwrap();
+    s.drain();
+    cut(&mut s, &alpha, &turn);
+    assert!(waits(&s, &alpha));
+    let t = s.t();
+    s.core.bring_back(t).unwrap();
+    s.drain();
+    let (turn, inputs, _) = begin(&mut s, &alpha);
+    assert!(inputs[0].text.contains("cut for a change of release"));
+    s.complete(&alpha, &turn, "ruled");
+    assert_eq!(s.outcome_of(&one), "settled");
+}
+
+/// What never reached the turn that was cut is given for the first time, and
+/// is not said to be known.
+#[test]
+fn what_a_cut_turn_never_read_is_not_said_to_be_known() {
+    let (mut s, _main) = arbiter(3);
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _) = s.take_prepare(&alpha).unwrap();
+    s.event(&alpha, AdapterEvent::Prepared { turn: turn.clone() });
+    s.exit(&alpha);
+    let cause = InterruptCause::Requested;
+    let recovered = RecoveredTurn {
+        turn,
+        attempts: Vec::new(),
+        outcome: Some(TurnResult::interrupted(cause)),
+        stopped_early: None,
+        given: Some(Vec::new()),
+    };
+    s.boot_with(&alpha, vec![recovered]);
+    let (_, inputs, _) = begin(&mut s, &alpha);
+    let text = &inputs[0].text;
+    assert!(text.contains("one"), "{text}");
+    assert!(!text.contains("you already had this request"), "{text}");
 }
 
 /// The ledger offers every open request again to an earlier release that
@@ -1373,6 +1502,53 @@ fn a_session_that_did_not_open_is_tried_with_the_next_request() {
     assert_eq!(s.started.len(), started + 1);
     s.boot(&alpha);
     s.serve(&alpha, "ruled again");
+}
+
+/// Nor does one stay shut for a probe that failed: the worker its next
+/// request starts is probed again.
+#[test]
+fn a_session_whose_probe_failed_is_tried_with_the_next_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, alpha) = at_rest(&dir.path().join("core.sqlite"));
+    s.exit(&alpha);
+    s.version = "v2".into();
+    ask(&mut s, 2, Some("alpha"), "two");
+    let probed = |s: &mut Sim, healthy| {
+        s.describe(&alpha);
+        let asked = s.take_request(&alpha, |r| matches!(r, Request::Probe));
+        assert!(asked.is_some(), "it is not probed");
+        let result = ProbeResult {
+            healthy,
+            version: "v2".into(),
+            identity: IdentityCheck::Attestation {
+                identity: "b@e".into(),
+            },
+            quota: None,
+            writer_yielded: None,
+        };
+        s.event(&alpha, AdapterEvent::Probed { result });
+    };
+    probed(&mut s, false);
+    let t = s.t();
+    assert!(s.core.commission_released(t, &c("s"), "r2", true).unwrap());
+    s.drain();
+    let ended = s.ended.len();
+    while s.ended.len() == ended {
+        s.advance(60_000);
+    }
+    s.exit(&alpha);
+    s.advance(3_600_000);
+    let started = s.started.len();
+    ask(&mut s, 3, Some("alpha"), "three");
+    assert_eq!(s.started.len(), started + 1);
+    // One that fails again is tried later, not at once.
+    probed(&mut s, false);
+    s.exit(&alpha);
+    assert_eq!(s.started.len(), started + 1);
+    s.advance(3_600_000);
+    assert_eq!(s.started.len(), started + 2);
+    probed(&mut s, true);
+    assert!(s.take_open(&alpha), "not opened once its probe passed");
 }
 
 /// A history that is gone before any turn of it ended is begun again too,

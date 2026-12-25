@@ -24,9 +24,9 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConversationId, HarnessName, OriginalId, SessionId, Timestamp};
 use crate::model::{
-    Author, Consultation, Conversation, ConversationProject, GoalStatus, InterruptReason, Original,
-    Phase, RefusalReason, Report, ReportState, Session, SessionState, Turn, TurnResult, TurnState,
-    Visibility, WantedProject,
+    AttemptState, Author, Consultation, Conversation, ConversationProject, GoalStatus,
+    InterruptReason, Original, Phase, RefusalReason, Report, ReportState, Session, SessionState,
+    Turn, TurnResult, TurnState, Visibility, WantedProject,
 };
 
 /// One project's conversation, as it stands.
@@ -884,10 +884,9 @@ impl Core {
                 let live = core.live_turn_of(conversation);
                 // One that was asked to stop before is not cut by this.
                 let cut = live.iter().filter(|t| t.interrupt_requested.is_none());
-                record.cut = cut
-                    .flat_map(|t| core.attempts_of(&t.id))
-                    .map(|a| a.original)
-                    .collect();
+                // What was cut the last time and has not ended yet stays.
+                let cut = cut.flat_map(|t| core.attempts_of(&t.id));
+                record.cut.extend(cut.map(|a| a.original));
                 core.put_project(record);
                 let (originals, _) = core.unfinished(conversation);
                 let open: Vec<Original> = originals.into_iter().cloned().collect();
@@ -983,7 +982,10 @@ impl Core {
 
     /// Whether this request is given again after that.
     pub(crate) fn taken_back(&self, o: &Original) -> bool {
-        let turn = o.attempts.last().and_then(|a| self.state.attempts.get(a));
+        let given = o.attempts.iter().rev();
+        let mut given = given.filter_map(|a| self.state.attempts.get(a));
+        // One that was not sent gave the model nothing.
+        let turn = given.find(|a| a.state != AttemptState::NotSent);
         let turn = turn.and_then(|a| self.state.turns.get(&a.turn));
         self.state.is_child(&o.conversation)
             && turn.is_some_and(|t| {
