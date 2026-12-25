@@ -782,6 +782,7 @@ jobs:
       - name: A topic born on the new core opens by itself (#1778)
         run: |
           command -v pstree >/dev/null || sudo apt-get install -y psmisc
+          cargo build --locked -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp
           set -o pipefail
           python3 -B tests/core_journeys/j_topic_open.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_topic_open
           python3 -B tests/core_journeys/j_one_update.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_one_update
