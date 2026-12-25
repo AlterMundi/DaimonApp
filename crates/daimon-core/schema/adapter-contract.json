@@ -133,6 +133,10 @@
               "const": "open_failed",
               "type": "string"
             },
+            "gone": {
+              "description": "The harness said that the session's native history no longer\nexists (1.27): opening it again cannot work. Never guessed. An\nadapter that starts its harness with a turn says it then, after\nthat turn's outcome.",
+              "type": "boolean"
+            },
             "reason": {
               "description": "Why.",
               "type": "string"
@@ -159,6 +163,29 @@
           "required": [
             "event",
             "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Whether the harness's own subagents get the project this turn was\ngiven (1.27, #1914). Said once per turn that has one; never said: it\nis not known that they do.",
+          "properties": {
+            "event": {
+              "const": "project_given",
+              "type": "string"
+            },
+            "subagents": {
+              "description": "The harness gives it to each of them.",
+              "type": "boolean"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "event",
+            "turn",
+            "subagents"
           ],
           "type": "object"
         },
@@ -1196,6 +1223,17 @@
                 "null"
               ]
             },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectContext"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The project this work is for (1.27, #1914)."
+            },
             "turn": {
               "$ref": "#/$defs/TurnId",
               "description": "The continuation turn."
@@ -1417,6 +1455,13 @@
               "const": "consult",
               "type": "string"
             },
+            "project": {
+              "description": "The project it is about, by id or alias (1.27, #1914): the\nconversation of the other side that works for it answers. Never\nguessed: absent, none is named.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "question": {
               "description": "The question.",
               "type": "string"
@@ -1427,7 +1472,7 @@
             },
             "to": {
               "$ref": "#/$defs/ConversationId",
-              "description": "The consulted conversation."
+              "description": "The consulted conversation. Empty, with a project (1.27): this\nconversation's own for that project."
             },
             "visibility": {
               "$ref": "#/$defs/Visibility",
@@ -1440,6 +1485,26 @@
             "question",
             "scope",
             "visibility"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The project this conversation works for (1.27, #1914), fixed since it\nwas created: read it with the projects there are and with this\nconversation's own for each one.",
+          "properties": {
+            "op": {
+              "const": "project",
+              "type": "string"
+            },
+            "renew": {
+              "description": "Start this conversation's own for that project again, with a new\nhistory, once nothing runs in it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "op"
           ],
           "type": "object"
         },
@@ -1457,13 +1522,20 @@
               "const": "hand_over",
               "type": "string"
             },
+            "project": {
+              "description": "As in [`Self::Consult`] (1.27).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "scope": {
               "$ref": "#/$defs/ConsultScope",
               "description": "Its scope."
             },
             "to": {
               "$ref": "#/$defs/ConversationId",
-              "description": "The conversation that gets it."
+              "description": "The conversation that gets it; empty as in [`Self::Consult`]."
             },
             "visibility": {
               "$ref": "#/$defs/Visibility",
@@ -1617,6 +1689,13 @@
             "op": {
               "const": "held_consult",
               "type": "string"
+            },
+            "project": {
+              "description": "As in [`Self::Consult`] (1.27).",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "question": {
               "description": "The question.",
@@ -1833,6 +1912,50 @@
           "required": [
             "reply",
             "messages"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Refused: the project it names is not one of the owner's list (1.27,\n#1914). Nothing was done.",
+          "properties": {
+            "known": {
+              "description": "The projects there are.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "reply": {
+              "const": "unknown_project",
+              "type": "string"
+            },
+            "why": {
+              "description": "Why the name was not taken.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reply",
+            "known",
+            "why"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Refused, in words that say what to do instead (1.27). Nothing was\ndone.",
+          "properties": {
+            "reply": {
+              "const": "not_done",
+              "type": "string"
+            },
+            "why": {
+              "description": "Why.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reply",
+            "why"
           ],
           "type": "object"
         }
@@ -2344,6 +2467,43 @@
       ],
       "type": "object"
     },
+    "ProjectContext": {
+      "description": "What a turn is told of the project it works for (1.27, #1914), as the core\nread it from the project's own repository. Context for the work, attributed\nto its project\nand placed under the standing identity: it changes neither the identity,\nnor permissions, destination or policy, whatever its text says.",
+      "properties": {
+        "brief": {
+          "description": "What the harness's own subagents are given, by the harness's own\nmechanism; the adapter answers whether it can\n([`AdapterEvent::ProjectGiven`]).",
+          "type": "string"
+        },
+        "guide": {
+          "description": "The guide, when the session does not have it as it is now. Absent:\nthe session was already given it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "The project's id.",
+          "type": "string"
+        },
+        "revision": {
+          "description": "The commit its guide was read at. Absent: none could be read.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "Where it stands, in the core's words: whether that revision is known\nto be current, what changed and what the project does not state.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "brief"
+      ],
+      "type": "object"
+    },
     "QuotaState": {
       "description": "Quota state reported by `probe`.",
       "properties": {
@@ -2560,6 +2720,17 @@
               "const": "prepare",
               "type": "string"
             },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectContext"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The project this turn works for (1.27, #1914). Absent: none was\nnamed."
+            },
             "turn": {
               "$ref": "#/$defs/TurnId",
               "description": "Turn."
@@ -2585,6 +2756,17 @@
             "op": {
               "const": "restore",
               "type": "string"
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectContext"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The project it works for, whole again (1.27, #1914)."
             },
             "request": {
               "$ref": "#/$defs/RequestId",

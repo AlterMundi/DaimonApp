@@ -725,6 +725,118 @@ not touch. `GET /v1/health` has the latest receipt and what is pending under
 An earlier entry refuses `direction`: `rollback-check` names it. The receipts are
 lost there, not the work (`tests/core_routes/direction_checks.py` takes a
 conversation there and back when it is given an earlier release).
+## The host's projects (#1914, `src/project.rs`)
+
+`projects_registry` names one owner-held JSON file (a regular file only its
+owner can write), the same for every entry of the host and read at each use: a
+project is added, renamed or removed with no restart.
+
+```json
+{"schema": "daimon.projects/v1", "projects": [{
+  "id": "my-project", "aliases": ["My Project"],
+  "repository": "https://github.com/ORG/my-project.git", "ref": "main",
+  "source": "/path/to/a/local/clone",
+  "compare": ["scripts/check_direction.py"]}]}
+```
+
+`source` is any local clone, and is only read. What it lacks is fetched into a
+bare repository of the entry's own, `projects/ID.git` in its directory, which
+borrows the clone's objects: the command a session is given to read a file
+names that one, where every commit is. One fetch brings at most 512 MB, what it
+leaves when it is cut is removed, and a repository of more than 1 GB is begun
+again. `compare` (optional) lists paths whose change makes the
+guide change though the map does not link them; they are never read or run. A
+list that is not valid is used for nothing and is named in the refusal.
+`map_from` (optional) names the listed project whose guide holds this one's
+map, when the map is in another repository: the guide is then this project's
+own files at its commit and that project's guide at its own, the revision is
+written `COMMIT+PROJECT@COMMIT`, and both are compared. One level only. It is
+the owner's word: a link to another repository is never followed, and without
+`map_from` it is told as a gap.
+
+What the guide is, the project declares: `AGENTS.md`, `NORTE.md` and the
+relative links of `NORTE.md` (a link with `#section` is the block that governs,
+and what that block links is compared and named). A session is given at most
+48 KiB, governing parts first; what does not fit is named with the command that
+reads it at that commit. A symbolic link, a path outside the repository, a file
+that is not text and a missing one are not given, and are told as gaps.
+
+A project's repository is not trusted to speak for anybody. Its text is indented
+under the entry's own lines, whatever it uses to end a line, and its names are
+written with their control and invisible characters escaped, at most 200 bytes
+each. All the gaps take at most 4 KiB and at most 20 changed files are named;
+the entry keeps at most 256 KiB of a guide while it reads it. What git complains
+of goes to the service's log, not to the session.
+
+`consult` and `register_worker` take `project`, and a session of the old engine
+names it in the first line of its request, `[project: ID]`. What happens with a
+request about a project is in *One project for each conversation* below.
+
+| State | Way out |
+|---|---|
+| Unknown project | Refused, or answered to another entry's request, with the known ids: ask again |
+| The list is missing, invalid or not the owner's | The same refusal says why; turns of a conversation that has a project go on, `UNVERIFIED` |
+| The origin does not answer | The last commit here is given, `UNVERIFIED`; it is asked again after a minute |
+| No `NORTE.md`, or one still to be completed | The guide is what there is, and the gap is told |
+| The guide changed under a result | It is delivered once, `NOT CURRENT` with the files: whoever asked decides whether to ask again |
+| The comparison at the return does not end | After 60 seconds the result is delivered `UNVERIFIED` |
+| One link cannot be read | Only that one is lost: a gap, and the result is `UNVERIFIED` |
+| A fetch is cut or too large | As an origin that does not answer; nothing of it stays |
+| More links or files than are read | A gap; what is not read is compared by its directory, or the result is `UNVERIFIED` |
+
+`projects_registry` is refused by an earlier entry: `rollback-check` names it.
+The project of what is under way is lost there, not the work
+(`tests/core_routes/project_rollback.py` takes a conversation there and back).
+
+## One project for each conversation (#1784)
+
+A conversation has one project or none, fixed since it was made (ADR 0013).
+
+```json
+"project": "my-project",
+"project_conversations": 3,
+"project_rest_ms": 600000
+```
+
+All three are optional, at the top level, and need `projects_registry`.
+`project` is the one this conversation works for; without it, it has none, as
+an arbiter's. It does not depend on `arbiter`: whoever is asked about a project
+it does not have keeps a conversation apart for that project, and answers in its
+own name. `project_conversations` is how many turns may run at once in all of
+them, the main one's among them (3: a person can be answered while two projects
+are ruled on). `project_rest_ms` is how long a project's harness stays up with
+nothing to do (10 minutes); its next request starts it again in the same native
+session.
+
+The `project` tool says which project the conversation has, which there are and
+how the conversation of each one stands. A person's words about a project are
+passed on with `consult`, `project` and no `to`; a message only its writer may
+see is not, and its answer says that no project guide was applied.
+
+`GET /v1/health` has them under `projects`: `conversation` (the project it has,
+the one its settings want and what is open), `kept` (each project's: its session,
+whether its harness is up, what waits and why, what is open), and the figures to
+set the time by, `resident`, `sessions`, `history_files` and `history_bytes`.
+Nothing deletes a history. `/status` says which projects work or wait.
+
+| State | Way out |
+|---|---|
+| Asked about a project with no name given | Answered in the main conversation; an arbiter's answer says that none was named: ask again with it |
+| More turns than `project_conversations` | The rest wait, the oldest first; `kept` says for what |
+| `project` changed in the settings with something open | The entry starts with the project it has; the person is told once what is open, and it changes by itself, in a new session, when nothing is. A message that ended with no answer holds nothing. Meanwhile the other project can be asked |
+| The harness no longer has a project's history | It begins again once, by itself; the person and the next answer are told. If the new session does not open either, it is retried as any other, and an alert says so |
+| A project's session does not open | It is retried by itself and with each request; the person is told once, with the way out: `project` with `renew` |
+| A project's session is to begin again | `project` with `renew`, once nothing runs in it |
+| Something is open in one and an earlier entry is to take over | `rollback-check` names the commission, its conversation and the order: `daimon-entry set-aside CONFIG CONVERSATION`. Its turn ends, whoever asked is told, all of it stays open, and it goes on when this release is back, save what a person stopped or whose end is unknown, which waits for whoever asked; nothing else is stopped |
+
+An earlier entry refuses `project`, `project_conversations` and
+`project_rest_ms` (`rollback-check` names them), and does not see the projects'
+conversations nor lose them. The real harnesses' own subagents, one that a
+subagent starts in the background among them, are checked by hand with a
+stand-in model and no account (`tests/core_routes/project_subagents_real.py`).
+Codex by default lets no subagent start another: its adapter sets
+`agents.max_depth` to 2, or to what the body's own configuration says if that is
+more.
 
 ## The conversation's role (#1785)
 
@@ -2259,6 +2371,10 @@ somebody closes it.
 | `progress` | something still runs | the same; a worker registered for it wakes the executor at its end, and puts the check off meanwhile |
 | `blocked` | needs somebody, or its checks ran out; shown to the human | any later answer, report or end of the work reopens it; the owner's `report` closes it |
 | `done`, `declined` | closed | a new consultation that names it (a `follow` that reopens the same one is a later change); the owner's `report` with `declined`, while its executor is not done |
+
+A request served here is reminded only while nothing works on it: while it waits
+for its turn or runs, its check is put off. The reminder of one whose turn was
+cut says that part of it may be done.
 
 - **What waits for the person** is the same record in the same state: a
   commission of the conversation to itself, `blocked` from the start, that

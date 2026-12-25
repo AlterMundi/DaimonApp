@@ -37,10 +37,18 @@ use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
 const START: Duration = Duration::from_secs(30);
+/// How deep subagents may start others: one of a subagent, at the least.
+const DEPTH: u64 = 2;
 /// How long Codex has to say what it runs, for each question.
 const LOOK: Duration = Duration::from_secs(3);
 /// How long a thread held by another Codex process is waited for.
 const WRITER_WAIT: Duration = Duration::from_secs(10);
+/// Codex says that it has no history of this thread (0.177.4).
+fn no_rollout(error: &Value, thread: &str) -> bool {
+    error["code"] == -32600
+        && error["message"].as_str() == Some(&format!("no rollout found for thread id {thread}"))
+}
+
 /// Codex's refusal to resume a thread another process holds.
 const ACTIVE_WRITER: &str = "already has an active writer";
 
@@ -92,6 +100,8 @@ struct Codex {
     /// This Codex tells a compaction as an item: its older notice of the same
     /// one says nothing new.
     itemized: bool,
+    /// This process runs our `SubagentStart` hook.
+    gives_subagents: bool,
     /// The thread was resumed, so it keeps the standing identity it has.
     resumed: bool,
     /// Where Codex keeps the thread's rollout (`thread.path`), once known.
@@ -164,6 +174,7 @@ const NO_HOOK: &str = "this Codex does not run the hook after a compaction";
 struct Hooks {
     tools: String,
     restore: String,
+    subagents: String,
 }
 
 enum Pending {
@@ -191,6 +202,13 @@ const TOOLS: [&str; 7] = [
     "webSearch",
     "imageGeneration",
 ];
+
+/// How deep its subagents may start others: by default Codex lets none start
+/// one. A configuration of its own that allows more stands.
+fn depth(read: &Value) -> u64 {
+    let own = read["config"]["agents"]["max_depth"].as_u64();
+    own.map_or(DEPTH, |n| n.max(DEPTH))
+}
 
 /// The MCP servers Codex's own configuration defines, each as the override
 /// that turns it off. An untrusted project's layer counts too: starting a
@@ -939,8 +957,11 @@ impl Codex {
                 })
         };
         let (tools, restore) = (ours(&hook.tools), ours(&hook.restore));
+        let subagents = ours(&hook.subagents);
         self.waits = restore.is_some();
-        let trusted: serde_json::Map<String, Value> = tools.into_iter().chain(restore).collect();
+        self.gives_subagents = subagents.is_some();
+        let trusted: serde_json::Map<String, Value> =
+            tools.into_iter().chain(restore).chain(subagents).collect();
         self.trust = if trusted.is_empty() {
             Value::Null
         } else {
@@ -964,12 +985,13 @@ impl Codex {
         let mut config = json!({});
         let mut servers = serde_json::Map::new();
         let mut over: Vec<String> = Vec::new();
+        let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
+        let params = json!({ "cwd": cwd, "includeLayers": true });
+        let read = kit.rpc(&mut p, "config/read", &params, timeout);
+        self.proc = Some(p);
+        let read = &read?;
+        config["agents.max_depth"] = json!(depth(read));
         if kit.args.servers.is_some() {
-            let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
-            let params = json!({ "cwd": cwd, "includeLayers": true });
-            let read = kit.rpc(&mut p, "config/read", &params, timeout);
-            self.proc = Some(p);
-            let read = &read?;
             servers = ambient(read);
             // The two definitions would be merged, the other's variables too.
             for s in offer.servers.clone() {
@@ -1106,6 +1128,9 @@ impl Codex {
                     RESTORE_HOOK_S,
                     ",additionalContextLimit=0",
                 ),
+                // Each subagent is given the conversation's project as it
+                // starts (#1914).
+                ("SubagentStart", "", h.subagents, 30, ""),
             ] {
                 let command = json!(command);
                 let set = format!(
@@ -1141,6 +1166,7 @@ impl Codex {
         let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
         let r = kit.rpc(&mut p, "thread/resume", &params, timeout);
         self.proc = Some(p);
+        kit.history_gone = r.as_ref().is_err_and(|e| no_rollout(e, &self.thread));
         // Recorded once the app-server answered, refused included.
         record(
             &kit.args,
@@ -1219,6 +1245,7 @@ impl Backend for Codex {
             hook: Hooks {
                 tools: bridge::hook_command(&req.helper, &req.socket, "PreToolUse"),
                 restore: bridge::hook_command(&req.helper, &req.socket, "SessionStart"),
+                subagents: bridge::hook_command(&req.helper, &req.socket, "SubagentStart"),
             },
         });
         self.start(kit, &ws)?;
@@ -1383,6 +1410,11 @@ impl Backend for Codex {
         }
     }
 
+    /// The process runs our hook: it trusted it when it started.
+    fn gives_subagents(&self) -> bool {
+        self.gives_subagents
+    }
+
     fn hook(
         &mut self,
         kit: &mut Kit,
@@ -1409,6 +1441,11 @@ impl Backend for Codex {
             }
             out.push(Native::RestoreAsk(token));
             return out;
+        }
+        if event == "SubagentStart" {
+            let given = bridge::subagent_answer(kit.project.as_deref());
+            let _ = reply.send(json!({ "output": given }));
+            return Vec::new();
         }
         let name = input["tool_name"].as_str().unwrap_or_default();
         // A subagent speaks to nobody, and these tools speak to the person.
@@ -1495,6 +1532,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subagent_may_start_another_whatever_the_body_says() {
+        let with = |agents: Value| depth(&json!({ "config": { "agents": agents } }));
+        assert_eq!(depth(&json!({ "config": {} })), 2);
+        assert_eq!((with(json!({ "max_depth": 1 })), with(json!(null))), (2, 2));
+        assert_eq!(with(json!({ "max_depth": 6 })), 6);
+    }
 
     /// A person's effort is checked before the entry keeps it (#1846).
     #[test]
