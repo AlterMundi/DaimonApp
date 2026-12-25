@@ -73,6 +73,7 @@ O14. the person types /new_topic in a Topic of the new core, and a daimon
 
 usage: j_topic_open.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
+import concurrent.futures
 import contextlib
 import io
 import json
@@ -1038,8 +1039,20 @@ def o14():
         report('O14 /new_topic and a daimon each create one Topic, with its own session and folder, on the harness the owner gives', counts)
 
 
+def run_cases(cases, at_once):
+    """Those that are asked for, or all, some at once: each has a host of its own, and most of its time is waiting."""
+    def alone(name):
+        done = subprocess.run([sys.executable, '-B', *sys.argv[:5], name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        print(done.stdout, end='', flush=True)
+        return done.returncode
+    for name in sys.argv[5:]:
+        cases[name]()
+    if not sys.argv[5:]:
+        with concurrent.futures.ThreadPoolExecutor(at_once) as pool:
+            sys.exit(any(list(pool.map(alone, cases))))
+
+
+CASES = {'O1': o1, 'O2': o2, 'O3': o3, 'O4': o4, 'O5': o5, 'O6': o6, 'O7': o7, 'O8': o8, 'O9': o9, 'O10': o10, 'O11': o11, 'O12': o12, 'O13': o13, 'O14': o14}
+
 if __name__ == '__main__':
-    only = sys.argv[5:]
-    for name, case in (('O1', o1), ('O2', o2), ('O3', o3), ('O4', o4), ('O5', o5), ('O6', o6), ('O7', o7), ('O8', o8), ('O9', o9), ('O10', o10), ('O11', o11), ('O12', o12), ('O13', o13), ('O14', o14)):
-        if not only or name in only:
-            case()
+    run_cases(CASES, 3)

@@ -46,7 +46,6 @@ U11, the same with the production adapters, is tests/core_routes/one_update.py.
 
 usage: j_one_update.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [U1 ...]
 """
-import concurrent.futures
 import contextlib
 import json
 import os
@@ -59,7 +58,7 @@ import urllib.request
 
 import j_rewrite_entry as rw
 from j_rewrite_entry import report, wait
-from j_topic_open import ask, crossed, host, person_opens, posts
+from j_topic_open import ask, crossed, host, person_opens, posts, run_cases
 
 FILES = ('entry.json', 'mcp-servers.json')
 OPENED_NOT = '[[ $# = 1 && $1 = *daimon-t61/entry.json ]] && exit 1'
@@ -529,17 +528,5 @@ def u16():
 
 CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16}
 
-
-def alone(name):
-    done = subprocess.run([sys.executable, '-B', __file__, *sys.argv[1:5], name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    print(done.stdout, end='', flush=True)
-    return done.returncode
-
-
 if __name__ == '__main__':
-    if len(sys.argv) > 5:
-        for case in sys.argv[5:]:
-            CASES[case]()
-    else:  # each has a host of its own, and most of its time is waiting
-        with concurrent.futures.ThreadPoolExecutor(4) as pool:
-            sys.exit(any(list(pool.map(alone, CASES))))
+    run_cases(CASES, 4)

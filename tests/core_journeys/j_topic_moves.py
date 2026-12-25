@@ -101,7 +101,6 @@ V30. the Gateway names by hand another door than the one its entry opens: it doe
 
 usage: j_topic_moves.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [V1 ...]
 """
-import concurrent.futures
 import contextlib
 import json
 import pathlib
@@ -110,7 +109,7 @@ import subprocess
 import sys
 import time
 
-from j_topic_open import COMMIT, REPO, cli, host, posts, report, validate, wait
+from j_topic_open import COMMIT, REPO, cli, host, posts, report, run_cases, validate, wait
 
 OLD = str(pathlib.Path(sys.argv[3]).resolve())
 OLD_SAYS = 'Served by the old engine.'
@@ -1315,17 +1314,5 @@ def v30():
 
 CASES = {'V1': v1, 'V2': v2, 'V3': v3, 'V4': v4, 'V5': v5, 'V6': v6, 'V7': v7, 'V8': v8, 'V9': v9, 'V10': v10, 'V11': v11, 'V12': v12, 'V13': v13, 'V14': v14, 'V15': v15, 'V16': v16, 'V17': v17, 'V18': v18, 'V19': v19, 'V20': v20, 'V21': v21, 'V22': v22, 'V23': v23, 'V24': v24, 'V25': v25, 'V26': v26, 'V27': v27, 'V28': v28, 'V29': v29, 'V30': v30}
 
-
-def alone(name):
-    done = subprocess.run([sys.executable, '-B', __file__, *sys.argv[1:5], name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    print(done.stdout, end='', flush=True)
-    return done.returncode
-
-
 if __name__ == '__main__':
-    if len(sys.argv) > 5:
-        for name in sys.argv[5:]:
-            CASES[name]()
-    else:  # each has a host of its own, and most of its time is waiting
-        with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            sys.exit(any(list(pool.map(alone, CASES))))
+    run_cases(CASES, 2)
