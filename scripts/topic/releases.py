@@ -1,6 +1,6 @@
 """The release that serves each Topic. `current`, the link beside the releases, is the only place that names the one to serve; what a Topic has
 of its own is STATE/release.json: the last release that opened there (`opened`), the last one that ran (`ran`: it wrote the store), one that is being
-tried, and one that did not open and is not tried again until `current` is set again. Read by start-topic, daimon-release and the scripts that open a Topic."""
+tried, one that did not open and is not tried again until `current` is set again, and when the last starts were (`starts`). Read by start-topic, daimon-release and the scripts that open a Topic."""
 import json
 import os
 import pathlib
@@ -26,7 +26,7 @@ def current():
 
 def topics():
     """[(name, directory)] of every Topic that has served: one that runs, was closed or is down. A model, which is files that others are made from,
-    never did, nor did one that did not open yet, which is of whoever opens it."""
+    never did, nor did one that did not open yet, which is of whoever opens it. One that was left stopped before any release opened here is one."""
     found = []
     for path in sorted(STATE.glob('daimon-*/entry.json')):
         at, name = path.parent, path.parent.name.removeprefix('daimon-')
@@ -35,7 +35,7 @@ def topics():
             kept = record(at)
         except (OSError, ValueError, KeyError):
             here, kept = (UNITS / f'{at.name}.service').exists(), None
-        if here and (at / 'core/core.sqlite').exists() and (not kept or kept.get('opened')):
+        if here and (at / 'core/core.sqlite').exists() and (not kept or kept.get('opened') or kept.get('refused') or (at / 'before-current').exists()):
             found.append((name, at))
     return found
 

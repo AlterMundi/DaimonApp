@@ -362,7 +362,8 @@ Topic back as it was. The models (`daimon-model*`) stay as they are: they are on
 what is made from them names no release.
 
 To take one back after that: `first-crossing.py --back NAME` puts its files as they were
-(`STATE/before-current`) on the release that they name, if that one can take its store. There is no `use` of a release from before all
+(`STATE/before-current`) on the release that they name, if that one can take its store. The units of #Rewrite, which named `current`,
+get the release of its `entry.json` instead: `current` is another one by then. It ends with "and RELEASE runs" only if that program does. There is no `use` of a release from before all
 this; the opener's unit stays on `current`, which reads both kinds of files. That script is
 deleted once `status` says `files that name a release: 0`.
 

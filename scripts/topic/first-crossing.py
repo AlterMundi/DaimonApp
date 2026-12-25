@@ -11,7 +11,8 @@ First of all the timer's unit that opens new Topics is made to follow `current`:
 
 It stops the Topic only if deploy-topic.sh --close finds it idle (exit 3 otherwise: run it again), copies core/, writes its files with no release in
 them, and starts it. When that fails at any step, its files are put back and the release of before is started, unless what the new one wrote cannot be
-read by it: then it stays stopped, and this says so. What it had is in STATE/before-current. Cut in the middle, run it again: it goes on."""
+read by it: then it stays stopped, and this and `daimon-release status` say so. A unit of before that names `current` is put back with the release that
+entry.json names in its place: `current` is another one by then. That the release of before runs is looked at, not supposed. What it had is in STATE/before-current. Cut in the middle, run it again: it goes on."""
 import fcntl
 import os
 import pathlib
@@ -20,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import releases  # noqa: E402
@@ -89,7 +91,10 @@ class Topic:
                     return f'{self.name}: not stopped', code
             ctl('enable', *self.units)  # a host that starts again in the middle of this starts it
             if not self.runs():
-                if not releases.record(self.at):  # no other release ran here yet
+                if kept := releases.record(self.at):  # one that was left stopped is tried again
+                    kept.pop('refused', None)
+                    releases.keep(self.at, kept)
+                else:  # no other release ran here yet
                     releases.copy_core(self.at, self.before())
                 for p in self.old.iterdir():
                     staged = self.at / f'{p.name}.next'
@@ -115,19 +120,35 @@ class Topic:
         new.rename(self.old)
 
     def before(self):
-        """The release that its files named."""
-        return re.search(re.escape(str(releases.RELEASES)) + r'/(?!current/)([^/\s"]+)/', ''.join(p.read_text() for p in sorted(self.old.iterdir())))[1]
+        """The release that its files named: the one of entry.json first."""
+        found = sorted(self.old.iterdir(), key=lambda p: (p.name != 'entry.json', p.name))
+        return re.search(re.escape(str(releases.RELEASES)) + r'/(?!current/)([^/\s"]+)/', ''.join(p.read_text() for p in found))[1]
+
+    def programs(self, release):
+        """Whether its relay and its entry run, and are of this release."""
+        for unit, program in zip(self.units, ('scripts/telegram_relay.py', 'bin/daimon-entry'), strict=True):
+            pid = ctl('show', '-p', 'MainPID', '--value', unit).stdout.strip()
+            try:
+                line = pathlib.Path(f'/proc/{pid}/cmdline').read_text().split('\0')
+            except OSError:
+                return False
+            if str(releases.RELEASES / release / program) not in line:
+                return False
+        return True
 
     def back(self, why):
         """Its files as they were, and the release of before."""
         ctl('stop', *self.units)
+        before = self.before()
         if kept := releases.record(self.at):  # another ran here
             # The state of the release of before (core-3f906962) is of number 1, which it cannot say.
             asked = releases.entry(kept.get('ran') or releases.current()[0], 'rollback-check', self.at / 'entry.json', '--for', '1')
             if asked.returncode:
+                now = releases.current()
+                releases.keep(self.at, {**kept, 'refused': {'release': now[0], 'since': now[1], 'why': f'{why}. The release of before cannot take it', 'stopped': True}})
                 return f'{self.name}: {why}. It stays STOPPED: the release of before cannot take what the other wrote: {asked.stdout.strip()[-600:]}', 1
         for p in (*self.files(), *(releases.UNITS / f'{u}.service' for u in self.units)):
-            put(p, (self.old / p.name).read_text())
+            put(p, (self.old / p.name).read_text().replace(f'{releases.RELEASES}/current/', f'{releases.RELEASES}/{before}/'))
         for p in self.at.glob('*.next'):
             p.unlink()
         ctl('daemon-reload')
@@ -135,8 +156,14 @@ class Topic:
         ctl('reset-failed', *self.units)
         for act in ('enable', 'start'):
             ctl(act, *self.units)
+        until, seen = time.monotonic() + 60, 0
+        while seen < 5 and time.monotonic() < until:  # one that is started again and again does not run
+            time.sleep(1)
+            seen = seen + 1 if self.programs(before) else 0
+        if seen < 5:
+            return f'{self.name}: {why}. Its files are as before, but {before} does NOT run: look at the logs of its units', 1
         shutil.rmtree(self.old)
-        return f'{self.name}: {why}. Its files are as before, and the release of before was started: look at it', 1
+        return f'{self.name}: {why}. Its files are as before, and {before} runs', 1
 
     def undo(self):
         if not self.old.exists():
@@ -144,7 +171,7 @@ class Topic:
         if self.runs() and (code := self.deploy('--close')):
             return f'{self.name}: not stopped', code
         said, _ = self.back('asked to go back')
-        return said, int('STOPPED' in said)
+        return said, int(not said.endswith(' runs'))
 
 
 def act(name, back):
