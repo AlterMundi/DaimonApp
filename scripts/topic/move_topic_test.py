@@ -149,6 +149,12 @@ class Which(unittest.TestCase):
         (at / 'move.json').write_text(json.dumps(r))
         return r
 
+    def test_a_model_under_the_name_of_one_topic_is_for_that_one_alone(self):
+        model, open_topic.Model = open_topic.Model, lambda name: type('M', (), {'name': name, 'entry': {'adapter': {'program': '/r/core-one/bin/x'}}})
+        self.addCleanup(setattr, open_topic, 'Model', model)
+        self.moves.conf['models'].update({'codex': 'theirs', '100:60': 'hers'})
+        self.assertEqual([self.moves.like(h, k).name for h, k in (('codex', '100:60'), ('claude', '100:60'), ('codex', '100:61'))], ['hers', 'hers', 'theirs'])
+
     def test_one_is_measured_at_a_time_and_only_the_ones_that_can_get_leave(self):
         for _ in range(3):
             self.moves.leave()

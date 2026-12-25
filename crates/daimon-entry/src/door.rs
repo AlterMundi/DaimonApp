@@ -421,7 +421,7 @@ mod tests {
             s.register_obligation(
                 &Obligation {
                     id: id.into(),
-                    requester: ConversationKey::new("100:7"),
+                    requester: ConversationKey::new(r["from"].as_str().unwrap_or_default()),
                     executor: ConversationKey::new("100:8"),
                     instruction: format!("i-{id}"),
                     author: json!({"kind": "session_request"}),
@@ -555,6 +555,27 @@ mod tests {
         let answer = entry.ask(&request("r1"));
         assert!(answer["accepted"].is_string(), "{answer}");
         assert_eq!(entry.observe().originals.len(), 1);
+        entry.end();
+    }
+
+    /// One it had made to itself before it moved is not taken for that: the
+    /// Gateway closes it with the cut ones (#2010).
+    #[test]
+    fn what_a_conversation_had_asked_of_itself_never_enters() {
+        let dir = Dir::new("own");
+        let mut own = request("r1");
+        own["from"] = json!("100:8");
+        record(&dir, &own);
+        dir.ledger(|s| {
+            s.assign(&ConversationKey::new("100:8"), Engine::New, 2)?;
+            assert!(s.asked_before_moving("r1")?);
+            Ok(())
+        });
+        let entry = Entry::start(&dir);
+        let answer = entry.ask(&own);
+        let why = "the request is not for this conversation";
+        assert_eq!(answer["refused"], why, "{answer}");
+        assert!(entry.observe().originals.is_empty());
         entry.end();
     }
 

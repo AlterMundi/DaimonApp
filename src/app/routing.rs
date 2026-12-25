@@ -2566,10 +2566,10 @@ async fn cross_moved(app: &App) -> Result<()> {
             // told only what had started.
             let told = |id: &str| events.iter().any(|e| e.event_id == id);
             let whole = format!("moved:own:{}:{}", target.chat_id, target.thread_id);
-            if !said.any(|e| e.kind != EventKind::Progress)
-                && !(m.started && told(&one))
-                && !(own && told(&whole))
-            {
+            let done = said.any(|e| e.kind != EventKind::Progress)
+                || (m.started && told(&one))
+                || (own && told(&whole));
+            if !done {
                 cut.entry(if own { whole } else { one })
                     .or_default()
                     .push(m);

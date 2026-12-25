@@ -2683,22 +2683,36 @@ mod tests {
     /// person reads; of one it had made to another conversation, as always.
     #[test]
     fn what_it_is_told_of_its_own_request_is_answered_in_the_topic() {
-        let memory = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
-        let (mut s, cid) = asking(memory);
-        let mut to = |n: u32, executor: &str| {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("core.sqlite");
+        let store = daimon_core::Store::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        let (mut s, cid) = asking(store);
+        let mut told = |n: u32, executor: &str| {
             let mut e = answer(&cid, n, EventKind::FinalUnconfirmed, "it was cut");
             e.obligation.author = json!({"kind": "session_request"});
             e.obligation.executor = ConversationKey::new(executor);
             let t = s.t();
             let id = receive_event(&mut s.core, t, &e, None, None);
-            let id = id.unwrap_or_else(|e| panic!("{e}"));
-            let view = s.obs();
-            let o = view.originals.iter().find(|o| o.id.as_str() == id);
-            let o = o.unwrap_or_else(|| panic!("no {id}"));
-            (o.return_address.surface, o.author.is_human())
+            id.unwrap_or_else(|e| panic!("{e}"))
         };
-        assert_eq!(to(1, "100:8"), (Surface::Telegram, false));
-        assert_eq!(to(2, "100:9"), (Surface::Internal, false));
+        let ids = [told(1, "100:8"), told(2, "100:9")];
+        drop(s);
+        let db = rusqlite::Connection::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        let [own, other] = ids.map(|id| {
+            let body = "SELECT body FROM docs WHERE kind = 'original' AND id = ?1";
+            let body: String = db
+                .query_row(body, [id], |r| r.get(0))
+                .unwrap_or_else(|e| panic!("{e}"));
+            let o: daimon_core::model::Original =
+                serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}"));
+            assert!(!o.author.is_human());
+            o.return_address
+        });
+        assert_eq!(
+            (own.surface, own.conversation.as_str()),
+            (Surface::Telegram, "100:8")
+        );
+        assert_eq!(other.surface, Surface::Internal);
     }
 
     /// A committed consultation is published once, as one request; another
