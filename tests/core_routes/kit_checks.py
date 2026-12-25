@@ -4083,7 +4083,7 @@ def k84():
         wait('its receipt', lambda: x.delivery('model.glb') == 'published')
         x.say('Missing [fixture:sends=none.glb?]')
         [told] = wait('the notice', lambda: x.texts('Not sent. none.glb'))
-        x.say('Work [fixture:slow=1600,deaf,sends=half.glb]')
+        x.say('Work [fixture:slow=3200,deaf,sends=half.glb]')
         wait('the file', lambda: (x.root / 'entry' / 'workspace' / 'half.glb').exists())
         time.sleep(0.4)
         x.say('/stop', control={'command': '/stop', 'args': ''})
