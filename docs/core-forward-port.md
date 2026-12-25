@@ -163,6 +163,7 @@ issue). Rows from #1560 on are added by each change's own PR (gate).
 | `62c945c3` | #2008 | The command menu of the chat offers what the new core answers | covered | The menu is the bot's; the entry already answers each command that it now offers |  |
 | `d952f776` | #2009 | The deliveries of a request have an index, and the carries that a Stop holds are read by a range of their key, not by a pattern over the whole table | n/a | Two reads of the old engine's own store, with the same answer; the core's stores have their own indexes, made in the same change |  |
 | `9254a0a1` | #2009 | An alert that the Alerts service refuses does not hold the ones behind it, and the three codes that its contract does not have are now ones it has | n/a | The Gateway's own outbox of alerts; an entry of the core raises its own alerts, with the codes of the contract, from its own store |  |
+| `642a565a3` | #2017 | The test of a private projection that is cut reads the number of its child only once it is whole | n/a | Only a test of the old engine, which raced on a slow machine; no behaviour changes |  |
 
 Not listed (the rewrite's own crates, scripts and docs only): #1533 (M2),
 #1536 (M3), #1537 (M5 test move), #1545 (M5 re-run). Also not listed: #1553
