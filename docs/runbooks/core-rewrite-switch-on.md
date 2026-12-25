@@ -347,10 +347,24 @@ alert: mend it with another release, or `use` the same one again to try once mor
 `systemctl --user start daimon-NAME-relay daimon-NAME`. Rules:
 [One pointer](../core-rewrite-entry.md#one-pointer).
 
-The first time, a Topic whose files name a release is not moved by `use`. Ask it once, with
-a session request, to end its background work and its turn, and then run
-`$R/current/scripts/topic/first-crossing.py NAME`. That script is deleted once `status`
-says `files that name a release: 0`.
+The first time, a Topic whose files name a release is not moved by `use`. In this order:
+
+1. `use REL`, as above.
+2. #Rewrite, the first of all: its units follow `current` since before, so from step 1 on any
+   restart runs REL on its old files. It is also the model of the new Topics.
+3. Each of the others. Ask it once, with a session request, to end its background work and its
+   turn, and then run `$R/current/scripts/topic/first-crossing.py NAME`. Exit 3: it was at work, run it again.
+
+The first run makes the unit that opens new Topics (`daimon-open-topic.service`) run from
+`current` before it touches a Topic: the opener of before cannot read files that name no release.
+If a run is cut, or finds no disk, run it again with the same name: it goes on, or has put the
+Topic back as it was. The models (`daimon-model*`) stay as they are: they are only files, and
+what is made from them names no release.
+
+To take one back after that: `first-crossing.py --back NAME` puts its files as they were
+(`STATE/before-current`) on the release that they name, if that one can take its store. There is no `use` of a release from before all
+this; the opener's unit stays on `current`, which reads both kinds of files. That script is
+deleted once `status` says `files that name a release: 0`.
 
 ## 6. Disable the entry for #Rewrite (rollback of the switch-on only)
 

@@ -1448,28 +1448,35 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
 
 - **`use`** finds REL whole (`release.sha256`) and accepted (its record, of its
   commit), and REL reads the configuration and a private copy of the store of
-  every Topic, the stopped ones too (`daimon-entry takes-over`). One that fails
-  changes nothing. Then the link moves, in one step.
+  every Topic, the closed ones too (`daimon-entry takes-over`). A Topic is one that
+  has served: a model, the files that new ones are made from, is none and needs
+  neither secrets nor to run. One that fails changes nothing. Then the link moves, in one step.
 - **The crossing.** Work is ended by the release that began it. The entry looks
   at the link at the end of a turn, before the next one and on its ordinary tick
   (`crates/daimon-core/src/engine/crossing.rs`). At rest is what lets a restart
   lose nothing (`restart.rs`), nothing half published, no file half read, and
   the word of the adapter that its harness runs nothing (contract 1.27, `rest`):
-  no turn, shell, task or subagent, and no process of theirs below it. Then it takes no more from the queue
+  no turn, shell, task or subagent, and no process of theirs below it. While a file is
+  being sent it is not asked, and no message waits behind it. Then it takes no more from the queue
   and ends with 75, and its unit starts it again by the link. What came meanwhile is
   in the queue, a person's first; a goal goes on as after any restart. With
   something at work nothing is held: turns and goal go on, and it is asked again.
   What cannot be known is no rest, and is named.
 - **`start-topic`**, the first time a Topic gets another release: asks it again whether it
-  takes the Topic, now with its entry stopped, and the release before whether it left what the other
-  would read wrong (`rollback-check --for N`); keeps in `STATE/before/RELEASE`
+  takes the Topic, now with its entry stopped, and the release that ran last, opened or not, whether it left what the other
+  would read wrong (`rollback-check --for N`): it wrote the store, so `use` of the one before in the middle of a try is asked the same; keeps in `STATE/before/RELEASE`
   what the one before wrote (`core/` without `workspace/`, of the last three);
   starts its relay, and becomes the entry. A release has *opened* when the entry
-  is ready and answers with its configuration loaded; it writes that in `STATE/release.json`.
+  answers with its configuration loaded and its session has stayed open for 20 seconds, the same adapter all the time;
+  it writes that in `STATE/release.json`. Until then an entry or a relay that ends, and an adapter that does twice, is one try.
 - **One that does not open** in three tries goes back by itself to the last
   that opened, with one alert (`release_refused`), and is not tried again until
   `current` is set again. If neither can take the Topic it stays stopped, with
   the alert. `status` and `/v1/health` (`release`) say `did not open`.
+- **A relay that does not come up** later, in the release that already opened, keeps nothing down: the entry serves without
+  it, and after a minute there is one alert (`relay_down`), until it is back.
+- **`status`** counts the Topics on another release, those that did not open, those that are down (they do not run or do not
+  answer, and nobody closed them) and those that are stopped with nobody who can take them. Whoever watches the host reads those counts (`--json`).
 - **One that has not crossed** after a day has one alert (`release_behind`), with
   what it waits for. It is never forced, and it goes on working.
 - **What outlives a crossing**: whatever runs in a session or unit of its own
@@ -1478,7 +1485,7 @@ $R/current/scripts/topic/daimon-release status    # who runs what, and why one h
 - **A release changes what an earlier one would read wrong without an error**:
   it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back.
 - **The first crossing** of a Topic whose files name a release:
-  `scripts/topic/first-crossing.py`, deleted after it.
+  `scripts/topic/first-crossing.py`, deleted after it. It makes the opener's unit follow `current` first.
 
 Journeys `tests/core_journeys/j_one_update.py` and `tests/core_routes/one_update.py`; each adapter's word,
 `tests/core_routes/rest_checks.py`.
@@ -1535,7 +1542,7 @@ took nothing yet. Only when the harness has what came is it served.
 # ~/.config/systemd/user/daimon-open-topic.service
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -B RELEASE/scripts/topic/open_topic.py tick
+ExecStart=/usr/bin/python3 -B RELEASES/current/scripts/topic/open_topic.py tick
 TimeoutStartSec=55min
 
 # ~/.config/systemd/user/daimon-open-topic.timer

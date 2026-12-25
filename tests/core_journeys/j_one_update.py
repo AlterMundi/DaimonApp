@@ -228,7 +228,7 @@ def u5():
         assert h.release_of('t61') == ['core-one'] * 3 and pid(h, 't61') == ran and alerts(h, 'did not open') == [(1, 'open')], (h.release_of('t61'), alerts(h, 'did not open'))
         assert 'did not open' in told['t61']['state'] and (counts['did_not_open'], counts['stopped'], counts['on_another_release']) == (1, 0, 1), (told, counts)
         # The same one, right this time: only then it is tried again.
-        (h.releases / 'core-two/bin/the-entry').replace(h.releases / 'core-two/bin/daimon-entry')
+        (h.releases / 'core-two/bin/the-daimon-entry').replace(h.releases / 'core-two/bin/daimon-entry')
         h.sums('core-two')
         time.sleep(1.1)  # `current` is set at another moment, in seconds
         h.used('core-two')
@@ -328,7 +328,7 @@ def u9():
         h.systemctl('start', 'daimon-t61')
         time.sleep(3)
         assert not h.running('t61') and alerts(h, 'did not open') == [(1, 'open')], alerts(h, 'did not open')
-        (h.releases / 'core-two/bin/the-entry').replace(h.releases / 'core-two/bin/daimon-entry')
+        (h.releases / 'core-two/bin/the-daimon-entry').replace(h.releases / 'core-two/bin/daimon-entry')
         h.sums('core-two')
         time.sleep(1.1)
         h.used('core-two')
@@ -339,17 +339,21 @@ def u9():
         report('U9 with nobody who can take it, it stays stopped and alerted', {'why': told['t61']['why']})
 
 
-def pins(h, name):
-    """The files of a Topic as they were before all this: they name the release."""
+def named(h, name):
+    """The files of a Topic, or of a model, as they were before all this: they name the release."""
     at, one = h.state / f'daimon-{name}', h.releases / 'core-one'
-    h.systemctl('stop', f'daimon-{name}', f'daimon-{name}-relay')
     for p in (at / f for f in FILES):
         p.write_text(p.read_text().replace('{release}', str(one)))
     unit, relay = h.units / f'daimon-{name}.service', h.units / f'daimon-{name}-relay.service'
     lines = [f'ExecStart={one}/bin/daimon-entry {at}/entry.json' if line.startswith('ExecStart') else line for line in unit.read_text().splitlines()]
     unit.write_text('\n'.join(line for line in lines if '75' not in line) + '\n')
     relay.write_text(relay.read_text().replace(f'{h.releases}/current/scripts/topic/start-topic {name} relay', f'{one}/scripts/telegram_relay.py'))
-    (at / 'release.json').unlink()
+
+
+def pins(h, name):
+    h.systemctl('stop', f'daimon-{name}', f'daimon-{name}-relay')
+    named(h, name)
+    (h.state / f'daimon-{name}/release.json').unlink()
     h.systemctl('start', f'daimon-{name}-relay', f'daimon-{name}')
     wait('it runs as before', lambda: h.health(name), 30)
     return files(h, name)
@@ -357,7 +361,9 @@ def pins(h, name):
 
 def u10():
     with host() as (x, h):
+        named(h, 'model')  # it stays so: what is made from it names none
         topics(x, h, 60, 61)
+        assert not any('core-one' in text for n in ('t60', 't61') for text in files(h, n))
         old = {n: pins(h, n) for n in ('t60', 't61')}
         h.instead('core-two', OPENED_NOT)
         h.used('core-two')
@@ -432,7 +438,7 @@ def goes_on_in_the_one_before(x, h, seconds):
 def u12():
     with host() as (x, h):
         topics(x, h, 61)
-        h.instead('core-two', '[[ $# = 1 && $1 = *daimon-t61/entry.json ]] && { "$(dirname "$0")/the-entry" "$@" & p=$!; sleep 6; kill -9 $p; echo died >>"$HOME/died"; exit 1; }')
+        h.instead('core-two', '[[ $# = 1 && $1 = *daimon-t61/entry.json ]] && { "$(dirname "$0")/the-daimon-entry" "$@" & p=$!; sleep 6; kill -9 $p; echo died >>"$HOME/died"; exit 1; }')
         h.used('core-two')
         wait('it is ready', lambda: (h.health('t61') or {}).get('release', {}).get('running') == 'core-two', 40)
         assert 'being tried' in status(h)[0]['t61']['state']

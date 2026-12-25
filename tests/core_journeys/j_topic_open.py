@@ -380,8 +380,8 @@ WantedBy=default.target
     def instead(self, release, script):
         """The entry of a release, with `script` before it. The program keeps its place: it knows its release by it."""
         entry = self.releases / release / 'bin/daimon-entry'
-        entry.rename(entry.with_name('the-entry'))
-        entry.write_text(f'#!/bin/bash\n# in the place of the program of {COMMIT}\n{script}\nexec {entry.with_name("the-entry")} "$@"\n')
+        entry.rename(entry.with_name('the-daimon-entry'))
+        entry.write_text(f'#!/bin/bash\n# in the place of the program of {COMMIT}\n{script}\nexec {entry.with_name("the-daimon-entry")} "$@"\n')
         entry.chmod(0o755)
         self.sums(release)
 
@@ -636,7 +636,7 @@ def o3():
         assert 'no le queda memoria para otro Topic' in said and 'no need to repeat it' in said, said
         h.configure()
         wait('it opened and answered', lambda: posts(x, 61, 'the second answers'), 90)
-        wait('the alert closed', lambda: len(h.told()) == 2, 20)
+        wait('the alert closed', lambda: len(h.told()) == 2, 60)
         counts = {**held, 'later': len(posts(x, 61, 'the second answers')), 'alerts_after': h.told()}
         assert counts['later'] == 1 and counts['alerts_after'][1] == ('dispatch_unresolved', 2, 'resolved'), counts
         report('O3 a limit holds one: said once, and it opens when there is room', counts)
@@ -660,7 +660,7 @@ def o4():
         h.used('core-two')
         assert h.do('retry', 't60').returncode == 0, h.said[-1]
         wait('it opened and answered', lambda: posts(x, 60, 'late but here'), 90)
-        wait('the alert closed', lambda: len(h.told()) == 2, 20)
+        wait('the alert closed', lambda: len(h.told()) == 2, 60)
         time.sleep(1)
         counts = {**held, 'answers': len(posts(x, 60, 'late but here')), 'release': h.release_of('t60')}
         assert counts['answers'] == 1 and counts['release'] == ['core-two'] * 3, counts
@@ -751,8 +751,8 @@ def o7():
         h.used('core-two')
         assert h.do('retry', 't60').returncode == 0, h.said[-1]
         wait('it opened and answered', lambda: posts(x, 60, 'late but here'), 120)
-        wait('the alert closed', lambda: len(h.told()) == 2, 30)
-        wait('the entry closed its own alert', lambda: h.told() and set(h.of_entries.values()) == {'resolved'}, 60)
+        wait('the alert closed', lambda: len(h.told()) == 2, 60)
+        assert not h.of_entries, h.of_entries  # one that is tried ends before it has one of its own
         counts = {**held, 'answers': len(posts(x, 60, 'late but here')), 'after': h.record('t60')['state'], 'alerts_after': h.told()[1:],
                   'of_its_entry': sorted(set(h.of_entries.values()))}
         assert counts['answers'] == 1 and counts['after'] == 'served' and counts['alerts_after'] == [('service_unavailable', 2, 'resolved')], counts
