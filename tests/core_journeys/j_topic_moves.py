@@ -1135,6 +1135,16 @@ def asks(x, by, text, *names):
     return asked
 
 
+def of_itself(x, asked):
+    """They are Garden's own. The old engine takes such a request only from a goal that it keeps for Claude (`/goal pause` of itself), so whose it was is written here."""
+    for i in asked.values():
+        sql(x, "UPDATE interaction_session_requests SET caller_chat=?1, caller_topic=60, doc=json_set(doc, '$.caller', json(?2)) WHERE target_instruction=?3",
+            x.chat, json.dumps({'chat_id': int(x.chat), 'thread_id': 60}), i)
+        [(one,)] = x.j.row('SELECT id FROM interaction_session_requests WHERE target_instruction=?', (i,))
+        with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:
+            db.execute('UPDATE obligations SET requester=executor WHERE id=?', (one,))
+
+
 def times(h, seconds):
     """How long one that opened may take to give what came to it."""
     path = h.releases / 'core-one/scripts/topic/open_topic.py'
@@ -1155,7 +1165,8 @@ def rests(x, thread, phases):
 
 
 def opening(h, thread):
-    return json.loads((h.state / f'daimon-t{thread}/opening.json').read_text())
+    path = h.state / f'daimon-t{thread}/opening.json'
+    return json.loads(path.read_text()) if path.exists() else {'state': None}
 
 
 def woken(x):
@@ -1169,8 +1180,9 @@ def notice(h, thread, needle='what you had asked of yourself'):
 def v27():
     with moving() as (x, h):
         topic(x, 60, 'Garden')
-        asked = asks(x, ('Garden', 60), 'Look at the {} [fixture:reply=the {} is looked at]'.replace('{} is', 'bed is'), 'roses', 'hedge')
+        asked = asks(x, ('Alpha', 7), 'Look at the {} [fixture:reply=the bed is looked at]', 'roses', 'hedge')
         x.j.stop()
+        of_itself(x, asked)
         rests(x, 60, {asked['roses']: 'retained_unsent', asked['hedge']: 'uncertain'})
         times(h, 15)
         x.j.start()
@@ -1196,14 +1208,15 @@ def v27():
 def v28():
     with moving() as (x, h):
         topic(x, 60, 'Garden')
-        asked = asks(x, ('Garden', 60), 'Look at the {} [fixture:reply=the bed is looked at]', 'roses', 'hedge')
+        asked = asks(x, ('Alpha', 7), 'Look at the {} [fixture:reply=the bed is looked at]', 'roses', 'hedge')
         x.j.stop()
+        of_itself(x, asked)
         rests(x, 60, {asked['roses']: 'retained_unsent', asked['hedge']: 'uncertain'})
         ids = {n: x.j.row('SELECT id FROM interaction_session_requests WHERE target_instruction=?', (i,))[0][0] for n, i in asked.items()}
         me = f'{x.chat}:60'
         with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:  # what the release before this one told, and no more
             for n, i in asked.items():
-                db.execute("INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at) VALUES(?, ?, ?, ?, '{}', 'open', 1)", (ids[n], me, me, i))
+                db.execute("INSERT OR IGNORE INTO obligations(id, requester, executor, instruction, author, state, created_at) VALUES(?, ?, ?, ?, '{}', 'open', 1)", (ids[n], me, me, i))
             db.execute("INSERT INTO obligation_events(event_id, obligation, kind, body, emitted_by, emitted_at, receipt, delivered_by, delivered_at) VALUES(?, ?, 'final_unconfirmed', ?, 'old', 2, 'o-before', 'new', 3)",
                        (f'moved:cut:{me}:{me}', ids['hedge'], json.dumps({'text': 'before', 'parts': [], 'notice': True})))
         x.j.start()
@@ -1243,7 +1256,7 @@ def v29():
         [(one,)] = x.j.row('SELECT id FROM interaction_session_requests WHERE target_instruction=?', (asked['roses'],))
         [(caller,)] = x.j.row('SELECT caller_topic FROM interaction_session_requests WHERE id=?', (one,))
         with contextlib.closing(sqlite3.connect(x.store, timeout=20)) as db, db:  # the ledger has other words for it: the Gateway keeps it, and tries again
-            db.execute("INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, content) VALUES(?, ?, ?, ?, '{}', 'open', 1, '{\"text\":\"other\"}')",
+            db.execute("INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, content) VALUES(?, ?, ?, ?, '{}', 'open', 1, '{\"text\":\"other\"}') ON CONFLICT(id) DO UPDATE SET content = excluded.content",
                        (one, f'{x.chat}:{caller}', f'{x.chat}:60', asked['roses']))
         times(h, 15)
         x.j.start()
@@ -1267,8 +1280,8 @@ def v30():
         other = h.home / 'by-hand/door/door.sock'
         x.j.stop()
         config = x.j.config.read_text()
-        assert config.count('[engine_flag]\n') == 1
-        x.j.config.write_text(config.replace('[engine_flag]\n', f'[engine_flag]\ndoors = {{ "{x.chat}:60" = "{other}" }}\n'))
+        assert config.count('\ndoors = { ') == 1
+        x.j.config.write_text(config.replace('\ndoors = { ', f'\ndoors = {{ "{x.chat}:60" = "{other}", '))
         x.j.start()
         h.configure(moves=h.moves)
         verdict = h.state / 'daimon-open-topic/moves/60/verdict.json'
@@ -1283,8 +1296,9 @@ def v30():
         movable(x, h, 60)
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
         ended(h, 60, 'moved')
-        counts = {**before, 'answers': bool(wait('it answers', lambda: posts(x, 60, 'the word is tamarind'), 60)) or len(posts(x, 60, 'the word is tamarind'))}
-        assert counts == {'says': True, 'moves': False, 'move': None, 'said': [], 'answers': counts['answers']}, counts
+        wait('it answers', lambda: posts(x, 60, 'the word is tamarind'), 60)
+        counts = {**before, 'answers': len(posts(x, 60, 'the word is tamarind'))}
+        assert counts == {'says': True, 'moves': False, 'move': None, 'said': [], 'answers': 1}, counts
         report('V30 a Topic whose door the Gateway would look for elsewhere does not move, and says which', counts)
 
 
