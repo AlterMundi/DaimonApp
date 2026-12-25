@@ -184,7 +184,7 @@ pub(crate) fn take(
 ) -> Result<String, String> {
     check(config, request)?;
     let _admission = admission(config, flag)?;
-    let (owner, recorded, bound, settling, behalf) = flag
+    let (owner, recorded, bound, settling, behalf, before) = flag
         .with(|s| {
             let from = ConversationKey::new(&request.from);
             Ok::<_, daimon_engine_flag::FlagError>((
@@ -193,16 +193,18 @@ pub(crate) fn take(
                 s.bound_request(&request.obligation)?,
                 s.settling(&request.obligation)?,
                 s.on_behalf(&from, &request.obligation)?,
+                s.asked_before_moving(&request.obligation)?,
             ))
         })
         .and_then(Result::ok)
         .ok_or("the ledger cannot be read now")?;
     // A conversation of a new engine asks through the old one (#1728): its
-    // consultation is in the record the old engine wrote.
+    // consultation is in the record the old engine wrote. What it had asked
+    // before it moved has none, and is taken too: its asker waits for it.
     let (Engine::Old | Engine::New, Some(o)) = (owner, recorded) else {
         return Err("the old engine recorded no such request".into());
     };
-    if owner == Engine::New && !o.author["consultation"].is_string() {
+    if owner == Engine::New && !before && !o.author["consultation"].is_string() {
         return Err("the old engine recorded no such request".into());
     }
     if o.instruction != request.instruction
@@ -527,6 +529,32 @@ mod tests {
         forged(&|r| r["text"] = json!(" "));
         forged(&|r| *r = json!("secret-value"));
         assert!(entry.observe().originals.is_empty());
+        entry.end();
+    }
+
+    /// What a conversation had asked before it moved has no consultation of a
+    /// core: a Topic that opens after it takes it all the same. One recorded
+    /// in its name after the move, with none, is still refused.
+    #[test]
+    fn what_a_conversation_asked_before_it_moved_is_received_after() {
+        let dir = Dir::new("before");
+        record(&dir, &request("r1"));
+        dir.ledger(|s| s.assign(&ConversationKey::new("100:7"), Engine::New, 2));
+        let later = |s: &mut FlagStore| {
+            let mut o = s.obligation("r1")?.expect("r1");
+            (o.id, o.instruction) = ("r2".into(), "i-r2".into());
+            s.register_obligation(&o, 3)?;
+            let r = request("r2");
+            let text = r["text"].as_str().unwrap_or_default();
+            s.bind_request("r2", &request_content(text, &r["parent"], true))
+        };
+        dir.ledger(later);
+        let entry = Entry::start(&dir);
+        let answer = entry.ask(&request("r2"));
+        assert!(answer["refused"].is_string(), "{answer}");
+        let answer = entry.ask(&request("r1"));
+        assert!(answer["accepted"].is_string(), "{answer}");
+        assert_eq!(entry.observe().originals.len(), 1);
         entry.end();
     }
 
