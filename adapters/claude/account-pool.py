@@ -557,22 +557,27 @@ def copy_private(source, target):
 WRITER_QUIET_SECONDS = 10 * 60
 
 
-def open_elsewhere(path):
-    """Whether a process of this user holds this file open. A process table
-    this process cannot read even for itself proves nothing: open."""
-    wanted = os.path.realpath(path)
+def open_files():
+    """The files that processes of this user hold open. None when the process
+    table cannot be read even for this process: it proves nothing."""
     try:
         if not any(Path(f"/proc/{os.getpid()}/fd").iterdir()):
-            return True
+            return None
     except OSError:
-        return True
+        return None
+    found = set()
     for fd in Path("/proc").glob("[0-9]*/fd/*"):
         try:
-            if os.readlink(fd) == wanted:
-                return True
+            found.add(os.readlink(fd))
         except OSError:
             continue
-    return False
+    return found
+
+
+def open_elsewhere(path):
+    """Whether a process of this user holds this file open, or that is unknown."""
+    found = open_files()
+    return found is None or os.path.realpath(path) in found
 
 
 def set_aside(path, now):
@@ -624,6 +629,103 @@ def export_session(source_root, target_root, workspace, native, *, unpinned_targ
             elif path.is_file():
                 copy_private(path, destination)
     return digest(target)
+
+
+# A copy written to within this time is not removed.
+COPY_QUIET_SECONDS = 86400
+
+
+def session_copies(roots, native):
+    """{path under projects/: its copies, one per slot at most} for every file
+    of one session: its transcript and its session directory. Nothing under a
+    `.diverged-` name, no link and nothing reached through one."""
+    found = {}
+    for root in roots:
+        projects = root / "projects"
+        for path in (*projects.glob(f"*/{native}.jsonl"), *projects.glob(f"*/{native}/**/*")):
+            name = path.relative_to(projects)
+            try:
+                if ".diverged-" not in str(name) and owned_regular(path) and path.resolve(strict=True) == path:
+                    found.setdefault(name, []).append(path)
+            except OSError:
+                continue
+    return found
+
+
+def remove_copies(pool, *, now=None, home=None, dry_run=False):
+    """Remove the copies of a session's files that its moves left in other slots.
+
+    Of every file two copies stay: the one in the slot the session is pinned
+    to, and the longest. Another one goes only when it is byte for byte the
+    beginning of the longest, nothing wrote it for COPY_QUIET_SECONDS and
+    nobody holds it open.
+
+    A move copies the history and changes the pin inside one Transaction. The
+    comparison, which can read gigabytes, runs outside it; the decision and the
+    removal run inside, and only for a session whose pin is still the one
+    compared, with no move under way in the journal, and for files that are
+    still the ones compared.
+    """
+    now = int(time.time()) if now is None else now
+    home = str(Path.home()) if home is None else home
+    with closing(database(pool)) as db:
+        pins = db.execute("SELECT native,config FROM pins").fetchall()
+    roots = {config_root(directory, home) for directory in
+             [a["configurationDirectory"] for a in pool["accounts"]] + [config for _, config in pins]}
+    removed, size, left = 0, 0, {}
+
+    def leave(why, files=1):
+        left[why] = left.get(why, 0) + files
+
+    for native, config in pins:
+        pinned, surplus = config_root(config, home) / "projects", []
+        for copies in session_copies(roots, native).values():
+            if len(copies) < 2:
+                continue
+            try:
+                seen = {path: path.stat() for path in copies}
+                longest = max(copies, key=lambda path: (seen[path].st_size, path.is_relative_to(pinned),
+                                                        seen[path].st_mtime))
+                for path in copies:
+                    if path == longest or path.is_relative_to(pinned):
+                        continue
+                    if now - seen[path].st_mtime < COPY_QUIET_SECONDS:
+                        leave("recent")
+                    elif digest(path) != digest(longest, seen[path].st_size):
+                        leave("differs")
+                    else:
+                        surplus.append((path, seen[path], longest, seen[longest]))
+            except OSError:
+                leave("changed")
+        if not surplus:
+            continue
+        with Transaction(pool) as db:
+            pin = db.execute("SELECT config FROM pins WHERE native=?", (native,)).fetchone()
+            step = db.execute("SELECT step FROM transfers WHERE native=? ORDER BY id DESC LIMIT 1",
+                              (native,)).fetchone()
+            if pin != (config,) or step is not None and step[0] in ("decided", "writer_retired", "committed"):
+                leave("moving", len(surplus))
+                continue
+            opened, files, freed = open_files(), 0, 0
+            for path, was, longest, kept in surplus:
+                try:
+                    copy, whole = path.stat(), longest.stat()
+                    if opened is None or str(path) in opened:
+                        leave("open")
+                    # The longest may have grown since; a transcript is only added to.
+                    elif ((copy.st_ino, copy.st_size, copy.st_mtime_ns) != (was.st_ino, was.st_size, was.st_mtime_ns)
+                            or whole.st_ino != kept.st_ino or whole.st_size < kept.st_size):
+                        leave("changed")
+                    else:
+                        if not dry_run:
+                            path.unlink()
+                        files, freed = files + 1, freed + was.st_size
+                except OSError:
+                    leave("changed")
+            if files and not dry_run:
+                journal(db, "copies_removed", now, key=native, files=files, bytes=freed)
+        removed, size = removed + files, size + freed
+    return {"dryRun": dry_run, "files": removed, "bytes": size, "left": left}
 
 
 def adopt_proxy(pool, *, body_config, workspace, native, now=None):
@@ -2914,7 +3016,7 @@ def session_plugins(pool_path, directory):
 def main(argv):
     if len(argv) >= 3 and argv[1] in {"report", "prepare-slot", "enroll", "sync-profile", "limit-waste",
                                        "refresh-idle", "release", "breaker-alerts", "breaker-drain", "journal",
-                                       "adopt-proxy", "loop-verdict"}:
+                                       "adopt-proxy", "loop-verdict", "remove-copies"}:
         operation, path = argv[1], argv[2]
         if operation == "journal":
             # Floor moves, reserve changes and limit moves, oldest first.
@@ -2942,6 +3044,9 @@ def main(argv):
         if operation == "release":
             # Owner command: end a breaker hold on one session (native UUID or body:session).
             print(json.dumps(release(load_pool(path), argv[3])))
+            return
+        if operation == "remove-copies":
+            print(json.dumps(remove_copies(load_pool(path), dry_run="--dry-run" in argv[3:])))
             return
         if operation == "breaker-drain":
             print(json.dumps(breaker_drain(load_pool(path))))

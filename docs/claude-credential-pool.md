@@ -119,7 +119,8 @@ for example `ai003`.
   `projects/<workspace>/<session>.jsonl` and the session directory
   (subagents) into the target slot, verifies the copy, moves the pin and
   records a transition. The same native session resumes with `--resume` on
-  the new slot. The original copy stays in place. A diverged target copy
+  the new slot. The original copy stays in place until
+  [it is surplus](#copies-left-by-moves). A diverged target copy
   that cannot have a writer (the pin is on the origin, nobody holds it open,
   nothing wrote it for 10 minutes: a copy left by a process cut mid-line) is
   set aside as `<session>.jsonl.diverged-<UTC stamp>`, never deleted, and the
@@ -302,6 +303,27 @@ new slot without a second transition.
 - a crash at each step;
 - a stale decision;
 - a pre-work refusal against an already accepted effect.
+
+## Copies left by moves
+
+Each move copies the whole history, so the slots a session has left keep old
+copies of it. `account-pool.py remove-copies POOL [--dry-run]` removes them and
+prints how many files and bytes, and what it left and why. Of every file of a
+session (its transcript and its session directory) two copies stay: the one in
+the pinned slot and the longest. Another goes only when it is byte for byte
+the beginning of the longest, nothing wrote it for a day and nobody holds it
+open. A `.diverged-` copy, one that differs (`differs`), a link and whatever is
+not of a session with a pin are never touched.
+
+It cannot cross a move. A move copies the history and changes the pin in one
+host transaction; the last check and the removal run in that same transaction.
+There, the pin and the files must still be the ones compared (`changed`), and
+the session's latest transfer must not be `decided`, `writer_retired` or
+`committed` (`moving`): such a session waits for a later run. Each session
+with a removal has one `copies_removed` entry in the pool journal.
+
+[`deploy/claude-pool/`](../deploy/claude-pool/) has an example service and daily
+timer. Nothing installs them. Start with `--dry-run`.
 
 ## Account owner
 
