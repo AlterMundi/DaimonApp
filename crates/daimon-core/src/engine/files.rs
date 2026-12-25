@@ -53,10 +53,34 @@ impl Core {
 
     /// The workspace of a conversation now: where a file a person sends is
     /// kept for its session to open (#1844).
+    /// A project's is its parent's, or where its own session still is.
     #[must_use]
     pub fn workspace(&self, conversation: &ConversationId) -> Option<String> {
-        let found = self.state.conversations.get(conversation);
-        found.map(|c| c.workspace.clone())
+        let session = (self.state.conversations.get(conversation)?.session.as_ref())
+            .filter(|_| self.state.is_child(conversation));
+        let left = session.and_then(|s| self.state.sessions.get(s)?.workspace.clone());
+        left.or_else(|| Some(self.main_of(conversation)?.workspace.clone()))
+    }
+
+    /// The conversation whose Stop, workspace and standing as an arbiter are
+    /// this one's: a project's own keeps no copy of them.
+    fn main_of(&self, conversation: &ConversationId) -> Option<&crate::model::Conversation> {
+        let at = self.state.projects.get(conversation);
+        let at = at.and_then(|p| p.parent.as_ref()).unwrap_or(conversation);
+        self.state.conversations.get(at)
+    }
+
+    /// The Stop that holds a conversation.
+    pub(crate) fn stop_of(
+        &self,
+        conversation: &ConversationId,
+    ) -> Option<&crate::model::StopRecord> {
+        self.main_of(conversation)?.stop.as_ref()
+    }
+
+    /// Whether a conversation is an arbiter.
+    pub(crate) fn arbiter(&self, conversation: &ConversationId) -> bool {
+        self.main_of(conversation).is_some_and(|c| c.arbiter)
     }
 
     /// The originals not settled yet (a human may still send one that ended
@@ -75,16 +99,14 @@ impl Core {
     /// Whether the human stopped this conversation and did not resume it.
     #[must_use]
     pub fn stopped(&self, conversation: &ConversationId) -> bool {
-        let found = self.state.conversations.get(conversation);
-        found.is_some_and(|c| c.stop.is_some())
+        self.stop_of(conversation).is_some()
     }
 
     /// Whether its Stop is confirmed: until then a person is told
     /// "Stopping", never "Stopped".
     #[must_use]
     pub fn stop_confirmed(&self, conversation: &ConversationId) -> bool {
-        let stop = self.state.conversations.get(conversation);
-        let stop = stop.and_then(|c| c.stop.as_ref());
+        let stop = self.stop_of(conversation);
         stop.is_some_and(|s| s.confirmed_at.is_some())
     }
 
@@ -288,8 +310,7 @@ impl Core {
                 f.path
             ));
         }
-        let workspace = self.state.conversations.get(&turn.conversation);
-        let workspace = workspace.map(|c| c.workspace.clone());
+        let workspace = self.workspace(&turn.conversation);
         let path = Path::new(&f.path);
         let within = |dir: &String| Path::new(dir).is_absolute() && path.starts_with(dir);
         let (file, _) = if let Some(dir) = workspace.filter(within) {

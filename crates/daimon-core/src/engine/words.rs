@@ -36,11 +36,7 @@ impl Core {
         t.state == TurnState::Running
             && t.interrupt_requested.is_none()
             && !self.held(&t.conversation, &t.session)
-            && self
-                .state
-                .conversations
-                .get(&t.conversation)
-                .is_some_and(|c| c.stop.is_none())
+            && !self.stopped(&t.conversation)
     }
 
     /// Where the people of a turn read it: one entry per destination and

@@ -113,6 +113,10 @@ fn files_fit() -> impl FnMut(&Original) -> bool {
 /// What the model reads after a message of a person's that is given again.
 const AGAIN: &str = "\n[core: you already had this message, in a turn that read something else too, and all it asked for was attended there except this: a goal that this person paused was not resumed, because only a message of theirs, alone, may ask for it. If this message asks to resume one, call goal_resume now with `conversation` (goal_get is refused here, and not needed) and say what came of it. If it does not, resume nothing. Do nothing else of it again, with any tool.]";
 
+/// What the model reads after a request whose turn was cut to set its project's
+/// conversation aside for an earlier release.
+const TAKEN_BACK: &str = "\n[core: you already had this request, in a turn that was cut for a change of release. Go on from where it was, and check before you repeat anything that has effects.]";
+
 /// How much of what a person wrote after a message given again goes with it.
 const SINCE: usize = 16 * 1024;
 
@@ -165,6 +169,13 @@ impl Core {
                 core.store_original(o);
             }
             core.arbiter_quota(&received.original);
+            if let Ok(o) = core.original(&received.original)
+                && core.is_aside(&o.conversation)
+                && !o.phase.is_terminal()
+            {
+                core.put_stand_in(&o);
+                core.tell_set_aside(&o);
+            }
             Ok(received)
         })
     }
@@ -267,8 +278,13 @@ impl Core {
 
     /// Makes every scheduling decision the current state allows. Idempotent.
     pub(crate) fn pump(&mut self) {
-        for id in self.served_in_order() {
-            self.halt(&id);
+        let all = self.served_in_order();
+        // All are asked before a Stop, which is of all of them, is confirmed.
+        for id in &all {
+            self.halt(id);
+        }
+        for id in all {
+            self.take_back(&id);
             self.confirm_stop(&id);
             self.settle_cuts(&id);
             let conv = self.state.conversations.get(&id).cloned();
@@ -359,8 +375,7 @@ impl Core {
             by,
             evidence,
         });
-        // A project's conversation stops with its parent, which says it once.
-        if self.state.is_child(id) || !rests {
+        if !rests {
             return; // Nothing the human does not know.
         }
         if !again || self.found.contains_key(id) {
@@ -417,7 +432,7 @@ impl Core {
             }
             return;
         }
-        if conv.stop.is_some() {
+        if self.stopped(id) {
             // A stop ends the goal's loop too: a resume waits for no one.
             self.resume.remove(id);
             return;
@@ -486,13 +501,14 @@ impl Core {
             .map(|t| t.id.clone())
             .collect();
         // One that cannot be read now is tried again for the first file.
-        let _ = self.hold_workspace(&conv.workspace, true);
+        let workspace = self.workspace(&conv.id).unwrap_or_default();
+        let _ = self.hold_workspace(&workspace, true);
         self.send(
             &session.id,
             Request::Open {
                 session: session.id.clone(),
                 conversation: conv.id.clone(),
-                workspace: conv.workspace.clone(),
+                workspace,
                 identity: format!("{}@{}", conv.embodiment.being, conv.embodiment.embodiment),
                 native_session: session.native_session.clone(),
                 seed: session.seed.clone(),
@@ -763,6 +779,9 @@ impl Core {
             if o.again.is_some() {
                 input.text.push_str(AGAIN);
             }
+            if self.taken_back(&o) {
+                input.text.push_str(TAKEN_BACK);
+            }
             if let Some(note) = self.commission_note(&o) {
                 input.text.push_str(&note);
             }
@@ -871,12 +890,7 @@ impl Core {
         if !self.link(sid).caps().steer {
             return;
         }
-        if self
-            .state
-            .conversations
-            .get(conv)
-            .is_some_and(|c| c.stop.is_some())
-        {
+        if self.stopped(conv) {
             return;
         }
         // Nor into a turn asked to stop: what follows its interruption gets
@@ -1063,8 +1077,7 @@ impl Core {
         {
             return;
         }
-        let stopped = self.state.conversations.get(conv);
-        if stopped.is_none_or(|c| c.stop.is_some()) || self.held(conv, sid) {
+        if self.stopped(conv) || self.held(conv, sid) {
             return;
         }
         if !self.may_rest(conv, &turn.id) {

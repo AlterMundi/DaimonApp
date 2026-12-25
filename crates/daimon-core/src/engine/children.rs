@@ -9,6 +9,7 @@
 //!
 //! What binds the parent binds its projects' conversations with it: a Stop, a
 //! hold, a handover, the loop brake's count and the number of turns at once.
+//! They read its Stop, its workspace and whether it is an arbiter from it.
 //! Their work is never done by the parent: where they cannot serve, it waits.
 
 use std::collections::BTreeSet;
@@ -24,8 +25,8 @@ use crate::events::EventKind;
 use crate::ids::{ConversationId, HarnessName, OriginalId, SessionId, Timestamp};
 use crate::model::{
     Author, Consultation, Conversation, ConversationProject, GoalStatus, InterruptReason, Original,
-    Phase, RefusalReason, Report, ReportState, Session, SessionState, StopRecord, Turn, TurnResult,
-    TurnState, Visibility, WantedProject,
+    Phase, RefusalReason, Report, ReportState, Session, SessionState, Turn, TurnResult, TurnState,
+    Visibility, WantedProject,
 };
 
 /// One project's conversation, as it stands.
@@ -199,6 +200,7 @@ impl Core {
                 since: self.now,
                 wanted: None,
                 aside: None,
+                cut: Vec::new(),
                 renew: None,
             });
             self.put_conversation(Conversation {
@@ -211,12 +213,10 @@ impl Core {
                 kept_texts: Vec::new(),
                 untold_cuts: Vec::new(),
                 told_closed: false,
-                // What the person asked of the Stop is the parent's.
-                stop: parent.stop.clone().map(|s| StopRecord {
-                    resume: None,
-                    paused_goal: None,
-                    ..s
-                }),
+                // The parent's are its own.
+                stop: None,
+                workspace: String::new(),
+                arbiter: false,
                 ..parent
             });
         }
@@ -250,7 +250,8 @@ impl Core {
     /// The history of a session is gone, says its harness, and all that ran
     /// of it has ended. A project's conversation begins again by itself: the
     /// next answer and its parent's person are told. False: it is no such
-    /// one, or it never worked, so another would not open either.
+    /// one, or the one before was gone too and this one never worked, so
+    /// another would not open either.
     pub(crate) fn history_gone(&mut self, sid: &SessionId) -> bool {
         let Some(s) = self.state.sessions.get(sid).cloned() else {
             return false;
@@ -267,7 +268,7 @@ impl Core {
         if !self.state.is_child(&conv.id)
             || conv.session.as_ref() != Some(sid)
             || self.left.contains(sid)
-            || !self.state.turns.values().any(worked)
+            || s.lost && !self.state.turns.values().any(worked)
         {
             return false;
         }
@@ -497,11 +498,15 @@ impl Core {
     pub(crate) fn wake_child(&mut self, conv: &Conversation, session: &Session) {
         let failed = self.failures.get(&session.id);
         let retries = failed.is_some_and(|f| f.retry_at.is_some());
-        let serves = matches!(session.state, SessionState::Opening | SessionState::Open);
+        let serves = match &session.state {
+            SessionState::Opening | SessionState::Open => true,
+            SessionState::Fenced { reason } => reason.next_worker_opens(),
+            SessionState::Archived => false,
+        };
         if self.state.is_child(&conv.id)
             && serves
             && !retries
-            && (conv.stop.is_none() || self.may_run(&conv.id))
+            && (!self.stopped(&conv.id) || self.may_run(&conv.id))
             && !self.links.contains_key(&session.id)
             && !self.rests(conv)
             && self.handover_holds(&conv.id).is_empty()
@@ -534,6 +539,48 @@ impl Core {
                 self.end_worker(&sid);
             }
         }
+    }
+
+    /// The workers of the projects' conversations are replaced too, each once
+    /// it is at rest ([`Core::restart_at_rest`]).
+    pub(crate) fn restart_projects(&mut self, parent: &ConversationId) {
+        for id in self.children_of(parent) {
+            let conv = self.state.conversations.get(&id);
+            let Some(sid) = conv.and_then(|c| c.session.clone()) else {
+                continue;
+            };
+            if self.links.get(&sid).is_some_and(|l| l.ending.is_none()) {
+                self.restarts.insert(sid);
+            }
+        }
+    }
+
+    /// The parent moves to another directory: the sessions of its projects
+    /// still are in this one, and move before their next turn.
+    pub(crate) fn projects_move(&mut self, parent: &ConversationId) {
+        for id in self.children_of(parent) {
+            let here = self.workspace(&id);
+            let conv = self.state.conversations.get(&id);
+            let session = conv.and_then(|c| self.state.sessions.get(c.session.as_ref()?));
+            if let Some(mut s) = session.filter(|s| s.native_session.is_some()).cloned() {
+                s.workspace = here;
+                self.put_session(s);
+            }
+        }
+        self.restart_projects(parent);
+    }
+
+    /// The session of a project's conversation opened where it was: it goes
+    /// to where its parent is now.
+    pub(crate) fn follow_parent(&self, s: &mut Session) {
+        if !self.state.is_child(&s.conversation) {
+            return;
+        }
+        let there = self.workspace(&self.address_of(&s.conversation));
+        if s.workspace == there {
+            s.workspace = None;
+        }
+        s.relocating_to = s.workspace.as_ref().and(there);
     }
 
     /// The way back to a session of its own project from the `project` call.
@@ -652,12 +699,15 @@ impl Core {
             .collect();
         let serves = |o: &Original| asked.iter().any(|c| c.request == o.id);
         let owed = |o: &Original| o.commission.as_ref().is_some_and(|m| !m.state.closes());
+        // One with no answer is not taken up again by itself.
+        let over =
+            |o: &Original| o.phase.is_terminal() || matches!(o.phase, Phase::Unanswered { .. });
         let originals = self
             .state
             .originals
             .values()
             .filter(|o| &o.conversation == id)
-            .filter(|o| !o.phase.is_terminal() || serves(o) || owed(o))
+            .filter(|o| !over(o) || serves(o) || owed(o))
             .collect();
         (originals, asked)
     }
@@ -796,7 +846,7 @@ impl Core {
                 .map_or(0, |f| f.count),
             sessions: had().count(),
             transcripts: had().filter_map(|s| s.transcript.clone()).collect(),
-            stopped: conv.stop.is_some(),
+            stopped: self.stopped(id),
             aside: record.aside.is_some(),
             running: self.live_turn_of(id).is_some(),
             queued,
@@ -831,13 +881,21 @@ impl Core {
             }
             if record.aside.is_none() {
                 record.aside = Some(core.now);
+                let live = core.live_turn_of(conversation);
+                // One that was asked to stop before is not cut by this.
+                let cut = live.iter().filter(|t| t.interrupt_requested.is_none());
+                record.cut = cut
+                    .flat_map(|t| core.attempts_of(&t.id))
+                    .map(|a| a.original)
+                    .collect();
                 core.put_project(record);
                 let (originals, _) = core.unfinished(conversation);
                 let open: Vec<Original> = originals.into_iter().cloned().collect();
                 for o in &open {
                     core.tell_set_aside(o);
                 }
-                if let Some(t) = core.live_turn_of(conversation) {
+                core.put_stand_ins(conversation);
+                if let Some(t) = live {
                     core.request_interrupt(&t, InterruptReason::Hold);
                 }
             }
@@ -852,7 +910,15 @@ impl Core {
         })
     }
 
-    fn tell_set_aside(&mut self, o: &Original) {
+    fn put_stand_ins(&mut self, id: &ConversationId) {
+        let all = self.state.originals.values();
+        let of: Vec<Original> = all.filter(|o| &o.conversation == id).cloned().collect();
+        for o in &of {
+            self.put_stand_in(o);
+        }
+    }
+
+    pub(crate) fn tell_set_aside(&mut self, o: &Original) {
         let report = Report {
             state: ReportState::Progress,
             text: "Stopped for now: this daimon goes back to an earlier release, which does not serve this project's conversation. The request stays open with all that was done, and goes on by itself when the later release is back. Nothing is needed from you.".into(),
@@ -865,7 +931,7 @@ impl Core {
     }
 
     /// This release serves again: what was set aside goes on, and what was
-    /// cut for it is given again.
+    /// cut for it is given again ([`Self::take_back`]).
     ///
     /// # Errors
     /// The store's.
@@ -883,18 +949,58 @@ impl Core {
                 let id = record.conversation.clone();
                 record.aside = None;
                 core.put_project(record);
-                let (originals, _) = core.unfinished(&id);
-                let cut: Vec<OriginalId> = originals
-                    .into_iter()
-                    .filter(|o| matches!(o.phase, Phase::Interrupted | Phase::Uncertain { .. }))
-                    .map(|o| o.id.clone())
-                    .collect();
-                for o in cut {
-                    core.force_phase(&o, Phase::Queued);
-                }
+                core.put_stand_ins(&id);
             }
             Ok(())
         })
+    }
+
+    /// Gives again what setting its conversation aside cut, once its turn is
+    /// seen to have stopped. How far one went whose end is not known, nobody
+    /// can say: it is not repeated, and stays open for whoever asked.
+    pub(crate) fn take_back(&mut self, id: &ConversationId) {
+        let record = self.state.projects.get(id);
+        let record = record.filter(|p| p.aside.is_none() && !p.cut.is_empty());
+        let Some(mut record) = record.cloned() else {
+            return;
+        };
+        let phase = |o: &OriginalId| self.state.originals.get(o).map(|o| &o.phase);
+        let runs = |o: &OriginalId| matches!(phase(o), Some(Phase::Submitting | Phase::Accepted));
+        let (waits, over): (Vec<_>, Vec<_>) = record.cut.drain(..).partition(runs);
+        if over.is_empty() {
+            return;
+        }
+        let again: Vec<_> = over
+            .into_iter()
+            .filter(|o| matches!(phase(o), Some(Phase::Interrupted)))
+            .collect();
+        record.cut = waits;
+        self.put_project(record);
+        for o in again {
+            self.force_phase(&o, Phase::Queued);
+        }
+    }
+
+    /// Whether this request is given again after that.
+    pub(crate) fn taken_back(&self, o: &Original) -> bool {
+        let turn = o.attempts.last().and_then(|a| self.state.attempts.get(a));
+        let turn = turn.and_then(|a| self.state.turns.get(&a.turn));
+        self.state.is_child(&o.conversation)
+            && turn.is_some_and(|t| {
+                let TurnState::Finished { result, .. } = &t.state else {
+                    return false;
+                };
+                matches!(result, TurnResult::Interrupted { .. })
+            })
+    }
+
+    /// A person stopped it: what was cut before is theirs to ask again.
+    pub(crate) fn forget_cut(&mut self, id: &ConversationId) {
+        let record = self.state.projects.get(id).filter(|p| !p.cut.is_empty());
+        if let Some(mut record) = record.cloned() {
+            record.cut.clear();
+            self.put_project(record);
+        }
     }
 
     /// Whether a conversation is set aside for an earlier release.

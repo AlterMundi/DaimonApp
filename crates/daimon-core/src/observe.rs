@@ -734,10 +734,7 @@ impl Core {
             .originals
             .values()
             .map(|o| {
-                let stopped = s
-                    .conversations
-                    .get(&o.conversation)
-                    .is_some_and(|c| c.stop.is_some());
+                let stopped = self.stopped(&o.conversation);
                 let outcome = if o.phase == Phase::Queued && stopped {
                     "held".to_string()
                 } else {

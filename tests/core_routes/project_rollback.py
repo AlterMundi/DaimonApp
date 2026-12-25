@@ -15,7 +15,7 @@ works for the project again once it is set.
 And the conversations kept for projects (#1784): what `rollback-check` says sets
 one aside in the middle of a commission; the earlier entry then answers alone,
 and this release finds the project's history as it was and finishes what was
-open, once.
+open, once. A Stop is one for all, whichever release it is made or lifted in.
 """
 import json
 import pathlib
@@ -109,14 +109,61 @@ def kept_there_and_back(old, route):
         start(judge, old)
         judge.say('Third [fixture:reply=three]')
         wait('its own answer', lambda: 'three' in given(judge), 60)
+        # The ledger offers it both again: it has them, and works on neither.
+        time.sleep(4)
         assert not kept.returns(alpha, 'Two')
+        assert not [o for o in judge.observe()['originals']
+                    if 'reply=' in o['text'] and 'Third' not in o['text'] and o['attempts']], judge.observe()['originals']
         stop(judge)
         configure(judge, BIN.resolve(), route, projects_registry=was)
         start(judge, BIN.resolve())
         kept.back(alpha, 'Two')
         r = kept.of(judge, 'alpha-net')
         assert r['id'] == session and 'reply=One' in '\n'.join(kept.texts(r)), r
+        time.sleep(3)
         assert len(kept.returns(alpha, 'Two')) == 1 and given(judge).count('three') == 1
+        assert len(kept.returns(alpha, 'One')) == 1
+        assert not [o for o in judge.observe()['originals'] if o['conversation'] == judge.key and 'Judge it' in o['text']]
+
+
+def stopped_there_and_back(old, route):
+    with kept.entries(('Judge*', route), ('Alpha', 'codex')) as (_, judge, alpha):
+        now = BIN.resolve()
+        registry = json.loads((judge.root / 'entry.json').read_text())['projects_registry']
+
+        def release(program_dir):
+            stop(judge)
+            configure(judge, program_dir, route, projects_registry=registry if program_dir == now else None)
+            start(judge, program_dir)
+
+        def says(command, stopped):
+            judge.say(command, control={'command': command, 'args': ''})
+            wait(command, lambda: kept.main(judge)['stopped'] == stopped and not kept.live(judge), 40)
+
+        kept.ask(alpha, 'Judge', 'alpha-net', 'report=done:closed+reply=One')
+        kept.back(alpha, 'One')
+        session = kept.of(judge, 'alpha-net')['id']
+        # Stopped here and resumed there: the project serves.
+        says('/stop', True)
+        assert not [b for b in kept.check(judge) if 'kept for one project' in b], kept.check(judge)
+        release(old)
+        says('/resume', False)
+        release(now)
+        assert not kept.views(judge)['alpha-net']['stopped']
+        kept.ask(alpha, 'Judge', 'alpha-net', 'report=done:closed+reply=Two')
+        kept.back(alpha, 'Two')
+        # Stopped there: it does not, until it is resumed.
+        release(old)
+        says('/stop', True)
+        release(now)
+        kept.ask(alpha, 'Judge', 'alpha-net', 'report=done:closed+reply=Three')
+        wait('the request there', lambda: kept.views(judge)['alpha-net']['queued'] == 1, 40)
+        time.sleep(3)
+        view = kept.views(judge)['alpha-net']
+        assert view['stopped'] and not view['resident'] and not kept.returns(alpha, 'Three'), view
+        says('/resume', False)
+        kept.back(alpha, 'Three')
+        assert kept.of(judge, 'alpha-net')['id'] == session
 
 
 if __name__ == '__main__':
@@ -125,4 +172,7 @@ if __name__ == '__main__':
          for n, (old, route) in enumerate(((o, r) for o in OLD for r in ('claude-agent-sdk', 'codex')), 1)]
         + [(f'K{n} {old.parent.name} takes over while a project is set aside, {route}',
             lambda old=old, route=route: kept_there_and_back(old, route))
+           for n, (old, route) in enumerate(((o, r) for o in OLD for r in ('claude-agent-sdk', 'codex')), 1)]
+        + [(f'S{n} {old.parent.name} and this one share a Stop with the projects, {route}',
+            lambda old=old, route=route: stopped_there_and_back(old, route))
            for n, (old, route) in enumerate(((o, r) for o in OLD for r in ('claude-agent-sdk', 'codex')), 1)])

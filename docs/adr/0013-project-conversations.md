@@ -24,8 +24,10 @@ after review: each round found one more exit that worked it out wrong (#1784,
    its own, of the same being, with the same standing text, workspace and
    harness. It is never addressed: requests and answers are its parent's.
 3. **They share their parent's limits.** The turns at once, the loop brake,
-   the account's quota and an arbiter's own quota are counted together, and a Stop, a hold, a handover and
-   a change of harness are of all of them.
+   the account's quota and an arbiter's own quota are counted together. A hold,
+   a handover and a change of harness are of all of them. Its Stop, its
+   workspace and whether it is an arbiter are read from the parent, and no copy
+   is kept: an earlier release changes the parent's alone.
 4. **A request is about the project it names.** One that names none is answered
    in the conversation that was asked, and an arbiter's answer says that none
    was named. It never takes the project of whoever asks.

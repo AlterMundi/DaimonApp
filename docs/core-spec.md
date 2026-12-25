@@ -1133,11 +1133,17 @@ its harness's subagents, what it asks and what it registers are of that one.
   (`Core::address_of`).
 - **One allowance.** `CoreConfig.project_conversations` is the most turns at
   once of a conversation and those it keeps, counted together with the loop
-  brake, the account's quota and an arbiter's own; the one that waits longest goes first. A Stop,
-  a hold and a handover are of all of them.
+  brake, the account's quota and an arbiter's own; the one that waits longest
+  goes first. A hold and a handover are of all of them.
+- **No copy of what is the parent's.** Its Stop, its workspace and whether it is
+  an arbiter are read from the parent, so a change made by a release that does
+  not know the projects is theirs too. After a move (`Core::relocate`) a
+  project's session opens where it was and moves before its next turn; a worker
+  that is up is replaced at rest, as for a model or an effort.
 - **Its harness** starts for work and ends after `project_rest_ms` with none. A
   history that the harness says is gone (`open_failed.gone`) is begun again
-  once, when that session had served: the person and the next answer are told.
+  by itself: the person and the next answer are told. If the new one's is gone
+  too before it served, no third is begun.
 - **What a person writes** comes to the parent, which passes it on with a
   `consult` that has `project` and no `to`, an arbiter too. A message only its
   writer may see is refused there, and the answer to it says that no guide was
@@ -1146,9 +1152,15 @@ its harness's subagents, what it asks and what it registers are of that one.
   ever asked; else it waits, named (`Core::project_stands`), until nothing is
   open, and comes with a new session: no history has two projects.
 - **For an earlier release**, `Core::set_aside` ends the turn of one of them,
-  tells whoever asked and leaves all of it open; `Core::bring_back` goes on. They
+  tells whoever asked and leaves all of it open; `Core::bring_back` goes on.
+  Only what that cut is given again, once its turn is seen to have stopped, and
+  says so. What a person stopped, or whose end is unknown, stays open and does
+  not run again by itself. They
   are stored under kinds of their own (`project_*`), which an earlier release
-  does not read.
+  does not read. The ledger offers it every open request again, so while a
+  project is set aside each of its requests has a settled stand-in under the
+  same key in the parent, which only that release reads: it works on none of
+  them a second time.
 
 - The host asks the configured source (`CoreConfig.projects`) for the guide:
   before the turn (`Effect::Look`) and when its result comes back. A result

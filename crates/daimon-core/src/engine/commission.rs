@@ -139,10 +139,8 @@ impl Core {
     /// Whether something may be done for a commission of this conversation:
     /// it is served here, not stopped, and not a copy under a handover.
     pub(crate) fn commission_runs(&self, conversation: &ConversationId) -> bool {
-        self.state
-            .conversations
-            .get(conversation)
-            .is_some_and(|c| c.stop.is_none())
+        self.state.conversations.contains_key(conversation)
+            && !self.stopped(conversation)
             && !self.is_aside(conversation)
             && self.handover_holds(conversation).is_empty()
     }

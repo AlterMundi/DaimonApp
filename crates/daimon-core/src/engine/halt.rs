@@ -20,8 +20,7 @@ impl Core {
     /// Whether the human was told that this conversation stopped: a project's
     /// own (#1784) stops with the one they wrote in.
     fn told_stopped(&self, id: &ConversationId) -> bool {
-        let conv = self.state.conversations.get(&self.address_of(id));
-        conv.is_some_and(|c| c.stop.as_ref().is_some_and(told_before))
+        self.stop_of(id).is_some_and(told_before)
     }
 
     /// The words, with the project whose conversation it was.
@@ -38,7 +37,7 @@ impl Core {
         let Some(conv) = self.state.conversations.get(id) else {
             return;
         };
-        let (stopped, now) = (conv.stop.is_some(), self.listened);
+        let (stopped, now) = (self.stopped(id), self.listened);
         let Some(sid) = conv.session.clone() else {
             return;
         };
@@ -70,7 +69,7 @@ impl Core {
     /// no turn runs: something may run.
     pub(crate) fn halting(&self, id: &ConversationId) -> Option<(&SessionId, &Halt)> {
         let conv = self.state.conversations.get(id)?;
-        let sid = conv.stop.as_ref().and(conv.session.as_ref())?;
+        let sid = conv.session.as_ref().filter(|_| self.stopped(id))?;
         let halt = self.links.get(sid)?.halt.as_ref()?;
         (!halt.over).then_some((sid, halt))
     }
@@ -216,9 +215,8 @@ impl Core {
 
     /// The same for a turn that was given and goes on past the grace of a Stop.
     pub(crate) fn tell_given_ends(&mut self, t: &Turn) {
-        let conv = self.state.conversations.get(&t.conversation);
         let link = self.link(&t.session);
-        if link.ending.is_none() && conv.is_some_and(|c| c.stop.is_some()) {
+        if link.ending.is_none() && self.stopped(&t.conversation) {
             let why = "The current turn goes on though it was asked to stop";
             let held = link.background.unwrap_or_default();
             self.tell_worker_ends(&t.conversation, why, &held);
@@ -241,11 +239,7 @@ impl Core {
     /// worker runs nothing.
     pub(crate) fn stays_ended(&mut self, sid: &SessionId, link: &Link) -> bool {
         let id = self.state.sessions.get(sid).map(|s| &s.conversation);
-        let stays = link.stays_ended
-            && id.is_some_and(|id| {
-                let conv = self.state.conversations.get(id);
-                conv.is_some_and(|c| c.stop.is_some()) && !self.may_run(id)
-            });
+        let stays = link.stays_ended && id.is_some_and(|id| self.stopped(id) && !self.may_run(id));
         if stays {
             self.ended_by_stop.insert(sid.clone());
         }

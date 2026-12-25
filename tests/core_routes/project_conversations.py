@@ -365,6 +365,37 @@ def set_apart(route):
         assert r['id'] == session and len(returns(alpha, 'Second')) == 1, texts(r)
 
 
+def moved(route):
+    """`cd` moves the main conversation; the project's goes after it, with its
+    history, whether its harness is up or not."""
+    with entries(('Judge*', route), ('Alpha', BOTH[1])) as (_, judge, alpha):
+        ask(alpha, 'Judge', 'alpha-net', 'reply=First')
+        back(alpha, 'First')
+        rest(judge)
+        session = of(judge, 'alpha-net')['id']
+        for name, up in (('Second', True), ('Third', False)):
+            there = judge.root / f'there-{name}'
+            there.mkdir()
+            if not up:
+                judge.restart()
+                assert health(judge)['resident'] == 0, health(judge)
+            done = subprocess.run([str(BIN / 'daimon-entry'), 'cd', str(judge.root / 'entry.json'), str(there)],
+                                  capture_output=True, text=True, timeout=60)
+            assert done.returncode == 0, done
+            assert main(judge)['workspace'] == str(there)
+            ask(alpha, 'Judge', 'alpha-net', f'reply={name}')
+            back(alpha, name)
+            r = of(judge, 'alpha-net')
+            assert r['id'] == session and 'reply=First' in '\n'.join(texts(r)), r
+            assert r['workspace'] == str(there), r
+            rest(judge)
+
+
+def moved_on_each():
+    for route in BOTH:
+        moved(route)
+
+
 def stopped_on_each():
     for route in BOTH:
         stopped(route)
@@ -416,4 +447,5 @@ if __name__ == '__main__':
          ("C8 a project's harness at rest ends and comes back", at_rest_on_each),
          ('C9 a history that is gone is begun again once and told', gone_on_each),
          ('C10 a project changed in the settings waits for what is open', configured_on_each),
-         ('C11 a commission is set aside for an earlier release and goes on', set_apart_on_each)])
+         ('C11 a commission is set aside for an earlier release and goes on', set_apart_on_each),
+         ("C12 the main conversation moves and the projects' go after it", moved_on_each)])

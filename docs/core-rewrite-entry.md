@@ -817,24 +817,26 @@ see is not, and its answer says that no project guide was applied.
 the one its settings want and what is open), `kept` (each project's: its session,
 whether its harness is up, what waits and why, what is open), and the figures to
 set the time by, `resident`, `sessions`, `history_files` and `history_bytes`.
-Nothing deletes a history.
+Nothing deletes a history. `/status` says which projects work or wait.
 
 | State | Way out |
 |---|---|
 | Asked about a project with no name given | Answered in the main conversation; an arbiter's answer says that none was named: ask again with it |
 | More turns than `project_conversations` | The rest wait, the oldest first; `kept` says for what |
-| `project` changed in the settings with something open | The entry starts with the project it has; the person is told once what is open, and it changes by itself, in a new session, when nothing is. Meanwhile the other project can be asked |
+| `project` changed in the settings with something open | The entry starts with the project it has; the person is told once what is open, and it changes by itself, in a new session, when nothing is. A message that ended with no answer holds nothing. Meanwhile the other project can be asked |
 | The harness no longer has a project's history | It begins again once, by itself; the person and the next answer are told. If the new session does not open either, it is retried as any other, and an alert says so |
+| A project's session does not open | It is retried by itself and with each request; the person is told once, with the way out: `project` with `renew` |
 | A project's session is to begin again | `project` with `renew`, once nothing runs in it |
-| Something is open in one and an earlier entry is to take over | `rollback-check` names the commission, its conversation and the order: `daimon-entry set-aside CONFIG CONVERSATION`. Its turn ends, whoever asked is told, all of it stays open, and it goes on when this release is back; nothing else is stopped |
+| Something is open in one and an earlier entry is to take over | `rollback-check` names the commission, its conversation and the order: `daimon-entry set-aside CONFIG CONVERSATION`. Its turn ends, whoever asked is told, all of it stays open, and it goes on when this release is back, save what a person stopped or whose end is unknown, which waits for whoever asked; nothing else is stopped |
 
 An earlier entry refuses `project`, `project_conversations` and
 `project_rest_ms` (`rollback-check` names them), and does not see the projects'
 conversations nor lose them. The real harnesses' own subagents, one that a
 subagent starts in the background among them, are checked by hand with a
 stand-in model and no account (`tests/core_routes/project_subagents_real.py`).
-Codex lets a subagent start another only with `agents.max_depth` of 2 or more in
-its own configuration.
+Codex by default lets no subagent start another: its adapter sets
+`agents.max_depth` to 2, or to what the body's own configuration says if that is
+more.
 
 ## The conversation's role (#1785)
 

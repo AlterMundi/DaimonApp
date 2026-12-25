@@ -439,10 +439,10 @@ impl Core {
             let _ = writeln!(out, "- GAP: {gap}.");
             given.gaps.push(gap);
         }
-        let workspace = self.state.conversations.get(conv).map(|c| &c.workspace);
+        let workspace = self.workspace(conv);
         let files = self.config.direction.as_ref().zip(workspace);
         files_that_direct(
-            files.map_or_else(Vec::new, |(d, w)| d.now(w)),
+            files.map_or_else(Vec::new, |(d, w)| d.now(&w)),
             &mut out,
             given,
         );

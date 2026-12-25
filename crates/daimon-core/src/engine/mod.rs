@@ -710,6 +710,10 @@ const APART: [(&str, &str); 7] = [
     ("consultation", "project_consultation"),
 ];
 
+/// What the id ends with of what stands for a request set aside
+/// (`State::stand_in`). Only an earlier release reads it.
+const ASIDE: &str = "!aside";
+
 /// The documents of a kind, those kept apart first: what an earlier release
 /// wrote since stands over them.
 fn both<T: DeserializeOwned>(store: &Store, kind: &str) -> Result<Vec<T>, CoreError> {
@@ -739,7 +743,11 @@ impl State {
         for s in both::<Session>(store, "session")? {
             state.sessions.insert(s.id.clone(), s);
         }
-        for o in both::<Original>(store, "original")? {
+        let known = |o: &Original| !o.id.0.ends_with(ASIDE);
+        for o in both::<Original>(store, "original")?
+            .into_iter()
+            .filter(known)
+        {
             if let Some(key) = &o.dedup {
                 state
                     .dedup
@@ -795,6 +803,27 @@ impl State {
         self.projects.get(id).is_some_and(|p| p.parent.is_some())
     }
 
+    /// What an earlier release reads of a request of a project that is set
+    /// aside: that its conversation has it, settled. The ledger offers it
+    /// every open request again at each start, and one it does not know it
+    /// would work a second time. Nothing where the project is not aside.
+    fn stand_in(&self, id: &str) -> Option<Original> {
+        let o = self.originals.get(&OriginalId::new(id))?;
+        let record = self.projects.get(&o.conversation)?;
+        record.aside?;
+        Some(Original {
+            id: OriginalId::new(format!("{id}{ASIDE}")),
+            conversation: record.parent.clone()?,
+            attachments: Vec::new(),
+            phase: Phase::Answered,
+            obligation: None,
+            attempts: Vec::new(),
+            commission: None,
+            project: None,
+            ..o.clone()
+        })
+    }
+
     /// Whether a document belongs to a project's conversation.
     fn apart(&self, kind: &str, id: &str) -> bool {
         let turn = |t: &TurnId| {
@@ -839,7 +868,10 @@ impl State {
             "conversation" => enc(self.conversations.get(&ConversationId::new(id))),
             "conversation_project" => enc(self.projects.get(&ConversationId::new(id))),
             "session" => enc(self.sessions.get(&SessionId::new(id))),
-            "original" => enc(self.originals.get(&OriginalId::new(id))),
+            "original" => match id.strip_suffix(ASIDE) {
+                Some(id) => enc(self.stand_in(id).as_ref()),
+                None => enc(self.originals.get(&OriginalId::new(id))),
+            },
             "attempt" => enc(self.attempts.get(&AttemptId::new(id))),
             "turn" => enc(self.turns.get(&TurnId::new(id))),
             "delivery" => enc(self.deliveries.get(&DeliveryId::new(id))),
@@ -1160,6 +1192,14 @@ impl Core {
         self.dirty.insert(("conversation", v.id.0.clone()));
         self.state.conversations.insert(v.id.clone(), v);
     }
+    /// Writes what stands for a request of a project for an earlier release,
+    /// or removes it, as its project is set aside or not.
+    pub(crate) fn put_stand_in(&mut self, o: &Original) {
+        if matches!(o.author, crate::model::Author::Session { .. }) && o.dedup.is_some() {
+            self.dirty.insert(("original", format!("{}{ASIDE}", o.id)));
+        }
+    }
+
     pub(crate) fn put_project(&mut self, v: ConversationProject) {
         let id = v.conversation.clone();
         self.dirty.insert(("conversation_project", id.0.clone()));

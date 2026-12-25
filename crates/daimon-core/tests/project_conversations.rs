@@ -1042,3 +1042,440 @@ fn a_change_in_the_middle_of_a_turn_reaches_nothing_born_in_it() {
     let open = s.core.project_stands(&c("s")).open;
     assert!(s.ended.contains(&main), "nothing is open: {open:?}");
 }
+
+// ---- the ways back and the edges (review of #2014) ------------------------
+
+/// Changes one stored document, as an earlier release would leave it.
+fn edited(path: &Path, id: &str, edit: impl Fn(&mut serde_json::Value)) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let read = "SELECT body FROM docs WHERE kind='conversation' AND id=?1";
+    let body: String = db.query_row(read, [id], |r| r.get(0)).unwrap();
+    let mut v = serde_json::from_str(&body).unwrap();
+    edit(&mut v);
+    let write = "UPDATE docs SET body=?2 WHERE kind='conversation' AND id=?1";
+    assert_eq!(db.execute(write, [id, &v.to_string()]).unwrap(), 1);
+}
+
+/// A person stops the conversation while its project is at rest. Its stored
+/// Stop, and when it was.
+fn stopped_at_rest(path: &Path) -> (SessionId, serde_json::Value, u64) {
+    let mut s = Sim::with(with(3), Store::open(path).unwrap(), caps());
+    let main = s.conversation("s", "x");
+    s.say("s", "hello");
+    s.serve(&main, "hi");
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    call(&mut s, &alpha, Some(&turn), report(ReportState::Done, ""));
+    s.complete(&alpha, &turn, "ruled");
+    let t = s.t();
+    s.core.stop(t, &c("s"), &human()).unwrap();
+    s.drain();
+    assert!(view(&s, "alpha").stopped);
+    assert!(s.core.project_work(&c("s")).is_empty());
+    let stop = serde_json::json!({ "by": human(), "at": t, "confirmed_at": t });
+    (alpha, stop, s.now)
+}
+
+/// An earlier release knows nothing of the projects: a Stop that a person
+/// lifts there is lifted for them too.
+#[test]
+fn a_resume_in_an_earlier_release_reaches_the_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let (alpha, _, now) = stopped_at_rest(&path);
+    edited(&path, "s", |v| v["stop"] = serde_json::Value::Null);
+    let mut s = again(&path, now);
+    assert!(!view(&s, "alpha").stopped);
+    ask(&mut s, 2, Some("alpha"), "two");
+    s.boot(&alpha);
+    s.serve(&alpha, "ruled again");
+}
+
+/// And one made there holds them.
+#[test]
+fn a_stop_in_an_earlier_release_holds_the_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let (alpha, stop, now) = stopped_at_rest(&path);
+    edited(&path, "s", |v| v["stop"] = serde_json::Value::Null);
+    let s = again(&path, now);
+    let now = s.now;
+    drop(s);
+    edited(&path, "s", |v| v["stop"] = stop.clone());
+    let mut s = again(&path, now);
+    s.boot(&SessionId::new("s~1"));
+    ask(&mut s, 2, Some("alpha"), "two");
+    s.advance(3_600_000);
+    assert!(s.started.iter().all(|(sid, _)| sid != &alpha));
+    assert!(view(&s, "alpha").stopped);
+    let t = s.t();
+    s.core.resume_as(t, &c("s"), human()).unwrap();
+    s.drain();
+    s.boot(&alpha);
+    s.serve(&alpha, "ruled again");
+}
+
+/// Sets the project aside and takes it back.
+fn aside_and_back(s: &mut Sim) {
+    let t = s.t();
+    s.core.set_aside(t, &c("s#alpha")).unwrap();
+    s.drain();
+    let t = s.t();
+    s.core.bring_back(t).unwrap();
+    s.drain();
+}
+
+/// What a person stopped does not run again by itself, whatever was set aside
+/// since; nor what they stopped while it was.
+#[test]
+fn what_a_person_stopped_is_not_taken_back() {
+    for while_aside in [false, true] {
+        let (mut s, main) = arbiter(3);
+        s.say("s", "hello");
+        s.serve(&main, "hi");
+        let one = ask(&mut s, 1, Some("alpha"), "delete the branch");
+        let alpha = up(&mut s, "alpha");
+        let (turn, _, _) = begin(&mut s, &alpha);
+        let t = s.t();
+        if while_aside {
+            s.core.set_aside(t, &c("s#alpha")).unwrap();
+        }
+        s.core.stop(t, &c("s"), &human()).unwrap();
+        s.drain();
+        s.outcome(
+            &alpha,
+            &turn,
+            TurnResult::Interrupted {
+                cause: InterruptCause::Requested,
+                parts: Vec::new(),
+            },
+        );
+        let t = s.t();
+        s.core.resume_as(t, &c("s"), human()).unwrap();
+        s.drain();
+        aside_and_back(&mut s);
+        assert!(waits(&s, &alpha), "{while_aside}");
+        assert_eq!(s.outcome_of(&one), "interrupted", "{while_aside}");
+        // It stays open, for whoever asked.
+        let open = view(&s, "alpha").open.join(" ");
+        assert!(open.contains("commission r1"), "{open}");
+    }
+}
+
+/// Nor what may have had its effects: before it was set aside, or cut by that
+/// with nobody to say how far it got.
+#[test]
+fn what_has_an_unknown_end_is_not_taken_back() {
+    for cut in [false, true] {
+        let (mut s, main) = arbiter(3);
+        s.say("s", "hello");
+        s.serve(&main, "hi");
+        let one = ask(&mut s, 1, Some("alpha"), "publish it");
+        let alpha = up(&mut s, "alpha");
+        let (turn, _, _) = begin(&mut s, &alpha);
+        if cut {
+            let t = s.t();
+            s.core.set_aside(t, &c("s#alpha")).unwrap();
+            s.drain();
+        }
+        s.outcome(&alpha, &turn, TurnResult::Uncertain);
+        s.exit(&alpha);
+        s.advance(600_000);
+        aside_and_back(&mut s);
+        assert_eq!(s.outcome_of(&one), "uncertain", "{cut}");
+        assert!(waits(&s, &alpha), "{cut}");
+    }
+}
+
+/// What was cut is taken back also where its turn ends after this release is
+/// back, and says that it was cut.
+#[test]
+fn what_was_cut_is_taken_back_once_its_turn_has_ended() {
+    let (mut s, _main) = arbiter(3);
+    let one = ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    aside_and_back(&mut s);
+    assert_eq!(s.outcome_of(&one), "in_flight");
+    s.outcome(
+        &alpha,
+        &turn,
+        TurnResult::Interrupted {
+            cause: InterruptCause::Hold,
+            parts: Vec::new(),
+        },
+    );
+    let (turn, inputs, _) = begin(&mut s, &alpha);
+    let text = &inputs[0].text;
+    assert!(text.contains("one") && text.contains("cut for a change of release"));
+    s.complete(&alpha, &turn, "ruled");
+    assert_eq!(s.outcome_of(&one), "settled");
+}
+
+/// The ledger offers every open request again to an earlier release that
+/// starts: it finds each one of a project set aside as its own and settled, so
+/// it does not work it a second time. Nothing of that stays afterwards.
+#[test]
+fn an_earlier_release_has_every_request_set_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    // What an earlier release reads of the requests.
+    let there = |path: &Path| -> Vec<(String, String, String)> {
+        let db = rusqlite::Connection::open(path).unwrap();
+        let mut read = db
+            .prepare("SELECT body FROM docs WHERE kind='original' ORDER BY id")
+            .unwrap();
+        let bodies = read.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        bodies
+            .map(|b| serde_json::from_str::<serde_json::Value>(&b.unwrap()).unwrap())
+            .map(|v| {
+                let of = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+                assert!(v["commission"].is_null() && v["attempts"] == serde_json::json!([]));
+                (
+                    of(&v["conversation"]),
+                    of(&v["dedup"]),
+                    of(&v["phase"]["phase"]),
+                )
+            })
+            .collect()
+    };
+    let mut s = Sim::with(with(3), Store::open(&path).unwrap(), caps());
+    s.conversation("s", "x");
+    // One answered and not reported as finished, one that runs, one after.
+    let one = ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    s.serve(&alpha, "ruled");
+    ask(&mut s, 2, Some("alpha"), "two");
+    begin(&mut s, &alpha);
+    assert!(there(&path).is_empty());
+    let t = s.t();
+    s.core.set_aside(t, &c("s#alpha")).unwrap();
+    ask(&mut s, 3, Some("alpha"), "three");
+    let settled = |n: u32| ("s".into(), format!("instruction:{n}"), "answered".into());
+    assert_eq!(there(&path), [1, 2, 3].map(settled));
+    let now = s.now;
+    drop(s);
+    let mut s = again(&path, now);
+    assert_eq!(s.obs().originals.len(), 3);
+    assert_eq!(ask(&mut s, 1, Some("alpha"), "one"), one);
+    let t = s.t();
+    s.core.bring_back(t).unwrap();
+    assert!(there(&path).is_empty());
+}
+
+/// One that comes when it is set aside already is told the same.
+#[test]
+fn a_request_to_a_project_set_aside_is_told() {
+    let (mut s, _main) = arbiter(3);
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    s.serve(&alpha, "ruled");
+    let t = s.t();
+    s.core.set_aside(t, &c("s#alpha")).unwrap();
+    let two = ask(&mut s, 2, Some("alpha"), "two");
+    let obs = s.obs();
+    let o = obs.originals.iter().find(|o| o.id == two).unwrap();
+    let reports = &o.commission.as_ref().unwrap().reports;
+    assert!(reports[0].text.contains("earlier release"), "{reports:?}");
+}
+
+/// A message that ended with no answer, however old, holds no change.
+#[test]
+fn an_old_unanswered_message_holds_no_change_of_project() {
+    for from in [None, Some("alpha")] {
+        let (mut s, main) = arbiter(3);
+        let t = s.t();
+        s.core
+            .set_project(t, &c("s"), from.map(Into::into))
+            .unwrap();
+        s.drain();
+        s.say("s", "work");
+        let (turn, _, _) = begin(&mut s, &main);
+        s.stop_early(&main, &turn, None, ("max_tokens", false));
+        s.say("s", "again");
+        s.serve(&main, "done");
+        let t = s.t();
+        s.core.set_project(t, &c("s"), Some("beta".into())).unwrap();
+        s.drain();
+        s.exit(&main);
+        let stands = s.core.project_stands(&c("s"));
+        assert_eq!(stands.project.as_deref(), Some("beta"), "{:?}", stands.open);
+    }
+}
+
+/// Nor the way back, where its commission was reported done.
+#[test]
+fn an_unanswered_request_reported_done_is_not_open() {
+    let (mut s, _main) = arbiter(3);
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    call(&mut s, &alpha, Some(&turn), report(ReportState::Done, ""));
+    s.stop_early(&alpha, &turn, None, ("max_tokens", false));
+    let work = s.core.project_work(&c("s"));
+    assert!(work.is_empty(), "{work:?}");
+}
+
+/// The session of a project that does not open is tried with its next
+/// request, also where the one it was opened for is gone; and the person is
+/// told the way out that there is.
+#[test]
+fn a_session_that_did_not_open_is_tried_with_the_next_request() {
+    let (mut s, main) = arbiter(3);
+    s.say("s", "hello");
+    s.serve(&main, "hi");
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    let (turn, _, _) = begin(&mut s, &alpha);
+    call(&mut s, &alpha, Some(&turn), report(ReportState::Done, ""));
+    s.complete(&alpha, &turn, "ruled");
+    s.exit(&alpha);
+    ask(&mut s, 2, Some("alpha"), "two");
+    let fails = |s: &mut Sim| {
+        s.describe(&alpha);
+        assert!(s.take_open(&alpha));
+        s.event(
+            &alpha,
+            AdapterEvent::OpenFailed {
+                reason: "no network".into(),
+                ended: true,
+                gone: false,
+            },
+        );
+    };
+    fails(&mut s);
+    for _ in 0..3 {
+        let ended = s.ended.len();
+        while s.ended.len() == ended {
+            s.advance(60_000);
+        }
+        s.exit(&alpha);
+        fails(&mut s);
+    }
+    let told = posts(&s, DeliveryKind::Notice);
+    let told: Vec<_> = told
+        .iter()
+        .filter(|n| n.contains("does not open"))
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("renew project alpha"), "{told:?}");
+    let t = s.t();
+    assert!(s.core.commission_released(t, &c("s"), "r2", true).unwrap());
+    s.drain();
+    let ended = s.ended.len();
+    while s.ended.len() == ended {
+        s.advance(60_000);
+    }
+    s.exit(&alpha);
+    let started = s.started.len();
+    ask(&mut s, 3, Some("alpha"), "three");
+    assert_eq!(s.started.len(), started + 1);
+    s.boot(&alpha);
+    s.serve(&alpha, "ruled again");
+}
+
+/// A history that is gone before any turn of it ended is begun again too,
+/// once.
+#[test]
+fn a_history_that_is_gone_before_it_served_is_begun_again() {
+    let (mut s, main) = arbiter(3);
+    s.say("s", "hello");
+    s.serve(&main, "hi");
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    s.exit(&alpha);
+    s.describe(&alpha);
+    assert!(s.take_open(&alpha));
+    s.event(
+        &alpha,
+        AdapterEvent::OpenFailed {
+            reason: "no such session".into(),
+            ended: true,
+            gone: true,
+        },
+    );
+    let second = view(&s, "alpha").session.unwrap();
+    assert_ne!(second, alpha);
+    s.boot(&second);
+    s.serve(&second, "ruled");
+}
+
+/// A project's conversation is where its parent is, and is an arbiter if that
+/// one is, also what was made before the change.
+#[test]
+fn a_project_follows_its_parent() {
+    let (mut s, main) = arbiter(3);
+    ask(&mut s, 1, Some("alpha"), "one");
+    let alpha = up(&mut s, "alpha");
+    s.serve(&alpha, "ruled");
+    let t = s.t();
+    s.core.set_arbiter(t, &c("s"), true).unwrap();
+    s.core.relocate(t, &c("s"), "/w/elsewhere".into()).unwrap();
+    s.drain();
+    let moved = |s: &mut Sim, sid: &SessionId| {
+        let workspace = "/w/elsewhere".into();
+        s.event(sid, AdapterEvent::Relocated { workspace });
+    };
+    moved(&mut s, &main);
+    // Its worker is replaced at rest; the native session is still where it
+    // was, and moves from there before it works.
+    assert!(s.ended.contains(&alpha));
+    s.exit(&alpha);
+    let child = c("s#alpha");
+    let old = s.core.workspace(&child);
+    assert_ne!(old.as_deref(), Some("/w/elsewhere"));
+    ask(&mut s, 2, Some("alpha"), "two");
+    s.describe(&alpha);
+    let open = s.sent.iter().find_map(|(of, r)| match r {
+        Request::Open { workspace, .. } if of == &alpha => Some(workspace.clone()),
+        _ => None,
+    });
+    assert_eq!(open, old);
+    s.boot(&alpha);
+    assert!(
+        s.take_request(
+            &alpha,
+            |r| matches!(r, Request::Relocate { workspace } if workspace == "/w/elsewhere")
+        )
+        .is_some()
+    );
+    moved(&mut s, &alpha);
+    assert_eq!(s.core.workspace(&child).as_deref(), Some("/w/elsewhere"));
+    // An arbiter's: it passes nothing on.
+    let (turn, _, _) = begin(&mut s, &alpha);
+    let op = consult("o", "is it right?", None);
+    let refused = call(&mut s, &alpha, Some(&turn), op);
+    assert!(
+        matches!(refused, ControllerReply::Refused { .. }),
+        "{refused:?}"
+    );
+    s.complete(&alpha, &turn, "ruled again");
+    s.exit(&alpha);
+    ask(&mut s, 3, Some("alpha"), "three");
+    s.boot(&alpha);
+    assert!(
+        s.take_request(&alpha, |r| matches!(r, Request::Relocate { .. }))
+            .is_none()
+    );
+}
+
+/// A model or an effort that a person chose is the projects' too: each worker
+/// is replaced once it is at rest.
+#[test]
+fn a_restart_at_rest_is_of_the_projects_too() {
+    let (mut s, main) = arbiter(3);
+    for (n, project) in [(1, "alpha"), (2, "beta")] {
+        ask(&mut s, n, Some(project), "one");
+    }
+    let (alpha, beta) = (up(&mut s, "alpha"), up(&mut s, "beta"));
+    s.serve(&alpha, "ruled");
+    let (turn, _, _) = begin(&mut s, &beta);
+    let t = s.t();
+    s.core.restart_at_rest(t, &c("s")).unwrap();
+    s.drain();
+    assert!(s.ended.contains(&main) && s.ended.contains(&alpha));
+    assert!(!s.ended.contains(&beta), "its turn runs");
+    s.complete(&beta, &turn, "ruled");
+    assert!(s.ended.contains(&beta));
+}

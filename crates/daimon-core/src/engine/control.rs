@@ -585,7 +585,7 @@ impl Core {
             .and_then(|s| self.state.sessions.get(&s).cloned());
         if let Some(mut old) = previous.clone() {
             old.state = SessionState::Archived;
-            old.workspace = Some(conv.workspace.clone());
+            old.workspace = self.workspace(&conv.id);
             self.put_session(old.clone());
             self.close_attempts(&old.id);
             self.effect(Effect::End {
@@ -742,14 +742,15 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
-            // A chain this conversation began loses its human authority now,
-            // in the stop's own write: a result that arrives later (also
-            // after resume) never sends the next hop (#1634).
+            let family = core.family(conversation);
+            // A chain begun here loses its human authority now, in the stop's
+            // own write: a result that arrives later (also after resume)
+            // never sends the next hop (#1634).
             let chains: Vec<_> = core
                 .state
                 .consultations
                 .values()
-                .filter(|c| c.from == *conversation && !c.chain_revoked)
+                .filter(|c| family.contains(&c.from) && !c.chain_revoked)
                 .cloned()
                 .collect();
             for mut c in chains {
@@ -795,22 +796,11 @@ impl Core {
                     core.put_conversation(conv);
                 }
             }
-            // What it asked for and was not started yet never starts.
-            core.withdraw_topics(conversation);
-            core.drop_given_again(conversation);
-            // A check out for its goal's wait is part of what may still run.
-            core.cancel_checks(conversation);
-            for child in core.children_of(conversation) {
-                core.stop_from(core.now, &child, by, evidence)?;
-            }
-            if let Some(t) = core.live_turn_of(conversation) {
-                core.request_interrupt(&t, InterruptReason::Human);
-            } else if let Some(sid) = core.conversation(conversation)?.session {
-                // A request to continue that waits for a look: refused now.
-                core.release_held(&sid, "it was stopped before the guide was looked at");
+            for id in &family {
+                core.stop_work(id);
             }
             // "Stopped" is said only once the stop is confirmed (pump).
-            if !core.state.is_child(conversation) && core.family_runs(conversation) {
+            if core.family_runs(conversation) {
                 core.say_stopped_again(conversation);
                 core.notice_home(
                     conversation,
@@ -820,6 +810,23 @@ impl Core {
             }
             Ok(())
         })
+    }
+
+    /// Ends what a conversation that was just stopped runs and was to run.
+    fn stop_work(&mut self, id: &ConversationId) {
+        // What it asked for and was not started yet never starts.
+        self.withdraw_topics(id);
+        self.drop_given_again(id);
+        // A check out for its goal's wait is part of what may still run.
+        self.cancel_checks(id);
+        self.forget_cut(id);
+        let session = self.state.conversations.get(id).cloned();
+        if let Some(t) = self.live_turn_of(id) {
+            self.request_interrupt(&t, InterruptReason::Human);
+        } else if let Some(sid) = session.and_then(|c| c.session) {
+            // A request to continue that waits for a look: refused now.
+            self.release_held(&sid, "it was stopped before the guide was looked at");
+        }
     }
 
     /// Refuses what would go on beside something that was stopped and may run.
@@ -878,16 +885,15 @@ impl Core {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
             core.still_stopping(&conv)?;
-            for child in core.children_of(conversation) {
-                core.resume_from(core.now, &child, by.clone(), evidence)?;
-            }
             if let Some(stop) = conv.stop.take() {
                 core.found.remove(conversation);
+                // A project's worker begins once it has work.
+                for child in core.children_of(conversation) {
+                    let session = core.conversation(&child)?.session;
+                    session.map(|sid| core.ended_by_stop.remove(&sid));
+                }
                 let ended = conv.session.as_ref();
-                if ended.is_some_and(|sid| core.ended_by_stop.remove(sid))
-                    // A project's begins once it has work.
-                    && !core.state.is_child(conversation)
-                {
+                if ended.is_some_and(|sid| core.ended_by_stop.remove(sid)) {
                     core.restart_worker(conversation);
                 }
                 conv.automatic = crate::model::Automatic::default();
@@ -1399,7 +1405,7 @@ impl Core {
             .conversations
             .get(&session.conversation)
             .ok_or(ContinuationRefusal::Held)?;
-        if conv.stop.is_some()
+        if self.stopped(&conv.id)
             || self.ingress_owed.contains(&conv.id)
             || session.state != SessionState::Open
             || self.link(sid).leaving().is_some()
@@ -1604,7 +1610,7 @@ impl Core {
         goal.is_some_and(|g| {
             g.status == GoalStatus::Active && g.waiting.is_none() && g.braked.is_none()
         }) && conv.is_some_and(|c| {
-            c.stop.is_none() && c.session.as_ref().is_some_and(|s| !self.held(&c.id, s))
+            !self.stopped(&c.id) && c.session.as_ref().is_some_and(|s| !self.held(&c.id, s))
         }) && !self.brake_holds(conversation)
             && !self.cuts_stop(conversation)
     }
@@ -2089,7 +2095,7 @@ impl Core {
         // once: no goal and no forwarding.
         // So does one answering an arbiter consultation of another entry
         // (#1783 review), which its request says.
-        let arbiter_turn = conv.arbiter
+        let arbiter_turn = self.arbiter(&conv.id)
             || live.as_ref().is_some_and(|t| {
                 t.originals
                     .iter()
@@ -2119,7 +2125,7 @@ impl Core {
                 return refused(ControllerRefusal::OutOfScope);
             }
             // Stopped, or stopping: only the human's controls act.
-            if conv.stop.is_some() {
+            if self.stopped(&conv.id) {
                 return refused(ControllerRefusal::Paused);
             }
             // A message given again is for a paused goal alone: what else it
@@ -2821,7 +2827,19 @@ impl Core {
         }
         s.relocating_to = None;
         let conversation = s.conversation.clone();
+        if self.state.is_child(&conversation) {
+            // It is where its parent is, unless that one moved on meanwhile.
+            let there = self.workspace(&self.address_of(&conversation));
+            s.workspace = Some(workspace.clone()).filter(|w| Some(w) != there.as_ref());
+            self.put_session(s);
+            self.emit(EventKind::Relocated {
+                conversation,
+                workspace,
+            });
+            return;
+        }
         self.put_session(s);
+        self.projects_move(&conversation);
         if let Some(mut c) = self.state.conversations.get(&conversation).cloned() {
             // A session archived before they kept it worked where the
             // conversation is until this move, its first one since.

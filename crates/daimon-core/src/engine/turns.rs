@@ -128,6 +128,7 @@ impl Core {
                 ) {
                     s.state = SessionState::Open;
                 }
+                self.follow_parent(&mut s);
                 let relocating = s.relocating_to.clone();
                 self.put_session(s);
                 self.emit(EventKind::SessionState {
@@ -481,11 +482,7 @@ impl Core {
         // A stop, a hold or an interrupt requested before the adapter
         // prepared: nothing is committed. The turn is withdrawn (its originals
         // are proven unsent and wait) and the adapter drops what it prepared.
-        let stopped = self
-            .state
-            .conversations
-            .get(&t.conversation)
-            .is_some_and(|c| c.stop.is_some());
+        let stopped = self.stopped(&t.conversation);
         // A continuation is exposed only for the goal as it is now: active,
         // not waiting, at the revision it was checked against (a pause, a new
         // goal or a wait between Prepare and Prepared withdraws it).
@@ -1602,14 +1599,19 @@ impl Core {
         let wait = self.backoff(f.count);
         f.retry_at = Some(self.now.plus(wait));
         let reason: String = reason.chars().take(200).collect();
+        let project = |id| self.project_of(id).filter(|_| self.state.is_child(id));
         if f.count >= tell_from
             && let Some(s) = self.state.sessions.get(sid)
             && let Some(mut c) = self.state.conversations.get(&s.conversation).cloned()
             && !c.told_closed
+            && let ways = project(&c.id).map_or_else(
+                || "what you write waits, and I keep trying, at once when you write. If this goes on, /renew opens a new session.".into(),
+                |p| format!("what is asked about it waits, and I keep trying by myself. If this goes on, ask me here to renew project {p}: /renew is for this conversation only."),
+            )
             && self.notice_home(
                 &c.id,
                 Vec::new(),
-                format!("The session of this conversation does not open: {reason}. Nothing is lost: what you write waits, and I keep trying, at once when you write. If this goes on, /renew opens a new session."),
+                format!("The session of this conversation does not open: {reason}. Nothing is lost: {ways}"),
             )
         {
             c.told_closed = true;
@@ -1927,7 +1929,7 @@ impl Core {
             .state
             .conversations
             .values()
-            .filter(|c| c.stop.as_ref().is_some_and(|s| s.confirmed_at.is_none()))
+            .filter(|c| self.stopped(&c.id) && !self.stop_confirmed(&c.id))
             .filter_map(|c| Some((c.id.clone(), c.session.clone()?)))
             .collect();
         for (id, sid) in stopping {

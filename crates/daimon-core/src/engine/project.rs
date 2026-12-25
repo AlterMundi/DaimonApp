@@ -119,6 +119,7 @@ impl Core {
             since: self.now,
             wanted: None,
             aside: None,
+            cut: Vec::new(),
             renew: None,
         })
     }
@@ -734,8 +735,7 @@ impl Core {
     /// Whether an arbiter was asked without naming a project, which its
     /// answer says, also where the arbiter has one of its own.
     fn unnamed(&self, turn: &Turn) -> bool {
-        let rules = self.state.conversations.get(&turn.conversation);
-        let rules = rules.is_some_and(|c| c.arbiter);
+        let rules = self.arbiter(&turn.conversation);
         let arbiter = |o: &Original| {
             rules && (is_request(o) || matches!(o.author, Author::Session { .. }))
                 || matches!(o.author, Author::Session { arbiter: true, .. })

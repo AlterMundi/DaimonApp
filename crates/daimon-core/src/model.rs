@@ -2208,6 +2208,18 @@ pub enum FenceReason {
     },
 }
 
+impl FenceReason {
+    /// Whether the next worker may open the session: one that does not is
+    /// tried again later each time.
+    #[must_use]
+    pub const fn next_worker_opens(&self) -> bool {
+        matches!(
+            self,
+            Self::IdentityMismatch { .. } | Self::OpenFailed { .. } | Self::Uncertain { .. }
+        )
+    }
+}
+
 /// Lifecycle of a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -2258,7 +2270,8 @@ pub struct Session {
     /// adapter told it: named in the seed of the session that follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
-    /// Where it worked last, kept once archived.
+    /// Where it worked last, kept once archived. In a session that serves a
+    /// project's conversation: where it still is, once its parent moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     /// The session it took the conversation back from (`Core::bind_session`),
@@ -2465,6 +2478,10 @@ pub struct ConversationProject {
     /// and all of it stays, until this release starts again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aside: Option<Timestamp>,
+    /// What ran when it was set aside: given again afterwards, if its turn
+    /// was seen to stop and no person stopped it since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<OriginalId>,
     /// Why it opens a new session once nothing runs in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renew: Option<String>,
@@ -2497,7 +2514,9 @@ pub struct Conversation {
     pub session: Option<SessionId>,
     /// Session revision.
     pub revision: u64,
-    /// The human's stop, when stopped.
+    /// The human's stop, when stopped. A conversation kept for a project has
+    /// none of its own, nor a `workspace`, nor is it an `arbiter`: its
+    /// parent's are its own ([`crate::engine::Core::stopped`]).
     pub stop: Option<StopRecord>,
     /// Conversations it may consult (from signed membership, never a static
     /// list; F7). Updated by the membership module.
