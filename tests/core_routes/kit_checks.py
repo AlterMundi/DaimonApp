@@ -292,6 +292,9 @@ K103 A subagent that compacts is no compaction of its conversation: the core is
     asked for nothing, and the subagent is given nothing (#1914).
 K104 Codex may run the hooks of two compactions after the second: the core is told
     of two, not three, and gives back once (#1914).
+K105 The subagents of a conversation are given its project, each time one
+    starts, and those of a conversation without one are given nothing; a
+    harness that gives them nothing asks its session to pass it on (#1784).
 K97 A goal continuation gives the objective in full on the first one, after a
     compaction and on a new revision, and otherwise only its revision.
 
@@ -3996,6 +3999,26 @@ def k102(route):
             assert r['parts'] == [], r
 
 
+def k105(route):
+    """What the adapter keeps for the subagents, turn after turn."""
+    beta = {'id': 'beta', 'revision': 'r1', 'status': 'Where it stands.', 'brief': 'The criteria of beta.'}
+    with Agy((), route) as a:
+        a.open()
+        for tid, project in (('t1', beta), ('t2', beta), ('t3', None)):
+            prepare, commit = turn(tid, f'Work of {tid} [fixture:subagent]')
+            a.w.send({**prepare, **({'project': project} if project else {})})
+            a.w.send(commit)
+            assert answer(a.outcome(tid))
+            [prompt] = [t for t in history(a) if f'Work of {tid}' in t]
+            assert ('[Project beta: current context]' in prompt) == bool(project), prompt
+            by_hand = 'does not give this to your own subagents' in prompt
+            if route != 'acp-antigravity':
+                sub = a.record()['subagents'][-1]
+                assert not by_hand and ('The criteria of beta.' in sub if project else sub is None), (tid, sub)
+            else:
+                assert by_hand == bool(project), prompt
+
+
 def k97(route):
     objective = 'Ship one release for all topics, with the planner and executor the human chose'
     with Agy((), route) as a:
@@ -4833,6 +4856,8 @@ def main():
                      *((f'K103 {r}: a subagent that compacts is no compaction of its conversation',
                         lambda r=r: k103(r)) for r in ('codex', 'claude-sdk')),
                      ('K104 Codex: two compactions before the hook of either are two', k104),
+                     *((f"K105 {r}: the conversation's project goes to its subagents", lambda r=r: k105(r))
+                       for r in ('codex', 'claude-sdk', 'acp-antigravity')),
                      *((f'K97 {r}: a goal continuation gives the objective in full only when needed',
                         lambda r=r: k97(r)) for r in ('codex', 'claude-sdk')),
                      ('K83 a crash around an outcome leaves no file untold', k83),
