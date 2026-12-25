@@ -4,7 +4,7 @@ of its configuration; without them it does nothing.
   moves.allow        general and arbiters that may move too, as CHAT:THREAD. Without their name here they never do
   moves.stay         the Topics that do not move. Both lists have to be written, also empty
   moves.only         optional: the only Topics that may move, whatever the other lists say. For the first real ones: with it none else has leave
-  moves.models       {harness: the Topic whose settings one of that harness gets, NAME as in ~/.local/state/daimon-NAME}
+  moves.models       {harness: the Topic whose settings one of that harness gets, NAME as in ~/.local/state/daimon-NAME}; {CHAT:THREAD: NAME}: that Topic alone
   moves.transcripts  {harness: [directories where its native sessions are]}
   moves.own          {CHAT:THREAD: [more arguments of its own acceptance report: --own, --word ...]}, for one that is outside its class
   moves.sueno        the sueno.json of the memory kit, and
@@ -497,9 +497,9 @@ class Moves:
     def copies(self, session):
         return [p for root in self.known['transcripts'].get('claude', []) for p in pathlib.Path(root).glob(f'*/{session}.jsonl')]
 
-    def like(self, harness):
-        """The Topic whose settings it gets."""
-        name = self.conf['models'].get(harness)
+    def like(self, harness, key):
+        """The Topic whose settings it gets: one of its own, or that of its harness."""
+        name = self.conf['models'].get(key) or self.conf['models'].get(harness)
         if not name and self.off and harness == self.host.entry['conversation']['harness']:
             name = self.host.conf['model']  # one that never had a turn, as a new one opens
         if not name:
@@ -609,7 +609,7 @@ class Moves:
             if self.lives(session):
                 raise Passes('a process of this host still has its native session')
             v.update(harness=harness, goals=[{'whose': g['whose'], 'status': g['status']} for g in goals])
-            model = self.like(harness)
+            model = self.like(harness, key)
             self.memory.takes(self.memory.read()[2], key, self.state / f'daimon-t{key.split(":")[1]}/entry.json', model.entry['being'], harness, self.conf['transcripts'].get(harness))
             # The same files that its move would have, and the same way to judge them.
             shutil.rmtree(at / 'staged', ignore_errors=True)
@@ -723,7 +723,7 @@ class Moves:
             harness, session, reads, goals, sessions = self.goals(key)
             if self.lives(session):
                 raise Stays('a process of this host still has its native session')
-            model = self.like(harness)
+            model = self.like(harness, key)
             seed, bundle = at / 'seed/move.md', at / f'handover-{id}.json.gz'
             seed.parent.mkdir(mode=0o700, exist_ok=True)
             self.step(r, 'report')
