@@ -208,6 +208,11 @@ pub struct Sdk {
     /// over a restart of the worker; and the message that told it.
     cut_file: Option<PathBuf>,
     waking: Option<String>,
+    /// Where the wake-ups Claude has set are kept (`ScheduleWakeup`), as its
+    /// last Stop hook listed them; and those that ended with the process
+    /// before this one, until Claude is told.
+    wakes_file: Option<PathBuf>,
+    ended_wakes: Vec<Value>,
     /// A prompt written while Claude reads what a move cut: it goes once that
     /// native turn ends, so that neither turn takes the other's words.
     held: Option<Value>,
@@ -527,6 +532,10 @@ impl Sdk {
         self.proc = Some(p);
         self.workspace.clone_from(workspace);
         self.waking = None;
+        let kept = self.wakes_file.as_ref().and_then(|f| std::fs::read(f).ok());
+        self.ended_wakes = kept
+            .and_then(|kept| serde_json::from_slice(&kept).ok())
+            .unwrap_or_default();
         Ok(())
     }
 
@@ -571,6 +580,46 @@ impl Sdk {
             }
         }
         out
+    }
+
+    /// The timers Claude lists as a turn ends (seen in 2.1.354). A resumed
+    /// session brings those of `CronCreate` back by itself; one of
+    /// `ScheduleWakeup` (`loop`) ends with the process, and nobody says so.
+    fn keep_wakes(&mut self, listed: &Value) {
+        let (Some(file), Some(listed)) = (&self.wakes_file, listed.as_array()) else {
+            return; // It does not say: what was kept stays.
+        };
+        let wakes: Vec<_> = listed.iter().filter(|c| c["loop"] == true).collect();
+        let done = if wakes.is_empty() {
+            match std::fs::remove_file(file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else {
+            std::fs::write(file, json!(wakes).to_string())
+        };
+        if let Err(e) = done {
+            eprintln!("the wake-ups of Claude are not kept: {e}");
+        }
+    }
+
+    /// The answer to a prompt's hook: which wake-ups ended with the process
+    /// before, told once. The list goes with the next Stop hook.
+    fn tell_wakes(&mut self) -> Value {
+        let ended = std::mem::take(&mut self.ended_wakes);
+        if ended.is_empty() {
+            return json!({});
+        }
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let each = ended.iter().map(|w| {
+            let (at, prompt) = (text(&w["schedule"]), text(&w["prompt"]));
+            format!("- at `{at}` (cron, local time), with the prompt: {prompt}")
+        });
+        let each = each.collect::<Vec<_>>().join("\n");
+        let told = format!(
+            "Your process was started again since your last turn. What you had set with ScheduleWakeup ended with it and will not fire, unless it did before:\n{each}\nSet it again if it still serves. Timers of CronCreate go on."
+        );
+        json!({ "hookSpecificOutput": { "hookEventName": "UserPromptSubmit", "additionalContext": told } })
     }
 
     /// Tells a new Claude what a move cut (#1794), as Claude Code tells of
@@ -620,6 +669,10 @@ impl Sdk {
         self.pool = Pool::configured(&mut kit.args, &native)?;
         self.cut_file = Some(kit.args.state_dir.join(format!(
             "seat-cut-{}.json",
+            daimon_adapter_kit::journal::safe(&native)
+        )));
+        self.wakes_file = Some(kit.args.state_dir.join(format!(
+            "wake-ups-{}.json",
             daimon_adapter_kit::journal::safe(&native)
         )));
         if self.pool.is_some() {
@@ -1236,6 +1289,7 @@ impl Sdk {
                 }
                 match (r["subtype"].as_str(), r["callback_id"].as_str()) {
                     (Some("hook_callback"), Some("stop")) => {
+                        self.keep_wakes(&r["input"]["session_crons"]);
                         out.extend(self.said(&r["input"]["last_assistant_message"]));
                         if let Some(id) = v["request_id"].as_str() {
                             out.push(Native::StopHook(id.to_string()));
@@ -1246,7 +1300,8 @@ impl Sdk {
                     // whose background work woke the session.
                     (Some("hook_callback"), Some("prompt")) => {
                         out.extend(self.read(r["input"]["prompt"].as_str().unwrap_or_default()));
-                        self.respond(&v["request_id"], &json!({}));
+                        let told = self.tell_wakes();
+                        self.respond(&v["request_id"], &told);
                     }
                     (Some("hook_callback"), Some(id)) if id.starts_with("restore") => {
                         let part = id["restore".len()..].parse().unwrap_or(RESTORE_PARTS);
