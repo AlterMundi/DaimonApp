@@ -5,13 +5,16 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
+import time
 
 HOME = pathlib.Path.home()
 STATE = HOME / '.local/state'
 UNITS = HOME / '.config/systemd/user'
 # This file is RELEASES/REL/scripts/topic/releases.py, whatever link it was read by.
 RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES') or pathlib.Path(__file__).resolve().parents[3])
+COPIES = 3  # of core/ in a Topic: as the last releases that opened there left it
 MARK = '{release}'  # how a file of a Topic names the release that reads it; resolved only by that release's own programs
 
 
@@ -35,6 +38,30 @@ def keep(at, value):
         out.flush()
         os.fsync(out.fileno())
     new.replace(at / 'release.json')
+
+
+def copy_core(at, release):
+    """What a release writes of its own, as this one left it, with the entry stopped: core/ without workspace/, which is the work of the Topic and
+    has nothing of a release. In STATE/before/RELEASE, one of each and the last ones; the backup-* of before are not of here, and stay."""
+    core, before, part = at / 'core', at / 'before', at / 'copying-core'
+    if not core.is_dir():
+        return
+    for _ in range(3):
+        shutil.rmtree(part, ignore_errors=True)  # one that was cut is no copy
+        part.mkdir(mode=0o700)
+        done = subprocess.run(['cp', '-a', *(str(p) for p in sorted(core.iterdir()) if p.name != 'workspace'), str(part)], capture_output=True, text=True)
+        if not done.returncode:
+            break
+        time.sleep(1)  # an adapter that still ends takes its own file away
+    else:
+        shutil.rmtree(part, ignore_errors=True)
+        raise OSError(done.stderr.strip()[-200:])
+    before.mkdir(mode=0o700, exist_ok=True)
+    shutil.rmtree(before / release, ignore_errors=True)
+    part.rename(before / release)
+    os.utime(before / release)
+    for old in sorted(before.iterdir(), key=lambda p: p.stat().st_mtime)[:-COPIES]:
+        shutil.rmtree(old)
 
 
 def names(what, now):

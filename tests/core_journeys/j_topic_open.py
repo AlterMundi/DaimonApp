@@ -37,7 +37,7 @@ O3. a limit does not let one open: the person reads why in the Topic, once,
 O4. it does not open twice: one sentence, one alert, nothing lost, no unit
     left and no third try; `retry`, by hand, opens it on the release of then.
 O5. one that nobody uses is stopped and does not count; the next message opens
-    it again, with its conversation, and its old backups share their files. One
+    it again, with its conversation. One
     that keeps a message unsent is left running, never stopped and started.
 O6. with the switch off a Topic the person opens is the old engine's, as
     always, and the tick does nothing; a request to one a daimon created is
@@ -249,6 +249,8 @@ class Host:
             'relay_secret': str(s / 'relay.secret'), 'control_secret': str(s / 'control.secret'),
             'alerts': {**real['alerts'], 'command': [sys.executable, str(tools / 'alert.py'), str(self.alerts)], 'producer_id': 'daimon-journey',
                        'receiving_scope': 'body', 'resource_ref': 'daimon-journey'}}
+        for f in ('relay.secret', 'control.secret', 'seed.md'):
+            host_entry.private(s / f, 'k' * 48 + '\n')
         self.model()
         (self.units / 'daimon-model.service').write_text(f'''[Unit]
 Description=Model on the new core
@@ -364,8 +366,8 @@ WantedBy=default.target
         real, only = shutil.which(tool, path='/usr/bin:/bin'), 'case "$*" in *copying-*)' if tool == 'cp' else 'case x in x)'
         # Once there it stays: a script that runs keeps the path of its tools.
         act = ':'
-        if how:  # what it does first is done already when it waits: half a copy
-            act = 'echo "No space left on device" >&2; mkdir -p "$3"; exit 1' if how == 'fail' else f'mkdir -p "$3"; sleep {how}; rmdir "$3"' if tool == 'cp' else f'sleep {how}'
+        if how:
+            act = 'echo "No space left on device" >&2; exit 1' if how == 'fail' else f'sleep {how}'
         path.with_name(f'{tool}.new').write_text(f'#!/bin/bash\n{only} {act};; esac\nexec {real} "$@"\n')
         path.with_name(f'{tool}.new').chmod(0o755)
         path.with_name(f'{tool}.new').replace(path)
@@ -675,16 +677,14 @@ def o5():
         h.configure()
         time.sleep(3)
         assert not h.running('t60'), 'nothing waits for it: it stays stopped'
-        # On the release of then, with the backup of any change of release; and
-        # the old backups of its workspace become one copy on disk.
+        # On the release of then, with a copy of what the one before wrote. The
+        # backups of before are left as they are.
         h.used('core-two')
         at = h.state / 'daimon-t60'
-        for day in (1, 2, 3):
-            (at / f'backup-2026120{day}0000-core-x/workspace').mkdir(parents=True)
-            shutil.copy2(FLAG, at / f'backup-2026120{day}0000-core-x/workspace/big')
+        (at / 'backup-202612010000-core-x/workspace').mkdir(parents=True)
+        (at / 'core/workspace/mine').write_text('its own work')
         ask(x, h, 60, 'the second time', times=2)
-        backups = sorted(p.name for p in at.glob('backup-*'))
-        joined = [(at / b / 'workspace/big').stat().st_nlink for b in backups[:3]]
+        kept = [len(list(at.glob('backup-*'))), [p.name for p in at.glob('before/*')], sorted({'core.sqlite', 'workspace'} & {p.name for p in at.glob('before/*/*')}), (at / 'core/workspace/mine').exists()]
         with contextlib.closing(rw.sqlite3.connect(h.state / 'daimon-t60/core/core.sqlite')) as db:
             [originals] = db.execute("SELECT count(*) FROM docs WHERE kind = 'original'").fetchone()
         besides = len(posts(x, 60)) - 2
@@ -697,8 +697,8 @@ def o5():
         closed = h.do('close', 't60')
         counts = {'kept_and_left_alone': [closed.returncode, (h.home / 'units/daimon-t60').read_text() == pid and h.running('t60')],
                   'opened': len(h.record('t60')['opened']), 'originals': originals, 'said_besides': besides, 'alerts': h.told(),
-                  'backups': len(backups), 'joined': joined}
-        assert counts == {'kept_and_left_alone': [3, True], 'opened': 2, 'originals': 2, 'said_besides': 0, 'alerts': [], 'backups': 4, 'joined': [2, 2, 1]}, counts
+                  'kept': kept}
+        assert counts == {'kept_and_left_alone': [3, True], 'opened': 2, 'originals': 2, 'said_besides': 0, 'alerts': [], 'kept': [1, ['core-one'], ['core.sqlite'], True]}, counts
         report('O5 one nobody uses is stopped, and opens again with the next message', counts)
 
 
@@ -795,7 +795,7 @@ def o9():
         h.slow('cp', 'fail')
         h.used('core-two')
         wait('it goes on in the one before', lambda: (h.health('t60') or {}).get('release', {}).get('did_not_open'), 60)
-        after = {'release': h.release_of('t60'), 'backups': len(list(at.glob('backup-*')))}
+        after = {'release': h.release_of('t60'), 'backups': len(list(at.glob('before/*')))}
         assert after == {'release': ['core-one'] * 3, 'backups': 0}, after
         h.used('core-one')
         out = {'full_disk': after}
@@ -813,7 +813,7 @@ def o9():
             time.sleep(3)
             out[way] = {'answered_in_the_middle': early, 'answers': len(posts(x, 60, f'after the {way}')), 'opened': len(h.record('t60')['opened'])}
             assert out[way] == {'answered_in_the_middle': 0, 'answers': 1, 'opened': 1}, out[way]
-        assert not h.told() and len(list(at.glob('backup-*'))) == 2, h.told()
+        assert not h.told() and sorted(p.name for p in at.glob('before/*')) == ['core-one', 'core-two'], h.told()
         report('O9 a crossing, the way back and an opening never cut each other, and a failed copy leaves it as it was', out)
 
 
@@ -884,7 +884,10 @@ def o12():
         before = ran()
         h.used('core-two')
         looks = 0
-        while at_work():
+        def still():
+            with contextlib.suppress(OSError):  # it may leave the moment it ends
+                return at_work()
+        while still():
             assert ran() == before and h.running('t60'), h.release_of('t60')
             looks += 1
             time.sleep(0.5)

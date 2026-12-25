@@ -1178,7 +1178,6 @@ jobs:
           python3 -B scripts/topic_acceptance_test.py
           python3 -B scripts/topic/open_topic_test.py
           python3 -B scripts/topic/move_topic_test.py
-          python3 -B scripts/topic/dedupe_backups_test.py
           python3 -B scripts/topic/releases_test.py
           python3 -B scripts/topic/topic_unfinished_test.py
           python3 -B scripts/live_probes_test.py

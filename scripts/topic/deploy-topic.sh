@@ -122,4 +122,3 @@ if [ "$st" != open ]; then
   stopped || log "the entry did not stop"
   exit 1
 fi
-join_backups

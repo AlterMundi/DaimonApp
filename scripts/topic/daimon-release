@@ -17,8 +17,7 @@ import sys
 import tempfile
 import urllib.request
 
-HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import releases  # noqa: E402
 
 RECORD = 'v1-acceptance-record.json'
@@ -70,13 +69,7 @@ def use(release):
     new.replace(link)
     with open(releases.RELEASES / 'deploy-log.txt', 'a') as log:
         log.write(f'{datetime.datetime.now(datetime.UTC):%FT%TZ} current: {before} -> {release}\n')
-    print(f'{release} serves now, after {before}. {len(all_of_them)} Topics cross by themselves: daimon-release status', flush=True)
-    # Each crossing copies core/ whole. The copies of the crossings before share the files that are the same; none is deleted.
-    for name, at in all_of_them:
-        try:
-            subprocess.run(['nice', '-n', '19', sys.executable, '-I', str(HERE / 'dedupe_backups.py'), str(at), '--apply'], capture_output=True, timeout=240, check=True)
-        except subprocess.SubprocessError as e:
-            print(f'{name}: its old copies were not joined ({type(e).__name__}); the next `use` goes on')
+    print(f'{release} serves now, after {before}. {len(all_of_them)} Topics cross by themselves: daimon-release status')
 
 
 def look(topic):

@@ -9,10 +9,10 @@ what it has in the background and to end its turn; its goal stays as it is, and 
 It stops the Topic only if deploy-topic.sh --close finds it idle (exit 3 otherwise: run it again), copies core/, writes its files with no release in
 them, and starts it. When it does not open, its files are put back and the release of before is started, unless what the new one wrote cannot be read
 by it: then it stays stopped, and this says so. What it had is in STATE/before-current."""
-import datetime
 import fcntl
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -51,15 +51,16 @@ def cross(name):
         old.mkdir(mode=0o700)
         for p in files:
             shutil.copy2(p, old / p.name)
-        shutil.copytree(at / 'core', at / f'backup-{datetime.datetime.now(datetime.UTC):%Y%m%d%H%M%S}-core-{now}', symlinks=True)
+        ran = re.search(re.escape(str(releases.RELEASES)) + r'/(?!current/)([^/\s"]+)/', ''.join(p.read_text() for p in files))[1]
+        releases.copy_core(at, ran)
         for p in files:
             staged = at / f'{p.name}.next'
             shutil.copy2(p, staged)
             staged.write_text(releases.follows(name, p.read_text()))
         if deploy('--open') == 0:
             return f'{name}: follows `current`, on {now}', 0
-        # The release of before has no number for its state: whatever a release before this one could read wrong blocks.
-        blocked = releases.entry(now, 'rollback-check', at / 'entry.json')
+        # The state of the release of before (core-3f906962) is of number 1, which it cannot say.
+        blocked = releases.entry(now, 'rollback-check', at / 'entry.json', '--for', '1')
         for p in files:
             shutil.copy2(old / p.name, p)
         ctl('daemon-reload')

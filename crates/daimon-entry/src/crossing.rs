@@ -46,6 +46,9 @@ pub(crate) struct Refused {
     /// When `current` was set to it, in seconds.
     since: i64,
     why: String,
+    /// Nobody could take the conversation: it was left stopped.
+    #[serde(default)]
+    stopped: bool,
 }
 
 /// The crossing, as this entry sees it.

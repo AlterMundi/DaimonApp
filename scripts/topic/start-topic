@@ -9,11 +9,9 @@ nobody who can take it the Topic stays stopped, with its alert. Either way it is
 A Topic with no release that opened there has nobody to go back to: whoever opens it (deploy-topic.sh --open) sees that it does not.
 
 No lock is taken: systemd runs one of each, and whoever opens a Topic holds its lock while this starts."""
-import datetime
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -30,16 +28,6 @@ def say(text):
 
 def become(*argv, **env):
     os.execve(argv[0], [str(a) for a in argv], {**os.environ, **env})
-
-
-def copy_core(at, release):
-    """The whole core/, as it is with the entry stopped. One that was cut is no copy."""
-    if not (at / 'core').is_dir():
-        return
-    part = at / f'copying-core-{release}'
-    shutil.rmtree(part, ignore_errors=True)
-    subprocess.run(['cp', '-a', str(at / 'core'), str(part)], check=True, capture_output=True, text=True)
-    part.rename(at / f'backup-{datetime.datetime.now(datetime.UTC):%Y%m%d%H%M%S}-core-{release}')
 
 
 def serving(kept, now):
@@ -82,9 +70,9 @@ def choose(at, now):
         if why := releases.not_taken(now[0], at, wrote=before, tmp=at):
             return refuse(at, kept, now, why)
         try:
-            copy_core(at, now[0])
+            releases.copy_core(at, before)
         except (OSError, subprocess.SubprocessError) as e:
-            return refuse(at, kept, now, f'core/ could not be copied ({type(e).__name__})')
+            return refuse(at, kept, now, f'core/ could not be copied: {e}')
     releases.keep(at, {**kept, 'trying': {'release': now[0], 'since': now[1], 'tries': tries + 1}})
     say(f'{before} served until now; {now[0]}, try {tries + 1}')
     return now[0]
