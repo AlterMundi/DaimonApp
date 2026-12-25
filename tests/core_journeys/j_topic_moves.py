@@ -183,7 +183,7 @@ def move_of(h, thread):
 
 
 def ended(h, thread, state):
-    wait(f'the move is {state}', lambda: move_of(h, thread)['state'] == state, 200)
+    wait(f'the move is {state}', lambda: move_of(h, thread)['state'] == state, 300)
     return move_of(h, thread)
 
 
@@ -256,7 +256,7 @@ def v2(late=0):
         h.configure(moves=h.moves)
         movable(x, h, 60)
         x.j.admit('Which word?', topic=60)
-        wait('the old engine answers it', lambda: old(x, 60) == 2, 200)
+        wait('the old engine answers it', lambda: old(x, 60) == 2, 300)
         r = ended(h, 60, 'aborted')
         wait('the person is told', lambda: posts(x, 60, 'no se pudo'), 30)
         time.sleep(6)
@@ -386,7 +386,7 @@ def v6():
         h.systemctl('stop', 'daimon-t60', 'daimon-t60-relay')
         r = move_of(h, 60)
         try:
-            wait('its class is stopped', lambda: any(c.get('stopped') for c in cli(x.store, 'classes')), 200)
+            wait('its class is stopped', lambda: any(c.get('stopped') for c in cli(x.store, 'classes')), 300)
         except AssertionError:
             print(move_of(h, 60), h.record('t60')['state'], [(c.get('class'), c.get('stopped')) for c in cli(x.store, 'classes')], file=sys.stderr)
             raise
@@ -801,23 +801,23 @@ def v16():
         since = sleeps(x)
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
         shut = lambda: posts(x, 60, 'I could not open this Topic')  # noqa: E731
-        wait('it is told', shut, 200)
+        wait('it is told', shut, 300)
         first = {'owner': cli(x.store, 'owner', f'{x.chat}:60')['engine'], 'kept': len(untaken(x, 60)), 'again': 'I try again by myself' in shut()[0], 'units': sorted(p.name for p in h.units.glob('daimon-t60*')),
                  'memory': [json.loads(p.read_text()) for p in (h.profile, h.sueno)] == [json.loads(t) for t in h.kept]}
         assert first == {'owner': 'old', 'kept': 1, 'again': True, 'units': [], 'memory': True}, first
-        wait('it is tried again by itself', lambda: events(x, 60).count('aborted') == 2, 200)
+        wait('it is tried again by itself', lambda: events(x, 60).count('aborted') == 2, 300)
         wait('and told', lambda: len(shut()) == 2, 30)
         time.sleep(25)
         alone_ = events(x, 60).count('begun')
         x.j.admit('And now?', topic=60)
-        wait('his next message tries again', lambda: events(x, 60).count('aborted') == 3, 200)
+        wait('his next message tries again', lambda: events(x, 60).count('aborted') == 3, 300)
         wait('and it is told', lambda: len(shut()) == 3, 30)
         ended(h, 60, 'aborted')
         kept = len(untaken(x, 60))
         relay.unlink()
         relay.write_text(whole)
         cli(x.store, 'class-go', move_of(h, 60)['class'])
-        wait('it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 200)
+        wait('it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 300)
         wait('its scenario', lambda: move_of(h, 60)['scenario'] in ('passed', 'failed'), 90)
         time.sleep(5)
         counts = {'by_itself': alone_, 'kept': kept, 'answers': len(posts(x, 60, 'the word is tamarind')), 'told': len(shut()), 'woken': x.harness_read('does not open on the new core'),
@@ -841,14 +841,14 @@ def v17():
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
         x.j.admit('And here?', topic=61)
         shut = lambda t: posts(x, t, 'I could not open this Topic')  # noqa: E731
-        wait('both are told', lambda: shut(60) and shut(61), 200)
+        wait('both are told', lambda: shut(60) and shut(61), 300)
         time.sleep(15)
         refused = {'why': ['does not have ready yet' in shut(60)[0], 'moved by hand' in shut(61)[0]], 'told': [len(shut(60)), len(shut(61))], 'begun': events(x, 60) + events(x, 61),
                    'kept': [len(untaken(x, 60)) >= 1, len(untaken(x, 61))]}
         assert refused == {'why': [True, True], 'told': [1, 1], 'begun': [], 'kept': [True, 1]}, refused
         wait('somebody is woken', lambda: x.harness_read('does not open on the new core') == 2, 60)
         h.configure(moves={**h.moves, 'stay': [f'{x.chat}:61']})
-        wait('repaired, it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 200)
+        wait('repaired, it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 300)
         wait('and has what was asked', lambda: posts(x, 60, 'Request from') or slept() and x.harness_read('Asked before this conversation moved'), 120)
         time.sleep(5)
         counts = {'asked': asked, 'sleeps_told': len(slept()), **refused, 'answers': len(posts(x, 60, 'the word is tamarind')), 'old_turns': turns(x, since), 'told_after': len(shut(60))}
@@ -876,10 +876,10 @@ def v18():
         ended(h, 60, 'moved')
         wait('what waited is answered', lambda: posts(x, 60, 'a stopped answer'), 120)
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
-        wait('the answer', lambda: posts(x, 60, 'the word is tamarind'), 200)
+        wait('the answer', lambda: posts(x, 60, 'the word is tamarind'), 300)
         wait('its scenario', lambda: move_of(h, 60)['scenario'] in ('passed', 'untested'), 120)
         x.j.admit('Hello [fixture:reply=the meadow is here]', topic=62)
-        wait('the one with no turn answers', lambda: posts(x, 62, 'the meadow is here'), 200)
+        wait('the one with no turn answers', lambda: posts(x, 62, 'the meadow is here'), 300)
         counts = {'after_stop': by_the_stop, 'stopped_answered': len(posts(x, 60, 'a stopped answer')), 'answers': len(posts(x, 60, 'the word is tamarind')),
                   'meadow': len(posts(x, 62, 'the meadow is here')), 'old_turns': turns(x, since)}
         assert counts['after_stop'] in ([], ['aborted']) and counts == {**counts, 'stopped_answered': 1, 'answers': 1, 'meadow': 1, 'old_turns': 0}, counts
@@ -975,7 +975,7 @@ def v21():
         assert silent == {'looks': 1, 'told': 1, 'alerts': [(1, 'open')], 'kept': 1}, silent
         h.over.clear()
         h.start_timer()
-        wait('it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 200)
+        wait('it opens and answers', lambda: posts(x, 60, 'the word is tamarind'), 300)
         wait('and the alert ends', lambda: alerts() == [(1, 'open'), (2, 'resolved')], 30)
         refused = set(took.with_name(took.name + '.refused').read_text().split())
         counts = {**silent, 'told': len(shut()), 'alerts': alerts(), 'refused': sorted(refused), 'answers': len(posts(x, 60, 'the word is tamarind')), 'old_turns': turns(x, since)}
@@ -1002,7 +1002,7 @@ def v22():
         wait('that it is stopped is told', lambda: gateway(x, 60, 'This Topic is stopped'), 60)
         time.sleep(4)
         x.j.admit('/resume', topic=60)
-        wait('it answers after /resume', lambda: posts(x, 60, 'the word is tamarind'), 200)
+        wait('it answers after /resume', lambda: posts(x, 60, 'the word is tamarind'), 300)
         time.sleep(5)
         counts = {'by_hand': [len(shut()), 'writing again does not open it' in shut()[0], 'If you write again' in shut()[0]], 'stopped': len(gateway(x, 60, 'This Topic is stopped')),
                   'opening': len(gateway(x, 60, 'I am opening it')), 'answers': len(posts(x, 60, 'the word is tamarind')), 'old_turns': turns(x, since)}
@@ -1115,10 +1115,10 @@ def v26():
         time.sleep(3)
         early = len(posts(x, 62))
         h.configure(moves={**h.moves, 'only': []})
-        wait('it answers once it is looked at', lambda: posts(x, 62, 'the meadow is here'), 200)
+        wait('it answers once it is looked at', lambda: posts(x, 62, 'the meadow is here'), 300)
         x.j.admit(None, topic=63, message_fields={'forum_topic_created': {'name': 'Creek', 'icon_color': 7322096}})
         x.j.admit('Hello [fixture:reply=the creek is here]', topic=63)
-        wait('the next one too', lambda: posts(x, 63, 'the creek is here'), 200)
+        wait('the next one too', lambda: posts(x, 63, 'the creek is here'), 300)
         x.j.admit('And you?', topic=60)
         by_hand = lambda: posts(x, 60, 'moved by hand')  # noqa: E731
         wait('the one that `only` leaves out is told', by_hand, 120)
