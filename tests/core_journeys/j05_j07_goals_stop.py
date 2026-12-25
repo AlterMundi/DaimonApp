@@ -170,7 +170,10 @@ def stop_confirmed_late():
         e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']))
         e.bot.send(*TOPIC, '/stop')
         e.wait('stopping visible', lambda o: any(m['text'].startswith('Stopping') for m in e.bot.messages(*TOPIC)))
-        refused = e.control('topic', 'resume')
+        # Until its other store has the stop too, the test entry refuses with the error of a store.
+        said = []
+        e.wait('the stop in both stores', lambda o: said.append(e.control('topic', 'resume')) or said[-1].get('error') != 'adapter process')
+        refused = said[-1]
         assert 'still stopping: the current turn was asked to stop' in refused.get('error', ''), refused
         e.bot.send(*TOPIC, '/resume')
         e.wait('the refusal visible', lambda o: any(m['text'].startswith('Not resumed: the current turn') for m in e.bot.messages(*TOPIC)))
