@@ -158,8 +158,14 @@ def movable(x, h, *threads):
     def leave():
         with contextlib.closing(sqlite3.connect(x.store)) as db:
             return {k for k, in db.execute("SELECT substr(key, 10) FROM meta WHERE key LIKE 'may_move:%'")}
+
+    def measured(t):
+        # Leave from before the last turn is taken back when the next tick measures again, and a message then goes to the old engine.
+        [(turn,)] = x.j.row(f'SELECT max(t.id) FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.thread_id={t}')
+        path = h.state / f'daimon-open-topic/moves/{t}/verdict.json'
+        return path.exists() and json.loads(path.read_text()).get('turn') == turn
     try:
-        wait('they may move', lambda: leave() >= {f'{x.chat}:{t}' for t in threads}, 90)
+        wait('they may move', lambda: all(map(measured, threads)) and leave() >= {f'{x.chat}:{t}' for t in threads}, 90)
     except AssertionError:
         print(h.do('moves').stdout, file=sys.stderr)
         raise
