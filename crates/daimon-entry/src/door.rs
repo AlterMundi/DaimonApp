@@ -541,7 +541,7 @@ mod tests {
         record(&dir, &request("r1"));
         dir.ledger(|s| s.assign(&ConversationKey::new("100:7"), Engine::New, 2));
         let later = |s: &mut FlagStore| {
-            let mut o = s.obligation("r1")?.expect("r1");
+            let mut o = s.obligation("r1")?.unwrap_or_else(|| panic!("no r1"));
             (o.id, o.instruction) = ("r2".into(), "i-r2".into());
             s.register_obligation(&o, 3)?;
             let r = request("r2");
