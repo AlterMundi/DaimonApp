@@ -443,7 +443,7 @@ def v7():
         back = replaced(h, 'bin/daimon-reference-adapter', '#!/bin/sh\ncase "$*" in *--check-config*) exit 0;; esac\nexit 1\n')
         x.j.admit('Which word? [fixture:reply=the word is tamarind]', topic=60)
         r = ended(h, 60, 'moved')
-        wait('the person is told', lambda: posts(x, 60, 'no pudo abrirse'), 240)
+        wait('the person is told', lambda: posts(x, 60, 'no pudo abrirse'), 360)
         wait('its class is stopped', lambda: move_of(h, 60)['scenario'] == 'failed', 60)
         wait('whoever repairs has a turn', lambda: x.harness_read('there is no way back'), 60)
         time.sleep(6)

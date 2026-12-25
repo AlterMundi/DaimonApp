@@ -114,9 +114,9 @@ systemctl --user start daimon-$N; tries=30  # its relay is started first by star
 settled() { python3 -I -c "import json,sys;r=json.load(open('$S/release.json'));sys.exit(not r.get('opened') or 'trying' in r)" 2>/dev/null; }
 for i in $(seq 1 120); do
   sleep 3; st=$(state)
-  settled && { [ "$st" = open ] && break; [ $i -ge $tries ] && break; }
+  [ "$st" = open ] && settled && break
   case "$(systemctl --user show -p ActiveState --value daimon-$N)" in inactive|failed) break;; esac # nobody starts it again
-  [ $i -ge 40 ] && ! grep -q '"trying"' "$S/release.json" 2>/dev/null && break
+  [ $i -ge $tries ] && [ "$st" != open ] && ! grep -q '"trying"' "$S/release.json" 2>/dev/null && break
 done
 [ "$st" = open ] && ! settled && st=did-not-stay-open
 [ "$st" = open ] && { adapter_up || st=adapter-does-not-stay; }
