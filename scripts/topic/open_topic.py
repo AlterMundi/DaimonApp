@@ -22,10 +22,11 @@ the first step: STATE/daimon-tTHREAD/opening.json. A tick goes on with every one
   closed    stopped, nobody used it. What comes next opens it again
   gone      the person deleted the Topic
 
-While one act on a Topic goes on (an opening, an upgrade, a way back, a stop) its lock is held and no other starts: deploy-topic.sh takes the same.
+While one act on a Topic goes on (an opening, a stop) its lock is held and no other starts: deploy-topic.sh takes the same.
 
 OFF unless its configuration exists (default ~/.config/daimon-core/open-topic.json):
-  model        the Topic (daimon-MODEL) whose files it takes: the new one runs the same release, harness, tools and settings
+  model        the Topic (daimon-MODEL) whose files it takes: the new one has the same harness, tools and settings. Its release is the one of `current`,
+               as every Topic's, whether the model has crossed to it or not
   gateway      the old engine's gateway.toml, and
   old_store    its store, read only: the requests it keeps for a Topic, and what scripts/topic_acceptance.py reads
                A new Topic is on the harness of that model, which has to be the one that the owner gives new Topics (`new_topic_harness` of
@@ -45,8 +46,8 @@ How many run is not a number set here: one opens while the machine has room for 
 one that runs and uses less still has the rest of that kept for it. One that uses more has nothing more kept: what it holds is not available
 already, and `memory_gb` is for what grows from there. Its disk is taken to be that of the largest.
 
-One that opens again keeps its own files. It opens on the release the model runs now only if the release that wrote its state lets that one
-take it (`daimon-entry rollback-check`); otherwise on the one it ran.
+One that opens again keeps its own files. It opens on the release of `current` if that one can take its state; otherwise on the last one that opened
+there (start-topic).
 
 Before one starts, it passes the gate of a birth: the acceptance report of this release for this Topic, which stays in its directory
 (acceptance.json) with its verdict. A row of the catalog not shown yet is open at its birth and does not hold it; the Topic is told what it lacks by
@@ -78,19 +79,19 @@ import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import move_topic  # noqa: E402
+import releases  # noqa: E402
 from owed import owed  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 HOME = pathlib.Path.home()
 STATE = HOME / '.local/state'
 UNITS = HOME / '.config/systemd/user'
-RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES', '/srv/development/debian/releases/daimon-core'))
+RELEASES = releases.RELEASES
 DEFAULTS = {'drop': [], 'memory_gb': 10, 'disk_gb': 55, 'topic_gb': 2, 'idle_days': 14, 'ports': [18840, 18999]}
 TRIES, DAY, GB = 2, 86400, 1024 ** 3
 FALLS = 3  # one that opened and stopped so often in a day is not opened again by itself
 TAKES = 600  # seconds that one that opened may take to give the harness what came
 POSTS, AGAIN = 3, 600  # a sentence that Telegram refuses is tried so often, this far apart
-BLOCKED = 5  # deploy-topic.sh: what it ran last does not let this release take over
 SAYS = {
     'full': ('Lo que llegó a este Topic quedó guardado. Todavía no puedo abrirlo: {es}. Se abre solo y respondo cuando se pueda; no hace falta repetirlo.',
              'What came to this Topic is kept. I cannot open it yet: {en}. It opens by itself and I answer when it can; there is no need to repeat it.'),
@@ -160,12 +161,8 @@ class Host:
         self.notes = []  # what does not agree in the configuration and holds nothing back, for the same alert
         self.model = STATE / f'daimon-{self.conf["model"]}'
         self.entry = json.loads((self.model / 'entry.json').read_text())
-        found = re.fullmatch(re.escape(str(RELEASES)) + r'/([^/]+)/bin/[^/]+', self.entry['adapter']['program'])
-        if not found:
-            raise Broken(f'the model {self.conf["model"]} does not run a release of {RELEASES}')
-        self.release = found[1]
-        if (RELEASES / self.release).is_symlink():
-            raise Broken(f'the model {self.conf["model"]} runs {self.release}, which is a link: name the release')
+        # The one that `current` names: every Topic opens on it, whatever the others still run.
+        self.release = releases.current()[0]
         self.flag = [RELEASES / self.release / 'bin/daimon-engine-flag', self.entry['flag_store']]
         self.chat = self.entry['conversation']['id'].split(':')[0]
         self.relay = (UNITS / f'daimon-{self.conf["model"]}-relay.service').read_text()
@@ -320,16 +317,15 @@ class Host:
                 return str(port), str(port + 1)
         raise Refused('no free ports')
 
-    def stage(self, name, at, record, release, like=None, handover=None):
-        """Its configuration, its list of servers and its units, beside the live ones: what deploy-topic.sh --open installs.
+    def stage(self, name, at, record, like=None, handover=None):
+        """Its configuration, its list of servers and its units, beside the live ones: what deploy-topic.sh --open installs. None names a release.
         One that moves is `like` another model, and starts held under its `handover`."""
         like = like or Model(self.conf['model'])
         key, title, model = record['conversation'], record['name'] or name, like.name
         files = ['entry.json', 'mcp-servers.json', f'daimon-{name}-relay.service', f'daimon-{name}.service']
         if (record['opened'] or record.get('moved')) and (at / 'entry.json').exists():
-            # It ran before: its own files, on this release. One that never did is made from the model again on each attempt.
+            # It ran before: its own files. One that never did is made from the model again on each attempt.
             text = {f: (self.unit(at, f) if f.endswith('.service') else at / f).read_text() for f in files}
-            text = {f: re.sub(re.escape(str(RELEASES)) + r'/[^/ "]+/', f'{RELEASES}/{release}/', t) for f, t in text.items()}
         else:
             thread, (relay, status) = key.split(':')[1], self.ports(at)
             theirs = [like.entry['conversation']['id'].split(':')[1], *(like.entry[k].split(':')[-1].split('/')[0] for k in ('telegram', 'status'))]
@@ -362,7 +358,6 @@ class Host:
                     t = t.replace(f'127.0.0.1:{theirs[1]}/', f'127.0.0.1:{relay}/').replace(f'"127.0.0.1:{theirs[2]}"', f'"127.0.0.1:{status}"')
                 if f.endswith('.service'):
                     t = re.sub(r'(?m)^Description=.*$', f'Description={"Telegram relay of " if "relay" in f else ""}Topic {name} on the new core', t)
-                    t = re.sub(re.escape(str(RELEASES)) + r'/[^/ ]+/', f'{RELEASES}/{release}/', t)
                     t = t.replace(f'127.0.0.1:{theirs[1]} ', f'127.0.0.1:{relay} ').replace(f'--thread {theirs[0]} ', f'--thread {thread} ')
                 # Its own identity whole, or none: with another's, it would write in that one's Topic.
                 if left := [v for v, m in zip(theirs, mine) if v != m and re.search(rf'(?<!\d){v}(?!\d)', t)] + re.findall(rf'daimon-{re.escape(model)}(?![A-Za-z0-9_])', t):
@@ -376,17 +371,16 @@ class Host:
             private(at / 'relay.env', f'THREAD={thread}\n')
         (at / 'door').mkdir(mode=0o700, exist_ok=True)
         for f, t in text.items():
-            private(at / f'{f}.next-{release}', t)
+            private(at / f'{f}.next', releases.follows(name, t))
 
     @staticmethod
     def unit(at, f):
         """One that was stopped keeps its units; of one that did not open, the staged ones are left."""
         if (UNITS / f).exists():
             return UNITS / f
-        staged = sorted(at.glob(f'{f}.next-*'), key=lambda p: p.stat().st_mtime)
-        if not staged:
+        if not (staged := at / f'{f}.next').exists():
             raise Refused(f'{f} is not there, installed or staged')
-        return staged[-1]
+        return staged
 
     def of_the_owner(self):
         """Whether a new Topic is born on the harness that the owner gives new ones. One that is not is served, and it is said."""
@@ -412,20 +406,20 @@ class Host:
             pass
         key = f'{self.chat}:{2 ** 40}'  # no Topic has this number
         private(at / 'common-entry.json', json.dumps({**{k: v for k, v in self.entry.items() if k not in self.conf['drop']}, 'conversation': {**self.entry['conversation'], 'id': key}}))
-        done = self.report(key, at / 'common-entry.json', at / 'common.json', self.release, 'common')
+        done = self.report(key, at / 'common-entry.json', at / 'common.json', 'common')
         private(at / 'common.verdict', json.dumps({'release': self.release, 'on': on, 'next': int(time.time()) + DAY // 2, 'passed': done.returncode == 0,
                                                    'said': (done.stdout + done.stderr).strip()[-40000:]}, indent=1) + '\n')
 
-    def report(self, key, entry, out, release, given_to, *more):
+    def report(self, key, entry, out, given_to, *more):
         # The release's own, never another: a class is only as good as the report that measures it.
-        return run(sys.executable, '-B', RELEASES / release / 'scripts/topic_acceptance.py', key, *(['--for', given_to] if given_to else []), '--entry', entry, '--flag', RELEASES / release / 'bin/daimon-engine-flag', '--store', self.conf['old_store'],
+        return run(sys.executable, '-B', RELEASES / self.release / 'scripts/topic_acceptance.py', key, *(['--for', given_to] if given_to else []), '--entry', entry, '--flag', RELEASES / self.release / 'bin/daimon-engine-flag', '--store', self.conf['old_store'],
                    '--gateway', self.conf['gateway'], '--out', out, *more, timeout=300)
 
-    def accept(self, at, key, release):
+    def accept(self, at, key):
         """The gate, for a Topic at its birth. Its report and its verdict stay."""
         out = at / 'acceptance.json'
-        done = self.report(key, at / f'entry.json.next-{release}', out, release, 'birth')
-        private(at / 'acceptance.verdict', json.dumps({'release': release, 'at': int(time.time()), 'passed': done.returncode == 0,
+        done = self.report(key, at / 'entry.json.next', out, 'birth')
+        private(at / 'acceptance.verdict', json.dumps({'release': self.release, 'at': int(time.time()), 'passed': done.returncode == 0,
                                                        'said': (done.stdout + done.stderr).strip()[-40000:]}, indent=1) + '\n')
         if done.returncode or not out.is_file():
             raise Refused('the acceptance report did not pass (acceptance.verdict)')
@@ -527,7 +521,7 @@ class Host:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                return False  # another act on it goes on: an upgrade, a way back, or what is left of a tick that was cut
+                return False  # another act on it goes on: a stop, or what is left of a tick that was cut
             # Read only now: whoever had the lock may have changed all of it.
             if (at / 'opening.json').exists():
                 record = json.loads((at / 'opening.json').read_text())
@@ -587,17 +581,11 @@ class Host:
         record.update(state='opening', tries=record['tries'] + 1, since=int(time.time()), release=self.release, asked=False)
         self.keep(at, record)
         try:
-            done = None
-            # What it ran is what it opens on when that does not let the release of now take its state.
-            for release in dict.fromkeys((self.release, was(at) or self.release)):
-                if not runs:
-                    self.stage(name, at, record, release)
-                    if not record.get('moved'):  # it passed the gate of a move
-                        self.accept(at, record['conversation'], release)
-                    record['release'] = release
-                done = self.deploy(release, '--open', name, lock=lock)
-                if done.returncode != BLOCKED:
-                    break
+            if not runs:
+                self.stage(name, at, record)
+                if not record.get('moved'):  # it passed the gate of a move
+                    self.accept(at, record['conversation'])
+            done = self.deploy('--open', name, lock=lock)
             if done.returncode:
                 raise Refused(f'deploy-topic.sh: {(done.stdout + done.stderr).strip()[-600:]}')
         except (Refused, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
@@ -611,7 +599,7 @@ class Host:
             return True
         record.update(state='open', opened=[*record['opened'], int(time.time())][-20:], tries=0, why=None)
         self.keep(at, record)
-        print(f'{name}: open with {record["release"]}')
+        print(f'{name}: open')
         return True
 
     def unused(self):
@@ -638,7 +626,7 @@ class Host:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return subprocess.CompletedProcess([], 4, f'{name}: another act on it goes on\n', '')
-            done = self.deploy(was(at) or self.release, '--close', name, lock=lock.fileno())
+            done = self.deploy('--close', name, lock=lock.fileno())
             if done.returncode == 0:
                 record = json.loads((at / 'opening.json').read_text())
                 self.keep(at, {**record, 'state': 'closed'})
@@ -654,13 +642,6 @@ def left(at):
     """What its entry, which does not run, had begun and not finished: nobody else goes on with it."""
     owes = owed(at / 'core/core.sqlite')
     return owes['not_taken'] + owes['turns']
-
-
-def was(at):
-    """The release that its files name: what ran it last."""
-    with contextlib.suppress(OSError, ValueError, KeyError):
-        found = re.fullmatch(re.escape(str(RELEASES)) + r'/([^/]+)/bin/[^/]+', json.loads((at / 'entry.json').read_text())['adapter']['program'])
-        return found and found[1]
 
 
 # ---- alerts --------------------------------------------------------------

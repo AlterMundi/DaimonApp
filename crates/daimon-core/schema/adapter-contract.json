@@ -478,6 +478,26 @@
           "type": "object"
         },
         {
+          "description": "Answer to [`Request::Rest`] (1.27).",
+          "properties": {
+            "event": {
+              "const": "rests",
+              "type": "string"
+            },
+            "runs": {
+              "description": "What still runs, in words for a person; also that the adapter\ncannot tell. Without it nothing runs: evidence of the harness\nnow, never an assumption.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "event"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The goal was mirrored.",
           "properties": {
             "event": {
@@ -2696,6 +2716,19 @@
             "op",
             "order",
             "on"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contract 1.27: this core would leave for another release. Say what the\nharness runs that would end or be lost with this worker. Changes\nnothing. Answered by [`AdapterEvent::Rests`].",
+          "properties": {
+            "op": {
+              "const": "rest",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
           ],
           "type": "object"
         },

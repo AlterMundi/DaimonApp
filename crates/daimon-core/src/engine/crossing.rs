@@ -150,7 +150,8 @@ impl Core {
 
     /// Whether the host leaves now, asked at the end of each of its steps:
     /// nothing comes between this and its end.
-    pub(crate) fn leaves(&self) -> bool {
+    #[must_use]
+    pub fn leaves(&self) -> bool {
         self.wanted()
             && self.crossing_waits().is_none()
             && (self.config.successor.as_ref()).is_some_and(|s| s.closes())

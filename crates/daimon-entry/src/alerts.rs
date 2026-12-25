@@ -19,6 +19,10 @@
 //!   served), or there is no valid revision and the entry refuses to start
 //!   ([`startup_refused`]: opened before the refusal, resolved by the next
 //!   start that serves);
+//! - `release_behind`: a day after `current` was set this entry still runs
+//!   another release (crossing.rs); it says what it waits for;
+//! - `release_refused`: the release that `current` names did not open here:
+//!   the one before serves, or nothing does ([`not_opened`]);
 //! - `loop_brake`: the loop brake paused the conversation or its goal;
 //! - `harness_version`: the harness runs a version other than the one its
 //!   adapter was qualified with, by the adapter's own report. The turns run;
@@ -136,6 +140,8 @@ pub(crate) enum Kind {
     LoopBrake,
     GoalRecovery,
     MatrixBody,
+    ReleaseBehind,
+    ReleaseRefused,
 }
 
 impl Kind {
@@ -148,6 +154,8 @@ impl Kind {
             Kind::LoopBrake => "loop_brake",
             Kind::GoalRecovery => "goal_recovery",
             Kind::MatrixBody => "matrix_body",
+            Kind::ReleaseBehind => "release_behind",
+            Kind::ReleaseRefused => "release_refused",
         }
     }
 }
@@ -498,6 +506,14 @@ fn summary(kind: Kind, reason: &str, name: &str) -> (String, String) {
         Kind::MatrixBody => (
             format!("The Matrix body of the new-core topic {name} is not verified: {reason}. Its conversation goes on; it writes no memory and neither reads nor sends the tribe's messages."),
             "Inspect the body's messaging grant and its Matrix runtime (the matrix_chat custody of the topic's MCP list). The topic checks it again every few seconds and comes back by itself; no restart is needed.".into(),
+        ),
+        Kind::ReleaseBehind => (
+            format!("The new-core topic {name} has not crossed to the release that serves the others in a day: {reason}. It goes on working."),
+            "Look at what it waits for (`daimon-release status`). It crosses by itself between two turns once that is over; end that work if it never will be.".into(),
+        ),
+        Kind::ReleaseRefused => (
+            format!("The new-core topic {name} is not on the release that serves the others: {reason}."),
+            "Look at the log of its unit. `daimon-release status` says whether it goes on with the release before or is stopped. It is tried again when `daimon-release use` sets a release again.".into(),
         ),
         Kind::LoopBrake => (
             format!("The loop brake paused the new-core topic {name} or its goal (repetition or spend without progress)."),
@@ -982,6 +998,7 @@ pub(crate) fn run(
     flag: &Flag,
     identity: Option<&Arc<Identity>>,
     reports: &Arc<Reports>,
+    crossing: Option<&crate::crossing::Crossing>,
     mut state: State,
 ) {
     let id = config.conversation.id.clone();
@@ -1039,6 +1056,16 @@ pub(crate) fn run(
             None => (next.active.get(&Kind::MatrixBody)).and_then(|open| open.reason.clone()),
         };
         found.extend(body.map(|why| (Kind::MatrixBody, why)));
+        found.extend(crossing.and_then(|c| c.failing(handle, at)).map(
+            |(refused, why)| {
+                let kind = if refused {
+                    Kind::ReleaseRefused
+                } else {
+                    Kind::ReleaseBehind
+                };
+                (kind, why)
+            },
+        ));
         decide(a, &topic, &mut next, &found, newest, at);
         if let (Some(open), Some(report)) = (next.active.get_mut(&Kind::HarnessVersion), harness) {
             open.harness = report["harness"].as_str().map(str::to_string);
@@ -1084,6 +1111,39 @@ pub(crate) fn run(
 /// stays owed. The next start that serves resolves it; one that refuses
 /// again opens nothing new.
 pub(crate) fn startup_refused(config: &Config, a: &AlertsConfig, flag: &Flag, why: &str) {
+    eprintln!("daimon-entry: the standing identity refuses the start: {why}");
+    let why = "standing_identity_unreadable".into();
+    unserved(config, a, flag, Kind::Identity, why);
+}
+
+/// `daimon-entry not-opened CONFIG WHY`: `start-topic` leaves the Topic
+/// stopped, as no release can take it, and nothing else would say so.
+pub(crate) fn not_opened(args: &[String]) -> i32 {
+    let done = (|| {
+        let [path, why] = args else {
+            return Err("usage: daimon-entry not-opened <config.json> WHY".into());
+        };
+        let config = Config::read(std::path::Path::new(path))?;
+        let a = config.alerts.as_ref().ok_or("no alerts are configured")?;
+        let store = daimon_engine_flag::FlagStore::open(&config.flag_store);
+        let store = store.map_err(|e| e.to_string())?;
+        let key = ConversationKey::new(&config.conversation.id);
+        let _writer = crate::writer_lock(&config.flag_store, &key)?;
+        let flag = Flag(std::sync::Mutex::new(store));
+        unserved(&config, a, &flag, Kind::ReleaseRefused, why.clone());
+        Ok::<(), String>(())
+    })();
+    done.map_or_else(
+        |e| {
+            eprintln!("daimon-entry not-opened: {e}");
+            1
+        },
+        |()| 0,
+    )
+}
+
+/// Opens an episode of a conversation that nobody serves now.
+fn unserved(config: &Config, a: &AlertsConfig, flag: &Flag, kind: Kind, why: String) {
     let mut state = match load(config) {
         Ok(s) => s,
         Err(e) => {
@@ -1098,12 +1158,11 @@ pub(crate) fn startup_refused(config: &Config, a: &AlertsConfig, flag: &Flag, wh
         general: a.general.as_deref().filter(|g| *g != id),
     };
     let mut found = Failing::new();
-    found.insert(Kind::Identity, "standing_identity_unreadable".into());
+    found.insert(kind, why);
     // What else was in progress stays so: the conversation was not observed.
     for kind in state.active.keys() {
         found.entry(*kind).or_insert_with(|| "continuing".into());
     }
-    eprintln!("daimon-entry: the standing identity refuses the start: {why}");
     decide(a, &topic, &mut state, &found, None, now());
     if let Err(e) = save(config, &state) {
         eprintln!("daimon-entry: alerts state not written, nothing delivered: {e}");

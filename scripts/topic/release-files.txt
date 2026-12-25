@@ -1,3 +1,7 @@
+scripts/topic/first-crossing.py
+scripts/topic/start-topic
+scripts/topic/daimon-release
+scripts/topic/releases.py
 scripts/topic/open_topic.py
 scripts/topic/move_topic.py
 scripts/topic/move_dry.py
@@ -6,7 +10,6 @@ scripts/topic/deploy-topic.sh
 scripts/topic/topic-switch.sh
 scripts/topic/topic-unfinished.py
 scripts/topic/claude-unfinished.py
-scripts/topic/way-back-ok.py
 scripts/topic/dedupe_backups.py
 scripts/topic_acceptance.py
 scripts/continuity_close.py

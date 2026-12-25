@@ -1,0 +1,250 @@
+//! The crossing to another release between two turns: the same question as a
+//! worker's restart, then the word of the adapter; with it nothing more is
+//! taken from the queue, and without it nothing is held.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use common::{Sim, c, caps, config, human};
+use daimon_core::contract::{AdapterEvent, ContinuationDecision, ContinuationRefusal, Request};
+use daimon_core::ids::{RequestId, SessionId};
+use daimon_core::{CoreConfig, Store, Successor};
+
+#[derive(Debug, Default)]
+struct Link {
+    other: AtomicBool,
+    reads: AtomicBool,
+}
+
+impl Successor for Link {
+    fn wanted(&self) -> bool {
+        self.other.load(Ordering::Relaxed)
+    }
+    fn waits(&self) -> Option<String> {
+        (self.reads.load(Ordering::Relaxed)).then(|| "a file is being read".into())
+    }
+    fn closes(&self) -> bool {
+        self.waits().is_none()
+    }
+}
+
+fn sim() -> (Sim, SessionId, Arc<Link>) {
+    let link = Arc::new(Link::default());
+    let config = CoreConfig {
+        successor: Some(link.clone()),
+        ..config()
+    };
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    (s, sid, link)
+}
+
+fn moves(s: &mut Sim, link: &Link) {
+    link.other.store(true, Ordering::Relaxed);
+    s.advance(10);
+}
+
+fn asked(s: &mut Sim) -> usize {
+    let before = s.sent.len();
+    s.sent.retain(|(_, r)| !matches!(r, Request::Rest));
+    before - s.sent.len()
+}
+
+fn rests(s: &mut Sim, sid: &SessionId, runs: Option<&str>) {
+    let runs = runs.map(String::from);
+    s.event(sid, AdapterEvent::Rests { runs });
+}
+
+#[test]
+fn idle_it_asks_once_and_leaves_with_the_answer() {
+    let (mut s, sid, link) = sim();
+    s.advance(10);
+    assert_eq!(asked(&mut s), 0, "nothing else is wanted");
+    assert!(!s.core.leaves());
+    moves(&mut s, &link);
+    s.advance(10);
+    assert_eq!(asked(&mut s), 1);
+    assert!(!s.core.leaves(), "it left with no answer");
+    rests(&mut s, &sid, None);
+    assert!(s.core.leaves());
+    assert_eq!(s.core.crossing_waits(), None);
+}
+
+#[test]
+fn what_comes_while_it_asks_stays_in_the_queue_and_is_served_when_something_runs() {
+    let (mut s, sid, link) = sim();
+    moves(&mut s, &link);
+    assert_eq!(asked(&mut s), 1);
+    s.say("c1", "now");
+    assert!(s.take_prepare(&sid).is_none(), "given to the one that leaves");
+    rests(&mut s, &sid, Some("a subagent"));
+    assert!(!s.core.leaves());
+    assert!(s.core.crossing_waits().unwrap().contains("turn"));
+    s.serve(&sid, "answered here");
+    // Its turn ended what was said before it: it is asked again at once.
+    assert_eq!(asked(&mut s), 1);
+    rests(&mut s, &sid, None);
+    assert!(s.core.leaves());
+}
+
+#[test]
+fn a_live_turn_is_never_asked_and_its_end_asks() {
+    let (mut s, sid, link) = sim();
+    s.say("c1", "long");
+    let (turn, _) = s.start(&sid);
+    moves(&mut s, &link);
+    s.advance(10);
+    assert_eq!(asked(&mut s), 0);
+    assert!(s.core.crossing_waits().unwrap().contains("turn"));
+    s.complete(&sid, &turn, "done");
+    assert_eq!(asked(&mut s), 1);
+    // What comes next stays for the release that comes.
+    s.say("c1", "next");
+    rests(&mut s, &sid, None);
+    assert!(s.take_prepare(&sid).is_none());
+}
+
+/// A subagent that never ends: every turn is served, and it is named between.
+#[test]
+fn work_that_never_ends_is_named_and_asked_for_now_and_then() {
+    let (mut s, sid, link) = sim();
+    moves(&mut s, &link);
+    assert_eq!(asked(&mut s), 1);
+    rests(&mut s, &sid, Some("a subagent"));
+    s.advance(1_000);
+    assert_eq!(asked(&mut s), 0);
+    assert_eq!(s.core.crossing_waits().as_deref(), Some("a subagent"));
+    s.advance(4_000);
+    assert_eq!(asked(&mut s), 1);
+}
+
+#[test]
+fn an_adapter_that_does_not_answer_holds_nothing_and_is_named() {
+    let (mut s, sid, link) = sim();
+    moves(&mut s, &link);
+    s.advance(20_000);
+    assert!(!s.core.leaves());
+    assert!(s.core.crossing_waits().unwrap().contains("does not say"));
+    assert_eq!(asked(&mut s), 1);
+    s.advance(5_000);
+    assert_eq!(asked(&mut s), 1, "it is asked again");
+    s.say("c1", "now");
+    assert!(s.take_prepare(&sid).is_none());
+    s.advance(20_000);
+    s.serve(&sid, "answered here");
+}
+
+#[test]
+fn an_adapter_of_an_older_contract_is_not_asked_and_is_not_at_rest() {
+    let (mut s, sid, link) = sim();
+    s.exit(&sid);
+    s.contract.minor = 26;
+    s.boot(&sid);
+    moves(&mut s, &link);
+    assert_eq!(asked(&mut s), 0);
+    assert!(!s.core.leaves());
+    s.say("c1", "now");
+    s.serve(&sid, "answered here");
+}
+
+/// A chain that never pauses: each stop hook asks for the next continuation
+/// at once, so the queue's own point before a turn is never passed.
+#[test]
+fn a_goal_chained_by_the_stop_hook_crosses_between_two_turns_and_goes_on_once() {
+    let (mut s, sid, link) = sim();
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "ship it".into(), human())
+        .unwrap();
+    s.drain();
+    let ask = |s: &mut Sim, n: u32| {
+        s.sent.clear();
+        s.event(
+            &sid,
+            AdapterEvent::ContinuationRequest {
+                request: RequestId::new(format!("r{n}")),
+                goal_revision: 1,
+            },
+        );
+        s.sent.iter().find_map(|(_, r)| match r {
+            Request::Continuation { decision, .. } => Some(decision.clone()),
+            _ => None,
+        })
+    };
+    s.advance(100);
+    if let Some(turn) = s.take_core_continuation(&sid) {
+        s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+        s.complete(&sid, &turn, "one");
+    }
+    let Some(ContinuationDecision::Continue { turn, .. }) = ask(&mut s, 1) else {
+        panic!("the goal does not go on");
+    };
+    moves(&mut s, &link);
+    s.complete(&sid, &turn, "two");
+    let refused = ContinuationDecision::Refuse {
+        reason: ContinuationRefusal::Held,
+    };
+    assert_eq!(ask(&mut s, 2), Some(refused));
+    // Where something runs after all, the core goes on with it here.
+    s.advance(10);
+    rests(&mut s, &sid, Some("a command"));
+    s.advance(100);
+    assert!(s.take_core_continuation(&sid).is_some(), "the goal stopped");
+}
+
+#[test]
+fn what_the_entry_reads_now_holds_the_crossing_and_no_message() {
+    let (mut s, sid, link) = sim();
+    link.reads.store(true, Ordering::Relaxed);
+    moves(&mut s, &link);
+    assert_eq!(asked(&mut s), 0);
+    assert_eq!(
+        s.core.crossing_waits().as_deref(),
+        Some("a file is being read")
+    );
+    s.say("c1", "now");
+    s.serve(&sid, "answered here");
+    link.reads.store(false, Ordering::Relaxed);
+    s.advance(10);
+    assert_eq!(asked(&mut s), 1);
+}
+
+#[test]
+fn a_word_of_rest_is_over_when_the_harness_moves() {
+    let (mut s, sid, link) = sim();
+    moves(&mut s, &link);
+    asked(&mut s);
+    rests(&mut s, &sid, None);
+    assert!(s.core.leaves());
+    s.event(
+        &sid,
+        AdapterEvent::Background {
+            tasks: vec!["a job".into()],
+            ids: vec!["b1".into()],
+            ended: Vec::new(),
+            told: Vec::new(),
+        },
+    );
+    assert!(!s.core.leaves());
+    assert!(s.core.crossing_waits().unwrap().contains("a job"));
+}
+
+#[test]
+fn a_message_that_telegram_has_not_answered_for_holds_the_end_and_one_not_sent_does_not() {
+    let (mut s, sid, link) = sim();
+    let pending = s.core.pending_deliveries(daimon_core::model::Surface::Telegram);
+    let sent = pending.last().unwrap().id.clone();
+    let t = s.t();
+    s.core.delivery_sending(t, &sent).unwrap();
+    moves(&mut s, &link);
+    rests(&mut s, &sid, None);
+    assert!(!s.core.leaves());
+    assert!(s.core.crossing_waits().unwrap().contains("published"));
+    let t = s.t();
+    s.core.delivery_unsent(t, &sent).unwrap();
+    assert!(s.core.leaves());
+}

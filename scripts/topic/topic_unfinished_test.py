@@ -95,7 +95,7 @@ class Case(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != 'DAIMON_TOPIC_UNFINISHED'}
         env.update(HOME=str(self.home), PATH=f'{tools}:{os.environ["PATH"]}', DAIMON_CORE_RELEASES=str(releases), BUSY_ONLY='1')
         for more, count in (({}, '0'), ({'DAIMON_TOPIC_UNFINISHED': str(self.root / 'other.py')}, '5')):
-            done = subprocess.run(['bash', releases / 'core-one/scripts/topic/deploy-topic.sh', 'core-one', 't60'], env={**env, **more}, capture_output=True, text=True, timeout=60)
+            done = subprocess.run(['bash', releases / 'core-one/scripts/topic/deploy-topic.sh', '--close', 't60'], env={**env, **more}, capture_output=True, text=True, timeout=60)
             self.assertEqual(done.stdout.split()[-1:], [f'unfinished={count}'], done.stdout + done.stderr)
 
 

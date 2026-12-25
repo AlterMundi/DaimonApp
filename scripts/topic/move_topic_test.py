@@ -259,7 +259,7 @@ class Which(unittest.TestCase):
         asked, out = [], self.at / 'report.json'
         out.write_text('{}')
         self.host.release = 'core-one'
-        self.host.report = lambda *a: asked.append(a[5:]) or subprocess.CompletedProcess([], 0, '{"class": "class:own"}', '')
+        self.host.report = lambda *a: asked.append(a[4:]) or subprocess.CompletedProcess([], 0, '{"class": "class:own"}', '')
         self.host.flagged = lambda what, *_: {'class': f'asked:{what}'}
         self.moves.one_door = lambda *_: None
         self.assertEqual(self.moves.report('100:60', '/e', out, None, []), {'class': 'asked:class'})

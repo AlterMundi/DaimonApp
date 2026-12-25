@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""start-topic N                what daimon-N.service runs: becomes the entry of Topic N, of the release that `current` names
+start-topic N relay ARGS...  what daimon-N-relay.service runs: becomes its Telegram relay, of the same release
+
+The first time a Topic gets another release, that one says whether it reads the Topic as it is, core/ is copied, and its relay is started before
+it. A release has opened once its entry is ready and answers (the entry writes that down). One that did not in three tries, or that does not read the
+Topic, is left: the last one that opened goes on, if the other left nothing that it cannot take; the entry that serves gives the one alert. With
+nobody who can take it the Topic stays stopped, with its alert. Either way it is not tried again until `current` is set again (daimon-release use).
+A Topic with no release that opened there has nobody to go back to: whoever opens it (deploy-topic.sh --open) sees that it does not.
+
+No lock is taken: systemd runs one of each, and whoever opens a Topic holds its lock while this starts."""
+import datetime
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import releases  # noqa: E402
+
+TRIES = 3
+
+
+def say(text):
+    print(f'start-topic: {text}', file=sys.stderr, flush=True)
+
+
+def become(*argv, **env):
+    os.execve(argv[0], [str(a) for a in argv], {**os.environ, **env})
+
+
+def copy_core(at, release):
+    """The whole core/, as it is with the entry stopped. One that was cut is no copy."""
+    if not (at / 'core').is_dir():
+        return
+    part = at / f'copying-core-{release}'
+    shutil.rmtree(part, ignore_errors=True)
+    subprocess.run(['cp', '-a', str(at / 'core'), str(part)], check=True, capture_output=True, text=True)
+    part.rename(at / f'backup-{datetime.datetime.now(datetime.UTC):%Y%m%d%H%M%S}-core-{release}')
+
+
+def serving(kept, now):
+    """The release that serves this Topic now, by its record."""
+    if not kept.get('opened') or kept['opened'] == now[0] or releases.names(kept.get('trying'), now):
+        return now[0]
+    return kept['opened']
+
+
+def refuse(at, kept, now, why):
+    """`current` is not for this Topic: the last one that opened goes on. None where it cannot either."""
+    before, wrote = kept['opened'], kept.pop('trying', None)
+    blocked = releases.not_taken(before, at, wrote=now[0] if wrote else None, tmp=at)
+    kept['refused'] = {'release': now[0], 'since': now[1], 'why': f'{why}. {blocked}' if blocked else why, 'stopped': bool(blocked)}
+    releases.keep(at, kept)
+    say(f'{now[0]} did not open: {kept["refused"]["why"]}. ' + ('Nobody can take this Topic: it stays stopped' if blocked else f'{before} goes on'))
+    if not blocked:
+        return before
+    for release in (now[0], before):
+        told = releases.entry(release, 'not-opened', at / 'entry.json', f'{now[0]} did not open, and it is stopped: {kept["refused"]["why"]}')
+        if told.returncode == 0:
+            return None
+        say(f'the alert was not given: {told.stderr.strip()[-300:]}')
+    return None
+
+
+def choose(at, now):
+    kept = releases.record(at)
+    if releases.names(kept.get('refused'), now):
+        return None if kept['refused']['stopped'] else kept['opened']
+    before = kept.get('opened')
+    if before in (None, now[0]):
+        return now[0]
+    trying = kept.get('trying')
+    tries = trying['tries'] if releases.names(trying, now) else 0
+    if tries >= TRIES:
+        return refuse(at, kept, now, f'its entry was not ready in {TRIES} tries')
+    if not tries:
+        kept.pop('trying', None)
+        if why := releases.not_taken(now[0], at, wrote=before, tmp=at):
+            return refuse(at, kept, now, why)
+        try:
+            copy_core(at, now[0])
+        except (OSError, subprocess.SubprocessError) as e:
+            return refuse(at, kept, now, f'core/ could not be copied ({type(e).__name__})')
+    releases.keep(at, {**kept, 'trying': {'release': now[0], 'since': now[1], 'tries': tries + 1}})
+    say(f'{before} served until now; {now[0]}, try {tries + 1}')
+    return now[0]
+
+
+def relay_runs(name, release):
+    """The relay of this release runs and listens: an entry adds to its messages by edits that an older relay may refuse, so it comes first."""
+    unit = f'daimon-{name}-relay'
+
+    def show(what):
+        return subprocess.run(['systemctl', '--user', 'show', '-p', what, '--value', unit], capture_output=True, text=True, timeout=30).stdout.strip()
+
+    def line():
+        try:
+            return pathlib.Path(f'/proc/{int(show("MainPID") or 0)}/cmdline').read_text().split('\0')
+        except (OSError, ValueError):
+            return []
+
+    want = str(releases.RELEASES / release / 'scripts/telegram_relay.py')
+    if not (releases.UNITS / f'{unit}.service').exists():
+        return True
+    if want not in line():
+        subprocess.run(['systemctl', '--user', 'restart', unit], timeout=60, check=False)
+    for _ in range(80):
+        if want in (now := line()):
+            port = int(re.search(r'--listen\0[^\0]*:(\d+)', '\0'.join(now))[1])
+            listening = pathlib.Path('/proc/net/tcp').read_text()
+            if re.search(rf':{port:04X} 00000000:0000 0A ', listening):
+                return True
+        time.sleep(0.25)
+    return False
+
+
+def main(name, *args):
+    at = releases.STATE / f'daimon-{name}'
+    now = releases.current()
+    if args[:1] == ('relay',):
+        release = serving(releases.record(at), now)
+        become(sys.executable, '-I', releases.RELEASES / release / 'scripts/telegram_relay.py', *args[1:])
+    release = choose(at, now)
+    if release is None:
+        return 0  # stopped, and told: systemd does not start it again
+    if not relay_runs(name, release):
+        say(f'the relay of {release} does not listen')
+        return 1
+    become(releases.RELEASES / release / 'bin/daimon-entry', at / 'entry.json', DAIMON_RELEASE_RECORD=str(at / 'release.json'))
+
+
+if __name__ == '__main__':
+    if len(sys.argv) < 2 or not re.fullmatch(r'[A-Za-z0-9][\w-]*', sys.argv[1]):
+        sys.exit(__doc__)
+    sys.exit(main(*sys.argv[1:]))
