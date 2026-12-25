@@ -255,6 +255,7 @@ class Which(unittest.TestCase):
         self.host.release = 'core-one'
         self.host.report = lambda *a: asked.append(a[5:]) or subprocess.CompletedProcess([], 0, '{"class": "class:own"}', '')
         self.host.flagged = lambda what, *_: {'class': f'asked:{what}'}
+        self.moves.one_door = lambda *_: None
         self.assertEqual(self.moves.report('100:60', '/e', out, None, []), {'class': 'asked:class'})
         self.moves.conf = {**self.moves.conf, 'mcp_logs': ['/a', '/b']}
         self.assertEqual(self.moves.report('100:60', '/e', out, None, []), {'class': 'asked:class'})
@@ -478,6 +479,35 @@ class Which(unittest.TestCase):
         self.assertEqual(self.proved(2), 'failed')
         self.assertEqual(self.proved(0, state='failed'), 'failed')
         self.assertEqual({s[0] for s in self.host.stops}, {'class:a'})
+
+    def test_who_repairs_reads_that_the_class_is_stopped_only_when_it_is(self):
+        r = self.record(60)
+        said = self.moves.wakes(r, 'It is up.')
+        self.assertNotIn('No other Topic of its class', said)
+        self.assertIn('(class:a) is not stopped', said)
+        self.host.classes = [{'class': 'class:b', 'stopped': 'x'}, {'class': 'class:a', 'stopped': None}]
+        self.assertNotIn('No other Topic of its class', self.moves.wakes(r, 'It is up.'))
+        self.host.classes[1]['stopped'] = 'its scenario failed'
+        self.assertIn('No other Topic of its class (class:a) moves until you give class-go', self.moves.wakes(r, 'It is up.'))
+        self.assertNotIn('class', self.moves.wakes({**r, 'class': None}, 'It is up.').split('is answered then')[1])
+
+    def test_the_door_that_the_gateway_uses_is_the_one_that_its_entry_opens(self):
+        entry, own, other = self.at / 'entry.json', self.at / 'daimon-t60/door/door.sock', self.at / 'by-hand/door/door.sock'
+        entry.write_text(json.dumps({'door': str(own)}))
+
+        def door(flag):
+            (self.at / 'gateway.toml').write_text(f'[engine_flag]\n{flag}')
+            self.moves.one_door('100:60', entry)
+        door(born := f'new_topic_door = "{self.at}/daimon-t{{thread}}/door/door.sock"\n')
+        door(born + f'doors = {{ "100:61" = "{other}" }}\n')
+        by_hand = born + f'doors = {{ "100:60" = "{other}" }}\n'
+        with self.assertRaisesRegex(Stays, 'by-hand/door/door.sock'):
+            door(by_hand)
+        other.parent.parent.mkdir()
+        other.parent.symlink_to(own.parent)
+        door(by_hand)  # a link to it
+        with self.assertRaisesRegex(Stays, 'no place'):
+            door('')
 
     def test_a_wait_for_quota_is_work(self):
         self.phase = {'phase': 'retained_unsent', 'retry_at': 9, 'reason': 'quota'}

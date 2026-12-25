@@ -1138,7 +1138,12 @@ fn receive_event(
         text.push_str(GIVEN_AGAIN);
     }
     let dedup = format!("event:{}", e.event_id);
-    let incoming = internal(e.obligation.requester.as_str(), &name, text.clone(), dedup);
+    let mut incoming = internal(e.obligation.requester.as_str(), &name, text.clone(), dedup);
+    // What it had asked of itself (before it moved here) has no other asker:
+    // the person reads what it says of it (#2010).
+    if e.obligation.executor == e.obligation.requester {
+        incoming.return_address = crate::ingress::home_of(&incoming.conversation);
+    }
     receive(core, now, incoming, of, Some(text), why)
 }
 
@@ -2672,6 +2677,28 @@ mod tests {
         let got = receive_event(&mut s.core, t, &other, None, None);
         assert!(got.is_ok(), "{got:?}");
         assert_eq!(s.core.stats().observe_calls, before + 1);
+    }
+
+    /// What it is told of a request it had made to itself is answered where the
+    /// person reads; of one it had made to another conversation, as always.
+    #[test]
+    fn what_it_is_told_of_its_own_request_is_answered_in_the_topic() {
+        let memory = daimon_core::Store::memory().unwrap_or_else(|e| panic!("{e}"));
+        let (mut s, cid) = asking(memory);
+        let mut to = |n: u32, executor: &str| {
+            let mut e = answer(&cid, n, EventKind::FinalUnconfirmed, "it was cut");
+            e.obligation.author = json!({"kind": "session_request"});
+            e.obligation.executor = ConversationKey::new(executor);
+            let t = s.t();
+            let id = receive_event(&mut s.core, t, &e, None, None);
+            let id = id.unwrap_or_else(|e| panic!("{e}"));
+            let view = s.obs();
+            let o = view.originals.iter().find(|o| o.id.as_str() == id);
+            let o = o.unwrap_or_else(|| panic!("no {id}"));
+            (o.return_address.surface, o.author.is_human())
+        };
+        assert_eq!(to(1, "100:8"), (Surface::Telegram, false));
+        assert_eq!(to(2, "100:9"), (Surface::Internal, false));
     }
 
     /// A committed consultation is published once, as one request; another

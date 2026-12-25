@@ -183,12 +183,14 @@ class Host:
         # A request enters by the Topic's door, not by the journal. One of the new core stays in the ledger, one of the old engine with the
         # Gateway, which sends it again. One that the Topic has taken stays open until its answer, and is not waited for.
         kept = self.read(self.flag[1], "SELECT executor, instruction FROM obligations WHERE state = 'open' AND withdrawn_at IS NULL"
-                                       " AND json_extract(author, '$.direct')")
+                                       " AND json_extract(author, '$.direct') AND requester <> executor")
         try:
             kept += self.read(self.conf['old_store'], "SELECT DISTINCT json_extract(i.doc, '$.target.chat_id') || ':' || json_extract(i.doc, '$.target.thread_id'), i.id"
                               " FROM interaction_session_requests c JOIN interaction_instructions i ON i.id = c.target_instruction WHERE c.phase = 'requested'"
                               # What it had taken before the Topic moved does not come.
-                              " AND (i.phase = 'queued' OR json_extract(i.doc, '$.moved.as') = 'asked')")
+                              " AND (i.phase = 'queued' OR json_extract(i.doc, '$.moved.as') = 'asked')"
+                              # What a Topic had asked of itself does not come either: the Gateway closes it, and tells it.
+                              " AND NOT (c.caller_chat = json_extract(i.doc, '$.target.chat_id') AND c.caller_topic = json_extract(i.doc, '$.target.thread_id'))")
         except sqlite3.Error as e:
             self.troubles.append(f'the requests that the old engine keeps cannot be read: {e}')
         for key, instruction in kept:

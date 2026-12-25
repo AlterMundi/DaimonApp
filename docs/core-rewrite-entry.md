@@ -1579,7 +1579,7 @@ each time, up to half an hour. Any other measure holds twelve hours or until its
 |---|---|---|
 | Leave | the opener (`daimon-engine-flag may-move`) | no leave, no move: the old engine serves it |
 | The message comes, of the paired person and of nobody else | the Gateway: it begins the handover only if nothing of the topic runs, and keeps the message in the journal. Leave ends for every other topic | no handover: the old engine takes the message |
-| Files, report against its class (`accepted`), rest | the opener | the handover is aborted |
+| Files, the door (the one that the Gateway will use, also when `[engine_flag] doors` names it by hand, is the one that the entry opens; refused already when it is measured), report against its class (`accepted`), rest | the opener | the handover is aborted |
 | What the old engine never finished for it is closed, reversibly (below) | `scripts/continuity_close.py close --crossing`, of the release | aborted, and all of it is opened again as it was |
 | It is enrolled in the memory (`mem-moved-harvest`) and the kit asked | the opener | aborted, and the enrolment is taken out |
 | Goals: their text in the seed first, then cleared by their own route and read again | `telecodex continuity goal-clear`, only within the handover | aborted, and the goals are put back as they were (below). A Claude session with a goal does not get this far: only a turn clears it, and it stays in the list |
@@ -1626,6 +1626,7 @@ Its class is the state the old engine kept, never a guess:
 | A delivery of the Gateway to the conversation (`general_deliveries`) that no native session ever had | its own notices (`heartbeat_attention`, `topic_failure_alert`, `standing_identity_alert`) are closed: what they tell is watched where it is. The return of a session is closed too, and goes to its daimon as an old answer, once, with its date and the conversation that sent it. One of any other kind may carry words of a person, and what somebody wrote or said in DaimonApp (`conversation_inputs`) is theirs: the person reads how it begins, its daimon has all of it. `left.deliveries` in `move.json` and in the dry run counts them by kind |
 | Never started, and another conversation waits for it | it crosses once, under its own obligation (`cross_moved`, `src/app/routing.rs`): one at a time in each topic, with who asked it and when, and "check first whether it is still needed". "No longer needed, because ..." is an answer, and closes it. The next one goes when the new core gave its word on this one, or after six hours without any (the Gateway logs it, and that one stays open). The answer goes back through the ledger to its asker, in either engine |
 | It started, and how it ended is not known; also with a partial or unconfirmed result | it is not repeated. It travels as history, and whoever asked is told that it was cut and that it is not known whether it was done: one message for all that one conversation had asked of that topic, the last one first |
+| Asked by the topic of itself, started or not | it never crosses. The topic is told once, with the ones that were cut, which had not started; the person reads in it what it answers |
 | A turn at work, or a step of a workflow that still runs | the topic waits: it does not move |
 
 What crosses is of its session, never the person's word: it does not lift the brake of the

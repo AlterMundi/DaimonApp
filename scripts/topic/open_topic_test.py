@@ -235,6 +235,25 @@ class Case(unittest.TestCase):
             open_topic.tick(host)
         return opened
 
+    def test_what_a_topic_asked_of_itself_is_not_waited_for(self):
+        flag, old = self.state / 'flag', self.state / 'old'
+        (self.at() / 'opening.json').write_text(json.dumps({**NEW('100:60', 'Garden'), 'moved': 'hv', 'state': 'open'}))
+        with contextlib.closing(sqlite3.connect(flag)) as db, db:
+            db.executescript('CREATE TABLE conversations(id, name); CREATE TABLE owners(conversation, engine, revision);'
+                             'CREATE TABLE obligations(id, requester, executor, instruction, author, state, withdrawn_at); CREATE TABLE obligation_events(obligation, kind)')
+        with contextlib.closing(sqlite3.connect(old)) as db, db:
+            db.executescript('CREATE TABLE interaction_session_requests(caller_chat, caller_topic, target_instruction, phase); CREATE TABLE interaction_instructions(id, phase, doc)')
+        host = self.host(old_store=str(old))
+        host.flag = ['flag', str(flag)]
+        moved = json.dumps({'target': {'chat_id': 100, 'thread_id': 60}, 'moved': {'as': 'asked'}})
+        with mock.patch.object(host, 'flagged', return_value=[]):
+            for by, waits in ((60, []), (61, ['100:60'])):
+                with contextlib.closing(sqlite3.connect(old)) as db, db:
+                    db.execute("INSERT INTO interaction_session_requests VALUES(100, ?, ?, 'requested')", (by, f'i{by}'))
+                    db.execute("INSERT INTO interaction_instructions VALUES(?, 'cancelled', ?)", (f'i{by}', moved))
+                self.assertEqual([w['conversation'] for w in host.waiting()], waits)
+        self.assertEqual(host.troubles, [])
+
     def test_one_topic_that_breaks_holds_no_other_and_is_told(self):
         (self.at('t61') / 'opening.json').write_text('{damaged')
         host = self.host()
