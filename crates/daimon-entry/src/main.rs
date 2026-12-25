@@ -882,9 +882,6 @@ fn main() {
     if args.first().map(String::as_str) == Some("not-opened") {
         std::process::exit(alerts::not_opened(&args[1..]));
     }
-    if args.first().map(String::as_str) == Some("resolved") {
-        std::process::exit(resolved_cli(&args[1..]));
-    }
     if args.first().map(String::as_str) == Some("movable") {
         std::process::exit(handover::movable(&args[1..]));
     }
@@ -893,7 +890,7 @@ fn main() {
     }
     let path = args.first().cloned().unwrap_or_else(|| {
         eprintln!(
-            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> [--for N] | takes-over <config.json> | not-opened <config.json> WHY | resolved <file.json> | movable <bundle.json.gz> | publication-hold <config.json> ..."
+            "usage: daimon-entry <config.json> | renew <config.json> --reason TEXT | switch-harness <config.json> --harness NAME --reason TEXT | goal-pause <config.json> --id ID ... | end-leftover <config.json> --session ID --pid N --start N | rollback-check <config.json> [--for N] | takes-over <config.json> | not-opened <config.json> WHY | movable <bundle.json.gz> | publication-hold <config.json> ..."
         );
         std::process::exit(2);
     });
@@ -907,30 +904,6 @@ fn main() {
     if let Err(e) = run(config) {
         eprintln!("daimon-entry failed: {e}");
         std::process::exit(1);
-    }
-}
-
-/// `daimon-entry resolved FILE`: a configuration or an MCP list as this
-/// release reads it, for the scripts that need a path of it.
-fn resolved_cli(args: &[String]) -> i32 {
-    let [path] = args else {
-        eprintln!("usage: daimon-entry resolved <file.json>");
-        return 2;
-    };
-    let read = std::fs::read(path).map_err(|e| e.to_string());
-    let said = read
-        .and_then(daimon_core::release::resolved)
-        .and_then(|body| {
-            std::io::stdout()
-                .write_all(&body)
-                .map_err(|e| e.to_string())
-        });
-    match said {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("daimon-entry resolved: {path}: {e}");
-            1
-        }
     }
 }
 

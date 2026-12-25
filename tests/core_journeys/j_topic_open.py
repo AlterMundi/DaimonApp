@@ -329,6 +329,8 @@ WantedBy=default.target
             at.mkdir(exist_ok=True)
             lacks = {k: v for k, v in self.entry.items() if k != 'app_stream'}
             host_entry.servers(at / 'mcp-servers.json')
+            for f in ('relay.secret', 'control.secret', 'seed.md'):
+                shutil.copy(self.state / 'daimon-model' / f, at / f)
             (at / 'entry.json').write_text(self.of_births(json.dumps(lacks)))
 
     @staticmethod
