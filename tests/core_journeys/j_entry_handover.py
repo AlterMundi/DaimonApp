@@ -49,7 +49,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 from goals_io import Goals  # noqa: E402  the old engine's journey fixture
-from acceptance import gated, report  # noqa: E402
+from acceptance import gated, report, wanted, word  # noqa: E402
 from harness import run  # noqa: E402
 
 ENTRY, ADAPTER, OLD, FLAG = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:5])
@@ -186,9 +186,9 @@ class Rig:
         with gzip.open(self.base) as f:
             return json.load(f)
 
-    def r2_until(self, last):
+    def r2_until(self, last, *accepted):
         """The driver's R2 steps on the old engine, up to `last`."""
-        h = self.flag('begin', KEY, 'new', 600000)
+        h = self.flag('begin', KEY, 'new', 600000, *accepted)
         wait('the old engine at rest', lambda: not self.old_outcomes()[1]['contract']['native']['running'])
         self.flag('at-rest', h['id'])
         self.flag('writer', h['id'], 'not-declared')
@@ -348,6 +348,17 @@ def rollback_before_the_flip():
         x.close()
 
 
+def by_words(x, key):
+    """A report for `key` of an entry without one setting, that KEY's person
+    let go by a word for each row: the catalog may have no other to give."""
+    whole = report(FLAG, KEY)
+    unset = min(whole['settings'])
+    words = {r['id']: word(KEY, r['id']) for r in wanted(FLAG)['rows'] if unset in r['settings']}
+    path = x.root / f'words-{key.replace(":", "-")}.json'
+    path.write_text(json.dumps(report(FLAG, key, settings={**whole['settings'], unset: False}, words={**whole['words'], **words})))
+    return path
+
+
 def abort_not_written():
     x = Rig()
     old = x.old
@@ -355,11 +366,9 @@ def abort_not_written():
         old.admit('A message the old engine answers')
         wait('the old engine answers', lambda: x.old_answers() == 1)
         old.idle()
-        h, _ = x.r2_until('exported')
+        h, _ = x.r2_until('exported', by_words(x, KEY))
         # Another topic moves with this one's words before it flips.
-        same = x.root / 'same-words.json'
-        same.write_text(json.dumps(report(FLAG, '100:8', words=report(FLAG, KEY)['words'])))
-        x.flag('assign', '100:8', 'new', same)
+        x.flag('assign', '100:8', 'new', by_words(x, '100:8'))
         with sqlite3.connect(x.store) as db:
             db.execute("CREATE TRIGGER full BEFORE INSERT ON history WHEN NEW.event LIKE '%\"aborted\"%'"
                        " BEGIN SELECT RAISE(ABORT, 'disk full'); END")
