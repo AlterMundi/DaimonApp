@@ -71,9 +71,6 @@ def nested(o, harness, model):
             entries(('Alpha', 'codex')) as (project, alpha):
         root = pathlib.Path(tmp)
         program, args = compaction_real.adapter(o, harness, model, root, server.server_port)
-        if harness == 'codex':  # by default its subagents start none
-            with (root / 'home' / 'config.toml').open('a') as config:
-                config.write('[agents]\nmax_depth = 2\n')
         profile = args[args.index('--profile') + 1]
         del args[args.index('--profile'):][:2]
         node = type('Real', (Node,), {

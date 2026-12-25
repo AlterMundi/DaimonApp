@@ -37,6 +37,8 @@ use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
 const START: Duration = Duration::from_secs(30);
+/// How deep subagents may start others: one of a subagent, at the least.
+const DEPTH: u64 = 2;
 /// How long Codex has to say what it runs, for each question.
 const LOOK: Duration = Duration::from_secs(3);
 /// How long a thread held by another Codex process is waited for.
@@ -200,6 +202,13 @@ const TOOLS: [&str; 7] = [
     "webSearch",
     "imageGeneration",
 ];
+
+/// How deep its subagents may start others: by default Codex lets none start
+/// one. A configuration of its own that allows more stands.
+fn depth(read: &Value) -> u64 {
+    let own = read["config"]["agents"]["max_depth"].as_u64();
+    own.map_or(DEPTH, |n| n.max(DEPTH))
+}
 
 /// The MCP servers Codex's own configuration defines, each as the override
 /// that turns it off. An untrusted project's layer counts too: starting a
@@ -976,12 +985,13 @@ impl Codex {
         let mut config = json!({});
         let mut servers = serde_json::Map::new();
         let mut over: Vec<String> = Vec::new();
+        let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
+        let params = json!({ "cwd": cwd, "includeLayers": true });
+        let read = kit.rpc(&mut p, "config/read", &params, timeout);
+        self.proc = Some(p);
+        let read = &read?;
+        config["agents.max_depth"] = json!(depth(read));
         if kit.args.servers.is_some() {
-            let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
-            let params = json!({ "cwd": cwd, "includeLayers": true });
-            let read = kit.rpc(&mut p, "config/read", &params, timeout);
-            self.proc = Some(p);
-            let read = &read?;
             servers = ambient(read);
             // The two definitions would be merged, the other's variables too.
             for s in offer.servers.clone() {
@@ -1522,6 +1532,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subagent_may_start_another_whatever_the_body_says() {
+        let with = |agents: Value| depth(&json!({ "config": { "agents": agents } }));
+        assert_eq!(depth(&json!({ "config": {} })), 2);
+        assert_eq!((with(json!({ "max_depth": 1 })), with(json!(null))), (2, 2));
+        assert_eq!(with(json!({ "max_depth": 6 })), 6);
+    }
 
     /// A person's effort is checked before the entry keeps it (#1846).
     #[test]

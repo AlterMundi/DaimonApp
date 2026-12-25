@@ -4660,6 +4660,7 @@ def k95(route, extra=()):
             assert params['features']['memories'] is False, params
             assert params['features']['external_agent_memory_import'] is False, params
             assert params['memories'] == {'generate_memories': False, 'use_memories': False}, params
+            assert params['agents.max_depth'] == 2, params
             want = extra[1].split('=', 1)[1] if extra else None
             assert params['sandbox'] == want, f'{options}: {params}'
         else:

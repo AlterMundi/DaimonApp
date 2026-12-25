@@ -165,7 +165,7 @@ class AppServer:
         # What the thread was configured with, for the checks.
         (self.state / 'codex-thread-params.json').write_text(json.dumps(
             {'sandbox': params.get('sandbox'), 'features': config.get('features'),
-             'memories': config.get('memories')}))
+             'memories': config.get('memories'), 'agents.max_depth': config.get('agents.max_depth')}))
         user, project, plugins = self.ambient(params.get('cwd') or self.cwd)
         servers = merge(merge(user, project), config.get('mcp_servers') or {})
         if (config.get('features') or {}).get('plugins') is not False:
