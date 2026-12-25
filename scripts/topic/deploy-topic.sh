@@ -12,7 +12,8 @@
 # Never cuts a turn or native work: waits for two idle readings 3 s apart with no unfinished turn, no unpublished
 # delivery, no background work the harness reported, no process under the native harness other than its MCP
 # servers and helpers (a running shell command, a background terminal), and no native turn or subagent without its
-# final message (topic-unfinished.py). What cannot be read counts as busy. Nothing is killed. The unit is
+# final message (topic-unfinished.py, the one beside this script; DAIMON_TOPIC_UNFINISHED names another). What cannot be
+# read counts as busy. Nothing is killed. The unit is
 # KillMode=process: detached work (tmux, nohup, setsid) in its cgroup survives the restart.
 # BUSY_ONLY=1 prints what the gate sees now and exits; it changes nothing.
 # A copy or a write that fails stops the change: the Topic goes on with what it had, and a copy that is not whole is no backup.
@@ -62,7 +63,7 @@ unfinished() {
   local who n
   who=$(obs | python3 -I -c "import json,sys;d=json.load(sys.stdin);c=next(c for c in d['conversations'] if c['id']=='$CONV');print(c['harness'],c['native_session'])" 2>/dev/null)
   [ -n "$who" ] || { echo 99; return; }
-  n=$(python3 -I "${DAIMON_TOPIC_UNFINISHED:-$R/topic-unfinished.py}" $who "$(main_pid)" ${VERBOSE:+-v})
+  n=$(python3 -I "${DAIMON_TOPIC_UNFINISHED:-$HERE/topic-unfinished.py}" $who "$(main_pid)" ${VERBOSE:+-v})
   echo "${n:-99}"
 }
 stopped() { [ "$(systemctl --user show -p ActiveState --value daimon-$N)" = inactive ] || [ "$(main_pid)" = 0 ]; }

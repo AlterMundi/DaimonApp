@@ -241,7 +241,7 @@ WantedBy=default.target
         if not accepted:  # its units, for the model of the births
             for unit in ('daimon-model', 'daimon-model-relay'):
                 (self.units / f'{unit}.service'.replace('model', 'birth')).write_text(self.of_births((self.units / f'{unit}.service').read_text()))
-        self.conf = {'model': 'model' if accepted else 'birth', 'gateway': str(x.j.config), 'old_store': str(x.j.root / 'state.sqlite'), 'memory_gb': 0,
+        self.conf = {'model': 'model' if accepted else 'birth', 'gateway': str(x.j.config), 'old_store': str(x.j.root / 'state.sqlite'), 'memory_gb': 0, 'topic_gb': 0,
                      'disk_gb': 0, 'ports': [18840 + 10 * (os.getpid() % 200), 18849 + 10 * (os.getpid() % 200)]}
         self.over = threading.Event()
         self.timer = None

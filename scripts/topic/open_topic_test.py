@@ -365,13 +365,15 @@ class Case(unittest.TestCase):
         self.assertEqual([c.args[2] for c in deploy.call_args_list], ['t60', 't63'])
 
     def test_one_opens_while_the_machine_has_room_for_it(self):
-        """As many as fit: each is taken to be as large as the largest, also one that runs and has not grown yet."""
+        """As many as fit: each has the same amount kept for it (topic_gb), and one that uses more takes nothing from the others."""
         GB = open_topic.GB
         self.releases.mkdir()
-        host = self.host(memory_gb=10, disk_gb=55)
+        host = self.host(memory_gb=10, disk_gb=55, topic_gb=2)
         for available, used, disk, cores, word in (
-                (12, [], 60, 0, None), (10.5, [], 60, 0, 'memory'), (40, [1.5] * 18, 60, 0, None), (11, [1] * 20, 60, 0, None),
-                (40, [2, *[0.2] * 15], 60, 0, None), (40, [2, *[0.2] * 16], 60, 0, 'memory'), (40, [1], 60, 4, None), (40, [1], 58, 4, 'disk')):
+                (62, [7, *[0.5] * 8], 60, 0, None), (30, [35, *[0.5] * 8], 60, 0, None), (12, [35], 60, 0, None),  # one with a heavy job
+                (12, [], 60, 0, None), (11.5, [], 60, 0, 'memory'), (12, [2] * 20, 60, 0, None), (22, [1] * 10, 60, 0, None), (21.5, [1] * 10, 60, 0, 'memory'),
+                (23, [35, *[0.5] * 8], 60, 0, 'memory'),  # what it uses pays for none of the others
+                (40, [1], 60, 4, None), (40, [1], 58, 4, 'disk')):
             names = {f'daimon-x{n}': int(u * GB) for n, u in enumerate(used)}
             with mock.patch.object(host, 'running', return_value=set(names)), mock.patch.object(host, 'used', side_effect=names.get), \
                     mock.patch.object(host, 'size', return_value=cores * GB), mock.patch.object(open_topic.shutil, 'disk_usage', return_value=mock.Mock(free=disk * GB)), \
@@ -379,6 +381,8 @@ class Case(unittest.TestCase):
                     mock.patch.object(host, 'entries', return_value={'100:1': self.model}):
                 why = host.full()
             self.assertEqual(why and word in why['en'], word and True, (available, used, disk, cores, why))
+            if word == 'memory' and 35 in used:
+                self.assertEqual(why['measured'], '23.0 GB available; 12.0 kept for the 9 that run, 2 for one more, 10 for the rest; the largest uses 35.0')
 
     def test_one_that_stops_again_and_again_is_not_opened_for_ever(self):
         host, at = self.host(), self.at('t61')

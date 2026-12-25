@@ -33,7 +33,8 @@ the journal. There is no engine to answer it if the move fails: the message stay
 repairs gets a turn, and it is tried again: twice more by itself, at the person's next message, and when its class is given class-go. One that the
 gate refuses is told the same, and is measured again at the next message. What another conversation asks of one that sleeps does not open it.
 Nobody else would answer the others meanwhile, so there the next one may open once the last one's entry is up and its turn is at work, also while that
-waits for its quota; what limits how many is the memory and the disk (open_topic.py full). Whoever waits longer than RESTS reads that others go first.
+waits for its quota; what limits how many is the memory and the disk (open_topic.py full);
+STATE/daimon-open-topic/moves/leave.json has the last times that there was no room (`no_room`). Whoever waits longer than RESTS reads that others go first.
 If this program stops looking, the Gateway says so in the Topics that wait and raises one alert (src/app/unopened.rs).
 
 The move has five minutes, whoever stops: after them the store ends it by itself, and the old engine answers. Each step is written in
@@ -63,6 +64,7 @@ PART = 3500  # characters of a goal in one message
 RETRIES = (300, 1800)  # seconds until one that sleeps is tried again by itself: so many times for one message
 LOOKS = 1800  # seconds that a refusal holds for one that sleeps while its person waits
 SOON = 15  # seconds that a refusal holds which may pass by itself; twice as long each time, up to LOOKS
+KEPT = 50  # times without room that leave.json keeps, the last ones
 RESTS = 90  # seconds that one with leave may take to be at rest before its person is told
 STAYS = ('Quise pasar este Topic al motor nuevo y no se pudo; sigue como estaba y respondo acá, no hace falta repetir nada.',
          'I tried to move this Topic to the new engine and could not; it goes on as it was and I answer here, there is no need to repeat anything.')
@@ -354,12 +356,14 @@ class Moves:
                 self.measure(waits[0], mine[waits[0]])
                 self.classes = h.flagged('classes')  # one stopped in another release goes on with its first measure in this one
                 took, now = time.time() - now, time.time()
-                gave = {'since': {k: at + took for k, at in gave.get('since', {}).items()}}  # nor in this one
+                gave = {'since': {k: at + took for k, at in gave.get('since', {}).items()}, 'no_room': gave.get('no_room', [])}  # nor in this one
                 self.t.private(said, json.dumps(gave))
                 may = self.ready(topics)
         # Whether the machine has room is measured each five minutes, not on every tick. A move takes the leave of all: it is given again after it.
         if may != gave.get('may') or now - gave.get('at', 0) > LEAVE / 2 or gave.get('ended') != ended:
-            gave = {'may': may, 'at': now, 'since': gave.get('since', {}), 'ended': ended, 'full': bool(may) and (h.full() or {}).get('en')}
+            room = (h.full() or {}) if may else None  # None: nobody asks for it, and it is not measured
+            gave = {'may': may, 'at': now, 'since': gave.get('since', {}), 'ended': ended, 'full': room is not None and room.get('en'),
+                    'no_room': self.no_room(gave.get('no_room', []), room, now)}
             h.flagged('may-move', LEAVE, *([] if gave['full'] else may))
             self.t.private(said, json.dumps(gave))
         since = {k: gave['since'].get(k, now) for k in may if k in self.held}
@@ -368,6 +372,18 @@ class Moves:
             self.t.private(said, json.dumps(gave))
         if self.held:
             self.shut({k: why for k in self.held if (why := self.closed(k, mine, gave))})
+
+    @staticmethod
+    def no_room(kept, room, now):
+        """The times that all lost their leave because the machine had no room: from when, why, what was measured then, and until when. One for each change."""
+        going = kept[-1] if kept and 'until' not in kept[-1] else None
+        if room is None or going and room.get('en') == going['why']:
+            return kept
+        if going:
+            kept = [*kept[:-1], {**going, 'until': int(now)}]
+        if room:
+            kept = [*kept, {'at': int(now), 'why': room['en'], **({'measured': room['measured']} if 'measured' in room else {})}]
+        return kept[-KEPT:]
 
     # ---- one that sleeps -------------------------------------------------
 

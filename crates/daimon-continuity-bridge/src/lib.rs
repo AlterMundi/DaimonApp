@@ -341,6 +341,19 @@ pub fn census(m1: &Value) -> BTreeMap<String, usize> {
     out
 }
 
+/// The states of an export that the translation has no name for, each once
+/// with where it is: the import would refuse the move for any of them.
+#[must_use]
+pub fn unrepresented(m1: &Value) -> Vec<String> {
+    let found: std::collections::BTreeSet<String> = inventory(m1)
+        .entries
+        .values()
+        .filter(|e| e.state == "unrepresented")
+        .map(|e| format!("{} {}", e.origin, e.old_state))
+        .collect();
+    found.into_iter().collect()
+}
+
 /// What is still to be done in the old store, by original id (and the turns
 /// still running): the move refuses while any is left, and names them. The
 /// closing act closes exactly these rows.
@@ -382,15 +395,19 @@ pub fn pending(m1: &Value) -> Vec<Value> {
 
 /// The outcome of a delivery to the general (`general_deliveries.phase`):
 /// `delivered` into a turn is incorporated only if that turn
-/// (`local_turn`) completed, else uncertain.
+/// (`local_turn`) completed, else uncertain. `settled`: its owner settled an
+/// uncertain one, with evidence and without running it again. `superseded`:
+/// another engine went on in its place, and it never ran.
 fn general_outcome(g: &Map<String, Value>, proofs: &Proofs) -> &'static str {
     match g.get("phase").and_then(Value::as_str).unwrap_or_default() {
         "delivered" => proven(proofs.completed(g.get("local_turn"))),
+        "settled" => "settled",
+        "superseded" => "interrupted",
         "retained_unsent" => "retained_unsent",
         // No native session ever had it (scripts/continuity_close.py --crossing).
         CLOSED_BY_MOVE => "closed",
         "received" | "queued" | "pending" | "retained" => "queued",
-        "uncertain" | "sending" | "submitting" => "uncertain",
+        "uncertain" | "sending" | "submitting" | "steering" | "accepted" => "uncertain",
         _ => "unrepresented",
     }
 }
@@ -635,6 +652,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
     let stop_op = table_rows(m1, "stop_operations")
         .into_iter()
         .rfind(|s| !RELEASED.contains(&text(s.get("phase")).as_str()));
+    let observed = table_rows(m1, "native_input_receipts");
     for u in table_rows(m1, "incoming_updates") {
         let mut payload = parsed(u.get("payload_json"));
         // The old engine keeps a forward's origin beside the update.
@@ -675,12 +693,12 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             BridgeError::Unrepresented(format!("telegram update {update} in state {status}"))
         })?;
         // The three receipts, from what the old engine recorded.
-        let incorporated = table_rows(m1, "native_input_receipts")
-            .into_iter()
+        let incorporated = observed
+            .iter()
             .find(|r| r.get("update_id").and_then(Value::as_i64) == Some(update))
             .map(|r| millis(r.get("observed_at")));
-        let published = table_rows(m1, "turns")
-            .into_iter()
+        let published = turns
+            .iter()
             .find(|t| {
                 t.get("id") == u.get("turn_id") && !u.get("turn_id").is_none_or(Value::is_null)
             })
@@ -1344,9 +1362,12 @@ fn stop_back(
 /// The files an old-engine row refers to, as core attachments (the bytes
 /// travel with the bundle; see [`carried_files`]).
 fn attachments(m1: &Value, row: &Value) -> Vec<Attachment> {
-    let files = m1["files"].as_object().cloned().unwrap_or_default();
+    // Borrowed: it has the bytes of every file, and this runs for each input.
+    let Some(files) = m1["files"].as_object() else {
+        return Vec::new();
+    };
     let mut found = Vec::new();
-    collect_refs(row, &files, &mut found);
+    collect_refs(row, files, &mut found);
     found.sort();
     found.dedup();
     found
@@ -1561,6 +1582,7 @@ fn carry_more(
         )?;
         put(docs, "original", &o.id.0.clone(), &o)?;
     }
+    let authors = table_rows(m1, "interaction_session_authors");
     for i in table_rows(m1, "interaction_instructions") {
         let id = text(i.get("id"));
         // Handed to the new core's journal (#1785): the journal owns it and
@@ -1571,8 +1593,8 @@ fn carry_more(
         };
         // A return of a cross-session event (review r9) keeps the key the
         // live receiver uses, so a retry of the event finds it here.
-        let event = table_rows(m1, "interaction_session_authors")
-            .into_iter()
+        let event = authors
+            .iter()
             .find(|a| text(a.get("input_id")) == text(i.get("input_id")))
             .and_then(|a| {
                 parsed(a.get("doc"))["cross_engine_event"]
@@ -1626,7 +1648,7 @@ fn carry_more(
         }
         // Already admitted as a portable instruction (its own original)
         // while the row is still pending: a snapshot taken mid-way.
-        let routed = table_rows(m1, "interaction_session_authors")
+        let routed = authors
             .iter()
             .any(|a| parsed(a.get("doc"))["flag_return"] == dedup.as_str());
         if entry.state == "queued" && routed {
@@ -1728,22 +1750,33 @@ fn carry_more(
     // Deliveries per destination and part: published stays published,
     // possibly sent stays uncertain, proven unsent is pending.
     let updates = table_rows(m1, "incoming_updates");
+    // By turn and by publication: a long history has tens of thousands of each.
+    let mut covered: BTreeMap<String, Vec<OriginalId>> = BTreeMap::new();
+    for u in &updates {
+        if let (Some(turn), Some(n)) =
+            (u.get("turn_id"), u.get("update_id").and_then(Value::as_i64))
+        {
+            covered
+                .entry(turn.to_string())
+                .or_default()
+                .push(OriginalId::new(format!("o-tg{n}")));
+        }
+    }
     let covers = |turn: Option<&Value>| -> Vec<OriginalId> {
-        updates
-            .iter()
-            .filter(|u| turn.is_some() && u.get("turn_id") == turn)
-            .filter_map(|u| u.get("update_id").and_then(Value::as_i64))
-            .map(|n| OriginalId::new(format!("o-tg{n}")))
-            .collect()
+        turn.and_then(|t| covered.get(&t.to_string()))
+            .cloned()
+            .unwrap_or_default()
     };
     let publications = table_rows(m1, "topic_publications");
-    let parts = table_rows(m1, "topic_publication_parts");
+    let mut parts: BTreeMap<i64, Vec<Map<String, Value>>> = BTreeMap::new();
+    for part in table_rows(m1, "topic_publication_parts") {
+        if let Some(publication) = part.get("publication").and_then(Value::as_i64) {
+            parts.entry(publication).or_default().push(part);
+        }
+    }
     for p in &publications {
         let pid = p.get("id").and_then(Value::as_i64).unwrap_or(0);
-        let mine: Vec<_> = parts
-            .iter()
-            .filter(|x| x.get("publication").and_then(Value::as_i64) == Some(pid))
-            .collect();
+        let mine = parts.get(&pid).map_or(&[][..], Vec::as_slice);
         let total = u32::try_from(mine.len()).unwrap_or(1);
         for part in mine {
             let n =
