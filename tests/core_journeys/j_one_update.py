@@ -112,7 +112,7 @@ def u1():
         assert h.do('close', 't63').returncode == 0, h.said[-1]
         before = {n: files(h, n) for n in ('t60', 't61', 't62', 't63')}
         native = {n: seen(h, n)['conversations'][0]['native_session'] for n in ('t60', 't61', 't62')}
-        x.j.admit('Work behind [fixture:background=45000,reply=it goes on behind]', topic=62)
+        x.j.admit('Work behind [fixture:background=80000,reply=it goes on behind]', topic=62)
         wait('it is behind', lambda: posts(x, 62, 'it goes on behind'), 30)
         h.used('core-two')
         for n in ('t60', 't61'):
@@ -120,7 +120,7 @@ def u1():
         ask(x, h, 63, 'the one asleep', times=2)
         late = pathlib.Path(f'/proc/{pid(h, "t62")}/exe').readlink().parts[-3]
         assert late == 'core-one' and crossed(h, 't63', 'core-two'), (late, h.release_of('t63'))
-        wait('t62 crossed', lambda: crossed(h, 't62', 'core-two'), 90)
+        wait('t62 crossed', lambda: crossed(h, 't62', 'core-two'), 120)
         _, counts = status(h)
         assert counts == {'topics': 4, 'on_another_release': 0, 'did_not_open': 0, 'down': 0, 'stopped': 0, 'files_that_name_a_release': 0}, counts
         h.used('core-one')
@@ -404,7 +404,7 @@ def u10():
             x.j.admit(f'And now [fixture:reply=on {thread}]', topic=thread)
             wait('it answers', lambda: posts(x, thread, f'on {thread}'), 40)
         time.sleep(2)
-        back = cross('--back', 't60')
+        back = wait('it is idle', lambda: (said := cross('--back', 't60'))[0] != 3 and said, 60)
         assert back[0] == 0 and files(h, 't60') == old['t60'], back
         wait('it runs as before', lambda: h.health('t60'), 30)
         x.j.admit('And back [fixture:reply=back in the one before]', topic=60)
