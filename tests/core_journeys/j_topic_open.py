@@ -66,6 +66,10 @@ O13. the old engine is switched off, in the order of the host: Topics open on
     general answers and hands a message to a Topic, a Topic opened before and one
     opened after answer, what is written to one the old engine still has is kept
     and told, and no native turn starts. The consoles are stand-ins.
+O14. the person types /new_topic in a Topic of the new core, and a daimon
+    creates another: each is made once and is a conversation of its own, with
+    its own entry, native session and folder. Nobody names a harness: both are
+    served by the one that the owner gives new Topics in the Gateway. Anyone else's /new_topic makes nothing.
 
 usage: j_topic_open.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
@@ -913,8 +917,56 @@ def o13():
         report('O13 the old engine is switched off: the general moves with the switch, Topics open and answer, its consoles close', counts)
 
 
+def o14():
+    with host() as (x, h):
+        j = x.j
+        # The owner's choice for new Topics, another harness than the model's.
+        j.stop()
+        h.over.set()
+        h.timer.join()
+        j.config.write_text(host_entry.new_topics_on_other(j.config.read_text()))
+        j.start()
+        j.wait_control_socket(j.socket)
+        # One tick with the model still of the other harness: it is said. Then the host's model is one of the owner's harness.
+        h.do('tick')
+        wait('it is said', lambda: any(code == 'service_unavailable' and state == 'open' for code, _, state in h.told()), 30)
+        h.entry['conversation']['harness'] = host_entry.OTHER
+        h.model('core-one')
+        h.over.clear()
+        h.start_timer()
+        wait('and that both agree', lambda: h.told()[-1][2] == 'resolved', 30)
+
+        before = len(x.bot.topics)
+        j.admit('/new_topic Intruder', topic=8, message_fields={'from': {'id': 999, 'is_bot': False, 'first_name': 'Other'}})
+        j.admit('/new_topic Harbour', topic=8)
+        wait('the Topic', lambda: len(x.bot.topics) > before)
+        wait('it is said where it was asked', lambda: posts(x, 8, 'Creating the topic "Harbour"'))
+        harbour = list(x.bot.topics)[-1]
+        assert harbour['name'] == 'Harbour', harbour
+        wait('its owner', lambda: cli(x.store, 'owner', f'{x.chat}:{harbour["message_thread_id"]}')['engine'] == 'new')
+        quay, made = room(x, 'Quay')
+        seen = {}
+        for thread, name in ((harbour['message_thread_id'], 'Harbour'), (quay, 'Quay')):
+            ask(x, h, thread, f'{name} answers')
+            at = h.state / f'daimon-t{thread}'
+            entry = json.loads((at / 'entry.json').read_text())
+            status = json.loads((at / 'ready.json').read_text())['status']
+            with urllib.request.urlopen(f'http://{status}/v1/observe', timeout=10) as answer:
+                [mine] = json.load(answer)['conversations']
+            assert (mine['id'], mine['harness'], entry['conversation']) == (
+                f'{x.chat}:{thread}', host_entry.OTHER, {'id': f'{x.chat}:{thread}', 'name': name, 'harness': host_entry.OTHER}), (mine, entry['conversation'])
+            assert (at / 'core/workspace').is_dir()
+            seen[name] = mine['native_session']
+        [asking] = x.observe()['conversations']
+        time.sleep(2)
+        counts = {'made': [t['name'] for t in list(x.bot.topics)[before:]], 'sessions': len({asking['native_session'], *seen.values()} - {None}),
+                  'gate': len(h.judged()), 'said': len(posts(x, 8, 'Creating the topic'))}
+        assert counts['made'] == ['Harbour', 'Quay'] and counts['sessions'] == 3 and counts['gate'] == 2 and counts['said'] == 1, counts
+        report('O14 /new_topic and a daimon each create one Topic, with its own session and folder, on the harness the owner gives', counts)
+
+
 if __name__ == '__main__':
     only = sys.argv[5:]
-    for name, case in (('O1', o1), ('O2', o2), ('O3', o3), ('O4', o4), ('O5', o5), ('O6', o6), ('O7', o7), ('O8', o8), ('O9', o9), ('O10', o10), ('O11', o11), ('O12', o12), ('O13', o13)):
+    for name, case in (('O1', o1), ('O2', o2), ('O3', o3), ('O4', o4), ('O5', o5), ('O6', o6), ('O7', o7), ('O8', o8), ('O9', o9), ('O10', o10), ('O11', o11), ('O12', o12), ('O13', o13), ('O14', o14)):
         if not only or name in only:
             case()

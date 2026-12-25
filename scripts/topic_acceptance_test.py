@@ -321,6 +321,16 @@ class Report(unittest.TestCase):
         for other in (('a file', False), ('not found', True), None, (no, False), (f'the page says: {no}', True)):
             lost, told, passes, _ = judge((no, True), other)
             self.assertEqual((lost, told, passes), (['plugin_x_drive'], {}, False), other)
+        # To ask for the sign-in is no use of it either, whatever it answers; with a tool of its own called, it is one.
+        for sign in ('authenticate', 'complete_authentication'):
+            asks = {'message': {'content': [{'type': 'tool_use', 'id': 's', 'name': f'mcp__plugin_x_drive__{sign}'}]}}
+            end = {'message': {'content': [{'type': 'tool_result', 'tool_use_id': 's', 'content': '', 'is_error': False}]}}
+            file.write_text('\n'.join(map(json.dumps, (asks, end))))
+            r = self.make(sessions=[file])['mcp_servers']
+            self.assertEqual((r['lost'], r['never_signed_in']), ([], {'plugin_x_drive': 1}))
+            used = {'message': {'content': [{'type': 'tool_use', 'id': 'u', 'name': 'mcp__plugin_x_drive__get'}]}}
+            file.write_text('\n'.join(map(json.dumps, (asks, end, used))))
+            self.assertEqual(self.make(sessions=[file])['mcp_servers']['lost'], ['plugin_x_drive'])
         # Declared for the topic, it is asked whatever became of its calls.
         self.owner.write_text(json.dumps({'mcpServers': {'plugin_x_drive': {}}}))
         self.assertEqual(judge((no, True))[:3], (['plugin_x_drive'], {}, False))

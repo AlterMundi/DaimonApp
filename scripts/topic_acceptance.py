@@ -538,6 +538,10 @@ def logged_servers(db, session, chat, topic, known, copies=()):
 NO_SIGN_IN = re.compile(r'Incompatible auth server\b.*\bdoes not support dynamic client registration')
 
 
+# What Claude offers in the place of the tools of a server that nobody signed in to: with only these called, none of its own ever was.
+SIGNS = ('__authenticate', '__complete_authentication')
+
+
 def refused_calls(file):
     """The calls of a transcript that ended at a sign-in that cannot be made, by their id."""
     out = set()
@@ -556,7 +560,8 @@ def refused_calls(file):
 def session_servers(path):
     """({server: calls}, {server: calls refused at sign-in}) of a Claude session's
     own transcript and its subagents': in the first, every MCP server it was ever
-    offered, without the calls of the second. Names only."""
+    offered, without the calls of the second. Names only. To ask for a sign-in is
+    no call of the server: it counts as refused, unless a tool of its own was called."""
     out, refused, name, path = {}, {}, re.compile(r'mcp__(.+?)__'), pathlib.Path(path)
     for file in (path, *sorted((path.with_suffix('') / 'subagents').glob('**/*.jsonl'))):
         shut = refused_calls(file)
@@ -566,11 +571,11 @@ def session_servers(path):
             content = (said.get('message') or {}).get('content')
             calls = [(c.get('name', ''), c.get('id')) for c in content if isinstance(c, dict) and c.get('type') == 'tool_use'] \
                 if isinstance(content, list) else []
-            for tool, n in [*((t, 0) for t in offered if isinstance(t, str)), *((t, 0 if i in shut else 1) for t, i in calls)]:
+            for tool, n in [*((t, 0) for t in offered if isinstance(t, str)), *((t, 0 if i in shut or t.endswith(SIGNS) else 1) for t, i in calls)]:
                 if m := name.match(tool):
                     out[m[1]] = out.get(m[1], 0) + n
             for tool, i in calls:
-                if i in shut and (m := name.match(tool)):
+                if (i in shut or tool.endswith(SIGNS)) and (m := name.match(tool)):
                     refused[m[1]] = refused.get(m[1], 0) + 1
     return out, refused
 
@@ -912,7 +917,7 @@ def make(key, entry, store, gateway, wanted, record, given=(), now=None, replace
                             # Its transcript is not here: what Claude's own logs of its servers name for it, called or not.
                             'from_mcp_logs': from_logs,
                             'offered_unused': lost({n for n, calls in seen_there.items() if not calls} - had - set(refused), listed(entry)),
-                            # It called these, and no call ever got past a sign-in that cannot be made: no capability it had.
+                            # It called these, and no call ever got past a sign-in: no capability it had.
                             'never_signed_in': {n: calls for n, calls in sorted(refused.items()) if n not in had}},
             # Asked of it only if it is one now; who consulted it before is told, and asks nothing.
             'arbiter': {'now': is_arbiter(gateway, chat, topic), 'consulted': db.execute(
@@ -997,7 +1002,7 @@ def main():
         for session, names in servers['from_mcp_logs'].items():
             print(f'the claude session {session} has no transcript here: its servers are read from the MCP logs: {", ".join(names)}', file=sys.stderr)
         if servers['never_signed_in']:
-            print(f'it called these, and every call failed at a sign-in that cannot be made, so they are not asked of it: {json.dumps(servers["never_signed_in"])}', file=sys.stderr)
+            print(f'it called these, and every call was, or failed at, a sign-in that was never made, so they are not asked of it: {json.dumps(servers["never_signed_in"])}', file=sys.stderr)
         if (arbiter := report['arbiter'])['consulted'] and not arbiter['now']:
             print(f'it was consulted as an arbiter {arbiter["consulted"]} times, and the old engine no longer has it as one: it is not asked to be', file=sys.stderr)
         for row, pair in report['answers'].items():

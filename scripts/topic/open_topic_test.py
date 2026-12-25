@@ -45,6 +45,8 @@ class Case(unittest.TestCase):
         model.mkdir(parents=True)
         self.units.mkdir()
         (home / 'token').write_text('synthetic')
+        self.gateway = home / 'gateway.toml'
+        self.gateway.write_text('[interaction]\nnew_topic_harness = "claude"\n')
         for name, text in (('daimon-model.service', UNIT), ('daimon-model-relay.service', RELAY)):
             (self.units / name).write_text(text.format(r=self.releases, s=model, h=home))
         (model / 'mcp-servers.codex.json').write_text(json.dumps({'mcpServers': {'dmk': {'args': [f'{model}/dmk']}}}))
@@ -58,7 +60,7 @@ class Case(unittest.TestCase):
 
     def host(self, **conf):
         (self.model / 'entry.json').write_text(json.dumps(self.entry))
-        host = open_topic.Host({'model': 'model', 'drop': ['only_model'], 'old_store': 's', 'gateway': 'g', **conf})
+        host = open_topic.Host({'model': 'model', 'drop': ['only_model'], 'old_store': 's', 'gateway': str(self.gateway), **conf})
         host.report = lambda *a: self.asked.append(a) or mock.Mock(returncode=1, stdout='', stderr='a row is not shown')
         host.flagged = lambda *a: {'on': self.on} if a == ('new-topics',) else open_topic.Host.flagged(host, *a)
         return host
@@ -120,6 +122,14 @@ class Case(unittest.TestCase):
         self.assertEqual((at / 'relay.env').read_text(), 'THREAD=60\n')
         for secret in ('relay.secret', 'control.secret', 'entry.json.next-core-new'):
             self.assertEqual((at / secret).stat().st_mode & 0o777, 0o600)
+
+    def test_a_new_topic_on_another_harness_than_the_owner_gives_is_said(self):
+        host = self.host()
+        host.of_the_owner()
+        self.assertEqual(host.troubles, [])
+        self.gateway.write_text('[interaction]\n')  # codex, as the Gateway reads it
+        host.of_the_owner()
+        self.assertIn('born on claude, the harness of the model model, and the owner gives them codex', host.troubles[0])
 
     def test_what_the_model_has_beside_its_own_files_is_one_for_all_and_another_harness_of_it_is_left_out(self):
         (self.model / 'login/home').mkdir(parents=True)

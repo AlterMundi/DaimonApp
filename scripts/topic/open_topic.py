@@ -28,6 +28,8 @@ OFF unless its configuration exists (default ~/.config/daimon-core/open-topic.js
   model        the Topic (daimon-MODEL) whose files it takes: the new one runs the same release, harness, tools and settings
   gateway      the old engine's gateway.toml, and
   old_store    its store, read only: the requests it keeps for a Topic, and what scripts/topic_acceptance.py reads
+               A new Topic is on the harness of that model, which has to be the one that the owner gives new Topics (`new_topic_harness` of
+               the gateway.toml, codex without it): with another they open all the same, and there is an alert until both say the same
   drop         settings of the model that a new Topic does not get (entry.json keys), [] by default
   memory_gb    memory that has to stay available for the rest of the machine (10), and
   disk_gb      free disk (55)
@@ -67,6 +69,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import tomllib
 import traceback
 import urllib.error
 import urllib.request
@@ -376,6 +379,12 @@ class Host:
         if not staged:
             raise Refused(f'{f} is not there, installed or staged')
         return staged[-1]
+
+    def of_the_owner(self):
+        """Whether a new Topic is born on the harness that the owner gives new ones. One that is not is served, and it is said."""
+        asked, has = tomllib.loads(pathlib.Path(self.conf['gateway']).read_text()).get('interaction', {}).get('new_topic_harness', 'codex'), self.entry['conversation']['harness']
+        if asked != has:
+            self.troubles.append(f'new Topics are born on {has}, the harness of the model {self.conf["model"]}, and the owner gives them {asked} (new_topic_harness)')
 
     def common(self, now=False):
         """The report of the class of a Topic that a person opens, while the switch is on: with it valid, such a Topic is born on the new core.
@@ -711,6 +720,7 @@ def broken(conf, troubles):
 
 def tick(host):
     host.flagged('opener-worked')  # the Gateway and the entries leave a new Topic to it only while it works
+    host.of_the_owner()
     # First: a person waits for its answer, in a Topic that the old engine served until now.
     try:
         if move_topic.Moves(host, sys.modules[__name__]).tick():
