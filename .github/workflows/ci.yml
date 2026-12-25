@@ -1180,6 +1180,7 @@ jobs:
           python3 -B scripts/topic/move_topic_test.py
           python3 -B scripts/topic/dedupe_backups_test.py
           python3 -B scripts/topic/way_back_ok_test.py
+          python3 -B scripts/topic/topic_unfinished_test.py
           python3 -B scripts/live_probes_test.py
           python3 -B scripts/core_handoff_seed_test.py
       - name: Build the adapters, the test entry, the suite, the engine flag and the bridge

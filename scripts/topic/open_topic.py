@@ -33,6 +33,7 @@ OFF unless its configuration exists (default ~/.config/daimon-core/open-topic.js
   drop         settings of the model that a new Topic does not get (entry.json keys), [] by default
   memory_gb    memory that has to stay available for the rest of the machine (10), and
   disk_gb      free disk (55)
+  topic_gb     memory that one Topic is taken to need (2): more than those at rest use, and never what a heavy job of one of them uses
   idle_days    days without use after which one it opened is stopped (14)
   ports        the first and the last port for the relays and the entries ([18840, 18999])
 
@@ -40,8 +41,9 @@ OFF unless its configuration exists (default ~/.config/daimon-core/open-topic.js
 
   alerts       the alerts of an entry, for when the model's cannot be read; of any entry of this host by default
 
-How many run is not a number set here: one opens while the machine has room for it, measured each time. Its memory is taken to be that of the
-Topic that uses most now, and one that runs and has not grown to that yet still has the rest kept for it; its disk, that of the largest too.
+How many run is not a number set here: one opens while the machine has room for it, measured each time. Its memory is taken to be `topic_gb`, and
+one that runs and uses less still has the rest of that kept for it. One that uses more has nothing more kept: what it holds is not available
+already, and `memory_gb` is for what grows from there. Its disk is taken to be that of the largest.
 
 One that opens again keeps its own files. It opens on the release the model runs now only if the release that wrote its state lets that one
 take it (`daimon-entry rollback-check`); otherwise on the one it ran.
@@ -83,7 +85,7 @@ HOME = pathlib.Path.home()
 STATE = HOME / '.local/state'
 UNITS = HOME / '.config/systemd/user'
 RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES', '/srv/development/debian/releases/daimon-core'))
-DEFAULTS = {'drop': [], 'memory_gb': 10, 'disk_gb': 55, 'idle_days': 14, 'ports': [18840, 18999]}
+DEFAULTS = {'drop': [], 'memory_gb': 10, 'disk_gb': 55, 'topic_gb': 2, 'idle_days': 14, 'ports': [18840, 18999]}
 TRIES, DAY, GB = 2, 86400, 1024 ** 3
 FALLS = 3  # one that opened and stopped so often in a day is not opened again by itself
 TAKES = 600  # seconds that one that opened may take to give the harness what came
@@ -269,7 +271,7 @@ class Host:
         return int(run('du', '-s', '--block-size=1', path, timeout=300).stdout.split()[0]) if path.is_dir() else 0
 
     def full(self):
-        """Why no Topic can open now (in both languages), or None: what the machine has, less what is kept and what one more takes."""
+        """Why no Topic can open now (in both languages, and for memory what was `measured`), or None: what the machine has, less what is kept and what one more takes."""
         disk = {'es': 'a la máquina no le queda disco para otro Topic', 'en': 'the machine has no disk left for another Topic'}
         if (free := shutil.disk_usage(RELEASES).free) < self.conf['disk_gb'] * GB:  # known without measuring any Topic
             return disk
@@ -279,10 +281,13 @@ class Host:
             self.troubles.append(f'the disk that a Topic uses cannot be measured: {type(e).__name__}')
             return {'es': 'no se pudo medir cuánto disco queda', 'en': 'how much disk is left could not be measured'}
         used = [self.used(name) for name in self.running()]
-        one = max([GB, *used])
+        one = self.conf['topic_gb'] * GB
+        kept = sum(max(0, one - u) for u in used)
         available = next(int(line.split()[1]) for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:')) * 1024
-        if available - sum(one - u for u in used) - one < self.conf['memory_gb'] * GB:
-            return {'es': 'a la máquina no le queda memoria para otro Topic', 'en': 'the machine has no memory left for another Topic'}
+        if available - kept - one < self.conf['memory_gb'] * GB:
+            return {'es': 'a la máquina no le queda memoria para otro Topic', 'en': 'the machine has no memory left for another Topic',
+                    'measured': f'{available / GB:.1f} GB available; {kept / GB:.1f} kept for the {len(used)} that run, {self.conf["topic_gb"]} for one more, '
+                                f'{self.conf["memory_gb"]} for the rest; the largest uses {max([0, *used]) / GB:.1f}'}
         return disk if free - largest < self.conf['disk_gb'] * GB else None
 
     def unknown(self, at, record):
