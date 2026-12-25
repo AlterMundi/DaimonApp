@@ -253,6 +253,8 @@ class Host:
             'alerts': {**real['alerts'], 'command': [sys.executable, str(tools / 'alert.py'), str(self.alerts)], 'producer_id': 'daimon-journey',
                        'receiving_scope': 'body', 'resource_ref': 'daimon-journey'}}
         host_entry.private(s / 'seed.md', 'k' * 48 + '\n')  # and no secrets: it is files that others are made from, and never started
+        # #Rewrite, set up by hand and served beside: its opener knows it by its file, and never opens what waits a moment there.
+        host_entry.private(self.state / 'daimon-rewrite/entry.json', json.dumps({'conversation': {'id': f'{x.chat}:8'}}))
         self.model()
         (self.units / 'daimon-model.service').write_text(f'''[Unit]
 Description=Model on the new core
