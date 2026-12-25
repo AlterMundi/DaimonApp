@@ -124,7 +124,7 @@ def u2():
     with host() as (x, h):
         # A continuation at once after each turn: there is never a pause.
         h.entry['core']['wait_backoff_ms'] = 0
-        h.entry['core']['automatic_limit'] = 999
+        h.entry['core'].update(automatic_limit=999, quick_limit=999)
         h.model()
         topics(x, h, 60)
         x.j.admit('Go [fixture:goal=Keep going,finish_after=60,tool_steps,slow=300,hook_delay=0]', topic=60)

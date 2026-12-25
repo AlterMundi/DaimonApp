@@ -67,7 +67,8 @@ def cross(name):
         if blocked.returncode:
             return f'{name}: did not open, and stays STOPPED: the release of before cannot take what {now} wrote: {blocked.stdout.strip()[-600:]}', 1
         (at / 'release.json').unlink(missing_ok=True)
-        ctl('enable', '--now', f'daimon-{name}-relay', f'daimon-{name}')
+        for act in ('enable', 'start'):
+            ctl(act, f'daimon-{name}-relay', f'daimon-{name}')
         return f'{name}: did not open. Its files are as before, and the release of before was started: look at it', 1
 
 

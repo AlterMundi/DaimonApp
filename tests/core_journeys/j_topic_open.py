@@ -379,7 +379,7 @@ WantedBy=default.target
         """The entry of a release, with `script` before it. The program keeps its place: it knows its release by it."""
         entry = self.releases / release / 'bin/daimon-entry'
         entry.rename(entry.with_name('the-entry'))
-        entry.write_text(f'#!/bin/bash\n{script}\nexec {entry.with_name("the-entry")} "$@"\n')
+        entry.write_text(f'#!/bin/bash\n# in the place of the program of {COMMIT}\n{script}\nexec {entry.with_name("the-entry")} "$@"\n')
         entry.chmod(0o755)
         self.sums(release)
 
