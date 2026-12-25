@@ -393,7 +393,7 @@ def v6():
         assert counts == {'scenario': 'failed', 'other': [], 'class': True, 'owner': 'new'}, counts
         # With the next release installed its class goes on by itself.
         sql_write(x.store, f"UPDATE meta SET value = json_set(value, '$.commit', '{'0' * 40}') WHERE key = '{r['class']}'")
-        h.model('core-two')
+        h.used('core-two')
         movable(x, h, 61)
         x.j.admit('Which word? [fixture:reply=the word is orchard]', topic=61)
         ended(h, 61, 'moved')
@@ -413,15 +413,13 @@ def goal(x, thread, objective, status):
 def replaced(h, what, text):
     """A program of the release, as `text`; gives how to put it back."""
     path = h.releases / 'core-one' / what
-    real = path.resolve() if path.is_symlink() else path.read_bytes()
-    path.unlink()
-    text = text.replace('REAL', str(real) if path.name.startswith('daimon-') else '')
+    real = path.rename(path.with_name(f'real-{path.name}'))
+    text = text.replace('REAL', str(real))
     path.write_text(text.replace('\n', f'\n# in the place of the program of {COMMIT}\n', 1))  # the gate looks for its commit
     path.chmod(0o755)
 
     def back():
-        path.unlink()
-        path.symlink_to(real) if isinstance(real, pathlib.Path) else path.write_bytes(real)
+        real.replace(path)
     return back
 
 
@@ -1068,9 +1066,9 @@ def v25():
         before = [canary(), canary()]
         history = x.j.row('SELECT execution_harness, status, count(*) FROM turns WHERE session_id IN (SELECT id FROM sessions WHERE thread_id=60) GROUP BY 1, 2 ORDER BY 1')
         # As a host has its model: the reference adapter, with no server.
-        h.entry['adapter'] = {'program': '', 'profile': 'canary', 'args': []}
+        h.entry['adapter'] = {'program': '{release}/bin/daimon-reference-adapter', 'profile': 'canary', 'args': []}
         h.entry['conversation']['harness'] = 'reference'
-        h.model('core-one')
+        h.model()
         h.moves.update(models={canary_slot.SLOT: 'model'}, transcripts={canary_slot.SLOT: [str(h.home / 'kit')]})
         config, other = x.j.config.read_text(), x.root / 'other/canary_worker.py'
         other.parent.mkdir()

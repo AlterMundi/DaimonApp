@@ -14,14 +14,14 @@ they are built from one.
 Not real here, and what may differ on a host:
 - the record that this commit passed its run on master: made here for it, by the
   same code. On a host it is the one of that run, or the release has none;
-- `systemctl` runs each unit's ExecStart and nothing else of it: no order, no
-  slice, no restart, no limit of time of the timer's own unit;
+- `systemctl` runs each unit's ExecStart and starts it again when it fails or
+  ends with 75, as its Restart says, and nothing else of it: no order, no
+  slice, no limit of starts, no limit of time of the timer's own unit;
 - the harness is the reference adapter. It checks its list of servers and starts
   none; a real one signs in, starts them, and takes longer to be there;
 - the harness of the old engine, its list of servers and Telegram are fakes, the
   last with no limit of messages; the relay is the real one;
-- topic-unfinished.py, asked before an upgrade or a stop and not before an
-  opening, reads the transcripts of real harnesses: here it always says none;
+- topic-unfinished.py, asked before a stop, reads the transcripts of real harnesses: here it always says none;
 - the service of alerts takes each one, which is checked against its contract;
 - no memory or disk is asked to be free, but where a case asks for it.
 
@@ -48,18 +48,18 @@ O7. its harness does not stay up: the entry has taken the message from the
     queue when it is stopped, and it is tried again, told, and served by `retry`.
 O8. the host stops in the middle of an opening, with its files and units half
     there or its entry running: the next tick goes on from there.
-O9. an upgrade and a way back of a Topic opened here, each with a message in
-    the middle: nothing starts its entry meanwhile, and it is answered once. A
-    copy that fails (a full disk) changes nothing.
+O9. a Topic opened here crosses to another release and back, each with a message
+    in the middle: nothing else starts its entry meanwhile, and it is answered
+    once. A copy that fails (a full disk) leaves it on the release it had.
 O10. one stopped with something it did not finish is opened again; one whose
     last release does not let the one of now take its state opens on its own.
 O11. the mark of a birth is not lent. With the switch on and no accepted class,
     a Topic the person opens is the old engine's; given to the new core over
     its history it does not open, and the person is told; one that moved is not
     the opener's, and the gate of a birth refuses it.
-O12. a release is replaced with a turn at work: deploy-topic.sh waits, the entry
-    and the turn are not touched, its answer is sent once by the entry that had
-    it, and only then the next release starts, which goes on.
+O12. `current` changes with a turn at work: the entry and the turn are not
+    touched, its answer is sent once by the entry that had it, and only then the
+    next release starts, which goes on.
 O13. the old engine is switched off, in the order of the host: Topics open on
     the new core before; the general moves in the same stop of the Gateway that
     sets the switch; the old consoles are closed after, and not before. The
@@ -104,6 +104,12 @@ COMMIT = json.loads(subprocess.run([FLAG, 'acceptance'], capture_output=True, te
 if not re.fullmatch('[0-9a-f]{40}', COMMIT):
     sys.exit(f'the gate takes no release that was not built from a commit: these binaries are of {COMMIT}. Commit, and build again')
 
+# The three programs, small and once for all: each release has them as its own.
+SMALL = tempfile.TemporaryDirectory(prefix='o-bin-')
+PROGRAMS = [pathlib.Path(SMALL.name) / n for n in ('daimon-entry', 'daimon-reference-adapter', 'daimon-engine-flag')]
+for of, to in zip((ENTRY, ADAPTER, FLAG), PROGRAMS, strict=True):
+    subprocess.run(['strip', '-o', to, of], check=True)
+
 SYSTEMCTL = r'''#!/usr/bin/env python3
 """systemctl --user, for the units of this test: it runs their ExecStart."""
 import os, pathlib, re, shlex, signal, subprocess, sys, time
@@ -123,9 +129,25 @@ def pid(name):
     except (OSError, ValueError):
         return 0
 
+def supervised(name):
+    return pid(f'{name}.main')
+
 def start(name):
-    if pid(name):
+    if supervised(name):
         return
+    p = subprocess.Popen([sys.executable, __file__, 'supervise', name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    (RUN / f'{name}.main').write_text(str(p.pid))
+    for _ in range(100):  # as systemd does, it comes back with the program begun
+        if pid(name) or p.poll() is not None:
+            break
+        time.sleep(0.05)
+
+def supervise(name):
+    while runs(name) and not (RUN / f'{name}.stops').exists():
+        time.sleep(0.3)
+
+def runs(name):
+    """One run of its program; whether it is started again."""
     text = (UNITS / f'{name}.service').read_text().replace('%h', str(pathlib.Path.home()))
     env = dict(os.environ)
     for f in re.findall(r'(?m)^EnvironmentFile=(.*)$', text):
@@ -134,31 +156,47 @@ def start(name):
     with open(RUN / f'{name}.log', 'ab') as log:
         p = subprocess.Popen(shlex.split(command), stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, start_new_session=True)
     (RUN / name).write_text(str(p.pid))
+    code = p.wait()
+    return code != 0 and 'Restart=on-failure' in text
+
+def stop(name):
+    (RUN / f'{name}.stops').touch()
+    for _ in range(100):
+        if p := pid(name):
+            os.kill(p, signal.SIGTERM)
+        for _ in range(20):
+            if not supervised(name):
+                break
+            time.sleep(0.05)
+        else:
+            continue
+        break
+    (RUN / f'{name}.stops').unlink()
 
 if verb == 'start':
     for name in names:
         start(name)
-elif verb == 'stop':
+elif verb == 'supervise':
+    supervise(names[0])
+elif verb in ('stop', 'restart'):
     for name in names:
-        if p := pid(name):
-            os.kill(p, signal.SIGTERM)
-            for _ in range(100):
-                if not pid(name):
-                    break
-                time.sleep(0.1)
+        if supervised(name):
+            stop(name)
+        if verb == 'restart':
+            start(name)
 elif verb in ('enable', 'disable'):
     for name in names:
         mark = RUN / f'{name}.enabled'
         mark.touch() if verb == 'enable' else mark.unlink(missing_ok=True)
 elif verb == 'show':
-    print({'ControlGroup': '', 'MainPID': pid(names[0]), 'ActiveState': 'active' if pid(names[0]) else 'inactive'}[prop])
+    print({'ControlGroup': '', 'MainPID': pid(names[0]), 'ActiveState': 'active' if pid(names[0]) else 'activating' if supervised(names[0]) else 'inactive'}[prop])
 elif verb == 'cat':
     print((UNITS / f'{names[0]}.service').read_text())
 elif verb == 'is-active':
     print('\n'.join('active' if pid(n) else 'inactive' for n in names))
 elif verb == 'list-units':
     for unit in sorted(UNITS.glob(args[1])):
-        if pid(unit.stem):
+        if supervised(unit.stem):
             print(f'{unit.name} loaded active running')
 elif verb not in ('daemon-reload', 'reset-failed'):
     sys.exit(f'fake systemctl: {sys.argv[1:]}')
@@ -187,19 +225,20 @@ class Host:
         (tools / 'systemctl').chmod(0o755)
         self.release('core-one')
         self.release('core-two')
+        (self.releases / 'current').symlink_to('core-one')
         token = self.home / 'bot.token'
         api, token_text = x.bot.api.rsplit('/bot', 1)
         token.write_text(token_text)
         self.env = {**{k: v for k, v in os.environ.items() if k != 'CODEX_HOME'}, 'HOME': str(self.home), 'PATH': f'{tools}:{os.environ["PATH"]}',
                     'DAIMON_CORE_RELEASES': str(self.releases), 'DAIMON_TOPIC_UNFINISHED': str(tools / 'unfinished.py'),
-                    'DAIMON_WAY_BACK_TMP': str(x.root)}
+                    'XDG_RUNTIME_DIR': str(x.root)}
         s = self.state / 'daimon-model'
         host_entry.host_servers(self.home)
         real = host_entry.settings(self.home, s, x.rewrite)
         self.entry = {
             **real,
             'dir': str(s / 'core'),
-            'adapter': {'program': str(self.releases / 'core-one/bin/daimon-reference-adapter'), 'profile': 'journey', **real['adapter']},
+            'adapter': {'program': '{release}/bin/daimon-reference-adapter', 'profile': 'journey', **real['adapter']},
             'conversation': {'id': f'{x.chat}:77001', 'name': 'Model', 'harness': host_entry.HARNESS, 'seed_file': str(s / 'seed.md')},
             'flag_store': str(x.store), 'telegram': 'http://127.0.0.1:18801/bot', 'telegram_pacing_ms': 0, 'status': '127.0.0.1:18802',
             'ready_file': str(s / 'ready.json'), 'human': '100', 'being': 'test-being', 'embodiment': 'test-body',
@@ -210,7 +249,7 @@ class Host:
             'relay_secret': str(s / 'relay.secret'), 'control_secret': str(s / 'control.secret'),
             'alerts': {**real['alerts'], 'command': [sys.executable, str(tools / 'alert.py'), str(self.alerts)], 'producer_id': 'daimon-journey',
                        'receiving_scope': 'body', 'resource_ref': 'daimon-journey'}}
-        self.model('core-one')
+        self.model()
         (self.units / 'daimon-model.service').write_text(f'''[Unit]
 Description=Model on the new core
 After=daimon-model-relay.service
@@ -218,8 +257,10 @@ ConditionPathExists={s}/entry.json
 
 [Service]
 WorkingDirectory=%h
-ExecStart={self.releases}/core-one/bin/daimon-entry {s}/entry.json
+ExecStart={sys.executable} -I {self.releases}/current/scripts/topic/start-topic model
 Restart=on-failure
+RestartForceExitStatus=75
+SuccessExitStatus=75
 KillMode=process
 
 [Install]
@@ -232,7 +273,7 @@ ConditionPathExists={s}/relay.env
 
 [Service]
 EnvironmentFile={s}/relay.env
-ExecStart={sys.executable} -B {self.releases}/core-one/scripts/telegram_relay.py --token-file {token} --api {api} --listen 127.0.0.1:18801 --chat {x.chat} --thread ${{THREAD}} --journal {x.store} --human 100 --secret-file {s}/relay.secret --log {s}/relay.log
+ExecStart={sys.executable} -I {self.releases}/current/scripts/topic/start-topic model relay --token-file {token} --api {api} --listen 127.0.0.1:18801 --chat {x.chat} --thread ${{THREAD}} --journal {x.store} --human 100 --secret-file {s}/relay.secret --log {s}/relay.log
 Restart=on-failure
 
 [Install]
@@ -250,8 +291,9 @@ WantedBy=default.target
     def release(self, name):
         (self.releases / name / 'scripts').mkdir(parents=True)
         (self.releases / name / 'bin').mkdir()
-        for binary, to in (('daimon-entry', ENTRY), ('daimon-reference-adapter', ADAPTER), ('daimon-engine-flag', FLAG)):
-            (self.releases / name / 'bin' / binary).symlink_to(to)
+        # Programs of its own: a release is where its programs are.
+        for to in PROGRAMS:
+            (self.releases / name / 'bin' / to.name).hardlink_to(to) if to.stat().st_dev == self.releases.stat().st_dev else shutil.copy(to, self.releases / name / 'bin')
         # Its files are those that a release carries, each at its place.
         for line in (REPO / 'scripts/topic/release-files.txt').read_text().split():
             to = self.releases / name / line
@@ -261,9 +303,24 @@ WantedBy=default.target
             else:
                 shutil.copy(REPO / line, to)
         shutil.copy(REPO / 'scripts/m5/telegram_relay.py', self.releases / name / 'scripts')
+        self.sums(name)
 
-    def model(self, release):
-        self.entry['adapter']['program'] = str(self.releases / release / 'bin/daimon-reference-adapter')
+    def sums(self, name):
+        """The list of its files, as they are now."""
+        at = self.releases / name
+        files = sorted(str(p.relative_to(at)) for p in at.rglob('*') if p.is_file() and p.name != 'release.sha256' and '__pycache__' not in p.parts)
+        (at / 'release.sha256').write_text(subprocess.run(['sha256sum', *files], cwd=at, capture_output=True, text=True, check=True).stdout)
+
+    def use(self, release, *args):
+        """The one act of an update."""
+        return subprocess.run([sys.executable, '-B', str(self.releases / release / 'scripts/topic/daimon-release'), *(args or ('use', release))], capture_output=True, text=True,
+                              env=self.env, timeout=300)
+
+    def used(self, release):
+        done = self.use(release)
+        assert done.returncode == 0, done.stdout + done.stderr
+
+    def model(self):
         (self.state / 'daimon-model/entry.json').write_text(json.dumps(self.entry))
         if not self.accepted:  # a model of the births that lacks one setting that a person's new Topic needs: the gate itself refuses their class
             at = self.state / 'daimon-birth'
@@ -285,7 +342,7 @@ WantedBy=default.target
         path.with_suffix('.new').replace(path)
 
     def do(self, *args):
-        done = subprocess.run([sys.executable, '-B', str(self.releases / 'core-one/scripts/topic/open_topic.py'), *args], capture_output=True, text=True,
+        done = subprocess.run([sys.executable, '-B', str(self.releases / 'current/scripts/topic/open_topic.py'), *args], capture_output=True, text=True,
                               env=self.env, timeout=400)
         if done.stdout.strip() or done.returncode:
             self.said.append(done.stdout + done.stderr)
@@ -294,7 +351,7 @@ WantedBy=default.target
     def start_timer(self):
         def ticks():
             while not self.over.wait(1):
-                self.ticking = subprocess.Popen([sys.executable, '-B', str(self.releases / 'core-one/scripts/topic/open_topic.py'), 'tick'], stdout=subprocess.PIPE,
+                self.ticking = subprocess.Popen([sys.executable, '-B', str(self.releases / 'current/scripts/topic/open_topic.py'), 'tick'], stdout=subprocess.PIPE,
                                                 stderr=subprocess.STDOUT, text=True, env=self.env, start_new_session=True)
                 if (said := self.ticking.communicate(timeout=400)[0]).strip():
                     self.said.append(said)
@@ -314,19 +371,36 @@ WantedBy=default.target
         path.with_name(f'{tool}.new').replace(path)
 
     def deploy(self, *args):
-        return subprocess.run(['bash', str(self.releases / 'core-one/scripts/topic/deploy-topic.sh'), *args], capture_output=True, text=True, env=self.env, timeout=300)
+        return subprocess.run(['bash', str(self.releases / 'current/scripts/topic/deploy-topic.sh'), *args], capture_output=True, text=True, env=self.env, timeout=300)
+
+    def instead(self, release, script):
+        """The entry of a release, with `script` before it. The program keeps its place: it knows its release by it."""
+        entry = self.releases / release / 'bin/daimon-entry'
+        entry.rename(entry.with_name('the-entry'))
+        entry.write_text(f'#!/bin/bash\n{script}\nexec {entry.with_name("the-entry")} "$@"\n')
+        entry.chmod(0o755)
+        self.sums(release)
+
+    def health(self, name):
+        try:
+            status = json.loads((self.state / f'daimon-{name}/entry.json').read_text())['status']
+            with urllib.request.urlopen(f'http://{status}/v1/health', timeout=10) as answer:
+                return json.load(answer)
+        except (OSError, ValueError):
+            return None
 
     def release_of(self, name):
-        """The release that its configuration and its two units name."""
-        found = [(self.state / f'daimon-{name}/entry.json'), *(self.units / f'daimon-{name}{u}.service' for u in ('', '-relay'))]
-        return [re.search(r'/releases/([^/]+)/', p.read_text())[1] for p in found]
+        """The release that its entry, its adapter and its relay run."""
+        entry, relay = (int((self.home / f'units/daimon-{name}{u}').read_text()) for u in ('', '-relay'))
+        adapter = subprocess.run(['pgrep', '-P', str(entry)], capture_output=True, text=True).stdout.split()[:1]
+        return [re.search(r'/releases/([^/]+)/', os.readlink(f'/proc/{p}/exe') if p != relay else pathlib.Path(f'/proc/{p}/cmdline').read_text())[1] for p in (entry, *adapter, relay)]
 
     def crash(self, units):
         """The host stops: the timer and what it had started, and with `units` those too."""
         self.over.set()
         os.killpg(self.ticking.pid, signal.SIGKILL)
         self.timer.join()
-        for path in (self.home / 'units').glob('daimon-t*') if units else ():
+        for path in ended_first((self.home / 'units').glob('daimon-t*')) if units else ():
             with contextlib.suppress(OSError, ValueError):
                 os.killpg(int(path.read_text()), signal.SIGKILL)
 
@@ -356,7 +430,7 @@ WantedBy=default.target
         self.over.set()
         if self.timer:
             self.timer.join()
-        for path in (self.home / 'units').glob('*'):
+        for path in ended_first((self.home / 'units').glob('*')):
             with contextlib.suppress(OSError, ValueError):
                 os.killpg(int(path.read_text()), signal.SIGKILL)
 
@@ -365,6 +439,11 @@ WantedBy=default.target
         for path in (self.home / 'units').glob('*.log'):
             out += f'\n--- {path.name}\n{path.read_text()[-1500:]}'
         return out
+
+
+def ended_first(paths):
+    """What starts a program again goes before it."""
+    return sorted(paths, key=lambda p: p.suffix != '.main')
 
 
 def identities(value):
@@ -566,7 +645,7 @@ def o4():
         broken.write_text('raise SystemExit(1)\n')
         person_opens(x, 60, 'Garden')
         x.j.admit('A question [fixture:reply=late but here]', topic=60)
-        [said] = wait('the reason in the Topic', lambda: posts(x, 60), 120)
+        [said] = wait('the reason in the Topic', lambda: posts(x, 60), 300)
         time.sleep(4)
         left = cli(x.store, 'waiting')
         held = {'said': len(posts(x, 60)), 'alerts': h.told(), 'tries': h.record('t60')['tries'], 'waits': [w['items'] for w in left],
@@ -574,14 +653,13 @@ def o4():
         assert held == {'said': 1, 'alerts': [('service_unavailable', 1, 'open')], 'tries': 2, 'waits': [1], 'units_left': [],
                         'running': False}, held
         assert 'no pudo abrirse' in said, said
-        h.model('core-two')
+        h.used('core-two')
         assert h.do('retry', 't60').returncode == 0, h.said[-1]
         wait('it opened and answered', lambda: posts(x, 60, 'late but here'), 90)
         wait('the alert closed', lambda: len(h.told()) == 2, 20)
         time.sleep(1)
-        unit = (h.units / 'daimon-t60.service').read_text()
-        counts = {**held, 'answers': len(posts(x, 60, 'late but here')), 'release_two': 'core-two/bin' in unit and 'core-one' not in unit}
-        assert counts['answers'] == 1 and counts['release_two'], counts
+        counts = {**held, 'answers': len(posts(x, 60, 'late but here')), 'release': h.release_of('t60')}
+        assert counts['answers'] == 1 and counts['release'] == ['core-two'] * 3, counts
         report('O4 it does not open twice: told, kept, and opened by hand', counts)
 
 
@@ -599,7 +677,7 @@ def o5():
         assert not h.running('t60'), 'nothing waits for it: it stays stopped'
         # On the release of then, with the backup of any change of release; and
         # the old backups of its workspace become one copy on disk.
-        h.model('core-two')
+        h.used('core-two')
         at = h.state / 'daimon-t60'
         for day in (1, 2, 3):
             (at / f'backup-2026120{day}0000-core-x/workspace').mkdir(parents=True)
@@ -668,7 +746,7 @@ def o7():
         held = {'waits_in_the_queue': len(cli(x.store, 'waiting')), 'state': h.record('t60')['state'], 'tries': h.record('t60')['tries'],
                 'alerts': h.told(), 'told': len(posts(x, 60, 'no pudo abrirse')), 'units_left': sorted(p.name for p in h.units.glob('daimon-t60*'))}
         assert held == {'waits_in_the_queue': 0, 'state': 'failed', 'tries': 2, 'alerts': [('service_unavailable', 1, 'open')], 'told': 1, 'units_left': []}, held
-        h.model('core-two')
+        h.used('core-two')
         assert h.do('retry', 't60').returncode == 0, h.said[-1]
         wait('it opened and answered', lambda: posts(x, 60, 'late but here'), 120)
         wait('the alert closed', lambda: len(h.told()) == 2, 30)
@@ -702,48 +780,41 @@ def o8():
     report('O8 the host stops in the middle of an opening: the next tick goes on', out)
 
 
+def crossed(h, name, release):
+    """Whether the Topic runs that release, and it has opened there."""
+    with contextlib.suppress(OSError, ValueError, IndexError, TypeError):
+        return json.loads((h.state / f'daimon-{name}/release.json').read_text()).get('opened') == release and h.release_of(name) == [release] * 3
+
+
 def o9():
     with host() as (x, h):
         person_opens(x, 60, 'Garden')
         ask(x, h, 60, 'the first time')
         at = h.state / 'daimon-t60'
-        ran = lambda: (h.home / 'units/daimon-t60').read_text()  # noqa: E731
-        for f in ('entry.json', 'mcp-servers.json'):
-            (at / f'{f}.next-core-two').write_text((at / f).read_text().replace('/core-one/', '/core-two/'))
-        # A full disk: nothing changes, and no copy counts that is not whole.
+        # A full disk: it goes on in the release it had, and no copy counts that is not whole.
         h.slow('cp', 'fail')
-        full = h.deploy('core-two', 't60')
-        after = {'exit': full.returncode, 'release': h.release_of('t60'), 'runs': h.running('t60'), 'backups': len(list(at.glob('backup-*'))),
-                 'left': len(list(at.glob('copying-*')))}
-        assert after == {'exit': 1, 'release': ['core-one'] * 3, 'runs': True, 'backups': 0, 'left': 0}, (after, full.stdout)
+        h.used('core-two')
+        wait('it goes on in the one before', lambda: (h.health('t60') or {}).get('release', {}).get('did_not_open'), 60)
+        after = {'release': h.release_of('t60'), 'backups': len(list(at.glob('backup-*')))}
+        assert after == {'release': ['core-one'] * 3, 'backups': 0}, after
+        h.used('core-one')
         out = {'full_disk': after}
-        for way, release, args in (('upgrade', 'core-two', ('core-two', 't60')), ('back', 'core-one', ('core-two', '--rollback', 't60'))):
+        for way, release in (('upgrade', 'core-two'), ('back', 'core-one')):
             h.slow('cp', '8')
-            done, before = [], ran()
-            thread = threading.Thread(target=lambda: done.append(h.deploy(*args)))
-            thread.start()
-            wait('it is stopped, and copied', lambda: not h.running('t60') and list(at.glob('copying-*')), 60)
+            h.used(release)
+            wait('it is stopped, and copied', lambda: list(at.glob('copying-*')), 60)
             x.j.admit(f'A question [fixture:reply=after the {way}]', topic=60)
             wait('it waits', lambda: cli(x.store, 'waiting'), 10)
             time.sleep(4)
-            started = ran() != before or h.running('t60')
+            early = len(posts(x, 60, f'after the {way}'))
             h.slow('cp', None)
-            thread.join()
             wait('it is answered', lambda: posts(x, 60, f'after the {way}'), 60)
+            wait('it runs the other', lambda: crossed(h, 't60', release), 20)
             time.sleep(3)
-            out[way] = {'exit': done[0].returncode, 'started_in_the_middle': started, 'release': h.release_of('t60'), 'answers': len(posts(x, 60, f'after the {way}')),
-                        'opened': len(h.record('t60')['opened'])}
-            if way == 'upgrade':
-                # Installed again, with another list: the way back is still to the release before.
-                kept = {f: (at / f'{f}.before-core-two').read_bytes() for f in ('entry.json', 'mcp-servers.json')}
-                staged = at / 'mcp-servers.json.next-core-two'
-                staged.write_text(staged.read_text() + '\n')
-                again = h.deploy('core-two', 't60')
-                assert again.returncode == 0 and (at / 'mcp-servers.json').read_bytes() == staged.read_bytes(), again.stdout + again.stderr
-                assert kept == {f: (at / f'{f}.before-core-two').read_bytes() for f in kept}, 'the way back is lost'
-            assert out[way] == {'exit': 0, 'started_in_the_middle': False, 'release': [release] * 3, 'answers': 1, 'opened': 1}, (out[way], done[0].stdout + done[0].stderr)
-        assert not h.told() and len(list(at.glob('backup-*'))) == 3, h.told()
-        report('O9 an upgrade, a way back and an opening never cross, and a failed copy changes nothing', out)
+            out[way] = {'answered_in_the_middle': early, 'answers': len(posts(x, 60, f'after the {way}')), 'opened': len(h.record('t60')['opened'])}
+            assert out[way] == {'answered_in_the_middle': 0, 'answers': 1, 'opened': 1}, out[way]
+        assert not h.told() and len(list(at.glob('backup-*'))) == 2, h.told()
+        report('O9 a crossing, the way back and an opening never cut each other, and a failed copy leaves it as it was', out)
 
 
 def o10():
@@ -757,14 +828,12 @@ def o10():
         assert h.do('close', 't60').returncode == 0, h.said[-1]
         assert h.record('t60')['state'] == 'closed'
         # What it ran last says no to the release of now.
-        entry = h.releases / 'core-one/bin/daimon-entry'
-        entry.unlink()
-        entry.write_text(f'#!/bin/sh\n# in the place of the program of {COMMIT}\n[ "$1" = rollback-check ] && {{ echo \'{{"blockers": ["a store of later"], "notes": []}}\'; exit 0; }}\nexec {ENTRY} "$@"\n')
-        entry.chmod(0o755)
-        h.model('core-two')
+        h.instead('core-one', '[ "$1" = rollback-check ] && { echo \'{"ok": false, "blockers": ["a store of later"], "notes": []}\'; exit 1; }')
+        h.used('core-two')
         ask(x, h, 60, 'the third time', times=3)
-        counts = {'release': h.release_of('t60'), 'recorded': h.record('t60')['release'], 'alerts': h.told()}
-        assert counts == {'release': ['core-one'] * 3, 'recorded': 'core-one', 'alerts': []}, counts
+        refused = json.loads((h.state / 'daimon-t60/release.json').read_text())['refused']
+        counts = {'release': h.release_of('t60'), 'alerts': h.told(), 'why': 'a store of later' in refused['why'], 'stopped': refused['stopped']}
+        assert counts == {'release': ['core-one'] * 3, 'alerts': [], 'why': True, 'stopped': False}, counts
         report('O10 one whose entry is gone opens again, and never on a release that cannot take its state', counts)
 
 
@@ -804,8 +873,6 @@ def o12():
         ask(x, h, 60, 'the first time')
         at = h.state / 'daimon-t60'
         ran = lambda: (h.home / 'units/daimon-t60').read_text()  # noqa: E731
-        for f in ('entry.json', 'mcp-servers.json'):
-            (at / f'{f}.next-core-two').write_text((at / f).read_text().replace('/core-one/', '/core-two/'))
 
         def seen():
             status = json.loads((at / 'ready.json').read_text())['status']
@@ -814,29 +881,26 @@ def o12():
         at_work = lambda: any(t['state'] == 'running' for t in seen()['turns'])  # noqa: E731
         x.j.admit('Long work [fixture:slow=15000,reply=the long work is done]', topic=60)
         wait('the turn at work', at_work, 30)
-        before, done = ran(), []
-        thread = threading.Thread(target=lambda: done.append(h.deploy('core-two', 't60')))
-        thread.start()
+        before = ran()
+        h.used('core-two')
         looks = 0
         while at_work():
-            assert not done and ran() == before and h.running('t60') and h.release_of('t60') == ['core-one'] * 3, (done, h.release_of('t60'))
+            assert ran() == before and h.running('t60'), h.release_of('t60')
             looks += 1
             time.sleep(0.5)
         wait('its answer', lambda: posts(x, 60, 'the long work is done'), 10)
-        by_the_same = ran() == before
-        thread.join()
-        assert done[0].returncode == 0, done[0].stdout + done[0].stderr
+        wait('it crossed', lambda: crossed(h, 't60', 'core-two'), 60)
         x.j.admit('And now [fixture:reply=the next release answers]', topic=60)
         wait('the next release serves', lambda: posts(x, 60, 'the next release answers'), 60)
         time.sleep(2)
         [original] = [o for o in seen()['originals'] if o['text'].startswith('Long work')]
         given = sum('Long work' in e['text'] for p in (at / 'core/adapter').glob('native-*.json') for e in json.loads(p.read_text())['history'])
-        counts = {'answered_by_the_entry_that_had_it': by_the_same, 'answers': len(posts(x, 60, 'the long work is done')), 'given': given,
+        counts = {'answers': len(posts(x, 60, 'the long work is done')), 'given': given,
                   'attempts': len(original['attempts']), 'outcome': original['outcome'], 'cut': len(posts(x, 60, 'cannot confirm')),
                   'release': h.release_of('t60'), 'another_entry': ran() != before}
         assert looks > 10, f'it was looked at {looks} times while the turn was at work'
-        assert counts == {'answered_by_the_entry_that_had_it': True, 'answers': 1, 'given': 1, 'attempts': 1, 'outcome': 'settled', 'cut': 0,
-                          'release': ['core-two'] * 3, 'another_entry': True}, (counts, done[0].stdout)
+        assert counts == {'answers': 1, 'given': 1, 'attempts': 1, 'outcome': 'settled', 'cut': 0,
+                          'release': ['core-two'] * 3, 'another_entry': True}, counts
         report('O12 a release is replaced with a turn at work: it waits, and the turn is answered once', counts)
 
 
