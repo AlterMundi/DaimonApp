@@ -165,7 +165,7 @@ fi
 systemctl --user daemon-reload
 [ "$goal" = active ] && log "goal: $("${DAIMON_RESTORE_GOAL:-$HOME/.local/state/daimon-rewrite/switch/restore-goal.py}" $S/core/core.sqlite $CONV 2>&1)"
 st=unknown
-if start_relay "$(relay_release)"; then systemctl --user start daimon-$N; tries=${OPEN:+60}; tries=${tries:-30}; else st=relay-not-started tries=0; fi
+if start_relay "$(relay_release)"; then systemctl --user start daimon-$N; tries=30; else st=relay-not-started tries=0; fi
 for i in $(seq 1 $tries); do sleep 3; st=$(state); [ "$st" = open ] && break; done
 [ "$st" = open ] && { adapter_up || st=adapter-does-not-stay; }
 log "$(systemctl --user is-active daimon-$N daimon-$N-relay | tr '\n' ' ') session=$st exe=$(readlink /proc/$(systemctl --user show -p MainPID --value daimon-$N)/exe) health=$(curl -s --max-time 5 http://127.0.0.1:$P/v1/health | head -c 300)"
