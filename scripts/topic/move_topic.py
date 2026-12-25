@@ -953,9 +953,9 @@ class Moves:
         core = self.state / f'daimon-t{r["conversation"].split(":")[1]}/core/core.sqlite'
         came = [e for e in self.host.flagged('journal', r['conversation']) if e['at'] >= m['at']]
         first = r.get('dedup') or next(e['dedup'] for e in came if e['kind'] == 'human')
-        answers = self.host.read(core, "SELECT count(DISTINCT json_extract(d.body, '$.turn')) FROM docs d, json_each(d.body, '$.covers') c JOIN docs o ON o.kind = 'original' AND o.id = c.value"
+        answers = self.host.read(core, "SELECT count(DISTINCT json_extract(d.body, '$.turn')) FROM docs d, json_each(d.body, '$.covers') c"
                                  " WHERE d.kind = 'delivery' AND json_extract(d.body, '$.kind') = 'answer' AND json_extract(d.body, '$.state.state') = 'published'"
-                                 " AND json_extract(o.body, '$.dedup') = ?", first)[0][0]
+                                 " AND c.value IN (SELECT id FROM docs WHERE kind = 'original' AND json_extract(body, '$.dedup') = ?)", first)[0][0]  # not a join: over a long history it takes minutes, and every tick waits
         return came, answers
 
     def answered(self, r, m):
