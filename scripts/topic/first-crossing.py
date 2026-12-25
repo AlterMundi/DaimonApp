@@ -83,9 +83,10 @@ class Topic:
             return f'{self.name}: it does not run, and nothing was changed: start it first', 3
         if why := releases.not_taken(now, self.at):
             return self.back(why) if self.old.exists() else (f'{self.name}: {why}', 2)
+        if closes := self.runs() and self.pinned():
+            self.keep()  # nothing was stopped yet: if it cannot be, the Topic goes on as it is
         try:
-            if self.runs() and self.pinned():
-                self.keep()
+            if closes:
                 if code := self.deploy('--close'):
                     shutil.rmtree(self.old)
                     return f'{self.name}: not stopped', code

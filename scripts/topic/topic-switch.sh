@@ -10,14 +10,15 @@ lock_topic() {
   exec 9>>"$S/switch.lock" && flock -w "$1" 9
 }
 # adapter_up: the entry's adapter runs, the same process for 6 s. "session=open" alone is what the core has recorded: it says so too when the
-# adapter ends at once. An entry that is another one by the end, as in a crossing, is looked at again. It does not prove that the harness answers (Claude starts with the first turn): the acceptance asks a question.
+# adapter ends at once. Three looks at one entry that has none end it. While start-topic prepares a release, or in the middle of a crossing, there is
+# no entry to judge: it is looked at again, up to 90 s in all. It does not prove that the harness answers (Claude starts with the first turn): the acceptance asks a question.
 adapter_up() {
-  local main a b n=0 end=$((SECONDS + 90))
-  adapter_of() { pgrep -P "$main" -f 'adapter' | sort | tr '\n' ' '; }
+  local main entry a b n=0 end=$((SECONDS + 90))
+  adapter_of() { pgrep -P "$main" -f '(^|/)daimon-[a-z-]+-adapter( |$)' | sort | tr '\n' ' '; }
   while [ $n -lt 3 ] && [ $SECONDS -lt $end ]; do
-    main=$(systemctl --user show -p MainPID --value daimon-$N); a=$(adapter_of); sleep 6; b=$(adapter_of)
+    main=$(systemctl --user show -p MainPID --value daimon-$N); entry=$(readlink "/proc/$main/exe" 2>/dev/null); a=$(adapter_of); sleep 6; b=$(adapter_of)
     [ -n "$a" ] && [ "$a" = "$b" ] && return 0
-    [ "$main" = "$(systemctl --user show -p MainPID --value daimon-$N)" ] && n=$((n+1))
+    [[ $entry = *daimon-entry* ]] && [ "$main" = "$(systemctl --user show -p MainPID --value daimon-$N)" ] && n=$((n+1))
   done
   log "the adapter does not stay up"; return 1
 }

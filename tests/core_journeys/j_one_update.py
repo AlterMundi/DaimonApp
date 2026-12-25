@@ -52,6 +52,13 @@ U19. one that the first crossing leaves stopped is counted and says why, and
     crosses once there is a release that can take it.
 U20. it crosses while the opener looks whether it stays open: it is open, and
     keeps its units.
+U21. the first crossing cannot keep the files of before: nothing was stopped,
+    and the same entry goes on.
+U22. as U20, with a release that takes long to be prepared: it is open once
+    its own entry has its adapter, not while a copy names one. One whose
+    start never becomes an entry is noticed.
+U23. the count of the starts cannot be written, or its alert does not end: the
+    Topic starts.
 U11, the same with the production adapters, is tests/core_routes/one_update.py.
 
 usage: j_one_update.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> [U1 ...]
@@ -495,7 +502,7 @@ def u13():
         for name in ('t60', 't61'):
             wait(f'{name} is being tried', lambda: record(h, name).get('trying'), 60)
         h.used('core-one')
-        wait('one is back', lambda: h.health('t60') and record(h, 't60').get('ran') == 'core-one' and 'trying' not in record(h, 't60'), 60)
+        wait('one is back', lambda: h.health('t60') and (record(h, 't60').get('ran'), record(h, 't60').get('opened')) == ('core-one', 'core-one') and 'trying' not in record(h, 't60'), 60)
         wait('the other is stopped', lambda: record(h, 't61').get('refused') and not h.running('t61'), 60)
         wait('one alert', lambda: alerts(h, 'did not open'), 30)
         told, counts = status(h)
@@ -577,6 +584,69 @@ def u20():
         x.j.admit('And now [fixture:reply=still here]', topic=60)
         wait('it answers', lambda: posts(x, 60, 'still here'), 40)
         report('U20 a crossing while the opener looks is no failure of it', {'code': look.returncode})
+
+
+def u21():
+    with host() as (x, h):
+        topics(x, h, 60)
+        old = pins(h, 't60')
+        h.used('core-two')
+        ran, way = pid(h, 't60'), h.state / 'daimon-t60/before-current.new'
+        way.write_text('in the way')
+        kept_not = cross(h, 't60')
+        assert kept_not[0] == 1 and 'FileExistsError' in kept_not[1] and pid(h, 't60') == ran and h.running('t60') and files(h, 't60') == old, kept_not
+        way.unlink()
+        done = wait('it is idle', lambda: (said := cross(h, 't60'))[0] != 3 and said, 60)
+        assert done[0] == 0 and runs_in(h, 't60') == ('core-two', 'core-two'), done
+        report('U21 the first crossing stops nothing before it has kept the files', {'said': kept_not[1].splitlines()[-1]})
+
+
+def u22():
+    def opens():
+        return subprocess.Popen(['/bin/bash', str(h.releases / 'current/scripts/topic/deploy-topic.sh'), '--open', 't60'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=h.env)
+
+    with host() as (x, h):
+        topics(x, h, 60)
+        h.instead('core-two', '[[ "$1" = takes-over && -e "$HOME/long" ]] && sleep 26\n[[ $# = 1 && -e "$HOME/never" ]] && sleep 600')
+        look = opens()
+        time.sleep(4)
+        h.used('core-two')
+        (h.home / 'long').touch()  # `use` asked already; the Topic, at its next look, asks again
+        h.slow('cp', '8')
+        said = look.communicate(timeout=300)[0]
+        assert look.returncode == 0 and runs_in(h, 't60') == ('core-two', 'core-two'), said
+        h.slow('cp', None)
+        wait('it opened', lambda: record(h, 't60').get('opened') == 'core-two', 60)
+        x.j.admit('And now [fixture:reply=still here]', topic=60)
+        wait('it answers', lambda: posts(x, 60, 'still here'), 40)
+        look = opens()
+        time.sleep(4)
+        (h.home / 'never').touch()
+        os.kill(pid(h, 't60'), signal.SIGKILL)
+        began = time.monotonic()
+        said = look.communicate(timeout=300)[0]
+        assert look.returncode == 1 and 'does not stay up' in said and time.monotonic() - began < 120, said
+        report('U22 a long preparation is no failure of the opening, and one with no end is', {'seconds': round(time.monotonic() - began)})
+
+
+def u23():
+    with host() as (x, h):
+        topics(x, h, 60)
+        way = h.state / 'daimon-t60/release.json.new'
+        way.mkdir()
+        os.kill(pid(h, 't60'), signal.SIGKILL)
+        wait('it starts with no count', lambda: h.health('t60'), 40)
+        way.rmdir()
+        h.instead('core-one', '[ "$1" = keeps-ending ] && { touch "$HOME/asked"; sleep 600; }')
+        kept = record(h, 't60')
+        kept['starts'] = {'of': 'core-one', 'at': [int(time.time())] * 4}
+        (h.state / 'daimon-t60/release.json').write_text(json.dumps(kept))
+        os.kill(pid(h, 't60'), signal.SIGKILL)
+        wait('its alert is asked for', lambda: (h.home / 'asked').exists(), 40)
+        wait('it starts without it', lambda: h.health('t60'), 70)
+        x.j.admit('And now [fixture:reply=still here]', topic=60)
+        wait('it answers', lambda: posts(x, 60, 'still here'), 40)
+        report('U23 what counts the starts keeps no Topic down', {'starts': len(record(h, 't60')['starts']['at'])})
 
 
 # In front of an adapter: with nobody signed in, its harness says that and does not open.
@@ -670,7 +740,7 @@ def u19():
         report('U19 one that the first crossing leaves stopped is counted, and crosses when it can', {'why': told['t61']['why']})
 
 
-CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U19': u19, 'U20': u20}
+CASES = {'U1': u1, 'U2': u2, 'U3': u3, 'U4': u4, 'U5': u5, 'U6': u6, 'U7': u7, 'U8': u8, 'U9': u9, 'U10': u10, 'U12': u12, 'U13': u13, 'U14': u14, 'U15': u15, 'U16': u16, 'U17': u17, 'U18': u18, 'U19': u19, 'U20': u20, 'U21': u21, 'U22': u22, 'U23': u23}
 
 if __name__ == '__main__':
     run_cases(CASES, 4)

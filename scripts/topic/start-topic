@@ -106,7 +106,7 @@ def ends_often(at, release):
     if len(starts) == STARTS and starts[0] > starts[-1] - HOUR:
         why = f'{release} started {STARTS} times in an hour'
         say(why)
-        if (told := releases.entry(release, 'keeps-ending', at / 'entry.json', why)).returncode:
+        if (told := releases.entry(release, 'keeps-ending', at / 'entry.json', why, seconds=30)).returncode:
             say(f'the alert was not given: {told.stderr.strip()[-300:]}')
 
 
@@ -151,7 +151,10 @@ def main(name, *args):
         say(f'the relay of {release} does not listen')
         if releases.record(at).get('opened') != release:
             return 1
-    ends_often(at, release)
+    try:
+        ends_often(at, release)
+    except Exception as e:  # noqa: BLE001 - it is only for a notice: whatever fails in it, the Topic starts
+        say(f'its starts were not counted, or their alert not given: {type(e).__name__}: {e}'[:300])
     become(releases.RELEASES / release / 'bin/daimon-entry', at / 'entry.json', DAIMON_RELEASE_RECORD=str(at / 'release.json'))
 
 

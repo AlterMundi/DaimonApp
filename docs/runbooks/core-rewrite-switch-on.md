@@ -352,7 +352,8 @@ The first time, a Topic whose files name a release is not moved by `use`. In thi
 1. `use REL`, as above.
 2. #Rewrite, the first of all: its units follow `current` since before, so from step 1 on any
    restart runs REL on its old files. It is also the model of the new Topics.
-3. Each of the others. Ask it once, with a session request, to end its background work and its
+3. Each of the others: those that `status` says follow no release at that moment, not a list of before, as
+   Topics are opened meanwhile. Ask it once, with a session request, to end its background work and its
    turn, and then run `$R/current/scripts/topic/first-crossing.py NAME`. Exit 3: it was at work, run it again.
 
 The first run makes the unit that opens new Topics (`daimon-open-topic.service`) run from
