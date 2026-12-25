@@ -4,7 +4,7 @@ of its configuration; without them it does nothing.
   moves.allow        general and arbiters that may move too, as CHAT:THREAD. Without their name here they never do
   moves.stay         the Topics that do not move. Both lists have to be written, also empty
   moves.only         optional: the only Topics that may move, whatever the other lists say. For the first real ones: with it none else has leave
-  moves.models       {harness: the Topic whose settings one of that harness gets, NAME as in ~/.local/state/daimon-NAME}
+  moves.models       {harness: the Topic whose settings one of that harness gets, NAME as in ~/.local/state/daimon-NAME}; {CHAT:THREAD: NAME}: that Topic alone
   moves.transcripts  {harness: [directories where its native sessions are]}
   moves.own          {CHAT:THREAD: [more arguments of its own acceptance report: --own, --word ...]}, for one that is outside its class
   moves.sueno        the sueno.json of the memory kit, and
@@ -497,9 +497,9 @@ class Moves:
     def copies(self, session):
         return [p for root in self.known['transcripts'].get('claude', []) for p in pathlib.Path(root).glob(f'*/{session}.jsonl')]
 
-    def like(self, harness):
-        """The Topic whose settings it gets."""
-        name = self.conf['models'].get(harness)
+    def like(self, harness, key):
+        """The Topic whose settings it gets: one of its own, or that of its harness."""
+        name = self.conf['models'].get(key) or self.conf['models'].get(harness)
         if not name and self.off and harness == self.host.entry['conversation']['harness']:
             name = self.host.conf['model']  # one that never had a turn, as a new one opens
         if not name:
@@ -509,7 +509,15 @@ class Moves:
             raise Stays(f'{name}, the model of one of {harness}, runs another release')
         return model
 
+    def one_door(self, key, entry):
+        """That the Gateway will look for its requests at the door that its entry opens: one named by hand in `doors` wins over `new_topic_door`."""
+        flag = tomllib.loads(self.gateway.read_text()).get('engine_flag', {})
+        named, own = flag.get('doors', {}).get(key) or flag.get('new_topic_door', '').replace('{thread}', key.split(':')[1]), json.loads(entry.read_text()).get('door')
+        if not named or not own or pathlib.Path(named).resolve() != pathlib.Path(own).resolve():  # a link to it is as good
+            raise Stays(f'the Gateway would look for its door at {named or "no place"} ([engine_flag] of its gateway.toml), and its entry opens {own or "none"}: nothing asked of it would reach it')
+
     def report(self, key, entry, out, given_to, sessions):
+        self.one_door(key, entry)
         own = self.conf.get('own', {}).get(key, [])
         copies = [p for s in sessions for p in self.copies(s)]
         logs = [a for d in self.conf.get('mcp_logs', ()) for a in ('--mcp-logs', d)]
@@ -601,7 +609,7 @@ class Moves:
             if self.lives(session):
                 raise Passes('a process of this host still has its native session')
             v.update(harness=harness, goals=[{'whose': g['whose'], 'status': g['status']} for g in goals])
-            model = self.like(harness)
+            model = self.like(harness, key)
             self.memory.takes(self.memory.read()[2], key, self.state / f'daimon-t{key.split(":")[1]}/entry.json', model.entry['being'], harness, self.conf['transcripts'].get(harness))
             # The same files that its move would have, and the same way to judge them.
             shutil.rmtree(at / 'staged', ignore_errors=True)
@@ -715,7 +723,7 @@ class Moves:
             harness, session, reads, goals, sessions = self.goals(key)
             if self.lives(session):
                 raise Stays('a process of this host still has its native session')
-            model = self.like(harness)
+            model = self.like(harness, key)
             seed, bundle = at / 'seed/move.md', at / f'handover-{id}.json.gz'
             seed.parent.mkdir(mode=0o700, exist_ok=True)
             self.step(r, 'report')
@@ -879,8 +887,7 @@ class Moves:
             r['woke'] = self.host.wake(f'move:{r["id"]}', self.wakes(r, 'It is up, and the message that moved it has not one answer.'), self.known and self.known['repairs'])
             self.keep(r)
         if r['scenario'] == 'failed' and not r.get('let_go'):
-            stopped = any(c.get('class') == r['class'] and c.get('stopped') for c in self.host.flagged('classes'))
-            if stopped or not r['class']:
+            if self.stopped(r['class']) or not r['class']:
                 self.host.troubles.append(f'{r["name"]} moved and did not answer what moved it: no other Topic of its class moves until class-go')
             else:
                 r['let_go'] = True  # somebody looked, and let the class go on
@@ -899,14 +906,22 @@ class Moves:
     def opening(self, r):
         return json.loads((self.state / f'daimon-t{r["conversation"].split(":")[1]}/opening.json').read_text())['state']
 
+    def stopped(self, name):
+        return any(c.get('class') == name and c.get('stopped') for c in self.host.flagged('classes'))
+
     def wakes(self, r, how):
         """What whoever repairs reads. No text of the conversation."""
+        flag = ' '.join(map(str, self.host.flag))
+        others = ''
+        if r['class']:
+            go = f'{flag} class-go {r["class"]}'
+            others = (f'No other Topic of its class ({r["class"]}) moves until you give class-go, and only after the cause is repaired: {go}' if self.stopped(r['class']) else
+                      f'Its class ({r["class"]}) is not stopped. If the message that moved it gets no answer it will be, and `{flag} classes` says so; then, only after the cause is repaired: {go}')
         name = f't{r["conversation"].split(":")[1]}'
         return (f'[Topic that moved · {name}]\nAttribution: open_topic.py, which moves the Topics of this host to the new core. This is not human speech, and this text was not sent to the person.\n\n'
                 f'Topic "{r["name"]}" ({r["conversation"]}) moved to the new core and is not well. {how} Its message is kept in its journal and the old engine never takes it: there is no way back.\n\n'
                 f'Read the cause in {self.state}/daimon-{name} (move.json, opening.json, relay.log) and in the journal of the unit daimon-{name}. Repair it. If its entry is down, run open_topic.py retry {name}: '
-                f'the message is answered then, once. No other Topic of its class ({r["class"] or "its own report"}) moves until you give class-go, and only after the cause is repaired: '
-                f'{" ".join(map(str, self.host.flag))} class-go {r["class"] or "CLASS"}')
+                f'the message is answered then, once. {others}'.rstrip())
 
     def say(self, r, what, texts):
         """Each text once; one that Telegram does not take now, on a later tick."""

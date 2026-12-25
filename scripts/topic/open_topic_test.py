@@ -45,6 +45,8 @@ class Case(unittest.TestCase):
         model.mkdir(parents=True)
         self.units.mkdir()
         (home / 'token').write_text('synthetic')
+        self.gateway = home / 'gateway.toml'
+        self.gateway.write_text('[interaction]\nnew_topic_harness = "claude"\n')
         for name, text in (('daimon-model.service', UNIT), ('daimon-model-relay.service', RELAY)):
             (self.units / name).write_text(text.format(r=self.releases, s=model, h=home))
         (model / 'mcp-servers.codex.json').write_text(json.dumps({'mcpServers': {'dmk': {'args': [f'{model}/dmk']}}}))
@@ -58,7 +60,7 @@ class Case(unittest.TestCase):
 
     def host(self, **conf):
         (self.model / 'entry.json').write_text(json.dumps(self.entry))
-        host = open_topic.Host({'model': 'model', 'drop': ['only_model'], 'old_store': 's', 'gateway': 'g', **conf})
+        host = open_topic.Host({'model': 'model', 'drop': ['only_model'], 'old_store': 's', 'gateway': str(self.gateway), **conf})
         host.report = lambda *a: self.asked.append(a) or mock.Mock(returncode=1, stdout='', stderr='a row is not shown')
         host.flagged = lambda *a: {'on': self.on} if a == ('new-topics',) else open_topic.Host.flagged(host, *a)
         return host
@@ -120,6 +122,41 @@ class Case(unittest.TestCase):
         self.assertEqual((at / 'relay.env').read_text(), 'THREAD=60\n')
         for secret in ('relay.secret', 'control.secret', 'entry.json.next-core-new'):
             self.assertEqual((at / secret).stat().st_mode & 0o777, 0o600)
+
+    def test_a_new_topic_on_another_harness_than_the_owner_gives_is_said(self):
+        host = self.host()
+        host.of_the_owner()
+        self.assertEqual((host.troubles, host.notes), ([], []))
+        self.gateway.write_text('[interaction]\n')  # codex, as the Gateway reads it
+        host.of_the_owner()
+        self.assertIn('born on claude, the harness of the model model, and the owner gives them codex', host.notes[0])
+        self.assertEqual(host.troubles, [], 'it holds nothing back')
+
+    def test_what_waits_is_opened_with_a_gateway_toml_that_cannot_be_read(self):
+        for n, damage in enumerate((lambda: self.gateway.write_text('[interaction'), lambda: self.gateway.write_text('interaction = 3\n'), self.gateway.unlink)):
+            damage()
+            host = self.host()
+            self.assertEqual(self.tick(host, [f'100:{70 + n}']), [f't{70 + n}'])
+            self.assertEqual(len([t for t in host.troubles if 'the owner gives new Topics cannot be read' in t]), 1)
+
+    def test_a_configuration_that_does_not_agree_is_told_and_hides_no_trouble(self):
+        (self.state / 'daimon-open-topic').mkdir()
+        self.entry['alerts'] = ALERTS
+        (self.model / 'entry.json').write_text(json.dumps(self.entry))
+        troubles, notes = [], ['the harness is another']
+        with mock.patch.object(open_topic, 'publish', return_value=True) as publish, mock.patch.object(open_topic, 'Host') as made, mock.patch.object(open_topic, 'tick'):
+            made.return_value.troubles, made.return_value.notes = troubles, notes
+            ends = [open_topic.ticks({'model': 'model'}), open_topic.ticks({'model': 'model'})]
+            troubles.append('t61: its directory is broken')
+            ends.append(open_topic.ticks({'model': 'model'}))
+            troubles.clear()
+            notes.clear()
+            ends.append(open_topic.ticks({'model': 'model'}))
+        self.assertEqual(ends, [0, 0, 1, 0])
+        said = [c.args[1] for c in publish.call_args_list]
+        self.assertEqual([(v['revision'], v['processing_state']) for v in said], [(1, 'open'), (2, 'open'), (3, 'resolved')])
+        self.assertTrue(said[0]['summary'].endswith('the harness is another') and 'could not do' not in said[0]['summary'])
+        self.assertLess(said[1]['summary'].index('t61: its directory is broken'), said[1]['summary'].index('the harness is another'))
 
     def test_what_the_model_has_beside_its_own_files_is_one_for_all_and_another_harness_of_it_is_left_out(self):
         (self.model / 'login/home').mkdir(parents=True)
@@ -225,6 +262,25 @@ class Case(unittest.TestCase):
             open_topic.tick(host)
         return opened
 
+    def test_what_a_topic_asked_of_itself_is_not_waited_for(self):
+        flag, old = self.state / 'flag', self.state / 'old'
+        (self.at() / 'opening.json').write_text(json.dumps({**NEW('100:60', 'Garden'), 'moved': 'hv', 'state': 'open'}))
+        with contextlib.closing(sqlite3.connect(flag)) as db, db:
+            db.executescript('CREATE TABLE conversations(id, name); CREATE TABLE owners(conversation, engine, revision);'
+                             'CREATE TABLE obligations(id, requester, executor, instruction, author, state, withdrawn_at); CREATE TABLE obligation_events(obligation, kind)')
+        with contextlib.closing(sqlite3.connect(old)) as db, db:
+            db.executescript('CREATE TABLE interaction_session_requests(caller_chat, caller_topic, target_instruction, phase); CREATE TABLE interaction_instructions(id, phase, doc)')
+        host = self.host(old_store=str(old))
+        host.flag = ['flag', str(flag)]
+        moved = json.dumps({'target': {'chat_id': 100, 'thread_id': 60}, 'moved': {'as': 'asked'}})
+        with mock.patch.object(host, 'flagged', return_value=[]):
+            for by, waits in ((60, []), (61, ['100:60'])):
+                with contextlib.closing(sqlite3.connect(old)) as db, db:
+                    db.execute("INSERT INTO interaction_session_requests VALUES(100, ?, ?, 'requested')", (by, f'i{by}'))
+                    db.execute("INSERT INTO interaction_instructions VALUES(?, 'cancelled', ?)", (f'i{by}', moved))
+                self.assertEqual([w['conversation'] for w in host.waiting()], waits)
+        self.assertEqual(host.troubles, [])
+
     def test_one_topic_that_breaks_holds_no_other_and_is_told(self):
         (self.at('t61') / 'opening.json').write_text('{damaged')
         host = self.host()
@@ -242,7 +298,7 @@ class Case(unittest.TestCase):
             for conf in ({'model': 'model'}, {'model': 'model'}, {'model': 'renamed'}):
                 self.assertEqual(open_topic.ticks(conf), 1)
             with mock.patch.object(open_topic, 'Host'), mock.patch.object(open_topic, 'tick'):
-                open_topic.Host.return_value.troubles = []
+                open_topic.Host.return_value.troubles = open_topic.Host.return_value.notes = []
                 self.assertEqual((open_topic.ticks({'model': 'model'}), open_topic.ticks({'model': 'model'})), (0, 0))
         self.assertEqual([(c.args[1]['revision'], c.args[1]['processing_state']) for c in publish.call_args_list], [(1, 'open'), (2, 'open'), (3, 'resolved')])
 

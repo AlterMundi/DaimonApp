@@ -1138,7 +1138,12 @@ fn receive_event(
         text.push_str(GIVEN_AGAIN);
     }
     let dedup = format!("event:{}", e.event_id);
-    let incoming = internal(e.obligation.requester.as_str(), &name, text.clone(), dedup);
+    let mut incoming = internal(e.obligation.requester.as_str(), &name, text.clone(), dedup);
+    // What it had asked of itself (before it moved here) has no other asker:
+    // the person reads what it says of it (#2010).
+    if e.obligation.executor == e.obligation.requester {
+        incoming.return_address = crate::ingress::home_of(&incoming.conversation);
+    }
     receive(core, now, incoming, of, Some(text), why)
 }
 
@@ -2672,6 +2677,42 @@ mod tests {
         let got = receive_event(&mut s.core, t, &other, None, None);
         assert!(got.is_ok(), "{got:?}");
         assert_eq!(s.core.stats().observe_calls, before + 1);
+    }
+
+    /// What it is told of a request it had made to itself is answered where the
+    /// person reads; of one it had made to another conversation, as always.
+    #[test]
+    fn what_it_is_told_of_its_own_request_is_answered_in_the_topic() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.path().join("core.sqlite");
+        let store = daimon_core::Store::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        let (mut s, cid) = asking(store);
+        let mut told = |n: u32, executor: &str| {
+            let mut e = answer(&cid, n, EventKind::FinalUnconfirmed, "it was cut");
+            e.obligation.author = json!({"kind": "session_request"});
+            e.obligation.executor = ConversationKey::new(executor);
+            let t = s.t();
+            let id = receive_event(&mut s.core, t, &e, None, None);
+            id.unwrap_or_else(|e| panic!("{e}"))
+        };
+        let ids = [told(1, "100:8"), told(2, "100:9")];
+        drop(s);
+        let db = rusqlite::Connection::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        let [own, other] = ids.map(|id| {
+            let body = "SELECT body FROM docs WHERE kind = 'original' AND id = ?1";
+            let body: String = db
+                .query_row(body, [id], |r| r.get(0))
+                .unwrap_or_else(|e| panic!("{e}"));
+            let o: daimon_core::model::Original =
+                serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}"));
+            assert!(!o.author.is_human());
+            o.return_address
+        });
+        assert_eq!(
+            (own.surface, own.conversation.as_str()),
+            (Surface::Telegram, "100:8")
+        );
+        assert_eq!(other.surface, Surface::Internal);
     }
 
     /// A committed consultation is published once, as one request; another

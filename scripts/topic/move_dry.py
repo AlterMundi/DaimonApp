@@ -90,9 +90,9 @@ class Dry(Moves):
             self.conf['missing'] = str(missing)
         self.work, self.program = host.work, host.conf.get('gateway_program') or host.binaries / 'telecodex'
 
-    def like(self, harness):
+    def like(self, harness, key):
         """The live one: that it runs another release now is what the new one changes."""
-        name = self.conf['models'].get(harness)
+        name = self.conf['models'].get(key) or self.conf['models'].get(harness)
         if not name:
             raise Stays(f'no Topic is named as the model of one of {harness} (moves.models)')
         return self.t.Model(name)

@@ -28,6 +28,8 @@ OFF unless its configuration exists (default ~/.config/daimon-core/open-topic.js
   model        the Topic (daimon-MODEL) whose files it takes: the new one runs the same release, harness, tools and settings
   gateway      the old engine's gateway.toml, and
   old_store    its store, read only: the requests it keeps for a Topic, and what scripts/topic_acceptance.py reads
+               A new Topic is on the harness of that model, which has to be the one that the owner gives new Topics (`new_topic_harness` of
+               the gateway.toml, codex without it): with another they open all the same, and there is an alert until both say the same
   drop         settings of the model that a new Topic does not get (entry.json keys), [] by default
   memory_gb    memory that has to stay available for the rest of the machine (10), and
   disk_gb      free disk (55)
@@ -67,6 +69,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import tomllib
 import traceback
 import urllib.error
 import urllib.request
@@ -152,6 +155,7 @@ class Host:
     def __init__(self, conf):
         self.conf = {**DEFAULTS, **conf}
         self.troubles = []  # what this tick could not do, for the alert
+        self.notes = []  # what does not agree in the configuration and holds nothing back, for the same alert
         self.model = STATE / f'daimon-{self.conf["model"]}'
         self.entry = json.loads((self.model / 'entry.json').read_text())
         found = re.fullmatch(re.escape(str(RELEASES)) + r'/([^/]+)/bin/[^/]+', self.entry['adapter']['program'])
@@ -180,12 +184,14 @@ class Host:
         # A request enters by the Topic's door, not by the journal. One of the new core stays in the ledger, one of the old engine with the
         # Gateway, which sends it again. One that the Topic has taken stays open until its answer, and is not waited for.
         kept = self.read(self.flag[1], "SELECT executor, instruction FROM obligations WHERE state = 'open' AND withdrawn_at IS NULL"
-                                       " AND json_extract(author, '$.direct')")
+                                       " AND json_extract(author, '$.direct') AND requester <> executor")
         try:
             kept += self.read(self.conf['old_store'], "SELECT DISTINCT json_extract(i.doc, '$.target.chat_id') || ':' || json_extract(i.doc, '$.target.thread_id'), i.id"
                               " FROM interaction_session_requests c JOIN interaction_instructions i ON i.id = c.target_instruction WHERE c.phase = 'requested'"
                               # What it had taken before the Topic moved does not come.
-                              " AND (i.phase = 'queued' OR json_extract(i.doc, '$.moved.as') = 'asked')")
+                              " AND (i.phase = 'queued' OR json_extract(i.doc, '$.moved.as') = 'asked')"
+                              # What a Topic had asked of itself does not come either: the Gateway closes it, and tells it.
+                              " AND NOT (c.caller_chat = json_extract(i.doc, '$.target.chat_id') AND c.caller_topic = json_extract(i.doc, '$.target.thread_id'))")
         except sqlite3.Error as e:
             self.troubles.append(f'the requests that the old engine keeps cannot be read: {e}')
         for key, instruction in kept:
@@ -376,6 +382,17 @@ class Host:
         if not staged:
             raise Refused(f'{f} is not there, installed or staged')
         return staged[-1]
+
+    def of_the_owner(self):
+        """Whether a new Topic is born on the harness that the owner gives new ones. One that is not is served, and it is said."""
+        has = self.entry['conversation']['harness']
+        try:
+            asked = tomllib.loads(pathlib.Path(self.conf['gateway']).read_text()).get('interaction', {}).get('new_topic_harness', 'codex')
+        except (OSError, ValueError, AttributeError) as e:  # what waits is opened all the same
+            self.troubles.append(f'the harness that the owner gives new Topics cannot be read: {type(e).__name__}: {e}'[:300])
+            return
+        if asked != has:
+            self.notes.append(f'new Topics are born on {has}, the harness of the model {self.conf["model"]}, and the owner gives them {asked} (new_topic_harness)')
 
     def common(self, now=False):
         """The report of the class of a Topic that a person opens, while the switch is on: with it valid, such a Topic is born on the new core.
@@ -682,22 +699,25 @@ def publish(a, payload):
     return False
 
 
-def broken(conf, troubles):
-    """The alert of this itself: open while a tick could not do all of its work, with the first of what it was."""
+def broken(conf, troubles, notes=()):
+    """The alert of this itself: open while a tick could not do all of its work, with the first of what it was, and while
+    its configuration does not agree (`notes`), which holds nothing back and comes after that."""
     path = STATE / 'daimon-open-topic/trouble.json'
     held = None
     with contextlib.suppress(OSError, ValueError):
         held = json.loads(path.read_text())
-    if not troubles and not held:
+    if not troubles and not notes and not held:
         return
     a = conf.get('alerts')
     for entry in () if a else sorted(STATE.glob('daimon-*/entry.json'), key=lambda p: p.parent.name != f'daimon-{conf.get("model")}'):
         with contextlib.suppress(OSError, ValueError, AttributeError):
             if a := json.loads(entry.read_text()).get('alerts'):
                 break
-    if troubles:
-        held = raised(a, held, 'topic-opener', 'service_unavailable', f'What opens the new Topics could not do all of its work ({len(troubles)}). First: {troubles[0]}',
-                      'Run open_topic.py status. What came to a Topic is kept.', 'topic_opener')
+    said = [f'What opens the new Topics could not do all of its work ({len(troubles)}). First: {troubles[0]}'] if troubles else []
+    said += [f'Its configuration does not agree: {note}' for note in notes]
+    if said:
+        held = raised(a, held, 'topic-opener', 'service_unavailable', '. '.join(said),
+                      'Run open_topic.py status. What came to a Topic is kept.' if troubles else 'Make both say the same. Topics open meanwhile.', 'topic_opener')
     else:
         held = ended(held, 'What opens the new Topics works again.')
     if held and not held['taken']:
@@ -711,6 +731,7 @@ def broken(conf, troubles):
 
 def tick(host):
     host.flagged('opener-worked')  # the Gateway and the entries leave a new Topic to it only while it works
+    host.of_the_owner()
     # First: a person waits for its answer, in a Topic that the old engine served until now.
     try:
         if move_topic.Moves(host, sys.modules[__name__]).tick():
@@ -762,7 +783,7 @@ def ticks(conf):
         traceback.print_exc()
         troubles = [f'{type(e).__name__}: {e}'[:300]]
     troubles += host.troubles if host else []
-    broken(conf, list(dict.fromkeys(troubles)))
+    broken(conf, list(dict.fromkeys(troubles)), list(dict.fromkeys(host.notes)) if host else [])
     return 1 if troubles else 0
 
 

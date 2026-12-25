@@ -1656,6 +1656,12 @@ fn only_the_paired_human_changes_model_name_or_session() {
             ));
         }
         assert!(matches!(is("/rename", "Plan B"), Item::Rename { name, .. } if name == "Plan B"));
+        for topic in ["/topic", "/new_topic", "/new-topic"] {
+            assert!(
+                matches!(is(topic, "Plan B"), Item::Topic { name, .. } if name == "Plan B"),
+                "door {n} {topic}"
+            );
+        }
         for (new, called) in [("/new", "Plan B"), ("/clear", "")] {
             assert!(matches!(is(new, "Plan B"), Item::New { name, .. } if name == called));
             assert!(matches!(is(new, ""), Item::New { name, .. } if name.is_empty()));
@@ -1680,6 +1686,7 @@ fn only_the_paired_human_changes_model_name_or_session() {
             ("/model", "m-2"),
             ("/think", "high"),
             ("/rename", "x"),
+            ("/topic", "x"),
             ("/new", ""),
             ("/clear", ""),
         ] {

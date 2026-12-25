@@ -760,6 +760,19 @@ impl FlagStore {
         Ok(self.obligations_where("id = ?1", id)?.pop())
     }
 
+    /// Whether a request was recorded before the conversation that asked it
+    /// passed to the new engine: one the old engine asked in its name, so with
+    /// no consultation of a core.
+    pub fn asked_before_moving(&self, id: &str) -> Result<bool, FlagError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM obligations o JOIN history h ON h.conversation = o.requester
+             WHERE o.id = ?1 AND o.created_at <= h.at AND json_extract(h.event, '$.owner') = 'new'
+               AND json_extract(h.event, '$.event') IN ('flipped', 'assigned'))",
+            params![id],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Publishes a consultation the new engine asks the old one (#1728),
     /// pending, once: the request its key holds, this one or the one held
     /// before (the requester compares them).

@@ -83,6 +83,9 @@ pub(crate) enum Item {
     /// The paired human's `/rename NAME`, answered at `reply` by the
     /// Telegram writer, which makes it.
     Rename { name: String, reply: ReturnAddress },
+    /// The paired human's `/topic [NAME]`: a conversation of its own, made as
+    /// the ones this conversation creates.
+    Topic { name: String, reply: ReturnAddress },
     /// The paired human's `/icon [EMOJI|default]`, answered the same way.
     Icon { icon: String, reply: ReturnAddress },
     /// The topic's name or icon, or both, as the paired human changed them in
@@ -581,6 +584,12 @@ fn apply(
                 .map(|_| ())
             })
         }
+        Item::Topic { name, reply } => call(handle, move |core, now| {
+            core.apply_once(now, &key, |core, now| {
+                core.human_topic(now, &conv, &name, reply)
+            })
+            .map(|_| ())
+        }),
         Item::Icon { icon, reply } => {
             let settings = known.settings.clone();
             call(handle, move |core, now| {
@@ -1118,6 +1127,15 @@ fn command(
             },
             Err(refused) => *refused,
         },
+        ("/topic" | "/new-topic" | "/new_topic", name) => {
+            match paired(config, author, &reply, "create a topic from here") {
+                Ok(_) => Item::Topic {
+                    name: name.to_owned(),
+                    reply,
+                },
+                Err(refused) => *refused,
+            }
+        }
         ("/icon", icon) => match paired(config, author, &reply, "change this Topic's icon") {
             Ok(_) => Item::Icon {
                 icon: icon.to_owned(),

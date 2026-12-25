@@ -2533,7 +2533,8 @@ const CROSSED_HOLDS: Duration = Duration::from_secs(6 * 3600);
 /// obligation, one at a time in each Topic, with who asked it and when: the
 /// new core answers it, or says why it is not needed any more. One that did
 /// start is not repeated: whoever asked is told so, once, in one message for
-/// all of theirs to that Topic.
+/// all of theirs to that Topic. What a Topic had asked of itself never
+/// crosses, started or not: it is told that way too.
 async fn cross_moved(app: &App) -> Result<()> {
     use daimon_engine_flag::{Engine, EventKind};
     let store = &app.shared.store;
@@ -2554,16 +2555,24 @@ async fn cross_moved(app: &App) -> Result<()> {
         }
         let events = flag.events_of(target)?;
         let mut said = events.iter().filter(|e| e.obligation.id == id);
-        if m.started {
-            let caller = m.call.caller;
+        let caller = m.call.caller;
+        let own = caller == target;
+        if m.started || own {
             let one = format!(
                 "moved:cut:{}:{}:{}:{}",
                 target.chat_id, target.thread_id, caller.chat_id, caller.thread_id
             );
-            if !said.any(|e| e.kind != EventKind::Progress)
-                && !events.iter().any(|e| e.event_id == one)
-            {
-                cut.entry(one).or_default().push(m);
+            // Of its own, a notice with that id (a release before this one)
+            // told only what had started.
+            let told = |id: &str| events.iter().any(|e| e.event_id == id);
+            let whole = format!("moved:own:{}:{}", target.chat_id, target.thread_id);
+            let done = said.any(|e| e.kind != EventKind::Progress)
+                || (m.started && told(&one))
+                || (own && told(&whole));
+            if !done {
+                cut.entry(if own { whole } else { one })
+                    .or_default()
+                    .push(m);
             }
         } else if said.any(|e| e.emitted_by == Engine::New) {
             // The new core gave its word on it: the next one goes.
@@ -2643,19 +2652,28 @@ async fn cross_moved(app: &App) -> Result<()> {
 fn told_cut(topic: Option<&str>, asked: &[crate::store::MovedRequest]) -> String {
     use std::fmt::Write as _;
     const LISTED: usize = 40;
-    let mut text = format!(
-        "[Gateway] #{} moved to another engine. What you had asked of it and had started in the one before was cut: it is not known whether it was done, also where you got a partial or unconfirmed answer. Nothing of it is repeated, and nothing else will come of it. Check what was done, and ask again only for what you still need. {} in all, the last one first:",
-        topic.unwrap_or("The Topic you asked"),
-        asked.len()
-    );
+    let own = asked.iter().all(|m| m.call.caller == m.instruction.target);
+    let mut text = if own {
+        format!(
+            "[Gateway] This conversation moved to another engine, and what you had asked of yourself before it is closed: nothing of it is repeated, and nothing else will come of it. What is marked \"never started\" did not run. The rest was cut: it is not known whether it was done, also where you got a partial or unconfirmed answer. Check what was done, and take up again only what is still needed. The person reads in the Topic what you answer to this. {} in all, the last one first:",
+            asked.len()
+        )
+    } else {
+        format!(
+            "[Gateway] #{} moved to another engine. What you had asked of it and had started in the one before was cut: it is not known whether it was done, also where you got a partial or unconfirmed answer. Nothing of it is repeated, and nothing else will come of it. Check what was done, and ask again only for what you still need. {} in all, the last one first:",
+            topic.unwrap_or("The Topic you asked"),
+            asked.len()
+        )
+    };
     for m in asked.iter().take(LISTED) {
         let words = m.instruction.text.split_whitespace();
         let words = words.collect::<Vec<_>>().join(" ");
         let begins: String = words.chars().take(80).collect();
         let _ = write!(
             text,
-            "\n- {}: {begins}{}",
+            "\n- {}{}: {begins}{}",
             crate::store::utc_minute(&m.at),
+            if m.started { "" } else { " (never started)" },
             if begins.len() < words.len() {
                 "…"
             } else {

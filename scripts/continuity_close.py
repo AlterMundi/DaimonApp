@@ -75,7 +75,9 @@ the old engine kept of each one:
 - never started and somebody waits for it (a session request still open, of the
   current admission epoch, whose asker was not told that it ended): it crosses.
   Its row is terminal here and says so (`moved`: `{act, at, as: "asked"}`); after
-  the flip the Gateway hands it to the new engine under its own obligation;
+  the flip the Gateway hands it to the new engine under its own obligation. One that
+  the conversation had asked of itself is written the same way and does not cross:
+  the Gateway tells it, with the ones that were cut, that it never started;
 - a delivery of the Gateway to the conversation (`general_deliveries`) that no native
   session ever had: its own notices (OWN_NOTICES) and the return of a session, whose
   text the daimon reads as old (`left_behind` of the bridge), are closed. One of any

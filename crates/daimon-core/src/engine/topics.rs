@@ -109,6 +109,44 @@ impl Core {
         }
     }
 
+    /// The paired human's `/topic [NAME]`: the same creation, asked by them,
+    /// and said at once where they asked. How it ends comes to the
+    /// conversation as any other does. Called once per command.
+    pub fn human_topic(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        name: &str,
+        reply: ReturnAddress,
+    ) -> Result<(), CoreError> {
+        let conv = self
+            .state
+            .conversations
+            .get(conversation)
+            .cloned()
+            .ok_or_else(|| CoreError::Rejected(format!("no conversation {conversation}")))?;
+        let name = match name.trim() {
+            "" => "New topic",
+            name => name,
+        };
+        let text = if conv.stop.is_some() {
+            "This conversation is stopped, and nothing starts from it: send /resume first. No topic was created.".into()
+        } else if !valid_topic_name(name) {
+            format!(
+                "A topic's name has at most {MAX_TOPIC_NAME} characters, in one line. No topic was created."
+            )
+        } else {
+            self.run(now, |core| {
+                core.request_topic(&conv, None, None, name.to_owned());
+                Ok(())
+            })?;
+            format!(
+                "Creating the topic \"{name}\": a conversation of its own. Write in it once you see it."
+            )
+        };
+        self.notify(now, reply, text)
+    }
+
     /// The creations a surface's writer has to post, oldest first.
     pub fn pending_topic_creations(&self, surface: Surface) -> Vec<TopicCreation> {
         let mut out: Vec<TopicCreation> = self
@@ -405,8 +443,9 @@ impl Core {
                 let chat = t.conversation.0.split_once(':').map_or("", |(c, _)| c);
                 format!(
                     "[core] The topic \"{}\" was created: conversation {chat}:{thread} (thread {thread}). \
-                     It belongs to the new core from its first moment; its entry is not provisioned yet \
-                     (a host step: state, units, door).",
+                     It belongs to the new core from its first moment. What is written or asked there opens \
+                     it by itself where the host has that switched on; elsewhere its entry is a host step \
+                     (state, units, door).",
                     t.name
                 )
             }
