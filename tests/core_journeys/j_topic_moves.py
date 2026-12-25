@@ -1136,7 +1136,7 @@ def asks(x, by, text, *names):
 
 
 def of_itself(x, asked):
-    """They are Garden's own. The old engine takes such a request only from a goal that it keeps for Claude (`/goal pause` of itself), so whose it was is written here."""
+    """They are Garden's own. The old engine takes such a request only from a goal that it keeps for one harness (`/goal pause` of itself), so whose it was is written here."""
     for i in asked.values():
         sql(x, "UPDATE interaction_session_requests SET caller_chat=?1, caller_topic=60, doc=json_set(doc, '$.caller', json(?2)) WHERE target_instruction=?3",
             x.chat, json.dumps({'chat_id': int(x.chat), 'thread_id': 60}), i)
