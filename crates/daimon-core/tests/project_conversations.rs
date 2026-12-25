@@ -12,7 +12,7 @@ use daimon_core::contract::{
     AdapterEvent, CompactionSupport, ControllerOp, ControllerReply, HoldCondition, ProjectContext,
     Request, TurnInput,
 };
-use daimon_core::engine::ProjectView;
+use daimon_core::engine::{ArbiterQuota, ProjectView};
 use daimon_core::ids::{HarnessName, HumanId, OriginalId, RequestId, SessionId, Timestamp, TurnId};
 use daimon_core::model::{
     Audience, Author, ConsultScope, DeliveryKind, InputKind, InterruptCause, Phase, RefusalReason,
@@ -237,6 +237,46 @@ fn two_projects_at_once_never_mix_and_a_second_round_finds_the_first() {
     let said = s.obs().turns.pop().unwrap().provenance;
     let said = serde_json::to_string(&said).unwrap();
     assert!(said.contains("No project was named"), "{said}");
+}
+
+/// An arbiter's quota is one for all it is asked, whatever the project, and a
+/// request over it opens nothing.
+#[test]
+fn the_projects_spend_one_quota_of_an_arbiter() {
+    let quota = ArbiterQuota {
+        daily: Some(2),
+        weekly: None,
+    };
+    let config = CoreConfig {
+        arbiter_quota: quota,
+        ..with(3)
+    };
+    let mut s = Sim::with(config, Store::memory().unwrap(), caps());
+    s.conversation("s", "x");
+    let t = s.t();
+    s.core.set_arbiter(t, &c("s"), true).unwrap();
+    let within = [
+        ask(&mut s, 1, Some("alpha"), "one"),
+        ask(&mut s, 2, None, "two"),
+    ];
+    let over = [
+        ask(&mut s, 3, Some("beta"), "three"),
+        ask(&mut s, 4, None, "four"),
+    ];
+    // One asked again is the same one.
+    assert_eq!(ask(&mut s, 3, Some("beta"), "three"), over[0]);
+    let obs = s.obs();
+    let of = |id| obs.originals.iter().find(|o| &o.id == id).unwrap();
+    assert!(within.iter().all(|id| of(id).phase != Phase::Answered));
+    for id in &over {
+        let o = of(id);
+        let report = &o.commission.as_ref().unwrap().reports[0];
+        assert!(o.phase == Phase::Answered && o.attempts.is_empty(), "{o:?}");
+        assert_eq!(report.state, ReportState::Declined);
+        assert!(report.text.contains("2 of 2 today"), "{}", report.text);
+    }
+    assert_eq!(s.core.arbiter_usage(&c("s"))[0].1.day, 2);
+    assert_eq!(view(&s, "beta").session, None, "nothing was started for it");
 }
 
 /// So many turns at once, the asked conversation's among them; it is never

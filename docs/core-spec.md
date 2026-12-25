@@ -1133,7 +1133,7 @@ its harness's subagents, what it asks and what it registers are of that one.
   (`Core::address_of`).
 - **One allowance.** `CoreConfig.project_conversations` is the most turns at
   once of a conversation and those it keeps, counted together with the loop
-  brake and the account's quota; the one that waits longest goes first. A Stop,
+  brake, the account's quota and an arbiter's own; the one that waits longest goes first. A Stop,
   a hold and a handover are of all of them.
 - **Its harness** starts for work and ends after `project_rest_ms` with none. A
   history that the harness says is gone (`open_failed.gone`) is begun again

@@ -23,8 +23,8 @@ after review: each round found one more exit that worked it out wrong (#1784,
    keeps for that project**, opened at the first request: a native session of
    its own, of the same being, with the same standing text, workspace and
    harness. It is never addressed: requests and answers are its parent's.
-3. **They share their parent's limits.** The turns at once, the loop brake and
-   the account's quota are counted together, and a Stop, a hold, a handover and
+3. **They share their parent's limits.** The turns at once, the loop brake,
+   the account's quota and an arbiter's own quota are counted together, and a Stop, a hold, a handover and
    a change of harness are of all of them.
 4. **A request is about the project it names.** One that names none is answered
    in the conversation that was asked, and an arbiter's answer says that none

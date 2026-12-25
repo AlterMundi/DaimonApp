@@ -131,13 +131,7 @@ impl Core {
         now: crate::ids::Timestamp,
         incoming: Incoming,
     ) -> Result<Received, CoreError> {
-        self.run(now, |core| {
-            let received = core.receive_inner(incoming)?;
-            if !received.duplicate {
-                core.arbiter_quota(&received.original);
-            }
-            Ok(received)
-        })
+        self.receive_about(now, incoming, None)
     }
 
     /// Receives an original that is about a project (#1914), by its id as the
@@ -161,13 +155,16 @@ impl Core {
                 incoming.conversation = core.worked_at(&incoming.conversation, project.as_deref());
             }
             let received = core.receive_inner(incoming)?;
+            if received.duplicate {
+                return Ok(received);
+            }
             if let Some(id) = project
-                && !received.duplicate
                 && let Ok(mut o) = core.original(&received.original)
             {
                 o.project = Some(ProjectMark { id, revision: None });
                 core.store_original(o);
             }
+            core.arbiter_quota(&received.original);
             Ok(received)
         })
     }

@@ -382,7 +382,10 @@ impl Core {
             Some(parent) => {
                 let harness = |c: &Conversation| c.harness.clone();
                 let asked = self.state.conversations.get(parent).and_then(harness);
-                asked.is_some() && (record.renew.is_some() || asked != conv.harness)
+                // Its first one opens for what waits there, not for a request
+                // that was declined unread.
+                let idle = conv.session.is_none() && self.queued_of(&conv.id).next().is_none();
+                asked.is_some() && !idle && (record.renew.is_some() || asked != conv.harness)
             }
             None => record.wanted.is_some() && self.holds_change(record).is_empty(),
         }
