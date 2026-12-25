@@ -483,12 +483,13 @@ def o1():
         status = json.loads((h.state / 'daimon-t60/ready.json').read_text())['status']
         with urllib.request.urlopen(f'http://{status}/v1/health', timeout=10) as answer:
             health = json.load(answer)
-        lacks, switch = health['open_at_birth'], json.loads((h.state / 'daimon-t60/acceptance.json').read_text())['new_topic_door']
+        lacks, switch = health.get('open_at_birth', {}), json.loads((h.state / 'daimon-t60/acceptance.json').read_text())['new_topic_door']
         assert health['new_topic_door'] == {'on': True, 'gateway': True, 'opener': True}, health['new_topic_door']
         assert {k: switch[k] for k in ('on', 'gateway', 'opener', 'born', 'asked')} == {**health['new_topic_door'], 'born': True, 'asked': True}, switch
         given = pathlib.Path(f'{program}.told').read_text()
         assert health['app_stream']['ok'] and 'app_stream' in entry, health
-        assert lacks and 'tg-topic-conversation' not in lacks and 'What this topic may not have yet' in given and all(f'- {row}: ' in given for row in lacks), lacks
+        # None once the release shows all that a Topic may use: then there is nothing to tell it.
+        assert 'tg-topic-conversation' not in lacks and ('What this topic may not have yet' in given) == bool(lacks) and all(f'- {row}: ' in given for row in lacks), lacks
         # The judgement, and after it what the gate notes of a Topic: that nothing was used there yet, and the switch. No complaint.
         judged, end = json.JSONDecoder().raw_decode(verdict['said'])
         notes = [line for line in verdict['said'][end:].splitlines() if line]

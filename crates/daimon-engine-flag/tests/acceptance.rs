@@ -26,8 +26,10 @@ fn cli(args: &[&str]) -> (bool, Value) {
     )
 }
 
-/// A report that finds every use, with `words` for every row not shown.
-fn report(dir: &Path, words: bool) -> String {
+/// A report that finds every use, of an entry with all the settings that the
+/// rows ask or with none, and with a word for every row or none. Whether the
+/// catalog still has rows not shown changes nothing here.
+fn report(dir: &Path, set: bool, words: bool) -> String {
     let (_, wanted) = cli(&["acceptance"]);
     let (mut evidence, mut settings, mut said) = (json!({}), json!({}), json!({}));
     for (n, row) in wanted["rows"].as_array().unwrap().iter().enumerate() {
@@ -40,7 +42,7 @@ fn report(dir: &Path, words: bool) -> String {
             evidence[format!("surface:{surface}")] = json!(1);
         }
         for s in row["settings"].as_array().unwrap() {
-            settings[s.as_str().unwrap()] = json!(true);
+            settings[s.as_str().unwrap()] = json!(set);
         }
         if words {
             said[row["id"].as_str().unwrap()] = json!(format!("telegram:{}", n + 1));
@@ -53,7 +55,7 @@ fn report(dir: &Path, words: bool) -> String {
     let made = json!({"schema": wanted["schema"], "conversation": KEY, "commit": wanted["commit"],
         "accepted_commit": wanted["commit"], "catalogue_sha256": wanted["catalogue_sha256"],
         "made_at": u64::try_from(now).unwrap(), "evidence": evidence, "settings": settings, "words": said});
-    let path = dir.join(format!("report-{words}.json"));
+    let path = dir.join(format!("report-{set}-{words}.json"));
     std::fs::write(&path, made.to_string()).unwrap();
     path.to_str().unwrap().to_string()
 }
@@ -63,7 +65,7 @@ fn nothing_goes_to_the_new_core_without_its_report() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("flag.sqlite");
     let store = store.to_str().unwrap();
-    let bare = report(dir.path(), false);
+    let bare = report(dir.path(), false, false);
     for args in [
         &["assign", KEY, "new"][..],
         &["begin", KEY, "new", "60000"],
@@ -82,12 +84,12 @@ fn nothing_goes_to_the_new_core_without_its_report() {
     );
     let (_, said) = cli(&[store, "begin", KEY, "new", "60000", &bare]);
     let said = said["error"].as_str().unwrap();
-    assert!(said.contains("- cmd-") && said.contains("--word"), "{said}");
+    assert!(said.contains("\n- ") && said.contains("--word"), "{said}");
     // Nothing was written: no owner, no handover.
     assert_eq!(cli(&[store, "owners"]).1, json!([]));
     assert_eq!(cli(&[store, "handover", KEY]).1, Value::Null);
     // Another conversation's report is not this one's.
-    let given = report(dir.path(), true);
+    let given = report(dir.path(), false, true);
     assert!(!cli(&[store, "assign", "100:9", "new", &given]).0);
     assert!(cli(&[store, "assign", KEY, "new", &given]).0);
     let history = cli(&[store, "history", KEY]).1;
@@ -104,7 +106,7 @@ fn the_way_back_and_an_abort_need_no_report() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("flag.sqlite");
     let store = store.to_str().unwrap();
-    let given = report(dir.path(), true);
+    let given = report(dir.path(), false, true);
     let (ok, h) = cli(&[store, "begin", KEY, "new", "60000", &given]);
     assert!(ok, "{h}");
     assert!(cli(&[store, "abort", h["id"].as_str().unwrap(), "no"]).0);
@@ -539,7 +541,7 @@ fn only_a_birth_passes_with_rows_not_shown() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("flag.sqlite");
     let store = path.to_str().unwrap();
-    let bare = report(dir.path(), false);
+    let bare = report(dir.path(), true, false);
     let of = |key: &str| {
         let mut r: Value = serde_json::from_str(&std::fs::read_to_string(&bare).unwrap()).unwrap();
         r["conversation"] = json!(key);
@@ -556,7 +558,7 @@ fn only_a_birth_passes_with_rows_not_shown() {
     let mut flag = FlagStore::open(&path).unwrap();
     // The old engine's, with no record of it here.
     refused("100:20");
-    // Born here: what is not shown is said.
+    // Born here: what is not shown, if anything still is, is said.
     flag.assign(&ConversationKey::new("100:21"), Engine::New, 1)
         .unwrap();
     // Until the old engine's own store can be read, nobody knows.
@@ -586,7 +588,7 @@ fn only_a_birth_passes_with_rows_not_shown() {
     .unwrap();
     let (ok, said) = birth();
     assert!(ok, "{said}");
-    assert!(!said["open_at_birth"].as_object().unwrap().is_empty());
+    assert!(said["open_at_birth"].is_object());
     // The same record over a conversation that the old engine served.
     old.execute("INSERT INTO turns VALUES(1)", []).unwrap();
     refused("100:21");
@@ -615,7 +617,8 @@ fn a_class_is_what_its_topics_use() {
     let path = dir.path().join("flag.sqlite");
     let mut flag = FlagStore::open(&path).unwrap();
     let whole: Value =
-        serde_json::from_str(&std::fs::read_to_string(report(dir.path(), false)).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(report(dir.path(), true, false)).unwrap())
+            .unwrap();
     let of = |key: &str, uses: &[&str], change: &dyn Fn(&mut Value)| {
         let mut r = whole.clone();
         r["conversation"] = json!(key);
@@ -720,14 +723,14 @@ fn a_handover_is_given_its_acceptance_after_it_began() {
     let key = ConversationKey::new(KEY);
     let h = flag.begin(&key, Engine::New, now(), 60_000).unwrap();
     assert!(flag.unaccepted(&h.id, now()).unwrap().is_some());
-    let (ok, said) = cli(&[store, "accepted", &h.id, &report(dir.path(), false)]);
+    let (ok, said) = cli(&[store, "accepted", &h.id, &report(dir.path(), false, false)]);
     assert!(
-        !ok && said["error"].as_str().unwrap().contains("- cmd-"),
+        !ok && said["error"].as_str().unwrap().contains("\n- "),
         "{said}"
     );
     assert!(flag.unaccepted(&h.id, now()).unwrap().is_some());
     // The person's words make it the conversation's own.
-    let own = report(dir.path(), true);
+    let own = report(dir.path(), false, true);
     let (ok, said) = cli(&[store, "accepted", &h.id, &own]);
     assert!(ok, "{said}");
     assert_eq!(flag.unaccepted(&h.id, now()).unwrap(), None);
