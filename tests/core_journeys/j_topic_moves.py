@@ -184,7 +184,7 @@ def move_of(h, thread):
 
 
 def ended(h, thread, state):
-    wait(f'the move is {state}', lambda: move_of(h, thread)['state'] == state, 150)
+    wait(f'the move is {state}', lambda: move_of(h, thread)['state'] == state, 200)
     return move_of(h, thread)
 
 

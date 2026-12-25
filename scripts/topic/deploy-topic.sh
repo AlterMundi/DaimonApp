@@ -109,14 +109,15 @@ else
 fi
 systemctl --user daemon-reload
 st=unknown
-systemctl --user start daimon-$N; tries=30  # its relay is started first by start-topic
+systemctl --user start daimon-$N; until=$((SECONDS + 90))  # its relay is started first by start-topic
 # A release that opens here for the first time says so once it stayed open; one that is tried again, or back to the last one, is waited for.
 settled() { python3 -I -c "import json,sys;r=json.load(open('$S/release.json'));sys.exit(not r.get('opened') or 'trying' in r)" 2>/dev/null; }
-for i in $(seq 1 120); do
+while :; do
   sleep 3; st=$(state)
   [ "$st" = open ] && settled && break
   case "$(systemctl --user show -p ActiveState --value daimon-$N)" in inactive|failed) break;; esac # nobody starts it again
-  [ $i -ge $tries ] && [ "$st" != open ] && ! grep -q '"trying"' "$S/release.json" 2>/dev/null && break
+  [ $SECONDS -ge $until ] && [ "$st" != open ] && ! grep -q '"trying"' "$S/release.json" 2>/dev/null && break
+  [ $SECONDS -ge $((until + 1000)) ] && break
 done
 [ "$st" = open ] && ! settled && st=did-not-stay-open
 [ "$st" = open ] && { adapter_up || st=adapter-does-not-stay; }
