@@ -86,7 +86,7 @@ def alerts(h, what):
     """The alerts of the entries of one kind, by their revision."""
     h.told()
     out = [json.loads(line) for line in h.alerts.read_text().splitlines()] if h.alerts.exists() else []
-    mine = {v['incident_id'] for v in out if what in v['summary']}
+    mine = {v['incident_id'] for v in out if what in v['summary'] and not v['incident_id'].startswith('topic-')}  # those are the opener's
     return [(v['revision'], v['processing_state']) for v in out if v['incident_id'] in mine]
 
 
