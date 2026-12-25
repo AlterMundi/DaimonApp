@@ -525,12 +525,15 @@ def posts(x, thread, needle=''):
 
 
 def room(x, name):
-    """The daimon creates a Topic: its thread, once it belongs to the new core."""
+    """The daimon creates a Topic: its thread, once it belongs to the new core and the daimon has read
+    that it was made (what is said while that turn runs is read into it)."""
     before = len(x.bot.topics)
     x.say(f'Open a room [fixture:create_topic={name}]')
     wait('the Topic', lambda: len(x.bot.topics) > before)
     made = list(x.bot.topics)[-1]
     wait('its owner', lambda: cli(x.store, 'owner', f'{x.chat}:{made["message_thread_id"]}')['engine'] == 'new')
+    wait('the daimon read that it was made', lambda: any(
+        o['text'].startswith(f'[core] The topic "{name}" was created') and o['phase']['phase'] == 'answered' for o in x.observe()['originals']))
     return made['message_thread_id'], made
 
 
