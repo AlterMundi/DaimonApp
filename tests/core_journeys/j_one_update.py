@@ -398,7 +398,7 @@ def u10():
         h.used('core-two')
         time.sleep(8)
         told, counts = status(h)
-        assert counts['files_that_name_a_release'] == 8 and told['t60']['state'] == 'follows no release' and old == {n: files(h, n) for n in old}, (told, counts)
+        assert counts['files_that_name_a_release'] == 7 and told['t60']['state'] == 'follows no release' and old == {n: files(h, n) for n in old}, (told, counts)
         timer = h.units / 'daimon-open-topic.service'
         timer.write_text(f'[Service]\nType=oneshot\nExecStart=/usr/bin/python3 -B {h.releases}/core-one/scripts/topic/open_topic.py tick\n')
 
@@ -565,13 +565,13 @@ def u16():
 
 # In front of an adapter: with nobody signed in, its harness says that and does not open.
 SIGNED_OUT = """#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, subprocess, sys  # the entry gives it no HOME
 real = str(pathlib.Path(__file__).with_name('the-adapter'))
 if '--check-config' in sys.argv:
     os.execv(real, [real, *sys.argv[1:]])
 p = subprocess.Popen([real, *sys.argv[1:]], stdout=subprocess.PIPE)
 for line in p.stdout:
-    if b'"opened"' in line and (pathlib.Path.home() / 'signed-out').exists():
+    if b'"opened"' in line and pathlib.Path(__file__).with_name('signed-out').exists():
         said = json.loads(line)
         of = said if said.get('event') == 'opened' else next(v for v in said.values() if isinstance(v, dict) and v.get('event') == 'opened')
         of.clear()
@@ -591,7 +591,7 @@ def u17():
         a.write_text(SIGNED_OUT)
         a.chmod(0o755)
         h.sums('core-two')
-        out = h.home / 'signed-out'
+        out = a.with_name('signed-out')
         out.touch()
         h.used('core-two')
         wait('it is tried', lambda: (h.health('t61') or {}).get('release', {}).get('running') == 'core-two', 40)

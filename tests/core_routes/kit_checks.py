@@ -2957,9 +2957,9 @@ def k105(route):
         out.unlink()
         assert a.open(native)['event'] == 'opened', a.seen
         # Anything else that does not open is not of the account.
-        a.w.send({'op': 'shutdown'})
-        with contextlib.suppress(FileNotFoundError):
-            next(a.state.glob('adapter-*.json')).write_text('{')
+        a.w.close()
+        a.w = None
+        next(a.state.glob('adapter-*.json')).write_text('{')
         said = a.open(native)
         assert said['event'] == 'open_failed' and said['account'] is False, said
 

@@ -13,7 +13,7 @@ import subprocess
 import time
 import uuid
 
-KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
+KEYS = {'wakeup', 'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
         'crash_before_commit_once', 'crash_after_accept_once', 'lost_outcome_once', 'consult', 'arbiter',
         # person=WHAT/WHY opens something for the person, report=STATE:TEXT
         # says where the commission named in the prompt stands, with the tool.
