@@ -248,7 +248,8 @@ pub(crate) fn no_pending(m1: &serde_json::Value) -> Result<(), String> {
 
 /// `daimon-entry movable BUNDLE`: what of an export would refuse its move, by
 /// the rules of the held start itself, before anybody begins one. Reads the
-/// bundle and nothing else; no text of the conversation is printed. With a
+/// bundle and nothing else; no text of the conversation is printed. A state
+/// that the translation does not know refuses it here. With a
 /// second path, the list the closing act takes is written there, for its
 /// owner alone: it has the beginning of each one.
 pub(crate) fn movable(args: &[String]) -> i32 {
@@ -262,6 +263,14 @@ pub(crate) fn movable(args: &[String]) -> i32 {
     };
     match read_m1(Path::new(path)) {
         Ok(m1) => {
+            let unnamed = daimon_continuity_bridge::unrepresented(&m1);
+            if !unnamed.is_empty() {
+                eprintln!(
+                    "the import has no representation for: {}",
+                    unnamed.join("; ")
+                );
+                return 1;
+            }
             let pending = daimon_continuity_bridge::pending(&m1);
             if let Some(list) = list {
                 let (chat, thread) = (&m1["conversation"]["chat"], &m1["conversation"]["thread"]);

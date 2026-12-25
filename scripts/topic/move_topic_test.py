@@ -321,6 +321,36 @@ class Which(unittest.TestCase):
         self.moves.leave()
         self.assertEqual(self.host.given, [], 'who repairs would not be woken')
 
+    def test_no_room_is_written_once_for_each_change_with_why_and_the_list_stays_short(self):
+        self.verdict('100:60')
+        self.verdict('100:61')
+        self.verdict('100:62')
+        leave = self.moves.work / 'leave.json'
+
+        def looks(room):
+            self.host.no_room = room
+            if leave.exists():  # the next time that the room is measured
+                leave.write_text(json.dumps({**json.loads(leave.read_text()), 'at': 0}))
+            self.moves.leave()
+            return [(r['why'], r.get('measured'), 'until' in r) for r in json.loads(leave.read_text())['no_room']]
+        memory, disk = {'es': '', 'en': 'no memory', 'measured': '23 GB'}, {'es': '', 'en': 'no disk'}
+        self.assertEqual(looks(None), [])
+        self.assertEqual(looks(memory), [('no memory', '23 GB', False)])
+        self.assertEqual(looks({**memory, 'measured': '22 GB'}), [('no memory', '23 GB', False)], 'the same goes on')
+        # A measure of a Topic, and a time with none to give leave to, are no change.
+        (self.moves.work / '61/verdict.json').unlink()
+        self.assertEqual(looks(memory), [('no memory', '23 GB', False)])
+        self.assertEqual(self.measured, ['100:61'])
+        self.record(63)
+        self.assertEqual(looks(memory), [('no memory', '23 GB', False)])
+        (self.at / 'daimon-t63/move.json').unlink()
+        self.assertEqual(looks(disk), [('no memory', '23 GB', True), ('no disk', None, False)])
+        self.assertEqual(looks(None)[-1], ('no disk', None, True))
+        for _ in range(move_topic.KEPT):
+            looks(memory)
+            looks(None)
+        self.assertEqual(len(looks(memory)), move_topic.KEPT)
+
     def sleeps(self, **last):
         """The old engine is off, and the person wrote in these."""
         self.moves.off = True
