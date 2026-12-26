@@ -46,16 +46,33 @@ fn new_ids_look_like_localharness_ids() {
     assert_ne!(a, b);
 }
 
+/// A folder that goes with the test, also when it fails.
+fn folder() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("agy-sdk-session-")
+        .tempdir()
+        .unwrap()
+}
+
+/// What `wired` was sent, and the folder it is in.
+struct Sent(PathBuf, #[allow(dead_code)] tempfile::TempDir);
+
+impl std::ops::Deref for Sent {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
 /// A session whose localharness is `cat` into a file: what it was sent.
-fn wired(generation: u64) -> (Session, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("agy-sdk-session-{}", new_id()));
-    std::fs::create_dir_all(&dir).unwrap();
+fn wired(generation: u64) -> (Session, Sent) {
+    let dir = folder();
     let mut s = Session {
         native: "cid".into(),
         ..Session::default()
     };
-    let sent = rewire(&mut s, &dir, generation);
-    (s, sent)
+    let sent = rewire(&mut s, dir.path(), generation);
+    (s, Sent(sent, dir))
 }
 
 /// A new localharness process (the next generation) for this session.
@@ -301,9 +318,8 @@ fn a_new_process_numbers_its_own_steps() {
         acks(&s.step_update(&user_step(2, "more"))).is_empty(),
         "a repeated step of the same process"
     );
-    let tmp = std::env::temp_dir().join(format!("agy-sdk-session-{}", new_id()));
-    std::fs::create_dir_all(&tmp).unwrap();
-    rewire(&mut s, &tmp, 2);
+    let tmp = folder();
+    rewire(&mut s, tmp.path(), 2);
     s.submit("second").unwrap();
     assert!(
         echoed(&s.step_update(&user_step(1, "second"))),
@@ -439,13 +455,12 @@ fn late_work_after_a_stop_resolved_is_refused_on_every_trajectory() {
 /// trajectory until the core commits a fresh prompt, which is allowed again.
 #[test]
 fn an_idle_stop_holds_across_a_restart_until_a_fresh_prompt() {
-    let dir = std::env::temp_dir().join(format!("agy-sdk-session-{}", new_id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = folder();
     let mut s = Session {
         native: "cid".into(),
         ..Session::default()
     };
-    let sent = rewire(&mut s, &dir, 1);
+    let sent = rewire(&mut s, dir.path(), 1);
     // Idle, never told: a native wake-up has no turn of the core.
     assert!(!asks(&pre_tool(&mut s, "idle-main", "cid", 1)));
     assert!(!asks(&pre_tool(&mut s, "idle-child", "child", 1)));
@@ -463,7 +478,7 @@ fn an_idle_stop_holds_across_a_restart_until_a_fresh_prompt() {
         ]
     );
     // A restart keeps the Stop.
-    let sent = rewire(&mut s, &dir, 2);
+    let sent = rewire(&mut s, dir.path(), 2);
     assert!(!asks(&pre_tool(&mut s, "restarted-child", "child", 1)));
     s.step_update(&json!({ "trajectoryId": "cid", "stepIndex": 3,
         "state": "STATE_WAITING_FOR_USER", "source": "SOURCE_MODEL",
@@ -585,7 +600,7 @@ fn the_main_error_s_own_status_chooses_its_refusal() {
 /// active and then done. It is one, once; a subagent's is none of ours.
 #[test]
 fn a_compaction_is_told_once_when_it_is_done() {
-    let (mut s, _) = wired(1);
+    let (mut s, _sent) = wired(1);
     let step = |of: &str, state: &str| {
         json!({ "cascadeId": "cid", "trajectoryId": of, "stepIndex": 4, "state": state,
                 "source": "SOURCE_SYSTEM", "target": "TARGET_USER",
@@ -664,7 +679,7 @@ fn work(out: &[Native]) -> Vec<String> {
 }
 
 /// A turn that left a command in the background and is over.
-fn left_behind() -> (Session, PathBuf) {
+fn left_behind() -> (Session, Sent) {
     let (mut s, sent) = wired(1);
     at(&mut s, "cid", "RUNNING");
     s.submit("go").unwrap();
