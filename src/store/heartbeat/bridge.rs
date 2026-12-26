@@ -15,7 +15,9 @@
 //! retry journals nothing new; the core takes one original per journal key;
 //! and the review is written once, by the first pass that sees the item
 //! applied.
-use super::producer::{Offer, current, load, load_return, save, settle_unreviewed};
+use super::producer::{
+    Offer, current, ended_journaled, load, load_return, note_late, save, settle_unreviewed,
+};
 use super::*;
 use crate::store::workflows::WorkflowReturn;
 
@@ -305,6 +307,36 @@ impl Store {
                 (r.id.clone(), revision.to_owned())
             })
             .collect())
+    }
+
+    /// Batches a resume ended with no outcome of the new core: `(id, revision)`.
+    pub(crate) fn heartbeat_ended_journaled(
+        &self,
+        human: i64,
+        entry: SessionKey,
+    ) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (session, _) = super::super::presentation::entry_on(&conn, human, entry)?;
+        Ok(load(&conn, human, session)?.map_or_else(Vec::new, |p| ended_journaled(&p)))
+    }
+
+    /// The new core's outcome of such a batch, recorded once. A review is one;
+    /// nothing else changes, and its sources stay fenced.
+    pub(crate) fn heartbeat_journal_late(&self, id: &str, outcome: &str) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let (mut p, index) = load_return(&tx, id)?.context("Unknown heartbeat batch")?;
+        if !note_late(&mut p, id, "new_core", json!(outcome)) {
+            return Ok(());
+        }
+        let r = &mut p.native_returns[index];
+        if outcome == "reviewed" && r.reported_revision.is_none() {
+            r.reported_revision = r.envelope["revision"].as_str().map(str::to_owned);
+            r.phase = "accepted_terminal_reviewed".into();
+        }
+        save(&tx, &p)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// The new core holds the batch: it is reviewed, its sources fenced in

@@ -886,6 +886,11 @@ impl Store {
         if r.attempts != attempt {
             return Ok(());
         }
+        if r.phase == "accepted_terminal_unreviewed" {
+            super::super::heartbeat::producer::late_callback_on(&tx, id, phase, native_turn)?;
+            tx.commit()?;
+            return Ok(());
+        }
         // A late startup callback cannot erase an acknowledged or observed terminal receipt.
         if r.phase.starts_with("accepted")
             || matches!(

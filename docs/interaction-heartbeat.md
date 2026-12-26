@@ -786,8 +786,8 @@ wait for it.
   (`next_offer_at_unix_ms`). `lane_health.LANE.unsent_retired` keeps the record: the
   batch, its attempts, how many in a row and since when. The lane's incident counts
   from the first of them, so batches that never get through are still told after
-  thirty minutes. One labeled `uncertain`, whatever its receipt, still waits for the
-  owner. Production 2026-12-22: three console starts failed at midnight and that one
+  thirty minutes. One labeled `uncertain`, whatever its receipt, waits for an explicit
+  order (below). Production 2026-12-22: three console starts failed at midnight and that one
   Reports batch held both lanes for four days, until an explicit `resume-lane reports`.
 - *Any other batch with no outcome.* After thirty minutes it is an incident
   (`retained_batch_undispatched` if it was not sent, `batch_without_outcome`
@@ -805,10 +805,21 @@ offered again here. What the new core recorded of it settles it. If this engine 
 the journal item back, the item becomes a retained return of its own, given to the
 conversation once, and the batch ends there as unreviewed.
 
-The answer of `resume` and `resume-lane` has `resume.still_held`: each batch that the
-resume leaves held, and why. Once the hour of a journaled batch has passed, a resume
-settles it as unreviewed: its originals are not offered again. A resume also ends the
-wait before the lane's next offer.
+No batch is held for good. Once its bound has passed, an explicit order ends one of
+which nobody knows the outcome, as unreviewed and with its originals not offered again:
+
+- journaled for the new core: `resume` or `resume-lane`;
+- one that may have been sent from here (`uncertain`, or any other with no proof that it
+  was not): only `resume-lane` of its own lane, since only an explicit order may accept
+  that doubt. The execution kept for it no longer holds the checks. This works also with
+  the producer retired by a Stop, which such a batch otherwise keeps retired.
+
+The answer has `resume.ended` (each with `may_have_been_delivered`) and
+`resume.still_held`: each batch that the resume leaves held, and why. The incident names
+the exact order. `lane_health.LANE.ended_by_resume` keeps the receipt, and what arrives
+later about that batch (its delivery, the end of its turn, its review, the outcome of the
+new core) is recorded once in `arrived_later`, without opening the batch again. A resume
+also ends the wait before the lane's next offer.
 
 A batch journaled for a conversation of the new core may offer the task of
 `private_projection` or `alerts_repair`. Its text then says how to run that action

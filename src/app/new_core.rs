@@ -147,6 +147,12 @@ pub(super) fn settle_heartbeat(app: &App, human: i64, entry: SessionKey) -> Resu
             None => {}
         }
     }
+    // An outcome that came after an explicit resume ended the batch.
+    for (id, revision) in store.heartbeat_ended_journaled(human, entry)? {
+        if let Some(outcome) = flag.journal_outcome(entry, &batch_key(&id, &revision))? {
+            store.heartbeat_journal_late(&id, outcome.as_str())?;
+        }
+    }
     Ok(())
 }
 

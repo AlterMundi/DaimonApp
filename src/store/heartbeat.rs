@@ -366,6 +366,7 @@ impl Store {
             }
             other => other,
         };
+        let mut ended = vec![];
         let lane_change = match &command {
             HeartbeatCommand::PauseLane { lane } => Some((*lane, true, None)),
             HeartbeatCommand::ResumeLane { lane, generation } => {
@@ -401,10 +402,10 @@ impl Store {
                     &native,
                     control.generation,
                 )?;
-                producer::resume_on(&tx, human, entry, control.generation, Some(lane))?;
+                ended = producer::resume_on(&tx, human, entry, control.generation, Some(lane))?;
             }
         }
-        // What a resume leaves held is said with its answer.
+        // What a resume ended, and what it leaves held, is said in its answer.
         let resumed = match &command {
             HeartbeatCommand::Resume { .. } => Some(None),
             HeartbeatCommand::ResumeLane { lane, .. } => Some(Some(*lane)),
@@ -484,7 +485,7 @@ impl Store {
                         &native,
                         control.generation,
                     )?;
-                    producer::resume_on(&tx, human, entry, control.generation, None)?;
+                    ended = producer::resume_on(&tx, human, entry, control.generation, None)?;
                 }
             }
         }
@@ -516,7 +517,8 @@ impl Store {
             "controls":{"schema":"telecodex.heartbeat-controls/v1","conditional_global":true,"conditional_lane":true,"actions":["set_paused","set_lane_paused"],"configuration_activates":false},
             "attention_engine":if producer["state"]=="not_configured" {"not_configured"} else {"finite_canonical_offer_producer"},"producer":producer,"owned_execution_control":"not_implemented","resources":resources,"window_renewal":renewal,"scope":"heartbeat_attention_only","maintenance_shutdown":false,"funding_changed":false,"goals_changed":false});
         if let Some(lane) = resumed {
-            value["resume"] = json!({"still_held":producer::held_on(&conn, human, session, lane)?});
+            value["resume"] =
+                json!({"ended":ended,"still_held":producer::held_on(&conn, human, session, lane)?});
         }
         Ok(value)
     }
