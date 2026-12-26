@@ -61,6 +61,44 @@ fn the_status_says_what_runs_and_what_waits() {
     }
     assert!(!told.contains("Messages waiting"), "{told}");
 
+    // What is asked about a project waits beside it.
+    let of = |core: &mut daimon_core::Core, request: &str| {
+        core.receive_about(
+            Timestamp(1_500),
+            daimon_core::engine::Incoming {
+                conversation: conv.clone(),
+                author: daimon_core::model::Author::Session {
+                    id: "100:2".into(),
+                    name: None,
+                    request: request.into(),
+                    parent: None,
+                    depth: 0,
+                    arbiter: false,
+                    words: None,
+                },
+                surface: daimon_core::model::Surface::Internal,
+                kind: daimon_core::model::InputKind::Text,
+                text: "Is it right?".into(),
+                attachments: Vec::new(),
+                return_address: daimon_core::model::ReturnAddress {
+                    surface: daimon_core::model::Surface::Internal,
+                    conversation: "100:2".into(),
+                    message: None,
+                },
+                audience: daimon_core::model::Audience::Everyone,
+                dedup: Some(format!("instruction:{request}")),
+                envelope: None,
+                wake: daimon_core::model::WakeClass::Evidence,
+            },
+            Some("alpha".into()),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    };
+    of(&mut core, "r1");
+    of(&mut core, "r2");
+    let told = text(&core, Timestamp(2_000), &c, &reports, &chosen);
+    assert!(has(&told, "Project alpha: 2 waiting"), "{told}");
+
     // What the adapter reported, only of the harness it runs.
     let state = root.path().join("adapter");
     std::fs::create_dir_all(&state).unwrap_or_else(|e| panic!("{e}"));

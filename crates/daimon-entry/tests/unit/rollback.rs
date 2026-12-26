@@ -13,9 +13,11 @@ fn the_base_context_settings_block_a_downgrade() {
         "display_name": "n", "embodiment_label": {"being": "b", "host": "h"},
         "labels_registry": "/l",
         "human_identity": "/h", "direction": {}, "adapters": {}, "opened_by_itself": true,
+        "projects_registry": "/p", "project": "p", "project_conversations": 2, "project_rest_ms": 1,
         "core": {"automatic_limit": 9, "wait_background_grace_ms": 1, "failure_trials_ms": [1]}
     });
-    let blockers = refused_settings(&raw);
+    let mut blockers = refused_settings(&raw);
+    blockers.extend(project_settings(&raw));
     for key in [
         "max_file_bytes",
         "adapters",
@@ -28,6 +30,10 @@ fn the_base_context_settings_block_a_downgrade() {
         "human_identity",
         "direction",
         "opened_by_itself",
+        "projects_registry",
+        "project",
+        "project_conversations",
+        "project_rest_ms",
         "core.wait_background_grace_ms",
         "core.failure_trials_ms",
     ] {
@@ -38,4 +44,14 @@ fn the_base_context_settings_block_a_downgrade() {
     }
     assert!(!blockers.iter().any(|b| b.contains("automatic_limit")));
     assert!(refused_settings(&json!({"dir": "/x", "human": "1"})).is_empty());
+}
+
+/// Whatever a file of the Topic names of its release has to be there.
+#[test]
+fn what_a_release_lacks_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("bin")).unwrap();
+    std::fs::write(dir.path().join("bin/a"), "").unwrap();
+    let text = r#"{"program": "{release}/bin/a", "args": ["--x={release}/bin/b", "P={release}/bin/a:{release}/c d"], "dir": "{release}"}"#;
+    assert_eq!(missing(text, dir.path()), ["bin/b", "c"]);
 }

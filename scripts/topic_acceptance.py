@@ -584,15 +584,15 @@ def session_servers(path):
 
 
 def read_entry(path):
-    """An entry's configuration, as it will be installed. A staged one (NAME.next-REL) names its files by
+    """An entry's configuration, as it will be installed. A staged one (NAME.next) names its files by
     the place where they will be: its list of MCP servers is the one staged beside it, also when an older
     one is installed there."""
     path = pathlib.Path(path)
     entry = json.loads(path.read_text())
-    _, staged, release = path.name.partition('.next-')
+    staged = path.name.endswith('.next')
     for adapter in (entry.get('adapter'), *(entry.get('adapters') or {}).values()) if staged else ():
         if isinstance(adapter, dict) and adapter.get('mcp_servers'):
-            beside = path.with_name(f'{pathlib.Path(adapter["mcp_servers"]).name}.next-{release}')
+            beside = path.with_name(f'{pathlib.Path(adapter["mcp_servers"]).name}.next')
             if beside.is_file():
                 adapter['mcp_servers'] = str(beside)
     return entry
@@ -620,7 +620,7 @@ def opted_in(server, entry):
     chat, _, topic = entry['conversation']['id'].partition(':')
     try:
         grant = json.loads((pathlib.Path(custody['grants']) / f'{topic}.json').read_text())
-        return str(custody['chat_id']) == chat and grant['expires'] > time.time()
+        return str(custody['chat_id']) == chat and grant.get('expires', float('inf')) > time.time()
     except (OSError, ValueError, KeyError, TypeError):
         return False
 

@@ -12,6 +12,7 @@ import urllib.error
 from unittest import mock
 
 import open_topic
+import releases
 from owed import owed
 
 UNIT = '''[Unit]
@@ -41,6 +42,12 @@ class Case(unittest.TestCase):
             patch = mock.patch.object(open_topic, name, value)
             patch.start()
             self.addCleanup(patch.stop)
+        for name, value in (('UNITS', self.units), ('RELEASES', self.releases)):
+            patch = mock.patch.object(releases, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        (self.releases / 'core-new').mkdir(parents=True)
+        (self.releases / 'current').symlink_to('core-new')
         model = self.state / 'daimon-model'
         model.mkdir(parents=True)
         self.units.mkdir()
@@ -52,7 +59,7 @@ class Case(unittest.TestCase):
         (model / 'mcp-servers.codex.json').write_text(json.dumps({'mcpServers': {'dmk': {'args': [f'{model}/dmk']}}}))
         self.entry = {
             'dir': f'{model}/core', 'handover': {'from': 'old'}, 'standing': 'kept', 'only_model': 1,
-            'adapter': {'program': f'{self.releases}/core-new/bin/daimon-claude-adapter', 'mcp_servers': f'{model}/mcp-servers.codex.json'},
+            'adapter': {'program': f'{self.releases}/core-old/bin/daimon-claude-adapter', 'mcp_servers': f'{model}/mcp-servers.codex.json'},
             'conversation': {'id': '100:77001', 'name': 'Model', 'harness': 'claude', 'seed_file': f'{model}/seed.md'},
             'flag_store': f'{home}/flag.sqlite', 'telegram': 'http://127.0.0.1:18801/bot', 'status': '127.0.0.1:18802',
             'door': f'{model}/door/door.sock'}
@@ -84,8 +91,8 @@ class Case(unittest.TestCase):
         host = self.host()
         host.common()
         host.common()
-        [(key, entry, _, release, given_to)] = self.asked
-        self.assertEqual((json.loads(entry.read_text())['conversation']['id'], release, given_to), (key, 'core-new', 'common'))
+        [(key, entry, _, given_to)] = self.asked
+        self.assertEqual((json.loads(entry.read_text())['conversation']['id'], host.release, given_to), (key, 'core-new', 'common'))
         host.release = 'core-later'
         host.common()
         verdict = self.state / 'daimon-open-topic/common.verdict'
@@ -107,20 +114,25 @@ class Case(unittest.TestCase):
 
     def test_a_new_topic_takes_the_settings_of_its_model_and_nothing_that_is_its_own(self):
         at = self.at()
-        self.host().stage('t60', at, NEW('100:60', 'Garden'), 'core-new')
-        staged = {p.name: p.read_text() for p in at.glob('*.next-core-new')}
-        self.assertEqual(sorted(staged), sorted(f'{f}.next-core-new' for f in (
+        self.host().stage('t60', at, NEW('100:60', 'Garden'))
+        staged = {p.name: p.read_text() for p in at.glob('*.next')}
+        self.assertEqual(sorted(staged), sorted(f'{f}.next' for f in (
             'entry.json', 'mcp-servers.json', 'daimon-t60.service', 'daimon-t60-relay.service')))
-        entry = json.loads(staged['entry.json.next-core-new'])
+        entry = json.loads(staged['entry.json.next'])
         self.assertEqual(entry['conversation'], {'id': '100:60', 'name': 'Garden', 'harness': 'claude'})
         self.assertEqual((entry['standing'], 'handover' in entry, 'only_model' in entry), ('kept', False, False))
         self.assertEqual((entry['adapter']['mcp_servers'], entry['door']), (f'{at}/mcp-servers.json', f'{at}/door/door.sock'))
         whole = '\n'.join(staged.values())
-        for left in ('daimon-model', '77001', '18801', '18802', 'core-old', '/current/', 'seed.md'):
+        for left in ('daimon-model', '77001', '18801', '18802', 'core-old', 'core-new', 'seed.md'):
             self.assertNotIn(left, whole)
-        self.assertIn(entry['telegram'].split('/')[2], staged['daimon-t60-relay.service.next-core-new'])
+        self.assertEqual(entry['adapter']['program'], '{release}/bin/daimon-claude-adapter')
+        start = f'ExecStart=/usr/bin/python3 -I {self.releases}/current/scripts/topic/start-topic t60'
+        self.assertIn(f'{start}\n', staged['daimon-t60.service.next'])
+        self.assertIn('RestartForceExitStatus=75\n', staged['daimon-t60.service.next'])
+        self.assertIn(f'{start} relay --token-file ', staged['daimon-t60-relay.service.next'])
+        self.assertIn(entry['telegram'].split('/')[2], staged['daimon-t60-relay.service.next'])
         self.assertEqual((at / 'relay.env').read_text(), 'THREAD=60\n')
-        for secret in ('relay.secret', 'control.secret', 'entry.json.next-core-new'):
+        for secret in ('relay.secret', 'control.secret', 'entry.json.next'):
             self.assertEqual((at / secret).stat().st_mode & 0o777, 0o600)
 
     def test_a_new_topic_on_another_harness_than_the_owner_gives_is_said(self):
@@ -166,8 +178,8 @@ class Case(unittest.TestCase):
         self.entry['adapter']['args'] = args
         self.entry['adapters'] = {'codex': {'program': 'x', 'mcp_servers': f'{self.model}/mcp-servers.other.json'}}
         at = self.at()
-        self.host().stage('t60', at, NEW('100:60', 'Garden'), 'core-new')
-        entry = json.loads((at / 'entry.json.next-core-new').read_text())
+        self.host().stage('t60', at, NEW('100:60', 'Garden'))
+        entry = json.loads((at / 'entry.json.next').read_text())
         self.assertNotIn('adapters', entry)
         self.assertEqual(entry['adapter']['args'], ['--state-dir', f'{at}/core/adapter', '--option', f'client={self.model}/client.json',
                                                     '--env', f'HOME={self.model}/login/home', '--env', f'GONE={at}/gone'])
@@ -176,14 +188,14 @@ class Case(unittest.TestCase):
     def test_a_model_whose_files_name_it_in_another_way_opens_nothing(self):
         (self.model / 'mcp-servers.codex.json').write_text('{"mcpServers": {"x": {"env": {"TOPIC": "77001"}}}}')
         with self.assertRaises(open_topic.Refused):
-            self.host().stage('t60', self.at(), NEW('100:60', 'Garden'), 'core-new')
-        self.assertFalse(list(self.at().glob('*.next-*')))
+            self.host().stage('t60', self.at(), NEW('100:60', 'Garden'))
+        self.assertFalse(list(self.at().glob('*.next')))
 
     def test_two_topics_never_share_ports(self):
         host = self.host()
         for name, key in (('t60', '100:60'), ('t61', '100:61')):
-            host.stage(name, self.at(name), NEW(key, 'Garden'), 'core-new')
-        ports = [json.loads((self.at(n) / 'entry.json.next-core-new').read_text())['status'] for n in ('t60', 't61')]
+            host.stage(name, self.at(name), NEW(key, 'Garden'))
+        ports = [json.loads((self.at(n) / 'entry.json.next').read_text())['status'] for n in ('t60', 't61')]
         self.assertEqual(len(set(ports)), 2)
 
     def refused(self, code, body):
@@ -290,9 +302,8 @@ class Case(unittest.TestCase):
 
     def test_when_it_breaks_itself_there_is_one_alert_until_it_works(self):
         (self.state / 'daimon-open-topic').mkdir()
-        self.host()  # the model is there, with no release that this knows
         self.entry['alerts'] = ALERTS
-        self.entry['adapter']['program'] = '/elsewhere/bin/daimon-claude-adapter'
+        (self.releases / 'current').unlink()  # nothing says which release serves
         (self.model / 'entry.json').write_text(json.dumps(self.entry))
         with mock.patch.object(open_topic, 'publish', return_value=True) as publish, contextlib.redirect_stderr(io.StringIO()):
             for conf in ({'model': 'model'}, {'model': 'model'}, {'model': 'renamed'}):
@@ -362,12 +373,11 @@ class Case(unittest.TestCase):
         with mock.patch.object(host, 'waiting', return_value=[]), mock.patch.object(host, 'running', return_value=running), \
                 mock.patch.object(host, 'deploy', return_value=mock.Mock(returncode=0)) as deploy, contextlib.redirect_stdout(io.StringIO()):
             host.unused()
-        self.assertEqual([c.args[2] for c in deploy.call_args_list], ['t60', 't63'])
+        self.assertEqual([c.args[1] for c in deploy.call_args_list], ['t60', 't63'])
 
     def test_one_opens_while_the_machine_has_room_for_it(self):
         """As many as fit: each has the same amount kept for it (topic_gb), and one that uses more takes nothing from the others."""
         GB = open_topic.GB
-        self.releases.mkdir()
         host = self.host(memory_gb=10, disk_gb=55, topic_gb=2)
         for available, used, disk, cores, word in (
                 (62, [7, *[0.5] * 8], 60, 0, None), (30, [35, *[0.5] * 8], 60, 0, None), (12, [35], 60, 0, None),  # one with a heavy job

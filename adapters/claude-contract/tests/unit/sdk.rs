@@ -216,11 +216,14 @@ fn a_repeated_init_keeps_the_running_tasks() {
     }));
     let init = json!({ "type": "system", "subtype": "init", "capabilities": [] });
     assert_eq!(
-        background(&sdk.frame(&init)),
+        background(&sdk.frame(&init, None)),
         vec![vec!["Review (local_agent)".to_string()]]
     );
     sdk.background.clear(); // as `start` leaves it for a new process
-    assert_eq!(background(&sdk.frame(&init)), vec![Vec::<String>::new()]);
+    assert_eq!(
+        background(&sdk.frame(&init, None)),
+        vec![Vec::<String>::new()]
+    );
 }
 
 fn kept(f: &std::path::Path) -> serde_json::Value {
@@ -473,7 +476,7 @@ fn over(id: &str) -> serde_json::Value {
 
 /// Whether the session was woken, and whether a subagent heard of the end.
 fn end_of(sdk: &mut Sdk, id: &str) -> (bool, bool) {
-    let out = sdk.frame(&over(id));
+    let out = sdk.frame(&over(id), None);
     let heard = out
         .iter()
         .find_map(|n| match n {
@@ -490,7 +493,7 @@ fn end_of(sdk: &mut Sdk, id: &str) -> (bool, bool) {
 #[test]
 fn the_end_of_a_subagents_command_is_told_to_it_while_it_can_hear() {
     let mut works = Sdk::default();
-    works.frame(&list(&["agent", "cmd", "own"], &[]));
+    works.frame(&list(&["agent", "cmd", "own"], &[]), None);
     assert_eq!(end_of(&mut works, "cmd"), (false, true));
     assert_eq!(end_of(&mut works, "own"), (true, false));
     assert_eq!(end_of(&mut works, "agent"), (true, false));
@@ -499,14 +502,15 @@ fn the_end_of_a_subagents_command_is_told_to_it_while_it_can_hear() {
     inside.frame(
         &json!({ "type": "system", "subtype": "task_started", "task_id": "agent",
                           "task_type": "local_agent", "is_backgrounded": false }),
+        None,
     );
-    inside.frame(&list(&["cmd"], &[]));
+    inside.frame(&list(&["cmd"], &[]), None);
     assert_eq!(end_of(&mut inside, "cmd"), (false, true));
 
     let mut failed = Sdk::default();
-    failed.frame(&list(&["agent", "cmd"], &[]));
+    failed.frame(&list(&["agent", "cmd"], &[]), None);
     end_of(&mut failed, "agent");
-    failed.frame(&list(&["cmd"], &[]));
+    failed.frame(&list(&["cmd"], &[]), None);
     assert_eq!(end_of(&mut failed, "cmd"), (false, false));
 }
 
@@ -515,20 +519,20 @@ fn the_end_of_a_subagents_command_is_told_to_it_while_it_can_hear() {
 #[test]
 fn a_subagent_that_waits_for_its_command_is_never_rest() {
     let mut sdk = Sdk::default();
-    sdk.frame(&list(&["agent", "cmd"], &[]));
+    sdk.frame(&list(&["agent", "cmd"], &[]), None);
     end_of(&mut sdk, "agent");
     let names = |n: &[Native]| background(n).pop().unwrap();
-    let left = sdk.frame(&list(&["cmd"], &["agent"]));
+    let left = sdk.frame(&list(&["cmd"], &["agent"]), None);
     assert_eq!(
         names(&left),
         ["set -e… (local_bash)", "Review (local_agent)"]
     );
     assert_eq!(end_of(&mut sdk, "cmd"), (false, true));
-    let between = sdk.frame(&list(&[], &["agent"]));
+    let between = sdk.frame(&list(&[], &["agent"]), None);
     assert_eq!(names(&between), ["Review (local_agent)"]);
-    sdk.frame(&list(&["agent"], &[]));
+    sdk.frame(&list(&["agent"], &[]), None);
     assert_eq!(end_of(&mut sdk, "agent"), (true, false));
-    assert!(names(&sdk.frame(&list(&[], &[]))).is_empty());
+    assert!(names(&sdk.frame(&list(&[], &[]), None)).is_empty());
 }
 
 /// A task is called by one short line, also in what a move tells of it.
@@ -566,10 +570,11 @@ fn read_as(sdk: &mut Sdk, call: Option<&str>) -> Option<String> {
 }
 
 fn ends_by(sdk: &mut Sdk, call: &str) {
-    sdk.frame(&list(&["agent"], &[]));
+    sdk.frame(&list(&["agent"], &[]), None);
     sdk.frame(
         &json!({ "type": "system", "subtype": "task_notification", "task_id": "agent",
                         "tool_use_id": call, "status": "completed" }),
+        None,
     );
 }
 
@@ -598,12 +603,12 @@ fn an_end_without_its_call_is_of_the_one_its_frame_named() {
 #[test]
 fn a_waiting_subagent_nobody_listed_is_work() {
     let mut sdk = Sdk::default();
-    let left = sdk.frame(&list(&["cmd"], &["agent"]));
+    let left = sdk.frame(&list(&["cmd"], &["agent"]), None);
     let names = background(&left).pop().unwrap();
     assert_eq!(names, ["set -e… (local_bash)", "local_agent agent"]);
     assert_eq!(end_of(&mut sdk, "cmd"), (false, true));
     assert!(
-        background(&sdk.frame(&list(&[], &[])))
+        background(&sdk.frame(&list(&[], &[]), None))
             .pop()
             .unwrap()
             .is_empty()
@@ -619,13 +624,13 @@ fn a_subagent_inside_a_call_hears_until_it_ends() {
                 "task_type": "local_agent", "is_backgrounded": false })
     };
     let mut sdk = Sdk::default();
-    sdk.frame(&starts("agent"));
-    sdk.frame(&over("agent"));
+    sdk.frame(&starts("agent"), None);
+    sdk.frame(&over("agent"), None);
     assert!(sdk.inside.is_empty());
-    sdk.frame(&list(&["cmd"], &[]));
+    sdk.frame(&list(&["cmd"], &[]), None);
     assert_eq!(end_of(&mut sdk, "cmd"), (false, false));
     for n in 0..2 * OVER {
-        sdk.frame(&starts(&n.to_string()));
+        sdk.frame(&starts(&n.to_string()), None);
     }
     assert_eq!(sdk.inside.len(), OVER);
 }
@@ -647,7 +652,7 @@ fn the_recorded_frames_are_read_as_the_written_ones() {
                 }));
                 continue;
             }
-            for n in sdk.frame(v) {
+            for n in sdk.frame(v, None) {
                 if let Native::TaskEnded { ended, heard, .. } = n {
                     ends.push((ended.task, heard, ended.untold));
                 }
@@ -690,7 +695,7 @@ fn the_recorded_limits_tell_how_much_of_each_window_is_used() {
     let sample: serde_json::Value =
         serde_json::from_str(include_str!("../samples/rate-limits.json")).unwrap();
     let read = |event: &serde_json::Value| {
-        let told = Sdk::default().frame(event).into_iter();
+        let told = Sdk::default().frame(event, None).into_iter();
         let mut told: Vec<_> = told
             .filter_map(|n| match n {
                 Native::Usage(windows) => Some(windows),
