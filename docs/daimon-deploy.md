@@ -160,6 +160,13 @@ A Gateway deploy runs these steps in order:
 `daimon-deploy gateway rollback --launch` selects `previous` through the same
 selector, watches it and swaps the links.
 
+It refuses, before it changes anything, when a profile of `previous` names a DMK
+binding whose schema that release's adapters do not read (DMK v4 converts the
+bindings in place): those turns would end with no answer. The order back is
+`step3 --back` of the host script of the DMK change, this rollback, then
+`gateway --back`. `--force` goes back anyway. The automatic rollback of a deploy
+does not ask: a Gateway that does not serve is worse.
+
 It also works when the serving Gateway hangs. If that Gateway answers nothing for
 30 s (silence, or only `busy`), no fence is asked of it, and it has the same 15 s
 to end before its main process is killed (`predecessor_silent` and
