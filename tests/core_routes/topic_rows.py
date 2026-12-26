@@ -738,15 +738,21 @@ def servers(route):
     with topic(route, lambda root: {'mcp_servers': listed(root, chosen)}) as x:
         state = x.root / 'entry' / 'adapter'
 
-        def has_them(when):
+        # What an earlier session wrote is taken away before the next one starts:
+        # it may start, and write, before its first message.
+        def forget():
             (state / 'mcp-used.json').unlink(missing_ok=True)
+
+        def has_them(when):
             x.say(f'Work {when}')
             wait(f'{when}: the answer', lambda: settled(x, f'Work {when}'))
             got = {name: spec.get('tools') for name, spec in used(x).items() if name != 'daimon'}
             assert got == {'drive': ['digest', 'other'], 'notes': ['digest']}, f'{when}: {got}'
         has_them('at first')
+        forget()
         x.restart()
         has_them('after a restart')
+        forget()
         x.say('/renew', control={'command': '/renew', 'args': ''})
         wait('a new session', lambda: x.texts('Session renewed'))
         has_them('in a new session')

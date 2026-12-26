@@ -141,6 +141,25 @@ class Worker(unittest.TestCase):
             # Another session's rows are not evidence.
             self.assertFalse(module.session_code_mode(off, path, str(uuid4())))
 
+    def test_the_memory_binding_of_either_dmk_release_is_taken_and_no_other(self):
+        spec = importlib.util.spec_from_file_location("code_mode", Path(CONSOLE).with_name("code-mode-worker.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for schema, taken in (("hmk.deep-recall.binding/v1", True), ("dmk.deep-recall.binding/v1", True),
+                              ("dmk.deep-recall.binding/v2", False)):
+            with TemporaryDirectory() as root:
+                binding = Path(root) / "binding.json"
+                binding.write_text(json.dumps({"schema": schema, "being_ref": "being", "body_ref": "body"}))
+                binding.chmod(0o600)
+                profile = {"home": root, "body": {"beingRef": "being"}, "sharedDmk": {
+                    "command": ["/usr/bin/python3", "/dmk_mcp.py"], "bindingFile": str(binding), "bodyRef": "body"}}
+                if taken:
+                    module.mcp_options(profile, Path(root), False)
+                    self.assertEqual(json.loads((Path(root) / "dmk-binding.json").read_text())["schema"], schema)
+                else:
+                    with self.assertRaisesRegex(ValueError, "differs from the selected body"):
+                        module.mcp_options(profile, Path(root), False)
+
     def test_console_config_follows_the_serving_release_through_a_stable_link(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
         module = importlib.util.module_from_spec(spec)
