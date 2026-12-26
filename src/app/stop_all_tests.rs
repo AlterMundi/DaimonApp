@@ -149,7 +149,14 @@ fn a_late_order_or_one_that_is_switched_off_stops_nothing_and_says_so() {
     // What is left of it counts, and never more than its whole time.
     said(&on, &message(2, "/stop all", json!({"date": old + 60})));
     let left = flag.pause().unwrap().unwrap();
-    assert!(left.until - left.at <= 60_000, "{left:?}");
+    // It counts from when the person sent it: what they wrote after that is
+    // answered, also what an entry took before this was read.
+    assert_eq!(
+        (left.at, left.until),
+        ((old + 60) * 1000, (old + 60) * 1000 + WINDOW_MS)
+    );
+    // Its answers are waited for from now.
+    assert!(kept(&on.shared).unwrap().wrote > left.at + ANSWERS_MS);
     said(&on, &message(3, "/stop all", json!({"date": old * 2})));
     let ahead = flag.pause().unwrap().unwrap();
     assert!(ahead.id == "tg:3" && ahead.until - ahead.at <= WINDOW_MS);
@@ -185,4 +192,19 @@ async fn a_row_from_elsewhere_is_told_to_the_person() {
     watch(&app).await;
     assert_eq!(told(&app).as_deref(), Some("by-hand"));
     assert!(!kept(&app.shared).unwrap().own.contains(&foreign.id));
+}
+
+/// Once the row is written, no answer says that nothing was changed.
+#[test]
+fn an_order_that_stands_says_so_though_nothing_could_be_counted() {
+    let (app, _db, dir, flag) = app(true);
+    let db = rusqlite::Connection::open(dir.path().join("flag.sqlite")).unwrap();
+    db.execute_batch("DROP TABLE pause_receipts").unwrap();
+    let text = said(&app, &message(1, "/stop all", json!({})));
+    assert!(flag.pause().unwrap().is_some());
+    assert!(
+        text.starts_with("I am stopping the Topics (how many could not be counted)")
+            && !text.contains("nothing was changed"),
+        "{text}"
+    );
 }

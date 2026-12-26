@@ -55,6 +55,9 @@ pub(super) fn in_app_text(shared: &AppShared) -> &'static str {
 struct Kept {
     /// The rows this Gateway wrote, the last ones.
     own: Vec<String>,
+    /// When the last was written: its answers are waited for from then.
+    #[serde(default)]
+    wrote: u64,
     /// Where the last was asked.
     chat: i64,
     thread: Option<i64>,
@@ -219,7 +222,8 @@ fn order(app: &App, update: &Update, human: i64, now: u64) -> Result<String> {
     let message = update.message.as_ref().context("No message")?;
     // From when the person sent it: read late, what is left of it counts.
     let sent = message.date.and_then(|at| u64::try_from(at).ok());
-    let until = sent.map_or(0, |at| at.saturating_mul(1000).min(now) + WINDOW_MS);
+    let at = sent.map_or(0, |at| at.saturating_mul(1000).min(now));
+    let until = at + WINDOW_MS;
     if until <= now {
         return Ok(say(
             shared,
@@ -235,25 +239,44 @@ fn order(app: &App, update: &Update, human: i64, now: u64) -> Result<String> {
         let over = kept.own.len().saturating_sub(8);
         kept.own.drain(..over);
         (kept.chat, kept.thread) = (message.chat.id, message.message_thread_id);
+        kept.wrote = now;
         keep(shared, &kept)?;
     }
     flag.pause_all(&Pause {
         id: id.clone(),
         person: human.to_string(),
-        at: now,
+        // What the person wrote after it is answered, also what an entry
+        // took before this row was written.
+        at,
         until,
         ended: None,
     })?;
     tracing::info!(id, "The person paused everything on this host");
-    let topics = flag.pause_answers(&id)?.iter().filter(|a| a.served).count();
+    // It stands from here on: whatever fails now, the answer says so.
+    let (spanish, english) = match flag.pause_answers(&id) {
+        Ok(all) => {
+            let topics = all.iter().filter(|a| a.served).count();
+            (
+                format!("los {topics} Topics"),
+                format!("the {topics} Topics"),
+            )
+        }
+        Err(error) => {
+            tracing::error!("The Topics that were paused were not counted: {error:#}");
+            (
+                "los Topics (no pude contar cuántos)".into(),
+                "the Topics (how many could not be counted)".into(),
+            )
+        }
+    };
     let (host, until) = (host(), hour(until));
     let mut text = say(
         shared,
         &format!(
-            "Paro los {topics} Topics que corren en {host}, hasta las {until}. Después siguen solos. En otros hosts no paro nada. Si escribís en un Topic, te contesto ahí. Si una cadena se desbocó, mandá /stop en ese Topic antes de esa hora: si no, después sigue. Para que sigan todos antes: /resume all"
+            "Paro {spanish} que corren en {host}, hasta las {until}. Después siguen solos. En otros hosts no paro nada. Si escribís en un Topic, te contesto ahí. Si una cadena se desbocó, mandá /stop en ese Topic antes de esa hora: si no, después sigue. Para que sigan todos antes: /resume all"
         ),
         &format!(
-            "I am stopping the {topics} Topics that run on {host}, until {until}. Then they go on by themselves. Nothing is stopped on other hosts. If you write in a Topic, I answer you there. If a chain ran away, send /stop in that Topic before then: if not, it goes on after. To let all go on before: /resume all"
+            "I am stopping {english} that run on {host}, until {until}. Then they go on by themselves. Nothing is stopped on other hosts. If you write in a Topic, I answer you there. If a chain ran away, send /stop in that Topic before then: if not, it goes on after. To let all go on before: /resume all"
         ),
     );
     if !flag.old_engine_off() {
@@ -364,7 +387,7 @@ async fn watched(app: &App) -> Result<()> {
     }
     let (chat, thread, text) = if kept.own.contains(&p.id) {
         let all = flag.pause_answers(&p.id)?;
-        let late = now >= p.at + ANSWERS_MS;
+        let late = now >= kept.wrote + ANSWERS_MS;
         let settled = |a: &PauseAnswer| {
             !a.served
                 || a.said
