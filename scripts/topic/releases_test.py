@@ -109,28 +109,83 @@ class Case(unittest.TestCase):
         self.no['core-old'] = 'a store of later'
         self.points('core-old', 500)
         self.assertEqual([self.chosen(), self.chosen()], [None, None])
-        self.assertEqual(releases.entry.call_count, 1)
+        self.assertEqual([c.args[1] for c in releases.entry.call_args_list].count('not-opened'), 1)
+
+    def projects(self, states, settings):
+        """Releases with these STATEs, over an entry.json with these settings: (what it has now, whether `release` takes it)."""
+        entry = self.at / 'entry.json'
+        entry.write_text(releases.json.dumps({'status': 'x', **settings}))
+        entry.chmod(0o600)
+
+        def taken():
+            return releases.json.loads(entry.read_text())
+
+        def takes(release, at, wrote=None, tmp=None):  # noqa: ARG001
+            return self.no.get(release) or (states[release] < 2 and 'projects_registry' in taken() and 'unknown field' or None)
+
+        def asked(release, what, *_, **__):
+            if what == 'set-aside':
+                self.no.pop('core-old', None)
+            return mock.Mock(returncode=0, stdout=releases.json.dumps({'ok': True, 'state': states[release]}))
+        releases.entry.side_effect = asked
+        patch = mock.patch.object(releases, 'not_taken', takes)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return taken
 
     def test_settings_that_the_one_before_refuses_leave_no_topic_with_nobody(self):
-        entry, new = self.at / 'entry.json', {'projects_registry': '/r.json', 'project_rest_ms': 5}
-        entry.write_text(releases.json.dumps({'status': 'x', **new}))
-        entry.chmod(0o600)
-        taken = lambda: releases.json.loads(entry.read_text())  # noqa: E731
-        refuses = lambda release, at, wrote=None, tmp=None: release == 'core-old' and 'projects_registry' in taken() and 'unknown field' or None  # noqa: ARG005, E731
+        new = {'projects_registry': '/r.json', 'project_rest_ms': 5}
+        taken = self.projects({'core-old': 1, 'core-third': 1, 'core-new': 2}, new)
         releases.keep(self.at, {'opened': 'core-old'})
         self.points('core-new', 200)
-        with mock.patch.object(releases, 'not_taken', refuses):
-            self.assertEqual([self.chosen() for _ in range(5)], ['core-new'] * 3 + ['core-old'] * 2)
-            kept = releases.record(self.at)
-            self.assertEqual((taken(), kept['left_out'], kept['refused']['stopped']), ({'status': 'x'}, new, False))
-            self.assertIn('projects_registry', kept['refused']['why'])
-            self.assertEqual(entry.stat().st_mode & 0o777, 0o600)
-            # Its own again: nothing comes back, and with the later one it does.
-            self.points('core-old', 250)
-            self.assertEqual((self.chosen(), taken()), ('core-old', {'status': 'x'}))
-            self.points('core-new', 300)
-            self.assertEqual((self.chosen(), taken()), ('core-new', {'status': 'x', **new}))
-            self.assertNotIn('left_out', releases.record(self.at))
+        self.assertEqual([self.chosen() for _ in range(5)], ['core-new'] * 3 + ['core-old'] * 2)
+        kept = releases.record(self.at)
+        self.assertEqual((taken(), kept['left_out'], kept['refused']['stopped']), ({'status': 'x'}, new, False))
+        self.assertIn('core-old does not know the projects', kept['refused']['why'])
+        self.assertEqual((self.at / 'entry.json').stat().st_mode & 0o777, 0o600)
+        # Another one that refuses them, a repair of the first, does not get them back; the later one does.
+        self.points('core-third', 250)
+        self.assertEqual((self.chosen(), taken()), ('core-third', {'status': 'x'}))
+        self.points('core-new', 300)
+        self.assertEqual((self.chosen(), taken()), ('core-new', {'status': 'x', **new}))
+        self.assertNotIn('left_out', releases.record(self.at))
+        # What a hand takes out then stays out.
+        releases.settings(self.at, lambda v: v.pop('project_rest_ms'))
+        self.points('core-old', 350)
+        self.chosen()
+        self.points('core-new', 400)
+        self.chosen()
+        self.assertEqual(taken(), {'status': 'x', 'projects_registry': '/r.json'})
+
+    def test_one_that_knows_the_projects_keeps_them_whatever_its_answer_fails_for(self):
+        new = {'projects_registry': '/r.json'}
+        taken = self.projects({'core-old': 2, 'core-new': 3}, new)
+        releases.keep(self.at, {'opened': 'core-old'})
+        self.points('core-new', 200)
+        for _ in range(3):
+            self.chosen()
+        answers = iter(['it cannot be known', None])
+        with mock.patch.object(releases, 'not_taken', lambda *_, **__: next(answers)):
+            self.assertEqual(self.chosen(), 'core-old')
+        self.assertEqual(taken(), {'status': 'x', **new})
+        self.assertNotIn('does not know', releases.record(self.at)['refused']['why'])
+        self.assertNotIn('set-aside', [c.args[1] for c in releases.entry.call_args_list])
+        # One that has opened has them back too, where they were out.
+        kept = releases.record(self.at)
+        releases.leave_out(self.at, kept)
+        self.points('core-old', 300)
+        self.assertEqual((self.chosen(), taken()), ('core-old', {'status': 'x', **new}))
+
+    def test_a_broken_file_is_recorded_as_the_refusal(self):
+        (self.at / 'entry.json').write_text('{')
+        releases.keep(self.at, {'opened': 'core-old', 'left_out': {'project': 'a'}})
+        self.points('core-new', 200)
+        self.no.update({'core-new': 'bad config', 'core-old': 'bad config'})
+        releases.entry.return_value = mock.Mock(returncode=0, stdout='{"ok": false, "state": 1, "error": "bad config"}')
+        self.assertIsNone(self.chosen())
+        kept = releases.record(self.at)
+        self.assertTrue(kept['refused']['stopped'] and 'bad config' in kept['refused']['why'], kept)
+        self.assertEqual(kept['left_out'], {'project': 'a'})
 
     def test_a_cut_between_the_record_and_the_file_loses_no_setting(self):
         entry = self.at / 'entry.json'
@@ -145,15 +200,14 @@ class Case(unittest.TestCase):
         self.assertEqual(releases.json.loads(entry.read_text()), {'project': 'a'})
 
     def test_work_begun_for_a_project_is_set_aside_with_nobody_else_to_take_it(self):
-        (self.at / 'entry.json').write_text('{}')
+        self.projects({'core-old': 1, 'core-new': 2}, {})
         releases.keep(self.at, {'opened': 'core-old'})
         self.points('core-new', 200)
         for _ in range(3):
             self.chosen()
         self.no['core-old'] = 'open work of a project'
-        releases.entry.side_effect = lambda release, what, *a, **k: self.no.clear()  # noqa: ARG005
         self.assertEqual(self.chosen(), 'core-old')
-        self.assertEqual(releases.entry.call_args.args, ('core-new', 'set-aside', self.at / 'entry.json', '--all-stopped'))
+        self.assertIn(mock.call('core-new', 'set-aside', self.at / 'entry.json', '--all-stopped', tmp=self.at), releases.entry.call_args_list)
 
     def test_a_topic_is_one_that_served(self):
         with mock.patch.object(releases, 'STATE', self.root), mock.patch.object(releases, 'UNITS', self.root):
@@ -187,18 +241,16 @@ class Case(unittest.TestCase):
         self.no['core-new'] = 'it does not read it'
         self.assertEqual([self.chosen(), self.chosen()], ['core-old'] * 2)
         self.assertFalse((self.at / 'before').exists())
-        releases.entry.assert_not_called()  # the entry that serves gives the alert
+        self.assertNotIn('not-opened', [c.args[1] for c in releases.entry.call_args_list])  # the entry that serves gives the alert
 
     def test_with_nobody_who_can_take_it_it_stays_stopped_and_is_told_once(self):
         releases.keep(self.at, {'opened': 'core-old'})
         self.points('core-new', 200)
         for _ in range(3):
             self.chosen()
-        (self.at / 'entry.json').write_text('{"project": "a"}')
         self.no['core-old'] = 'a store of later'
         self.assertEqual([self.chosen(), self.chosen()], [None, None])
-        self.assertEqual([c.args[1] for c in releases.entry.call_args_list], ['set-aside', 'not-opened'])
-        self.assertEqual(releases.json.loads((self.at / 'entry.json').read_text()), {'project': 'a'}, 'as it was')
+        self.assertEqual([c.args[1] for c in releases.entry.call_args_list if c.args[1] != 'takes-over'], ['not-opened'])
         self.assertIn('a store of later', releases.record(self.at)['refused']['why'])
 
 

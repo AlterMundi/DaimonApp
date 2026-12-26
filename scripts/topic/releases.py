@@ -7,6 +7,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -16,7 +17,8 @@ UNITS = HOME / '.config/systemd/user'
 # This file is RELEASES/REL/scripts/topic/releases.py, whatever link it was read by.
 RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES') or pathlib.Path(__file__).resolve().parents[3])
 COPIES = 3  # of core/ in a Topic: as the last releases that opened there left it
-# Settings that a release from before the conversations of projects refuses (STATE 2 of rollback.rs, which has them too).
+# Settings that a release from before the conversations of projects refuses (rollback.rs has them too), and the first STATE that knows them.
+KNOWS = 2
 LATER = ('projects_registry', 'project', 'project_conversations', 'project_rest_ms')
 MARK = '{release}'  # how a file of a Topic names the release that reads it; resolved only by that release's own programs
 
@@ -84,7 +86,7 @@ def copy_core(at, release):
 
 
 def settings(at, change):
-    """Changes entry.json in one step, with its owner and mode as they are."""
+    """Changes entry.json in one step, with its mode as it is."""
     path, new = at / 'entry.json', at / 'entry.json.new'
     value = json.loads(path.read_text())
     change(value)
@@ -113,6 +115,35 @@ def put_back(at, kept):
         settings(at, lambda v: v.update({k: x for k, x in left.items() if k not in v}))
         kept.pop('left_out')
         keep(at, kept)
+
+
+def state(release, at):
+    """The STATE that a release says of itself, or None. Asked twice, as an answer may fail once."""
+    for _ in range(2):
+        try:
+            return json.loads(entry(release, 'takes-over', at / 'entry.json', tmp=at).stdout)['state']
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def fit(at, kept, release):
+    """entry.json has the LATER settings where `release`, which is to serve, knows them, and not where it does not. Whether it is one that does not."""
+    known = state(release, at)
+    try:
+        if known is not None:
+            (leave_out if known < KNOWS else put_back)(at, kept)
+    except (OSError, ValueError, TypeError) as e:
+        print(f'entry.json is left as it is: {type(e).__name__}', file=sys.stderr)  # whether the release takes the Topic so is asked next
+    return known is not None and known < KNOWS
+
+
+def concerns(at, kept):
+    """Whether there are any of the LATER settings, here or left out."""
+    try:
+        return bool(kept.get('left_out')) or any(k in json.loads((at / 'entry.json').read_text()) for k in LATER)
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def names(what, now):

@@ -1376,6 +1376,14 @@ jobs:
         run: cd tests/core_routes && python3 -B soak_evaluator_test.py
       # The way back to the release before, with its own programs: the one that
       # serves before this one. Each release changes this commit.
+      - name: The release before is an ancestor of this commit, and not itself
+        if: matrix.part == 'rollback'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          git fetch --quiet --unshallow --filter=tree:0 origin "$HEAD_SHA"
+          test "$EARLIER_RELEASE" != "$HEAD_SHA"
+          git merge-base --is-ancestor "$EARLIER_RELEASE" "$HEAD_SHA"
       - name: Restore the programs of the release before
         if: matrix.part == 'rollback'
         id: earlier-release
