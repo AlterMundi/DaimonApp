@@ -83,6 +83,7 @@ class Case(unittest.TestCase):
         state, program = at / 'core/adapter', self.root / 'daimon-agy-sdk-adapter'
         (state / 'agy-sdk/store').mkdir(parents=True)
         (state / f'adapter-{SESSION}.json').write_text(json.dumps({'busy': busy, 'turns': []}))
+        (state / 'agy-sdk-health.json').write_text('{"ok": true, "works": null}')
         with contextlib.closing(sqlite3.connect(at / 'core/core.sqlite')) as db, db:
             db.execute('CREATE TABLE docs(kind TEXT, id TEXT, body TEXT)')
             db.executemany("INSERT INTO docs VALUES(?, 'x', '{}')", [(k,) for k in kinds])
@@ -112,6 +113,18 @@ class Case(unittest.TestCase):
         (store.parent.parent / f'adapter-{SESSION}.json').unlink()
         self.assertEqual(self.asked('antigravity', SESSION, main), '99', 'no journal')
         self.assertEqual(self.asked('antigravity', SESSION, os.getpid()), '99', 'no adapter')
+
+    def test_a_subagent_that_thinks_after_the_turn_is_counted_however_long_it_writes_nothing(self):
+        main, store = self.antigravity('conversation', 'turn')
+        for name in (SESSION, 'subagent'):
+            self.wrote(store / f'{name}.db', 3000)
+        health = store.parent.parent / 'agy-sdk-health.json'
+        for said, count in (('{"works": "a subagent of Antigravity is at work"}', '1'), ('{"works": null}', '0'),
+                            ('{"ok": true}', '0'), ('{"works', '99')):  # an adapter of before, whose turn stays open, has none
+            health.write_text(said)
+            self.assertEqual(self.asked('antigravity', SESSION, main), count, said)
+        health.unlink()
+        self.assertEqual(self.asked('antigravity', SESSION, main), '99', 'no word of it')
 
     def test_an_antigravity_session_that_never_had_a_turn_has_nothing_to_finish(self):
         self.assertEqual(self.asked('antigravity', SESSION, self.antigravity('conversation')[0]), '0')

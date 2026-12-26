@@ -10,9 +10,12 @@ R3. work in the background (a shell, a task, a subagent) is told until it ends.
 R4. a process that a command left under the harness, of which the harness says
     nothing, is named until it ends. One with a session of its own that left
     the harness's tree is not seen, and goes on: it outlives the adapter.
+R5. Antigravity over its SDK keeps R3's answer in its health file, where the
+    gate of a close reads it, and takes it back when the work ends or is stopped.
 
 usage: rest_checks.py TARGET_DIR [ROUTE ...]
 """
+import json
 import pathlib
 import shutil
 import sys
@@ -53,6 +56,17 @@ def ended(w, seconds=20):
     raise AssertionError(f'it never rests: {last}')
 
 
+def kept(root, wanted):
+    """The health file says that work goes on, or that none does."""
+    end = time.time() + 5
+    while time.time() < end:
+        works = json.loads((root / 'state' / 'agy-sdk-health.json').read_text()).get('works')
+        if bool(works) == wanted:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f'its health file says {works!r}')
+
+
 def check(route):
     root = pathlib.Path(tempfile.mkdtemp(prefix='rest-'))
     out = {}
@@ -80,7 +94,18 @@ def check(route):
             assert w.wait('outcome', 30, seen), seen[-6:]
             out[behind] = asked(w)
             assert out[behind], f'{behind} is not told'
+            if route == 'agy-sdk':
+                kept(root, True)
             ended(w, 40)
+            if route == 'agy-sdk':
+                kept(root, False)
+        if route == 'agy-sdk':
+            turn('b9', 'Behind [fixture:background=600000,task_type=local_agent]')
+            assert w.wait('outcome', 30, seen), seen[-6:]
+            kept(root, True)
+            w.send({'op': 'halt', 'order': 1, 'on': True})
+            kept(root, False)
+            w.send({'op': 'halt', 'order': 1, 'on': False})
         turn('t3', 'Leave one [fixture:leaves=8]')
         assert w.wait('outcome', 30, seen), seen[-6:]
         out['a process'] = asked(w)

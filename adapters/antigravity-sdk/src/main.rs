@@ -123,7 +123,8 @@ impl Backend for AgySdk {
         self.0.translate(kit, generation, &value)
     }
     /// What ended with a process that the adapter replaced.
-    fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
+    fn tick(&mut self, kit: &mut Kit) -> Vec<Native> {
+        self.0.tell_work(kit);
         self.0.lost()
     }
     fn exited(&mut self, _kit: &mut Kit, generation: u64) -> Vec<Native> {

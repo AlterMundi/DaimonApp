@@ -209,6 +209,8 @@ pub struct Session {
     pictures: HashMap<String, Vec<Value>>,
     pub refusal: Option<(RefusalReason, Option<u64>)>,
     health: serde_json::Map<String, Value>,
+    /// What `works` of the health file says.
+    told_work: Option<String>,
     /// How long a move waits for localharness to confirm the new workspace.
     confirm: Option<Duration>,
     /// Why the bridge does not send agy's own `User-Agent`, when it does not.
@@ -648,6 +650,23 @@ impl Session {
             .is_err()
         {
             eprintln!("cannot write {}", path.display());
+            // The gate of a close takes a file that is not there for work.
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// Keeps in the health file what goes on, also after a turn: the gate of
+    /// a close (`scripts/topic/topic-unfinished.py`) sees no process of a
+    /// subagent, and one that thinks writes nothing for minutes.
+    pub fn tell_work(&mut self, kit: &Kit) {
+        let runs = self.runs();
+        let behind = !runs.background.is_empty();
+        let now = runs
+            .works
+            .or_else(|| behind.then(|| "a command in the background".into()));
+        if now != self.told_work {
+            self.told_work.clone_from(&now);
+            self.report(kit, "works", &json!(now));
         }
     }
 

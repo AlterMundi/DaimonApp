@@ -275,7 +275,8 @@ agy localharness has not (`BUILTIN_SKILLS` in `src/config.rs`).
   token that cannot be had, a misconfigured subagent), then the latest token
   state (`origin`, `ok`, why not), the `User-Agent` sent (or why not), the
   specialists configured and the latest upstream error (status, model,
-  message, quota reset). When the `User-Agent` could not be derived and Code
+  message, quota reset). `works` says what goes on now, also after a turn (null
+  at rest): a close of the Topic waits for it. When the `User-Agent` could not be derived and Code
   Assist answers 404, the turn's failure says so too.
 - `agy --version` is bounded to 10 s, reading included: a descendant of agy
   holding its output open cannot hold the relay. At most 4 KiB of its output
