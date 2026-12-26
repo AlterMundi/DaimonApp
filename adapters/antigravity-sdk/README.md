@@ -157,7 +157,9 @@ daimon-agy-sdk-adapter --harness antigravity --profile sdk --state-dir STATE \
 |---|---|
 | `resume` | `sessionContinuationMode` RESUME of the same cascade id in the same storage. A new session uses CREATE_ONLY with an id the adapter picks |
 | `steer` | a mid-turn message is plain `userInput` with no framing. localharness takes it after the running step, in the same trajectory (acknowledged `incorporated`). After the run is idle it is `queued`. Its user step carries only its text, so a steer is answered by the step with its text: an unanswered steer with the same text is declined, and steers written before the one taken and still unanswered were passed over (`declined`). Step indices are each localharness process's own |
-| `interrupt: native` | `haltRequest`. From the Stop until the core commits a fresh prompt (after the run is idle or cancelled, and across a restart of localharness), every tool of every trajectory is refused: the PRE_TOOL hook is denied (also an answer the kit gives for a hook asked before), and a tool confirmation is `accepted: false`. Outside a turn of the core (an idle Stop the adapter is not told of, a subagent still working after its turn, a wake-up) the same holds |
+| `interrupt: native` | `haltRequest`. From the Stop until the core commits a fresh prompt (after the run is idle or cancelled, and across a restart of localharness), every tool of every trajectory is refused: the PRE_TOOL hook is denied (also an answer the kit gives for a hook asked before), and a tool confirmation is `accepted: false`. With nothing at work the same holds. It ends everything: the running turn, its commands in the background, daemons and subagents |
+| `halt` | the state of each trajectory says whether a turn, a task or a subagent is at work, and `haltRequest` ends it. Commands alone are no turn: a Stop at rest leaves them and names them, and the run that their end opens is stopped |
+| `background {wakes}` | see "What goes on after a turn" |
 | `native_goal {set, clear}` | the blocking STOP hook. The core's continuation is `CONTINUE` with the objective as reason |
 | `controller_tools`, receipts, image attachments | the kit, `media` parts |
 
@@ -184,9 +186,31 @@ with something of ours:
 | agy memory / knowledge | off | DMK is the daimon's memory (the `memory` skill is off; localharness has no other memory tool) |
 | policy auto-judge, budgets, sandbox, workspace containment | not set | localharness's defaults: no limit beyond the hooks |
 
+**What goes on after a turn.** When the model ends its turn with something in
+the background, localharness says `STATE_WAITING_FOR_TASKS` or
+`STATE_WAITING_FOR_SUBAGENTS` instead of `STATE_FULLY_IDLE`, and asks no STOP
+hook. The core's turn ends there, with the list of what is left (the steps
+still active and the subagents' trajectories), and a goal waits for it. A
+message meanwhile is answered and cuts nothing. The end of each one is told
+once (its step is done, or its trajectory idle) and localharness wakes the
+model with it by itself, in a run of its own whose words go to the
+conversation that left the work. A goal that must go on while something is left
+is given by an `automatedTrigger`, since no hook is open. Seen with the pinned
+0.1.24 and a stand-in model. Limits:
+
+- A daemon (`run_command` with `IsDaemon`) is not waited for: the turn ends at
+  rest and the core has it on no list. Its end wakes the model all the same;
+  one that ends with localharness is told by nobody.
+- localharness says nothing when the model cancels a task of its own: it is
+  on the list until the main agent rests.
+- What a Stop ends, or what ends with localharness's process, is told by the
+  adapter ("stopped", "ended with its process"): localharness tells neither.
+- A session whose process was killed says for ever that it waits. With nothing
+  left of this process, that is taken as rest.
+
 The `PRE_TOOL` hook gates every tool of every trajectory: after a Stop, and
-outside a turn of the core, all are denied, a subagent's included, until the
-core commits a fresh prompt. A subagent's tool is never held for the first
+with nothing at work that a turn of the core started, all are denied, a
+subagent's included, until the core commits a fresh prompt. A subagent's tool is never held for the first
 words (it speaks to nobody), a subagent's `STOP` hook is allowed at once (its
 result is its parent's), and a subagent waiting for a confirmation is answered
 like the main agent. A specialist's model refusal (a 429 of a Claude quota,

@@ -32,6 +32,7 @@ HARNESS = {'acp-goose': 'goose', 'acp-antigravity': 'antigravity', 'acp-muse': '
 BEHIND = {
     'claude-sdk': ['background=5000', 'background=5000,task_type=local_agent'],
     'claude-agent-sdk': ['background=5000', 'background=5000,task_type=local_agent'],
+    'agy-sdk': ['background=5000', 'background=5000,task_type=local_agent'],
     'codex': ['background=5000'], 'acp-muse': ['background=5000']}
 
 
