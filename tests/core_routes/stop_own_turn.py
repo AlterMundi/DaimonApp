@@ -232,7 +232,7 @@ def command_of_the_turn(route, stop):
         else:
             wait('its answer', lambda: x.texts('Wait for it'))
         assert not x.own_turns(), 'the background ended too early: this shows nothing'
-        wait('its report', lambda: x.reported() or x.texts('was kept and not sent'), 30)
+        wait('its report', lambda: x.texts(REPORT) or x.texts('was kept and not sent'), 30)
         assert len(x.texts(REPORT)) == 1 and not x.texts('was kept and not sent'), 'the report was kept and not sent'
 
 
