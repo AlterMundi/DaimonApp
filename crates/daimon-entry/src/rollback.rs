@@ -33,7 +33,7 @@ use crate::ingress::{Item, item};
 use crate::{Config, alert_store, core_config, media};
 
 /// Settings of this release that an earlier entry refuses.
-const NEW_SETTINGS: [&str; 18] = [
+const NEW_SETTINGS: [&str; 14] = [
     "max_file_bytes",
     "incoming_max_bytes",
     "adapters",
@@ -50,7 +50,11 @@ const NEW_SETTINGS: [&str; 18] = [
     "direction",
     // A topic that opened by itself (#1778).
     "opened_by_itself",
-    // One project for each conversation (#1784).
+];
+
+/// The same since number 2 of [`STATE`]: one project for each conversation
+/// (#1784). `scripts/topic/releases.py` has them too.
+const PROJECT_SETTINGS: [&str; 4] = [
     "projects_registry",
     "project",
     "project_conversations",
@@ -184,8 +188,17 @@ fn refused_settings(raw: &Value) -> Vec<String> {
         .filter(|k| raw.get(**k).is_some())
         .map(|key| (*key).to_string())
         .chain((NEW_CORE_SETTINGS.iter().filter(|k| core(k))).map(|key| format!("core.{key}")))
-        .map(|key| format!("remove `{key}` from the configuration"))
+        .map(|key| remove(&key))
         .collect()
+}
+
+fn project_settings(raw: &Value) -> Vec<String> {
+    let there = PROJECT_SETTINGS.iter().filter(|k| raw.get(**k).is_some());
+    there.map(|key| remove(key)).collect()
+}
+
+fn remove(key: &str) -> String {
+    format!("remove `{key}` from the configuration")
 }
 
 fn configuration(path: &Path) -> Result<(Value, Config), String> {
@@ -231,16 +244,17 @@ pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
 /// neither run nor answer it. It stays in the store, for the release that
 /// knows it.
 fn projects(path: &Path) -> Result<Vec<String>, String> {
-    let (_, config) = configuration(path)?;
+    let (raw, config) = configuration(path)?;
+    let mut said = project_settings(&raw);
     let open = core_view(&config, &[])?.projects;
-    let said = open.into_iter().map(|(id, open)| {
+    said.extend(open.into_iter().map(|(id, open)| {
         format!(
-            "conversation {id}, kept for one project, has open work that an earlier entry does not serve: {}. Start this release and let it finish, or set it aside with `daimon-entry set-aside {} '{id}'`: whoever asked is told, all of it stays open, and it goes on when this release is back",
+            "conversation {id}, kept for one project, has open work that an earlier entry does not serve: {}. Start this release and let it finish, or, while it runs, set it aside with `daimon-entry set-aside {} '{id}'`, wait for its turn to end, and only then name the earlier release (`daimon-release use`): each start of this one takes it back. Whoever asked is told, all of it stays open, and it goes on when this release is back",
             open.join("; "),
             path.display()
         )
-    });
-    Ok(said.collect())
+    }));
+    Ok(said)
 }
 
 /// What an entry from before the first number reads wrong.

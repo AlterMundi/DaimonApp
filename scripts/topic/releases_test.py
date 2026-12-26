@@ -111,6 +111,50 @@ class Case(unittest.TestCase):
         self.assertEqual([self.chosen(), self.chosen()], [None, None])
         self.assertEqual(releases.entry.call_count, 1)
 
+    def test_settings_that_the_one_before_refuses_leave_no_topic_with_nobody(self):
+        entry, new = self.at / 'entry.json', {'projects_registry': '/r.json', 'project_rest_ms': 5}
+        entry.write_text(releases.json.dumps({'status': 'x', **new}))
+        entry.chmod(0o600)
+        taken = lambda: releases.json.loads(entry.read_text())  # noqa: E731
+        refuses = lambda release, at, wrote=None, tmp=None: release == 'core-old' and 'projects_registry' in taken() and 'unknown field' or None  # noqa: ARG005, E731
+        releases.keep(self.at, {'opened': 'core-old'})
+        self.points('core-new', 200)
+        with mock.patch.object(releases, 'not_taken', refuses):
+            self.assertEqual([self.chosen() for _ in range(5)], ['core-new'] * 3 + ['core-old'] * 2)
+            kept = releases.record(self.at)
+            self.assertEqual((taken(), kept['left_out'], kept['refused']['stopped']), ({'status': 'x'}, new, False))
+            self.assertIn('projects_registry', kept['refused']['why'])
+            self.assertEqual(entry.stat().st_mode & 0o777, 0o600)
+            # Its own again: nothing comes back, and with the later one it does.
+            self.points('core-old', 250)
+            self.assertEqual((self.chosen(), taken()), ('core-old', {'status': 'x'}))
+            self.points('core-new', 300)
+            self.assertEqual((self.chosen(), taken()), ('core-new', {'status': 'x', **new}))
+            self.assertNotIn('left_out', releases.record(self.at))
+
+    def test_a_cut_between_the_record_and_the_file_loses_no_setting(self):
+        entry = self.at / 'entry.json'
+        entry.write_text('{"project": "a"}')
+        kept = {'opened': 'core-old'}
+        with mock.patch.object(releases, 'settings', side_effect=OSError), self.assertRaises(OSError):
+            releases.leave_out(self.at, kept)
+        kept = releases.record(self.at)
+        releases.leave_out(self.at, kept)
+        self.assertEqual(entry.read_text(), '{}\n')
+        releases.put_back(self.at, releases.record(self.at))
+        self.assertEqual(releases.json.loads(entry.read_text()), {'project': 'a'})
+
+    def test_work_begun_for_a_project_is_set_aside_with_nobody_else_to_take_it(self):
+        (self.at / 'entry.json').write_text('{}')
+        releases.keep(self.at, {'opened': 'core-old'})
+        self.points('core-new', 200)
+        for _ in range(3):
+            self.chosen()
+        self.no['core-old'] = 'open work of a project'
+        releases.entry.side_effect = lambda release, what, *a, **k: self.no.clear()  # noqa: ARG005
+        self.assertEqual(self.chosen(), 'core-old')
+        self.assertEqual(releases.entry.call_args.args, ('core-new', 'set-aside', self.at / 'entry.json', '--all-stopped'))
+
     def test_a_topic_is_one_that_served(self):
         with mock.patch.object(releases, 'STATE', self.root), mock.patch.object(releases, 'UNITS', self.root):
             for name, store, unit, record in (('model', 0, 1, None), ('t60', 1, 1, None), ('t61', 1, 0, None), ('t62', 1, 1, '{"ran": "core-old"}'), ('t63', 1, 1, '{"opened": "core-old"}')):
@@ -150,9 +194,11 @@ class Case(unittest.TestCase):
         self.points('core-new', 200)
         for _ in range(3):
             self.chosen()
+        (self.at / 'entry.json').write_text('{"project": "a"}')
         self.no['core-old'] = 'a store of later'
         self.assertEqual([self.chosen(), self.chosen()], [None, None])
-        self.assertEqual(releases.entry.call_count, 1)
+        self.assertEqual([c.args[1] for c in releases.entry.call_args_list], ['set-aside', 'not-opened'])
+        self.assertEqual(releases.json.loads((self.at / 'entry.json').read_text()), {'project': 'a'}, 'as it was')
         self.assertIn('a store of later', releases.record(self.at)['refused']['why'])
 
 

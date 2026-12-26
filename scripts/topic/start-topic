@@ -43,6 +43,26 @@ def serving(kept, now):
     return kept['opened']
 
 
+def way_back(at, kept, before):
+    """(why the last one that opened cannot take the Topic, what was done for it to). The one that did not open may have been given settings that the one
+    before refuses, and may have begun work for a project, which it does not see: neither leaves the Topic with nobody. Both come back with it."""
+    blocked = releases.not_taken(before, at, wrote=kept['ran'], tmp=at)
+    if not blocked:
+        return None, ''
+    left = releases.leave_out(at, kept)
+    why = releases.not_taken(before, at, wrote=kept['ran'], tmp=at) if left else blocked
+    if why:
+        try:
+            releases.entry(kept['ran'], 'set-aside', at / 'entry.json', '--all-stopped', tmp=at)
+            why = releases.not_taken(before, at, wrote=kept['ran'], tmp=at)
+        except (OSError, subprocess.SubprocessError) as e:
+            say(f'what is open for projects was not set aside: {e}')
+    if why:
+        releases.put_back(at, kept)
+        return blocked, ''
+    return None, f'. {before} does not know the projects: their settings ({", ".join(left) or "none"}) and open work wait for a release that does'
+
+
 def refuse(at, kept, now, why):
     """`current` is not for this Topic: the last one that opened goes on. None where it cannot either."""
     before = kept.get('opened')
@@ -51,8 +71,9 @@ def refuse(at, kept, now, why):
         blocked = True  # it is the one that was asked
     elif before is None:
         blocked, why = True, f'{why}. No other opened here'
-    elif blocked := releases.not_taken(before, at, wrote=kept['ran'], tmp=at):
-        why = f'{why}. {blocked}'
+    else:
+        blocked, done = way_back(at, kept, before)
+        why = f'{why}. {blocked}' if blocked else why + done
     kept['refused'] = {'release': now[0], 'since': now[1], 'why': why, 'stopped': bool(blocked)}
     if not blocked:
         kept['ran'] = before
@@ -75,6 +96,8 @@ def choose(at, now):
         return None if kept['refused']['stopped'] else kept['opened']
     kept.pop('refused', None)
     opened, ran = kept.get('opened'), kept.setdefault('ran', kept.get('opened'))
+    if now[0] != opened:
+        releases.put_back(at, kept)
     trying = kept.pop('trying', None)
     tries = trying['tries'] if releases.names(trying, now) else 0
     if tries >= TRIES:

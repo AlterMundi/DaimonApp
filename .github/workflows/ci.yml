@@ -1282,8 +1282,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [journeys-old, journeys-new, parity-new, kit, stop-pool, agent-sdk, soak]
+        part: [journeys-old, journeys-new, parity-new, kit, stop-pool, agent-sdk, soak, rollback]
     env:
+      EARLIER_RELEASE: d98b44638436cca749c62ece42cffb3747a51a77
       CARGO_INCREMENTAL: "0"
       # Journeys share a four-CPU runner; waits return as soon as their
       # condition holds, so this only lengthens a real failure.
@@ -1373,6 +1374,34 @@ jobs:
       - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
         if: matrix.part == 'soak'
         run: cd tests/core_routes && python3 -B soak_evaluator_test.py
+      # The way back to the release before, with its own programs: the one that
+      # serves before this one. Each release changes this commit.
+      - name: Restore the programs of the release before
+        if: matrix.part == 'rollback'
+        id: earlier-release
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: earlier-release/bin
+          key: ${{ runner.os }}-${{ runner.arch }}-earlier-release-rust195-${{ env.EARLIER_RELEASE }}
+      - name: Build the programs of the release before
+        if: matrix.part == 'rollback' && steps.earlier-release.outputs.cache-hit != 'true'
+        run: |
+          git fetch --quiet --depth=1 origin "$EARLIER_RELEASE"
+          git worktree add --quiet --detach "$RUNNER_TEMP/earlier" "$EARLIER_RELEASE"
+          (cd "$RUNNER_TEMP/earlier" && CARGO_TARGET_DIR="$RUNNER_TEMP/earlier-target" cargo build --locked -p daimon-entry -p daimon-engine-flag -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-reference)
+          mkdir -p earlier-release/bin
+          find "$RUNNER_TEMP/earlier-target/debug" -maxdepth 1 -type f -name 'daimon-*' -executable -exec cp -t earlier-release/bin {} +
+      - name: Save the programs of the release before
+        if: matrix.part == 'rollback' && steps.earlier-release.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: earlier-release/bin
+          key: ${{ runner.os }}-${{ runner.arch }}-earlier-release-rust195-${{ env.EARLIER_RELEASE }}
+      - name: The way back to the release before and again to this one (#1784, #1914)
+        if: matrix.part == 'rollback'
+        run: |
+          set -o pipefail
+          python3 -B tests/core_routes/project_rollback.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter earlier-release/bin 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" project_rollback
       - name: M3 soak evaluator negative control (disarmed faults must not count as contained)
         if: matrix.part == 'soak'
         run: python3 -B tests/core_routes/soak.py target/debug --negative-control --report m3-soak-negative-control.json

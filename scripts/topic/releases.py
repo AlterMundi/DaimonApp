@@ -7,6 +7,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 
 HOME = pathlib.Path.home()
@@ -15,6 +16,8 @@ UNITS = HOME / '.config/systemd/user'
 # This file is RELEASES/REL/scripts/topic/releases.py, whatever link it was read by.
 RELEASES = pathlib.Path(os.environ.get('DAIMON_CORE_RELEASES') or pathlib.Path(__file__).resolve().parents[3])
 COPIES = 3  # of core/ in a Topic: as the last releases that opened there left it
+# Settings that a release from before the conversations of projects refuses (STATE 2 of rollback.rs, which has them too).
+LATER = ('projects_registry', 'project', 'project_conversations', 'project_rest_ms')
 MARK = '{release}'  # how a file of a Topic names the release that reads it; resolved only by that release's own programs
 
 
@@ -80,6 +83,38 @@ def copy_core(at, release):
         shutil.rmtree(old)
 
 
+def settings(at, change):
+    """Changes entry.json in one step, with its owner and mode as they are."""
+    path, new = at / 'entry.json', at / 'entry.json.new'
+    value = json.loads(path.read_text())
+    change(value)
+    shutil.copy2(path, new)
+    with open(new, 'w') as out:
+        out.write(json.dumps(value, ensure_ascii=False, indent=2) + '\n')
+        out.flush()
+        os.fsync(out.fileno())
+    new.replace(path)
+
+
+def leave_out(at, kept):
+    """Takes the LATER settings out of entry.json for a release that refuses them, and says which. Their values stay in the record, written first."""
+    value = json.loads((at / 'entry.json').read_text())
+    if not (found := {k: value[k] for k in LATER if k in value}):
+        return []
+    kept['left_out'] = {**kept.get('left_out', {}), **found}
+    keep(at, kept)
+    settings(at, lambda v: [v.pop(k) for k in found])
+    return sorted(found)
+
+
+def put_back(at, kept):
+    """What `leave_out` took is there again, save what somebody wrote since."""
+    if left := kept.get('left_out'):
+        settings(at, lambda v: v.update({k: x for k, x in left.items() if k not in v}))
+        kept.pop('left_out')
+        keep(at, kept)
+
+
 def names(what, now):
     """Whether this part of a record is of the `current` of `now`: the same release, set at the same moment."""
     return bool(what) and (what['release'], what['since']) == now
@@ -90,22 +125,38 @@ def entry(release, *args, tmp=None, seconds=300):
     return subprocess.run([str(RELEASES / release / 'bin/daimon-entry'), *map(str, args)], capture_output=True, text=True, timeout=seconds, env=env)
 
 
+def left_by(wrote, at, state, tmp):
+    """What `wrote` says that it left. One that refuses the LATER settings, which are there for the release after it, is asked without them: they say
+    nothing of the store."""
+    def ask(path):
+        done = entry(wrote, 'rollback-check', path, '--for', state, tmp=tmp)
+        return json.loads(done.stdout), done
+    said, done = ask(at / 'entry.json')
+    value = json.loads((at / 'entry.json').read_text()) if said.get('error') else {}
+    if not any(k in value for k in LATER):
+        return said, done
+    with tempfile.TemporaryDirectory(dir=tmp) as private:
+        path = pathlib.Path(private) / 'entry.json'
+        path.write_text(json.dumps({k: v for k, v in value.items() if k not in LATER}))
+        return ask(path)
+
+
 def not_taken(release, at, wrote=None, tmp=None):
     """Why `release` cannot serve this Topic as it is, or None. It reads the Topic itself, and starts nothing. `wrote`, the release that served it
     until now, says besides whether it left what the other would read wrong without an error; that is asked with its entry stopped."""
+    why = []
     try:
         done = entry(release, 'takes-over', at / 'entry.json', tmp=tmp)
         said = json.loads(done.stdout)
         if done.returncode or not said['ok']:
-            return f'{release} does not read this Topic: {said["error"]}'
+            why.append(f'{release} does not read this Topic: {said["error"]}')
         if wrote and wrote != release:
-            done = entry(wrote, 'rollback-check', at / 'entry.json', '--for', said['state'], tmp=tmp)
-            said = json.loads(done.stdout)
+            said, done = left_by(wrote, at, said['state'], tmp)
             if done.returncode or not said['ok']:
-                return f'{wrote} left what {release} cannot take: ' + (said.get('error') or '; '.join(said['blockers']))
+                why.append(f'{wrote} left what {release} cannot take: ' + (said.get('error') or '; '.join(said['blockers'])))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
-        return f'whether {release} takes this Topic cannot be known: {type(e).__name__}'
-    return None
+        why.append(f'whether {release} takes this Topic cannot be known: {type(e).__name__}')
+    return '. '.join(why) or None
 
 
 def lists(value):

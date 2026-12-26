@@ -16,11 +16,17 @@ And the conversations kept for projects (#1784): what `rollback-check` says sets
 one aside in the middle of a commission; the earlier entry then answers alone,
 and this release finds the project's history as it was and finishes what was
 open, once. A Stop is one for all, whichever release it is made or lifted in.
+Where this release does not open, scripts/topic/start-topic gives the topic
+back with nothing of this kept from it.
 """
+import importlib.machinery
+import importlib.util
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
@@ -166,6 +172,65 @@ def stopped_there_and_back(old, route):
         assert kept.of(judge, 'alpha-net')['id'] == session
 
 
+def not_opened(old, route):
+    """This release has the settings of projects and open work of one, and does
+    not open. start-topic gives the topic back to the earlier one, which
+    refuses those settings; tried again, this one has them and goes on."""
+    with kept.entries(('Judge*', route), ('Alpha', 'codex')) as (_, judge, alpha), tempfile.TemporaryDirectory() as root:
+        now, root = BIN.resolve(), pathlib.Path(root)
+        at, entry = judge.root, judge.root / 'entry.json'
+        for name, bins in (('earlier', old), ('later', now)):
+            (root / name / 'bin').mkdir(parents=True)
+            for program in ('daimon-entry', 'daimon-engine-flag'):
+                shutil.copy(bins / program, root / name / 'bin')
+        kept.ask(alpha, 'Judge', 'alpha-net', 'slow=6000+reply=One')
+        wait('the ruling', lambda: kept.live(judge) == {f'{judge.key}#alpha-net'}, 40)
+        stop(judge)
+        # Where the topic's own adapters are, the earlier entry reads its own.
+        configure(judge, old, route)
+        registry = json.loads(entry.read_text())['projects_registry']
+        releases, start_topic = topic_scripts()
+        releases.RELEASES = root
+        (root / 'current').symlink_to('later')
+        releases.keep(at, {'opened': 'earlier'})
+        chosen = [start_topic.choose(at, releases.current()) for _ in range(5)]
+        record = releases.record(at)
+        assert chosen == ['later'] * 3 + ['earlier'] * 2 and not record['refused']['stopped'], (chosen, record)
+        assert 'projects_registry' not in json.loads(entry.read_text()) and record['left_out']['projects_registry'] == registry, record
+        start(judge, old)
+        judge.say('Second [fixture:reply=two]')
+        wait('its own answer', lambda: 'two' in given(judge), 60)
+        assert not kept.returns(alpha, 'One')
+        stop(judge)
+        # `use` again.
+        (root / 'current').unlink()
+        time.sleep(1.1)
+        (root / 'current').symlink_to('later')
+        assert start_topic.choose(at, releases.current()) == 'later'
+        assert json.loads(entry.read_text())['projects_registry'] == registry
+        configure(judge, now, route)
+        start(judge, now)
+        kept.back(alpha, 'One')
+        time.sleep(3)
+        assert len(kept.returns(alpha, 'One')) == 1 and given(judge).count('two') == 1
+
+
+def follows_current(old):
+    """One from before `current` (docs/core-rewrite-entry.md) is not given back to by start-topic."""
+    return 'usage' in subprocess.run([str(old / 'daimon-entry'), 'takes-over'], capture_output=True, text=True, timeout=60).stderr
+
+
+def topic_scripts():
+    """releases.py and start-topic, as they are."""
+    at = pathlib.Path(__file__).resolve().parents[2] / 'scripts/topic'
+    sys.path.insert(0, str(at))
+    import releases
+    loader = importlib.machinery.SourceFileLoader('start_topic', str(at / 'start-topic'))
+    start_topic = importlib.util.module_from_spec(importlib.util.spec_from_loader('start_topic', loader))
+    loader.exec_module(start_topic)
+    return releases, start_topic
+
+
 if __name__ == '__main__':
     run([(f'R{n} {old.parent.name} takes over and gives back, {route}',
           lambda old=old, route=route: there_and_back(old, route))
@@ -173,6 +238,9 @@ if __name__ == '__main__':
         + [(f'K{n} {old.parent.name} takes over while a project is set aside, {route}',
             lambda old=old, route=route: kept_there_and_back(old, route))
            for n, (old, route) in enumerate(((o, r) for o in OLD for r in ('claude-agent-sdk', 'codex')), 1)]
+        + [(f'N{n} {old.parent.name} serves where this one does not open, {route}',
+            lambda old=old, route=route: not_opened(old, route))
+           for n, (old, route) in enumerate(((o, r) for o in OLD if follows_current(o) for r in ('claude-agent-sdk', 'codex')), 1)]
         + [(f'S{n} {old.parent.name} and this one share a Stop with the projects, {route}',
             lambda old=old, route=route: stopped_there_and_back(old, route))
            for n, (old, route) in enumerate(((o, r) for o in OLD for r in ('claude-agent-sdk', 'codex')), 1)])

@@ -16,7 +16,8 @@ fn the_base_context_settings_block_a_downgrade() {
         "projects_registry": "/p", "project": "p", "project_conversations": 2, "project_rest_ms": 1,
         "core": {"automatic_limit": 9, "wait_background_grace_ms": 1, "failure_trials_ms": [1]}
     });
-    let blockers = refused_settings(&raw);
+    let mut blockers = refused_settings(&raw);
+    blockers.extend(project_settings(&raw));
     for key in [
         "max_file_bytes",
         "adapters",

@@ -145,7 +145,7 @@ def set_aside(node):
     """Does what `rollback-check` says: its order, as it is written."""
     [named] = [b for b in check(node) if 'kept for one project' in b]
     # The release before this one follows `current` (1), and does not see them; this one does.
-    assert check(node, 1) == [named] and check(node, 2) == []
+    assert check(node, 1) == ['remove `projects_registry` from the configuration', named] and check(node, 2) == []
     order = shlex.split(named.split('set it aside with `')[1].split('`')[0])
     assert order[:2] == ['daimon-entry', 'set-aside'], named
     done = subprocess.run([str(BIN / order[0]), *order[1:]], capture_output=True, text=True, timeout=60)
