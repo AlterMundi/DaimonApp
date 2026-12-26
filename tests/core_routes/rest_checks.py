@@ -77,13 +77,14 @@ def haunted(w, root, turn, seen):
     assert w.wait('outcome', 30, seen), seen[-6:]
     os.kill(int((root / 'state' / 'localharness.pid').read_text()), signal.SIGKILL)
     time.sleep(1)
-    turn('k2', 'And now [fixture:background=600000,cancelled=1]')
+    turn('k2', 'And now [fixture:background=600000,cancelled=1,leaves=8]')
     end = time.time() + 30
     while not any(e.get('event') == 'outcome' and e['turn'] == 'k2' for e in seen):
         assert time.time() < end and w.p.poll() is None, seen[-6:]
         w.wait('outcome', 1, seen)
-    assert asked(w, seen=seen), 'it was never listed'
-    ended(w, 20)
+    said = asked(w, seen=seen)
+    assert said and 'make work' in said and 'sleep' in said, f'it does not name what holds it: {said}'
+    ended(w, 30)
     turn('k3', 'Slowly [fixture:slow=20000]')
     time.sleep(1)
     at = time.time()

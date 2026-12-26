@@ -32,7 +32,7 @@ import time
 import uuid
 
 from claude_fixture import CONT, Harness
-from directives import first_work, mark
+from directives import first_work, mark, parse
 
 GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
@@ -108,6 +108,11 @@ class LocalHarness(Harness):
         mode = config.get('sessionContinuationMode', 'CREATE_OR_RESUME')
         cwd = os.getcwd()
         tdir = pathlib.Path(state) / 'projects' / ''.join(c if c.isalnum() else '-' for c in cwd)
+        # Its store is one for every workspace: a session that moved is found.
+        for kept in (pathlib.Path(state) / 'projects').glob(f'*/{self.cid}.jsonl'):
+            if kept.parent != tdir:
+                tdir.mkdir(parents=True, exist_ok=True)
+                kept.replace(tdir / kept.name)
         exists = (tdir / f'{self.cid}.jsonl').exists()
         resume = mode == 'RESUME' or (mode == 'CREATE_OR_RESUME' and exists)
         argv = ['--resume' if resume else '--session-id', self.cid]
@@ -125,6 +130,7 @@ class LocalHarness(Harness):
         self.said = ''
         self.continuing = False
         self.halted = False
+        self.silent = False   # the model goes to its tools without a word
         self.waits = self.state / f'waits-{self.cid}'  # there while it waits; one killed then leaves it
         self.haunted = self.resumed and self.waits.exists()
         self.behind = []      # what goes on after a turn: (when it ends, its step or trajectory, directives)
@@ -267,6 +273,7 @@ class LocalHarness(Harness):
 
     # The Claude fixture's turn, in localharness's events ----------------
     def accepted(self, text, steer=False, silent=False):
+        self.silent = 'work_first' in parse(text)
         if not steer and not self.continuing:
             self.emit(trajectoryStateUpdate={'trajectoryId': self.cid, 'state': 'STATE_RUNNING'})
         if silent:
@@ -280,6 +287,8 @@ class LocalHarness(Harness):
         self.step_update(self.new_step(), 'STATE_DONE', source, 'TARGET_MODEL', text)
 
     def draft(self, text):
+        if self.silent:
+            return  # a text before a tool is a whole step here, not a draft
         if self.step is None:
             self.step = self.new_step()
         self.step_update(self.step, 'STATE_ACTIVE', 'SOURCE_MODEL', 'TARGET_USER', text)
@@ -301,7 +310,7 @@ class LocalHarness(Harness):
     def tool(self, tool, started, message=None, refused=None):
         if started:
             self.tools = getattr(self, 'tools', {})
-            self.tools[tool] = self.new_step()
+            self.tools[tool] = self.tools.get(tool) or self.new_step()
             self.step_update(self.tools[tool], 'STATE_ACTIVE', 'SOURCE_MODEL', 'TARGET_ENVIRONMENT', 'sleep',
                              runCommand={'commandLine': 'sleep 1', 'workingDir': self.cwd})
         else:
@@ -318,15 +327,21 @@ class LocalHarness(Harness):
     def first_work(self, d, text):
         def start(tools, message):
             ran = []
+            self.new_step()  # the model's message
+            self.tools = getattr(self, 'tools', {})
             for tool in tools:
+                self.tools[tool] = self.new_step()
                 r = self.call_hook('PreTool', 'preToolArgs', {
                     'toolName': 'run_command', 'argumentsJson': '{}', 'serverName': '',
-                    'callId': str(uuid.uuid4()), 'trajectoryId': self.cid, 'stepIndex': self.index})
+                    'callId': str(uuid.uuid4()), 'trajectoryId': self.cid, 'stepIndex': self.tools[tool]})
                 if (r.get('preToolResult') or {}).get('decision') == 'DENY':
+                    self.step_update(self.tools.pop(tool), 'STATE_ERROR', 'SOURCE_MODEL', 'TARGET_USER',
+                                     'no ("denied by pre-tool hook: no")')
                     continue
                 self.tool(tool, True)
                 ran.append(tool)
             return ran
+        self.silent, self.step = False, None  # what it says after a tool is another step
         first_work(self.native, d, text, lambda t: self.answer_part(t, last=False), start,
                    lambda tool: self.tool(tool, False))
 
