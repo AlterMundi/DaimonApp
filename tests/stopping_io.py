@@ -146,7 +146,7 @@ def nothing_stops_everything(binary):
         j.command('/stop all','Nothing was',topic=7)
         # The terminal client.
         cli=subprocess.run([j.binary,'--control',str(j.config),'stop','all'],capture_output=True,text=True,timeout=35,stdin=subprocess.DEVNULL)
-        assert cli.returncode!=0 and 'Nothing was stopped' in cli.stderr,(cli.returncode,cli.stdout,cli.stderr)
+        assert cli.returncode!=0 and 'Nothing was stopped' in cli.stdout,(cli.returncode,cli.stdout,cli.stderr)
         # The owner socket refuses the bare incident request and the confirmed human-origin forms.
         import uuid
         for request in ({'command':'all','nonce':None},
