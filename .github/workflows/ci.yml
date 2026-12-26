@@ -779,6 +779,11 @@ jobs:
           cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
           set -o pipefail
           python3 -B tests/core_journeys/j_app_stream.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_app_stream
+      - name: The person pauses every conversation of the host, and it ends by itself (#1831)
+        run: |
+          cargo build --locked -p daimon-entry -p daimon-adapter-reference -p daimon-engine-flag
+          set -o pipefail
+          python3 -B tests/core_journeys/j_stop_all.py target/debug/daimon-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-text-io-production-entry.txt" j_stop_all
       - name: A topic born on the new core opens by itself (#1778)
         run: |
           command -v pstree >/dev/null || sudo apt-get install -y psmisc

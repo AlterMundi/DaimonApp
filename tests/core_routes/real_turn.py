@@ -50,14 +50,18 @@ def record(x, steps, note, seen=True):
                   'originals': originals, 'turns': turns})
 
 
-def main():
+def twice(x, ask, note):
+    asked_and_cut(x, ask, note, pause=2 if fixture else 8, gone=6 if fixture else 25)
+
+
+def main(row=twice, shown='a question is answered once, and so is the turn the entry died in'):
     ask = (lambda text, how: f'{text} [fixture:{how}]') if fixture else (lambda text, how: text)
     steps = []
     with topic(route, None if fixture else lambda root: {'args': given}) as x:
         try:
-            asked_and_cut(x, ask, lambda note, seen=True: record(x, steps, note, seen), pause=2 if fixture else 8, gone=6 if fixture else 25)
+            row(x, ask, lambda note, seen=True: record(x, steps, note, seen))
             print(f'its harness{version(x)}', flush=True)
-            print(f'PASS {route}: a question is answered once, and so is the turn the entry died in', flush=True)
+            print(f'PASS {route}: {shown}', flush=True)
         except Exception:
             record(x, steps, 'it failed here')
             raise

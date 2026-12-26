@@ -53,6 +53,10 @@ O. a question is answered once; then the entry dies during a turn, and that
    `real_turn.py` runs them by hand with a real harness.
 E. what a message replies to is told also where it carries a file, or where
    it quotes a file or part of a text.
+Z. the person pauses everything (`/stop all`) while a turn works: it is cut,
+   what the person writes meanwhile is answered, nothing else begins, and at
+   the end that turn's message is given again once and answered once.
+   `stop_all_real.py` runs it by hand with a real harness.
 F. failed turns in a row: the person is told once in the topic, with the
    cause, across a restart, and once that it answers again.
 
@@ -176,6 +180,47 @@ def asked_and_cut(x, ask=fixture_words, note=lambda what, seen=True: None, pause
 def answered_once(route):
     with topic(route) as x:
         asked_and_cut(x)
+
+
+def paused_meanwhile(x, ask=fixture_words, note=lambda what, seen=True: None, window=12, pause=2):
+    """The person pauses everything during a turn and writes in that topic.
+    `stop_all_real.py` runs this with a real harness. The row is written here,
+    in the store of this installation, as the Gateway writes it."""
+    def stands():
+        with contextlib.closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as db:
+            return (db.execute('SELECT state FROM pause_receipts').fetchone() or [None])[0]
+    x.say(ask('Answer with this one word and nothing else: BRIDGE', 'reply=BRIDGE'))
+    wait('the first answer', lambda: settled(x, 'BRIDGE') and words(x, 'BRIDGE'))
+    x.say(ask('Run `sleep 20` in the shell, in the foreground, and wait for its end. Then answer with this one word and '
+              'nothing else: LANTERN', 'slow=6000,reply=LANTERN'))
+    wait('the turn at work', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+    time.sleep(pause)
+    note('the turn is at work; everything is paused now')
+    now = int(time.time() * 1000)
+    until = now + window * 1000
+    with contextlib.closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as db, db:
+        db.execute("INSERT INTO pauses(id, person, at, until) VALUES('trial', '100', ?, ?)", (now, until))
+    wait('it stopped', lambda: stands() in ('stopped', 'mute'), window)
+    note(f'its entry says {stands()}')
+    x.say(ask('Answer with this one word and nothing else: MEADOW', 'reply=MEADOW'))
+    wait('the person is answered', lambda: words(x, 'MEADOW'), window)
+    assert time.time() * 1000 < until, 'the answer came after the end: this shows nothing'
+    note('the person was answered')
+    turns = len(x.observe()['turns'])
+    while time.time() * 1000 < until - 500:
+        assert len(x.observe()['turns']) == turns and not words(x, 'LANTERN'), 'something began by itself'
+        time.sleep(0.3)
+    note('nothing else began until the end')
+    wait('its answer', lambda: words(x, 'LANTERN') and settled(x, 'LANTERN'))
+    time.sleep(3)
+    note('the turn that was cut is done')
+    [original] = [o for o in x.observe()['originals'] if 'LANTERN' in o['text']]
+    assert (len(words(x, 'LANTERN')), len(original['attempts'])) == (1, 2), original
+
+
+def paused(route):
+    with topic(route) as x:
+        paused_meanwhile(x)
 
 
 def goals(route):
@@ -1535,4 +1580,6 @@ if __name__ == '__main__':
          ('O Antigravity: a question is answered once, and so is the turn the entry died in', lambda: answered_once('acp-antigravity')),
          ('O Antigravity SDK: a question is answered once, and so is the turn the entry died in', lambda: answered_once('agy-sdk')),
          ('O Muse: a question is answered once, and so is the turn the entry died in', lambda: answered_once('acp-muse')),
+         *[(f'Z {name}: everything is paused during a turn: the person is answered, and that turn is done once at the end',
+            lambda route=route: paused(route)) for name, route in [*ROUTES, ('Antigravity SDK', 'agy-sdk')]],
          ('F a failure streak is told once to the person, and its end', told_of_failures)])
