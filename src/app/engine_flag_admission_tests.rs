@@ -1525,8 +1525,9 @@ async fn a_journaled_batch_this_engine_takes_back_ends_and_holds_nothing() {
     }
 }
 
-/// A resume ended a journaled batch that had no outcome. The outcome that the
-/// new core records later is kept once, and nothing is offered again.
+/// Only a resume of its lane ends a journaled batch with no outcome. What the
+/// new core records later is kept once: a reviewed batch is not offered again,
+/// and one that a Stop dropped, which nobody handled, is offered once more.
 #[tokio::test]
 async fn an_outcome_after_a_resume_ended_the_batch_is_recorded_once() {
     for outcome in [
@@ -1555,9 +1556,17 @@ async fn an_outcome_after_a_resume_ended_the_batch_is_recorded_once() {
         let lane = crate::store::HeartbeatLane::Reports;
         let status = control(crate::store::HeartbeatCommand::Status);
         let generation = status["lanes"]["reports"]["generation"].as_u64().unwrap();
+        let paused = control(crate::store::HeartbeatCommand::Pause);
+        let global = control(crate::store::HeartbeatCommand::Resume {
+            generation: paused["generation"].as_u64().unwrap(),
+        });
+        assert_eq!(global["resume"]["ended"], json!([]), "not a plain resume");
+        assert_eq!(global["resume"]["still_held"][0]["return_id"], selected.id);
         let resumed = control(crate::store::HeartbeatCommand::ResumeLane { lane, generation });
         assert_eq!(resumed["resume"]["ended"][0]["return_id"], selected.id);
         new_core::settle_heartbeat(&app, 100, A).unwrap();
+        store.heartbeat_test_due(100, A).unwrap();
+        assert!(store.heartbeat_produce(100, A).unwrap().is_none(), "fenced");
         let item = driver.journal(&key(A)).unwrap()[0].dedup.clone();
         driver
             .record_outcome(&key(A), &item, outcome, now())
@@ -1572,9 +1581,14 @@ async fn an_outcome_after_a_resume_ended_the_batch_is_recorded_once() {
             outcome.as_str(),
             "{receipt}"
         );
-        assert_eq!(status["producer"]["cursor_entries"], 1);
+        let dropped = outcome == daimon_engine_flag::JournalOutcome::Dropped;
+        assert_eq!(receipt["sources_offered_again"], dropped, "{receipt}");
         store.heartbeat_test_due(100, A).unwrap();
-        assert!(store.heartbeat_produce(100, A).unwrap().is_none());
+        let again = store.heartbeat_produce(100, A).unwrap();
+        assert_eq!(again.is_some(), dropped, "{}", outcome.as_str());
+        new_core::settle_heartbeat(&app, 100, A).unwrap();
+        store.heartbeat_test_due(100, A).unwrap();
+        assert!(store.heartbeat_produce(100, A).unwrap().is_none(), "once");
     }
 }
 
