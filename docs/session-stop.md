@@ -35,18 +35,23 @@ for 17 hours (#1454); and the transaction of #1544, which never ran.
   the goal's steps. Requests, returns, the heartbeat and alerts for a model wait in
   order. A command left in the background goes on and is named.
 - **What does not:** what the person writes after the order is answered, in that
-  conversation alone. Notices and alerts for the person arrive as ever. Other hosts,
+  conversation alone. After is by the date Telegram gives each message, however late
+  the order or the message is read. A harness that was let go to answer is not held
+  again: what it left in the background may wake it before the end. Notices and alerts for the person arrive as ever. Other hosts,
   other beings, services and the Gateway are not touched; the answer names the host
   it reached and claims no more.
 - **No clock runs against anybody:** no commission is checked or goes to `blocked`,
   no wait expires, no goal is reported as failing for that time. Every date is later
   by as long as it stood still.
-- **The end:** its date, also where nothing was running to see it. A turn that was cut
+- **The end:** its date, also where nothing was running to see it. A clock that is
+  set back does not lengthen it. A turn that was cut
   with an observed end is given again, once, saying that it was cut. One whose
-  end is not known stays uncertain and is not given again. Requests between
+  end is not known, as when its entry died before or after the order, stays
+  uncertain, is told and is not given again. Requests between
   conversations stay open and go on.
 - **A chain that ran away** goes on after the pause. The remedy is `/stop` in that topic
-  during it: that is the ordinary Stop, which outlasts the pause.
+  during it: that is the ordinary Stop, which outlasts the pause, and no `/resume`
+  gives again what the pause had cut there.
 - `/resume all` ends it early for all, and `/resume` for one topic. Topics that
   were stopped apart stay stopped.
 
@@ -54,7 +59,9 @@ What the person sees: one message at once, and another when every entry has answ
 or after 60 seconds. It says how many stopped, by name which have not yet, which
 do not answer, and which have no process. Stopped is only what an entry saw end.
 
-`daimon-entry rollback-check` holds a move to an earlier release while it lasts.
+`daimon-entry rollback-check` holds a move to a release that does not read the pause
+while it lasts, and says until when (`until`). `start-topic` waits for that and asks
+again: it is no reason to leave a topic stopped.
 
 ## An operation an earlier release left
 

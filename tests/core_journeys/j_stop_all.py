@@ -36,8 +36,14 @@ from j_rewrite_entry import cli, report, wait
 
 WINDOW = 140  # seconds left of the fifteen minutes; the entries bound what they write in a chat in a minute
 HOST = pathlib.Path('/proc/sys/kernel/hostname').read_text().strip()
+LEFT = [WINDOW]  # what each order leaves: the person's messages are all as much older, so that the order is not from before them
 ACCEPTED = ("import json, sys; p = json.load(sys.stdin); print(json.dumps({'schema': 'daimon-alerts/v1', 'accepted_at': 1, 'idempotent': False,"
             " **{k: p[k] for k in ('producer_id', 'incident_id', 'revision')}}))")
+
+
+def sent():
+    """The date that Telegram gives to what the person sends now."""
+    return {'date': int(time.time()) - 900 + LEFT[0]}
 
 
 class Topic:
@@ -53,7 +59,7 @@ class Topic:
         self.proc, self.observe = alpha_entry(self.x, self.key, self.name, **self.extra)
 
     def say(self, text, **more):
-        self.x.j.admit(text, topic=self.thread, **more)
+        self.x.j.admit(text, topic=self.thread, message_fields=sent(), **more)
 
     def posts(self, needle):
         with self.x.bot.lock:
@@ -83,10 +89,10 @@ def pauses(x):
         return db.execute('SELECT id, person, at, until, ended FROM pauses ORDER BY n').fetchall()
 
 
-def order(x, left=WINDOW, topic=7, **more):
+def order(x, topic=7, **more):
     """The person's words; the update, for whoever reads it twice."""
-    fields = {'date': int(time.time()) - 900 + left}
-    return x.j.admit('/stop all', topic=topic, message_fields={**fields, **more})
+    time.sleep(1.1)  # those dates are to the second
+    return x.j.admit('/stop all', topic=topic, message_fields={**sent(), **more})
 
 
 def state(x):
@@ -128,7 +134,7 @@ def refused(x):
 
 
 def paused(x, nine, ten, eleven):
-    x.say('Ask [fixture:consult=Nine,consulted_slow=12000]')
+    x.j.admit('Ask [fixture:consult=Nine,consulted_slow=12000]', topic=8, message_fields=sent())
     eleven.say('Build it [fixture:slow=12000,reply=it is built]')
     wait('both work', lambda: nine.runs() and eleven.runs())
     # Last: each step writes, and the entries of a bot share 40 writes a minute.
@@ -168,7 +174,8 @@ def meanwhile(x, nine, ten, eleven, until):
     down(nine.proc)
     config = str(x.root / 'nine.json')
     back = subprocess.run([rw.ENTRY, 'rollback-check', config, '--for', '2'], capture_output=True, text=True, timeout=60)
-    assert back.returncode != 0 and 'everything is paused' in back.stdout + back.stderr, back
+    said_back = json.loads(back.stdout)
+    assert back.returncode and 'everything is paused' in str(said_back['blockers']) and said_back['until'] == int(until * 1000), back
     nine.start()
     # The request's date to be checked goes by, more than once.
     time.sleep(max(0, until - WINDOW + 40 - time.time()))
@@ -204,7 +211,8 @@ def taken_out(x, ten, eleven):
     for topic in (ten, eleven):
         topic.say('Again [fixture:slow=5000,reply=done again]')
     wait('both work', lambda: ten.runs() and eleven.runs())
-    order(x, left=600)
+    LEFT[0] = 600
+    order(x)
     wait('all is paused', lambda: len(said(x, f'stopped on {HOST}')) == 2, 30)
     eleven.say('/stop')
     wait('that one is stopped', lambda: state(x)[eleven.key] == 'lifted', 20)
@@ -227,8 +235,13 @@ def foreign(x, ten):
         db.execute("INSERT INTO pauses(id, person, at, until) VALUES('by-hand', '100', ?, ?)", (now, now + 600_000))
     [text] = wait('the person is told', lambda: said(x, 'did not come through me'), 30)
     wait('it holds all the same', lambda: state(x).get(ten.key) == 'stopped', 20)
+    down(ten.proc)
     x.j.admit('/resume all', topic=7)
     wait('the person ends it', lambda: pauses(x)[-1][4])
+    # Its core has not heard of it: the row says that nothing is in the way.
+    back = subprocess.run([rw.ENTRY, 'rollback-check', str(x.root / 'ten.json'), '--for', '2'], capture_output=True, text=True, timeout=60)
+    assert 'everything is paused' not in back.stdout, back
+    ten.start()
     counts = {'told': len(said(x, 'did not come through me')), 'how_to_end_it': '/resume all' in text}
     assert counts == {'told': 1, 'how_to_end_it': True}, counts
     report('P6 a row from elsewhere is told to the person', counts)
