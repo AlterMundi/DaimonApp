@@ -37,7 +37,7 @@ use uuid::Uuid;
 mod goals;
 pub use goals::{
     GoalActivation, GoalControl, GoalControlScope, GoalMetadataControl, GoalMutationOrigin,
-    GoalStopSnapshot, NativeGoal, NativeGoalSnapshot,
+    NativeGoal, NativeGoalSnapshot,
 };
 
 /// The provider observed cancellation before it attempted the initial native
@@ -2611,8 +2611,7 @@ where
                         continue;
                     }
                     if let Some(control)=steer.goal.as_ref() {
-                        if let GoalControl::Stop(snapshot)=control {snapshot.lock().expect("goal stop snapshot mutex poisoned").was_staged=staged_goal;}
-                        if matches!(control,GoalControl::Pause|GoalControl::Clear|GoalControl::Stop(_)) { staged_goal=false; }
+                        if matches!(control,GoalControl::Pause|GoalControl::Clear) { staged_goal=false; }
                         let result=tokio::time::timeout(Duration::from_secs(10),goals::mutate_control(&mut process,&thread_id,control)).await;
                         match result {
                             Ok(Ok(goal))=> { goal_snapshot_request_id=None; goal_active=goal.is_some_and(|g|g.status=="active"); let _=steer.response.send(Ok(None)); }

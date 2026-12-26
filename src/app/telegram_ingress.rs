@@ -203,7 +203,7 @@ fn says_something(update: &Update) -> bool {
 
 /// The text a command or a Stop is read from. What a person forwards is
 /// quoted: it commands nothing, whatever it says (#1930).
-fn typed_text(update: &Update) -> Option<&str> {
+pub(super) fn typed_text(update: &Update) -> Option<&str> {
     if update.forwarded_origin.is_some() {
         return None;
     }
@@ -328,6 +328,7 @@ pub(super) async fn engine_flag_pass(app: &App) {
         // #1922: the commands of the app no entry takes any more.
         super::new_core::answer_closed_commands(app);
         super::new_core::take_renames(app);
+        super::stop_all::watch(app).await;
         Box::pin(routing::resend_through_doors(app)).await;
         release_stop_held_carries(app).await;
         // What this engine reserved and did not confirm (a crash between the
@@ -851,6 +852,9 @@ pub(super) fn know_born_topics(app: &App) -> anyhow::Result<()> {
 }
 
 pub(super) async fn run_journaled_update(app: &App, update: Update) {
+    if super::stop_all::take(app, &update).await {
+        return;
+    }
     let route = match engine_flag_route(app, &update) {
         Ok(route @ Route::Here(_)) => route,
         // In the ingress journal for the owning engine: not accepted here.

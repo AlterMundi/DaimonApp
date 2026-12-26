@@ -568,6 +568,8 @@ const BOT_STATE: &[(&str, Writer)] = &[
     ("active_session", Writer::Global),
     ("stop_admission_epoch", Writer::Global),
     ("silence_supervision", Writer::Global),
+    // `/stop all` reaches every conversation of the host.
+    ("stop_all", Writer::Global),
     ("last_update_id", Writer::Global),
     ("telegram_identity", Writer::Global),
     ("telegram_entry_projection", Writer::Global),
