@@ -135,6 +135,8 @@ struct World {
     source: Arc<Moving>,
     dir: tempfile::TempDir,
     running: Vec<Runs>,
+    /// The turns that ended by themselves since the core started.
+    over: Vec<TurnId>,
     /// Each question asked: who asked it, and of which project.
     asked: BTreeMap<String, (ConversationId, Option<String>)>,
     /// The project of each session's turns: no history has two.
@@ -163,6 +165,7 @@ impl World {
             source,
             dir,
             running: Vec::new(),
+            over: Vec::new(),
             asked: BTreeMap::new(),
             of_session: BTreeMap::new(),
             seq: 0,
@@ -252,10 +255,17 @@ impl World {
                         answers,
                     });
                 }
-                Request::Steer { input, .. } => {
-                    let runs = self.running.iter_mut().find(|r| r.session == sid);
-                    runs.expect("a turn").answers.extend(marks(&input.text));
-                    let ack = SteerAck::Incorporated;
+                Request::Steer { turn, input } => {
+                    // Its turn may have ended while this was on its way: the
+                    // harness did not take it.
+                    let runs = self.running.iter_mut().find(|r| r.turn == turn);
+                    let ack = if let Some(runs) = runs {
+                        runs.answers.extend(marks(&input.text));
+                        SteerAck::Incorporated
+                    } else {
+                        assert!(self.over.contains(&turn), "{turn} never ran here");
+                        SteerAck::Declined
+                    };
                     let attempt = input.attempt;
                     let unread = false;
                     self.s.event(
@@ -292,6 +302,7 @@ impl World {
 
     fn end(&mut self, runs: &Runs, done: bool) {
         self.running.retain(|r| r.turn != runs.turn);
+        self.over.push(runs.turn.clone());
         let conv = self.conversation_of(&runs.session);
         let own = self.s.core.project_of(&conv);
         let own = own.unwrap_or_else(|| "none".into());
@@ -422,6 +433,7 @@ impl World {
                 let next = Sim::reopen(&path, with(&self.source), able, now);
                 self.s = next;
                 self.running.clear();
+                self.over.clear();
                 self.booted = 0;
             }
             Op::Waits(ms) => self.s.advance(u64::from(ms)),
@@ -583,74 +595,127 @@ fn request(to: &str, n: usize) -> daimon_core::engine::Incoming {
     }
 }
 
+fn whatever_happens(ops: Vec<Op>) {
+    let mut w = World::new();
+    w.settle();
+    for op in ops {
+        w.step(op);
+        w.settle();
+        w.check();
+    }
+    // Nothing is left behind: what was asked is served in the end, each
+    // where it belongs.
+    for _ in 0..400 {
+        if let Some(runs) = w.run(0) {
+            w.call(&runs, ControllerOp::GoalClear);
+            w.call(&runs, done(""));
+            // What an earlier turn left without its word.
+            let conv = w.conversation_of(&runs.session);
+            for q in w.s.obs().consultations {
+                if q.to == conv {
+                    w.call(&runs, done(&q.id.0));
+                }
+            }
+        }
+        for (conversation, check, _) in std::mem::take(&mut w.s.watches) {
+            let t = w.s.t();
+            let there = Ok(Some("it is there".to_string()));
+            w.s.core.watched(t, &conversation, check, there).unwrap();
+            w.s.drain();
+        }
+        // The brakes hold until the person writes.
+        for v in w.s.obs().conversations {
+            if v.loop_paused.is_some() || v.failures_held.is_some() {
+                w.s.say(v.id.as_str(), "go on");
+            }
+        }
+        match w.run(0) {
+            Some(runs) => w.end(&runs, true),
+            None => w.s.advance(5_000),
+        }
+        w.settle();
+        w.check();
+        let waits = |v: &daimon_core::observe::OriginalView| !v.phase.is_terminal();
+        if w.running.is_empty() && !w.s.obs().originals.iter().any(waits) {
+            break;
+        }
+    }
+    let o = w.s.obs();
+    // A turn that was lost or cut once it had read an answer leaves its
+    // question waiting for the person, who was told.
+    let read = |v: &daimon_core::observe::OriginalView| {
+        let mut back = o
+            .consultations
+            .iter()
+            .filter(|q| q.original.as_ref() == Some(&v.id));
+        back.any(|q| match &q.state {
+            ConsultationState::Returned { original } => o.originals.iter().any(|r| {
+                &r.id == original && matches!(r.phase, Phase::Uncertain { .. } | Phase::Interrupted)
+            }),
+            _ => false,
+        })
+    };
+    let left: Vec<_> = o
+        .originals
+        .iter()
+        .filter(|v| !v.phase.is_terminal() && !read(v))
+        .collect();
+    let all: Vec<String> = (o.originals.iter())
+        .map(|v| {
+            format!(
+                "{} {} {:?} {:?} {:?}",
+                v.id, v.conversation, v.author, v.text, v.phase
+            )
+        })
+        .chain(o.turns.iter().map(|t| {
+            format!(
+                "{} {} {:?} {:?} {:?}",
+                t.id, t.conversation, t.originals, t.started_at, t.result
+            )
+        }))
+        .chain(o.consultations.iter().map(|q| {
+            format!(
+                "{} {:?} {:?} {:?} {:?}",
+                q.id, q.original, q.state, q.commission, q.answer
+            )
+        }))
+        .collect();
+    assert!(left.is_empty(), "{left:?}\nALL {all:#?} now {}", w.s.now);
+    assert!(w.s.core.indexes_consistent());
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 120, .. ProptestConfig::default() })]
 
     #[test]
     fn everything_a_conversation_does_is_of_its_project(ops in prop::collection::vec(op(), 1..70)) {
-        let mut w = World::new();
-        w.settle();
-        for op in ops {
-            w.step(op);
-            w.settle();
-            w.check();
-        }
-        // Nothing is left behind: what was asked is served in the end, each
-        // where it belongs.
-        for _ in 0..400 {
-            if let Some(runs) = w.run(0) {
-                w.call(&runs, ControllerOp::GoalClear);
-                w.call(&runs, done(""));
-                // What an earlier turn left without its word.
-                let conv = w.conversation_of(&runs.session);
-                for q in w.s.obs().consultations {
-                    if q.to == conv {
-                        w.call(&runs, done(&q.id.0));
-                    }
-                }
-            }
-            for (conversation, check, _) in std::mem::take(&mut w.s.watches) {
-                let t = w.s.t();
-                let there = Ok(Some("it is there".to_string()));
-                w.s.core.watched(t, &conversation, check, there).unwrap();
-                w.s.drain();
-            }
-            // The brakes hold until the person writes.
-            for v in w.s.obs().conversations {
-                if v.loop_paused.is_some() || v.failures_held.is_some() {
-                    w.s.say(v.id.as_str(), "go on");
-                }
-            }
-            match w.run(0) {
-                Some(runs) => w.end(&runs, true),
-                None => w.s.advance(5_000),
-            }
-            w.settle();
-            w.check();
-            let waits = |v: &daimon_core::observe::OriginalView| !v.phase.is_terminal();
-            if w.running.is_empty() && !w.s.obs().originals.iter().any(waits) {
-                break;
-            }
-        }
-        let o = w.s.obs();
-        // A turn that was lost or cut once it had read an answer leaves its
-        // question waiting for the person, who was told.
-        let read = |v: &daimon_core::observe::OriginalView| {
-            let mut back = o.consultations.iter().filter(|q| q.original.as_ref() == Some(&v.id));
-            back.any(|q| match &q.state {
-                ConsultationState::Returned { original } => o.originals.iter()
-                    .any(|r| &r.id == original && matches!(r.phase, Phase::Uncertain { .. } | Phase::Interrupted)),
-                _ => false,
-            })
-        };
-        let left: Vec<_> = o.originals.iter()
-            .filter(|v| !v.phase.is_terminal() && !read(v)).collect();
-        let all: Vec<String> = (o.originals.iter())
-            .map(|v| format!("{} {} {:?} {:?} {:?}", v.id, v.conversation, v.author, v.text, v.phase))
-            .chain(o.turns.iter().map(|t| format!("{} {} {:?} {:?} {:?}", t.id, t.conversation, t.originals, t.started_at, t.result)))
-            .chain(o.consultations.iter().map(|q| format!("{} {:?} {:?} {:?} {:?}", q.id, q.original, q.state, q.commission, q.answer)))
-            .collect();
-        prop_assert!(left.is_empty(), "{left:?}\nALL {all:#?} now {}", w.s.now);
-        prop_assert!(w.s.core.indexes_consistent());
+        whatever_happens(ops);
     }
+}
+
+/// Found by the property above: after these, the person writes "go on" into a
+/// turn that ends before its harness reads it. The message gets another turn.
+#[test]
+fn a_message_that_crosses_the_end_of_its_turn_is_given_again() {
+    use Op::*;
+    whatever_happens(vec![
+        Says(2),
+        Says(2),
+        Says(0),
+        Gone(0),
+        Consults(2, 2, 0),
+        Consults(2, 0, 0),
+        Consults(1, 2, 2),
+        Ends(0, false),
+        Registers(0),
+        Ends(4, false),
+        Asks(2, 1),
+        Says(0),
+        Ends(6, true),
+        Exits(2),
+        Consults(1, 2, 1),
+        Says(2),
+        Ends(0, false),
+        Restarts,
+    ]);
 }
