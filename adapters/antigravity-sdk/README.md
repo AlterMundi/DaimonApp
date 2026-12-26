@@ -205,8 +205,12 @@ is given by an `automatedTrigger`, since no hook is open. Seen with the pinned
   on the list until the main agent rests.
 - What a Stop ends, or what ends with localharness's process, is told by the
   adapter ("stopped", "ended with its process"): localharness tells neither.
-- A session whose process was killed says for ever that it waits. With nothing
-  left of this process, that is taken as rest.
+- A session whose process was killed while it waited for a command says ever
+  after that it waits, at rest and to a halt too, however it is closed and
+  resumed. With nothing left of this process, that is taken as rest, and to a
+  halt as the end of the turn. There a command that the model cancelled is
+  known by its process: once none is left below localharness, seen twice in 5 s,
+  it leaves the list. A daemon that runs meanwhile puts that off.
 
 The `PRE_TOOL` hook gates every tool of every trajectory: after a Stop, and
 with nothing at work that a turn of the core started, all are denied, a

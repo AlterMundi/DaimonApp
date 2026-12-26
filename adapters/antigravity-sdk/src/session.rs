@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -58,6 +58,9 @@ const WAITING: &str = "waiting";
 /// What it is told when it wrote its first words and stopped there.
 const GO_ON: &str = "You wrote to the person. Now go on and do what you said, \
                      calling the tool again.";
+
+/// How often the processes of a session that waits for ever are looked at.
+const LOOK: Duration = Duration::from_secs(5);
 
 /// The longest a task is called.
 const LABEL: usize = 100;
@@ -192,6 +195,17 @@ pub struct Session {
     left: BTreeMap<String, String>,
     /// The steps of `left` and `tools` that are commands.
     commands: HashSet<String>,
+    /// The lines of the commands that were asked for as daemons, and the
+    /// steps of those that run.
+    daemon_lines: HashSet<String>,
+    daemons: HashSet<String>,
+    /// Its process was killed once while it waited: localharness says ever
+    /// since that it waits, at rest and to a halt too, however it is closed
+    /// and resumed. Supposed of one resumed with a step that never ended,
+    /// until it says that it is idle.
+    waits_for_ever: bool,
+    /// The last look at its processes, and whether there was none.
+    looked: Option<(Instant, bool)>,
     /// The work in the background as the core was told of it: what the main
     /// agent waits for, by its own word. A daemon it does not wait for.
     listed: Vec<BackgroundTask>,
@@ -412,6 +426,8 @@ impl Session {
         }
         let history = opened["initializeConversationResponse"]["history"].as_array();
         self.started |= history.is_some_and(|h| !h.is_empty());
+        self.waits_for_ever =
+            history.is_some_and(|h| h.iter().any(|s| s["state"] == "STATE_ACTIVE"));
         kit.mcp_applied(&offer);
         kit.plugins_applied(&plugins);
         self.proc = Some(p);
@@ -827,6 +843,8 @@ impl Session {
         self.children.clear();
         self.left.clear();
         self.commands.clear();
+        self.daemon_lines.clear();
+        self.daemons.clear();
         self.ends.clear();
         self.own = false;
         self.lost.append(&mut self.listed);
@@ -837,6 +855,50 @@ impl Session {
         let lost = std::mem::take(&mut self.lost);
         lost.into_iter()
             .map(|t| self.cut(t, "ended with its process"))
+            .collect()
+    }
+
+    /// The commands that the model cancelled in a session that waits for
+    /// ever. localharness tells it nowhere, and where it can say that it is
+    /// idle that is the word. Here it is that no process is left, seen twice:
+    /// one that ends by itself is told meanwhile.
+    pub fn cancelled(&mut self, kit: &Kit) -> Vec<Native> {
+        let waits = self.listed.iter().any(|t| self.commands.contains(&t.id));
+        if !self.waits_for_ever || !waits {
+            self.looked = None;
+            return Vec::new();
+        }
+        if self.looked.is_some_and(|(at, _)| at.elapsed() < LOOK) {
+            return Vec::new();
+        }
+        let none = matches!(kit.left_running(true, |_| false), Ok(p) if p.is_empty());
+        let before = self.looked.replace((Instant::now(), none));
+        if none && before.is_some_and(|(_, none)| none) {
+            return self.drop_commands();
+        }
+        Vec::new()
+    }
+
+    fn drop_commands(&mut self) -> Vec<Native> {
+        let listed = std::mem::take(&mut self.listed);
+        let (gone, stay): (Vec<_>, Vec<_>) = listed
+            .into_iter()
+            .partition(|t| self.commands.contains(&t.id));
+        self.listed = stay;
+        gone.into_iter()
+            .map(|t| {
+                self.left.remove(&t.id);
+                Native::TaskEnded {
+                    ended: TaskEnded {
+                        task: t.what,
+                        id: Some(t.id),
+                        status: Some("cancelled".into()),
+                        ..TaskEnded::default()
+                    },
+                    heard: true, // the model did it
+                    tasks: self.listed.clone(),
+                }
+            })
             .collect()
     }
 
@@ -892,6 +954,7 @@ impl Session {
     fn goes_on(&mut self, waits: bool, cut: bool) -> Vec<Native> {
         self.left.append(&mut self.tools);
         self.commands.retain(|id| self.left.contains_key(id));
+        self.daemons.retain(|id| self.left.contains_key(id));
         let before = std::mem::take(&mut self.listed);
         if cut {
             // A halt ends all of it, and says nothing of each.
@@ -907,10 +970,13 @@ impl Session {
             id: id.clone(),
             what,
         };
-        let commands = self.left.iter().map(|(id, what)| (id, what.clone()));
+        let left = self.left.iter();
+        let left = left.filter(|(id, _)| !self.daemons.contains(*id));
+        let commands = left.map(|(id, what)| (id, what.clone()));
         let children = self.children.keys();
         let children = children.map(|id| (id, format!("subagent {id}")));
         self.listed = commands.chain(children).map(task).collect();
+        self.waits_for_ever |= self.listed.is_empty();
         vec![Native::Background(self.listed.clone())]
     }
 
@@ -1048,6 +1114,10 @@ impl Session {
                         out.push(Native::ToolStart(key.clone()));
                         if s.get("runCommand").is_some() {
                             self.commands.insert(key.clone());
+                            let line = s["runCommand"]["commandLine"].as_str();
+                            if line.is_some_and(|l| self.daemon_lines.remove(l)) {
+                                self.daemons.insert(key.clone());
+                            }
                         }
                         self.tools.insert(key.clone(), label(s));
                     }
@@ -1101,6 +1171,13 @@ impl Session {
                     // A subagent speaks to nobody: its tools are not held.
                     self.hook_reply(&id, &json!({ "preToolResult": { "decision": "ALLOW" } }));
                     return Vec::new();
+                }
+                let asked = a["argumentsJson"].as_str().unwrap_or_default();
+                let asked: Value = serde_json::from_str(asked).unwrap_or_default();
+                if asked["IsDaemon"] == true
+                    && let Some(line) = asked["CommandLine"].as_str()
+                {
+                    self.daemon_lines.insert(line.into());
                 }
                 let mut out = self.flush();
                 out.push(Native::ToolAsk {
@@ -1194,9 +1271,12 @@ impl Session {
             return vec![Native::Busy];
         }
         let waits = s("state").starts_with("STATE_WAITING");
+        if matches!(s("state"), "STATE_FULLY_IDLE" | "STATE_CANCELLED") {
+            self.waits_for_ever = false;
+        }
         match s("state") {
-            // The end that a halt gives follows.
-            _ if waits && self.interrupting => vec![Native::Busy],
+            // The end that a halt gives follows, or this is all it says.
+            _ if waits && self.interrupting && !self.waits_for_ever => vec![Native::Busy],
             _ if waits && self.held && self.prompt.is_some() && self.gate().is_none() => {
                 // As at the STOP hook, which localharness does not ask here.
                 self.held = false;
@@ -1284,8 +1364,7 @@ impl Session {
         if self.proc.is_none() {
             return runs;
         }
-        // One that waits with nothing left was resumed after its process was
-        // killed: it goes on waiting for a command that ended with it.
+        // One that waits with nothing left waits for ever: it rests.
         let main = self.at_work.iter().find(|(t, _)| self.main(t, ""));
         let waits = main.is_some_and(|(_, state)| state.starts_with("STATE_WAITING"));
         let subagent = self.at_work.keys().any(|t| !self.main(t, ""));

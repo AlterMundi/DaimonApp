@@ -842,3 +842,74 @@ fn a_daemon_is_not_listed_and_its_end_opens_a_run() {
     assert_eq!(work(&at(&mut s, "cid", "RUNNING")), ["own"]);
     assert!(s.gate().is_none());
 }
+
+/// What the model asks to run, as 0.1.24 asks before it.
+fn asks_daemon(s: &mut Session, line: &str) {
+    let arguments = json!({ "CommandLine": line, "IsDaemon": true }).to_string();
+    s.hook(
+        &json!({ "requestId": "h", "type": "LIFECYCLE_HOOK_PRE_TOOL", "preToolArgs": {
+        "toolName": "run_command", "trajectoryId": "cid", "stepIndex": 7,
+        "argumentsJson": arguments } }),
+    );
+}
+
+/// A daemon beside a command that is waited for is on no list, so the end of
+/// that one does not end it.
+#[test]
+fn a_daemon_does_not_end_with_the_command_beside_it() {
+    let (mut s, _sent) = wired(1);
+    s.submit("go").unwrap();
+    s.step_update(&user_step(0, "go"));
+    asks_daemon(&mut s, "make\nmore");
+    command(&mut s, 1, "ACTIVE");
+    command(&mut s, 2, "ACTIVE");
+    let out = at(&mut s, "cid", "WAITING_FOR_TASKS");
+    assert_eq!(work(&out)[0], "behind 1");
+    assert!(s.listed[0].id.ends_with('2'), "{:?}", s.listed);
+    command(&mut s, 2, "DONE");
+    at(&mut s, "cid", "RUNNING");
+    finished(&mut s, 3, 8);
+    let out = at(&mut s, "cid", "FULLY_IDLE");
+    assert_eq!(work(&out), ["behind 0", "Completed"]);
+    assert_eq!(work(&command(&mut s, 1, "DONE")).len(), 1, "its own end");
+}
+
+/// A session whose process was killed while it waited (0.1.24): what a halt
+/// gets is that it waits, and that is the end of the turn.
+#[test]
+fn a_stop_ends_a_turn_where_the_session_waits_for_ever() {
+    let (mut s, _sent) = wired(1);
+    s.waits_for_ever = true; // its history has a step that never ended
+    s.submit("go").unwrap();
+    s.step_update(&user_step(0, "go"));
+    s.interrupt();
+    let out = at(&mut s, "cid", "WAITING_FOR_TASKS");
+    assert_eq!(work(&out), ["Interrupted"]);
+    assert!(!s.interrupting && s.runs().works.is_none());
+    // One that can be idle says so after it.
+    let (mut s, _sent) = wired(1);
+    s.submit("go").unwrap();
+    s.step_update(&user_step(0, "go"));
+    s.interrupt();
+    assert!(work(&at(&mut s, "cid", "WAITING_FOR_TASKS")).is_empty());
+    assert_eq!(work(&at(&mut s, "cid", "FULLY_IDLE")), ["Interrupted"]);
+}
+
+/// There the model cancels a command, which localharness tells nowhere.
+#[test]
+fn a_cancelled_command_leaves_the_list_where_the_session_waits_for_ever() {
+    let (mut s, _sent) = left_behind();
+    let out = s.drop_commands();
+    assert_eq!(work(&out), ["make… cancelled, 0 left"]);
+    let runs = s.runs();
+    assert!(runs.works.is_none() && runs.background.is_empty());
+    // Also after the next turns.
+    s.submit("next").unwrap();
+    at(&mut s, "cid", "RUNNING");
+    s.step_update(&user_step(2, "next"));
+    let out = at(&mut s, "cid", "WAITING_FOR_TASKS");
+    assert_eq!(work(&out), ["behind 0", "asks at waiting", "Completed"]);
+    assert!(s.waits_for_ever);
+    at(&mut s, "cid", "FULLY_IDLE");
+    assert!(!s.waits_for_ever);
+}

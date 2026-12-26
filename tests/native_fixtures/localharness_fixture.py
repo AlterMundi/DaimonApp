@@ -13,7 +13,9 @@ halt ends the turn with FULLY_IDLE. A command left in the background keeps its
 step active and a subagent keeps its trajectory running: the run then ends
 waiting for them, with no STOP hook, and the end of each opens a run of its own
 that gives it to the model; a halt ends them and says nothing of each. A daemon
-(`task_type=daemon`) is not waited for. Errors end it with an error step, a
+(`task_type=daemon`) is not waited for. A command that the model cancels leaves
+no word. One whose process is killed while it waits says ever after, in that
+session, that it waits, also to a halt. Errors end it with an error step, a
 STOP hook that names the error and FULLY_IDLE with the error. The turn
 logic is the Claude fixture's, driven by the suite's directives."""
 import base64
@@ -123,6 +125,8 @@ class LocalHarness(Harness):
         self.said = ''
         self.continuing = False
         self.halted = False
+        self.waits = self.state / f'waits-{self.cid}'  # there while it waits; one killed then leaves it
+        self.haunted = self.resumed and self.waits.exists()
         self.behind = []      # what goes on after a turn: (when it ends, its step or trajectory, directives)
         self.sent = None      # the Claude fixture's name of the message read last
 
@@ -150,6 +154,8 @@ class LocalHarness(Harness):
     def waited(self):
         """What the agent waits for, in the word of its state."""
         kinds = {d.get('task_type') for _, _, d in self.behind} - {'daemon'}
+        if self.haunted and not kinds:
+            return 'WAITING_FOR_TASKS'
         return kinds and ('WAITING_FOR_SUBAGENTS' if kinds == {'local_agent'} else 'WAITING_FOR_TASKS')
 
     def command(self, index, state, **more):
@@ -167,6 +173,8 @@ class LocalHarness(Harness):
         else:
             it = index
             self.command(index, 'ACTIVE')
+        if d.get('cancelled'):
+            return
         self.behind.append((time.monotonic() + float(d['background']) / 1000.0, it, d))
 
     def cut(self):
@@ -338,7 +346,7 @@ class LocalHarness(Harness):
 
     def interrupted(self):
         self.cut()
-        self.idle()
+        self.finished()
 
     def stop_hook(self, continuation):
         if self.waited():
@@ -353,7 +361,12 @@ class LocalHarness(Harness):
         return None
 
     def finished(self):
-        self.at(self.waited() or 'FULLY_IDLE')
+        waits = self.waited()
+        if waits:
+            self.waits.touch()
+        elif self.waits.exists():
+            self.waits.unlink()
+        self.at(waits or 'FULLY_IDLE')
 
     def is_steer(self, ev):
         if isinstance(ev, dict) and ev.get('type') == 'user':
@@ -380,6 +393,8 @@ class LocalHarness(Harness):
                 self.turn(text, continuation=text[len(CONT):] if text.startswith(CONT) else text)
                 continue
             if ev == 'EOF':
+                if self.waits.exists() and not self.haunted:
+                    self.waits.unlink()
                 return
             text = self.is_steer(ev)
             if text is not None:
@@ -392,6 +407,7 @@ def main():
     state = os.environ.get('DAIMON_FIXTURE_STATE') or sys.exit('no DAIMON_FIXTURE_STATE')
     pathlib.Path(state).mkdir(parents=True, exist_ok=True)
     pathlib.Path(state, 'localharness-env.json').write_text(json.dumps(dict(os.environ)))
+    pathlib.Path(state, 'localharness.pid').write_text(str(os.getpid()))
     stdin = sys.stdin.buffer
     n = struct.unpack('<I', stdin.read(4))[0]
     pathlib.Path(state, 'localharness-input.bin').write_bytes(stdin.read(n))
@@ -433,6 +449,8 @@ def main():
         return
     h = LocalHarness(state, ws, config)
     history = [{'stepIndex': 0, 'state': 'STATE_DONE', 'source': 'SOURCE_USER', 'text': 'earlier'}] if h.resumed else []
+    if h.haunted:
+        history.append({'stepIndex': 1, 'state': 'STATE_ACTIVE', 'source': 'SOURCE_MODEL', 'text': 'work'})
     h.emit(initializeConversationResponse={'cascadeId': h.cid, 'history': history,
                                            'sandboxStatus': {'available': True}})
 

@@ -122,10 +122,13 @@ impl Backend for AgySdk {
     fn translate(&mut self, kit: &mut Kit, generation: u64, value: Value) -> Vec<Native> {
         self.0.translate(kit, generation, &value)
     }
-    /// What ended with a process that the adapter replaced.
+    /// What ended with a process that the adapter replaced, and what the
+    /// model cancelled where localharness never says that it is idle.
     fn tick(&mut self, kit: &mut Kit) -> Vec<Native> {
         self.0.tell_work(kit);
-        self.0.lost()
+        let mut out = self.0.lost();
+        out.extend(self.0.cancelled(kit));
+        out
     }
     fn exited(&mut self, _kit: &mut Kit, generation: u64) -> Vec<Native> {
         self.0.exited(generation)
