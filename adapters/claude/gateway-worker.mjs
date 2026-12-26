@@ -251,8 +251,11 @@ async function sharedDmkBinding(profile) {
   }
   const bytes = await privateBytes(bindingFile, 16 * 1024);
   const binding = JSON.parse(bytes);
-  if (binding?.schema !== 'dmk.deep-recall.binding/v1'
-      || binding.being_ref !== profile.body.beingRef || binding.body_ref !== bodyRef) {
+  if (binding?.schema !== 'dmk.deep-recall.binding/v1') {
+    throw new Error('This DaimonApp needs DMK v4 or later, and the memory binding is of another version: '
+      + 'whoever runs this installation updates DMK (docs/tribal-deployment.md)');
+  }
+  if (binding.being_ref !== profile.body.beingRef || binding.body_ref !== bodyRef) {
     throw new Error('Shared DMK differs from selected body or being');
   }
   return bytes;

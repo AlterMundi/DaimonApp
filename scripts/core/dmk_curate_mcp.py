@@ -56,6 +56,8 @@ import subprocess
 import sys
 
 SCHEMA = 'dmk.deep-recall.binding/v1'
+NEEDS_DMK = ('this DaimonApp needs DMK v4 or later, and the memory binding is of another version: '
+             'whoever runs this installation updates DMK (docs/tribal-deployment.md)')
 SHELVES = ('identity', 'library', 'episodes')
 TYPES = ('episodic', 'semantic', 'procedural')
 MODES = ('observed', 'reported', 'inferred', 'generated')
@@ -159,7 +161,9 @@ def options():
 def load_binding(path, pool_name, labels):
     """The binding as DMK's reader checks it, the one pool written, and its body's label."""
     value = private_file(path, 'binding')
-    if (not isinstance(value, dict) or value.get('schema') != SCHEMA
+    if isinstance(value, dict) and value.get('schema') != SCHEMA:
+        raise ValueError(NEEDS_DMK)
+    if (not isinstance(value, dict)
             or not all(isinstance(value.get(k), str) and value[k] for k in ('being_ref', 'body_ref'))
             or not isinstance(value.get('pools'), list) or not 1 <= len(value['pools']) <= 8):
         raise ValueError('explicit versioned being/body/pool binding required')

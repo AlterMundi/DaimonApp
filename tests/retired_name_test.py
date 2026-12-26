@@ -7,6 +7,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 NAME = 'h' + 'mk'
 # Each file by its path, with why it keeps the name.
 EXCEPTIONS = {
+    # Until the last host starts the renamed alerts observer (step 4 of its move to DMK v4): its alerts are only read.
+    'dashboard/alert_lexicon.json': 'the name of a live alerts producer',
+    'dashboard/web/app.js': 'the same',
+    'tests/dashboard_ui.js': 'the same',
     'docs/core-forward-port.md': 'the ledger of past changes',
     'docs/ecosystem-capability-catalog.md': 'two retired rows, which a later change can delete',
     'docs/native-questions.md': 'what Nicolas confirmed then',

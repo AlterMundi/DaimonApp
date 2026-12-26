@@ -68,7 +68,9 @@ def private_json(path):
 
 
 def binding_of(value, path):
-    if (not isinstance(value, dict) or value.get('schema') != SCHEMA
+    if isinstance(value, dict) and value.get('schema') != SCHEMA:
+        raise ValueError(f'{path}: {dmk_curate_mcp.NEEDS_DMK}')
+    if (not isinstance(value, dict)
             or not all(isinstance(value.get(k), str) and value[k] for k in ('being_ref', 'body_ref'))
             or not isinstance(value.get('pools'), list) or not 1 <= len(value['pools']) <= 8):
         raise ValueError(f'{path}: not a {SCHEMA} binding')

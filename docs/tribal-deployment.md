@@ -61,6 +61,18 @@ Rollback replaces the binary and any explicitly changed configuration with their
 
 Live bot acceptance requires its dedicated local token and a human-originated message. Unit/loopback/native proxy checks qualify code and harness attachment separately; they do not claim a real Telegram exchange.
 
+### Memory: DMK v4 before this release
+
+From this release on DaimonApp reads only a memory binding of DMK v4 or later. With an earlier DMK it refuses the
+binding and says why: that conversation has no memory until DMK is updated. Nothing is lost and nothing is written elsewhere.
+Whoever runs the installation does the update, in this order:
+
+1. Install a DaimonApp release that accepts both bindings (the one before this change), and let every conversation cross to it.
+2. Update DMK to v4 or later, with the steps of `docs/dmk-naming.md` in daimon-memory-kit.
+3. Install this release.
+
+The way back is the reverse: DaimonApp first, then DMK.
+
 ### Reattach an existing native writer
 
 For a qualified shared-daemon handoff, the successor can attach its collector

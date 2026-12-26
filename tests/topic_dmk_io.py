@@ -63,6 +63,7 @@ class TopicDmk(unittest.TestCase):
             out = self.root / f'out-{taken}.json'
             r = run('bind', '--from', source, '--harness', 'codex', '--out', out)
             self.assertEqual(r.returncode == 0, taken, r.stderr)
+            self.assertEqual('needs DMK v4 or later' in r.stderr, not taken, r.stderr)
             if taken:
                 self.assertEqual(json.loads(out.read_text())['schema'], schema)
 

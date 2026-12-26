@@ -67,8 +67,11 @@ function recallRequest(args) {
 async function memoryBinding(body, selection) {
   const bytes = await privateBytes(selection.bindingFile, 16 * 1024);
   const config = JSON.parse(bytes);
-  if (config?.schema !== 'dmk.deep-recall.binding/v1'
-      || config.being_ref !== body.beingRef || config.body_ref !== selection.bodyRef
+  if (config?.schema !== 'dmk.deep-recall.binding/v1') {
+    throw new Error('This DaimonApp needs DMK v4 or later, and the memory binding is of another version: '
+      + 'whoever runs this installation updates DMK (docs/tribal-deployment.md)');
+  }
+  if (config.being_ref !== body.beingRef || config.body_ref !== selection.bodyRef
       || !Array.isArray(config.pools) || !config.pools.length || config.pools.length > 8
       || !config.pools.every(item => typeof item.name === 'string' && POOL.test(item.name))) {
     throw new Error('Shared memory differs from the selected being or body');

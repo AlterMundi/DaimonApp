@@ -18,7 +18,7 @@
       "key": "attention"
     },
     {
-      "match": "^dmk-|memory",
+      "match": "^(hmk|dmk)-|memory",
       "key": "memory"
     },
     {

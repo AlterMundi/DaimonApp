@@ -239,6 +239,9 @@ fn memory_and_home_custody_check_the_binding() {
             &json!({ "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": "body-1" }),
         );
         assert_eq!(checked.is_ok(), taken, "{schema}");
+        if let Err(said) = checked {
+            assert!(said.contains("needs DMK v4 or later"), "{said}");
+        }
     }
 
     let grant = |topic: &str, expires: i64| {
@@ -545,6 +548,16 @@ fn the_standing_text_follows_the_final_offer() {
     assert_eq!(theirs.bodies(), full.bodies());
     assert!(theirs.curates());
     assert_eq!(composer.standing(&theirs), text);
+
+    // One of an older DMK: the session goes on, and is told that it has no memory and why.
+    let good = std::fs::read_to_string(&binding).expect("binding");
+    std::fs::write(&binding, good.replace("binding/v1", "binding/v0")).expect("older");
+    let without = composer.standing(&offer());
+    assert!(without.contains("NO MEMORY now"), "{without}");
+    assert!(without.contains("needs DMK v4 or later"), "{without}");
+    assert!(!without.contains("DMK: read with"), "{without}");
+    std::fs::write(&binding, good).expect("binding");
+    assert_eq!(composer.standing(&offer()), text);
 
     let mut recall_taken = offer();
     recall_taken.leave_out("dmk", "taken");

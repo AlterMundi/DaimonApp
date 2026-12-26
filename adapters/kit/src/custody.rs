@@ -315,6 +315,10 @@ fn topic(conversation: &ConversationId, chat_id: i64) -> Option<i64> {
     topic.parse().ok().filter(|t| *t > 0)
 }
 
+/// Why there is no memory when the kit was not updated first: what is missing and who can do it.
+const NEEDS_DMK: &str = "this DaimonApp needs DMK v4 or later, and the memory binding is of another \
+    version: whoever runs this installation updates DMK (docs/tribal-deployment.md)";
+
 fn dmk(v: &Value, being_ref: &str, body_ref: &str) -> Result<(), String> {
     let pool = |p: &Value| {
         p["name"].as_str().is_some_and(|n| {
@@ -324,9 +328,9 @@ fn dmk(v: &Value, being_ref: &str, body_ref: &str) -> Result<(), String> {
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c))
         })
     };
+    require(v["schema"] == "dmk.deep-recall.binding/v1", NEEDS_DMK)?;
     require(
-        v["schema"] == "dmk.deep-recall.binding/v1"
-            && v["being_ref"] == being_ref
+        v["being_ref"] == being_ref
             && v["body_ref"] == body_ref
             && v["pools"]
                 .as_array()

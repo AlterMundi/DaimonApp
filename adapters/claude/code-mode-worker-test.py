@@ -156,7 +156,7 @@ class Worker(unittest.TestCase):
                     module.mcp_options(profile, Path(root), False)
                     self.assertEqual(json.loads((Path(root) / "dmk-binding.json").read_text())["schema"], schema)
                 else:
-                    with self.assertRaisesRegex(ValueError, "differs from the selected body"):
+                    with self.assertRaisesRegex(ValueError, "needs DMK v4 or later"):
                         module.mcp_options(profile, Path(root), False)
 
     def test_console_config_follows_the_serving_release_through_a_stable_link(self):
