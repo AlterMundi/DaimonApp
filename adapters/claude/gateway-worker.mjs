@@ -284,12 +284,15 @@ async function sharedDmkBinding(profile) {
 }
 
 /** Earlier bytes are only compared, never served, so their schema may be one that this release no longer reads. */
-async function earlierDmkBindings(profile) {
-  return Promise.all((profile.dmkResumeBindings ?? []).map(async file => {
+async function earlierDmkBindings(profile, current) {
+  if (!profile.dmkResumeBindings) return [];
+  const pools = JSON.stringify(JSON.parse(current).pools);
+  return Promise.all(profile.dmkResumeBindings.map(async file => {
     const bytes = await privateBytes(file, 16 * 1024);
     const binding = JSON.parse(bytes);
-    if (binding?.being_ref !== profile.body.beingRef || binding.body_ref !== profile.sharedDmk.bodyRef) {
-      throw new Error('An earlier shared DMK differs from selected body or being');
+    if (binding?.being_ref !== profile.body.beingRef || binding.body_ref !== profile.sharedDmk.bodyRef
+        || JSON.stringify(binding.pools) !== pools) {
+      throw new Error('An earlier shared DMK differs from selected body, being or pools');
     }
     return bytes;
   }));
@@ -1378,12 +1381,12 @@ async function main() {
     }
     const { query, createSdkMcpServer, tool } = await import(pathToFileURL(profile.sdk));
     const expectedBody = profile.body;
-    const [binding, skills, foundation, guidance, messaging, homePublisher, earlierBindings] = await Promise.all([
+    const [binding, skills, foundation, guidance, messaging, homePublisher] = await Promise.all([
       sharedDmkBinding(profile), sharedSkillInventory(profile.sharedSkillsDirectory), matrixFoundation(profile),
       bodyGuidance(profile, fullAccess), matrixMessaging(profile, fullAccess),
       fullAccess ? homePublisherRegistration(profile.homePublisher, topicId, profile.home) : undefined,
-      earlierDmkBindings(profile),
     ]);
+    const earlierBindings = await earlierDmkBindings(profile, binding);
     if (binding || skills.names.length) scratch = await mkdtemp(join(tmpdir(), 'daimon-claude-'));
     const sharedDmk = binding ? await sharedDmkServer(profile, binding, scratch) : undefined;
     const sharedSkills = skills.names.length

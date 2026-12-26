@@ -347,7 +347,7 @@ automatic memory and dreaming are disabled for this route.
 `command` has at most 16 words. A session's scope covers the command and the
 binding's bytes. After a DMK upgrade changes either, list the earlier commands
 in `dmkResumeCommands` and private copies of the earlier binding files in
-`dmkResumeBindings` (at most four of each, for the same being and body): the
+`dmkResumeBindings` (at most four of each, for the same being, body and pools): the
 sessions recorded under them keep resuming.
 The worker submits signed text literally. The CLI does not expand file
 mentions or dispatch slash commands from Matrix originals.
