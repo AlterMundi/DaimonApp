@@ -158,6 +158,30 @@ fn background_tasks_are_reported_and_a_notification_ends_its_task() {
     assert_eq!(background(&none), vec![Vec::<String>::new()]);
 }
 
+/// The frame of a command that ran in the turn itself and was cut with it, as
+/// 2.1.354 sends it. Taken for a wake, the next report of the background would
+/// have two turns it could be of, and be kept.
+#[test]
+fn the_end_of_a_command_of_the_turn_wakes_nobody() {
+    let mut sdk = Sdk::default();
+    sdk.background_frame(&json!({
+        "type": "system", "subtype": "background_tasks_changed",
+        "tasks": [{ "task_id": "b1", "task_type": "local_bash", "description": "Tick" }],
+    }));
+    for status in ["stopped", "completed"] {
+        let ended = sdk.background_frame(&json!({
+            "type": "system", "subtype": "task_notification", "task_id": "f1", "tool_use_id": "toolu_f",
+            "status": status, "summary": "Wait 20 seconds", "output_file": "", "duration_ms": 6811,
+        }));
+        assert!(ended.is_empty() && !sdk.woken, "{ended:?}");
+    }
+    let woke = sdk.background_frame(&json!({
+        "type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": "toolu_b",
+        "status": "completed", "output_file": "/tmp/b1.output",
+    }));
+    assert!(matches!(woke.first(), Some(Native::Woken(Some(t))) if t == "toolu_b"));
+}
+
 /// Claude's process dies while the adapter lives: its background tasks
 /// died with it, and the core is told before the process is gone.
 #[test]

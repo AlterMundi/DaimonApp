@@ -17,6 +17,8 @@ H7. A turn that begins while Codex is asked what it runs is not missed.
 H8. Work that wakes the harness at any moment of the minute after "Stopped" is
     found and ended: at once over, at work, or deaf to the interrupt.
 H9. A new worker under a Stop confirms it anew, and says nothing twice.
+H10. A turn waits for a command of its own, and is stopped there or ends: the
+    report of what an earlier turn left in the background is given, not kept.
 
 usage: stop_own_turn.py <daimon-test-entry> <daimon-reference-adapter>
 (the other binaries are taken from beside them)
@@ -224,6 +226,23 @@ def new_worker(route):
         x.goes_on()
 
 
+def command_of_the_turn(route, stop):
+    with Topic(route) as x:
+        x.say(f'Go [fixture:background=15000,wake_text={REPORT}]')
+        wait('the answer', lambda: x.texts('Go'))
+        x.say(f'Wait for it [fixture:slow={60000 if stop else 1000},own_command]')
+        if stop:
+            wait('its turn', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+            time.sleep(1)
+            assert 'still running in the background: work (local_bash)' in x.stopped(), x.told()
+            x.goes_on()
+        else:
+            wait('its answer', lambda: x.texts('Wait for it'))
+        assert not x.own_turns(), 'the background ended too early: this shows nothing'
+        wait('its report', lambda: x.reported() or x.texts('was kept and not sent'), 30)
+        assert len(x.texts(REPORT)) == 1 and not x.texts('was kept and not sent'), 'the report was kept and not sent'
+
+
 def at_any_moment():
     """Side by side: each waits for its own moment."""
     ones = [(r, how, round(random.uniform(4, 60), 2)) for r in (*CLAUDE, 'codex') for how in ('quick', 'at work', 'deaf')]
@@ -249,5 +268,7 @@ if __name__ == '__main__':
           for r in (*CLAUDE, 'codex')),
         ('H7 codex: a turn begins meanwhile', lambda: begins_between('codex')),
         *((f'H9 {r}: a new worker', lambda r=r: new_worker(r)) for r in SERVED),
+        *((f'H10 {r}: a command of the turn {"is stopped" if s else "ends"}, and a report comes', lambda r=r, s=s: command_of_the_turn(r, s))
+          for r in CLAUDE for s in (True, False)),
         ('H8 a wake at any moment after the Stop, on each route', at_any_moment),
     ])

@@ -889,6 +889,12 @@ impl Sdk {
             let i = self.over.iter().position(|task| task.id == id)?;
             Some(self.over.remove(i))
         });
+        // Claude tells the end of a command of the turn itself the same way,
+        // cut or not (seen with 2.1.354): it was in no list and has no file.
+        // It wakes nobody.
+        if task.is_none() && v["output_file"] == "" {
+            return out;
+        }
         let heard = task.as_ref().is_some_and(|t| self.heard(t));
         if !heard && v["owned_by_subagent"] != true {
             self.woken = true;
