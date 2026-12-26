@@ -45,9 +45,9 @@ def record(x, steps, note, seen=True):
     if not seen:
         return steps.append({'at': time.strftime('%H:%M:%SZ', time.gmtime()), 'step': note})
     originals = [{k: o[k] for k in ('text', 'outcome', 'answers', 'attempts')} for o in x.observe()['originals']]
-    turns = [{k: t.get(k) for k in ('id', 'state', 'result')} for t in x.observe()['turns']]
+    turns = [{k: t.get(k) for k in ('id', 'state', 'result', 'originals', 'continuation', 'started_at', 'finished_at')} for t in x.observe()['turns']]
     steps.append({'at': time.strftime('%H:%M:%SZ', time.gmtime()), 'step': note, 'sent': [m.get('text') for m in list(x.bot.sent)],
-                  'originals': originals, 'turns': turns})
+                  'originals': originals, 'turns': turns, 'kept': [k for c in x.observe()['conversations'] for k in c['kept_texts']]})
 
 
 def twice(x, ask, note):

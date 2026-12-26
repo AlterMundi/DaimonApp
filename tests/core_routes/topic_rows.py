@@ -182,15 +182,28 @@ def answered_once(route):
         asked_and_cut(x)
 
 
-def paused_meanwhile(x, ask=fixture_words, note=lambda what, seen=True: None, window=12, pause=2):
+def paused_meanwhile(x, ask=fixture_words, note=lambda what, seen=True: None, window=12, pause=2, behind=0, writes=True):
     """The person pauses everything during a turn and writes in that topic.
     `stop_all_real.py` runs this with a real harness. The row is written here,
-    in the store of this installation, as the Gateway writes it."""
+    in the store of this installation, as the Gateway writes it. `behind`:
+    a command of so many seconds is left in the background before, to end in
+    the window; it writes one line a second, so its life is seen from outside.
+    Not `writes`: the person says nothing in the window."""
+    ticks = x.root / 'ticks'
+
+    def ticked():
+        lines = ticks.read_text().split() if ticks.exists() else []
+        return f'{len(lines)} of {behind}, the last {time.time() - float(lines[-1]):.0f} s ago' if lines else 'none'
+
     def stands():
         with contextlib.closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as db:
             return (db.execute('SELECT state FROM pause_receipts').fetchone() or [None])[0]
     x.say(ask('Answer with this one word and nothing else: BRIDGE', 'reply=BRIDGE'))
     wait('the first answer', lambda: settled(x, 'BRIDGE') and words(x, 'BRIDGE'))
+    if behind:
+        x.say(ask(f'Run this in the shell in the background, and do not wait for it: `for i in $(seq {behind}); do date +%s >> {ticks}; sleep 1; done`. '
+                  'Answer at once with this one word and nothing else: READY', f'background={behind * 1000},reply=READY'))
+        wait('it is left in the background', lambda: words(x, 'READY') and settled(x, 'READY'))
     x.say(ask('Run `sleep 20` in the shell, in the foreground, and wait for its end. Then answer with this one word and '
               'nothing else: LANTERN', 'slow=6000,reply=LANTERN'))
     wait('the turn at work', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
@@ -201,16 +214,22 @@ def paused_meanwhile(x, ask=fixture_words, note=lambda what, seen=True: None, wi
     with contextlib.closing(sqlite3.connect(x.root / 'flag.sqlite', timeout=10)) as db, db:
         db.execute("INSERT INTO pauses(id, person, at, until) VALUES('trial', '100', ?, ?)", (now, until))
     wait('it stopped', lambda: stands() in ('stopped', 'mute'), window)
-    note(f'its entry says {stands()}')
-    x.say(ask('Answer with this one word and nothing else: MEADOW', 'reply=MEADOW'))
-    wait('the person is answered', lambda: words(x, 'MEADOW'), window)
-    assert time.time() * 1000 < until, 'the answer came after the end: this shows nothing'
-    note('the person was answered')
+    note(f'its entry says {stands()}; lines of the background: {ticked()}')
+    if writes:
+        x.say(ask('Answer with this one word and nothing else: MEADOW', 'reply=MEADOW'))
+        wait('the person is answered', lambda: words(x, 'MEADOW'), window)
+        assert time.time() * 1000 < until, 'the answer came after the end: this shows nothing'
+        note('the person was answered')
     turns = len(x.observe()['turns'])
     while time.time() * 1000 < until - 500:
-        assert len(x.observe()['turns']) == turns and not words(x, 'LANTERN'), 'something began by itself'
+        now = len(x.observe()['turns'])
+        # The end of the background may wake the harness: that is noted, not refused.
+        assert not words(x, 'LANTERN') and (now == turns or behind), 'something began by itself'
+        if now != turns:
+            turns = now
+            note(f'a turn began in the window; its entry says {stands()}; lines of the background: {ticked()}')
         time.sleep(0.3)
-    note('nothing else began until the end')
+    note(f'the window ends; its entry says {stands()}; lines of the background: {ticked()}')
     wait('its answer', lambda: words(x, 'LANTERN') and settled(x, 'LANTERN'))
     time.sleep(3)
     note('the turn that was cut is done')
