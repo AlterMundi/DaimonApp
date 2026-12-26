@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
-    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Server, Transport, Waited,
+    Backend, End, Kit, Msg, Native, Offer, OpenReq, Proc, Runs, Server, Transport, Waited,
 };
 use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
 use daimon_core::ids::ConversationId;
@@ -148,6 +148,8 @@ struct Acp {
     /// The owner's accounts (Antigravity), and why none served last.
     accounts: Option<Accounts>,
     refusal: Option<Refusal>,
+    /// The agent refused to open the session as nobody is signed in.
+    unsigned: bool,
     proc: Option<Proc>,
     session: String,
     workspace: PathBuf,
@@ -482,6 +484,12 @@ impl Acp {
         self.outside = None;
         self.own_messages.clear();
         self.load(kit, cwd, START)
+    }
+
+    /// ACP has a code of its own for that nobody is signed in.
+    fn not_opened(&mut self, asked: &str, e: &Value) -> String {
+        self.unsigned = e["code"] == -32000;
+        format!("{asked}: {e}")
     }
 
     /// Starts the agent, with the session.
@@ -868,13 +876,12 @@ impl Backend for Acp {
                 return Err("the agent cannot load a session".into());
             }
             self.session.clone_from(id);
-            self.reload(kit, &req.workspace)
-                .map_err(|e| format!("session/load: {e}"))?;
+            let loaded = self.reload(kit, &req.workspace);
+            loaded.map_err(|e| self.not_opened("session/load", &e))?;
         } else {
             let (params, offer) = self.session_params(kit, &req.workspace);
-            let r = self
-                .call(kit, "session/new", &params, START)
-                .map_err(|e| format!("session/new: {e}"))?;
+            let r = self.call(kit, "session/new", &params, START);
+            let r = r.map_err(|e| self.not_opened("session/new", &e))?;
             self.session = r["sessionId"]
                 .as_str()
                 .ok_or("session/new returned no session")?
@@ -903,6 +910,10 @@ impl Backend for Acp {
         self.revive(kit).map(|()| true)
     }
 
+    fn no_account(&self) -> bool {
+        self.unsigned
+    }
+
     fn refusal(&self) -> (RefusalReason, Option<u64>) {
         self.refusal.unwrap_or((RefusalReason::Unavailable, None))
     }
@@ -924,6 +935,27 @@ impl Backend for Acp {
     fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
         self.held = Some(text.to_string());
         Ok(())
+    }
+
+    /// An agent over ACP tells of its prompts and tool calls, and of nothing
+    /// that outlives them: what it was allowed to leave in the background is
+    /// taken to run until its process ends.
+    fn runs(&mut self, _kit: &mut Kit) -> Runs {
+        let mut runs = Runs::default();
+        if self.proc.is_none() {
+            return runs;
+        }
+        if self.prompt.is_some() || self.held.is_some() || self.outside.is_some() {
+            runs.works = Some("the agent is in a turn".into());
+        } else if !self.granted.is_empty() || !self.own_daemons.is_empty() {
+            runs.works = Some("a tool of the agent whose end it did not tell".into());
+        }
+        let mut left = self.left.iter().chain(&self.now);
+        if left.any(|l| l.unfinished || !l.daemons.is_empty()) {
+            runs.background =
+                vec!["work of an earlier turn whose end the agent does not tell".into()];
+        }
+        runs
     }
 
     fn interrupt(&mut self, _kit: &mut Kit) {

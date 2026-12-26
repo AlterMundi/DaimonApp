@@ -33,7 +33,6 @@ BINDING = 'dm.home-dac-publisher/v1'
 SURFACES = ('web', 'holodeck')
 ACTIONS = {'publish': 'home.publish', 'set-visibility': 'home.set-visibility'}
 LIMIT = 65536
-MAX_LIFETIME = 30 * 86400
 
 
 def check(condition, status, reason):
@@ -114,7 +113,8 @@ class HomePublisher:
         check(isinstance(grant, dict) and grant.get('schema') == GRANT
               and grant.get('authority') == authority(self.config, self.provider)
               and type(grant.get('human')) is int and grant['human'] == self.provider.human
-              and type(grant.get('expires')) is int and now < grant['expires'] <= now + MAX_LIFETIME,
+              # Without an end, which is how it is issued, it stands until `revoke`.
+              and ('expires' not in grant or type(grant['expires']) is int and now < grant['expires']),
               401, 'publisher_credential_unavailable')
         # The grant names one topic. Another topic on the same host is refused
         # before any Home request, even for the same being.
@@ -122,21 +122,22 @@ class HomePublisher:
         self.owned_topic(topic)
         return grant
 
-    def enroll(self, topic, output, seconds, label='Home publisher'):
+    def enroll(self, topic, output, seconds=None, label='Home publisher'):
         check(self.enabled, 404, 'home_publisher_not_configured')
         if (not isinstance(label, str) or not 1 <= len(label) <= 64 or any(ord(c) < 32 for c in label)
-                or type(seconds) is not int or not 60 <= seconds <= MAX_LIFETIME):
-            raise ValueError('Bounded label and lifetime required')
+                or seconds is not None and (type(seconds) is not int or seconds < 60)):
+            raise ValueError('Bounded label required, and a lifetime of a minute or more where one is given')
         output = Path(output)
         if not output.is_absolute() or output.exists() or output.is_symlink():
             raise ValueError('Select a new absolute private publisher credential file')
         self.owned_topic(topic)
         token = secrets.token_urlsafe(32)
         ident = hashlib.sha256(token.encode()).hexdigest()
+        ends = {} if seconds is None else {'expires': int(time.time()) + seconds}
         grant = {'schema': GRANT, 'topic': topic, 'label': label, 'human': self.provider.human,
-                 'authority': authority(self.config, self.provider), 'expires': int(time.time()) + seconds}
+                 'authority': authority(self.config, self.provider), **ends}
         credential = {'schema': CREDENTIAL, 'topic': topic, 'authorization': 'HomePublisher ' + token,
-                      'expires': grant['expires'], 'grant_id': ident}
+                      'grant_id': ident, **ends}
         record = self.root / (ident + '.json')
         write_json(record, grant)
         try:
@@ -155,7 +156,7 @@ class HomePublisher:
             record.unlink()
             sync_directory(self.root)
             raise
-        return {'grant_id': ident, 'topic': topic, 'expires': grant['expires']}
+        return {'grant_id': ident, 'topic': topic, **ends}
 
     def revoke(self, ident):
         if not self.enabled or not re.fullmatch(r'[a-f0-9]{64}', ident):
@@ -230,7 +231,7 @@ def main(argv=None):
     enroll = commands.add_parser('enroll')
     enroll.add_argument('topic')
     enroll.add_argument('output', type=Path)
-    enroll.add_argument('--seconds', type=int, default=7 * 86400)
+    enroll.add_argument('--seconds', type=int, help='An end of its own; none: it stands until revoked')
     revoke = commands.add_parser('revoke')
     revoke.add_argument('grant_id')
     args = parser.parse_args(argv)

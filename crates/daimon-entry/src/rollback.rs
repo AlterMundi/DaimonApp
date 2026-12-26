@@ -7,6 +7,13 @@
 //! settings, and has no operation for a durable publication hold (#1829).
 //! Nothing is written: the core store is read from a private copy, without outputs. What
 //! cannot be inspected is an error, never a pass. Exit 0 when nothing blocks.
+//!
+//! Between two releases that `current` may name ([`STATE`] 1 or later) the
+//! question has two halves, asked by `scripts/topic/start-topic` with the
+//! entry stopped: whether the next one reads this conversation, which it
+//! tries itself (`takes-over`), and whether the one that wrote it left what
+//! the next one would read wrong without an error (`rollback-check --for N`,
+//! N being what the next one says of itself).
 
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
@@ -45,12 +52,41 @@ const NEW_SETTINGS: [&str; 14] = [
     "opened_by_itself",
 ];
 
+/// The same since number 2 of [`STATE`]: one project for each conversation
+/// (#1784). `scripts/topic/releases.py` has them too.
+const PROJECT_SETTINGS: [&str; 4] = [
+    "projects_registry",
+    "project",
+    "project_conversations",
+    "project_rest_ms",
+];
+
+/// What this release leaves in a conversation that an earlier one reads wrong
+/// without an error. A change that adds to it takes the next number, and its
+/// blocker in [`check`] counts for the ones below that number:
+/// 1. every blocker of [`check`] that names no number;
+/// 2. the conversations kept for projects (#1784), whose open work it does not
+///    see;
+/// 3. a memory binding that DMK v4 converted: it refuses that schema, and its
+///    sessions would go on with no memory and no word of it.
+const STATE: u32 = 3;
+
 pub(crate) fn cli(args: &[String]) -> i32 {
-    let Some(path) = args.first() else {
-        eprintln!("usage: daimon-entry rollback-check <config.json>");
-        return 2;
+    let (path, reads) = match args {
+        [path] => (path, 0),
+        [path, flag, n] if flag == "--for" && n.parse::<u32>().is_ok() => {
+            (path, n.parse().unwrap_or(0))
+        }
+        _ => {
+            eprintln!("usage: daimon-entry rollback-check <config.json> [--for N]");
+            return 2;
+        }
     };
-    let found = check(Path::new(path)).and_then(|b| Ok((b, notes(Path::new(path))?)));
+    if reads >= STATE {
+        println!("{}", json!({ "ok": true, "blockers": [] }));
+        return 0;
+    }
+    let found = check(Path::new(path), reads).and_then(|b| Ok((b, notes(Path::new(path))?)));
     match found {
         Ok((blockers, notes)) => {
             let ok = blockers.is_empty();
@@ -65,6 +101,77 @@ pub(crate) fn cli(args: &[String]) -> i32 {
             println!("{}", json!({ "ok": false, "error": e }));
             1
         }
+    }
+}
+
+/// `daimon-entry takes-over CONFIG`: whether this release serves the
+/// conversation as its files are now. It starts nothing and writes nothing
+/// there: the store is opened in a private copy, also while its entry runs.
+pub(crate) fn takes_over_cli(args: &[String]) -> i32 {
+    let [path] = args else {
+        eprintln!("usage: daimon-entry takes-over <config.json>");
+        return 2;
+    };
+    let read = takes_over(Path::new(path));
+    let ok = read.is_ok();
+    println!(
+        "{}",
+        json!({ "ok": ok, "state": STATE, "error": read.err() })
+    );
+    i32::from(!ok)
+}
+
+/// The files of the release that a text of the Topic names, as `{release}/X`,
+/// and that this release does not have.
+fn missing(text: &str, release: &Path) -> Vec<String> {
+    let named = text.split(daimon_core::release::RELEASE).skip(1);
+    let end = |c: char| c.is_whitespace() || "\"\\,:;'".contains(c);
+    let files = named.filter_map(|t| t.strip_prefix('/')?.split(end).next());
+    let lost = files.filter(|f| !f.is_empty() && !release.join(f).exists());
+    lost.map(String::from).collect()
+}
+
+fn takes_over(path: &Path) -> Result<(), String> {
+    let config = Config::read(path)?;
+    let settings = std::sync::Arc::new(crate::settings::Settings::open(&config.dir)?);
+    let launcher = crate::EntryLauncher::of(&config, &settings)?;
+    let release = daimon_core::release::dir().ok_or("this program is of no release")?;
+    let lists = launcher
+        .adapters
+        .values()
+        .filter_map(|a| a.mcp_servers.as_deref());
+    for file in lists.chain([path]) {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if let Some(lost) = missing(&text, &release).first() {
+            return Err(format!(
+                "{} names {lost}, which it does not have",
+                file.display()
+            ));
+        }
+    }
+    for (harness, adapter) in &launcher.adapters {
+        if !adapter.program.is_file() {
+            let program = adapter.program.display();
+            return Err(format!("no adapter of {harness}: {program}"));
+        }
+    }
+    launcher.check()?;
+    if let Some(file) = &config.relay_secret {
+        media::secret(file)?;
+    }
+    crate::operator::control_secret(&config)?;
+    if let Some(role) = &config.role {
+        role.duties()?;
+    }
+    crate::body::check(&config)?;
+    crate::seed_text(&config)?;
+    alert_store::load(&config)?;
+    let bound = core_view(&config, &[])?.bound;
+    match bound.filter(|h| !launcher.adapters.contains_key(h)) {
+        Some(h) => Err(format!(
+            "the conversation is on {h}, which is not configured"
+        )),
+        None => Ok(()),
     }
 }
 
@@ -83,15 +190,23 @@ fn refused_settings(raw: &Value) -> Vec<String> {
         .filter(|k| raw.get(**k).is_some())
         .map(|key| (*key).to_string())
         .chain((NEW_CORE_SETTINGS.iter().filter(|k| core(k))).map(|key| format!("core.{key}")))
-        .map(|key| format!("remove `{key}` from the configuration"))
+        .map(|key| remove(&key))
         .collect()
+}
+
+fn project_settings(raw: &Value) -> Vec<String> {
+    let there = PROJECT_SETTINGS.iter().filter(|k| raw.get(**k).is_some());
+    there.map(|key| remove(key)).collect()
+}
+
+fn remove(key: &str) -> String {
+    format!("remove `{key}` from the configuration")
 }
 
 fn configuration(path: &Path) -> Result<(Value, Config), String> {
     let body = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let raw: Value = serde_json::from_slice(&body).map_err(|e| format!("bad config: {e}"))?;
-    let config = serde_json::from_value(raw.clone()).map_err(|e| format!("bad config: {e}"))?;
-    Ok((raw, config))
+    let raw = serde_json::from_slice(&body).map_err(|e| format!("bad config: {e}"))?;
+    Ok((raw, Config::read(path)?))
 }
 
 /// What does not block, and is to be known: the alerts still owed that an
@@ -117,8 +232,72 @@ fn notes(path: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// What keeps an earlier entry from taking over now.
-pub(crate) fn check(path: &Path) -> Result<Vec<String>, String> {
+/// What keeps an earlier entry, of a release that says `reads` of itself,
+/// from taking over now.
+pub(crate) fn check(path: &Path, reads: u32) -> Result<Vec<String>, String> {
+    let mut blockers = converted_bindings(path)?;
+    if reads < 2 {
+        blockers.extend(projects(path)?);
+    }
+    if reads == 0 {
+        blockers.extend(before_the_first(path)?);
+    }
+    Ok(blockers)
+}
+
+/// The memory bindings of the harnesses' MCP lists that only DMK v4 has.
+fn converted_bindings(path: &Path) -> Result<Vec<String>, String> {
+    let (_, config) = configuration(path)?;
+    let adapters = config.harness_adapters()?;
+    let lists = adapters.values().filter_map(|a| a.mcp_servers.as_deref());
+    let mut found = Vec::new();
+    for list in lists {
+        for binding in only_v4(list)? {
+            let said = format!(
+                "a memory binding of DMK v4. Take DMK back to v3 first (`step3 --back` of the host script of the DMK change), then `daimon-release use` again: {}",
+                binding.display()
+            );
+            if !found.contains(&said) {
+                found.push(said);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The recall bindings that a list names and that have v4's schema. One that
+/// cannot be read serves no release, this one neither: it blocks nothing.
+fn only_v4(list: &Path) -> Result<Vec<PathBuf>, String> {
+    let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", list.display());
+    let text = std::fs::read(list).map_err(|e| failed(&e))?;
+    let value: Value = serde_json::from_slice(&text).map_err(|e| failed(&e))?;
+    let read = |file: &Path| serde_json::from_slice::<Value>(&std::fs::read(file).ok()?).ok();
+    Ok((value["servers"].as_array().into_iter().flatten())
+        .filter(|s| s["custody"]["kind"] == "dmk_recall")
+        .filter_map(|s| s["custody"]["binding"].as_str().map(PathBuf::from))
+        .filter(|file| read(file).is_some_and(|b| b["schema"] == "dmk.deep-recall.binding/v1"))
+        .collect())
+}
+
+/// What is open in the conversations kept for projects (#1784): it would
+/// neither run nor answer it. It stays in the store, for the release that
+/// knows it.
+fn projects(path: &Path) -> Result<Vec<String>, String> {
+    let (raw, config) = configuration(path)?;
+    let mut said = project_settings(&raw);
+    let open = core_view(&config, &[])?.projects;
+    said.extend(open.into_iter().map(|(id, open)| {
+        format!(
+            "conversation {id}, kept for one project, has open work that an earlier entry does not serve: {}. Start this release and let it finish, or, while it runs, set it aside with `daimon-entry set-aside {} '{id}'`, wait for its turn to end, and only then name the earlier release (`daimon-release use`): each start of this one takes it back. Whoever asked is told, all of it stays open, and it goes on when this release is back",
+            open.join("; "),
+            path.display()
+        )
+    }));
+    Ok(said)
+}
+
+/// What an entry from before the first number reads wrong.
+fn before_the_first(path: &Path) -> Result<Vec<String>, String> {
     let (raw, config) = configuration(path)?;
     let mut blockers = refused_settings(&raw);
     // Read in the order an item moves: journal, receipt, core. Before its
@@ -416,6 +595,8 @@ struct CoreView {
     held: Vec<String>,
     /// The conversations whose goal is to go on after a cut step.
     after_a_cut: Vec<String>,
+    /// What is open in the conversations kept for projects.
+    projects: Vec<(String, Vec<String>)>,
 }
 
 /// Read from a snapshot of the store. A log without its store is an error.
@@ -492,6 +673,9 @@ fn core_view(config: &Config, keys: &[String]) -> Result<CoreView, String> {
             bound,
             held,
             after_a_cut: after_a_cut.collect(),
+            projects: (core.project_work(&home).into_iter())
+                .map(|(id, open)| (id.0, open))
+                .collect(),
         })
     })
 }

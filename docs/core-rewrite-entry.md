@@ -36,6 +36,7 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 | The session's own goal (Nicolás, 2026-12-22: "necesito a #Ratios manejando su goal como un campeón con total independencia") | The controller tools `goal_get`, `goal_set`, `goal_pause`, `goal_resume`, `goal_clear` and `goal_wait` work from the session whatever the goal's state, a paused one included, whoever paused it, from any turn of the conversation (a human's, another conversation's request, a continuation, a background return) or outside any turn. Each change is recorded with its real author (the conversation) and shown to the human in the conversation once ("The session resumed the goal (revision N). Objective: ..."): visibility is the control, not permission. A goal the session sets or resumes goes on by the one rule below (the core's stored wake, the stop hook taking it if it asks). Resuming a goal the loop brake stopped does not reset the brake's counters (the arbiter's rule): the human is told the brake still holds it. Kept: the human's Stop of the conversation holds every change until the human's `/resume`; another conversation's goal is the next row. Every refusal names its way out (the kit's text): see the goal states below |
 | Another conversation's goal (contract 1.21) | The same tools with `conversation` (a name): `goal_set`, `goal_pause`, `goal_resume`, `goal_clear`. The change goes as a consultation with a typed `goal_change`, by the direct requests below (`ask_outside`): the entry of the other conversation applies it with no model turn, shows it once in its topic ("#Alpha set the goal of this conversation (revision N). Objective: ..."), records the asking conversation as its author, never the person, and what came of it returns to whoever asked as one message. **Who may**: every conversation of the person's, on their message or goal or on its own, by their standing grant (the old engine's `goal_delegations`, scope `owned_sessions`, held per person: 99 changes from 5 topics to 16). Visibility is the control: each change is shown in the topic it changes and is in the core's event log (`goal_changed`, with `by`). `coordinates: false` in an entry's configuration takes it from that conversation, only by the person's decision: it then needs their message or goal behind each change. On somebody else's words (another person's, or what the person forwarded) it is refused `no_authority`: in their turn, in the return of what was asked for them, in every later turn, the goal's own included, and outside a turn, until the person writes in that conversation, or another one asks it something on a message of theirs. What they do with its goal does not lift it, and `/goal` says so in its answer. A turn that heard the person and somebody else, in either order, counts as somebody else's: the person's next message, in a turn without the other's, clears it, and the refusal tells the model so in a sentence it can pass on. What was asked for them keeps their authorship (`Consultation.effective_author`), also in the conversation that was asked, of this entry or another (`Author::Session.words`); `Consultation.also_for` where the person's message was in that turn too). So does an answer: one made while whoever was asked acted for somebody else is received as theirs (`Consultation.answered_for`; in the ledger, `"words": "another"` in the event), also when it joins a turn that the person opened. **Known limit**: the entries of core-a8237b88, core-e2451a5a and before, and the old engine, neither write nor pass on that mark. After one hop through one of them (a mixed fleet, or a rollback of one entry) a request made for somebody else reads as the asking topic's own, and may change a goal. **What stays**: a goal the person paused is not resumed, replaced or completed by another topic, and nothing changes in a conversation the person stopped; the answer says why and how the person lifts it. **The one exception**: the entry with the `general` role resumes a goal the person paused when the turn that asks reads their own messages and nothing else: with another conversation's answer or a batch in it, whichever came first, or in a turn of the general's goal, it is refused, and their message is given to the general again, alone and with nothing steered into it, in the next turn, once per message (`Original.again`, `Consultation.shared_turn`; the declined report carries `person_paused_at`). That turn is told that only the resume is left, and the core refuses its other tools there, `goal_get` of another conversation too; it is given what the person wrote in the general after that message, since the last word is theirs. To read the goal first costs the person nothing: the turn that the answer opens is refused, and the message that asked for that look is given again. A Stop of the general, or a pause of theirs later than the message, cancels it, and so does a Stop of theirs on the other conversation after the message, though they lift it themselves; the message counts from when the door took it (`SurfaceEnvelope.taken_at`), also if the general was down. `if_revision` does not hold back that resume. An earlier release of the core does not know `Original.again` and would give the whole message as new: go back only with none waiting or in a turn: `rollback-check` names it. The request then says who asked and through where (`Consultation.person_asked`; `person_asked` in the ledger's author), and the topic shows it ("#Alpha resumed the goal of this conversation, asked by Ada, through Telegram (revision N). ..."). Not on a heartbeat, a voice dialogue's batch, a workflow's result or what comes back of an earlier request, not from another topic, not for another person, and never where the person stopped the conversation. Set, complete and pause stay refused there too. An entry of an earlier release ignores the mark and declines as before. A pause the session made of its own goal, or that another topic made, does not hold it. The loop brake is not lifted. A conversation of the old engine, or an entry before 1.21, gets the same change in words, as an ordinary request its own session decides. A Stop of whoever asked withdraws what was not taken yet. Tests `crates/daimon-core/tests/topic_goal.rs`; journey `tests/core_journeys/j_topic_goal.py` |
 | Another conversation's goal, read first (contract 1.26) | `goal_get` with `conversation` returns, as a message, how that goal stands and at which revision, and shows nothing there; the other goal tools take `if_revision` and change nothing when the goal moved on. The same rule of who may. What the heartbeat's messaging lane brings (author `module:heartbeat messages`) is what others wrote, and so may be what a voice dialogue, a workflow's result or an inbox brings (author `module:return, on somebody else's words`): until the paired human writes again, the conversation changes nobody's goal on it |
+| Reading a topic's earlier history (`topic_history`) | The `history` tool, on every harness: the conversation's own record in the core's store, its earlier sessions included ([core-spec](core-spec.md), *A conversation's own record*). Reading another of the daimon's conversations is not in it: `consult` asks that one |
 | The operator's pause of a goal (the old engine's `goal maintenance`) | `daimon-entry goal-pause ENTRY.json --id ID --reason TEXT --for SECONDS` (1 to 3600), or `POST /v1/goal-pause` with the entry's `control_secret`. In one commit the active goal is paused and the journal keeps the id, the reason, the time and the goal's revision (mark `goal-pauses`, 64 kept). A running turn finishes. The goal goes on by itself at the deadline, also after a restart, or with `--restore`; the Topic is told both ways. A goal that anybody changed meanwhile is left as it is (`superseded`). The same id changes nothing again, another content under it is refused, and one pause is open at a time. `--id ID` alone reads it. `rollback-check` names a pause that is not over, because an earlier release would not end it |
 | An arbiter | `arbiter: {"daily_requests_per_caller"?, "weekly_requests_per_caller"?}` makes the conversation one: it answers each request once, asks nobody and has no goal. What each conversation asked is counted per UTC day and week (from Monday) from the originals it keeps, and `/status` tells it. A request over the quota is declined at once with no turn, the topic shows it, and whoever asked reads when the quota opens |
 | Agreements of the project | The adapter option `--option work-record=FILE` names the owner's file `{"root", "command", "timeout_seconds"?}` of the project's work record (daimon-matrix `specs/work-record.md`; the `record/` at or above the session's folder comes first). A turn that serves another conversation's request shows its open agreements as data, and the tool `record_add` records a new one in one call. One that cannot be read shows nothing. The adapter's environment is empty: a command that needs `HOME` gets it with `env HOME=...` |
@@ -725,6 +726,123 @@ not touch. `GET /v1/health` has the latest receipt and what is pending under
 An earlier entry refuses `direction`: `rollback-check` names it. The receipts are
 lost there, not the work (`tests/core_routes/direction_checks.py` takes a
 conversation there and back when it is given an earlier release).
+## The host's projects (#1914, `src/project.rs`)
+
+`projects_registry` names one owner-held JSON file (a regular file only its
+owner can write), the same for every entry of the host and read at each use: a
+project is added, renamed or removed with no restart.
+
+```json
+{"schema": "daimon.projects/v1", "projects": [{
+  "id": "my-project", "aliases": ["My Project"],
+  "repository": "https://github.com/ORG/my-project.git", "ref": "main",
+  "source": "/path/to/a/local/clone",
+  "compare": ["scripts/check_direction.py"]}]}
+```
+
+`source` is any local clone, and is only read. What it lacks is fetched into a
+bare repository of the entry's own, `projects/ID.git` in its directory, which
+borrows the clone's objects: the command a session is given to read a file
+names that one, where every commit is. One fetch brings at most 512 MB, what it
+leaves when it is cut is removed, and a repository of more than 1 GB is begun
+again. `compare` (optional) lists paths whose change makes the
+guide change though the map does not link them; they are never read or run. A
+list that is not valid is used for nothing and is named in the refusal.
+`map_from` (optional) names the listed project whose guide holds this one's
+map, when the map is in another repository: the guide is then this project's
+own files at its commit and that project's guide at its own, the revision is
+written `COMMIT+PROJECT@COMMIT`, and both are compared. One level only. It is
+the owner's word: a link to another repository is never followed, and without
+`map_from` it is told as a gap.
+
+What the guide is, the project declares: `AGENTS.md`, `NORTE.md` and the
+relative links of `NORTE.md` (a link with `#section` is the block that governs,
+and what that block links is compared and named). A session is given at most
+48 KiB, governing parts first; what does not fit is named with the command that
+reads it at that commit. A symbolic link, a path outside the repository, a file
+that is not text and a missing one are not given, and are told as gaps.
+
+A project's repository is not trusted to speak for anybody. Its text is indented
+under the entry's own lines, whatever it uses to end a line, and its names are
+written with their control and invisible characters escaped, at most 200 bytes
+each. All the gaps take at most 4 KiB and at most 20 changed files are named;
+the entry keeps at most 256 KiB of a guide while it reads it. What git complains
+of goes to the service's log, not to the session.
+
+`consult` and `register_worker` take `project`, and a session of the old engine
+names it in the first line of its request, `[project: ID]`. What happens with a
+request about a project is in *One project for each conversation* below.
+
+| State | Way out |
+|---|---|
+| Unknown project | Refused, or answered to another entry's request, with the known ids: ask again |
+| The list is missing, invalid or not the owner's | The same refusal says why; turns of a conversation that has a project go on, `UNVERIFIED` |
+| The origin does not answer | The last commit here is given, `UNVERIFIED`; it is asked again after a minute |
+| No `NORTE.md`, or one still to be completed | The guide is what there is, and the gap is told |
+| The guide changed under a result | It is delivered once, `NOT CURRENT` with the files: whoever asked decides whether to ask again |
+| The comparison at the return does not end | After 60 seconds the result is delivered `UNVERIFIED` |
+| One link cannot be read | Only that one is lost: a gap, and the result is `UNVERIFIED` |
+| A fetch is cut or too large | As an origin that does not answer; nothing of it stays |
+| More links or files than are read | A gap; what is not read is compared by its directory, or the result is `UNVERIFIED` |
+
+`projects_registry` is refused by an earlier entry: `rollback-check` names it.
+The project of what is under way is lost there, not the work
+(`tests/core_routes/project_rollback.py` takes a conversation there and back).
+
+## One project for each conversation (#1784)
+
+A conversation has one project or none, fixed since it was made (ADR 0013).
+
+```json
+"project": "my-project",
+"project_conversations": 3,
+"project_rest_ms": 600000
+```
+
+All three are optional, at the top level, and need `projects_registry`.
+`project` is the one this conversation works for; without it, it has none, as
+an arbiter's. It does not depend on `arbiter`: whoever is asked about a project
+it does not have keeps a conversation apart for that project, and answers in its
+own name. `project_conversations` is how many turns may run at once in all of
+them, the main one's among them (3: a person can be answered while two projects
+are ruled on). `project_rest_ms` is how long a project's harness stays up with
+nothing to do (10 minutes); its next request starts it again in the same native
+session.
+
+The `project` tool says which project the conversation has, which there are and
+how the conversation of each one stands. A person's words about a project are
+passed on with `consult`, `project` and no `to`; a message only its writer may
+see is not, and its answer says that no project guide was applied.
+
+`GET /v1/health` has them under `projects`: `conversation` (the project it has,
+the one its settings want and what is open), `kept` (each project's: its session,
+whether its harness is up, what waits and why, what is open), and the figures to
+set the time by, `resident`, `sessions`, `history_files` and `history_bytes`.
+Nothing deletes a history. `/status` says which projects work or wait.
+
+| State | Way out |
+|---|---|
+| Asked about a project with no name given | Answered in the main conversation; an arbiter's answer says that none was named: ask again with it |
+| More turns than `project_conversations` | The rest wait, the oldest first; `kept` says for what |
+| `project` changed in the settings with something open | The entry starts with the project it has; the person is told once what is open, and it changes by itself, in a new session, when nothing is. A message that ended with no answer holds nothing. Meanwhile the other project can be asked |
+| The harness no longer has a project's history | It begins again once, by itself; the person and the next answer are told. If the new session does not open either, it is retried as any other, and an alert says so |
+| A project's session does not open | It is retried by itself and with each request; the person is told once, with the way out: `project` with `renew` |
+| A project's session is to begin again | `project` with `renew`, once nothing runs in it |
+| Something is open in one and an earlier entry is to take over | It does not (*One pointer*: the way back is refused, with the reason). `rollback-check` names the commission, its conversation and the order: `daimon-entry set-aside CONFIG CONVERSATION`, while this release runs, and `daimon-release use` once its turn has ended (each start of this one takes it back). Its turn ends, whoever asked is told, all of it stays open, and it goes on when this release is back, save what a person stopped or whose end is unknown, which waits for whoever asked; nothing else is stopped |
+
+A project's harness is ended at rest only on its adapter's word (`rest`) that
+it runs nothing: a terminal of Codex or a task of Muse keeps it up. It is ended
+all the same after five questions in a row with no answer, and where the
+conversation is set aside.
+
+An earlier entry refuses `project`, `project_conversations` and
+`project_rest_ms` (`rollback-check` names them), and does not see the projects'
+conversations nor lose them. The real harnesses' own subagents, one that a
+subagent starts in the background among them, are checked by hand with a
+stand-in model and no account (`tests/core_routes/project_subagents_real.py`).
+Codex by default lets no subagent start another: its adapter sets
+`agents.max_depth` to 2, or to what the body's own configuration says if that is
+more.
 
 ## The conversation's role (#1785)
 
@@ -1265,8 +1383,8 @@ python3 -I -B scripts/core/topic_dmk.py select --list $ST/mcp-servers.json \
 The adapter reads the list again at each native start; an entry restart makes
 a running conversation take it at once.
 
-DMK's own MCP server (`dmk_mcp.py`, which is `hmk_mcp.py`) only reads: it has
-`dmk_recall` and its alias `hmk_recall`, both `readOnlyHint`, and the binding
+DMK's own MCP server (`dmk_mcp.py`) only reads: its
+one tool is `dmk_recall`, with `readOnlyHint`, and the binding
 schema has no mode that adds writing. The old engine let Claude write through
 Bash with the owner's `dmk` wrapper (`~/.local/bin/dmk`, the profile's
 `hostToolDirectory`): it runs any DMK runtime script by name on the pool, with
@@ -1394,8 +1512,11 @@ ConditionPathExists=%h/.local/state/daimon-N/entry.json
 [Service]
 Slice=work.slice
 WorkingDirectory=%h
-ExecStart=/srv/development/debian/releases/daimon-core/current/bin/daimon-entry %h/.local/state/daimon-N/entry.json
+ExecStart=/usr/bin/python3 -I /srv/development/debian/releases/daimon-core/current/scripts/topic/start-topic N
 Restart=on-failure
+RestartSec=2
+RestartForceExitStatus=75
+SuccessExitStatus=75
 KillMode=process
 
 [Install]
@@ -1412,7 +1533,7 @@ ConditionPathExists=%h/.local/state/daimon-N/relay.env
 [Service]
 Slice=work.slice
 EnvironmentFile=%h/.local/state/daimon-N/relay.env
-ExecStart=/usr/bin/python3 -I /srv/development/debian/releases/daimon-core/current/scripts/telegram_relay.py --token-file TOKEN_FILE --listen 127.0.0.1:PORT --chat CHAT --thread ${THREAD} --journal FLAG --human CHAT --secret-file %h/.local/state/daimon-N/relay.secret --log %h/.local/state/daimon-N/relay.log
+ExecStart=/usr/bin/python3 -I /srv/development/debian/releases/daimon-core/current/scripts/topic/start-topic N relay --token-file TOKEN_FILE --listen 127.0.0.1:PORT --chat CHAT --thread ${THREAD} --journal FLAG --human CHAT --secret-file %h/.local/state/daimon-N/relay.secret --log %h/.local/state/daimon-N/relay.log
 Restart=on-failure
 RestartSec=2
 
@@ -1428,6 +1549,87 @@ harness and every turn of the conversation, not only the command that grew.
 That is what happened to BrainStorm on 2026-12-20: its unit had
 `MemoryHigh=2G`, one ffmpeg render went over it and three turns were cut.
 Protecting the host is a separate concern, not a per-topic setting.
+
+## One pointer
+
+`RELEASES/current`, a link beside the releases, names the release that serves every
+Topic. Nothing else names one: `entry.json` and the lists of MCP servers write
+`{release}`, which each program reads as the directory of its own release (one
+that is of none refuses to start), and both units start `start-topic` through the link. There is no list, no
+request and no way to leave one Topic on another release.
+
+```sh
+R=/srv/development/debian/releases/daimon-core
+$R/REL/scripts/topic/daimon-release use REL       # every Topic crosses by itself; the way back is `use` of the one before
+$R/current/scripts/topic/daimon-release status    # who runs what, and why one has not crossed
+```
+
+- **`use`** finds REL whole (`release.sha256`) and accepted (its record, of its
+  commit), and REL reads the configuration and a private copy of the store of
+  every Topic, the closed ones too (`daimon-entry takes-over`). A Topic is one that
+  has served: a model, the files that new ones are made from, is none and needs
+  neither secrets nor to run. One that fails changes nothing. Then the link moves, in one step.
+- **The crossing.** Work is ended by the release that began it. The entry looks
+  at the link at the end of a turn, before the next one and on its ordinary tick
+  (`crates/daimon-core/src/engine/crossing.rs`). At rest is what lets a restart
+  lose nothing (`restart.rs`), nothing half published, no file half read, and
+  the word of the adapter that its harness runs nothing (contract 1.27, `rest`):
+  no turn, shell, task or subagent, and no process of theirs below it. While a file is
+  being sent it is not asked, and no message waits behind it. Then it takes no more from the queue
+  and ends with 75, and its unit starts it again by the link. What came meanwhile is
+  in the queue, a person's first; a goal goes on as after any restart. With
+  something at work nothing is held: turns and goal go on, and it is asked again.
+  A conversation and those it keeps for projects cross together, and turns that overlap would leave no moment with all at rest. So
+  one is made: from the first moment a goal begins no step while another of them has a turn, and after 10 minutes nor does a message. The turns that
+  run end by themselves, all cross, and the queue goes on. One that a running turn asked something begins all the same, as that turn may wait
+  for it. The person whose message waits is told so at once, with what it waits for. After 10 minutes more all goes on here: nothing waits for those
+  turns again, and for others only after a pause, of 30 minutes and twice as long each time, up to 8 hours. Work in the background is not waited for.
+  What cannot be known is no rest, and is named.
+- **`start-topic`**, the first time a Topic gets another release: asks it again whether it
+  takes the Topic, now with its entry stopped, and the release that ran last, opened or not, whether it left what the other
+  would read wrong (`rollback-check --for N`): it wrote the store, so `use` of the one before in the middle of a try is asked the same; keeps in `STATE/before/RELEASE`
+  what the one before wrote (`core/` without `workspace/`, of the last three);
+  starts its relay, and becomes the entry. A release has *opened* when the entry
+  answers with its configuration loaded and its session has stayed open for 20 seconds, the same adapter all the time;
+  it writes that in `STATE/release.json`. Until then an entry or a relay that ends, an adapter that ends twice before it opens or three times
+  after, and a session that takes five minutes to open, is one try. A session that is open is never ended by a limit.
+- **A login that expired is not of the release.** Claude Code and Codex open a session without one. Antigravity (ACP) refuses with
+  a code of its own, and Muse's adapter reads the account first: both say so (`open_failed` with `account`), the release that is tried
+  stays, no try is spent, and it has opened once the login is back. A provider that is down holds no opening of
+  those; where an adapter gives another reason, it counts as a failure of the release.
+- **One that does not open** in three tries goes back by itself to the last
+  that opened, with one alert (`release_refused`), and is not tried again until
+  `current` is set again. The settings of projects (`projects_registry`, `project`, `project_conversations`, `project_rest_ms`) are in `entry.json` only for
+  a release that knows them (its `takes-over` says `state` 2 or more): for another they are taken out, and open work for projects is set aside.
+  Both come back with the next one that knows them (`left_out` in `release.json` has the values). If neither can take the Topic it stays stopped, with
+  the alert. `status` and `/v1/health` (`release`) say `did not open`.
+- **One that keeps ending** after it opened, five starts in an hour, is started again each time, with one alert (`entry_ends`)
+  until an hour passes without that.
+- **A relay that does not come up** later, in the release that already opened, keeps nothing down: the entry serves without
+  it, and after a minute there is one alert (`relay_down`), until it is back.
+- **`status`** counts the Topics on another release, those that did not open, those that are down (they do not run or do not
+  answer, and nobody closed them) and those that are stopped with nobody who can take them, also when the first crossing left them so. Whoever watches the host reads those counts (`--json`).
+- **One that has not crossed** after a day has one alert (`release_behind`), with
+  what it waits for. It is never forced, and it goes on working.
+- **What outlives a crossing**: whatever runs in a session or unit of its own
+  (`systemd-run --user`, `tmux`): `KillMode=process` leaves it. A job that a command only put in
+  the background is below the harness: it holds the crossing until it ends, and is named.
+- **A release changes what an earlier one would read wrong without an error**:
+  it adds one to `STATE` of `rollback.rs`, and says there what blocks the way back. 2: the conversations kept for projects. 3: a memory binding that DMK v4 converted; before `use` of a release that says 2, DMK goes back to v3.
+- **The first crossing** of a Topic whose files name a release:
+  `scripts/topic/first-crossing.py`, deleted after it. It makes the opener's unit follow `current` first. What it puts back
+  runs the release that `entry.json` named, also where the units named `current`, and it looks that this one runs.
+
+Journeys `tests/core_journeys/j_one_update.py` and `tests/core_routes/one_update.py`; each adapter's word,
+`tests/core_routes/rest_checks.py`.
+
+| Harness | What it does not tell |
+|---|---|
+| Claude | A job left by a foreground shell (`nohup`, `setsid`): it is seen as a process, by its program's name only. A timer holds no crossing: those of `CronCreate` come back with the session, by Claude itself; a wake-up (`ScheduleWakeup`) ends with the process, as at any restart, and the next prompt says which (`session_crons` of its Stop hook, seen in 2.1.354). Nothing wakes the Topic for that |
+| Codex | A process that left its tree (`setsid`): not seen; it outlives the crossing |
+| Antigravity (SDK) | A daemon that it left: seen as a process. The commands, tasks and subagents that it waits for are told |
+| Muse | What it runs is told by its session (`quiescent`), not which work it is |
+| Goose, Antigravity (ACP) | Only the prompt and the tools of a turn; the rest is seen as processes |
 
 ## A topic that opens by itself (#1778)
 
@@ -1473,7 +1675,7 @@ took nothing yet. Only when the harness has what came is it served.
 # ~/.config/systemd/user/daimon-open-topic.service
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -B RELEASE/scripts/topic/open_topic.py tick
+ExecStart=/usr/bin/python3 -B RELEASES/current/scripts/topic/open_topic.py tick
 TimeoutStartSec=55min
 
 # ~/.config/systemd/user/daimon-open-topic.timer
@@ -1505,28 +1707,26 @@ answer who asked. Then stop the timer, and take `new_topic_door` away an hour
 later. For that hour entries still register the names of the topics that they
 create, and a request by name to one with no entry waits, with its sender told; one
 named before and never opened goes on waiting until its entry is set up by hand.
-The topics that are open go on, and are upgraded and moved like any other.
+The topics that are open go on, and cross and move like any other.
 
 | | |
 |---|---|
-| Its files | Those of a `model` topic, with its own name, thread, ports and secrets, on the release the model runs now. What the model has beside its own files, the HOME with an account's login for example, is one for all of them: it keeps its path, so the model's directory stays while they are there, and no release or way back of the model touches it (each copies only `core/`, its configuration, its list and its units). The other harnesses of the model (`adapters`) are left out: such a topic cannot be switched to them. One that still names what is the model's is not started |
+| Its files | Those of a `model` topic, with its own name, thread, ports and secrets, and naming no release (*One pointer*). What the model has beside its own files, the HOME with an account's login for example, is one for all of them: it keeps its path, so the model's directory stays while they are there, and no release of the model touches it (a crossing copies only what is in `core/`). The other harnesses of the model (`adapters`) are left out: such a topic cannot be switched to them. One that still names what is the model's is not started |
 | Its gate | Before it starts it passes the acceptance of a birth (`scripts/topic_acceptance.py --for birth`, judged by `daimon-engine-flag STORE birth`); the report and the verdict stay in its directory (`acceptance.json`, `acceptance.verdict`). It refuses as a move does for another commit or catalog, a run that is not whole, a report older than a day or a setting that a row it uses needs. A row not shown yet does not refuse: a topic that a daimon creates is born here today, set up by hand, with the same rows open. A birth is what the flag store says was the new core's since its creation and never moved, and what the old engine never served (its turns there, and the messages it took: the command reads them itself, in the store that the Gateway named). One that moved, or a dormant one, is refused: it moves, with the report of a move |
 | What it lacks | Only a topic that this opened is told (`opened_by_itself` in its `entry.json`); for one set up by hand nothing changes. At each start its entry reads from the catalog of its own release the rows not shown yet that a topic of its harness may use; nothing is kept per topic, so the list shrinks by itself with each release. The harness is told them after the standing identity, one line each, and `/v1/health` has them whole (`open_at_birth`) |
-| Its start | `scripts/topic/deploy-topic.sh REL --open tTHREAD`: the one script that arms, starts and checks a topic's entry, also in an upgrade |
-| One act at a time | `deploy-topic.sh` holds the topic's lock (`switch.lock` in its directory) in an upgrade, a way back, an opening and a stop; the tick leaves a topic whose lock is held. A copy or a write that fails stops the change: the topic goes on with what it had, and a copy that is not whole is no backup |
-| Bounds | What the machine has, measured at each opening, and no fixed number of Topics: one opens if 10 GB of memory and 55 GB of disk stay free after it (`memory_gb`, `disk_gb`). It is taken to need 2 GB (`topic_gb`), and each that runs and uses less has the rest of that kept for it; one with a heavy job has nothing more kept, since what it holds is not available already. Its disk is taken to be that of the largest `core/`. When there is no room, the topics that could move lose their leave: `daimon-open-topic/moves/leave.json` keeps the last times, with why (`no_room`). One that opened and stopped more than 3 times in a day is not opened again by itself |
+| Its start | `scripts/topic/deploy-topic.sh --open tTHREAD` installs its files, starts it and checks that it stays open, on the release of `current`, whatever the other Topics still run |
+| One act at a time | `deploy-topic.sh` holds the topic's lock (`switch.lock` in its directory) in an opening and a stop; the tick leaves a topic whose lock is held. A crossing takes no lock: one unit runs one entry |
+| Bounds | What the machine has, measured at each opening, and no fixed number of Topics: one opens if 10 GB of memory and 55 GB of disk stay free after it (`memory_gb`, `disk_gb`). It is taken to need 2 GB (`topic_gb`), and each that runs and uses less has the rest of that kept for it; one with a heavy job has nothing more kept, since what it holds is not available already. Its disk is taken to be that of the largest `core/` without its `workspace/`, which no crossing copies. When there is no room, the topics that could move lose their leave: `daimon-open-topic/moves/leave.json` keeps the last times, with why (`no_room`). One that opened and stopped more than 3 times in a day is not opened again by itself |
 | When one does not let it open | The person reads one sentence in the topic, with which bound it is, and there is one alert. Every tick tries again |
 | When it does not open | A second try, whatever is left in the queue. Then one sentence, one alert and no third: `open_topic.py retry tTHREAD`, by hand, which makes its files from the model again if it never opened. Nothing it was sent is lost, and no unit of it is left |
 | When it opens and does not answer | After 10 minutes in which the harness did not take what came, one sentence and one alert. It goes on running |
 | Its alert | One for each topic, which says how it is now and whether the person could be told, and closes when the harness took what came. The sentences count in the bot's shared budget, wait for its limits, and are tried three times at most when Telegram refuses them |
 | When the opener itself breaks | One topic that breaks holds no other. A tick that could not do all of its work raises one alert, which closes with the first that does |
-| Its backups | As in every switch: the whole `core/` is copied before a change of release, and after one that ended well `dedupe_backups.py` makes the workspace files that are the same in the old backups one copy on disk. The newest two, the stores and the live `core/` are never linked, and no backup is deleted. Files are shared between backups: put one back by copying it, never by moving it |
 | Clean-up | One it opened, not used for 14 days, with no active goal and nothing waiting, is stopped (`--close`, only while idle, and started again if something came while it stopped). Its state and units stay, and the next message opens it again |
-| Its release then | The model's, if `daimon-entry rollback-check` of the release that wrote its state finds nothing against it; otherwise the one it ran |
+| Its release then | The one of `current`, if it can take its state; otherwise the last one that opened there (*One pointer*) |
 
 `open_topic.py status` says what it opened, what runs and what waits, in counts.
-A release is staged for each topic that exists, so the list of topics comes from
-`~/.local/state/daimon-*/entry.json`, not from a list of names. The release
+The release
 carries the files that `scripts/topic/release-files.txt` names, with the
 acceptance record of its commit (`v1-acceptance-record.json`): there is no
 repository there to ask. Journey `tests/core_journeys/j_topic_open.py`.
@@ -2260,6 +2460,10 @@ somebody closes it.
 | `blocked` | needs somebody, or its checks ran out; shown to the human | any later answer, report or end of the work reopens it; the owner's `report` closes it |
 | `done`, `declined` | closed | a new consultation that names it (a `follow` that reopens the same one is a later change); the owner's `report` with `declined`, while its executor is not done |
 
+A request served here is reminded only while nothing works on it: while it waits
+for its turn or runs, its check is put off. The reminder of one whose turn was
+cut says that part of it may be done.
+
 - **What waits for the person** is the same record in the same state: a
   commission of the conversation to itself, `blocked` from the start, that
   the daimon opens with `report` (`blocked`, `what` and why, no `commission`).
@@ -2285,7 +2489,7 @@ somebody closes it.
   it, nothing is sent and the session is told. The tool says how the one that
   went begins. **Way back**: a core older than 1.26 drops the `hand_over` call
   and never answers it, so the tool waits until its turn is cut. Core and
-  adapter go back together, as `deploy-topic.sh REL --rollback` does: never
+  adapter go back together, as a crossing does: never
   one of them alone.
 - **A held request** (contract 1.22) is `consult` with `hold`: what must hold
   before it is sent (`seconds`, `unit`, `file`, `after` other commissions of

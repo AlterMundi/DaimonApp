@@ -205,7 +205,7 @@ fn memory_and_home_custody_check_the_binding() {
     let binding = private(
         dir.path(),
         "dmk",
-        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "body-1",
+        &json!({ "schema": "dmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "body-1",
                  "pools": [{ "name": "shared" }] })
         .to_string(),
     );
@@ -224,6 +224,26 @@ fn memory_and_home_custody_check_the_binding() {
             .contains("selected being and body")
     );
 
+    // This schema, and no other.
+    for (schema, taken) in [
+        ("dmk.deep-recall.binding/v1", true),
+        ("dmk.deep-recall.binding/v2", false),
+    ] {
+        let binding = private(
+            dir.path(),
+            schema.rsplit('/').next().expect("version"),
+            &json!({ "schema": schema, "being_ref": "b", "body_ref": "body-1", "pools": [{ "name": "shared" }] })
+                .to_string(),
+        );
+        let checked = custody(
+            &json!({ "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": "body-1" }),
+        );
+        assert_eq!(checked.is_ok(), taken, "{schema}");
+        if let Err(said) = checked {
+            assert!(said.contains("needs DMK v4 or later"), "{said}");
+        }
+    }
+
     let grant = |topic: &str, expires: i64| {
         private(
             dir.path(),
@@ -233,6 +253,14 @@ fn memory_and_home_custody_check_the_binding() {
             .to_string(),
         )
     };
+    // One with no end stands until it is revoked.
+    private(
+        dir.path(),
+        "6.json",
+        &json!({ "schema": "daimon.home-topic-publisher/v1", "topic": "0123456789abcdef01234567",
+                 "authorization": "hunter2" })
+        .to_string(),
+    );
     let live = grant("8", 4_000_000_000).display().to_string();
     grant("7", 1);
     let home = json!({ "kind": "home_publisher", "chat_id": 100, "base": "https://h", "grants": dir.path() });
@@ -244,6 +272,7 @@ fn memory_and_home_custody_check_the_binding() {
     };
     assert_eq!(args[2..], ["--base", "https://h", "--credential", &live]);
     assert!(ready(&list, "100:7").unwrap_err().contains("expired"));
+    assert!(ready(&list, "100:6").expect("no end").is_some());
     assert!(ready(&list, "100:9").is_err(), "a topic with no grant");
     for other in ["200:8", "100:0", "100", "100:8:1", ""] {
         assert_eq!(ready(&list, other), Ok(None), "{other}");
@@ -413,7 +442,7 @@ fn the_offer_names_only_the_bodies_it_accepted() {
     let binding = private(
         dir.path(),
         "binding.json",
-        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "codex:host:x",
+        &json!({ "schema": "dmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "codex:host:x",
                  "pools": [{ "name": "shared" }] })
         .to_string(),
     );
@@ -467,7 +496,7 @@ fn the_standing_text_follows_the_final_offer() {
     let binding = private(
         dir.path(),
         "binding.json",
-        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "g2:host:x",
+        &json!({ "schema": "dmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "g2:host:x",
                  "pools": [{ "name": "shared" }] })
         .to_string(),
     );
@@ -528,6 +557,16 @@ fn the_standing_text_follows_the_final_offer() {
     assert_eq!(theirs.bodies(), full.bodies());
     assert!(theirs.curates());
     assert_eq!(composer.standing(&theirs), text);
+
+    // One of an older DMK: the session goes on, and is told that it has no memory and why.
+    let good = std::fs::read_to_string(&binding).expect("binding");
+    std::fs::write(&binding, good.replace("binding/v1", "binding/v0")).expect("older");
+    let without = composer.standing(&offer());
+    assert!(without.contains("NO MEMORY now"), "{without}");
+    assert!(without.contains("needs DMK v4 or later"), "{without}");
+    assert!(!without.contains("DMK: read with"), "{without}");
+    std::fs::write(&binding, good).expect("binding");
+    assert_eq!(composer.standing(&offer()), text);
 
     let mut recall_taken = offer();
     recall_taken.leave_out("dmk", "taken");
@@ -630,7 +669,7 @@ fn what_signs_is_not_given_while_the_body_is_not_verified() {
     let recall = private(
         dir.path(),
         "recall",
-        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "x",
+        &json!({ "schema": "dmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "x",
                  "pools": [{ "name": "shared" }] })
         .to_string(),
     );

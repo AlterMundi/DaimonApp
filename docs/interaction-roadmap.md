@@ -5,6 +5,13 @@ implemented. Human selection, 2026-10-26: move from the accepted single-chat bas
 to genuinely continuous voice, responsive foreground dialogue and the necessary
 parallel-work attention coordination as one coherent delivery.
 
+## One release for every Topic —25December2026
+
+The Topics of the new core are updated together: one pointer names the release
+that serves, and each Topic crosses to it by itself between two of its turns. No
+Topic is left on another release by choice. One that cannot cross says why, and
+goes on working. How: [One pointer](core-rewrite-entry.md#one-pointer).
+
 ## Current receiving —10November2026
 
 The maintained [receiving cockpit](https://github.com/compaii/shared-resources/blob/main/docs/services/interaction-current.md)

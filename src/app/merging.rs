@@ -477,14 +477,14 @@ mod tests {
                 focus: Some("Memory and experience".into())
             }
         );
-        assert!(options("HMK --both").unwrap().both);
+        assert!(options("DMK --both").unwrap().both);
         for bad in [
             "",
-            "HMK --both --new Name",
-            "HMK --unknown",
-            "HMK --focus",
-            "'HMK",
-            "HMK --new --both",
+            "DMK --both --new Name",
+            "DMK --unknown",
+            "DMK --focus",
+            "'DMK",
+            "DMK --new --both",
         ] {
             assert!(options(bad).is_err(), "{bad}");
         }

@@ -81,18 +81,18 @@ class Report(unittest.TestCase):
 
     def test_a_staged_entry_is_read_with_the_list_staged_beside_it(self):
         listing = lambda name: {'servers': [{'name': name}]}  # noqa: E731
-        final, at = self.dir / 'mcp-servers.json', self.dir / 'entry.json.next-core-new'
+        final, at = self.dir / 'mcp-servers.json', self.dir / 'entry.json.next'
         at.write_text(json.dumps({**self.entry, 'adapter': {'mcp_servers': str(final)}, 'adapters': {'claude': {'mcp_servers': str(final)}, 'muse': {}}}))
         read = lambda path=at: report.listed(report.read_entry(path))  # noqa: E731
         self.assertEqual(read(), [], 'neither')
-        (self.dir / 'mcp-servers.json.next-core-new').write_text(json.dumps(listing('staged')))
+        (self.dir / 'mcp-servers.json.next').write_text(json.dumps(listing('staged')))
         self.assertEqual(read(), ['staged'], 'a birth or a move: only the staged one')
         final.write_text(json.dumps(listing('installed')))
         self.assertEqual(read(), ['staged'], 'an upgrade: both')
         installed = self.dir / 'entry.json'
         installed.write_text(at.read_text())
         self.assertEqual(read(installed), ['installed'], 'an installed entry never takes a staged list')
-        (self.dir / 'mcp-servers.json.next-core-new').unlink()
+        (self.dir / 'mcp-servers.json.next').unlink()
         self.assertEqual(read(), ['installed'], 'only the installed one')
         self.assertEqual(set(report.read_entry(at)['adapters']), {'claude', 'muse'})
 
@@ -265,13 +265,13 @@ class Report(unittest.TestCase):
         self.assertEqual(judge('dmk'), ([], True, 0))
         # The old profile also gives the command that writes.
         (self.dir / 'dmk').touch(0o700)
-        for tools, lacks in (({}, ['hmk (writing)']), ({'hostTools': ['Read']}, [])):
+        for tools, lacks in (({}, ['dmk (writing)']), ({'hostTools': ['Read']}, [])):
             self.owner.write_text(json.dumps({'sharedDmk': {'a': 1}, 'hostToolDirectory': str(self.dir), **tools}))
             self.assertEqual(judge('dmk'), (lacks, not lacks, 0))
             self.assertEqual(judge('dmk', 'dmk_curate'), ([], True, 0))
         self.owner.write_text(json.dumps({'sharedDmk': {'a': 1}}))
-        self.assertEqual(judge('drive'), (['hmk'], False, 0))
-        self.assertEqual(judge({'name': 'dmk', 'harnesses': ['codex']}), (['hmk'], False, 0))
+        self.assertEqual(judge('drive'), (['dmk'], False, 0))
+        self.assertEqual(judge({'name': 'dmk', 'harnesses': ['codex']}), (['dmk'], False, 0))
         grants = self.dir / 'grants'
         grants.mkdir()
         self.owner.write_text(json.dumps({'sharedDmk': {'a': 1}, 'homePublisher': {'grants': str(grants)}}))
@@ -376,22 +376,22 @@ class Report(unittest.TestCase):
             r = self.make(**more)
             return r['mcp_servers']['from_mcp_logs'], r['mcp_servers']['lost'], r['settings']['mcp_servers'], r['home_publisher']['old_engine']
         start, late = '2026-11-28T01-57-12-432Z', '2026-11-28T03-09-18-000Z'
-        both = (('hmk', start, 'one'), ('matrix-foundation', start, 'one'))
-        self.assertEqual(judge(*both), ({'one': ['hmk', 'matrix_foundation']}, [], True, 'never'))
+        both = (('dmk', start, 'one'), ('matrix-foundation', start, 'one'))
+        self.assertEqual(judge(*both), ({'one': ['dmk', 'matrix_foundation']}, [], True, 'never'))
         self.assertEqual(self.make()['mcp_servers']['sessions_not_read'], [])
         # Called or not, one that they name counts.
         self.assertEqual(judge(*both, ('plugin-x-mail', late, 'one'))[1:3], (['plugin-x-mail'], False))
         self.assertEqual(judge(*both, ('home-publisher', late, 'one'))[1:], (['home_publisher'], False, 'had'))
         # None, those of another session, or only what is left of them: it is as unreadable as before.
-        for logs in ((), (('hmk', start, 'two'),), (('hmk', late, 'one'),), (('hmk', 'what', 'one'),)):
+        for logs in ((), (('dmk', start, 'two'),), (('dmk', late, 'one'),), (('dmk', 'what', 'one'),)):
             self.assertEqual(judge(*logs), ({}, ['unreadable: the claude session one, not given with --session'], False, 'unknown'), logs)
         # The controller is the core's own, as in a transcript.
-        self.assertEqual(judge(*both, ('daimon', start, 'one')), ({'one': ['hmk', 'matrix_foundation']}, [], True, 'never'))
+        self.assertEqual(judge(*both, ('daimon', start, 'one')), ({'one': ['dmk', 'matrix_foundation']}, [], True, 'never'))
         # Half deleted: a file that went on being written stayed, and nothing else of then. The copy has the rest.
         unread = ({}, ['unreadable: the claude session one, not given with --session'], False, 'unknown')
         self.assertEqual(judge(both[0], written=late), unread)
         mail = ('plugin-x-mail', start, 'one')
-        self.assertEqual(judge(both[0], written=late, copy=[*both, mail])[:3], ({'one': ['hmk', 'matrix_foundation', 'plugin-x-mail']}, ['plugin-x-mail'], False))
+        self.assertEqual(judge(both[0], written=late, copy=[*both, mail])[:3], ({'one': ['dmk', 'matrix_foundation', 'plugin-x-mail']}, ['plugin-x-mail'], False))
         self.assertEqual(judge(copy=both)[1:3], ([], True))
         # What it has not yet counts too, and a copy that is not there gives nothing.
         self.assertEqual(judge(('plugin-x-mail', late, 'one'), written=late, copy=both)[1], ['plugin-x-mail'])
@@ -524,8 +524,8 @@ class Report(unittest.TestCase):
         (self.dir / 'codex/config.toml').unlink()
         self.assertEqual(judge('dmk')[:2], ('unknown', False))
         # In the core, one with no current grant of this topic is not there.
-        for expires, there in ((time.time() + 600, True), (1, False)):
-            (grants / '8.json').write_text(json.dumps({'expires': expires}))
+        for ends, there in (({'expires': time.time() + 600}, True), ({'expires': 1}, False), ({}, True)):
+            (grants / '8.json').write_text(json.dumps(ends))
             for chat in (100, 101):
                 home = {'name': 'home', 'custody': {'kind': 'home_publisher', 'chat_id': chat, 'grants': str(grants)}}
                 self.assertEqual(judge('dmk', home)[1], there and chat == 100)
@@ -591,7 +591,7 @@ class Report(unittest.TestCase):
         def judge():
             r = self.make()
             return r['mcp_servers']['old'], r['mcp_servers']['lost'], r['settings']['mcp_servers'], r['home_publisher']['old_engine']
-        had = ['drive', 'hmk', 'matrix', 'matrix_chat']
+        had = ['dmk', 'drive', 'matrix', 'matrix_chat']
         self.assertEqual(judge(), (had, [], True, 'never'))
         # One of its workspace, or of a directory above it, counts too; an empty file is one agy made.
         above = self.dir / 'work/.agents/mcp_config.json'

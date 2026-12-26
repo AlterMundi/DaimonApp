@@ -362,7 +362,7 @@ profile = "pinned"
 
     def write_codex_config(self):
         path = self.codex / 'config.toml'
-        path.write_text('[mcp_servers.hmk]\ncommand = "/usr/bin/python3"\n'
+        path.write_text('[mcp_servers.dmk]\ncommand = "/usr/bin/python3"\n'
                         '[mcp_servers.docs]\nurl = "https://docs.example.test/mcp"\n'
                         '[mcp_servers.tool]\ncommand = "/usr/bin/true"\nargs = ["mcp"]\nenv = { SECRET = "s" }\n'
                         '[mcp_servers.off]\ncommand = "/usr/bin/true"\nenabled = false\n')
@@ -380,7 +380,7 @@ profile = "pinned"
         profile = dict(self.template, sharedSkillsDirectory=str(console_skills))
         report = m.parity(codex, profile, [skills])
         self.assertFalse(report['parity'])
-        self.assertEqual(report['gaps'], ['mcp:docs', 'mcp:hmk', 'mcp:tool', 'skill:session-stop',
+        self.assertEqual(report['gaps'], ['mcp:dmk', 'mcp:docs', 'mcp:tool', 'skill:session-stop',
                                           'strict_mcp_config_off'])
         self.assertNotIn('SECRET', json.dumps(report))
         self.assertEqual({r['codex']: r['state'] for r in report['servers']}['off'], 'disabled_in_codex')

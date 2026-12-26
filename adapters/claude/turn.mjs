@@ -11,7 +11,7 @@ import { waitGuard } from './wait-guard.mjs';
 import { SESSION_GOAL } from '../session-goal.mjs';
 
 const SERVER = 'matrix';
-const DMK_TOOLS = ['dmk_recall', 'hmk_recall'];
+const DMK_TOOLS = ['dmk_recall'];
 export const SKILL_NAMESPACE = 'compaii-shared';
 // Claude Code's built-in claude.ai Artifact tools publish on Anthropic's hosting.
 // A daimon publishes results from its own home (daimon-home), never there.
@@ -546,8 +546,8 @@ export async function runClaudeTurn({
     const expected = [{ name: SERVER, source: 'sdk', tools: toolNames }];
     const mcpServers = { [SERVER]: broker.server };
     if (profile.sharedDmk) {
-      expected.push({ name: 'hmk', source: 'dynamic', tools: DMK_TOOLS });
-      mcpServers.hmk = profile.sharedDmk;
+      expected.push({ name: 'dmk', source: 'dynamic', tools: DMK_TOOLS });
+      mcpServers.dmk = profile.sharedDmk;
     }
     if (profile.matrixFoundation) {
       expected.push({ name: 'matrix_foundation', source: 'dynamic', tools: profile.matrixFoundation.tools });
@@ -572,7 +572,7 @@ export async function runClaudeTurn({
     const discoveryTools = foundationSearch ? ['ToolSearch'] : [];
     if (foundationSearch) {
       mcpServers.matrix_foundation = { ...mcpServers.matrix_foundation, alwaysLoad: false };
-      if (profile.sharedDmk) mcpServers.hmk = { ...mcpServers.hmk, alwaysLoad: true };
+      if (profile.sharedDmk) mcpServers.dmk = { ...mcpServers.dmk, alwaysLoad: true };
     }
     const builtins = [...hostTools, ...discoveryTools, ...(sharedSkills ? ['Skill'] : [])];
     const acknowledgementTools = ['Read', 'Glob', 'Grep'];

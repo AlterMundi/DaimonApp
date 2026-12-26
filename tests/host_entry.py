@@ -9,7 +9,7 @@ import sys
 # The harness of the old engine's own turns there, and its host configuration.
 HARNESS = 'codex'
 # What that harness has on the host, and the names of the same in the entry's list (`RENAMED` of scripts/topic_acceptance.py).
-OLD_SERVERS = ('hmk', 'matrix', 'mail', 'browser')
+OLD_SERVERS = ('dmk', 'matrix', 'mail', 'browser')
 SERVERS = ('dmk_recall', 'dmk_curate', 'matrix_chat', 'mail', 'browser')
 MCP_SERVER = pathlib.Path(__file__).resolve().parent / 'native_fixtures' / 'mcp_server.py'
 BEING = 'dm:being:v1:' + 'A' * 43

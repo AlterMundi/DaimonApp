@@ -859,6 +859,47 @@ def account_switch_rehearsal(release):
 
 # ---------------------------------------------------------------- components
 
+# What reads a DMK binding, and refuses one whose schema it does not name.
+BINDING_READERS = ("adapters/claude/gateway-worker.mjs", "adapters/claude/code-mode-worker.py",
+                   "adapters/acp/shared-memory.mjs")
+
+
+def unread_bindings(release):
+    """The DMK bindings that a release's profiles name and its adapters do not read: [(profile, schema)].
+
+    An adapter that meets one ends its turn with no answer. What cannot be read
+    is left out: a rollback is not refused on a guess."""
+    readers = ""
+    for name in BINDING_READERS:
+        try:
+            readers += (Path(release) / name).read_text()
+        except (OSError, UnicodeDecodeError):
+            pass
+
+    def files(value):
+        if isinstance(value, dict):
+            if isinstance(value.get("bindingFile"), str):
+                yield value["bindingFile"]
+            value = list(value.values())
+        if isinstance(value, list):
+            for item in value:
+                yield from files(item)
+    out = set()
+    for profile in sorted(Path(release).glob("*.json")) if readers else ():
+        try:
+            named = list(files(json.loads(profile.read_text())))
+        except (OSError, ValueError):
+            continue
+        for name in named:
+            try:
+                schema = json.loads(Path(name).read_text()).get("schema")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if isinstance(schema, str) and schema not in readers:
+                out.add((profile.name, schema))
+    return sorted(out)
+
+
 class Gateway:
     name = "gateway"
 
@@ -1224,7 +1265,7 @@ class Gateway:
         last = canary_probe(binary, profile, cfg, receipts, "end_of_watch")
         return canary_reason(last), last["state"]
 
-    def rollback(self, watch_minutes):
+    def rollback(self, watch_minutes, force=False):
         refuse_inside(self.unit)
         current, previous = link_target(self.releases, "current"), link_target(self.releases, "previous")
         if not previous:
@@ -1232,6 +1273,12 @@ class Gateway:
         live = self.live()
         if Path(live["exe"]).parent != current:
             raise Refused(f"serving {live['exe']} is not current ({current}); refusing a blind rollback")
+        unread = unread_bindings(previous)
+        if unread and not force:
+            raise Refused(f"{previous.name} does not read the DMK bindings that its profiles name "
+                          f"({', '.join(f'{name}: {schema}' for name, schema in unread)}): their turns would end with no "
+                          "answer. In this order, with the host script of the DMK change: `step3 --back` (the bindings), "
+                          "this rollback, `gateway --back` (the profiles). --force goes back anyway")
         with component_lock(self.releases, self.name, "rollback", self.cfg.get("legacy_locks", [])):
             sha = sha256(previous / "daimon-gateway")
             if not self.select_rollback(previous, sha):
@@ -1494,7 +1541,8 @@ def main(argv=None):
     parser.add_argument("--launch", action="store_true", help="deploy/rollback as a transient user unit")
     parser.add_argument("--body", action="append", default=[], help="fleet update: only these bodies")
     parser.add_argument("--force", action="store_true",
-                        help="fleet update --body: retry a body whose update of this tag failed")
+                        help="fleet update --body: retry a body whose update of this tag failed; "
+                             "gateway rollback: also to a release that does not read the present DMK bindings")
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
@@ -1515,7 +1563,7 @@ def main(argv=None):
                    "adopt": lambda: gateway.adopt(args.rebase_from, args.apply),
                    "build": lambda: locked_build(gateway, args.tag),
                    "deploy": lambda: trigger_fleet(cfg, gateway.deploy(args.tag, drain_m, watch_m, args.dry_run)),
-                   "rollback": lambda: gateway.rollback(watch_m),
+                   "rollback": lambda: gateway.rollback(watch_m, args.force),
                    "gc": lambda: gc(gateway.releases, args.apply, consoles=gateway.cfg.get("consoles")),
                    "tidy": lambda: tidy(gateway.unit, args.apply),
                    "rehearse": lambda: account_switch_rehearsal(link_target(gateway.releases, "current")

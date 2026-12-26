@@ -327,7 +327,7 @@ def workspace_lease_requested(profile):
 
 # Names the console derives from dedicated profile fields; extra servers cannot
 # shadow them.
-RESERVED_SERVERS = frozenset({"hmk", "matrix_foundation", "matrix_chat", "matrix", "gateway"})
+RESERVED_SERVERS = frozenset({"dmk", "matrix_foundation", "matrix_chat", "matrix", "gateway"})
 SERVER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
 
 
@@ -2071,7 +2071,7 @@ def mcp_config(profile, state):
         snapshot = state / "dmk-binding.json"
         snapshot.write_bytes(data)
         snapshot.chmod(0o600)
-        servers["hmk"] = {"type": "stdio", "command": "/usr/bin/env",
+        servers["dmk"] = {"type": "stdio", "command": "/usr/bin/env",
                           "args": ["-i", "PATH=/usr/bin:/bin", f"HOME={profile['home']}",
                                    *binding["command"], "--binding", str(snapshot)]}
     foundation = profile.get("matrixFoundation")
@@ -3496,7 +3496,10 @@ def proxy_route_origin(console, profile, native):
     except OSError:
         return None
     expected = Path(cmw.workspace_transcript(profile["configurationDirectory"], profile["workspace"], native))
-    if recorded == expected or recorded.name != f"{native}.jsonl" or not recorded.is_file():
+    if recorded == expected or recorded.name != f"{native}.jsonl":
+        return None
+    # In neither place: its adoption is refused, and no empty session begins under its name.
+    if not recorded.is_file() and expected.is_file():
         return None
     return recorded.parents[2]
 

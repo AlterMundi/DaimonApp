@@ -54,8 +54,8 @@ selected = memory.add_text("library", "Selected qualification record", sys.argv[
 memory.add_text("library", "Unselected control", "A decoy record.")
 print(json.dumps(memory._read_chapter(selected)))
 """, str(scripts), foreground.MARKER],
-        env={"PATH": "/usr/bin:/bin", "HOME": str(root), "HMK_AGENT_MEMORY_BASE": str(root),
-             "HMK_DB_PATH": str(database)},
+        env={"PATH": "/usr/bin:/bin", "HOME": str(root), "DMK_AGENT_MEMORY_BASE": str(root),
+             "DMK_DB_PATH": str(database)},
         text=True, capture_output=True, check=True, timeout=10,
     )
     selected = json.loads(result.stdout)
@@ -63,7 +63,7 @@ print(json.dumps(memory._read_chapter(selected)))
     body_ref = f"fixture:{engine}"
     binding.touch(mode=0o600)
     binding.write_text(json.dumps({
-        "schema": "hmk.deep-recall.binding/v1", "being_ref": being, "body_ref": body_ref,
+        "schema": "dmk.deep-recall.binding/v1", "being_ref": being, "body_ref": body_ref,
         "pools": [{"name": "main", "database": str(database)}],
     }))
     return {
@@ -548,14 +548,14 @@ for await (const line of createInterface({ input: process.stdin })) {
                     if dmk_write:
                         writer = host_bin / "dmk"
                         writer.write_text(
-                            f"#!/bin/sh\nexec /bin/bash {shlex.quote(str(scripts / 'hmk'))} \"$@\"\n"
+                            f"#!/bin/sh\nexec /bin/bash {shlex.quote(str(scripts / 'dmk'))} \"$@\"\n"
                         )
                         writer.chmod(0o700)
                         provider.memory_db = memory_db
                         provider.memory_write_text = "A synthetic memory from the paired Claude turn."
                         command_env = [f"PATH={Path(python).parent}:/usr/bin:/bin",
-                                       f"HMK_WORKSPACE_ROOT={root}",
-                                       f"HMK_AGENT_MEMORY_BASE={root}", f"HMK_DB_PATH={memory_db}"]
+                                       f"DMK_WORKSPACE_ROOT={root}",
+                                       f"DMK_AGENT_MEMORY_BASE={root}", f"DMK_DB_PATH={memory_db}"]
                         command_line = ["env", *command_env, str(host_bin / "dmk"),
                                         "memoryctl.py", "add-text", "--shelf", "library",
                                         "--title", "Claude native writer fixture", "--raw",

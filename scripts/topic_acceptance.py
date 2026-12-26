@@ -255,15 +255,15 @@ def evidence(db, terms, entry, human, chat, topic):
 # itself gives the controller (`gateway`); the body's status, a server of its
 # own there, is a tool of the foundation's. Codex's own `matrix` is another
 # one: it carries the messages of the tribe, and only `matrix_chat` does.
-RENAMED = {'gateway': None, 'hmk': ('hmk', 'dmk', 'dmk_recall'), 'matrix': ('matrix', 'matrix_foundation'),
+RENAMED = {'gateway': None, 'dmk': ('dmk', 'dmk_recall'), 'matrix': ('matrix', 'matrix_foundation'),
            'matrix (messages)': ('matrix_chat',),
-           'home_publisher': ('home_publisher', 'home'), 'hmk (writing)': ('dmk_curate',)}
+           'home_publisher': ('home_publisher', 'home'), 'dmk (writing)': ('dmk_curate',)}
 # The fields of a worker's profile that give a server, with its name. The old
 # engine's two Claude workers and its Muse one name them alike.
-FIELDS = {'sharedDmk': 'hmk', 'matrixFoundation': 'matrix_foundation', 'matrixMessaging': 'matrix_chat',
+FIELDS = {'sharedDmk': 'dmk', 'matrixFoundation': 'matrix_foundation', 'matrixMessaging': 'matrix_chat',
           'matrixStatusCommand': 'matrix'}
 # The same of the worker that runs `agy`, for Antigravity.
-AGY_FIELDS = {'sharedMemory': 'hmk', 'matrixMessaging': 'matrix_chat', 'matrixStatusCommand': 'matrix'}
+AGY_FIELDS = {'sharedMemory': 'dmk', 'matrixMessaging': 'matrix_chat', 'matrixStatusCommand': 'matrix'}
 # Servers this cannot name: they count as any, and nothing stands for them.
 UNKNOWN = 'unreadable: '
 CONSOLES = pathlib.Path.home() / '.config/dm-claude-console/topics.json'
@@ -398,12 +398,12 @@ def old_servers(db, gateway, consoles, chat, topic):
                 if family == 'claude' and pathlib.Path(consoles).is_file() else None
             profile = json.loads(pathlib.Path(selected).read_text()) if isinstance(selected, str) else owner
             out |= {n for field, n in FIELDS.items() if profile.get(field)} | set(profile.get('mcpServers') or {})
-            # `hmk` only reads. Its writer is a command, which the worker names
+            # `dmk` only reads. Its writer is a command, which the worker names
             # to the model when it has Bash (`sharedDmkWriter`).
             tools = profile.get('hostToolDirectory')
             if profile.get('sharedDmk') and tools and 'Bash' in profile.get('hostTools', ['Bash']) \
                     and os.access(pathlib.Path(tools) / 'dmk', os.X_OK):
-                out.add('hmk (writing)')
+                out.add('dmk (writing)')
             if granted(owner.get('homePublisher') if profile is owner else None, session):
                 out.add('home_publisher')
     return out
@@ -584,15 +584,15 @@ def session_servers(path):
 
 
 def read_entry(path):
-    """An entry's configuration, as it will be installed. A staged one (NAME.next-REL) names its files by
+    """An entry's configuration, as it will be installed. A staged one (NAME.next) names its files by
     the place where they will be: its list of MCP servers is the one staged beside it, also when an older
     one is installed there."""
     path = pathlib.Path(path)
     entry = json.loads(path.read_text())
-    _, staged, release = path.name.partition('.next-')
+    staged = path.name.endswith('.next')
     for adapter in (entry.get('adapter'), *(entry.get('adapters') or {}).values()) if staged else ():
         if isinstance(adapter, dict) and adapter.get('mcp_servers'):
-            beside = path.with_name(f'{pathlib.Path(adapter["mcp_servers"]).name}.next-{release}')
+            beside = path.with_name(f'{pathlib.Path(adapter["mcp_servers"]).name}.next')
             if beside.is_file():
                 adapter['mcp_servers'] = str(beside)
     return entry
@@ -620,7 +620,7 @@ def opted_in(server, entry):
     chat, _, topic = entry['conversation']['id'].partition(':')
     try:
         grant = json.loads((pathlib.Path(custody['grants']) / f'{topic}.json').read_text())
-        return str(custody['chat_id']) == chat and grant['expires'] > time.time()
+        return str(custody['chat_id']) == chat and grant.get('expires', float('inf')) > time.time()
     except (OSError, ValueError, KeyError, TypeError):
         return False
 

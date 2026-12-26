@@ -24,16 +24,16 @@ class DmkSleep:
         self.pool = self.root / 'memory' / 'pool.sqlite'
         self.pool.parent.mkdir()
         self.outbox = self.root / 'outbox'
-        env = {k: v for k, v in os.environ.items() if not k.startswith(('HMK_', 'HERMES_', 'AGENT_MEMORY'))}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('DMK_', 'HERMES_', 'AGENT_MEMORY'))}
         self.env = {**env, 'PATH': f'{self.root}/bin:{env["PATH"]}'}
-        self.dmk('memoryctl.py', 'init', HMK_DB_PATH=str(self.pool), HMK_AGENT_MEMORY_BASE=str(self.pool.parent))
+        self.dmk('memoryctl.py', 'init', DMK_DB_PATH=str(self.pool), DMK_AGENT_MEMORY_BASE=str(self.pool.parent))
         (self.root / 'bin').mkdir(exist_ok=True)
         # The watcher starts the sleep with the service manager: the journey runs it itself.
         manager = self.root / 'bin' / 'systemctl'
         manager.write_text(f'#!/bin/sh\necho "$@" >> {self.root}/started\n')
         manager.chmod(0o755)
         self.write('binding.json', {
-            'schema': 'hmk.deep-recall.binding/v1', 'being_ref': BEING_REF, 'body_ref': 'body:testhost:reader',
+            'schema': 'dmk.deep-recall.binding/v1', 'being_ref': BEING_REF, 'body_ref': 'body:testhost:reader',
             'pools': [{'name': 'main', 'database': str(self.pool)}]})
         self.write('labels.json', {'schema': 'dm.labels.registry/v1', 'beings': {BEING_REF: BEING}, 'overrides': {}})
         self.profile = self.write('profile.json', {
@@ -107,8 +107,8 @@ class DmkSleep:
 
     def recalled(self, query):
         """What the daimon's own recall finds."""
-        code = ('import json, sys; sys.path.insert(0, sys.argv[1]); import hmk_mcp; '
-                'print(json.dumps(hmk_mcp.recall(hmk_mcp.load_binding(sys.argv[2]), action="search", query=sys.argv[3])))')
+        code = ('import json, sys; sys.path.insert(0, sys.argv[1]); import dmk_mcp; '
+                'print(json.dumps(dmk_mcp.recall(dmk_mcp.load_binding(sys.argv[2]), action="search", query=sys.argv[3])))')
         done = subprocess.run([sys.executable, '-B', '-c', code, str(self.scripts), str(self.root / 'binding.json'), query],
                               capture_output=True, text=True, timeout=60, env=self.env)
         assert done.returncode == 0, done.stderr[-800:]

@@ -67,6 +67,8 @@ pub struct Offer {
     /// The DMK recall bindings among them, accepted (custody checked against
     /// the binding file): the server's name, its being and body.
     bound: Vec<(String, String, String)>,
+    /// Why the last memory server of the owner's was refused.
+    memory_refused: Option<String>,
     /// What the check of the Matrix body it would sign as said ([`Servers::body`]).
     body: Body,
     /// Which one the owner selected.
@@ -90,6 +92,14 @@ impl Offer {
             .iter()
             .map(|(_, being, body)| (being.clone(), body.clone()))
             .collect()
+    }
+
+    /// Why there is no memory at all: the owner selected it for this harness, and every server of it was refused.
+    #[must_use]
+    pub fn no_memory(&self) -> Option<String> {
+        self.memory_refused
+            .clone()
+            .filter(|_| self.bound.is_empty())
     }
 
     /// Why nothing is signed as this session's Matrix body now: its binding is
@@ -160,6 +170,17 @@ impl Server {
             variables.entry(name).or_insert(value);
         }
         command_line(&ours) == (variables, line)
+    }
+
+    /// The command line of the program itself.
+    fn line(&self) -> Option<Vec<String>> {
+        let Transport::Stdio { args, .. } = &self.transport else {
+            return None;
+        };
+        let at = args.iter().position(|a| a == "--mcp-exec")?;
+        let ours: Vec<&str> = args[at + 1..].iter().map(String::as_str).collect();
+        let (_, line) = command_line(&ours);
+        Some(line.into_iter().map(String::from).collect())
     }
 
     /// Its calls go out as the Matrix body, checked before each one: the
@@ -372,7 +393,9 @@ impl Servers {
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes =
             private_bytes(path, 1024 * 1024).map_err(|e| format!("MCP server list: {e}"))?;
-        let list = Self::parse(&bytes).map_err(|e| format!("MCP server list: {e}"))?;
+        let list = daimon_core::release::resolved(bytes)
+            .and_then(|bytes| Self::parse(&bytes))
+            .map_err(|e| format!("MCP server list: {e}"))?;
         let path = path.to_path_buf();
         Ok(Self { path, ..list })
     }
@@ -587,6 +610,7 @@ pub(crate) fn offer_for(
             }],
             theirs: Vec::new(),
             bound: Vec::new(),
+            memory_refused: None,
             body: None,
             embodiment: None,
             harness: harness.into(),
@@ -669,7 +693,12 @@ pub(crate) fn offer_for(
                     json!({ "name": name, "state": "configured" })
                 }
                 Ok(None) => json!({ "name": name, "state": "not_selected" }),
-                Err(reason) => json!({ "name": name, "state": "left_out", "reason": reason }),
+                Err(reason) => {
+                    if matches!(s.custody, Some(Custody::DmkRecall { .. })) {
+                        offer.memory_refused = Some(reason.clone());
+                    }
+                    json!({ "name": name, "state": "left_out", "reason": reason })
+                }
             });
         }
         offer
@@ -706,7 +735,8 @@ impl Kit {
     }
 
     /// The harness now runs with these servers: writes the report.
-    pub fn mcp_applied(&self, offer: &Offer) {
+    pub fn mcp_applied(&mut self, offer: &Offer) {
+        self.their_servers = offer.theirs.iter().filter_map(Server::line).collect();
         if self.args.servers.is_none() {
             return;
         }

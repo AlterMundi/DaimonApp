@@ -61,8 +61,8 @@ class Probes(unittest.TestCase):
         self.assertEqual(set(rows), set(live_probes.PROBES))
 
     def test_entry_health(self):
-        good = {'ok': True, 'standing_identity': 'valid', 'mcp_servers': {'servers': [{'name': 'hmk', 'state': 'configured'}]}}
-        bad = {**good, 'mcp_servers': {'servers': [{'name': 'hmk', 'state': 'left_out'}]}}
+        good = {'ok': True, 'standing_identity': 'valid', 'mcp_servers': {'servers': [{'name': 'dmk', 'state': 'configured'}]}}
+        bad = {**good, 'mcp_servers': {'servers': [{'name': 'dmk', 'state': 'left_out'}]}}
         for body, ok in ((good, True), (bad, False), ({**good, 'standing_identity': 'last_valid'}, False)):
             with serve({'/v1/health': (200, body)}) as at:
                 failed, rows = results({'entry_health': {'status': at}})
