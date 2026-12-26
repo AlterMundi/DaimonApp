@@ -322,23 +322,15 @@ summary {
   gap: 8px;
   margin-top: 4px;
 }
-.control-info {
-  font-size: 14px;
-  flex: 1;
-}
-#control summary {
-  padding: 0;
-  display: flex;
-  align-items: center;
-}
-#control .control-info[open] {
+#control h2,
+#control .note {
   flex-basis: 100%;
 }
 .stop {
   border-color: var(--warn);
   color: var(--warn);
 }
-#stop {
+#resume {
   border-radius: 22px 6px 6px 22px;
   background: var(--warn);
   color: var(--bg);

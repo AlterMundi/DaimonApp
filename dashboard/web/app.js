@@ -26,7 +26,6 @@ let snapshot,
   authenticated = false,
   sessionToken,
   pendingNonce,
-  pendingKind,
   controlIntent;
 let conversationMode = false;
 const acknowledgmentRequests = new Map();
@@ -90,7 +89,7 @@ async function api(route, body) {
     // Preview synthesis owns a thirty-second provider attempt plus bounded
     // process cleanup. Other writes keep their existing timeout and no retry.
     route === "interaction/avatars/voice/previews" && body?.action === "render"
-      ? 45000 : ["stop", "resume"].includes(route) ? 30000 : 20000,
+      ? 45000 : route === "resume" ? 30000 : 20000,
   );
   try {
     const headers = body
@@ -367,28 +366,15 @@ function receipt(op) {
   for (const [state, count] of Object.entries(counts))
     $("#receipt").append(el("p", `${count} ${state}`));
 }
+// Nothing here stops everything: only the person's `/stop all` in Telegram does.
+// The button resumes what a Stop of an earlier release left stopped.
 function controlButton(op, stale, count) {
-  if (op.state === "stopped" && pendingKind === "stop") {
+  if (["resumed", "resumed_with_failures", "released", "superseded"].includes(op.state))
     pendingNonce = undefined;
-    pendingKind = undefined;
-  }
-  if (
-    ["resumed", "resumed_with_failures", "released", "superseded"].includes(
-      op.state,
-    )
-  ) {
-    pendingNonce = undefined;
-    pendingKind = undefined;
-  }
-  const phase = op.state;
-  // Global Stop is disabled; the button only resumes an existing stopped operation.
-  const stopDisabled = !["stopped", "resuming", "stopping"].includes(phase);
-  $("#stop").textContent = phase === "stopped" ? "Resume owned sessions"
-    : phase === "resuming" ? "Resuming…"
-    : phase === "stopping" ? "Stopping…" : "Global Stop disabled";
-  $("#stop").disabled = stopDisabled || stale || !count || pendingNonce !== undefined
-    || !["no_operation", "stopped", "resumed", "resumed_with_failures", "released", "superseded"].includes(phase)
-    || (phase === "stopped" && !op.operation);
+  $("#resume").hidden = !["stopped", "resuming"].includes(op.state);
+  $("#resume").textContent = op.state === "resuming" ? "Resuming…" : "Resume owned sessions";
+  $("#resume").disabled = op.state !== "stopped" || !op.operation || stale || !count
+    || pendingNonce !== undefined;
 }
 function alerts(data) {
   const section = $("#operations");
@@ -556,8 +542,8 @@ function render() {
   host(snapshot.host);
   sessions();
   $("#work").hidden = $("#control").hidden = false;
-  const scope = `${snapshot.sessions.length} owned conversation(s) on ${snapshot.provider}. Filters do not change Stop scope.`;
-  $("#scope").textContent = $("#confirm-scope").textContent = scope;
+  $("#confirm-scope").textContent =
+    `${snapshot.sessions.length} owned conversation(s) on ${snapshot.provider}. Filters do not change this.`;
   controlButton(snapshot.stop, stale, snapshot.sessions.length);
   receipt(snapshot.stop);
 }
@@ -637,7 +623,7 @@ async function refresh(force = false, readAlerts = true) {
     if (!snapshot) $("#overview").textContent = "State unavailable";
     if (snapshot && Date.now() / 1000 - snapshot.observed_at > 30)
       $("#freshness").textContent = "Stale observation";
-    $("#stop").disabled = true;
+    $("#resume").disabled = true;
   } finally {
     await Promise.all([operations, trafficRead]);
     refreshing = false;
@@ -664,16 +650,9 @@ for (const button of document.querySelectorAll("[data-filter]"))
       peer.setAttribute("aria-pressed", String(peer === button));
     if (snapshot) sessions();
   });
-$("#stop").addEventListener("click", () => {
-  if (!snapshot || $("#stop").disabled) return;
-  const resume = snapshot.stop.state === "stopped";
-  if (!resume) return;
-  controlIntent = resume ? { kind: "resume", operation: snapshot.stop.operation } : { kind: "stop" };
-  $("#confirm-title").textContent = resume ? "Resume these sessions?" : "Stop these sessions?";
-  $("#approve").textContent = resume ? "Resume" : "Stop";
-  $("#confirm-detail").textContent = resume
-    ? "Continue formerly active work from retained history. Previously paused or blocked goals stay unchanged. Subagent recovery is delegated to the resumed parent."
-    : "Previously paused or blocked goals stay unchanged. Work remains in its native history.";
+$("#resume").addEventListener("click", () => {
+  if (!snapshot || $("#resume").disabled) return;
+  controlIntent = { operation: snapshot.stop.operation };
   $("#confirm").showModal();
 });
 $("#cancel").addEventListener("click", () => {
@@ -683,22 +662,18 @@ $("#cancel").addEventListener("click", () => {
 $("#approve").addEventListener("click", async () => {
   $("#confirm").close();
   if (!controlIntent) return;
-  const intent = controlIntent;
+  const { operation } = controlIntent;
   controlIntent = undefined;
-  $("#stop").disabled = true;
+  $("#resume").disabled = true;
   pendingNonce = crypto.randomUUID();
-  pendingKind = intent.kind;
   let failure;
   try {
-    const body = { nonce: pendingNonce };
-    if (intent.kind === "resume") body.operation = intent.operation;
-    const op = await api(intent.kind, body);
+    const op = await api("resume", { nonce: pendingNonce, operation });
     receipt(op);
     controlButton(op, false, snapshot?.sessions?.length || 0);
-    $("#feedback").textContent =
-      `${intent.kind === "resume" ? "Resume" : "Stop"} requested. Its observed progress will appear below.`;
+    $("#feedback").textContent = "Resume requested. Its observed progress will appear below.";
   } catch (e) {
-    failure = `${e.message}. Check Stop status before trying another action.`;
+    failure = `${e.message}. Check its status before trying another action.`;
     $("#feedback").textContent = failure;
   } finally {
     await refresh(true);

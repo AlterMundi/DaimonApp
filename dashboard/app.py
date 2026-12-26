@@ -20,7 +20,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Response, StreamingResponse, RedirectResponse
 from init_data_py import errors, validate_by_signature
 
-from .provider import (GLOBAL_STOP_DISABLED, OwnerControlReplyUnavailable, Provider, ProviderUnavailable,
+from .provider import (OwnerControlReplyUnavailable, Provider, ProviderUnavailable,
                        SubmissionRefused)
 from .computer_health import ComputerHealth, HealthUnavailable
 from .coordination import Coordination, CoordinationUnavailable, ControlRejected
@@ -1625,35 +1625,24 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         await authorize_async(request)
         return result
 
-    @app.post('/api/stop')
-    async def stop(request: Request):
-        return await action(request, 'stop')
-
     @app.post('/api/resume')
     async def resume(request: Request):
-        return await action(request, 'resume')
-
-    async def action(request, kind):
+        """Resumes what a Stop of an earlier release left stopped. Nothing here stops anything:
+        everything is stopped only by the person's own `/stop all` in Telegram."""
         session = await authorize_async(request)
         if not secrets.compare_digest(request.headers.get('x-dashboard-csrf', ''), session['csrf']):
             raise HTTPException(403, 'Action token missing')
         try:
             body = await request.json()
-            nonce = body['nonce']
-            expected = {'nonce'} if kind == 'stop' else {'nonce', 'operation'}
-            if set(body) != expected or not isinstance(nonce, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{16,64}', nonce):
-                raise ValueError()
-            operation = body.get('operation')
-            if kind == 'resume' and (not isinstance(operation, str) or
-                    not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', operation)):
+            nonce, operation = body['nonce'], body['operation']
+            if (set(body) != {'nonce', 'operation'}
+                    or not isinstance(nonce, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{16,64}', nonce)
+                    or not isinstance(operation, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', operation)):
                 raise ValueError()
         except (ValueError, KeyError, TypeError):
             raise HTTPException(400, 'Invalid control request') from None
-        if kind == 'stop':
-            # Global Stop is disabled: answer plainly, journal nothing, send nothing.
-            return JSONResponse({'state': 'disabled', 'detail': GLOBAL_STOP_DISABLED}, status_code=409)
         # Separate action/operation namespaces; never reuse another intent's receipt.
-        journal_nonce = nonce if kind == 'stop' else 'resume:' + digest(operation + ':' + nonce)
+        journal_nonce = 'resume:' + digest(operation + ':' + nonce)
         with database() as db:
             # Claim before the first external effect; a concurrent retry cannot dispatch it twice.
             fresh = db.execute('INSERT OR IGNORE INTO actions VALUES(?,?,?,NULL)',
@@ -1667,12 +1656,9 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
         try:
             # Sync control runs off the event loop; reads stay available during recovery.
             from starlette.concurrency import run_in_threadpool
-            if kind == 'stop':
-                result = await run_in_threadpool(provider.stop, nonce)
-            else:
-                result = await run_in_threadpool(provider.resume, nonce, operation)
+            result = await run_in_threadpool(provider.resume, nonce, operation)
         except Exception:
-            result = {'state': 'unconfirmed', 'detail': kind.title() + ' acknowledgement unavailable; inspect status before retrying'}
+            result = {'state': 'unconfirmed', 'detail': 'Resume acknowledgement unavailable; inspect status before retrying'}
         with database() as db:
             db.execute('UPDATE actions SET state=?,result=? WHERE human=? AND nonce=?',
                        (result.get('state', 'unconfirmed'), json.dumps(result), session['human'], journal_nonce))
