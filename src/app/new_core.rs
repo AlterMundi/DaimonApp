@@ -26,6 +26,23 @@ fn batch_key(id: &str, revision: &str) -> String {
     format!("heartbeat:{id}:{revision}")
 }
 
+/// The physical turn of the batches the new core holds: they were handed over
+/// through the flag journal (`store::heartbeat::bridge`).
+pub(super) const JOURNAL_TURN: &str = "flag-journal";
+
+/// The conversation took this batch from the journal and has not settled it: it
+/// is in the turn that reviews it, or that turn is still to come.
+pub(super) fn batch_held(app: &App, k: SessionKey, id: &str, revision: &str) -> Result<()> {
+    let (flag, dedup) = (&app.shared.engine_flag, batch_key(id, revision));
+    anyhow::ensure!(
+        owned_by_new(app, k)
+            && flag.journal_applied(k, &dedup)? == Some(true)
+            && flag.journal_outcome(k, &dedup)?.is_none(),
+        "This conversation holds no such Heartbeat batch now; use the one being reviewed"
+    );
+    Ok(())
+}
+
 /// Whether the new core owns the conversation (the flag names it).
 pub(super) fn owned_by_new(app: &App, k: SessionKey) -> bool {
     app.shared.engine_flag.foreign(k).unwrap_or(false)
@@ -70,7 +87,13 @@ pub(super) async fn journal_heartbeat(app: &App, selected: ReturnDispatch) -> Re
     };
     let revision = batch["revision"].as_str().unwrap_or_default().to_owned();
     let dedup = batch_key(&id, &revision);
-    let text = batch_text(&batch);
+    // The owner's actions come from the interaction profile; without one there
+    // is none to name.
+    let hints = super::routing::profile(&app.shared).map_or_else(
+        |_| String::new(),
+        |profile| super::private_projection::journaled_hints(&profile, &batch),
+    );
+    let text = batch_text(&batch) + &hints;
     let route = flag.admit(
         entry,
         EntryPoint::Heartbeat,

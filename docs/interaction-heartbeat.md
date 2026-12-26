@@ -774,6 +774,24 @@ uncertain return is never retired or re-offered. A return only labeled
 `uncertain` qualifies only after the stricter reconciliation above has made it
 `retained_unsent`.
 
+The Gateway does the same by itself, for either engine: ten minutes after such a
+batch was made (`LANE_CHECK_STALE_MS`, doubling up to an hour while the next ones
+fail too) its lane recovery retires it, once, and the next check offers its
+originals again. `lane_health.LANE.unsent_retired` keeps the record: the batch, its
+attempts, how many in a row and since when. The lane's incident counts from the
+first of them, so batches that never get through are still told after thirty
+minutes. It retires only `retained_unsent` with the proof above: one labeled
+`uncertain`, whatever its receipt, still waits for the owner. Production
+2026-12-22: three console starts failed at midnight and that one Reports batch held
+both lanes for four days, until an explicit `resume-lane reports`.
+
+A batch journaled for a conversation of the new core may offer the task of
+`private_projection` or `alerts_repair`. Its text then says how to run that action
+(`interaction_controller`, once, before the batch is answered). The batch being held,
+taken from the journal and not settled there, stands for the running execution of the
+old engine; the exact batch and task revisions, digests, current lane and purpose, the
+single retained invocation and the configured time limit are the same.
+
 Production 2026-12-20: after a console loop-guard stop the Integradora native
 session was unavailable; three Messaging attempts failed in 90 seconds as
 `topic_native_session_unavailable`, and the still-current original held the lane

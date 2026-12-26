@@ -25,11 +25,19 @@ V. what is said in a voice dialogue of the app reaches the general as context,
    both sides attributed and never as work: it reads and incorporates it with
    the calls the batch names, leaves the voice a guide, and nothing of it is
    published; the next words come as the next batch.
+W. a batch that ran out of attempts and was never sent holds no lane: the
+   Gateway retires it by itself, once and recorded, and what it carried reaches
+   the general in a fresh batch; one that may have been sent stays as it is.
+A. the owner's fixed actions of a Reports task: the batch says how to run each,
+   and the general runs it once, while it holds that batch and only then; what
+   it did is recorded, and a batch or a revision that is not that one runs
+   nothing.
 
 usage: j_integradora_duties.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry, daimon-engine-flag and telecodex are taken from beside them)
 """
 import datetime
+import hashlib
 import json
 import sqlite3
 import sys
@@ -62,6 +70,29 @@ else:
 '''
 
 
+# The owner's fixed action: it says what it was given, once per run, as the
+# projection (`unchanged`) or as the repair of the incident in its input.
+ACTION = '''import hashlib,json,pathlib,sys
+data=sys.stdin.buffer.read()
+with open(sys.argv[1],"a") as log: log.write("run\\n")
+receipt=dict(source_sha256=hashlib.sha256(data).hexdigest())
+if sys.argv[2]=="repair":
+    incident=json.loads(data)["incident"]
+    receipt.update(schema="daimon-alerts-owner-repair/v1",state="resolved_verified",incident_id=incident["id"],
+        incident_revision=incident["revision"],resource_id=incident["resource_id"],resolution_state="resolved",
+        resolution_revision=incident["revision"]+1,operation_id="repair-1")
+else: receipt.update(state="unchanged",version_ref="v1")
+print(json.dumps(receipt))
+'''
+ACTIONS = {'private_projection': 'intake', 'alerts_repair': 'repair'}
+
+
+def uuid7(at):
+    """An id of a batch made at that time (seconds)."""
+    raw = (int(at * 1000) << 80) | (uuid.uuid4().int & ((1 << 80) - 1))
+    return str(uuid.UUID(int=(raw & ~(0xf << 76) & ~(0x3 << 62)) | (0x7 << 76) | (0x2 << 62)))
+
+
 class Duties(Rig):
     own = {'ask_outside': True, 'role': {'name': 'general'}}
 
@@ -77,6 +108,24 @@ class Duties(Rig):
         self.j.config.write_text(text.replace('[interaction]', '\n'.join([
             '[interaction]', 'matrix_inbox_channel="tribe"',
             f'matrix_transport={{command={json.dumps([sys.executable, "-B", str(host), str(self.mail)])},source={{{source}}},timeout_seconds=15}}'])))
+        script = self.root / 'action.py'
+        script.write_text(ACTION)
+        with open(self.j.config, 'a') as fh:
+            for operation, task in ACTIONS.items():
+                (self.root / f'{task}-source.json').write_text(json.dumps({'schema': 'daimon-alerts-repair-input/v1', 'incident': {
+                    'id': 'reader-1', 'resource_id': 'matrix', 'revision': 1}}))
+                (self.root / f'{task}-cursor.json').write_text('{}')
+                command = [sys.executable, '-B', str(script), str(self.root / f'{task}.runs'), task]
+                fh.write(f'''\n[interaction.{operation}]
+task_id="{task}"
+command={json.dumps(command)}
+working_directory="{self.root}"
+snapshot="{self.root / f'{task}-source.json'}"
+reconciliation="{self.root / f'{task}-cursor.json'}"
+reconciliation_return_pointer="/return_id"
+reconciliation_partial_pointer="/partial"
+timeout_seconds=10
+''')
 
     def arrives(self, n, text):
         ident = str(uuid.uuid4())
@@ -344,11 +393,132 @@ def voice_context(x):
     report("V a voice dialogue's words reach the general as context, are incorporated and guide the voice, unpublished", counts)
 
 
+def returns(x):
+    raw, = x.j.row("SELECT value FROM bot_state WHERE key LIKE 'heartbeat_producer:%'")[0]
+    return json.loads(raw)['native_returns']
+
+
+def wedge(x, phase):
+    """The last Reports batch as the old engine leaves one it could not send:
+    made twenty minutes ago, out of attempts, what it carries not seen yet."""
+    with sqlite3.connect(x.j.root / 'state.sqlite', timeout=20) as db:
+        db.execute('BEGIN IMMEDIATE')
+        [(key, raw)] = db.execute("SELECT key, value FROM bot_state WHERE key LIKE 'heartbeat_producer:%'").fetchall()
+        p = json.loads(raw)
+        last = next(r for r in reversed(p['native_returns']) if r['attention_activation']['lane'] == 'reports')
+        ident = last['id'].rsplit(':', 1)[0] + ':' + uuid7(time.time() - 20 * 60)
+        stuck = {**last, 'id': ident, 'phase': phase, 'attempts': 3, 'retry_after': None, 'reported_revision': None,
+                 'native_turn': None, 'local': None, 'collection_local': None}
+        for offer in last['envelope']['offers']:
+            p['seen'].pop(offer['key'])
+            p.get('reviewed_reports', {}).pop(offer['key'], None)
+        p['native_returns'] = [r for r in p['native_returns'] if r is not last] + [stuck]
+        db.execute('UPDATE bot_state SET value=? WHERE key=?', (json.dumps(p), key))
+    return ident
+
+
+def never_sent(x):
+    """Runs after P: the last batch carried `the disk is full`."""
+    def phase(ident):
+        return next((r['phase'] for r in returns(x) if r['id'] == ident), None)
+    batches, answers = len(x.journal('heartbeat')), len(x.posts('CHANGE-ANSWER'))
+    stuck = wedge(x, 'retained_unsent')
+    wait('it is answered in the topic', lambda: len(x.posts('CHANGE-ANSWER')) > answers, 180)
+    wait('nothing is pending', lambda: x.heartbeat()['producer']['pending'] is False, 90)
+    x.check(2)
+    record = x.heartbeat()['producer']['lane_health']['reports']['unsent_retired']
+    counts = {'phase': phase(stuck), 'new_batches': len(x.journal('heartbeat')) - batches,
+              'answers_in_topic': len(x.posts('CHANGE-ANSWER')) - answers,
+              'recorded': [record['return_id'] == stuck, record['count'], record['open'], record['ended']],
+              'old_native_turns': x.native_starts() - x.old_starts}
+    assert counts == {'phase': 'retired_unsent', 'new_batches': 1, 'answers_in_topic': 1,
+                      'recorded': [True, 1, False, 'a_batch_got_through'], 'old_native_turns': 0}, counts
+    unsure = wedge(x, 'uncertain')
+    x.check(3)
+    kept = {'phase': phase(unsure), 'new_batches': len(x.journal('heartbeat')) - batches - 1}
+    assert kept == {'phase': 'uncertain', 'new_batches': 0}, kept
+    # The fixture itself settles it, so that the journey goes on.
+    with sqlite3.connect(x.j.root / 'state.sqlite', timeout=20) as db:
+        db.execute("UPDATE bot_state SET value=json_set(value,'$.native_returns',json(?)) WHERE key LIKE 'heartbeat_producer:%'",
+                   (json.dumps([{**r, 'phase': 'retired_unsent'} if r['id'] == unsure else r for r in returns(x)]),))
+    wait('what it carried is offered again', lambda: len(x.posts('CHANGE-ANSWER')) > answers + 1, 180)
+    wait('nothing is pending', lambda: x.heartbeat()['producer']['pending'] is False, 90)
+    report('W a batch never sent and out of attempts holds no lane: retired once by the Gateway itself, one that may have been sent is not',
+           {**counts, 'uncertain': kept})
+
+
+def owner_actions(x):
+    """In a fixture of its own: periodic tasks are selected on a producer that
+    has no report yet."""
+    j = x.j
+    x.produce()
+    # The person's own message in the general's topic stands for the purpose.
+    [(update,), *_] = j.row("SELECT update_id FROM incoming_updates WHERE json_extract(payload_json,'$.message.message_thread_id')=1 ORDER BY update_id")
+    purpose = {'input_ref': update, 'channel': 'telegram:123'}
+    generation = str(j.read('heartbeat', 'pause')['result']['generation'])
+    j.read('heartbeat', 'continuous', generation, '12')
+    j.read('heartbeat', 'production-defaults', generation, json.dumps('synthetic explicit production direction'))
+    j.read('heartbeat', 'select-review', generation, json.dumps({
+        'purpose': purpose, 'reports': [{'id': 'disks', 'path': str(x.root / 'disks.json'), 'pointers': ['/offers']}],
+        'interval_seconds': 900, 'max_checks': None, 'expires_at_unix_ms': None, 'production': True}))
+    for task in ACTIONS.values():
+        j.read('heartbeat', 'select-review-task', generation, json.dumps({
+            'id': task, 'purpose': purpose, 'purpose_revision': '',
+            'instructions': f'Reconcile {task}.' + (' [fixture:slow=15000,reply=ACTIONS-ANSWER]' if task == 'intake' else '')}))
+    j.read('heartbeat', 'resume', generation)
+    x.lane('reports')
+    with sqlite3.connect(j.root / 'state.sqlite', timeout=20) as db:
+        db.execute("UPDATE bot_state SET value=json_set(value,'$.next_check_ms',0,'$.review.next_check_ms',0) WHERE key LIKE 'heartbeat_producer:%'")
+    text = wait('the batch with the tasks', lambda: x.journal('heartbeat'), 120)[0]['payload']['text']
+    batch, _ = json.JSONDecoder().raw_decode(text[text.index('\n\n{') + 2:])
+    revision = {o['key']: o['revision'] for o in batch['offers']}
+
+    def call(operation, **more):
+        task = ACTIONS[operation]
+        source, cursor = (x.root / f'{task}-{n}.json' for n in ('source', 'cursor'))
+        cursor.write_text(json.dumps({'return_id': more.get('return_id', batch['return_id']), 'partial': False}))
+        digest = {n: hashlib.sha256(p.read_bytes()).hexdigest() for n, p in (('snapshot', source), ('reconciliation', cursor))}
+        _, _, (answer,) = mcp(x, x.general, [{'operation': operation, 'arguments': {
+            'action': 'run', 'return_id': batch['return_id'], 'batch_revision': batch['revision'],
+            'task_revision': revision[f'review-task:{task}'], 'snapshot_sha256': digest['snapshot'],
+            'reconciliation_sha256': digest['reconciliation'], **more}}])
+        body = answer['result']['content'][0]['text']
+        return 'refused' if answer['result']['isError'] else json.loads(body)
+
+    def runs():
+        return [p.read_text().count('run') if (p := x.root / f'{t}.runs').exists() else 0 for t in ACTIONS.values()]
+    wait('the general is on it', lambda: x.harness_read('Reconcile intake.'), 30)
+    earlier = batch['return_id'].rsplit(':', 1)[0] + ':' + uuid7(time.time() - 60)
+    wrong = [call('private_projection', return_id=earlier), call('private_projection', batch_revision='0' * 64),
+             call('private_projection', task_revision='0' * 64)]
+    unrun = runs()
+    done = [call(o) for o in ACTIONS]
+    again = [call(o) for o in ACTIONS]
+    held = not x.posts('ACTIONS-ANSWER')
+    wait('the batch is answered', lambda: x.posts('ACTIONS-ANSWER'), 60)
+    wait('nothing is pending', lambda: x.heartbeat()['producer']['pending'] is False, 90)
+    counts = {'told_how': [f'operation {o}' in text for o in ACTIONS], 'wrong': wrong, 'unrun': unrun,
+              'outcomes': [d['outcome']['state'] for d in done if d != 'refused'], 'again': [a['claimed'] for a in again if a != 'refused'],
+              'while_held': held, 'after_it': [call(o) for o in ACTIONS], 'runs': runs(), 'old_native_turns': x.native_starts() - x.old_starts}
+    assert counts == {'told_how': [True, True], 'wrong': ['refused'] * 3, 'unrun': [0, 0], 'outcomes': ['unchanged', 'resolved_verified'],
+                      'again': [False, False], 'while_held': True, 'after_it': ['refused'] * 2, 'runs': [1, 1], 'old_native_turns': 0}, counts
+    report("A the owner's fixed actions run once from the batch the general holds, and only while it holds it", counts)
+
+
 def main():
+    x = Duties()
+    try:
+        owner_actions(x)
+    except BaseException:
+        print(x.tail(), file=sys.stderr)
+        raise
+    finally:
+        x.close()
     x, beta = Duties(), None
     try:
         reports_lane(x)
         model_free(x)
+        never_sent(x)
         messaging_lane(x)
         beta = Node(x.root / 'beta', x.bot, x.store, 8, 'Beta')
         from_the_defaults(x, beta)

@@ -1,5 +1,5 @@
 {
-  "_comment": "Human-facing alert notices. Data only: dashboard/alert_notice.py is generic over it. Add a language by adding an entry under languages with the same keys as the default language; no code change is needed. policy decides who acts: problem codes in human_action_codes need the paired human; every other code is handled by the daimon and reaches the human only at the listed severities. subjects map a producer/phase/resource/code text to a plain subject; the first matching pattern wins. headline is the one-line form used by the Apps launcher card and Sessions attention summary, whose severity symbol is shown separately. Producer summaries, actions, identifiers and codes never enter these notices; they stay in the Sessions diagnostic disclosure and the daimon report. card_title, card_pointer and card_pointer_other word the Questbook card a human-actionable incident opens for its responsible human, and the short Telegram pointer to it.",
+  "_comment": "Human-facing alert notices. Data only: dashboard/alert_notice.py is generic over it. Add a language by adding an entry under languages with the same keys as the default language; no code change is needed. policy decides who acts: problem codes in human_action_codes need the paired human; every other code is handled by the daimon and reaches the human only at the listed severities. subjects map a producer/phase/resource/code text to a plain subject; the first matching pattern wins. headline is the one-line form used by the Apps launcher card and Sessions attention summary, whose severity symbol is shown separately. Producer summaries, actions, identifiers and codes never enter these notices; they stay in the Sessions diagnostic disclosure and the daimon report. card_title, card_pointer and card_pointer_other word the Questbook card a human-actionable incident opens for its responsible human, and the short Telegram pointer to it. policy.daimon_channel lists patterns of incident ids: what the daimon hears of incidents by. While one of those is broken the daimon cannot be said to handle it, so once it lasts the person is told, in the words of channel_consequence and channel_next.",
   "default_language": "en",
   "policy": {
     "human_action_codes": [
@@ -10,6 +10,10 @@
     ],
     "daimon_owned_human_severities": [
       "critical"
+    ],
+    "daimon_channel": [
+      "^heartbeat-",
+      "^gateway-attention-"
     ]
   },
   "subjects": [
@@ -68,7 +72,9 @@
       "work_unconfirmed": "I can't confirm yet that the work in progress is safe.",
       "card_title": "{Subject} needs your help",
       "card_pointer": "I left a card in your Questbook with what is needed.",
-      "card_pointer_other": "I left a card in the Questbook of the person responsible for it; you don't need to do anything."
+      "card_pointer_other": "I left a card in the Questbook of the person responsible for it; you don't need to do anything.",
+      "channel_consequence": "Messages from other daimons, my reviews and the alerts I take care of may not be reaching me.",
+      "channel_next": "I may not notice this by myself: please write to me and ask me to check it."
     },
     "es": {
       "subjects": {
@@ -103,7 +109,9 @@
       "work_unconfirmed": "Todavía no puedo confirmar que lo que estaba en curso esté a salvo.",
       "card_title": "{Subject} necesita tu ayuda",
       "card_pointer": "Te dejé una tarjeta en tu Questbook con lo que hace falta.",
-      "card_pointer_other": "Le dejé una tarjeta en su Questbook a la persona responsable; no hace falta que hagas nada."
+      "card_pointer_other": "Le dejé una tarjeta en su Questbook a la persona responsable; no hace falta que hagas nada.",
+      "channel_consequence": "Puede que no me estén llegando los mensajes de otros daimons, mis revisiones ni las alertas de las que me ocupo.",
+      "channel_next": "Puede que yo no me dé cuenta: escribime y pedime que lo revise."
     }
   },
   "provider_quota_wait": {

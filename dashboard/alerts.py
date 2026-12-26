@@ -52,12 +52,20 @@ def private_token(path):
     return token
 
 
+# A broken path by which the daimon hears of incidents is told once it has lasted this many seconds.
+CHANNEL_GRACE = 600
+
+
 def notices_for(config, provider):
     """The human's language: explicit alerts.language, then the receiver's human request language."""
     receiver = getattr(provider, 'receiver', None)
     telegram = receiver.get('telegram') if isinstance(receiver, dict) else None
     fallback = telegram.get('human_request_language') if isinstance(telegram, dict) else None
-    return load_notices(config.get('alerts', {}).get('language') or fallback)
+    settings = config.get('alerts', {})
+    channel = settings.get('daimon_channel', [])
+    if not isinstance(channel, list) or len(channel) > 16 or not all(isinstance(p, str) and 0 < len(p) <= 256 for p in channel):
+        raise ValueError('Invalid daimon channel patterns')
+    return load_notices(settings.get('language') or fallback, channel)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -274,6 +282,7 @@ class Receiver:
         if (type(self.interval) is not int or not 5 <= self.interval <= 300 or type(self.deliver) is not bool
                 or type(self.grace) is not int or not 0 <= self.grace <= 3600):
             raise ValueError('Invalid Alerts receiving settings')
+        self.channel_grace = CHANNEL_GRACE
         self.client = client or Client(settings)
         # A read-only receiver of a body without a Telegram bot (its human chose none) still
         # carries the daimon report; it has no sender, so it can never deliver or set a menu.
@@ -556,10 +565,21 @@ class Receiver:
                 # Possible work loss is never hidden, not even within the grace: the open
                 # notice is sent once and its wording carries the unconfirmed work.
         # The current severity decides, so a later escalation still reaches the human.
-        waiting = current['processing_state'] == 'open' and now - delivery['created_at'] < self.grace
+        channel = self.notices.channel(current) and current['severity'] not in self.notices.human_severities
+        # What repairs itself within the bound is not told; a broken channel of the daimon's gets longer for it.
+        grace = max(self.grace, self.channel_grace) if channel else self.grace
+        waiting = current['processing_state'] == 'open' and now - delivery['created_at'] < grace
         if waiting:
             return 'wait'
+        if channel and self.channel_told(key, open_keys):
+            return 'channel_already_told'
         return 'send' if self.notices.notify_human(current) else 'daimon_handles'
+
+    def channel_told(self, key, open_keys):
+        """Another open incident of the same channel already reached the person: one stall is told once."""
+        return any(delivery['adapter_id'] == self.adapter and delivery['state'] in ('delivered', 'uncertain')
+                   for other, projection in open_keys.items() if other != key and self.notices.channel(projection)
+                   for delivery in (self.current_incident(*other) or {}).get('deliveries', []))
 
     def report_to_daimon(self, incidents, truncated, daimon_only=()):
         """Owner report of daimon-handled open incidents for the heartbeat Reports source.

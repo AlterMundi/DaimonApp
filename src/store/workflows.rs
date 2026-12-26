@@ -6817,16 +6817,18 @@ mod tests {
         );
     }
 
+    /// The Reports lane has offered the review task `intake` in a batch that is
+    /// retained unsent. The report it reads stays while the caller holds it.
     #[cfg(target_os = "linux")]
-    fn fixed_owner_claim_is_scoped_once_and_survives_lost_ack_restart(
-        action_purpose: crate::interaction::OwnerActionPurpose,
-        claude_delivery: bool,
-    ) {
+    fn offered_intake(
+        s: &Store,
+        e: &SessionRecord,
+        input_ref: InputReference,
+    ) -> tempfile::NamedTempFile {
         use crate::store::{
             HeartbeatCommand as H, HeartbeatPurpose, HeartbeatReviewContract, HeartbeatReviewTask,
         };
-        let (file, s, e, plan) = setup();
-        producer_configure(&s, &e, 4);
+        producer_configure(s, e, 4);
         let paused = s.heartbeat_control(100, e.key, H::Pause).unwrap();
         let generation = paused["generation"].as_u64().unwrap();
         s.heartbeat_enable_continuous(100, e.key, generation, 576)
@@ -6836,7 +6838,7 @@ mod tests {
         let report = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(report.path(), b"{\"state\":\"pending\"}").unwrap();
         let purpose = HeartbeatPurpose {
-            input_ref: plan.input_ref,
+            input_ref,
             channel: "conversation".into(),
         };
         s.heartbeat_select_review(
@@ -6891,9 +6893,75 @@ mod tests {
             },
         )
         .unwrap();
-        producer_edit(&s, &e, |p| p["review"]["next_check_ms"] = json!(0));
+        producer_edit(s, e, |p| p["review"]["next_check_ms"] = json!(0));
         let check = s.heartbeat_begin_check(100, e.key).unwrap().unwrap();
         s.heartbeat_finish_observation(&check, None, false).unwrap();
+        report
+    }
+
+    /// A batch the new core holds (#1785): its physical turn is the flag
+    /// journal, and what the caller read there stands for a running execution.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_projection_claim_accepts_a_batch_the_new_core_holds_once() {
+        use crate::interaction::OwnerActionPurpose::{AlertsRepair, Projection};
+        let input = r#"{"observed_at":"snapshot"}"#;
+        let hash = format!("{:x}", Sha256::digest(input.as_bytes()));
+        for purpose in [Projection, AlertsRepair] {
+            let (_file, s, e, plan) = setup();
+            let _report = offered_intake(&s, &e, plan.input_ref);
+            let (id, attempt, batch, task) = {
+                let conn = s.conn.lock().unwrap();
+                let p = super::heartbeat::producer::load(&conn, 100, e.id)
+                    .unwrap()
+                    .unwrap();
+                let r = p.native_returns.last().unwrap();
+                let offers = r.envelope["offers"].as_array().unwrap();
+                let task = offers.iter().find(|o| o["key"] == "review-task:intake");
+                (
+                    r.id.clone(),
+                    r.attempts,
+                    r.envelope["revision"].as_str().unwrap().to_owned(),
+                    task.unwrap()["revision"].as_str().unwrap().to_owned(),
+                )
+            };
+            let soon = Utc::now().timestamp_millis() + 30_000;
+            let claim = |physical: &str, held: Option<i64>, batch: &str, task: &str| {
+                s.private_projection_claim(
+                    purpose, 100, e.key, "native-1", physical, 0, held, &id, batch, "intake", task,
+                    &hash, &hash, &hash, input,
+                )
+            };
+            // Not journaled yet: nothing the new core holds.
+            assert!(claim("flag-journal", Some(soon), &batch, &task).is_err());
+            s.heartbeat_journaled(&id, attempt).unwrap();
+            for (physical, held, batch, task) in [
+                ("another-turn", Some(soon), batch.as_str(), task.as_str()),
+                ("flag-journal", None, &batch, &task),
+                ("flag-journal", Some(soon - 60_000), &batch, &task),
+                ("flag-journal", Some(soon), "another-batch", &task),
+                ("flag-journal", Some(soon), &batch, "another-task"),
+            ] {
+                assert!(claim(physical, held, batch, task).is_err());
+            }
+            let first = claim("flag-journal", Some(soon), &batch, &task).unwrap();
+            assert_eq!(first["claimed"], true);
+            let again = claim("flag-journal", Some(soon), &batch, &task).unwrap();
+            assert_eq!(again["claimed"], false, "one run for a batch");
+            // Reviewed: the conversation holds it no more.
+            s.heartbeat_journal_reported(&id, &batch).unwrap();
+            assert!(claim("flag-journal", Some(soon), &batch, &task).is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fixed_owner_claim_is_scoped_once_and_survives_lost_ack_restart(
+        action_purpose: crate::interaction::OwnerActionPurpose,
+        claude_delivery: bool,
+    ) {
+        use crate::store::HeartbeatCommand as H;
+        let (file, s, e, plan) = setup();
+        let _report = offered_intake(&s, &e, plan.input_ref);
         let local = turn(&s, &e, "");
         // A Codex return binds the native turn the controller call carries; a
         // Claude general delivery binds `claude-delivery:<local>` while its
@@ -6971,6 +7039,7 @@ mod tests {
                 "native-1",
                 physical,
                 local_turn,
+                None,
                 &id,
                 &batch,
                 "intake",
