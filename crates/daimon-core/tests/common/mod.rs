@@ -160,7 +160,8 @@ impl Sim {
     }
 
     pub fn drain(&mut self) {
-        for e in self.core.take_effects() {
+        let mut effects = std::collections::VecDeque::from(self.core.take_effects());
+        while let Some(e) = effects.pop_front() {
             match e {
                 Effect::Start { session, harness } => self.started.push((session, harness)),
                 Effect::Send { session, request } => {
@@ -175,6 +176,14 @@ impl Sim {
                     check,
                     watch,
                 } => self.watches.push((conversation, check, watch)),
+                Effect::Recall {
+                    session,
+                    call,
+                    recall,
+                } => {
+                    self.core.recalled(&session, call, recall.run());
+                    effects.extend(self.core.take_effects());
+                }
                 Effect::Unwatch { check } => self.unwatched.push(check),
                 Effect::Look {
                     look,

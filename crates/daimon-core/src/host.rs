@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use crate::contract::AdapterEvent;
 use crate::engine::{Core, Effect, Watch, look};
 use crate::error::CoreError;
-use crate::ids::{Clock, ConversationId, HarnessName, OriginalId, SessionId, Timestamp};
+use crate::history::Recall;
+use crate::ids::{Clock, ConversationId, HarnessName, OriginalId, RequestId, SessionId, Timestamp};
 use crate::model::{Author, ReturnAddress, SessionState, TurnState};
 use crate::process::ProcessId;
 use crate::report::{PendingReports, Report};
@@ -89,6 +90,8 @@ pub struct Host {
     /// Checks of waiting goals running on their threads, with the flag that
     /// cancels each.
     watches: HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Shared by the reads of the record that run now ([`Host::recall`]).
+    reading: std::sync::Arc<()>,
     /// Checks that ended and whose end the core has not recorded yet
     /// ([`crate::report`]): only the record is retried, never the check.
     watched: PendingReports<Watched>,
@@ -189,6 +192,7 @@ impl Host {
             fail_waits: 0,
             switch_end: SWITCH_END,
             watches: HashMap::new(),
+            reading: std::sync::Arc::new(()),
             watched: PendingReports::new(),
             accounted,
         };
@@ -273,6 +277,11 @@ impl Host {
                         since,
                         ..
                     } => self.look_at(look, project, since),
+                    Effect::Recall {
+                        session,
+                        call,
+                        recall,
+                    } => self.recall(session, call, *recall),
                     Effect::Unwatch { check } => {
                         if let Some(cancel) = self.watches.get(&check) {
                             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -331,6 +340,35 @@ impl Host {
         // No thread: the check ends now, not checked, and is tried again.
         if let Err(e) = spawned {
             self.watch_ended(&whose, check, Err(format!("no thread for the check: {e}")));
+        }
+    }
+
+    /// Reads the record on a thread of its own, a few at once, and gives the
+    /// answer to the worker that asked.
+    fn recall(&mut self, session: SessionId, call: RequestId, recall: Recall) {
+        const AT_ONCE: usize = 4;
+        let none = |why: &str| Err(format!("{why} Nothing was read: call again."));
+        let (tx, reading) = (self.tx.clone(), self.reading.clone());
+        // Each read holds a share of it.
+        if std::sync::Arc::strong_count(&reading) > AT_ONCE + 1 {
+            return self
+                .core
+                .recalled(&session, call, none("Several reads run already."));
+        }
+        let asked = (session.clone(), call.clone());
+        let spawned = std::thread::Builder::new()
+            .name("history".into())
+            .spawn(move || {
+                let said = std::panic::catch_unwind(|| recall.run())
+                    .unwrap_or_else(|_| none("The read failed."));
+                drop(reading);
+                let _ = tx.send(Inbound::Call(Box::new(move |host: &mut Host| {
+                    host.core.recalled(&session, call, said);
+                })));
+            });
+        if spawned.is_err() {
+            self.core
+                .recalled(&asked.0, asked.1, none("No thread to read with."));
         }
     }
 

@@ -1754,3 +1754,194 @@ fn a_project_with_no_harness_holds_no_crossing() {
     rests(&mut s, &parent, None);
     assert!(s.core.leaves(), "{:?}", s.core.crossing_waits());
 }
+
+/// What a session's `history` says.
+fn recalled(
+    s: &mut Sim,
+    sid: &SessionId,
+    turn: Option<&TurnId>,
+    ask: daimon_core::contract::HistoryAsk,
+) -> Result<String, String> {
+    let call = RequestId::new("h");
+    let (turn, op) = (turn.cloned(), ControllerOp::History(ask));
+    s.event(sid, AdapterEvent::ControllerCall { call, turn, op });
+    match s.take_request(sid, |r| matches!(r, Request::Controller { .. })) {
+        Some(Request::Controller {
+            reply: ControllerReply::History { read, text },
+            ..
+        }) => read.then_some(text.clone()).ok_or(text),
+        other => panic!("no answer: {other:?}"),
+    }
+}
+
+fn about(query: &str) -> daimon_core::contract::HistoryAsk {
+    daimon_core::contract::HistoryAsk {
+        query: Some(query.into()),
+        ..Default::default()
+    }
+}
+
+/// #2020 with #1784: the record of a project's conversation is its own. It is
+/// stored apart, and neither the parent's, private or not, nor another
+/// project's is read there, nor any of theirs in the parent.
+#[test]
+fn each_reads_its_own_record_and_no_other_of_the_family() {
+    use daimon_core::contract::HistoryAsk;
+    let dir = tempfile::tempdir().unwrap();
+    let config = CoreConfig {
+        shown_to: Some(HumanId::new("100")),
+        ..with(3)
+    };
+    let store = Store::open(&dir.path().join("core.sqlite")).unwrap();
+    let mut s = Sim::with(config, store, caps());
+    let parent = s.conversation("s", "x");
+    s.say_as(
+        "s",
+        "the lantern of the parent",
+        Surface::Telegram,
+        InputKind::Text,
+        human(),
+        Audience::Human {
+            id: HumanId::new("100"),
+        },
+    );
+    s.serve(&parent, "the lantern is lit here");
+    s.say("s", "the lantern for all");
+    let of_parent = s.serve(&parent, "a lantern for all");
+    let mut kept = Vec::new();
+    for (n, project) in [(1, "alpha"), (2, "beta")] {
+        ask(
+            &mut s,
+            n,
+            Some(project),
+            &format!("the lantern of {project}"),
+        );
+        let sid = up(&mut s, project);
+        let turn = s.serve(&sid, &format!("the lantern rules {project}"));
+        kept.push((project, sid, turn));
+    }
+    let list = HistoryAsk::default;
+    for (n, (project, sid, _)) in kept.iter().enumerate() {
+        let (other, other_sid, other_turn) = &kept[1 - n];
+        ask(
+            &mut s,
+            10 + u32::try_from(n).unwrap(),
+            Some(project),
+            "and before?",
+        );
+        let (turn, ..) = begin(&mut s, sid);
+        let said = recalled(&mut s, sid, Some(&turn), about("lantern")).unwrap();
+        assert!(
+            said.contains(&format!("the lantern of {project}")),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!("the lantern rules {project}")),
+            "{said}"
+        );
+        for alien in ["parent", "lit here", "for all", other, "one person alone"] {
+            assert!(!said.contains(alien), "{project} reads {alien}: {said}");
+        }
+        let said = recalled(&mut s, sid, Some(&turn), list()).unwrap();
+        assert!(said.contains(sid.as_str()), "{said}");
+        for alien in [parent.as_str(), other_sid.as_str()] {
+            assert!(!said.contains(&format!("- {alien} (")), "{said}");
+        }
+        for alien in [&of_parent, other_turn] {
+            let ask = HistoryAsk {
+                turn: Some(alien.0.clone()),
+                ..list()
+            };
+            let why = recalled(&mut s, sid, Some(&turn), ask).unwrap_err();
+            assert!(why.contains("has no turn"), "{why}");
+        }
+        for alien in [&parent, other_sid] {
+            let ask = HistoryAsk {
+                session: Some(alien.0.clone()),
+                ..list()
+            };
+            let why = recalled(&mut s, sid, Some(&turn), ask).unwrap_err();
+            assert!(why.contains("has no session"), "{why}");
+        }
+        s.complete(sid, &turn, "so it was");
+    }
+    // Nor the parent theirs, also where a stand-in of a request is kept in it
+    // for an earlier release.
+    let t = s.t();
+    s.core.set_aside(t, &c("s#alpha")).unwrap();
+    s.drain();
+    let db = rusqlite::Connection::open(dir.path().join("core.sqlite")).unwrap();
+    let count = "SELECT count(*) FROM docs WHERE kind = 'original' AND id LIKE '%!aside'";
+    let stand_ins: u32 = db.query_row(count, [], |r| r.get(0)).unwrap();
+    assert!(
+        stand_ins > 0,
+        "nothing stands for them: this proves nothing"
+    );
+    let said = recalled(&mut s, &parent, None, about("lantern")).unwrap();
+    assert!(said.contains("the lantern for all"), "{said}");
+    assert!(said.contains("2 more here are for one person"), "{said}");
+    for alien in ["of alpha", "of beta", "rules"] {
+        assert!(!said.contains(alien), "the parent reads {alien}: {said}");
+    }
+}
+
+/// The harness lost the history of a project's conversation; the core did
+/// not, and the session that begins again is told how to read it.
+#[test]
+fn what_a_lost_session_was_asked_is_read_by_the_next() {
+    let (mut s, _) = arbiter(3);
+    ask(&mut s, 1, Some("alpha"), "the anchor of alpha");
+    let alpha = up(&mut s, "alpha");
+    s.serve(&alpha, "the anchor holds");
+    s.exit(&alpha);
+    s.describe(&alpha);
+    assert!(s.take_open(&alpha));
+    s.event(
+        &alpha,
+        AdapterEvent::OpenFailed {
+            reason: "no such session".into(),
+            ended: true,
+            account: false,
+            gone: true,
+        },
+    );
+    ask(&mut s, 2, Some("alpha"), "and before?");
+    let second = up(&mut s, "alpha");
+    assert_ne!(second, alpha);
+    let seed = s.seeds.iter().rev().find(|(of, _)| of == &second);
+    let seed = seed.and_then(|(_, seed)| seed.clone()).unwrap();
+    assert!(seed.contains("read with the `history` tool"), "{seed}");
+    let (turn, ..) = begin(&mut s, &second);
+    let said = recalled(&mut s, &second, Some(&turn), about("anchor")).unwrap();
+    assert!(
+        said.contains("the anchor of alpha") && said.contains("the anchor holds"),
+        "{said}"
+    );
+}
+
+/// Who may see what is the same there: what one person alone may see is not
+/// read in a turn that answers somebody else.
+#[test]
+fn what_is_private_in_a_project_is_not_read_for_another() {
+    let (mut s, _) = arbiter(3);
+    let private = daimon_core::engine::Incoming {
+        audience: Audience::Human {
+            id: HumanId::new("100"),
+        },
+        ..request(1, "the secret cove")
+    };
+    let t = s.t();
+    let alpha = Some("alpha".into());
+    s.core.receive_about(t, private, alpha).unwrap();
+    s.drain();
+    let sid = up(&mut s, "alpha");
+    s.serve(&sid, "the cove it is");
+    ask(&mut s, 2, Some("alpha"), "and the cove?");
+    let (turn, ..) = begin(&mut s, &sid);
+    let read = recalled(&mut s, &sid, Some(&turn), about("cove")).unwrap_or_else(|why| why);
+    assert!(read.contains("for one person"), "{read}");
+    assert!(
+        !read.contains("secret") && !read.contains("it is"),
+        "{read}"
+    );
+}

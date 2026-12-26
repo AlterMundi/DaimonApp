@@ -126,17 +126,14 @@ fn opening(parent: &ConversationId, project: &str) -> String {
     )
 }
 
-/// What a session that follows one whose history is gone is told.
+/// What a session that follows one whose history is gone is told: the
+/// harness lost it, and the core has its own record.
 fn lost(previous: &Session) -> String {
     let native = previous.native_session.as_deref().unwrap_or("unknown");
-    let mut out = format!(
-        "The history of this conversation before now is gone: {} no longer has native session {native}. You have the project's guide and nothing of what was said here before, so do not rely on it: read again what you need, and say so where it matters.",
+    format!(
+        "The session of this conversation before now is gone: {} no longer has native session {native}. You begin with the project's guide and with nothing of what was read or done there, so do not rely on it: read again what you need, and say so where it matters. What was asked and answered here is still read with the `history` tool of the daimon server.",
         previous.harness
-    );
-    if let Some(path) = &previous.transcript {
-        let _ = write!(out, " It was kept at {path}.");
-    }
-    out
+    )
 }
 
 impl Core {

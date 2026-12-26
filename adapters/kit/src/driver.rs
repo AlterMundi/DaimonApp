@@ -1943,6 +1943,7 @@ impl<B: Backend> Driver<B> {
                                 ),
                             )
                         }
+                        ControllerReply::History { read, text } => (*read, text.clone()),
                     };
                     let _ = tx.send(json!({ "ok": ok, "text": text }));
                 }
@@ -3468,6 +3469,7 @@ impl<B: Backend> Driver<B> {
                     renew: named(args, "renew"),
                 },
                 "create_topic" => ControllerOp::CreateTopic { name: s("name") },
+                "history" => ControllerOp::History(crate::mcp::history_ask(args)),
                 other => {
                     let _ =
                         reply.send(json!({ "ok": false, "text": format!("unknown tool {other}") }));
