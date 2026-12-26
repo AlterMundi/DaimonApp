@@ -961,7 +961,7 @@ fn unsubmitted_on(conn: &Connection, native: &str, r: &WorkflowReturn) -> Result
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM bot_state WHERE key='heartbeat_execution:'||?1 AND json_extract(value,'$.source')=?2 AND json_extract(value,'$.native')=?3 AND json_extract(value,'$.phase')='terminal' AND json_type(value,'$.physical')='null' AND json_extract(value,'$.terminal_status')='not_submitted')",params![local,r.id,native],|row|row.get::<_,bool>(0))?)
 }
 /// An exhausted original proved never submitted, with no owner-selected retry,
-/// can never be admitted again. Kept pending it wedges every lane: a
+/// can never be admitted again. Kept pending it wedges its lane: a
 /// still-current original is never retired by a check, so nothing later is
 /// offered (production 2026-12-20 and 2026-12-22, Integradora). Its originals
 /// were never accepted, so the attempted-source cursor never advanced and once
@@ -997,17 +997,86 @@ fn never_exposed_on(conn: &Connection, local: i64) -> Result<bool> {
         |row| row.get::<_, bool>(0),
     )?)
 }
+/// The batch has no outcome yet.
+fn open_batch(r: &WorkflowReturn) -> bool {
+    r.reported_revision.is_none()
+        && !matches!(
+            r.phase.as_str(),
+            "retired_unsent"
+                | "attention_failed"
+                | "attention_interrupted"
+                | "accepted_terminal_unreviewed"
+        )
+}
 fn pending(p: &Parent) -> bool {
-    p.native_returns.iter().any(|r| {
-        r.reported_revision.is_none()
-            && !matches!(
-                r.phase.as_str(),
-                "retired_unsent"
-                    | "attention_failed"
-                    | "attention_interrupted"
-                    | "accepted_terminal_unreviewed"
-            )
+    p.native_returns.iter().any(open_batch)
+}
+/// A batch with no outcome holds its own lane, never another, and past its
+/// bound it is an incident ([`overdue`]).
+fn pending_in(p: &Parent, lane: HeartbeatLane) -> bool {
+    p.native_returns
+        .iter()
+        .any(|r| open_batch(r) && of_lane(r, lane))
+}
+/// Why the lane is broken by a batch that has waited past its bound for an
+/// outcome. The time in which a turn of the conversation ran does not count,
+/// except for one that can no longer be tried; of the turns of the new core
+/// nothing is known here, so a batch journaled for it has a longer bound.
+fn overdue(r: &WorkflowReturn, turns: &[(i64, Option<i64>)], now: i64) -> Option<&'static str> {
+    let at = uuid_ms(&r.id).filter(|_| open_batch(r))?;
+    let unsent = matches!(r.phase.as_str(), "retained_unsent" | "reserved");
+    let (busy, bound) = if r.phase == super::bridge::JOURNALED {
+        (0, JOURNALED_HELD_MS)
+    } else if r.phase == "retained_unsent" && r.automatic_retry_exhausted() {
+        (0, RETAINED_UNDISPATCHED_MS)
+    } else {
+        (turns_ran_ms(turns, at, now), RETAINED_UNDISPATCHED_MS)
+    };
+    (now - at - busy >= bound).then_some(if unsent {
+        "retained_batch_undispatched"
+    } else {
+        "batch_without_outcome"
     })
+}
+/// The batches of `lane` (of every lane with `None`) that a resume leaves
+/// held, each with the reason.
+pub(super) fn held_on(
+    conn: &Connection,
+    human: i64,
+    session: i64,
+    lane: Option<HeartbeatLane>,
+) -> Result<Vec<Value>> {
+    let Some(p) = load(conn, human, session)? else {
+        return Ok(vec![]);
+    };
+    Ok(p.native_returns
+        .iter()
+        .filter(|r| open_batch(r) && lane.is_none_or(|lane| of_lane(r, lane)))
+        .map(|r| {
+            let why = match r.phase.as_str() {
+                super::bridge::JOURNALED => {
+                    "Given to the new core, which has not recorded its outcome. An hour after it was made, a resume settles it unreviewed."
+                }
+                "retained_unsent" | "reserved" => "Not sent yet: it waits for its next attempt.",
+                "accepted" => "The conversation took it: its turn has not ended.",
+                _ => "It may have been sent: it is not repeated without proof that it was not.",
+            };
+            json!({"lane":r.attention_activation.as_ref().map(|a| a.lane),"return_id":r.id,
+                "phase":r.phase,"made_at_unix_ms":uuid_ms(&r.id),"why":why})
+        })
+        .collect())
+}
+/// The batch ends with no review: its sources are fenced, never offered again,
+/// and no review is invented.
+pub(super) fn settle_unreviewed(p: &mut Parent, index: usize) -> Result<()> {
+    let offers: Vec<Offer> =
+        serde_json::from_value(p.native_returns[index].envelope["offers"].clone())?;
+    for offer in offers {
+        p.seen.insert(offer.key, offer.revision);
+    }
+    p.native_returns[index].phase = "accepted_terminal_unreviewed".into();
+    anyhow::ensure!(p.seen.len() <= 256, "Heartbeat attempted-source capacity");
+    Ok(())
 }
 
 /// A proved terminal physical execution is not proof of semantic review.
@@ -1134,6 +1203,24 @@ pub(super) fn resume_on(
     };
     if bound(conn, &p)? {
         let native = p.native.clone();
+        let now = clock_ms();
+        for index in 0..p.native_returns.len() {
+            // Nobody recorded what became of it, and its bound has passed: an
+            // explicit resume ends it. Its sources are not offered again.
+            let r = &p.native_returns[index];
+            if r.phase == super::bridge::JOURNALED
+                && lane.is_none_or(|lane| of_lane(r, lane))
+                && overdue(r, &[], now).is_some()
+            {
+                settle_unreviewed(&mut p, index)?;
+            }
+        }
+        // The owner says to try again: the next offer waits no more.
+        for (name, record) in &mut p.unsent_retired {
+            if lane.is_none_or(|lane| lane_name(lane) == *name) {
+                record["next_offer_at_unix_ms"] = json!(now);
+            }
+        }
         for r in &mut p.native_returns {
             // Explicit owner resume may recover a refusal before native input,
             // or a return only labeled uncertain although its own execution
@@ -1363,7 +1450,7 @@ pub(super) fn rebind_inbox_on(
         "The producer already reads this inbox owner"
     );
     anyhow::ensure!(
-        p.stopped_reason.is_none() && !pending(&p),
+        p.stopped_reason.is_none() && !pending_in(&p, HeartbeatLane::Messaging),
         "Resolve pending heartbeat work before changing its inbox owner"
     );
     super::super::matrix::inbox::seed_cursor_on(
@@ -1418,18 +1505,13 @@ pub(crate) const LANE_CHECK_STALE_MS: i64 = 10 * 60 * 1000;
 const SOURCE_FAILING_MS: i64 = 10 * 60 * 1000;
 /// A batch retained for the idle recovery longer than this was never dispatched.
 const RETAINED_UNDISPATCHED_MS: i64 = 30 * 60 * 1000;
+/// A batch journaled for the new core has no outcome after this long.
+const JOURNALED_HELD_MS: i64 = 60 * 60 * 1000;
 /// A finite observation contract renews itself this long before it expires.
 pub(crate) const AUTO_RENEW_BEFORE_MS: i64 = 24 * 60 * 60 * 1000;
 /// Automatic recovery back-off: first retry after this, doubling up to an hour.
 const RECOVERY_BACKOFF_MS: i64 = 60 * 1000;
 const RECOVERY_BACKOFF_MAX_MS: i64 = 60 * 60 * 1000;
-/// The order in which a check takes the lanes.
-const LANE_ORDER: [HeartbeatLane; 4] = [
-    HeartbeatLane::Messaging,
-    HeartbeatLane::WorkflowReturns,
-    HeartbeatLane::Reports,
-    HeartbeatLane::SessionProgress,
-];
 /// Sources kept of one stall of a lane (`unsent_retired`).
 const MAX_UNSENT_SOURCES: usize = 64;
 
@@ -1617,30 +1699,20 @@ fn lane_health_on(
             .flatten()
             .filter(|c| c.activation.lane == lane)
             .max_by_key(|c| c.sequence);
-        let undispatched = p.native_returns.iter().any(|r| {
-            r.attention_activation
-                .as_ref()
-                .is_some_and(|a| a.lane == lane)
-                && r.reported_revision.is_none()
-                && matches!(r.phase.as_str(), "retained_unsent" | "reserved")
-                && uuid_ms(&r.id).is_some_and(|at| {
-                    // One that can still be tried only waits while a turn runs.
-                    let busy = if r.automatic_retry_exhausted() {
-                        0
-                    } else {
-                        turns_ran_ms(&turns, at, now)
-                    };
-                    now - at - busy >= RETAINED_UNDISPATCHED_MS
-                })
-        });
         let retired = p.unsent_retired.get(&name);
-        // Retired and offered again without one getting through: the same stall.
-        let undispatched = undispatched
-            || retired.is_some_and(|r| {
-                r["open"] == true
-                    && r["since_unix_ms"]
-                        .as_i64()
-                        .is_some_and(|since| now - since >= RETAINED_UNDISPATCHED_MS)
+        let overdue = p
+            .native_returns
+            .iter()
+            .filter(|r| of_lane(r, lane))
+            .find_map(|r| overdue(r, &turns, now))
+            .or_else(|| {
+                // Retired and offered again without one getting through: the
+                // same stall.
+                retired
+                    .filter(|r| r["open"] == true)
+                    .and_then(|r| r["since_unix_ms"].as_i64())
+                    .filter(|since| now - since >= RETAINED_UNDISPATCHED_MS)
+                    .map(|_| "retained_batch_undispatched")
             });
         let mut reason: Option<&str> = None;
         if state != "configured" {
@@ -1670,8 +1742,8 @@ fn lane_health_on(
                 .is_none_or(|at| now - at >= SOURCE_FAILING_MS)
         {
             reason = Some("source_failing");
-        } else if undispatched {
-            reason = Some("retained_batch_undispatched");
+        } else if overdue.is_some() {
+            reason = overdue;
         } else if last_check.is_some_and(|at| now - at >= LANE_CHECK_STALE_MS) {
             // No evidence yet (a fresh producer) is not a stall.
             reason = Some("checks_stalled");
@@ -1732,7 +1804,7 @@ fn auto_renew_observation_on(conn: &Connection, p: &mut Parent, now: i64) -> Res
 
 /// The lane's stall is over: a batch of it got through, or a check that could
 /// offer found nothing left. A check that could not offer (the conversation is
-/// busy, another lane's batch is pending, no resources) says nothing of it.
+/// busy, the lane's next offer waits, no resources) says nothing of it.
 fn end_unsent_stall(p: &mut Parent, lane: HeartbeatLane, ended: &str, now: i64) {
     if let Some(record) = p.unsent_retired.get_mut(&lane_name(lane))
         && record["open"] == true
@@ -1810,7 +1882,8 @@ fn release_retired_on(conn: &Connection, p: &mut Parent) -> Result<()> {
 
 /// The Gateway's own recovery of a lane whose batch is exhausted and proved
 /// never sent: what an explicit owner resume does, ten minutes after the batch
-/// was made and then with back-off. Each batch is retired once and recorded.
+/// was made. Each batch is retired once and recorded; while they keep failing
+/// the lane's next offer waits longer each time, up to an hour from the last.
 /// Whatever keeps the batches from getting through is still told: the lane's
 /// incident counts from the first of them, not from the newest.
 fn retire_exhausted_on(
@@ -1848,12 +1921,12 @@ fn retire_exhausted_on(
             r["since_unix_ms"].as_i64(),
         )
     });
-    let wait = LANE_CHECK_STALE_MS
+    let between = LANE_CHECK_STALE_MS
         .saturating_mul(1 << count.min(8))
         .min(RECOVERY_BACKOFF_MAX_MS);
     for index in 0..p.native_returns.len() {
         let r = &p.native_returns[index];
-        let Some(made) = uuid_ms(&r.id).filter(|made| now - made >= wait) else {
+        let Some(made) = uuid_ms(&r.id).filter(|made| now - made >= LANE_CHECK_STALE_MS) else {
             continue;
         };
         if !exhausted_unsent_on(conn, &p.native, r, Some(lane))? {
@@ -1866,12 +1939,10 @@ fn retire_exhausted_on(
         tracing::warn!(lane = %name, batch = %r.id, attempts = r.attempts, in_a_row = count + 1,
             "Heartbeat batch never sent and out of attempts: retired, its sources are offered again");
         let record = json!({"open":true,"since_unix_ms":since.unwrap_or(made),"at_unix_ms":now,
-            "count":count + 1,"return_id":r.id,"attempts":r.attempts,"sources":sources,
+            "count":count + 1,"next_offer_at_unix_ms":now.max(made + between),"return_id":r.id,"attempts":r.attempts,"sources":sources,
             "proof":"never_submitted","next":"its sources are offered once in a fresh batch"});
         p.unsent_retired.insert(name, record);
         p.next_check_ms = 0;
-        // The next lane first: one that is stuck never takes every turn.
-        p.next_activation = LANE_ORDER.iter().position(|l| *l == lane).unwrap_or(0) + 1;
         break;
     }
     Ok(())
@@ -1912,7 +1983,7 @@ fn recover_lane_on(
     let outcome: Result<&str> = match reason {
         "inbox_source_mismatch" => match configured {
             // The mailbox moved: read the configured owner from its own start.
-            Some(source) if !pending(p) => {
+            Some(source) if !pending_in(p, HeartbeatLane::Messaging) => {
                 let session = p.session;
                 let human = p.human;
                 let entry = p.entry;
@@ -2065,11 +2136,12 @@ pub(in crate::store) fn owner_window_retry_on(
 fn compact_resolved_on(conn: &Connection, p: &mut Parent) -> Result<()> {
     // Pending entries normally hold retirement. At capacity they cannot: a
     // pending retry needs a check, and a full queue refuses every check. Then
-    // retire only resolved entries and keep the pending ones.
+    // retire only resolved entries and keep the pending ones. Nor when the
+    // cursor fills: one lane may be held long while the others go on.
     let at_capacity = p.native_returns.len() + 1 >= metadata_limits(conn, p)?.0;
     if !super::resources::continuous_on(conn, p.session, p.human)?
         || super::executions::unresolved_on(conn, p.human, p.entry)?
-        || (pending(p) && !at_capacity)
+        || (pending(p) && !at_capacity && p.seen.len() < 192)
     {
         return Ok(());
     }
@@ -2564,7 +2636,14 @@ impl Store {
         for index in retire {
             p.native_returns[index].phase = "retired_unsent".into();
         }
-        if pending(&p) {
+        let lane = c.activation.lane;
+        let backing_off = p.unsent_retired.get(&lane_name(lane)).is_some_and(|r| {
+            r["open"] == true
+                && r["next_offer_at_unix_ms"]
+                    .as_i64()
+                    .is_some_and(|at| now < at)
+        });
+        if pending_in(&p, lane) || backing_off {
             save(&tx, &p)?;
             tx.commit()?;
             return Ok(None);
@@ -2918,6 +2997,9 @@ impl Store {
                         ),
                         "retained_batch_undispatched" => format!(
                             "A heartbeat {lane} batch has waited more than 30 minutes without reaching the conversation."
+                        ),
+                        "batch_without_outcome" => format!(
+                            "A heartbeat {lane} batch was handed over long ago and nothing says what became of it; its lane offers nothing new."
                         ),
                         "contract_expiring" => format!(
                             "The heartbeat {lane} observation contract is about to expire and did not renew itself."
@@ -4522,6 +4604,10 @@ mod inbox_tests {
         repaired: i64,
         /// In how many of each four checks the conversation is busy.
         busy: i64,
+        /// Only this lane's batches fail; the others go through.
+        only: Option<HeartbeatLane>,
+        /// Every so many minutes the other lanes have something new.
+        news: i64,
     }
     impl Stall {
         /// Mail waits from the first minute, and `reports` also has an incident.
@@ -4549,6 +4635,8 @@ mod inbox_tests {
                 batches: vec![],
                 repaired: i64::MAX,
                 busy: 0,
+                only: None,
+                news: i64::MAX,
             };
             let path = this._files.1.path().to_path_buf();
             this.edit(|p| {
@@ -4583,23 +4671,36 @@ mod inbox_tests {
                 s.heartbeat_lane_recover(100, e, source, now).unwrap();
                 s.heartbeat_lane_alerts_prepare(&self.settings, 100, e, source, now)
                     .unwrap();
+                // Mail is as old as the simulated time in which it came.
+                let selected = selection(s, e, &self.source);
+                let last = 1 + (self.minute / self.news) as u64;
+                if selected.after < last {
+                    let mail = (selected.after + 1..=last).map(item).collect();
+                    s.matrix_inbox_retain(&selected, page(&selected, mail))
+                        .unwrap();
+                    let at = chrono::DateTime::from_timestamp_millis(now).unwrap();
+                    let conn = s.conn.lock().unwrap();
+                    conn.execute(
+                        "UPDATE interaction_matrix_inbox SET created_at=?1
+                         WHERE rowid=(SELECT max(rowid) FROM interaction_matrix_inbox)",
+                        [at.to_rfc3339()],
+                    )
+                    .unwrap();
+                }
                 let Some(c) = s.heartbeat_begin_check(100, e).unwrap() else {
                     continue;
                 };
                 let read = c.matrix_inbox.as_ref().map(|_| {
                     let selected = selection(s, e, &self.source);
-                    let mail = if selected.after == 0 {
-                        vec![item(1)]
-                    } else {
-                        vec![]
-                    };
-                    Ok((selected.clone(), page(&selected, mail)))
+                    Ok((selected.clone(), page(&selected, vec![])))
                 });
                 let free = self.minute % 4 >= self.busy;
-                let Some(batch) = s.heartbeat_finish_observation(&c, read, free).unwrap() else {
+                let batch = s.heartbeat_finish_observation(&c, read, free).unwrap();
+                let Some(batch) = batch else {
                     continue;
                 };
-                if self.minute >= self.repaired {
+                let fails = self.only.is_none_or(|lane| lane == c.activation.lane);
+                if self.minute >= self.repaired || !fails {
                     let offers = batch_offers(&batch);
                     self.edit(|p| {
                         let r = p.native_returns.iter_mut().find(|r| r.id == batch.id);
@@ -4659,8 +4760,15 @@ mod inbox_tests {
         assert_eq!(x.batches.len(), 2, "its sources are offered once more");
         assert_eq!(batch_offers(&x.batches[0]), batch_offers(&x.batches[1]));
         x.run(169);
-        // Ten minutes, twenty, forty and then an hour between them.
-        assert_eq!((x.count("messaging"), x.batches.len()), (4, 5));
+        // Ten minutes, twenty, forty and then an hour between them; each is
+        // retired ten minutes after it was made.
+        assert_eq!((x.count("messaging"), x.batches.len()), (5, 5));
+        let made: Vec<_> = x
+            .batches
+            .iter()
+            .map(|b| (uuid_ms(&b.id).unwrap() - x.start) / 60_000)
+            .collect();
+        assert_eq!(made, [1, 11, 31, 71, 131]);
         let told = x.told("messaging");
         assert_eq!(told.len(), 1, "{told:?}");
         assert!((30..=32).contains(&told[0].0), "{told:?}");
@@ -4676,7 +4784,7 @@ mod inbox_tests {
             assert_eq!(told[0].1, 1);
             assert!(x.count(lane) >= 2, "{lane}: the back-off grows");
         }
-        assert!(x.batches.len() <= 8, "{}", x.batches.len());
+        assert!(x.batches.len() <= 10, "{}", x.batches.len());
         // Repaired: each lane's batch gets through, and only then it ends.
         x.repaired = x.minute;
         x.run(90);
@@ -4690,6 +4798,111 @@ mod inbox_tests {
     }
 
     #[test]
+    fn one_stuck_lane_neither_delays_nor_breaks_the_other() {
+        for (stuck, name, healthy) in [
+            (HeartbeatLane::Reports, "reports", "messaging"),
+            (HeartbeatLane::Messaging, "messaging", "reports"),
+        ] {
+            let mut x = Stall::new(true);
+            (x.only, x.news) = (Some(stuck), 25);
+            let mut waited = vec![];
+            for round in 0..12 {
+                if round > 0 && stuck == HeartbeatLane::Messaging {
+                    let report = json!({"offers":[{"incident_id":format!("new-{round}")}]});
+                    std::fs::write(x._files.1.path(), report.to_string()).unwrap();
+                }
+                let from = if round == 0 { 0 } else { x.minute };
+                let offered = |x: &Stall| {
+                    let p = x.parent();
+                    p.native_returns
+                        .iter()
+                        .filter(|r| r.phase == "accepted_terminal_reviewed")
+                        .filter_map(|r| uuid_ms(&r.id))
+                        .max()
+                        .map_or(0, |at| (at - x.start) / 60_000)
+                };
+                x.edit(|p| p.native_returns.retain(|r| r.reported_revision.is_none()));
+                x.run(if round == 0 { 24 } else { 25 });
+                let at = offered(&x);
+                assert!(at > 0, "{healthy}: nothing got through in round {round}");
+                waited.push(at - from);
+            }
+            assert!(waited.iter().all(|w| *w <= 3), "{healthy}: {waited:?}");
+            assert!(x.told(healthy).is_empty(), "{:?}", x.told(healthy));
+            assert_eq!(x.told(name).len(), 1, "{name}: {:?}", x.told(name));
+            assert!(x.count(name) >= 5, "{name}: the back-off grows");
+        }
+    }
+
+    #[test]
+    fn only_one_of_two_unsent_batches_is_tried_at_a_time() {
+        let mut x = Stall::new(true);
+        x.run(2);
+        assert_eq!(x.batches.len(), 2, "one of each lane");
+        x.edit(|p| {
+            for r in &mut p.native_returns {
+                (r.attempts, r.retry_after, r.local) = (1, Some(0), None);
+            }
+        });
+        for _ in 0..2 {
+            let tried = x.s.heartbeat_returns_recover_unsent(100, x.e).unwrap();
+            assert_eq!(tried.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_batch_journaled_without_an_outcome_is_an_incident_that_a_resume_can_end() {
+        let mut x = Stall::new(true);
+        (x.only, x.news) = (Some(HeartbeatLane::Reports), 25);
+        x.run(2);
+        x.edit(|p| {
+            for r in &mut p.native_returns {
+                if of_lane(r, HeartbeatLane::Reports) {
+                    r.phase = super::super::bridge::JOURNALED.into();
+                    r.native_turn = Some("flag-journal".into());
+                    r.local = None;
+                }
+            }
+        });
+        x.run(50);
+        assert!(x.told("reports").is_empty(), "it may still be at work");
+        let resume = |x: &Stall| {
+            let generation = lane_generation(&x.s, x.e, "reports");
+            let lane = HeartbeatLane::Reports;
+            x.s.heartbeat_control(100, x.e, H::ResumeLane { lane, generation })
+                .unwrap()["resume"]["still_held"]
+                .clone()
+        };
+        let held = resume(&x);
+        assert_eq!(held[0]["phase"], "journaled", "{held}");
+        assert!(held[0]["why"].as_str().unwrap().contains("new core"));
+        x.run(58);
+        let told = x.told("reports");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!((61..=63).contains(&told[0].0), "{told:?}");
+        assert_eq!(
+            x.parent().lane_alerts["reports"]["reason"],
+            "batch_without_outcome"
+        );
+        assert!(x.told("messaging").is_empty(), "its lane only");
+        let mail = |x: &Stall| {
+            let lane = |b: &&ReturnDispatch| b.output.contains("matrix-inbox:");
+            x.batches.iter().filter(lane).count()
+        };
+        assert!(mail(&x) >= 4, "{}", mail(&x));
+        assert_eq!(resume(&x), json!([]), "ended by the resume");
+        std::fs::write(x._files.1.path(), r#"{"offers":[{"incident_id":"i-2"}]}"#).unwrap();
+        let before = x.batches.len();
+        x.run(3);
+        assert_eq!(x.told("reports").last().unwrap().1, 2, "resolved");
+        let fresh = &x.batches[before..];
+        assert!(
+            fresh.iter().any(|b| b.output.contains("report:disks")),
+            "{fresh:?}"
+        );
+    }
+
+    #[test]
     fn a_stall_of_a_conversation_often_busy_is_one_incident_and_backs_off() {
         for reports in [false, true] {
             let mut x = Stall::new(reports);
@@ -4698,7 +4911,8 @@ mod inbox_tests {
             let told = x.told("messaging");
             assert_eq!(told.len(), 1, "{reports}: {told:?}");
             assert!(x.count("messaging") >= if reports { 2 } else { 4 });
-            assert!(x.batches.len() <= 8, "{}", x.batches.len());
+            let most = if reports { 12 } else { 6 };
+            assert!(x.batches.len() <= most, "{}", x.batches.len());
         }
     }
 

@@ -15,7 +15,7 @@
 //! retry journals nothing new; the core takes one original per journal key;
 //! and the review is written once, by the first pass that sees the item
 //! applied.
-use super::producer::{Offer, current, load, load_return, save};
+use super::producer::{Offer, current, load, load_return, save, settle_unreviewed};
 use super::*;
 use crate::store::workflows::WorkflowReturn;
 
@@ -250,12 +250,14 @@ impl Store {
     }
 
     /// The new core may have worked on the batch but nothing proves a review
-    /// (uncertain, reconciliation, unanswered): its sources are fenced in the
-    /// cursor so nothing that may have had effects is offered again, the
-    /// batch is settled unreviewed, and no reviewed revision is invented, as
-    /// the old engine keeps an unreviewed terminal (SabioAstra r4 #1797-5).
-    /// Idempotent.
+    /// (uncertain, reconciliation, unanswered), or this engine took the
+    /// journal item back as a return of its own (then it may be unmarked yet):
+    /// its sources are fenced in the cursor so nothing that may have had
+    /// effects is offered again, the batch is settled unreviewed, and no
+    /// reviewed revision is invented, as the old engine keeps an unreviewed
+    /// terminal (SabioAstra r4 #1797-5). Idempotent.
     pub(crate) fn heartbeat_journal_unreviewed(&self, id: &str, revision: &str) -> Result<()> {
+        self.heartbeat_journal_found(id, revision)?;
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let (mut p, index) = load_return(&tx, id)?.context("Unknown heartbeat batch")?;
@@ -267,12 +269,7 @@ impl Store {
             r.envelope["revision"] == revision,
             "Heartbeat batch was not journaled at this exact revision"
         );
-        let offers: Vec<Offer> = serde_json::from_value(r.envelope["offers"].clone())?;
-        for offer in offers {
-            p.seen.insert(offer.key, offer.revision);
-        }
-        p.native_returns[index].phase = "accepted_terminal_unreviewed".into();
-        anyhow::ensure!(p.seen.len() <= 256, "Heartbeat attempted-source capacity");
+        settle_unreviewed(&mut p, index)?;
         save(&tx, &p)?;
         tx.commit()?;
         Ok(())

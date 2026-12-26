@@ -404,6 +404,12 @@ impl Store {
                 producer::resume_on(&tx, human, entry, control.generation, Some(lane))?;
             }
         }
+        // What a resume leaves held is said with its answer.
+        let resumed = match &command {
+            HeartbeatCommand::Resume { .. } => Some(None),
+            HeartbeatCommand::ResumeLane { lane, .. } => Some(Some(*lane)),
+            _ => None,
+        };
         let initial_configuration = raw.is_none()
             && matches!(
                 &command,
@@ -506,11 +512,13 @@ impl Store {
             .map(serde_json::from_str::<Value>)
             .transpose()
             .unwrap_or_else(|_| Some(json!({"state":"unavailable"})));
-        Ok(
-            json!({"schema":"telecodex.heartbeat-control/v1","admission_paused":control.paused,"generation":control.generation,"changed_at":control.changed_at,"lanes":lanes::status(&control),
+        let mut value = json!({"schema":"telecodex.heartbeat-control/v1","admission_paused":control.paused,"generation":control.generation,"changed_at":control.changed_at,"lanes":lanes::status(&control),
             "controls":{"schema":"telecodex.heartbeat-controls/v1","conditional_global":true,"conditional_lane":true,"actions":["set_paused","set_lane_paused"],"configuration_activates":false},
-            "attention_engine":if producer["state"]=="not_configured" {"not_configured"} else {"finite_canonical_offer_producer"},"producer":producer,"owned_execution_control":"not_implemented","resources":resources,"window_renewal":renewal,"scope":"heartbeat_attention_only","maintenance_shutdown":false,"funding_changed":false,"goals_changed":false}),
-        )
+            "attention_engine":if producer["state"]=="not_configured" {"not_configured"} else {"finite_canonical_offer_producer"},"producer":producer,"owned_execution_control":"not_implemented","resources":resources,"window_renewal":renewal,"scope":"heartbeat_attention_only","maintenance_shutdown":false,"funding_changed":false,"goals_changed":false});
+        if let Some(lane) = resumed {
+            value["resume"] = json!({"still_held":producer::held_on(&conn, human, session, lane)?});
+        }
+        Ok(value)
     }
 }
 

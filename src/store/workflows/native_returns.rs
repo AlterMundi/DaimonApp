@@ -553,7 +553,9 @@ fn recover_contexts_on(
             let r = &w.native_returns[index];
             let owner_retry = r.id.starts_with("heartbeat:")
                 && super::super::heartbeat::producer::owner_window_retry_on(tx, r)?;
-            if selected.len() == 4
+            // One heartbeat batch at a time: its turn needs an idle conversation.
+            let most = if r.id.starts_with("heartbeat:") { 1 } else { 4 };
+            if selected.len() >= most
                 || r.phase != "retained_unsent"
                 || r.attempts == 0
                 || (r.automatic_retry_exhausted() && !owner_retry)
