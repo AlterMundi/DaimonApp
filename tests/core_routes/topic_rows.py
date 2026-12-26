@@ -37,6 +37,10 @@ R. what the session asks held waits for its file, and is sent once with no
    turn of the session's.
 B. after a renewal the owner binds the earlier session again, and its harness
    goes on with it.
+A. a conversation that changed harness finds, with its own tool, what the
+   person said in the session before, with who said it, when and where, also
+   after a restart; and it says from when its record is, where the
+   conversation came from the old engine.
 W. the worker of each harness gives it what the old engine's worker gave it:
    the owner's standing identity, MCP servers (memory among them) and shared
    skills and no others, the model and effort chosen, a picture as a picture,
@@ -516,6 +520,47 @@ def bound_again(route):
         assert of('Tres') == first, 'not the session that was bound'
         x.restart()
         assert of('Cuatro') == first
+
+
+def said_before(route, before):
+    """The person says something on another harness, the conversation changes
+    to this one, and its session finds it with the tool. The seed names the
+    old engine, as a move leaves it."""
+    def moved(root):
+        path = root / 'seed.md'
+        path.write_text('This conversation moved to the new core. Until here it ran in the old engine, on the native session old-1.')
+        path.chmod(0o600)
+        return {'id': f'{CHAT}:8', 'name': 'Moved', 'harness': before, 'seed_file': str(path)}
+
+    with Topic(thread=8, conversation=moved, adapter=lambda _: entry_adapter(BIN, before), control_secret=control_secret,
+               adapters=lambda _: {route: entry_adapter(BIN, route)}) as x:
+        def ask(what, how):
+            x.say(f'{what} [fixture:history={how}]')
+            return ''.join(wait(f'the answer to {what}', lambda: settled(x, what) and x.texts(what)))
+        x.say('The ferry leaves from the Señorial pier [fixture:reply=I keep the pier in mind]')
+        wait('the first answer', lambda: x.texts('I keep the pier') and settled(x, 'ferry'))
+        wait('at rest', lambda: all(t['result'] for t in x.observe()['turns']))
+        [first] = [c['session'] for c in x.observe()['conversations']]
+        [turn] = [t['id'] for t in x.observe()['turns']]
+        p = subprocess.run([str(BIN / 'daimon-entry'), 'switch-harness', str(x.root / 'entry.json'), '--harness', route,
+                            '--reason', 'its quota is over'], capture_output=True, text=True, timeout=60)
+        assert p.returncode == 0, p.stderr
+        [now] = x.observe()['conversations']
+        assert now['harness'] == route and now['session'] != first, now
+        today = time.strftime('%Y-%m-%d ', time.gmtime())
+        for question in ('Where from?', 'And after a restart?'):
+            said = ask(question, 'senorial pier')
+            # What it asked and answered before is found too.
+            before_it = said.split('\n    The ferry leaves from the Señorial pier')[0]
+            head = before_it.splitlines()[-1]
+            assert today in head and ' UTC, human:' in head and 'from telegram' in head, said
+            assert f'session {first}, turn {turn}' in head, said
+            x.restart()
+        said = ask('Which sessions?', 'sessions')
+        assert f'- {first} (archived), on {before}' in said and 'its quota is over' in said, said
+        assert 'telegram.sqlite3' in said and 'the native session old-1' in said, said
+        said = ask('What of the balloon?', 'balloon')
+        assert 'Nothing found' in said and 'telegram.sqlite3' in said, said
 
 
 def listed(root, servers):
@@ -1431,6 +1476,11 @@ if __name__ == '__main__':
          ('S Claude: /status tells the context used, the models and the commands', offered),
          *((f'R {name}: a held request waits for its file and is sent once', lambda r=r: held(r)) for name, r in ROUTES),
          *((f'B {name}: the owner binds the earlier session again', lambda r=r: bound_again(r)) for name, r in ROUTES),
+         ('A Claude: it finds what the person said on another harness before, with author and date', lambda: said_before('claude-agent-sdk', 'agy-sdk')),
+         ('A Codex: it finds what the person said on another harness before, with author and date', lambda: said_before('codex', 'claude-agent-sdk')),
+         ('A Antigravity: it finds what the person said on another harness before, with author and date', lambda: said_before('acp-antigravity', 'claude-agent-sdk')),
+         ('A Antigravity SDK: it finds what the person said on another harness before, with author and date', lambda: said_before('agy-sdk', 'claude-agent-sdk')),
+         ('A Muse: it finds what the person said on another harness before, with author and date', lambda: said_before('acp-muse', 'codex')),
          ('W Claude: its process has what the old engine gave it, in one worker', as_the_old_claude),
          ('W Antigravity: its agent has what the old engine gave it, in one worker',
           lambda: as_the_old_worker('acp-antigravity', ['model=gemini-4-carbon', 'effort=high'], agy_given)),

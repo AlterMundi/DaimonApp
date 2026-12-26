@@ -18,6 +18,9 @@ KEYS = {'step_words', 'steer_late', 'steer_order', 'start_reply_late', 'reply', 
         # person=WHAT/WHY opens something for the person, report=STATE:TEXT
         # says where the commission named in the prompt stands, with the tool.
         'person', 'report',
+        # history=WORDS looks for them in the conversation's own record, and
+        # history=sessions lists its sessions; the answer says what the tool said.
+        'history',
         # record_add=TITLE records an agreement in the project's work record
         # and the answer says what the tool said; topic_goal=TO/CHANGE is the
         # goal tool on another conversation (CHANGE: show, pause, resume,
@@ -290,7 +293,7 @@ def controller(mcp_spec, d, prompt, refuses=None):
     if not mcp_spec:
         return None, None
     consulted = hook = None
-    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('goal_read') or d.get('env_probe') or d.get('person') or d.get('report') or d.get('record_add') or d.get('topic_goal') or d.get('worker')
+    need = d.get('consult') or d.get('arbiter') or d.get('goal') or d.get('goal_clear') or d.get('goal_read') or d.get('env_probe') or d.get('person') or d.get('report') or d.get('record_add') or d.get('topic_goal') or d.get('worker') or d.get('history')
     if not need:
         return None, None
     m = Mcp(*mcp_spec, refuses)
@@ -319,6 +322,8 @@ def controller(mcp_spec, d, prompt, refuses=None):
             m.tool('goal_clear', {})
         if d.get('goal_read'):
             hook = 'goal read ' + m.tool('goal_get', {})[1]
+        if d.get('history'):
+            hook = 'history said ' + m.tool('history', {} if d['history'] == 'sessions' else {'query': d['history']})[1]
         if d.get('person'):
             what, why = d['person'].split('/', 1)
             m.tool('report', {'state': 'blocked', 'what': what, 'text': why})

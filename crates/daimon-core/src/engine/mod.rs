@@ -25,6 +25,7 @@ mod held;
 mod module;
 pub mod progress;
 mod queue;
+mod recall;
 mod restart;
 mod sessions;
 pub mod status_line;
@@ -273,6 +274,16 @@ pub enum Effect {
         check: u64,
         /// What to check.
         watch: Watch,
+    },
+    /// Read the conversation's own record, off the core's thread, and give it
+    /// back with [`Core::recalled`].
+    Recall {
+        /// The session whose worker asked.
+        session: SessionId,
+        /// Its call.
+        call: crate::ids::RequestId,
+        /// What to read.
+        recall: Box<crate::history::Recall>,
     },
     /// Cancel that check: its report is not taken. The host still reports
     /// its end ([`Core::watched`]), which a stop waits for.
