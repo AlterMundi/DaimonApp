@@ -1352,7 +1352,7 @@ jobs:
         run: |
           set -o pipefail
           python3 -B tests/core_routes/pool_checks.py target/debug 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" pool_checks
-      - name: Claude's checks, the conformance suite and the bridge tests on the pinned official Agent SDK (no model, the Claude fixture)
+      - name: Claude's checks, the conformance suite and the bridge tests on the pinned official Agent SDK, and the journeys of its topics' three routes (no model, the fixtures)
         if: matrix.part == 'agent-sdk'
         run: |
           set -o pipefail
@@ -1361,7 +1361,7 @@ jobs:
           node --test adapters/claude-contract/*.test.mjs
           python3 -B tests/core_routes/claude_checks.py target/debug claude-agent-sdk 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" claude_checks
           python3 -B tests/core_routes/conformance.py target/debug claude-agent-sdk 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" conformance
-          python3 -B tests/core_routes/journeys.py target/debug claude-agent-sdk codex 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" journeys
+          python3 -B tests/core_routes/journeys.py target/debug claude-agent-sdk codex agy-sdk 2>&1 | python3 -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-core-routes.txt" journeys
       - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
         if: matrix.part == 'soak'
         run: cd tests/core_routes && python3 -B soak_evaluator_test.py

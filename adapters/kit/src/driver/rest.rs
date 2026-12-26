@@ -65,7 +65,12 @@ impl<B: Backend> Driver<B> {
             tasks.extend(self.background.iter().map(|t| t.what.clone()));
         }
         if !tasks.is_empty() {
-            return Some(format!("background work: {}", tasks.join("; ")));
+            // Its processes too: a task may stay listed for one that is not.
+            let tasks = format!("background work: {}", tasks.join("; "));
+            return Some(match self.processes() {
+                Some(found) => format!("{tasks}; {found}"),
+                None => tasks,
+            });
         }
         let waits = self.hook.is_some() || self.asking.is_some() || !self.calls.is_empty();
         if waits || self.restoring.is_some() || self.taking.is_some() || !self.asked.is_empty() {
@@ -77,6 +82,10 @@ impl<B: Backend> Driver<B> {
         if spoke {
             return Some("a harness that is still telling what it does".into());
         }
+        self.processes()
+    }
+
+    fn processes(&self) -> Option<String> {
         let own = |exe: &Path| self.b.runs_program(&self.kit, exe);
         match self.kit.left_running(self.b.bridged(&self.kit), own) {
             Ok(found) if found.is_empty() => None,

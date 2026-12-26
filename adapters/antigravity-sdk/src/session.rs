@@ -219,6 +219,8 @@ pub struct Session {
     children: BTreeMap<String, Option<String>>,
     /// The model step written last.
     step: Option<String>,
+    /// The first and the last step of the tools that its last message called.
+    called: Option<(u64, u64)>,
     spend: u64,
     pictures: HashMap<String, Vec<Value>>,
     pub refusal: Option<(RefusalReason, Option<u64>)>,
@@ -1179,13 +1181,18 @@ impl Session {
                 {
                     self.daemon_lines.insert(line.into());
                 }
+                // A message of the model has a step of its own: the tools with
+                // none between them are of one message.
+                let n = a["stepIndex"].as_u64().unwrap_or(0);
+                let first = match self.called {
+                    Some((first, last)) if last + 1 == n => first,
+                    _ => n,
+                };
+                self.called = Some((first, n));
                 let mut out = self.flush();
                 out.push(Native::ToolAsk {
                     token: id.as_str().unwrap_or_default().into(),
-                    step: Some(format!(
-                        "{trajectory}#{}",
-                        a["stepIndex"].as_u64().unwrap_or(0)
-                    )),
+                    step: Some(format!("{trajectory}#{first}")),
                 });
                 out
             }

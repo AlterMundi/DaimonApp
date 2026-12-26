@@ -164,6 +164,32 @@ fn an_equal_unanswered_steer_is_refused() {
     assert_eq!(inputs, 3, "the prompt, a-1 and a-3");
 }
 
+/// Two tools of one message of the model are one step for the first words:
+/// 0.1.24 numbers them one after the other, and gives the message a number.
+#[test]
+fn the_tools_of_one_message_are_one_step() {
+    let (mut s, _sent) = wired(1);
+    s.submit("the prompt").unwrap();
+    s.step_update(&user_step(0, "the prompt"));
+    let mut step = |n: u64| {
+        let asked = s.hook(
+            &json!({ "requestId": "r", "type": "LIFECYCLE_HOOK_PRE_TOOL",
+                                    "preToolArgs": { "trajectoryId": "cid", "stepIndex": n } }),
+        );
+        asked.into_iter().find_map(|a| match a {
+            Native::ToolAsk { step, .. } => step,
+            _ => None,
+        })
+    };
+    let first = step(2);
+    assert!(first.is_some());
+    assert_eq!(step(3), first);
+    assert_eq!(step(4), first);
+    let second = step(6);
+    assert_ne!(second, first);
+    assert_eq!(step(7), second);
+}
+
 /// Review #1796 (3) 2: after a Stop no tool is authorized, neither by a
 /// confirmation, nor by the `PRE_TOOL` hook, nor by an answer the kit gives
 /// for a hook asked before the Stop.
