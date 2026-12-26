@@ -251,7 +251,7 @@ async function sharedDmkBinding(profile) {
   }
   const bytes = await privateBytes(bindingFile, 16 * 1024);
   const binding = JSON.parse(bytes);
-  if (!['hmk.deep-recall.binding/v1', 'dmk.deep-recall.binding/v1'].includes(binding?.schema)
+  if (binding?.schema !== 'dmk.deep-recall.binding/v1'
       || binding.being_ref !== profile.body.beingRef || binding.body_ref !== bodyRef) {
     throw new Error('Shared DMK differs from selected body or being');
   }

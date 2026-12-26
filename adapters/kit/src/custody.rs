@@ -325,9 +325,7 @@ fn dmk(v: &Value, being_ref: &str, body_ref: &str) -> Result<(), String> {
         })
     };
     require(
-        ["hmk.deep-recall.binding/v1", "dmk.deep-recall.binding/v1"]
-            .iter()
-            .any(|schema| v["schema"] == *schema)
+        v["schema"] == "dmk.deep-recall.binding/v1"
             && v["being_ref"] == being_ref
             && v["body_ref"] == body_ref
             && v["pools"]

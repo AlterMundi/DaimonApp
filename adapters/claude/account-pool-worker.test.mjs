@@ -450,8 +450,8 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       await writeFile(sdk, emailOf + '\n' + [
         "import { appendFile } from 'node:fs/promises';",
         "import { existsSync, readFileSync } from 'node:fs';",
-        // What the memory server gives: DMK v3's two names unless a test says otherwise.
-        'const recall = () => existsSync(' + JSON.stringify(recall) + ') ? JSON.parse(readFileSync(' + JSON.stringify(recall) + ')) : ["dmk_recall", "hmk_recall"];',
+        // What the memory server gives, unless a test says otherwise.
+        'const recall = () => existsSync(' + JSON.stringify(recall) + ') ? JSON.parse(readFileSync(' + JSON.stringify(recall) + ')) : ["dmk_recall"];',
         'export const tool = (name) => ({ name });',
         'export const createSdkMcpServer = (description) => description;',
         'export function query({ prompt, options }) {',
@@ -462,10 +462,10 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
         '    },',
         '    async supportedCommands() { return []; },',
         "    async mcpServerStatus() { return [{ name: 'matrix', source: 'sdk', status: 'connected', tools: options.mcpServers.matrix.tools },",
-        "      { name: 'hmk', source: 'dynamic', status: 'connected', tools: recall().map(name => ({ name })) }]; },",
+        "      { name: 'dmk', source: 'dynamic', status: 'connected', tools: recall().map(name => ({ name })) }]; },",
         '    async *[Symbol.asyncIterator]() {',
         '      for await (const request of prompt) {',
-        '        await appendFile(' + JSON.stringify(exposure) + ', JSON.stringify({ config: options.env.CLAUDE_CONFIG_DIR, resume: options.resume ?? null, dmk: options.mcpServers.hmk?.args?.at(-3) ?? null }) + "\\n");',
+        '        await appendFile(' + JSON.stringify(exposure) + ', JSON.stringify({ config: options.env.CLAUDE_CONFIG_DIR, resume: options.resume ?? null, dmk: options.mcpServers.dmk?.args?.at(-3) ?? null }) + "\\n");',
         "        yield { type: 'system', subtype: 'status', session_id: request.session_id, user_message_uuids: [request.uuid] };",
         "        yield { type: 'result', subtype: 'success', is_error: false, session_id: request.session_id, result: 'Fixture reply.' };",
         '      }',
@@ -483,7 +483,7 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       const status = { schema: 'dm.runtime.status/v1', integrity: 'ok', manifest_hash: body.manifestHash,
         being_ref: body.beingRef, local_origin: { embodiment_id: body.embodimentId, incarnation_id: body.incarnationId } };
       const bindingFile = join(root, 'dmk-binding.json');
-      await writeFile(bindingFile, JSON.stringify({ schema: 'hmk.deep-recall.binding/v1',
+      await writeFile(bindingFile, JSON.stringify({ schema: 'dmk.deep-recall.binding/v1',
         being_ref: body.beingRef, body_ref: 'body-dmk' }), { mode: 0o600 });
       const before = ['/usr/bin/python3', '/runtime/previous/dmk_mcp.py'];
       const current = ['/usr/bin/python3', '/runtime/current/dmk_mcp.py'];
@@ -566,11 +566,8 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       assert.deepEqual((await pool(root, 'report')).recentTransitions.map(({ origin, target }) => [origin, target]),
         [['ai001', 'ai002']]);
 
-      // DMK v4 gives one name and its binding another schema: both are served, and nothing else is.
-      await rm(bindingFile);
-      await writeFile(bindingFile, JSON.stringify({ schema: 'dmk.deep-recall.binding/v1',
-        being_ref: body.beingRef, body_ref: 'body-dmk' }), { mode: 0o600 });
-      for (const [names, phase] of [[['dmk_recall'], 'completed'], [['hmk_recall'], 'not_submitted'],
+      // The memory server gives its one tool: a turn with any other catalog is not sent.
+      for (const [names, phase] of [[['dmk_recall'], 'completed'], [['another'], 'not_submitted'],
         [['dmk_recall', 'another'], 'not_submitted']]) {
         await writeFile(recall, JSON.stringify(names));
         const served = await turn({ freshNativeSessionId: randomUUID(), resume: null });

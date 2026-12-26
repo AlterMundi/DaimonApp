@@ -616,18 +616,18 @@ Counts: keep 198, doubt 66, drop 33, transition 18, next-stage 1, out-of-scope 1
 | alerts-telegram-delivery | Given an open incident, when delivered, then the human gets a Telegram notice and can ack | Alerts | keep | P | ecosystem | — | — |
 | alerts-service-monitor | Given critical services, when the 30-s monitor runs, then a dead unit or a stale job opens service_unavailable | Alerts | keep | P | ecosystem | — | — |
 | alerts-storage | Given filesystems, when nearly full, then an incident opens | Alerts | keep | P | ecosystem | — | — |
-| alerts-hmk-observer | Given HMK capture, when broken, then hmk-compaii opens | Alerts | keep | P | ecosystem | — | — |
+| alerts-dmk-observer | Given DMK capture, when broken, then dmk-compaii opens | Alerts | keep | P | ecosystem | — | — |
 | alerts-hosted-runtime | Given Eko, when under pressure, then hosted-enrollments alerts | Alerts | doubt | P | ecosystem | — | — |
 | alerts-beacon | Given Harmonic Beacon, when unhealthy, then beacon alerts route to CompAII | Beacon | keep | P | ecosystem | — | — |
 | alerts-children-daily | Given children bodies, when daily packages fail, then incidents open | Children | keep | P | ecosystem | — | — |
 | alerts-legacy-observers | Given fictional or controlled workers, when observed, then fixtures report | Alerts | drop | P | ecosystem | — | — |
 
-### 10. DMK / hmk memory and continuity
+### 10. DMK / dmk memory and continuity
 
 | id | scenario (Given / When / Then) | owner | class | basis | gate | test scenarios (do not count) | open | production | status | used | set | decision |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | dmk-recall | Given past work, when a daimon asks, then dmk_recall returns sourced memories | DMK | keep | P | ecosystem | — | — |
-| hmk-memory-worker | Given conversations, when the daily worker runs, then capture, reconciliation and index update | DMK | keep | P | ecosystem | — | — |
+| dmk-memory-worker | Given conversations, when the daily worker runs, then capture, reconciliation and index update | DMK | keep | P | ecosystem | — | — |
 | dmk-session-harvest | Given sessions, when the harvest timer runs, then a sleep-harvest plan is produced (model-free) | DMK | keep | P | ecosystem | — | — |
 | dmk-review | Given each body, when DMK review is due, then a dmk-review alert opens | DMK | keep | P | ecosystem | — | — |
 | dmk-embedding-health | Given Emma, when checked, then embedding health is recorded | DMK | doubt | P | ecosystem | — | — |

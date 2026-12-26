@@ -211,7 +211,7 @@ reuses the maintained loopback Alerts client and closed v1 schema. Private JSON
 contains `base_url`, `token_file`, `producer_id`, `receiving_scope`, `resource_ref`.
 The token file and config must be regular owner-only files; symlinks are refused.
 Provision a dedicated publish-only producer grant for the selected scope; do not
-borrow HMK, traffic or another daimon's credential. Core installation and producer
+borrow DMK, traffic or another daimon's credential. Core installation and producer
 adoption follow Daimon Alerts' maintained operator runbook.
 
 Each failure episode retains one immutable open projection and, after matched

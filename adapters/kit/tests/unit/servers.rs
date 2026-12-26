@@ -205,7 +205,7 @@ fn memory_and_home_custody_check_the_binding() {
     let binding = private(
         dir.path(),
         "dmk",
-        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "body-1",
+        &json!({ "schema": "dmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "body-1",
                  "pools": [{ "name": "shared" }] })
         .to_string(),
     );
@@ -224,7 +224,7 @@ fn memory_and_home_custody_check_the_binding() {
             .contains("selected being and body")
     );
 
-    // DMK v4's name for the same binding, and no other.
+    // This schema, and no other.
     for (schema, taken) in [
         ("dmk.deep-recall.binding/v1", true),
         ("dmk.deep-recall.binding/v2", false),
@@ -430,7 +430,7 @@ fn the_offer_names_only_the_bodies_it_accepted() {
     let binding = private(
         dir.path(),
         "binding.json",
-        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "codex:host:x",
+        &json!({ "schema": "dmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "codex:host:x",
                  "pools": [{ "name": "shared" }] })
         .to_string(),
     );
@@ -484,7 +484,7 @@ fn the_standing_text_follows_the_final_offer() {
     let binding = private(
         dir.path(),
         "binding.json",
-        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "g2:host:x",
+        &json!({ "schema": "dmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "g2:host:x",
                  "pools": [{ "name": "shared" }] })
         .to_string(),
     );
@@ -647,7 +647,7 @@ fn what_signs_is_not_given_while_the_body_is_not_verified() {
     let recall = private(
         dir.path(),
         "recall",
-        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "x",
+        &json!({ "schema": "dmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "x",
                  "pools": [{ "name": "shared" }] })
         .to_string(),
     );

@@ -17,7 +17,7 @@ Text-first deployment needs no transcription model, ONNX runtime or ffmpeg. Audi
 
 Create a dedicated bot through BotFather and enable its private-chat topics. Do not reuse a bot whose getUpdates stream is already consumed by another gateway. A bot's token file must be a small owner-owned regular file with mode0600; its containing directory should be0700. Token file reads reject symlinks, FIFOs and files accessible by another user. Never put the token in repository configuration, command arguments or logs.
 
-Copy tribal.toml.example to a private local configuration and select the exact numeric human Telegram ID before starting. All absolute paths, the allowlist, Codex executable and body-specific settings are local. Preserve the embodiment's existing CODEX_HOME, authentication, owner-selected AGENTS, skills and HMK binding. Do not copy another harness's prompt, identity or memory database.
+Copy tribal.toml.example to a private local configuration and select the exact numeric human Telegram ID before starting. All absolute paths, the allowlist, Codex executable and body-specific settings are local. Preserve the embodiment's existing CODEX_HOME, authentication, owner-selected AGENTS, skills and DMK binding. Do not copy another harness's prompt, identity or memory database.
 
 Set codex.shared_app_server=true to use the existing native `codex app-server proxy`. This requires a Codex version whose native CLI supports that command; verify `codex app-server proxy --help` locally. The managed proxy carries raw WebSocket bytes rather than JSON-lines RPC. This fork performs the native HTTP upgrade and WebSocket framing, as verified against the official release protocol in [Matrix239](https://github.com/AlterMundi/daimon-matrix/issues/239). The bridge must use the same home/account as the existing interactive harness. Proxy failure is reported; it does not silently select another harness or discard a missing saved thread.
 
@@ -41,7 +41,7 @@ Installing a skill does not start this process, install a user service or read t
 
 The key is the Telegram chat ID plus topic ID. `/topic Name` creates a new topic in a BotFather-enabled private chat or a configured forum. It copies workspace/settings and starts with no inherited Codex thread; unrelated CLI history is never auto-attached in the tribal configuration. The first human turn creates that topic's native thread; subsequent turns resume the saved thread. `/new` starts a fresh native context in the current topic. `/use THREAD_ID_PREFIX` is an explicit human choice to select existing history.
 
-Use `/status` to obtain the native thread identifier when intentionally continuing that conversation with `codex resume THREAD_ID` in the existing CLI. Resuming a Telegram thread does not adopt unrelated private sessions into HMK. Two topics retain separate bindings across a bridge restart even when their workspace is identical.
+Use `/status` to obtain the native thread identifier when intentionally continuing that conversation with `codex resume THREAD_ID` in the existing CLI. Resuming a Telegram thread does not adopt unrelated private sessions into DMK. Two topics retain separate bindings across a bridge restart even when their workspace is identical.
 
 ## Input durability and uncertain effects
 

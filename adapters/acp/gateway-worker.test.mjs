@@ -480,13 +480,13 @@ selected = memory.add_text("library", "Portability fixture", sys.argv[2])
 memory.add_text("library", "Unselected control", "This decoy must stay private.")
 print(json.dumps(memory._read_chapter(selected)))
 `, reader, text], { cwd: root, env: {
-    PATH: '/usr/bin:/bin', HOME: root, HMK_AGENT_MEMORY_BASE: root, HMK_DB_PATH: database,
+    PATH: '/usr/bin:/bin', HOME: root, DMK_AGENT_MEMORY_BASE: root, DMK_DB_PATH: database,
   }, maxBuffer: 16000, timeout: 10000 });
   const selected = JSON.parse(stdout);
   const requestBinding = join(root, 'recall.json');
   const bodyRef = 'fixture:goose';
   await writeFile(requestBinding, JSON.stringify({
-    schema: 'hmk.deep-recall.binding/v1', being_ref: body.beingRef, body_ref: bodyRef,
+    schema: 'dmk.deep-recall.binding/v1', being_ref: body.beingRef, body_ref: bodyRef,
     pools: [{ name: 'main', database }],
   }), { mode: 0o600 });
   const matrixStatusCommand = await fixtureObservation(root);
@@ -951,7 +951,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 
 // A DMK reader that answers for the binding it is given, after replacing the
 // owner's binding with one of another body when asked.
-async function fakeDmk(root, { delayMs = 0, replace = false, schema = 'hmk.deep-recall.binding/v1' } = {}) {
+async function fakeDmk(root, { delayMs = 0, replace = false, schema = 'dmk.deep-recall.binding/v1' } = {}) {
   const requests = join(root, 'dmk-requests.jsonl');
   const bindingFile = join(root, 'dmk-binding.json');
   const script = join(root, 'dmk_mcp.py');
@@ -960,7 +960,7 @@ import json, sys, time
 assert sys.argv[1] == "--binding" and sys.argv[3:] == ["--request-stdin"]
 if ${replace ? 'True' : 'False'}:
     with open(${JSON.stringify(bindingFile)}, "w") as other:
-        json.dump({"schema": "hmk.deep-recall.binding/v1", "being_ref": "other-being",
+        json.dump({"schema": "dmk.deep-recall.binding/v1", "being_ref": "other-being",
                    "body_ref": "fixture:other", "pools": [{"name": "other"}]}, other)
 request = json.load(sys.stdin)
 binding = json.load(open(sys.argv[2]))
@@ -1023,7 +1023,7 @@ test('the ACP recall proxy reads agy\'s exact call and explains a request it can
   }
 });
 
-test('the ACP recall proxy takes the binding of DMK v4, and no other schema', async t => {
+test('the ACP recall proxy takes the memory binding, and no other schema', async t => {
   for (const [schema, taken] of [['dmk.deep-recall.binding/v1', true], ['dmk.deep-recall.binding/v2', false]]) {
     const root = await mkdtemp(join(tmpdir(), 'acp-recall-'));
     t.after(() => rm(root, { recursive: true, force: true }));

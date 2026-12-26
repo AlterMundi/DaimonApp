@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """DMK for a new-core topic, with the body of the harness that serves it.
 
-A DMK recall binding (`hmk.deep-recall.binding/v1`, or DMK v4's `dmk.`) names one being, one body
+A DMK recall binding (`dmk.deep-recall.binding/v1`) names one being, one body
 and the being's pools; DMK's reader answers with that body as the author of
 the reading. Each harness is its own body of the being (`codex:itaca:compaii`,
 `antigravity:itaca:compaii`, ...), so a topic's MCP list must name the binding
@@ -49,7 +49,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dmk_curate_mcp  # noqa: E402  the writer's own option parser and registry reader
 
-SCHEMAS = ('hmk.deep-recall.binding/v1', 'dmk.deep-recall.binding/v1')  # DMK v3's and v4's
+SCHEMA = 'dmk.deep-recall.binding/v1'
 HARNESSES = ('claude', 'codex', 'goose', 'antigravity', 'muse')
 LIMIT = 64 * 1024
 
@@ -68,10 +68,10 @@ def private_json(path):
 
 
 def binding_of(value, path):
-    if (not isinstance(value, dict) or value.get('schema') not in SCHEMAS
+    if (not isinstance(value, dict) or value.get('schema') != SCHEMA
             or not all(isinstance(value.get(k), str) and value[k] for k in ('being_ref', 'body_ref'))
             or not isinstance(value.get('pools'), list) or not 1 <= len(value['pools']) <= 8):
-        raise ValueError(f'{path}: not a memory binding')
+        raise ValueError(f'{path}: not a {SCHEMA} binding')
     return value
 
 

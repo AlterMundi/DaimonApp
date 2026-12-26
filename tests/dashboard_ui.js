@@ -330,7 +330,7 @@ const hung = (options) => new Promise((resolve, reject) => {
   assert.equal(dates.children[2].textContent," · Updated: ");
   assert.equal(dates.children[3].datetime,new Date(dated.projection.updated_at*1000).toISOString());
   // Current and legacy memory producers identify DMK without hiding exact provenance.
-  for (const producer of ["hmk-compaii", "dmk-oliva", "other-reporter"]) {
+  for (const producer of ["dmk-compaii", "dmk-oliva", "other-reporter"]) {
     const attributed = {...incident, projection:{...incident.projection,producer_id:producer,
       resource_ref:"memory-worker",phase:"capture"}};
     vm.runInContext('alerts('+JSON.stringify({...operations,incidents:[attributed]})+')',independent.context);

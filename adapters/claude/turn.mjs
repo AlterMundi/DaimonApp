@@ -12,8 +12,6 @@ import { SESSION_GOAL } from '../session-goal.mjs';
 
 const SERVER = 'matrix';
 const DMK_TOOLS = ['dmk_recall'];
-// The alias that DMK v3 still gives and v4 does not.
-const DMK_ALIASES = ['hmk_recall'];
 export const SKILL_NAMESPACE = 'compaii-shared';
 // Claude Code's built-in claude.ai Artifact tools publish on Anthropic's hosting.
 // A daimon publishes results from its own home (daimon-home), never there.
@@ -216,12 +214,12 @@ function nativeThrottle(event, observedLimit) {
 
 function catalogMatches(status, expected) {
   return Array.isArray(status) && status.length === expected.length
-    && expected.every(({ name, source, tools, aliases = [] }) => {
+    && expected.every(({ name, source, tools }) => {
       const server = status.find(item => item.name === name);
       if (server?.source !== source || server.status !== 'connected'
-          || !Array.isArray(server.tools)) return false;
-      const names = server.tools.map(tool => tool.name).filter(tool => !aliases.includes(tool)).sort();
-      return names.length === tools.length && [...tools].sort().every((tool, index) => tool === names[index]);
+          || !Array.isArray(server.tools) || server.tools.length !== tools.length) return false;
+      const names = server.tools.map(tool => tool.name).sort();
+      return [...tools].sort().every((tool, index) => tool === names[index]);
     });
 }
 
@@ -548,8 +546,8 @@ export async function runClaudeTurn({
     const expected = [{ name: SERVER, source: 'sdk', tools: toolNames }];
     const mcpServers = { [SERVER]: broker.server };
     if (profile.sharedDmk) {
-      expected.push({ name: 'hmk', source: 'dynamic', tools: DMK_TOOLS, aliases: DMK_ALIASES });
-      mcpServers.hmk = profile.sharedDmk;
+      expected.push({ name: 'dmk', source: 'dynamic', tools: DMK_TOOLS });
+      mcpServers.dmk = profile.sharedDmk;
     }
     if (profile.matrixFoundation) {
       expected.push({ name: 'matrix_foundation', source: 'dynamic', tools: profile.matrixFoundation.tools });
@@ -574,7 +572,7 @@ export async function runClaudeTurn({
     const discoveryTools = foundationSearch ? ['ToolSearch'] : [];
     if (foundationSearch) {
       mcpServers.matrix_foundation = { ...mcpServers.matrix_foundation, alwaysLoad: false };
-      if (profile.sharedDmk) mcpServers.hmk = { ...mcpServers.hmk, alwaysLoad: true };
+      if (profile.sharedDmk) mcpServers.dmk = { ...mcpServers.dmk, alwaysLoad: true };
     }
     const builtins = [...hostTools, ...discoveryTools, ...(sharedSkills ? ['Skill'] : [])];
     const acknowledgementTools = ['Read', 'Glob', 'Grep'];
@@ -583,7 +581,7 @@ export async function runClaudeTurn({
     // The native preset omits the dedicated file search tools on the pinned
     // runner. Allow them explicitly without replacing its native catalog.
     const allowedTools = [...(profile.nativeCatalog ? ['Glob', 'Grep'] : [...hostTools, ...discoveryTools]),
-      ...expected.flatMap(({ name, tools, aliases = [] }) => [...tools, ...aliases].map(tool => `mcp__${name}__${tool}`)),
+      ...expected.flatMap(({ name, tools }) => tools.map(tool => `mcp__${name}__${tool}`)),
     ];
     const guidance = [
       profile.displayName

@@ -436,8 +436,7 @@ function alerts(data) {
     const badges = el("div", undefined, "incident-status");
     badges.append(el("span", "! Open", "incident-badge incident-badge--open"),
       el("span", acknowledged ? "Acknowledged" : "Unacknowledged", "incident-badge"));
-    // Legacy HMK producer IDs remain valid after the DMK project rename.
-    const source = /^(hmk|dmk)-/.test(p.producer_id) ? "DMK (Memory)" : p.producer_id;
+    const source = /^dmk-/.test(p.producer_id) ? "DMK (Memory)" : p.producer_id;
     const trailSymbol = !acknowledged ? ({critical:"🔴",error:"🔴",warning:"🟠",info:"🔵"}[p.severity] || "") : "";
     item.append(badges, el("h3", `${trailSymbol ? trailSymbol + " " : ""}${source} · ${p.phase}`),
       el("p", `Reported by: ${p.producer_id} · Resource: ${p.resource_ref || "Unspecified"}`, "note"),

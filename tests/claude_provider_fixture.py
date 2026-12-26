@@ -7,7 +7,7 @@ import re
 
 TOOL = "mcp__matrix__daimon_status"
 CONTROLLER = "mcp__gateway__interaction_controller"
-DMK = ["mcp__hmk__dmk_recall", "mcp__hmk__hmk_recall"]
+DMK = ["mcp__dmk__dmk_recall"]
 FOUNDATION = "mcp__matrix_foundation__fixture_read"
 ANSWER = "The selected Matrix body reported integrity ok."
 REVOKED_ANSWER = "I can continue without the earlier memory."

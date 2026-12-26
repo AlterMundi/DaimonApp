@@ -760,7 +760,7 @@ def moved_servers(route):
         old = pathlib.Path(tmp)
         plain = {'command': '/bin/true'}
         (old / 'owner.json').write_text(json.dumps({'sharedDmk': {'x': 1}, 'mcpServers': {'drive': plain}}))
-        (old / 'config.toml').write_text(''.join(f'[mcp_servers.{n}]\ncommand="/bin/true"\n' for n in ('drive', 'hmk'))
+        (old / 'config.toml').write_text(''.join(f'[mcp_servers.{n}]\ncommand="/bin/true"\n' for n in ('drive', 'dmk'))
                                          + '[mcp_servers.off]\ncommand="/bin/true"\nenabled=false\n')
         gateway = old / 'gateway.toml'
         gateway.write_text(f'[codex]\n[interaction.claude_foreground]\nworker_command=["x", "--profile", "{old}/owner.json"]\n')
@@ -771,13 +771,13 @@ def moved_servers(route):
             db.execute('INSERT INTO sessions VALUES(1, ?, 8)', (CHAT,))
             db.execute("INSERT INTO turns VALUES(1, 1, ?, 'scope', 'native', 'completed', 'done')", (topic_acceptance.FAMILIES[route],))
             had = topic_acceptance.old_servers(db, gateway, old / 'none.json', CHAT, 8)
-        assert had == {'drive', 'hmk'}, had
+        assert had == {'drive', 'dmk'}, had
         entry = {'conversation': {'harness': route}, 'adapter': {'mcp_servers': listed(old, [{'name': 'drive', **SERVER}])}}
 
         def judged():
             lost = topic_acceptance.lost(had, topic_acceptance.listed(entry))
             return lost, topic_acceptance.is_set('mcp_servers', entry, None, 0, CHAT, 8, lost)
-        assert judged() == (['hmk'], False), judged()
+        assert judged() == (['dmk'], False), judged()
         chosen = [{'name': 'drive', **SERVER}, {'name': 'dmk', **SERVER}]
         listed(old, chosen)
         assert judged() == ([], True), judged()

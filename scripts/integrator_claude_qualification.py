@@ -252,7 +252,7 @@ worker_command = ["/usr/bin/node", "gateway-worker.mjs", "--profile", "p.json", 
     conn.close()
     codex = root / 'codex'
     codex.mkdir(exist_ok=True)
-    private(codex / 'config.toml', '''[mcp_servers.hmk]
+    private(codex / 'config.toml', '''[mcp_servers.dmk]
 command = "/usr/bin/python3"
 args = ["dmk_mcp.py", "--binding", "recall-binding.json"]
 [mcp_servers.matrix]
@@ -335,7 +335,7 @@ def qualify(root, rust_results=None):
              'sessionInstructions': 'Fixture startup context.'}
     command = console.launch_command(loaded, native, False, state, start)
     servers = json.loads((state / 'mcp.json').read_text())['mcpServers']
-    launched = {'hmk', 'matrix_foundation', 'matrix_chat', 'matrix', 'gateway', 'fixtureDocs', 'fixtureTool'}
+    launched = {'dmk', 'matrix_foundation', 'matrix_chat', 'matrix', 'gateway', 'fixtureDocs', 'fixtureTool'}
     expect('console_mcp', set(servers) == launched and '--strict-mcp-config' in command)
     expect('console_skills', (state / 'shared-skills' / 'skills' / 'daimon-chat' / 'SKILL.md').is_file())
     check(results, 'matrix_tools_mcp_skills', 'ok' if not failures else 'gap',
