@@ -11,8 +11,9 @@
 //!
 //! Each entry looks at the records now and then ([`sweep`]). The one that
 //! serves the owner tells it once when a unit's time is over, and stops the
-//! unit a day later unless it was renewed. Another one does so only when the
-//! owner's did not, an hour after. Stopping is all: nothing is deleted, and the
+//! unit a day later unless it was renewed. Another one does so only while the
+//! owner's is down, an hour after: one that runs may be of a release that
+//! knows no leases, and its conversation may need the unit. Stopping is all: nothing is deleted, and the
 //! owner gets a receipt. Only a unit that names its record is ever stopped:
 //! where that cannot be told, the daily report is what shows it.
 
@@ -28,7 +29,7 @@ use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{Config, call, ingress};
+use crate::{Config, call, crossing, ingress};
 
 const MINUTE: u64 = 60_000;
 const HOUR: u64 = 60 * MINUTE;
@@ -122,6 +123,10 @@ struct Lease {
     /// which cannot see whether that wait is still open.
     #[serde(default)]
     waited: bool,
+    /// The unit of the owner's entry, which that entry writes: how another one
+    /// knows whether it is down.
+    #[serde(default)]
+    entry: Option<String>,
     /// The last look since its time was over, and how much of the grace the
     /// looks saw go by.
     #[serde(default)]
@@ -153,6 +158,8 @@ struct Seen {
     runs: bool,
     /// This entry serves the owner.
     mine: bool,
+    /// The owner's entry is down, for sure.
+    down: bool,
     /// An open wait of a conversation here is for one of its units.
     waited: bool,
     /// Everything is paused: no time counts.
@@ -180,10 +187,10 @@ impl Lease {
     fn look(&mut self, now: Timestamp, grace: u64, seen: &Seen) -> Step {
         if let Some(at) = self.stopped_at {
             return match (seen.runs, seen.mine) {
-                (true, _) => Step::Stop,
+                (true, mine) if mine || seen.down => Step::Stop,
                 (false, true) => Step::Receipt,
                 (false, false) if now >= at.plus(KEPT) => Step::Forget,
-                (false, false) => Step::Leave,
+                _ => Step::Leave,
             };
         }
         if !seen.runs {
@@ -206,14 +213,13 @@ impl Lease {
             self.paused_at = Some(now);
             return Step::Keep;
         }
-        if now < self.expires_at {
-            return changed;
-        }
-        if seen.waited {
+        // A little before, as the wait may be of another entry than the owner's,
+        // which would tell it for nothing.
+        if seen.waited && now.plus(STEP) >= self.expires_at {
             self.renew(now, self.length_ms);
             return Step::Keep;
         }
-        if self.waited {
+        if now < self.expires_at || !seen.mine && (self.waited || !seen.down) {
             return changed;
         }
         if seen.mine && self.told_at.is_none() {
@@ -473,6 +479,7 @@ fn made(
         stopped_at: None,
         paused_at: None,
         waited: false,
+        entry: None,
         looked_at: None,
         grace_used_ms: 0,
     };
@@ -677,6 +684,17 @@ fn running(lease: &Lease, file: &Path) -> Result<Vec<String>, String> {
     Ok(found)
 }
 
+/// Whether that unit is there and does not run. One that is not there, or of
+/// which nothing is known, is not known to be down.
+fn is_down(unit: &str) -> bool {
+    let ask = ["show", "--property=LoadState,ActiveState", "--", unit];
+    systemctl(&ask, Duration::from_secs(10)).is_ok_and(|(out, done)| {
+        let has = |line: &str| out.lines().any(|l| l == line);
+        done && has("LoadState=loaded")
+            && (has("ActiveState=inactive") || has("ActiveState=failed"))
+    })
+}
+
 /// One look at every lease of the host.
 pub(crate) fn sweep(handle: &HostHandle, config: &Config) {
     let Some(Shims { records: dir, .. }) = Shims::of(config).filter(|s| s.records.is_dir()) else {
@@ -703,16 +721,24 @@ fn one(handle: &HostHandle, file: &Path, mut lease: Lease, grace: u64) -> Result
     let away = || "the core did not answer".to_owned();
     let runs = !running(&lease, file)?.is_empty();
     let (owner, units) = (lease.owner.clone(), lease.units());
-    let (now, seen) = call(handle, move |core, now| {
+    let (now, mut seen) = call(handle, move |core, now| {
         let seen = Seen {
             runs,
             mine: core.serves(&owner),
+            down: false,
             waited: units.iter().any(|u| core.waits_for_unit(u)),
             paused: false,
         };
         (now, seen)
     })
     .ok_or_else(away)?;
+    let entry = crossing::unit();
+    let noted = seen.mine && lease.entry != entry;
+    if noted {
+        lease.entry = entry;
+    }
+    seen.down =
+        !seen.mine && now >= lease.expires_at && lease.entry.as_deref().is_some_and(is_down);
     let step = lease.look(now, grace, &seen);
     let save = |lease: &Lease| write(file, lease).map_err(|e| e.to_string());
     // Once for each expiry, whatever is written down after it.
@@ -734,8 +760,8 @@ fn one(handle: &HostHandle, file: &Path, mut lease: Lease, grace: u64) -> Result
         .map_err(|e| e.to_string())
     };
     match step {
-        Step::Leave => Ok(()),
-        Step::Keep => save(&lease),
+        Step::Leave if !noted => Ok(()),
+        Step::Leave | Step::Keep => save(&lease),
         Step::Tell => {
             tell(lease.notice(grace), true, lease.expires_at.0.to_string())?;
             save(&lease)

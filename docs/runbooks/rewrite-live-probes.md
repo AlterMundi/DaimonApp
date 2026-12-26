@@ -80,7 +80,8 @@ of the installation. The probes do not publish incidents themselves.
   sent twice: reconcile it, do not retry it.
 - `reaper_health`: a lease cannot be read, or a unit runs past its
   end and no entry of the host looked at it or could stop it (`journalctl` of
-  any of them says why). It may be one that a Topic that is down waits for.
+  any of them says why). It may be one that a Topic that is down waits for,
+  or one of a Topic on a release that knows no leases.
 - `signin_reachability`: auth.dmn.homes is down or its page lost the
   sign-in or the recovery link. People may be locked out: tell Clúster.
 

@@ -43,6 +43,14 @@ const HOUR_S: u64 = 3600;
 /// alerted.
 const LATE_MS: u64 = 24 * 3600 * 1000;
 
+/// The unit that runs this entry, as `daimon-release status` finds it: the
+/// name of the Topic's directory. None where `start-topic` did not start it.
+pub(crate) fn unit() -> Option<String> {
+    let record = PathBuf::from(std::env::var_os(RECORD)?);
+    let name = record.parent()?.file_name()?.to_str()?;
+    Some(format!("{name}.service"))
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Record {
     #[serde(skip_serializing_if = "Option::is_none")]

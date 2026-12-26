@@ -21,6 +21,7 @@ fn lease(text: &str, want: Option<&str>) -> Option<(Lease, Vec<String>)> {
 const RUNS: Seen = Seen {
     runs: true,
     mine: true,
+    down: false,
     waited: false,
     paused: false,
 };
@@ -132,6 +133,7 @@ fn it_is_told_once_and_stopped_a_day_later() {
 fn a_time_when_nobody_looked_stops_nothing_at_once() {
     let other = Seen {
         mine: false,
+        down: true,
         ..RUNS
     };
     for seen in [RUNS, other] {
@@ -156,6 +158,7 @@ fn another_entry_leaves_what_the_owner_waits_for() {
     };
     let other = Seen {
         mine: false,
+        down: true,
         ..RUNS
     };
     assert_eq!(l.look(NOW, GRACE, &waited), Step::Keep, "it is written");
@@ -164,6 +167,42 @@ fn another_entry_leaves_what_the_owner_waits_for() {
     // The owner is back, and its wait was over: it has the whole grace.
     assert_eq!(l.look(NOW.plus(9 * DAY), GRACE, &RUNS), Step::Tell);
     assert_eq!(looks(&mut l, 9 * DAY, 10 * DAY, &RUNS), Step::Stop);
+}
+
+#[test]
+fn another_entry_leaves_what_is_of_one_that_runs() {
+    // Of a release that knows no leases, or not known to be down.
+    let up = Seen {
+        mine: false,
+        ..RUNS
+    };
+    let down = Seen { down: true, ..up };
+    let (mut l, _) = lease("--user true", None).unwrap();
+    assert_eq!(looks(&mut l, DAY, 9 * DAY, &up), Step::Leave);
+    assert_eq!(l.grace_used_ms, 0);
+    let at = 9 * DAY;
+    assert_eq!(looks(&mut l, at, at + DAY + MARGIN, &down), Step::Stop);
+    // It is there again before the stop was done.
+    assert_eq!(l.look(NOW.plus(at + 2 * DAY), GRACE, &up), Step::Leave);
+}
+
+#[test]
+fn the_wait_of_another_topic_renews_before_the_owner_is_told() {
+    let (mut l, _) = lease("--user true", None).unwrap();
+    let waits = Seen {
+        mine: false,
+        waited: true,
+        ..RUNS
+    };
+    for half in 0..6 * 48 {
+        let now = NOW.plus(half * HOUR / 2);
+        assert_ne!(
+            l.look(now, GRACE, &RUNS),
+            Step::Tell,
+            "at {half} half hours"
+        );
+        l.look(now, GRACE, &waits);
+    }
 }
 
 #[test]
@@ -228,6 +267,7 @@ fn another_entry_acts_only_when_the_owners_did_not() {
     let (mut l, _) = lease("--user true", None).unwrap();
     let other = Seen {
         mine: false,
+        down: true,
         ..RUNS
     };
     assert_eq!(looks(&mut l, DAY, 2 * DAY, &other), Step::Keep);

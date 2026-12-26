@@ -17,6 +17,8 @@ Z4. with the wrapper broken a unit starts the same, with no lease, and is never
 Z5. the owner's entry is down: another Topic's gives it the whole grace from
     its own first look, then stops the unit, and the owner is told when it is
     back. One that the owner waits for is not stopped.
+Z10. the owner's entry runs, of a release that knows no leases: nobody stops
+    its unit, however late it is.
 Z6. a timer put on a service that was there: the timer stops, never the service.
 Z7. a wait for the service of a timer keeps the lease, which is of the timer.
 Z8. the PATH and the variables that the caller gives its unit are what it has.
@@ -62,6 +64,7 @@ class Host:
     def __exit__(self, *_):
         names = {f'{self.tag}*', *(lease['unit'] for lease in self.leases())}
         systemctl('stop', *names)
+        systemctl('reset-failed', *names)
         self.tmp.cleanup()
 
     def topic(self, route, grace=6000, **more):
@@ -74,6 +77,18 @@ class Host:
                              '--env', f'XDG_RUNTIME_DIR={os.environ["XDG_RUNTIME_DIR"]}']}
         return topic(route, adapter, unit_leases=str(self.records), unit_shims=str(SHIMS), unit_grace_ms=grace,
                      lease_check_ms=300, **more)
+
+    @contextlib.contextmanager
+    def with_unit(self):
+        """What starts here is the entry of a Topic with a unit, as start-topic
+        starts it. A stand-in for the unit, which this can end as a crash does."""
+        unit = f'{self.tag}-topic'
+        subprocess.run(['/usr/bin/systemd-run', '--user', f'--unit={unit}', 'sleep', '300'], check=True, capture_output=True, timeout=30)
+        os.environ['DAIMON_RELEASE_RECORD'] = str(self.root / unit / 'release.json')
+        try:
+            yield f'{unit}.service'
+        finally:
+            del os.environ['DAIMON_RELEASE_RECORD']
 
     def leases(self):
         return [json.loads(p.read_text()) for p in self.records.glob('*.json')]
@@ -178,7 +193,7 @@ env -u DAIMON_CONVERSATION DAIMON_LEASE=1s systemd-run --user --collect --unit={
 
 
 def owner_away():
-    with Host() as h, h.topic('codex') as owner:
+    with Host() as h, h.with_unit() as entry, h.topic('codex') as owner:
         unit, held = f'{h.tag}-away.service', f'{h.tag}-held.service'
         h.shell(owner, f"""
 systemd-run --user --collect --unit={unit} --description='Is left alone' sleep 300
@@ -186,8 +201,11 @@ systemd-run --user --collect --unit={held} --description='Is waited for' sleep 3
 """)
         owner.say(f'Wait for it [fixture:worker=bench|unit:{held},reply=WAITING]')
         wait('the wait in its lease', lambda: h.lease(held).get('waited'))
+        wait('the unit of its entry', lambda: h.lease(unit)['entry'] == h.lease(held)['entry'] == entry)
         owner.entry.kill()
         owner.entry.wait(10)
+        systemctl('kill', '--signal=KILL', entry)
+        wait('its unit to be down', lambda: not active(entry))
         for name in unit, held:
             with h.changed(name) as lease:
                 lease['expires_at'] = int(time.time() * 1000) - 30 * 86_400_000
@@ -208,6 +226,24 @@ systemd-run --user --collect --unit={held} --description='Is waited for' sleep 3
         wait('its record to go', lambda: h.lease(unit) is None)
         wait('its renewal by the wait', lambda: h.lease(held)['expires_at'] > time.time() * 1000)
         assert active(held)
+
+
+def owner_on_another_release():
+    with Host() as h, h.with_unit() as entry, h.topic('codex') as owner:
+        unit = f'{h.tag}-kept.service'
+        h.shell(owner, f'systemd-run --user --collect --unit={unit} sleep 300')
+        wait('the unit of its entry', lambda: h.lease(unit).get('entry', entry) == entry)
+        time.sleep(1)
+        path = owner.root / 'entry.json'
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'unit_shims': '/nonexistent'}))
+        owner.restart()
+        with h.changed(unit) as lease:
+            lease.update(expires_at=int(time.time() * 1000) - 30 * 86_400_000, grace_used_ms=3_600_000 + 6000)
+        with h.topic('codex', thread=9):
+            time.sleep(5)
+            assert active(unit) and h.lease(unit)['stopped_at'] is None, 'stopped with its owner alive'
+            systemctl('kill', '--signal=KILL', entry)
+            wait('its stop, once it is down', lambda: not active(unit), 40)
 
 
 def timer_of_another():
@@ -285,4 +321,5 @@ if __name__ == '__main__':
         ('Z6 a timer put on a service that was there stops with its lease, and the service does not', timer_of_another),
         ('Z7 an open wait for the service of a timer renews the lease of the timer', waited_by_its_service),
         ('Z8 the environment that the caller gives its unit wins', callers_environment),
-        ('Z9 with the folders of several releases in PATH a unit starts once, with one lease', several_releases)])
+        ('Z9 with the folders of several releases in PATH a unit starts once, with one lease', several_releases),
+        ('Z10 while the entry of the owner runs, of a release with no leases, nobody stops its unit', owner_on_another_release)])

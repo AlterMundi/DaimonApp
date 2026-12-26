@@ -35,9 +35,11 @@ The shells of the real CLIs keep this, tried with a stand-in for the model: Clau
 
 Each lease is one JSON file in `~/.local/state/daimon-lease/` (`unit_leases`), which the entries of the host share. The unit names the file (`Documentation=file:...`, shown by `systemctl --user status`), so another unit with the same name is never taken for it, and neither is a service that was there when a timer was put on it. **Only a unit that names its record is ever stopped.** In doubt nothing is stopped, and the daily report shows it. A record goes when its unit ends.
 
-Every entry looks at the records each 10 minutes (`lease_check_ms`), one at a time (`src/units.rs`). The entry of the owner tells it and stops the unit. When that entry is down, another one gives the unit the same grace and an hour more from its own first look, then stops it. The owner reads the receipt when it is back, for up to 30 days.
+Every entry looks at the records each 10 minutes (`lease_check_ms`), one at a time (`src/units.rs`). The entry of the owner tells it and stops the unit. The owner reads a receipt that waits for it when it is back, for up to 30 days.
 
-The entry of the owner writes in the lease whether an open `register_worker` is for the unit. No other entry stops a unit with that mark. A wait opened less than one look (10 minutes) before the owner's entry went down is not in the lease yet.
+**Another entry stops a unit only while the owner's entry is down**: its systemd unit, whose name the owner's entry writes in the lease, is there and does not run. Then the other entry gives the same grace and an hour more, counted from its own first look. An entry that runs on any release is not down. One that went back to a release that knows no leases tells nobody and renews nothing, so its units go on and the daily report shows them. So does a unit whose lease names no entry, as in the first 10 minutes, or one whose entry has no systemd unit any more.
+
+The entry of the owner writes in the lease whether an open `register_worker` is for the unit. A wait of another Topic renews the lease too, in the hour before its end. No other entry stops a unit with that mark. A wait opened less than one look (10 minutes) before the owner's entry went down is not in the lease yet.
 
 **In this version a pause of everything does not stop the clock.** The rule is written and tested, but the pause itself is in #2032, and the two are not joined yet.
 
