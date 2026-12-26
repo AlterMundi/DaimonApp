@@ -1426,7 +1426,7 @@ jobs:
   # The v1 acceptance list (#1638): every case it names passed in this run, as
   # the runners reported their cases (scripts/v1_ran.py), not as this file reads.
   v1-acceptance:
-    needs: [scope, core, core-routes, deploy-tool, text-io-old-engine, text-io-topic-moves, text-io-reverse-door, text-io-production-entry]
+    needs: [scope, core, core-routes, dashboard, deploy-tool, text-io-old-engine, text-io-topic-moves, text-io-reverse-door, text-io-production-entry]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1531,9 +1531,17 @@ jobs:
           DAIMON_HOME_SOURCE: .home-core
       - run: python -B tests/dashboard_gateway_client_io.py
       - run: python -B tests/gateway_client_conformance_topic_io.py
-      - run: python -B tests/dashboard_alerts_io.py
+      - run: |
+          set -o pipefail
+          python -B tests/dashboard_alerts_io.py 2>&1 | python -B scripts/v1_ran.py "$RUNNER_TEMP/v1-ran-dashboard.txt" dashboard_alerts_io
         env:
           ALERTS_CORE_SOURCE: .alerts-core
+      - name: Keep the cases that passed, for the v1 acceptance check (#1638)
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: v1-ran-dashboard
+          path: ${{ runner.temp }}/v1-ran-dashboard.txt
+          if-no-files-found: error
       - run: python -B tests/dashboard_alert_cards_io.py
         env:
           ALERTS_CORE_SOURCE: .alerts-core
