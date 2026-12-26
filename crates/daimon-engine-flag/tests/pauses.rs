@@ -73,3 +73,43 @@ fn an_entry_answers_for_its_own_and_one_that_is_gone_is_known_by_its_lock() {
     drop(lock);
     assert!(served(&s).iter().all(|(_, _, served)| !served));
 }
+
+/// Other processes of the host take and let go locks meanwhile.
+#[test]
+fn an_entry_that_serves_is_seen_while_other_locks_come_and_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let mut s = FlagStore::open(&path).unwrap();
+    s.pause_all(&pause("tg:1", 10, 100)).unwrap();
+    let store = std::fs::canonicalize(&path).unwrap();
+    let mut held = Vec::new();
+    for thread in 0..40 {
+        let key = ConversationKey::topic(100, thread + 1);
+        s.assign(&key, Engine::New, 1).unwrap();
+        let lock = File::create(writer_lock(&store, &key)).unwrap();
+        lock.try_lock().unwrap();
+        held.push(lock);
+    }
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let mut missed = 0;
+    std::thread::scope(|threads| {
+        for n in 0..4 {
+            let (dir, over) = (dir.path(), &over);
+            threads.spawn(move || {
+                while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                    let other = |i| File::create(dir.join(format!("other-{n}-{i}"))).unwrap();
+                    let others: Vec<_> = (0..60).map(other).collect();
+                    for f in &others {
+                        f.try_lock().unwrap();
+                    }
+                }
+            });
+        }
+        for _ in 0..60 {
+            let all = s.pause_answers("tg:1").unwrap();
+            missed += all.iter().filter(|a| !a.served).count();
+        }
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    assert_eq!(missed, 0);
+}

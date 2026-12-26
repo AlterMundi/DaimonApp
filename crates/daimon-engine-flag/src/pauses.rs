@@ -193,8 +193,17 @@ pub fn writer_lock(store: &std::path::Path, key: &ConversationKey) -> std::path:
     format!("{}.writer-{key}.lock", store.display()).into()
 }
 
-/// The inodes that some process holds a lock on.
+/// The inodes that some process holds a lock on. The kernel gives the list in
+/// pieces, and a lock let go between two of them hides another that is held:
+/// what any of several readings shows counts.
 fn locked() -> Vec<u64> {
+    let mut held: Vec<u64> = (0..5).flat_map(|_| locks_now()).collect();
+    held.sort_unstable();
+    held.dedup();
+    held
+}
+
+fn locks_now() -> Vec<u64> {
     let all = std::fs::read_to_string("/proc/locks").unwrap_or_default();
     // `1: FLOCK  ADVISORY  WRITE 1234 09:02:5678 0 EOF`
     all.lines()
