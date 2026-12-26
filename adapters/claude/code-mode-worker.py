@@ -509,7 +509,7 @@ def mcp_options(profile, directory, controller):
             raise ValueError("Invalid DMK launcher")
         data = private_bytes(binding["bindingFile"])
         record = json.loads(data)
-        if (record.get("schema") != "hmk.deep-recall.binding/v1"
+        if (record.get("schema") not in ("hmk.deep-recall.binding/v1", "dmk.deep-recall.binding/v1")
                 or record.get("being_ref") != profile["body"]["beingRef"]
                 or record.get("body_ref") != binding["bodyRef"]):
             raise ValueError("DMK binding differs from the selected body")

@@ -33,7 +33,7 @@ LIVE_REGISTRY = os.environ.get('DM_LABELS_REGISTRY')
 
 STAND_IN = textwrap.dedent('''
     import argparse, json, os, sqlite3, sys, time, uuid
-    db = os.environ['HMK_DB_PATH']
+    db = os.environ[os.environ['STAND_IN_READS']]
     con = sqlite3.connect(db, timeout=30, isolation_level=None)
     con.executescript("""
       CREATE TABLE IF NOT EXISTS shelves (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
@@ -103,7 +103,7 @@ MAINTENANCE = textwrap.dedent('''
         con = memoryctl.connect()
         con.execute('BEGIN IMMEDIATE')
     else:
-        con = sqlite3.connect(os.environ['HMK_DB_PATH'], timeout=30, isolation_level=None)
+        con = sqlite3.connect(os.environ[os.environ['STAND_IN_READS']], timeout=30, isolation_level=None)
         con.row_factory = sqlite3.Row
         con.execute('BEGIN IMMEDIATE')
     print('locked', flush=True)
@@ -165,14 +165,21 @@ class Server:
 
 
 class Curation(unittest.TestCase):
+    """With DMK v3's names: its variables and its binding."""
+    NAME, SCHEMA = 'HMK', 'hmk.deep-recall.binding/v1'
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.tmp.name)
         self.db = self.root / 'pool' / 'library.db'
         self.db.parent.mkdir()
-        env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.root), 'HMK_DB_PATH': str(self.db),
-               'HMK_AGENT_MEMORY_BASE': str(self.db.parent), 'HMK_WORKSPACE_ROOT': str(self.root)}
+        name = self.NAME
+        env = {'PATH': '/usr/bin:/bin', 'HOME': str(self.root), f'{name}_DB_PATH': str(self.db),
+               f'{name}_AGENT_MEMORY_BASE': str(self.db.parent), f'{name}_WORKSPACE_ROOT': str(self.root),
+               'STAND_IN_READS': f'{name}_DB_PATH'}
         if RUNTIME:
+            if f'{name}_DB_PATH' not in pathlib.Path(RUNTIME, 'memoryctl.py').read_text():
+                self.skipTest(f'this DMK runtime does not read {name}_*')
             self.memoryctl = os.path.join(RUNTIME, 'memoryctl.py')
             subprocess.run([PYTHON, '-B', self.memoryctl, 'init'], env=env, check=True, capture_output=True)
         else:
@@ -180,7 +187,7 @@ class Curation(unittest.TestCase):
             pathlib.Path(self.memoryctl).write_text(STAND_IN)
             subprocess.run([PYTHON, '-B', self.memoryctl], env=env, capture_output=True)
         self.native = native_conditions(PYTHON, self.memoryctl, env)
-        self.env = {k: v for k, v in env.items() if k != 'HMK_DB_PATH'}
+        self.env = {k: v for k, v in env.items() if k != f'{name}_DB_PATH'}
         self.binding = self.write_binding('codex:host:being')
         self.labels = self.write_labels({ALPHA: 'compaii', BETA: 'beta'})
         name = self._testMethodName
@@ -200,7 +207,7 @@ class Curation(unittest.TestCase):
 
     def write_binding(self, body, mode=0o600, name='binding.json', pools=None, being=ALPHA):
         path = self.root / name
-        path.write_text(json.dumps({'schema': 'hmk.deep-recall.binding/v1', 'being_ref': being, 'body_ref': body,
+        path.write_text(json.dumps({'schema': self.SCHEMA, 'being_ref': being, 'body_ref': body,
                                     'pools': pools or [{'name': 'main', 'database': str(self.db)}]}))
         path.chmod(mode)
         return path
@@ -450,7 +457,7 @@ class Curation(unittest.TestCase):
             first = json.loads(text)['record_uid']
             maint = subprocess.Popen([PYTHON, '-B', '-c', MAINTENANCE, RUNTIME or '', first],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                     env={**self.env, 'HMK_DB_PATH': str(self.db)})
+                                     env={**self.env, f'{self.NAME}_DB_PATH': str(self.db)})
             self.assertEqual(maint.stdout.readline().strip(), 'locked', maint.stderr.read() if maint.poll() else '')
             server.call('dmk_correct', {'record_uid': first, 'expected_revision': 1, 'text': "First's correction."})
             time.sleep(1.5)
@@ -504,6 +511,11 @@ class Curation(unittest.TestCase):
             self.assertEqual(replies, [])
         out, _ = self.serve(binding=two, extra=('--pool', 'main', '--labels', str(self.labels)))
         self.assertEqual(out.returncode, 0, out.stderr)
+
+
+class CurationV4(Curation):
+    """The same, whole, with DMK v4's names."""
+    NAME, SCHEMA = 'DMK', 'dmk.deep-recall.binding/v1'
 
 
 if __name__ == '__main__':

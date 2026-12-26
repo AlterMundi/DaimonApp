@@ -57,6 +57,15 @@ class TopicDmk(unittest.TestCase):
         self.assertIn('not replaced', r.stderr)
         self.assertEqual(json.loads(out.read_text())['body_ref'], 'codex:host:being')
 
+    def test_a_binding_of_dmk_v4_is_taken_and_keeps_its_name(self):
+        for schema, taken in (('dmk.deep-recall.binding/v1', True), ('dmk.deep-recall.binding/v2', False)):
+            source = self.private(f'{taken}.json', {**json.loads(self.agy.read_text()), 'schema': schema})
+            out = self.root / f'out-{taken}.json'
+            r = run('bind', '--from', source, '--harness', 'codex', '--out', out)
+            self.assertEqual(r.returncode == 0, taken, r.stderr)
+            if taken:
+                self.assertEqual(json.loads(out.read_text())['schema'], schema)
+
     def test_bind_refuses_what_is_not_a_private_binding_of_a_harness_body(self):
         shared = self.private('shared.json', json.loads(self.agy.read_text()), mode=0o644)
         other = self.private('other.json', {**json.loads(self.agy.read_text()), 'body_ref': 'cluster:host:being'})
