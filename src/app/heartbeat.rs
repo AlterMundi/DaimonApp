@@ -526,12 +526,12 @@ async fn tick_fenced(
     }
     // #1785: the new core owns the heartbeat's conversation. Batches it
     // applied are recorded as reviewed; no native session of this engine is
-    // asked whether it is idle (the new core queues the batch itself).
-    if new_owned
-        && let Err(error) = fence::commit(flag, &app.shared.store, epoch, || {
-            super::new_core::settle_heartbeat(app, cfg.human_id, entry)
-        })
-    {
+    // asked whether it is idle (the new core queues the batch itself). Also
+    // once this engine has it back: a batch journaled just before is not this
+    // engine's to send or to offer again.
+    if let Err(error) = fence::commit(flag, &app.shared.store, epoch, || {
+        super::new_core::settle_heartbeat(app, cfg.human_id, entry)
+    }) {
         if fence::is_fenced(&error) {
             return Err(error);
         }
@@ -831,6 +831,17 @@ pub(super) async fn recover_unsent(app: &App) -> Result<()> {
         Err(e) if fence::is_fenced(&e) => return Ok(()),
         Err(e) => return Err(e),
     };
+    // A batch journaled by a process that ended before marking it is the new
+    // core's, also when this engine has the conversation back: recognized here,
+    // before a retry could send it natively. With the flag unreadable, none is.
+    if !new_owned
+        && let Err(error) = fence::commit(flag, &app.shared.store, epoch, || {
+            super::new_core::settle_heartbeat(app, cfg.human_id, cfg.entry())
+        })
+    {
+        tracing::warn!("Journaled heartbeat batches not settled yet; no retry: {error:#}");
+        return Ok(());
+    }
     // A local slot can be free while the native goal has a physical writer.
     // Observe that contention before spending a retry or execution envelope;
     // the atomic native admission remains mandatory for races after this read.

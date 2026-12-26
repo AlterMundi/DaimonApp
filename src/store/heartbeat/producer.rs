@@ -682,9 +682,17 @@ fn admission_current(
     Ok(true)
 }
 fn offers_current(conn: &Connection, p: &Parent, r: &WorkflowReturn) -> Result<bool> {
-    let admission = true;
     let offers: Vec<Offer> = serde_json::from_value(r.envelope["offers"].clone())?;
-    for offer in offers {
+    for offer in &offers {
+        if !offer_current(conn, p, offer)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+fn offer_current(conn: &Connection, p: &Parent, offer: &Offer) -> Result<bool> {
+    let admission = true;
+    {
         if offer.key == "matrix-inbox-status" {
             if p.contract.matrix_inbox.is_none()
                 || p.inbox_state
@@ -732,7 +740,7 @@ fn offers_current(conn: &Connection, p: &Parent, r: &WorkflowReturn) -> Result<b
                 return Ok(false);
             }
         } else if offer.key.starts_with("review-task:") {
-            if !super::review::live(conn, p)? || !super::review::task_current(conn, p, &offer)? {
+            if !super::review::live(conn, p)? || !super::review::task_current(conn, p, offer)? {
                 return Ok(false);
             }
         } else if offer.key.starts_with("report:") {
@@ -1415,6 +1423,15 @@ pub(crate) const AUTO_RENEW_BEFORE_MS: i64 = 24 * 60 * 60 * 1000;
 /// Automatic recovery back-off: first retry after this, doubling up to an hour.
 const RECOVERY_BACKOFF_MS: i64 = 60 * 1000;
 const RECOVERY_BACKOFF_MAX_MS: i64 = 60 * 60 * 1000;
+/// The order in which a check takes the lanes.
+const LANE_ORDER: [HeartbeatLane; 4] = [
+    HeartbeatLane::Messaging,
+    HeartbeatLane::WorkflowReturns,
+    HeartbeatLane::Reports,
+    HeartbeatLane::SessionProgress,
+];
+/// Sources kept of one stall of a lane (`unsent_retired`).
+const MAX_UNSENT_SOURCES: usize = 64;
 
 fn control_on(conn: &Connection, human: i64, session: i64) -> Result<Option<Control>> {
     conn.query_row(
@@ -1477,10 +1494,86 @@ fn active_lanes(p: &Parent, control: &Control) -> Vec<HeartbeatLane> {
     .collect()
 }
 
+/// The time of the producer's checks and offers; the tests move it.
+fn clock_ms() -> i64 {
+    #[cfg(test)]
+    if let Some(at) = tests_clock::now() {
+        return at;
+    }
+    Utc::now().timestamp_millis()
+}
+fn batch_uuid() -> Uuid {
+    #[cfg(test)]
+    if let Some(at) = tests_clock::now() {
+        let (secs, ms) = (at.div_euclid(1000), at.rem_euclid(1000));
+        return Uuid::new_v7(uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            secs as u64,
+            ms as u32 * 1_000_000,
+        ));
+    }
+    Uuid::now_v7()
+}
+#[cfg(test)]
+mod tests_clock {
+    std::thread_local!(static AT: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) });
+    pub(super) fn now() -> Option<i64> {
+        AT.get()
+    }
+    pub(super) fn set(at: i64) {
+        AT.set(Some(at));
+    }
+}
+
 fn uuid_ms(id: &str) -> Option<i64> {
     let uuid = Uuid::parse_str(id.rsplit(':').next()?).ok()?;
     let (secs, nanos) = uuid.get_timestamp()?.to_unix();
     Some(secs as i64 * 1000 + i64::from(nanos / 1_000_000))
+}
+
+/// When the conversation's latest turns ran, newest first (`None`: still).
+fn recent_turns_on(conn: &Connection, session: i64) -> Result<Vec<(i64, Option<i64>)>> {
+    let ms = |at: String| {
+        chrono::DateTime::parse_from_rfc3339(&at)
+            .ok()
+            .map(|at| at.timestamp_millis())
+    };
+    let mut q = conn.prepare(
+        "SELECT started_at,completed_at,status FROM turns WHERE session_id=?1 ORDER BY id DESC LIMIT 64",
+    )?;
+    let rows = q
+        .query_map([session], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(started, completed, status)| {
+            let started = ms(started)?;
+            match completed.and_then(ms) {
+                Some(completed) => Some((started, Some(completed))),
+                None if status == "running" => Some((started, None)),
+                None => None,
+            }
+        })
+        .collect())
+}
+/// How long, between the two instants, one of these turns was running.
+fn turns_ran_ms(turns: &[(i64, Option<i64>)], from: i64, to: i64) -> i64 {
+    let (mut ran, mut until) = (0, to);
+    for (started, completed) in turns {
+        let end = completed.unwrap_or(to).min(until);
+        let start = (*started).max(from);
+        if end > start {
+            ran += end - start;
+            until = start;
+        }
+    }
+    ran
 }
 
 /// Per-lane health: last check, last offer, contract windows and the lane's
@@ -1496,6 +1589,7 @@ fn lane_health_on(
     let state = producer_state_on(conn, p)?;
     let continuous = super::resources::continuous_on(conn, p.session, p.human)?;
     let resources = resources::status_on(conn, p.session, p.human).unwrap_or(Value::Null);
+    let turns = recent_turns_on(conn, p.session)?;
     let mut health = BTreeMap::new();
     for lane in active_lanes(p, control) {
         let name = lane_name(lane);
@@ -1529,7 +1623,15 @@ fn lane_health_on(
                 .is_some_and(|a| a.lane == lane)
                 && r.reported_revision.is_none()
                 && matches!(r.phase.as_str(), "retained_unsent" | "reserved")
-                && uuid_ms(&r.id).is_some_and(|at| now - at >= RETAINED_UNDISPATCHED_MS)
+                && uuid_ms(&r.id).is_some_and(|at| {
+                    // One that can still be tried only waits while a turn runs.
+                    let busy = if r.automatic_retry_exhausted() {
+                        0
+                    } else {
+                        turns_ran_ms(&turns, at, now)
+                    };
+                    now - at - busy >= RETAINED_UNDISPATCHED_MS
+                })
         });
         let retired = p.unsent_retired.get(&name);
         // Retired and offered again without one getting through: the same stall.
@@ -1628,6 +1730,84 @@ fn auto_renew_observation_on(conn: &Connection, p: &mut Parent, now: i64) -> Res
     Ok(true)
 }
 
+/// The lane's stall is over: a batch of it got through, or a check that could
+/// offer found nothing left. A check that could not offer (the conversation is
+/// busy, another lane's batch is pending, no resources) says nothing of it.
+fn end_unsent_stall(p: &mut Parent, lane: HeartbeatLane, ended: &str, now: i64) {
+    if let Some(record) = p.unsent_retired.get_mut(&lane_name(lane))
+        && record["open"] == true
+    {
+        record["open"] = json!(false);
+        record["ended"] = json!(ended);
+        record["ended_at_unix_ms"] = json!(now);
+    }
+}
+/// The sources named by the batches retired in this stall, the newest revision
+/// of each.
+fn unsent_sources(p: &Parent, lane: &str, r: &WorkflowReturn) -> BTreeMap<String, Value> {
+    let mut sources: BTreeMap<String, Value> = p
+        .unsent_retired
+        .get(lane)
+        .filter(|record| record["open"] == true)
+        .and_then(|record| serde_json::from_value(record["sources"].clone()).ok())
+        .unwrap_or_default();
+    for offer in r.envelope["offers"].as_array().into_iter().flatten() {
+        if let Some(key) = offer["key"].as_str()
+            && (sources.len() < MAX_UNSENT_SOURCES || sources.contains_key(key))
+        {
+            sources.insert(key.to_owned(), offer["revision"].clone());
+        }
+    }
+    sources
+}
+/// Whether a source of this stall still waits, although a check of the lane
+/// found nothing to offer: workflows and progress are read by pages, so an
+/// empty page is not the end of them.
+fn unsent_still_waiting_on(conn: &Connection, p: &Parent, lane: HeartbeatLane) -> Result<bool> {
+    let Some(record) = p
+        .unsent_retired
+        .get(&lane_name(lane))
+        .filter(|record| record["open"] == true)
+    else {
+        return Ok(false);
+    };
+    if !matches!(
+        lane,
+        HeartbeatLane::WorkflowReturns | HeartbeatLane::SessionProgress
+    ) {
+        return Ok(false);
+    }
+    let sources: BTreeMap<String, String> =
+        serde_json::from_value(record["sources"].clone()).unwrap_or_default();
+    for (key, revision) in sources {
+        let offer = Offer {
+            key,
+            revision,
+            evidence: Value::Null,
+        };
+        if p.seen.get(&offer.key) != Some(&offer.revision) && offer_current(conn, p, &offer)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+/// A batch retired unsent never keeps a place that a new one needs: at the
+/// producer's bound the oldest go first. Every other outcome stays.
+fn release_retired_on(conn: &Connection, p: &mut Parent) -> Result<()> {
+    let (returns, bytes) = metadata_limits(conn, p)?;
+    while p.native_returns.len() >= returns || serde_json::to_vec(p)?.len() > bytes - 1024 {
+        let Some(index) = p
+            .native_returns
+            .iter()
+            .position(|r| r.phase == "retired_unsent")
+        else {
+            break;
+        };
+        p.native_returns.remove(index);
+    }
+    Ok(())
+}
+
 /// The Gateway's own recovery of a lane whose batch is exhausted and proved
 /// never sent: what an explicit owner resume does, ten minutes after the batch
 /// was made and then with back-off. Each batch is retired once and recorded.
@@ -1640,38 +1820,25 @@ fn retire_exhausted_on(
     now: i64,
 ) -> Result<()> {
     let name = lane_name(lane);
-    let newest = |p: &Parent| {
-        let of = p.native_returns.iter().filter(|r| of_lane(r, lane));
-        of.filter_map(|r| uuid_ms(&r.id)).max()
-    };
     if let Some(record) = p.unsent_retired.get(&name)
         && record["open"] == true
     {
         let at = record["at_unix_ms"].as_i64().unwrap_or(0);
-        let on_its_way = |r: &&WorkflowReturn| {
-            r.reported_revision.is_none()
-                && matches!(
+        let through = p.native_returns.iter().any(|r| {
+            of_lane(r, lane)
+                && uuid_ms(&r.id).is_some_and(|made| made >= at)
+                && !matches!(
                     r.phase.as_str(),
-                    "reserved" | "retained_unsent" | "submitting" | "rejected" | "uncertain"
+                    "retired_unsent"
+                        | "reserved"
+                        | "retained_unsent"
+                        | "submitting"
+                        | "rejected"
+                        | "uncertain"
                 )
-        };
-        let mut of = p.native_returns.iter().filter(|r| of_lane(r, lane));
-        let through = of.clone().any(|r| {
-            uuid_ms(&r.id).is_some_and(|made| made >= at)
-                && r.phase != "retired_unsent"
-                && !on_its_way(&r)
         });
-        let checked = p.lane_checks.get(&name).copied().unwrap_or(0);
-        let nothing_left = checked > at.max(newest(p).unwrap_or(0)) && !of.any(|r| on_its_way(&r));
-        if through || nothing_left {
-            let record = p.unsent_retired.get_mut(&name).expect("read above");
-            record["open"] = json!(false);
-            record["ended"] = json!(if through {
-                "a_batch_got_through"
-            } else {
-                "nothing_left_to_offer"
-            });
-            record["ended_at_unix_ms"] = json!(now);
+        if through {
+            end_unsent_stall(p, lane, "a_batch_got_through", now);
         }
     }
     let record = p.unsent_retired.get(&name).filter(|r| r["open"] == true);
@@ -1692,16 +1859,19 @@ fn retire_exhausted_on(
         if !exhausted_unsent_on(conn, &p.native, r, Some(lane))? {
             continue;
         }
+        let sources = unsent_sources(p, &name, &p.native_returns[index]);
         let r = &mut p.native_returns[index];
         r.phase = "retired_unsent".into();
         r.retry_after = None;
         tracing::warn!(lane = %name, batch = %r.id, attempts = r.attempts, in_a_row = count + 1,
             "Heartbeat batch never sent and out of attempts: retired, its sources are offered again");
         let record = json!({"open":true,"since_unix_ms":since.unwrap_or(made),"at_unix_ms":now,
-            "count":count + 1,"return_id":r.id,"attempts":r.attempts,
+            "count":count + 1,"return_id":r.id,"attempts":r.attempts,"sources":sources,
             "proof":"never_submitted","next":"its sources are offered once in a fresh batch"});
         p.unsent_retired.insert(name, record);
         p.next_check_ms = 0;
+        // The next lane first: one that is stuck never takes every turn.
+        p.next_activation = LANE_ORDER.iter().position(|l| *l == lane).unwrap_or(0) + 1;
         break;
     }
     Ok(())
@@ -2080,6 +2250,7 @@ impl Store {
             save(&tx, &p)?;
         }
         settle_terminal_attention_on(&tx, &mut p)?;
+        release_retired_on(&tx, &mut p)?;
         compact_resolved_on(&tx, &mut p)?;
         let available = [
             (
@@ -2122,7 +2293,7 @@ impl Store {
             tracing::warn!("Heartbeat resumed after a batch size stop; batches now fit");
             p.stopped_reason = None;
         }
-        let now = Utc::now().timestamp_millis();
+        let now = clock_ms();
         // A finite observation contract renews itself before it expires.
         auto_renew_observation_on(&tx, &mut p, now)?;
         if p.stopped_reason.is_some()
@@ -2327,7 +2498,7 @@ impl Store {
         }
         let retaining_review =
             !allow_attention && c.activation.lane == HeartbeatLane::Reports && p.review.is_some();
-        let now = Utc::now().timestamp_millis();
+        let now = clock_ms();
         let error = (c.matrix_inbox.is_some() && p.inbox_state.as_deref() != Some("available"))
             .then(|| "matrix_inbox_unavailable".to_owned())
             .or_else(|| {
@@ -2468,11 +2639,15 @@ impl Store {
         let progress_before = p.progress_after;
         let mut selected = select_batch(&mut p, &lanes, progress_next);
         if selected.is_empty() {
+            let read = c.matrix_inbox.is_none() || p.inbox_state.as_deref() == Some("available");
+            if read && !unsent_still_waiting_on(&tx, &p, c.activation.lane)? {
+                end_unsent_stall(&mut p, c.activation.lane, "nothing_left_to_offer", now);
+            }
             save(&tx, &p)?;
             tx.commit()?;
             return Ok(None);
         }
-        let id = format!("heartbeat:{human}:{session}:{}", Uuid::now_v7());
+        let id = format!("heartbeat:{human}:{session}:{}", batch_uuid());
         let finite_review = c.activation.lane == HeartbeatLane::Reports && p.review.is_some();
         let purpose = if finite_review {
             super::review::purpose_on(&tx, &p)?
@@ -2547,6 +2722,7 @@ impl Store {
         if c.activation.lane == HeartbeatLane::Messaging && !retaining_review {
             p.messaging_waiting_since_ms = None;
         }
+        release_retired_on(&tx, &mut p)?;
         // Reserve room for this receipt's ACK and at most four new cursor keys.
         if serde_json::to_vec(&p)?.len() > metadata_limits(&tx, &p)?.1 - 1024 {
             p.native_returns.pop();
@@ -4289,14 +4465,13 @@ mod inbox_tests {
         exhaust(s, e, &original, 700);
         original
     }
-    /// The three attempts of this Messaging batch ended proved `not_submitted`.
+    /// The three attempts of this batch ended proved `not_submitted`.
     fn exhaust(s: &Store, e: SessionKey, original: &ReturnDispatch, local: i64) {
         let conn = s.conn.lock().unwrap();
         let (session, _) = super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
         let mut p = load(&conn, 100, session).unwrap().unwrap();
         let r = p.native_returns.iter_mut().find(|r| r.id == original.id);
         let r = r.unwrap();
-        assert!(of_lane(r, HeartbeatLane::Messaging));
         r.phase = "retained_unsent".into();
         r.attempts = 3;
         r.retry_after = None;
@@ -4331,93 +4506,315 @@ mod inbox_tests {
             .unwrap();
     }
 
+    /// The Gateway's ticks, one a minute, with the producer's own checks. Every
+    /// batch it offers ends out of attempts and proved never sent.
+    struct Stall {
+        _files: (tempfile::NamedTempFile, tempfile::NamedTempFile),
+        s: Store,
+        e: SessionKey,
+        source: HeartbeatInboxSource,
+        settings: crate::config::GoalRecoveryAlerts,
+        start: i64,
+        minute: i64,
+        next_turn: i64,
+        batches: Vec<ReturnDispatch>,
+        /// The batches go through from this minute on.
+        repaired: i64,
+        /// In how many of each four checks the conversation is busy.
+        busy: i64,
+    }
+    impl Stall {
+        /// Mail waits from the first minute, and `reports` also has an incident.
+        fn new(reports: bool) -> Self {
+            let (f, s, e, source) = setup();
+            let report = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(report.path(), r#"{"offers":[{"incident_id":"i-1"}]}"#).unwrap();
+            let settings = crate::config::GoalRecoveryAlerts {
+                command: vec!["fixture".into()],
+                human_id: 100,
+                producer_id: "fixture".into(),
+                receiving_scope: "fixture".into(),
+                resource_ref: "service-fixture".into(),
+                after_seconds: 600,
+            };
+            let mut this = Self {
+                _files: (f, report),
+                s,
+                e,
+                source,
+                settings,
+                start: Utc::now().timestamp_millis(),
+                minute: 0,
+                next_turn: 700,
+                batches: vec![],
+                repaired: i64::MAX,
+                busy: 0,
+            };
+            let path = this._files.1.path().to_path_buf();
+            this.edit(|p| {
+                p.contract.max_checks = 1024;
+                if reports {
+                    p.contract.reports = vec![HeartbeatReportSource {
+                        id: "disks".into(),
+                        path,
+                        pointers: vec!["/offers".into()],
+                    }];
+                }
+            });
+            this
+        }
+        fn parent(&self) -> Parent {
+            let conn = self.s.conn.lock().unwrap();
+            let (session, _) =
+                super::super::super::presentation::entry_on(&conn, 100, self.e).unwrap();
+            load(&conn, 100, session).unwrap().unwrap()
+        }
+        fn edit(&mut self, change: impl FnOnce(&mut Parent)) {
+            let mut p = self.parent();
+            change(&mut p);
+            save(&self.s.conn.lock().unwrap(), &p).unwrap();
+        }
+        fn run(&mut self, minutes: i64) {
+            for _ in 0..minutes {
+                self.minute += 1;
+                let now = self.start + self.minute * 60_000;
+                tests_clock::set(now);
+                let (s, e, source) = (&self.s, self.e, Some(&self.source));
+                s.heartbeat_lane_recover(100, e, source, now).unwrap();
+                s.heartbeat_lane_alerts_prepare(&self.settings, 100, e, source, now)
+                    .unwrap();
+                let Some(c) = s.heartbeat_begin_check(100, e).unwrap() else {
+                    continue;
+                };
+                let read = c.matrix_inbox.as_ref().map(|_| {
+                    let selected = selection(s, e, &self.source);
+                    let mail = if selected.after == 0 {
+                        vec![item(1)]
+                    } else {
+                        vec![]
+                    };
+                    Ok((selected.clone(), page(&selected, mail)))
+                });
+                let free = self.minute % 4 >= self.busy;
+                let Some(batch) = s.heartbeat_finish_observation(&c, read, free).unwrap() else {
+                    continue;
+                };
+                if self.minute >= self.repaired {
+                    let offers = batch_offers(&batch);
+                    self.edit(|p| {
+                        let r = p.native_returns.iter_mut().find(|r| r.id == batch.id);
+                        let r = r.unwrap();
+                        r.phase = "accepted_terminal_reviewed".into();
+                        r.reported_revision = r.envelope["revision"].as_str().map(str::to_owned);
+                        p.seen.extend(offers);
+                    });
+                } else {
+                    exhaust(s, e, &batch, self.next_turn);
+                }
+                self.next_turn += 1;
+                self.batches.push(batch);
+            }
+        }
+        /// The incidents of a lane: `(minute, revision)` of each notice.
+        fn told(&self, lane: &str) -> Vec<(i64, i64)> {
+            let conn = self.s.conn.lock().unwrap();
+            let mut q = conn
+                .prepare("SELECT payload FROM goal_recovery_alert_outbox ORDER BY rowid")
+                .unwrap();
+            q.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|raw| serde_json::from_str::<Value>(&raw.unwrap()).unwrap())
+                .filter(|v| v["phase"] == format!("heartbeat_{lane}"))
+                .map(|v| {
+                    let at = v["updated_at"].as_i64().unwrap();
+                    let minute = (at * 1000 - self.start + 30_000).div_euclid(60_000);
+                    (minute, v["revision"].as_i64().unwrap())
+                })
+                .collect()
+        }
+        fn count(&self, lane: &str) -> u64 {
+            let record = &self.parent().unsent_retired[lane];
+            assert_eq!(record["open"], true, "{lane}: {record}");
+            record["count"].as_u64().unwrap()
+        }
+    }
+    fn batch_offers(batch: &ReturnDispatch) -> Vec<(String, String)> {
+        let output: Value = serde_json::from_str(&batch.output).unwrap();
+        let offers: Vec<Offer> =
+            serde_json::from_value(output["evidence"]["offers"].clone()).unwrap();
+        offers.into_iter().map(|o| (o.key, o.revision)).collect()
+    }
+
     #[test]
     fn the_gateway_itself_retires_a_batch_proved_never_sent_once_and_tells_a_lasting_stall() {
-        let (_f, s, e, source) = setup();
-        let settings = crate::config::GoalRecoveryAlerts {
-            command: vec!["fixture".into()],
-            human_id: 100,
-            producer_id: "fixture".into(),
-            receiving_scope: "fixture".into(),
-            resource_ref: "service-fixture".into(),
-            after_seconds: 600,
-        };
-        let minute = 60 * 1000;
-        let recover = |now| {
-            s.heartbeat_lane_recover(100, e, Some(&source), now)
-                .unwrap();
-            {
-                // The lanes' own checks went on until then.
-                let conn = s.conn.lock().unwrap();
-                let (session, _) =
-                    super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
-                let mut p = load(&conn, 100, session).unwrap().unwrap();
-                for lane in ["messaging", "reports"] {
-                    p.lane_checks.insert(lane.into(), now);
-                }
-                save(&conn, &p).unwrap();
+        let mut x = Stall::new(false);
+        x.run(1);
+        let first = x.batches[0].id.clone();
+        x.run(9);
+        assert_eq!(x.parent().native_returns[0].phase, "retained_unsent");
+        x.run(1);
+        let p = x.parent();
+        assert_eq!(p.native_returns[0].phase, "retired_unsent");
+        assert_eq!(p.unsent_retired["messaging"]["return_id"], first);
+        assert_eq!(x.batches.len(), 2, "its sources are offered once more");
+        assert_eq!(batch_offers(&x.batches[0]), batch_offers(&x.batches[1]));
+        x.run(169);
+        // Ten minutes, twenty, forty and then an hour between them.
+        assert_eq!((x.count("messaging"), x.batches.len()), (4, 5));
+        let told = x.told("messaging");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!((30..=32).contains(&told[0].0), "{told:?}");
+    }
+
+    #[test]
+    fn two_lanes_stuck_at_once_are_one_incident_each_until_each_really_ends() {
+        let mut x = Stall::new(true);
+        x.run(180);
+        for lane in ["messaging", "reports"] {
+            let told = x.told(lane);
+            assert_eq!(told.len(), 1, "{lane}: {told:?}");
+            assert_eq!(told[0].1, 1);
+            assert!(x.count(lane) >= 2, "{lane}: the back-off grows");
+        }
+        assert!(x.batches.len() <= 8, "{}", x.batches.len());
+        // Repaired: each lane's batch gets through, and only then it ends.
+        x.repaired = x.minute;
+        x.run(90);
+        for lane in ["messaging", "reports"] {
+            let told = x.told(lane);
+            assert_eq!(told.len(), 2, "{lane}: {told:?}");
+            assert_eq!(told[1].1, 2, "resolved");
+            let record = x.parent().unsent_retired[lane].clone();
+            assert_eq!(record["ended"], "a_batch_got_through", "{lane}: {record}");
+        }
+    }
+
+    #[test]
+    fn a_stall_of_a_conversation_often_busy_is_one_incident_and_backs_off() {
+        for reports in [false, true] {
+            let mut x = Stall::new(reports);
+            x.busy = 3;
+            x.run(240);
+            let told = x.told("messaging");
+            assert_eq!(told.len(), 1, "{reports}: {told:?}");
+            assert!(x.count("messaging") >= if reports { 2 } else { 4 });
+            assert!(x.batches.len() <= 8, "{}", x.batches.len());
+        }
+    }
+
+    #[test]
+    fn a_stall_whose_sources_went_away_ends_with_the_check_that_finds_none() {
+        let mut x = Stall::new(true);
+        x.run(100);
+        let report = x._files.1.path().to_path_buf();
+        // Reviewed by hand meanwhile: neither source is new any more.
+        let seen: Vec<_> = x.batches.iter().flat_map(batch_offers).collect();
+        x.edit(|p| p.seen.extend(seen));
+        x.run(80);
+        assert!(report.exists());
+        for lane in ["messaging", "reports"] {
+            let record = x.parent().unsent_retired[lane].clone();
+            assert_eq!(record["ended"], "nothing_left_to_offer", "{lane}: {record}");
+            assert_eq!(x.told(lane).last().unwrap().1, 2, "{lane} resolved");
+        }
+    }
+
+    #[test]
+    fn a_retired_batch_takes_no_place_of_a_finite_heartbeat() {
+        let mut x = Stall::new(false);
+        x.run(1);
+        x.edit(|p| {
+            // Fourteen more retired before it: every place of a finite one.
+            for n in 0..14 {
+                let mut old = p.native_returns[0].clone();
+                old.id = format!("heartbeat:100:1:{}", Uuid::now_v7());
+                old.phase = "retired_unsent".into();
+                p.native_returns.insert(n, old);
             }
-            s.heartbeat_lane_alerts_prepare(&settings, 100, e, Some(&source), now)
-                .unwrap()
-        };
-        let parent = || {
-            let conn = s.conn.lock().unwrap();
-            let (session, _) = super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
+        });
+        x.run(240);
+        let p = x.parent();
+        assert!(x.batches.len() >= 5, "still offered: {}", x.batches.len());
+        assert!(p.native_returns.len() < 16);
+        assert_eq!(p.stopped_reason, None);
+        let told = x.told("messaging");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(
+            p.lane_alerts["messaging"]["reason"], "input_taken_without_offer",
+            "never the capacity"
+        );
+        // A place that something else took is not given.
+        x.edit(|p| {
+            while p.native_returns.len() < 16 {
+                let mut kept = p.native_returns[0].clone();
+                kept.id = format!("heartbeat:100:1:{}", Uuid::now_v7());
+                kept.phase = "accepted_terminal_unreviewed".into();
+                p.native_returns.push(kept);
+            }
+            for r in &mut p.native_returns {
+                r.phase = "accepted_terminal_unreviewed".into();
+            }
+        });
+        let conn = x.s.conn.lock().unwrap();
+        let mut p = {
+            let (session, _) =
+                super::super::super::presentation::entry_on(&conn, 100, x.e).unwrap();
             load(&conn, 100, session).unwrap().unwrap()
         };
-        let original = exhausted_messaging_batch(&s, e, &source);
-        let made = uuid_ms(&original.id).unwrap();
-        recover(made + 9 * minute);
-        assert_eq!(parent().native_returns[0].phase, "retained_unsent");
-        recover(made + 10 * minute);
-        let p = parent();
-        assert_eq!(p.native_returns[0].phase, "retired_unsent");
-        assert_eq!(p.unsent_retired["messaging"]["return_id"], original.id);
-        assert_eq!(p.unsent_retired["messaging"]["count"], 1);
-        assert_eq!(
-            p.next_check_ms, 0,
-            "its sources are offered at the next check"
-        );
-        recover(made + 11 * minute);
-        assert_eq!(parent().unsent_retired, p.unsent_retired, "once");
-        // Offered again and stuck again: told once, counted from the first.
-        let offered_again = || {
-            let batch = (0..8).find_map(|_| {
-                due(&s, e);
-                let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
-                let read = c.matrix_inbox.as_ref().map(|_| {
-                    let selected = selection(&s, e, &source);
-                    Ok((selected.clone(), page(&selected, vec![])))
-                });
-                s.heartbeat_finish_check(&c, read).unwrap()
-            });
-            batch.expect("its sources in a fresh batch")
+        release_retired_on(&conn, &mut p).unwrap();
+        assert_eq!(p.native_returns.len(), 16);
+    }
+
+    #[test]
+    fn a_batch_that_waits_for_a_long_turn_is_no_stall_until_it_could_be_sent() {
+        let mut x = Stall::new(true);
+        x.run(3);
+        let batch = x.batches.iter().find(|b| b.output.contains("disks"));
+        let id = batch.map_or_else(|| x.batches[0].id.clone(), |b| b.id.clone());
+        let minute = 60_000;
+        let made = uuid_ms(&id).unwrap();
+        x.edit(|p| {
+            // As the finite review keeps one while a turn runs: not tried yet.
+            p.native_returns.retain(|r| r.id == id);
+            let r = &mut p.native_returns[0];
+            r.attempts = 1;
+            r.local = None;
+            r.attention_activation.as_mut().unwrap().lane = HeartbeatLane::Reports;
+        });
+        let session = x.parent().session;
+        let at = |ms| {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .unwrap()
+                .to_rfc3339()
         };
-        let again = offered_again();
-        assert_ne!(again.id, original.id);
-        exhaust(&s, e, &again, 701);
-        {
-            // The first was made five minutes before this mail, whose own bound
-            // of thirty minutes would otherwise tell it at the same time.
-            let conn = s.conn.lock().unwrap();
-            let mut p = {
-                let (session, _) =
-                    super::super::super::presentation::entry_on(&conn, 100, e).unwrap();
-                load(&conn, 100, session).unwrap().unwrap()
-            };
-            let record = p.unsent_retired.get_mut("messaging").unwrap();
-            record["since_unix_ms"] = json!(made - 5 * minute);
-            save(&conn, &p).unwrap();
-        }
-        assert_eq!(recover(made + 24 * minute), 0);
-        assert_eq!(parent().unsent_retired["messaging"]["count"], 2);
-        exhaust(&s, e, &offered_again(), 702);
-        assert_eq!(recover(made + 26 * minute), 1);
-        assert_eq!(recover(made + 27 * minute), 0, "one incident");
-        assert_eq!(
-            parent().lane_alerts["messaging"]["reason"],
-            "retained_batch_undispatched"
-        );
+        x.s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,assistant_text,started_at) VALUES(?1,100,'long','running','',?2)",
+                params![session, at(made - minute)],
+            )
+            .unwrap();
+        let reason = |now| {
+            let conn = x.s.conn.lock().unwrap();
+            let p = load(&conn, 100, session).unwrap().unwrap();
+            let control = control_on(&conn, 100, session).unwrap().unwrap();
+            let mut p = p;
+            p.lane_checks.insert("reports".into(), now);
+            let health = lane_health_on(&conn, &p, &control, None, now).unwrap();
+            health["reports"]["reason"].clone()
+        };
+        assert_eq!(reason(made + 45 * minute), Value::Null, "only busy");
+        x.s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET status='completed',completed_at=?1 WHERE prompt='long'",
+                [at(made + 45 * minute)],
+            )
+            .unwrap();
+        assert_eq!(reason(made + 74 * minute), Value::Null);
+        assert_eq!(reason(made + 76 * minute), "retained_batch_undispatched");
     }
 
     #[test]

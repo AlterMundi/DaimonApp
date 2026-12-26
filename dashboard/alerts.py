@@ -572,7 +572,7 @@ class Receiver:
         if waiting:
             return 'wait'
         if channel and self.channel_told(key, open_keys):
-            return 'channel_already_told'
+            return 'wait'  # Told when that one ends and this one goes on.
         return 'send' if self.notices.notify_human(current) else 'daimon_handles'
 
     def channel_told(self, key, open_keys):

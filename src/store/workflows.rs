@@ -4877,6 +4877,77 @@ mod tests {
         view
     }
 
+    /// Workflows are read by pages: a page with nothing new does not end the
+    /// stall of a lane whose source waits in another page.
+    #[test]
+    fn a_stalled_workflow_lane_does_not_end_with_an_empty_page() {
+        let (_file, s, e, plan) = setup();
+        let first = producer_work(&s, &e, plan);
+        producer_configure(&s, &e, 8);
+        let batch = s.heartbeat_produce(100, e.key).unwrap().unwrap();
+        let batch: Value = serde_json::from_str(&batch.output).unwrap();
+        let offers = batch["evidence"]["offers"].as_array().unwrap().clone();
+        let id = first["id"].as_str().unwrap();
+        assert!(offers[0]["key"].as_str().unwrap().contains(id));
+        let map = |offers: &[Value]| -> serde_json::Map<String, Value> {
+            let pair = |o: &Value| (o["key"].as_str().unwrap().into(), o["revision"].clone());
+            offers.iter().map(pair).collect()
+        };
+        // A second workflow, in the next page, with nothing new.
+        let (after, others) = {
+            let conn = s.conn.lock().unwrap();
+            let after: i64 = conn
+                .query_row("SELECT max(rowid) FROM interaction_workflows", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            clone_workflow(&conn, id, "00000000-0000-7000-8000-000000000002");
+            let (_, others) = heartbeat_offers_on(&conn, 100, e.key, after).unwrap();
+            (after, serde_json::to_value(others).unwrap())
+        };
+        let mut seen = map(others.as_array().unwrap());
+        let check = |seen: &serde_json::Map<String, Value>| {
+            producer_edit(&s, &e, |p| {
+                p["native_returns"][0]["phase"] = json!("retired_unsent");
+                p["unsent_retired"] = json!({"workflow_returns":{"open":true,"count":1,
+                    "at_unix_ms":0,"since_unix_ms":0,"sources":map(&offers)}});
+                p["workflow_after"] = json!(after);
+                p["next_check_ms"] = json!(0);
+                p["seen"] = json!(seen);
+            });
+            assert!(s.heartbeat_produce(100, e.key).unwrap().is_none());
+            let status = s
+                .heartbeat_control(100, e.key, crate::store::HeartbeatCommand::Status)
+                .unwrap();
+            status["producer"]["lane_health"]["workflow_returns"]["unsent_retired"].clone()
+        };
+        assert_eq!(check(&seen)["open"], true, "it waits in the other page");
+        seen.extend(map(&offers));
+        let ended = check(&seen);
+        assert_eq!(ended["ended"], "nothing_left_to_offer", "{ended}");
+    }
+    fn clone_workflow(conn: &Connection, id: &str, new: &str) {
+        let mut q = conn
+            .prepare("SELECT * FROM interaction_workflows WHERE json_extract(doc,'$.id')=?1")
+            .unwrap();
+        let names: Vec<String> = q.column_names().map(str::to_owned).collect();
+        let mut values: Vec<rusqlite::types::Value> = q
+            .query_row([id], |r| (0..names.len()).map(|i| r.get(i)).collect())
+            .unwrap();
+        let source = names.iter().position(|n| n == "source_key").unwrap();
+        values[source] = new.to_owned().into();
+        let values = values.into_iter().map(|v| match v {
+            rusqlite::types::Value::Text(t) => rusqlite::types::Value::Text(t.replace(id, new)),
+            v => v,
+        });
+        let holes = vec!["?"; names.len()].join(",");
+        conn.execute(
+            &format!("INSERT INTO interaction_workflows VALUES({holes})"),
+            rusqlite::params_from_iter(values),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn heartbeat_owned_report_selective_read_pause_and_changed_source() {
         use crate::store::{HeartbeatCommand as H, HeartbeatReportSource};

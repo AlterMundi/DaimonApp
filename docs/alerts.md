@@ -72,7 +72,8 @@ lanes and the attention probe), or the owner's `alerts.daimon_channel` patterns
 (for the general conversation's own failures: `^core-[a-z_]+-CHAT_THREAD-`), are
 told to the human once they have lasted ten minutes, saying that the daimon may
 not notice and what to ask. While one is told and open, another of them is
-withheld as `channel_already_told`: one stall, one notice.
+kept pending: one stall, one notice. If the told one ends and the other goes on,
+the other is told then.
 There is no general rule for "nobody took it": no producer or reader records that
 the daimon took an incident, so a time limit alone would send the human every
 long incident.
@@ -92,8 +93,7 @@ the receiver records the withholding intent before its claim, as for a send,
 and then a final non-delivery, so it can never
 be sent late or twice. v1 has no withheld outcome, so the service receipt is
 `failed` without a message reference; the local journal keeps the actual reason
-(`resolved_within_grace`, `already_resolved`, `daimon_handles`, `channel_already_told`,
-`resolution_silent`), and
+(`resolved_within_grace`, `already_resolved`, `daimon_handles`, `resolution_silent`), and
 Sessions shows it as `withheld`, not as a failed send.
 
 ## Questbook cards for the responsible human

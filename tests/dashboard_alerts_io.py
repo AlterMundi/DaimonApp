@@ -752,19 +752,35 @@ class Receiving(unittest.TestCase):
         self.receiver.tick()
         self.receiver.tick()
         self.assertEqual(len(self.told(reports, messaging)), 1)  # One stall, one notice.
+        [first] = self.told(reports, messaging)
+        second = messaging if first == reports else reports
+        self.assertEqual(self.deliveries_of(second)[0]['state'], 'pending')  # Not settled: it waits for the first.
         reasons = {d.get('withheld_reason') for d in self.receiver.snapshot()['local_deliveries']}
-        self.assertIn('channel_already_told', reasons)
         self.assertNotIn('daimon_handles', reasons)
         report = {i['incident_id']: i for i in json.loads(self.receiver.daimon_report_path.read_text())['incidents']}
         self.assertEqual({i: report[i]['human_notified'] for i in (reports, messaging)}, {reports: True, messaging: True})
         # Resolved: told no more, and a later stall is a new one.
-        for incident, phase in ((reports, 'heartbeat_reports'), (messaging, 'heartbeat_messaging')):
-            self.publish(self.lane_incident(incident, phase=phase, revision=2, processing_state='resolved'))
+        for incident, lane in ((reports, 'heartbeat_reports'), (messaging, 'heartbeat_messaging')):
+            self.publish(self.lane_incident(incident, phase=lane, revision=2, processing_state='resolved'))
         later = 'heartbeat-reports-28-1798000000000'
         self.publish(self.lane_incident(later))
         self.receiver.tick()
         self.assertEqual(len(self.told(reports, messaging)), 1)
         self.assertEqual(self.told(later), [later])
+
+    def test_a_second_stuck_lane_is_told_when_the_first_ends_and_it_goes_on(self):
+        self.receiver.channel_grace = 0
+        phases = {'heartbeat-messaging-28-1797922290625': 'heartbeat_messaging',
+                  'heartbeat-reports-28-1797922290700': 'heartbeat_reports'}
+        for incident, phase in phases.items():
+            self.publish(self.lane_incident(incident, phase=phase))
+        for _ in range(3):
+            self.receiver.tick()
+        [first] = self.told(*phases)
+        self.publish(self.lane_incident(first, phase=phases[first], revision=2, processing_state='resolved'))
+        for _ in range(3):
+            self.receiver.tick()
+        self.assertEqual(sorted(self.told(*phases)), sorted(phases))  # The one that goes on, once.
 
     def test_a_stuck_channel_is_told_in_plain_words_without_promising_that_the_daimon_handles_it(self):
         value = self.lane_incident('heartbeat-reports-28-1797899431417')
