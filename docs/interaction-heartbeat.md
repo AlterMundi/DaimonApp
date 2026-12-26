@@ -805,21 +805,22 @@ offered again here. What the new core recorded of it settles it. If this engine 
 the journal item back, the item becomes a retained return of its own, given to the
 conversation once, and the batch ends there as unreviewed.
 
-No batch is held for good. Once its bound has passed, an explicit order ends one of
-which nobody knows the outcome, as unreviewed and with its originals not offered again:
-
-- journaled for the new core: `resume` or `resume-lane`;
-- one that may have been sent from here (`uncertain`, or any other with no proof that it
-  was not): only `resume-lane` of its own lane, since only an explicit order may accept
-  that doubt. The execution kept for it no longer holds the checks. This works also with
-  the producer retired by a Stop, which such a batch otherwise keeps retired.
+No batch is held for good. Once its bound has passed, `resume-lane` of its own lane, and
+never a plain `resume`, ends a batch of which nobody knows the outcome: journaled for the
+new core, `uncertain`, or any other with no proof that it was not sent. It ends as
+unreviewed and its originals are not offered again, since only an explicit order may
+accept that doubt. The execution kept for it no longer holds the checks. This works also
+with the producer retired by a Stop, which such a batch otherwise keeps retired. A batch
+left `reserved` by a hand-off that failed ends with the same order; proven unsent, its
+originals are offered again.
 
 The answer has `resume.ended` (each with `may_have_been_delivered`) and
 `resume.still_held`: each batch that the resume leaves held, and why. The incident names
 the exact order. `lane_health.LANE.ended_by_resume` keeps the receipt, and what arrives
 later about that batch (its delivery, the end of its turn, its review, the outcome of the
-new core) is recorded once in `arrived_later`, without opening the batch again. A resume
-also ends the wait before the lane's next offer.
+new core) is recorded once in `arrived_later`, without opening the batch again. If the new
+core says that it dropped the batch, nobody handled it: its originals are offered again.
+A resume also ends the wait before the lane's next offer.
 
 A batch journaled for a conversation of the new core may offer the task of
 `private_projection` or `alerts_repair`. Its text then says how to run that action

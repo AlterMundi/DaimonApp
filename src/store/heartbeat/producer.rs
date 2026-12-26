@@ -338,6 +338,12 @@ fn remember_reviewed_reports(p: &mut Parent, now: i64) {
         history.drain(..excess);
     }
 }
+/// The revision was fenced but never handled.
+fn forget_reviewed(p: &mut Parent, offer: &Offer) {
+    if let Some(history) = p.reviewed_reports.get_mut(&offer.key) {
+        history.retain(|(revision, _)| *revision != offer.revision);
+    }
+}
 
 /// An owned-report offer whose exact state was reviewed recently: nothing
 /// actionable is new, so no batch (and no model turn) is offered for it.
@@ -1060,9 +1066,12 @@ pub(super) fn held_on(
         .map(|r| {
             let why = match r.phase.as_str() {
                 super::bridge::JOURNALED => {
-                    "Given to the new core, which has not recorded its outcome. An hour after it was made, a resume ends it as unreviewed."
+                    "Given to the new core, which has not recorded its outcome. An hour after it was made, resume-lane ends it as unreviewed."
                 }
-                "retained_unsent" | "reserved" => "Not sent yet: it waits for its next attempt.",
+                "retained_unsent" => "Not sent yet: it waits for its next attempt.",
+                "reserved" => {
+                    "Not handed over yet. After half an hour with no turn running, resume-lane ends it; if it is proven unsent, its sources are offered again."
+                }
                 _ => {
                     "It may have been delivered, and it is not repeated without proof that it was not. After half an hour with no turn running, resume-lane ends it as unreviewed."
                 }
@@ -1072,40 +1081,34 @@ pub(super) fn held_on(
         })
         .collect())
 }
-/// An explicit resume ends a batch past its bound of which nobody knows the
-/// outcome: unreviewed, its sources not offered again. One that may have been
-/// sent from here ends only by a resume of its own lane, since only an explicit
-/// order may accept the doubt; the execution kept for it no longer holds the
-/// checks. What arrives later about it is recorded ([`note_late`]).
+/// A resume of its own lane ends a batch past its bound of which nobody knows
+/// the outcome: unreviewed, its sources not offered again, since only an
+/// explicit order may accept that doubt. The execution kept for it no longer
+/// holds the checks. One whose hand-off failed, proven unsent, ends with its
+/// sources offered again. What arrives later is recorded ([`note_late`]).
 fn end_unknown_on(
     conn: &Connection,
     p: &mut Parent,
     lane: Option<HeartbeatLane>,
     now: i64,
 ) -> Result<Vec<Value>> {
+    let Some(lane) = lane else {
+        return Ok(vec![]);
+    };
     let turns = recent_turns_on(conn, p.session)?;
     let mut ended = vec![];
     for index in 0..p.native_returns.len() {
         let r = &p.native_returns[index];
-        if lane.is_some_and(|lane| !of_lane(r, lane)) || overdue(r, &turns, now).is_none() {
+        if !of_lane(r, lane) || overdue(r, &turns, now).is_none() {
             continue;
         }
-        let unknown = match r.phase.as_str() {
-            super::bridge::JOURNALED => true,
-            "reserved" => false,
-            "retained_unsent" => {
-                lane.is_some()
-                    && r.automatic_retry_exhausted()
-                    && !unsubmitted_on(conn, &p.native, r)?
-            }
-            _ => lane.is_some(),
-        };
-        let Some(activation) = r.attention_activation.as_ref().filter(|_| unknown) else {
-            continue;
-        };
-        let receipt = json!({"lane":activation.lane,"return_id":r.id,"phase_before":r.phase,
-            "ended_at_unix_ms":now,"by":"resume","reviewed":false,"may_have_been_delivered":true,
-            "sources_offered_again":false});
+        let unsent = unsubmitted_on(conn, &p.native, r)?;
+        if r.phase == "retained_unsent" && (unsent || !r.automatic_retry_exhausted()) {
+            continue; // Its retry goes on.
+        }
+        let receipt = json!({"lane":lane,"return_id":r.id,"phase_before":r.phase,
+            "ended_at_unix_ms":now,"by":"resume","reviewed":false,"may_have_been_delivered":!unsent,
+            "sources_offered_again":unsent});
         if let Some(local) = r.local
             && let Some(mut execution) = executions::load(conn, local)?
             && execution["source"] == r.id
@@ -1120,7 +1123,11 @@ fn end_unknown_on(
             }
             executions::save(conn, local, &execution)?;
         }
-        settle_unreviewed(p, index)?;
+        if unsent {
+            p.native_returns[index].phase = "retired_unsent".into();
+        } else {
+            settle_unreviewed(p, index)?;
+        }
         p.ended_by_resume.push(receipt.clone());
         ended.push(receipt);
     }
@@ -1128,8 +1135,39 @@ fn end_unknown_on(
     p.ended_by_resume.drain(..excess);
     Ok(ended)
 }
-/// Records what arrived about a batch after a resume ended it. It changes
-/// nothing else: not its end, nor its sources.
+/// The new core dropped a batch that a resume had ended: proof that nobody
+/// handled it. Each source still fenced at its revision by this batch alone is
+/// offered again.
+pub(super) fn lift_dropped(p: &mut Parent, index: usize) -> Result<()> {
+    let id = p.native_returns[index].id.clone();
+    let offers: Vec<Offer> =
+        serde_json::from_value(p.native_returns[index].envelope["offers"].clone())?;
+    for offer in offers {
+        let named_by_another = p.native_returns.iter().any(|r| {
+            r.id != id
+                && !matches!(r.phase.as_str(), "retired_unsent" | "attention_interrupted")
+                && r.envelope["offers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|o| o["key"] == offer.key && o["revision"] == offer.revision)
+        });
+        if named_by_another {
+            continue;
+        }
+        forget_reviewed(p, &offer);
+        if p.seen.get(&offer.key) == Some(&offer.revision) {
+            p.seen.remove(&offer.key);
+        }
+    }
+    p.native_returns[index].phase = "attention_interrupted".into();
+    if let Some(receipt) = p.ended_by_resume.iter_mut().find(|r| r["return_id"] == id) {
+        receipt["sources_offered_again"] = json!(true);
+    }
+    Ok(())
+}
+/// Records what arrived about a batch after a resume ended it. By itself it
+/// changes neither its end nor its sources.
 pub(super) fn note_late(p: &mut Parent, id: &str, what: &str, value: Value) -> bool {
     let Some(receipt) = p.ended_by_resume.iter_mut().find(|r| r["return_id"] == id) else {
         return false;
@@ -3154,7 +3192,7 @@ impl Store {
                     let mut action = "Read heartbeat status (producer.lane_health). The Gateway retries model-free recovery with back-off; inbox moves wait 30 minutes for an owner rebind-inbox. Work is kept; no reply or work was started.".to_owned();
                     if let Some(order) = &order {
                         action += &format!(
-                            " Past its bound, a batch that may have been delivered ends only by this order, and its sources are not offered again: {order} (if refused as stale, take the generations from the status)."
+                            " Past its bound, this order ends the batch: {order} (if refused as stale, take the generations from the status). If it is proven unsent its sources are offered again; if it may have been delivered, they are not."
                         );
                     }
                     payloads.push(json!({"schema":"daimon-alerts/v1","producer_id":settings.producer_id,
@@ -5230,6 +5268,41 @@ mod inbox_tests {
         let late = &receipts(&p)[0]["arrived_later"];
         assert_eq!(late["delivery"]["state"], "retained_unsent");
         assert!(!pending_in(&p, HeartbeatLane::Reports));
+    }
+
+    #[test]
+    fn the_order_ends_a_batch_whose_hand_off_failed_and_its_sources_come_back() {
+        let (mut x, batch, _) = uncertain_reports();
+        x.edit(|p| {
+            // Never linked to a turn, and the correction was not written.
+            let r = p.native_returns.iter_mut().find(|r| r.id == batch.id);
+            let r = r.unwrap();
+            (r.phase, r.local) = ("reserved".into(), None);
+        });
+        x.s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM bot_state WHERE key LIKE 'heartbeat_execution:%'",
+                [],
+            )
+            .unwrap();
+        x.only = None;
+        x.repaired = 0;
+        x.run(20);
+        assert_eq!(resume_reports(&x)["still_held"][0]["return_id"], batch.id);
+        x.run(40);
+        let offered = x.batches.len();
+        let done = resume_reports(&x);
+        assert_eq!(done["still_held"], json!([]), "{done}");
+        assert_eq!(done["ended"][0]["return_id"], batch.id, "{done}");
+        assert_eq!(done["ended"][0]["may_have_been_delivered"], false);
+        // A worker that still had it cannot send it.
+        assert!(x.s.workflow_native_submitting(&batch.id).is_err());
+        x.run(4);
+        let again = |b: &&ReturnDispatch| b.output.contains("report:disks");
+        assert_eq!(x.batches[offered..].iter().filter(again).count(), 1);
+        assert_eq!(x.told("reports").last().unwrap().1, 2, "resolved");
     }
 
     #[test]

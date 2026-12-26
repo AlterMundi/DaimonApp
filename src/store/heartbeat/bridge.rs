@@ -16,7 +16,8 @@
 //! and the review is written once, by the first pass that sees the item
 //! applied.
 use super::producer::{
-    Offer, current, ended_journaled, load, load_return, note_late, save, settle_unreviewed,
+    Offer, current, ended_journaled, lift_dropped, load, load_return, note_late, save,
+    settle_unreviewed,
 };
 use super::*;
 use crate::store::workflows::WorkflowReturn;
@@ -320,8 +321,9 @@ impl Store {
         Ok(load(&conn, human, session)?.map_or_else(Vec::new, |p| ended_journaled(&p)))
     }
 
-    /// The new core's outcome of such a batch, recorded once. A review is one;
-    /// nothing else changes, and its sources stay fenced.
+    /// The new core's outcome of such a batch, recorded once. A review is one.
+    /// A dropped batch was not handled: its sources are offered again. With any
+    /// other outcome they stay fenced.
     pub(crate) fn heartbeat_journal_late(&self, id: &str, outcome: &str) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -333,6 +335,8 @@ impl Store {
         if outcome == "reviewed" && r.reported_revision.is_none() {
             r.reported_revision = r.envelope["revision"].as_str().map(str::to_owned);
             r.phase = "accepted_terminal_reviewed".into();
+        } else if outcome == "dropped" && r.reported_revision.is_none() {
+            lift_dropped(&mut p, index)?;
         }
         save(&tx, &p)?;
         tx.commit()?;
