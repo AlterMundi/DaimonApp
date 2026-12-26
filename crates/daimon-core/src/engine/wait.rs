@@ -822,6 +822,24 @@ impl Core {
         self.commission_waits();
     }
 
+    /// Whether an open wait of a conversation here is for the end of this unit
+    /// of the user's manager.
+    pub fn waits_for_unit(&self, unit: &str) -> bool {
+        let is = |on: &WakeOn| matches!(on, WakeOn::Unit { unit: u, user: true } if u == unit || unit.strip_suffix(".service") == Some(u));
+        let goals = self
+            .state
+            .goals
+            .values()
+            .filter(|g| g.status == GoalStatus::Active);
+        let goals = goals.filter_map(|g| g.waiting.as_ref());
+        let asked = self.state.idx.asked.iter();
+        asked
+            .filter_map(|id| self.state.consultations.get(id))
+            .filter_map(Consultation::wait)
+            .chain(goals)
+            .any(|w| w.conditions().any(|(_, on)| is(on)))
+    }
+
     /// The waits of the conversations themselves, by the same reading.
     fn commission_waits(&mut self) {
         let now = self.now;

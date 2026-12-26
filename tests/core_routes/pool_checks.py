@@ -99,7 +99,9 @@ class Pool:
     def limit(self, slot, seconds, **more):
         """The provider refuses this seat for so long; nobody knows yet."""
         resets = int(time.time()) + seconds
-        (self.seat(slot) / 'limit.json').write_text(json.dumps({'resetsAt': resets, 'rateLimitType': 'five_hour', **more}))
+        new = self.seat(slot) / 'limit.new'  # Claude may be reading it: whole or not at all
+        new.write_text(json.dumps({'resetsAt': resets, 'rateLimitType': 'five_hour', **more}))
+        new.replace(self.seat(slot) / 'limit.json')
         return resets
 
     def old_engine(self, operation, request=None):

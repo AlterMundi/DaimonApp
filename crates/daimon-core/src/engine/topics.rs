@@ -465,6 +465,25 @@ impl Core {
         self.put_topic(told);
     }
 
+    /// Whether this core serves the conversation.
+    pub fn serves(&self, conversation: &ConversationId) -> bool {
+        self.state.conversations.contains_key(conversation)
+    }
+
+    /// A message of the core's embedder to a conversation, as its input: it
+    /// wakes a turn.
+    pub fn tell_daimon(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        text: String,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.tell_conversation(conversation, text);
+            Ok(())
+        })
+    }
+
     /// Queues a message of the core to a conversation, as its input.
     fn tell_conversation(&mut self, conversation: &ConversationId, text: String) {
         let return_address = self.home_address(conversation).unwrap_or(ReturnAddress {
