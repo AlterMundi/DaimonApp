@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -438,6 +439,7 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       await mkdir(join(root, 'state'), { mode: 0o700 });
       await chmod(join(root, 'state'), 0o700);
       const cli = join(root, 'claude-fixture');
+      const recall = join(root, 'recall.json');
       const sdk = join(root, 'fixture.mjs');
       const exposure = join(root, 'exposure.jsonl');
       const emailOf = 'const emailOf = dir => dir?.includes("/ai002/") ? "b@example.test" : "a@example.test";';
@@ -447,6 +449,9 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
         + ' email: emailOf(process.env.CLAUDE_CONFIG_DIR), apiKeySource: null }));\n', { mode: 0o700 });
       await writeFile(sdk, emailOf + '\n' + [
         "import { appendFile } from 'node:fs/promises';",
+        "import { existsSync, readFileSync } from 'node:fs';",
+        // What the memory server gives: DMK v3's two names unless a test says otherwise.
+        'const recall = () => existsSync(' + JSON.stringify(recall) + ') ? JSON.parse(readFileSync(' + JSON.stringify(recall) + ')) : ["dmk_recall", "hmk_recall"];',
         'export const tool = (name) => ({ name });',
         'export const createSdkMcpServer = (description) => description;',
         'export function query({ prompt, options }) {',
@@ -457,7 +462,7 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
         '    },',
         '    async supportedCommands() { return []; },',
         "    async mcpServerStatus() { return [{ name: 'matrix', source: 'sdk', status: 'connected', tools: options.mcpServers.matrix.tools },",
-        "      { name: 'hmk', source: 'dynamic', status: 'connected', tools: [{ name: 'dmk_recall' }, { name: 'hmk_recall' }] }]; },",
+        "      { name: 'hmk', source: 'dynamic', status: 'connected', tools: recall().map(name => ({ name })) }]; },",
         '    async *[Symbol.asyncIterator]() {',
         '      for await (const request of prompt) {',
         '        await appendFile(' + JSON.stringify(exposure) + ', JSON.stringify({ config: options.env.CLAUDE_CONFIG_DIR, resume: options.resume ?? null, dmk: options.mcpServers.hmk?.args?.at(-3) ?? null }) + "\\n");',
@@ -560,6 +565,17 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       assert.deepEqual((await exposures()).at(-1).config, spare);
       assert.deepEqual((await pool(root, 'report')).recentTransitions.map(({ origin, target }) => [origin, target]),
         [['ai001', 'ai002']]);
+
+      // DMK v4 gives one name and its binding another schema: both are served, and nothing else is.
+      await rm(bindingFile);
+      await writeFile(bindingFile, JSON.stringify({ schema: 'dmk.deep-recall.binding/v1',
+        being_ref: body.beingRef, body_ref: 'body-dmk' }), { mode: 0o600 });
+      for (const [names, phase] of [[['dmk_recall'], 'completed'], [['hmk_recall'], 'not_submitted'],
+        [['dmk_recall', 'another'], 'not_submitted']]) {
+        await writeFile(recall, JSON.stringify(names));
+        const served = await turn({ freshNativeSessionId: randomUUID(), resume: null });
+        assert.equal((served.last ?? served.first).outcome.phase, phase, JSON.stringify([names, served]));
+      }
 
       // The current command is not an earlier one, and earlier commands need a DMK selection.
       const checked = async () => {
