@@ -170,3 +170,4 @@ Not listed (the rewrite's own crates, scripts and docs only): #1533 (M2),
 #1536 (M3), #1537 (M5 test move), #1545 (M5 re-run). Also not listed: #1553
 (`deploy/` only: the release tool repoints idle consoles' adapter links; no
 engine path).
+| `67fdc340` | #2035 | The Gateway itself retires a Heartbeat batch proven never sent and out of attempts; the owner's `private_projection` and `alerts_repair` run for a batch that the new core holds; the records of `alerts_repair` are classified for the continuity export | n/a | The producer, its lanes and the owner's actions are the Gateway's, which serves a conversation of the core through the flag journal; the change holds for that conversation too. Shown by rows W and A of `tests/core_journeys/j_integradora_duties.py` |  |
