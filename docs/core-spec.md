@@ -1018,8 +1018,11 @@ stopped.
   else reads; elsewhere the answer counts it. Such a turn has only their
   private messages or, where the home is their own private chat
   (`CoreConfig::shown_to`), only their own words answered there, or none and
-  is on the goal with nobody else's words before it. What a turn wrote before
-  it was cut is for whoever could read what it was asked.
+  is on the goal with nobody else's words before it (a request that does not
+  record whose words it stands on counts as another's). What a turn wrote before
+  it was cut is for whoever could read what it was asked. Known limit: an answer of the
+  daimon that quotes private words is for everyone in that chat, so a later
+  turn on another's request can find the quote.
 - **Authorship:** every fragment has its date, session and turn, and who wrote
   it: the paired human, another person, a member of the tribe, another
   conversation, a module, the core or the daimon itself. It is data, marked at

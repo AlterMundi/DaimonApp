@@ -40,15 +40,14 @@ impl Core {
         };
         let Some(first) = originals().next() else {
             return shown_to
-                .filter(|_| self.acts_for(&turn.conversation, Some(turn)).is_none())
+                .filter(|_| !self.may_act_for_another(turn))
                 .cloned();
         };
         let private =
             |o: Option<&Original>| o.is_some_and(|o| matches!(o.audience, Audience::Human { .. }));
         let one = of(first)?;
         let alone = originals().all(|o| of(o).as_ref() == Some(&one));
-        let theirs =
-            originals().all(private) || self.acts_for(&turn.conversation, Some(turn)).is_none();
+        let theirs = originals().all(private) || !self.may_act_for_another(turn);
         (alone && theirs).then_some(one)
     }
 

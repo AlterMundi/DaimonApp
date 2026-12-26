@@ -621,6 +621,17 @@ fn what_was_private_is_not_read_where_another_reads() {
     assert!(!given(&mut s, &sid), "another's request");
     goal_goes_on(&mut s);
     assert!(!given(&mut s, &sid), "a goal after another's words");
+    // Nor where a request does not say whose words it stands on.
+    at_home(&mut s, human(), Surface::Telegram, None);
+    assert!(given(&mut s, &sid), "the person's own turn between");
+    s.request_from("c1", "and this?", request(3, None));
+    assert!(!given(&mut s, &sid), "a request of nobody knows whom");
+    goal_goes_on(&mut s);
+    assert!(!given(&mut s, &sid), "a goal after such a request");
+    at_home(&mut s, human(), Surface::Telegram, None);
+    assert!(given(&mut s, &sid), "the person's again");
+    goal_goes_on(&mut s);
+    assert!(given(&mut s, &sid), "a goal after the person's");
     // With one message of the person's and one of another in it.
     at_home(&mut s, human(), Surface::Telegram, None);
     let (turn, _) = s.start(&sid);
