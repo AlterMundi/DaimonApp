@@ -822,7 +822,6 @@ impl Core {
         self.commission_waits();
     }
 
-    /// The waits of the conversations themselves, by the same reading.
     /// Whether an open wait of a conversation here is for the end of this unit
     /// of the user's manager.
     pub fn waits_for_unit(&self, unit: &str) -> bool {
@@ -841,6 +840,7 @@ impl Core {
             .any(|w| w.conditions().any(|(_, on)| is(on)))
     }
 
+    /// The waits of the conversations themselves, by the same reading.
     fn commission_waits(&mut self) {
         let now = self.now;
         let open: Vec<ConsultationId> = self.state.idx.asked.iter().cloned().collect();

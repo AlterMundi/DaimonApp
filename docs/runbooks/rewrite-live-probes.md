@@ -17,7 +17,7 @@ not a failure. Tests: `python3 -B scripts/live_probes_test.py` (in CI).
 | `entry_health` | the new core's entry answers `/v1/health` with every MCP server and plugin `configured` and its standing identity `valid` | `status` (the entry's `host:port`) |
 | `heartbeat_mailbox` | `heartbeat status` is `healthy` (no lane breaks its liveness invariant) and Messaging reads the configured inbox | `gateway`, `profile` |
 | `alerts_delivery` | Daimon Alerts reports `healthy` and no notice is `pending` or `uncertain` for longer than the bound | `url`, `token_file` (a credential with the `status` and `read` grants), optional `max_age_minutes` (15) |
-| `reaper_health` | every lease of a unit can be read, and none that is over and past its grace still runs | optional `dir` (`~/.local/state/daimon-lease`), `overdue_hours` (26) |
+| `reaper_health` | every lease of a unit can be read, and none that is over still runs with no entry looking at it | optional `dir` (`~/.local/state/daimon-lease`), `overdue_hours` (2) |
 | `signin_reachability` | the shared sign-in page answers with its sign-in and its recovery path | `url`, `markers` |
 
 Example (ITACA):
@@ -78,8 +78,9 @@ of the installation. The probes do not publish incidents themselves.
 - `alerts_delivery`: the service is degraded or unobserved, or a notice was
   not delivered (its delivery id is in the detail). A claimed notice is never
   sent twice: reconcile it, do not retry it.
-- `reaper_health`: a lease cannot be read, or a unit still runs past its
-  grace: no entry of the host stops it (`journalctl` of any of them says why).
+- `reaper_health`: a lease cannot be read, or a unit runs past its
+  end and no entry of the host looked at it or could stop it (`journalctl` of
+  any of them says why). It may be one that a Topic that is down waits for.
 - `signin_reachability`: auth.dmn.homes is down or its page lost the
   sign-in or the recovery link. People may be locked out: tell Clúster.
 

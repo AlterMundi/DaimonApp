@@ -89,13 +89,15 @@ def alerts_delivery(cfg):
 
 
 def reaper_health(cfg):
-    """No unit runs past the end of its lease (docs/process-leases.md): 24 h of
-    grace after its owner was told, and an hour more for another entry to act."""
+    """No unit runs past its lease with nobody looking (docs/process-leases.md):
+    an entry of the host looks at each every 10 minutes, and stops it once its
+    grace is over."""
     late, unread = [], []
     for path in pathlib.Path(cfg.get('dir') or pathlib.Path.home() / '.local/state/daimon-lease').glob('*.json'):
         try:
             lease = json.loads(path.read_text())
-            over = max(lease['expires_at'], lease['told_at'] or 0) / 1000 + 3600 * cfg.get('overdue_hours', 26)
+            seen = lease.get('stopped_at') or max(lease['expires_at'], lease.get('looked_at') or 0)
+            over = seen / 1000 + 3600 * cfg.get('overdue_hours', 2)
             unit = lease['unit']
         except FileNotFoundError:
             continue  # its unit ended meanwhile

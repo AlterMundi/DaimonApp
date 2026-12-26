@@ -14,14 +14,22 @@ Z2. one that says 6 s is told to the session once when they are over. Renewed
 Z3. an open register_worker that names it renews it with no notice.
 Z4. with the wrapper broken a unit starts the same, with no lease, and is never
     stopped. So does one that a person starts in a terminal.
-Z5. the owner's entry is down: another Topic's stops the unit later, and the
-    owner is told when it is back.
+Z5. the owner's entry is down: another Topic's gives it the whole grace from
+    its own first look, then stops the unit, and the owner is told when it is
+    back. One that the owner waits for is not stopped.
+Z6. a timer put on a service that was there: the timer stops, never the service.
+Z7. a wait for the service of a timer keeps the lease, which is of the timer.
+Z8. the PATH and the variables that the caller gives its unit are what it has.
+Z9. with the folders of several releases in PATH the real one runs, once.
 
 usage: unit_leases.py <daimon-test-entry> <daimon-reference-adapter>
 """
+import contextlib
+import fcntl
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -73,6 +81,16 @@ class Host:
     def lease(self, unit):
         found = [lease for lease in self.leases() if lease['unit'] == unit]
         return found[0] if found else None
+
+    @contextlib.contextmanager
+    def changed(self, unit):
+        """The record of that unit, to change while no entry looks at it."""
+        with open(self.records / 'lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            [path] = [p for p in self.records.glob('*.json') if json.loads(p.read_text())['unit'] == unit]
+            lease = json.loads(path.read_text())
+            yield lease
+            path.write_text(json.dumps(lease))
 
     def shell(self, x, script):
         """The model of the topic runs it; what it said."""
@@ -161,21 +179,84 @@ env -u DAIMON_CONVERSATION DAIMON_LEASE=1s systemd-run --user --collect --unit={
 
 def owner_away():
     with Host() as h, h.topic('codex') as owner:
-        unit = f'{h.tag}-away.service'
-        h.shell(owner, f"systemd-run --user --collect --unit={unit} --description='Is left alone' sleep 300")
+        unit, held = f'{h.tag}-away.service', f'{h.tag}-held.service'
+        h.shell(owner, f"""
+systemd-run --user --collect --unit={unit} --description='Is left alone' sleep 300
+systemd-run --user --collect --unit={held} --description='Is waited for' sleep 300
+""")
+        owner.say(f'Wait for it [fixture:worker=bench|unit:{held},reply=WAITING]')
+        wait('the wait in its lease', lambda: h.lease(held).get('waited'))
         owner.entry.kill()
         owner.entry.wait(10)
-        # As it is an hour and the grace after its time.
-        [path] = h.records.glob('*.json')
-        lease = json.loads(path.read_text())
-        path.write_text(json.dumps({**lease, 'expires_at': int(time.time() * 1000) - 3_600_000 - 6000}))
+        for name in unit, held:
+            with h.changed(name) as lease:
+                lease['expires_at'] = int(time.time() * 1000) - 30 * 86_400_000
         with h.topic('codex', thread=9) as other:
+            wait('its first look', lambda: h.lease(unit).get('looked_at'))
+            time.sleep(4)
+            assert active(unit) and active(held), 'stopped at its first look'
+            # As if it had looked for an hour and the grace.
+            with h.changed(unit) as lease:
+                lease['grace_used_ms'] = 3_600_000 + 6000
             wait('its stop by the other', lambda: not active(unit), 40)
             assert given(other, unit) == 0 and other.texts(unit) == [], 'told to somebody else'
-        assert h.lease(unit)['stopped_at']
+            time.sleep(2)
+            assert active(held), 'stopped with its wait open'
+        wait('its record', lambda: h.lease(unit)['stopped_at'])
         owner.start()
         wait('the receipt', lambda: given(owner, f'The unit {unit} was stopped') == 1, 40)
-        wait('its record to go', lambda: h.leases() == [])
+        wait('its record to go', lambda: h.lease(unit) is None)
+        wait('its renewal by the wait', lambda: h.lease(held)['expires_at'] > time.time() * 1000)
+        assert active(held)
+
+
+def timer_of_another():
+    with Host() as h, h.topic('codex', grace=2000) as x:
+        name = f'{h.tag}-other'
+        subprocess.run(['/usr/bin/systemd-run', '--user', '--collect', f'--unit={name}', 'sleep', '300'], check=True, timeout=30)
+        h.shell(x, f'DAIMON_LEASE=2s systemd-run --user --unit={name}.service --on-calendar=yearly')
+        assert active(f'{name}.timer') and h.lease(f'{name}.timer')
+        wait('the receipt', lambda: x.texts(f'The unit {name}.timer was stopped'), 40)
+        assert not active(f'{name}.timer') and active(f'{name}.service'), 'a service with no lease was stopped'
+
+
+def waited_by_its_service():
+    with Host() as h, h.topic('codex', grace=2000) as x:
+        name = f'{h.tag}-later'
+        h.shell(x, f'DAIMON_LEASE=5s systemd-run --user --collect --unit={name} --on-active=1s --timer-property=AccuracySec=100ms sleep 300')
+        wait('its service', lambda: active(f'{name}.service'))
+        first = h.lease(f'{name}.timer')['expires_at']
+        x.say(f'Wait for it [fixture:worker=bench|unit:{name}.service,reply=WAITING]')
+        wait('its renewal', lambda: h.lease(f'{name}.timer')['expires_at'] > first + 5000, 40)
+        assert active(f'{name}.service') and given(x, 'reached its expiry') == 0
+
+
+def callers_environment():
+    with Host() as h, h.topic('codex') as x:
+        show = f"sh -c 'echo $PATH $BASH_ENV > {h.root}/$0; exec sleep 300'"
+        h.shell(x, f"""
+systemd-run --user --collect -p Environment=PATH=/venv/bin:/usr/bin -p Environment=BASH_ENV=/mine {show} property
+systemd-run --user --collect -E PATH=/venv/bin:/usr/bin --setenv=BASH_ENV=/mine {show} setenv
+systemd-run --user --collect {show} none
+""")
+        for name in 'property', 'setenv':
+            got = wait(name, lambda n=name: (h.root / n).exists() and (h.root / n).read_text())
+            assert got == '/venv/bin:/usr/bin /mine\n', (name, got)
+        got = wait('ours', lambda: (h.root / 'none').exists() and (h.root / 'none').read_text())
+        assert got.startswith(f'{SHIMS}:') and got.endswith(f' {SHIMS}/bash-env\n'), got
+        assert len(h.leases()) == 3
+
+
+def several_releases():
+    with Host() as h, h.topic('codex') as x:
+        for name in 'a', 'b':
+            shutil.copytree(SHIMS, h.root / name)
+        unit = f'{h.tag}-once.service'
+        h.shell(x, f"""
+export PATH={h.root}/a:{h.root}/b:$PATH
+timeout 20 python3 -c 'import subprocess; subprocess.run(["systemd-run", "--user", "--collect", "--unit={unit}", "sleep", "300"])'
+""")
+        assert active(unit) and [lease['unit'] for lease in h.leases()] == [unit], h.leases()
 
 
 if __name__ == '__main__':
@@ -200,4 +281,8 @@ if __name__ == '__main__':
         ('Z4 Antigravity: with the wrapper broken a unit starts the same, and nobody stops it', lambda: broken('acp-antigravity')),
         ('Z4 Muse: with the wrapper broken a unit starts the same, and nobody stops it', lambda: broken('acp-muse')),
         ('Z4 Antigravity SDK: with the wrapper broken a unit starts the same, and nobody stops it', lambda: broken('agy-sdk')),
-        ('Z5 a unit whose Topic is down is stopped later, and its Topic is told when it is back', owner_away)])
+        ('Z5 a unit whose Topic is down is stopped a whole grace later, unless the Topic waits for it, and it is told when it is back', owner_away),
+        ('Z6 a timer put on a service that was there stops with its lease, and the service does not', timer_of_another),
+        ('Z7 an open wait for the service of a timer renews the lease of the timer', waited_by_its_service),
+        ('Z8 the environment that the caller gives its unit wins', callers_environment),
+        ('Z9 with the folders of several releases in PATH a unit starts once, with one lease', several_releases)])

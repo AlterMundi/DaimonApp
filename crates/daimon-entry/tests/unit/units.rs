@@ -99,13 +99,22 @@ fn what_is_not_a_unit_of_the_user_here_has_no_lease() {
     assert_eq!(l.length_ms, USUAL);
 }
 
+/// Looks each half hour from `from`, up to and at `to`: the last step.
+fn looks(l: &mut Lease, from: u64, to: u64, seen: &Seen) -> Step {
+    let mut step = Step::Leave;
+    for half in from / (HOUR / 2)..=to / (HOUR / 2) {
+        assert_ne!(step, Step::Stop, "at {half} half hours");
+        step = l.look(NOW.plus(half * HOUR / 2), GRACE, seen);
+    }
+    step
+}
+
 #[test]
 fn it_is_told_once_and_stopped_a_day_later() {
     let (mut l, _) = lease("--user true", None).unwrap();
     assert_eq!(l.look(NOW.plus(DAY - 1), GRACE, &RUNS), Step::Leave);
     assert_eq!(l.look(NOW.plus(DAY), GRACE, &RUNS), Step::Tell);
-    assert_eq!(l.look(NOW.plus(2 * DAY - 1), GRACE, &RUNS), Step::Leave);
-    assert_eq!(l.look(NOW.plus(2 * DAY), GRACE, &RUNS), Step::Stop);
+    assert_eq!(looks(&mut l, DAY, 2 * DAY, &RUNS), Step::Stop);
     // Decided once: an entry that ended there goes on.
     assert_eq!(l.look(NOW.plus(2 * DAY), GRACE, &RUNS), Step::Stop);
     let ended = Seen {
@@ -117,6 +126,68 @@ fn it_is_told_once_and_stopped_a_day_later() {
     for part in [&l.unit, &l.purpose, "100:8", "no renewal came"] {
         assert!(receipt.contains(part), "{receipt}");
     }
+}
+
+#[test]
+fn a_time_when_nobody_looked_stops_nothing_at_once() {
+    let other = Seen {
+        mine: false,
+        ..RUNS
+    };
+    for seen in [RUNS, other] {
+        let (mut l, _) = lease("--user true", None).unwrap();
+        // The first look comes ten days late, and the next ten after it.
+        let first = l.look(NOW.plus(10 * DAY), GRACE, &seen);
+        assert_eq!(first, if seen.mine { Step::Tell } else { Step::Keep });
+        assert_eq!(l.look(NOW.plus(20 * DAY), GRACE, &seen), Step::Keep);
+        assert_eq!(l.grace_used_ms, STEP);
+        // A clock that went back.
+        assert_eq!(l.look(NOW.plus(15 * DAY), GRACE, &seen), Step::Keep);
+        assert_eq!(l.grace_used_ms, STEP);
+    }
+}
+
+#[test]
+fn another_entry_leaves_what_the_owner_waits_for() {
+    let (mut l, _) = lease("--user true", None).unwrap();
+    let waited = Seen {
+        waited: true,
+        ..RUNS
+    };
+    let other = Seen {
+        mine: false,
+        ..RUNS
+    };
+    assert_eq!(l.look(NOW, GRACE, &waited), Step::Keep, "it is written");
+    assert_eq!(l.look(NOW, GRACE, &waited), Step::Leave, "once");
+    assert_eq!(looks(&mut l, DAY, 9 * DAY, &other), Step::Leave);
+    // The owner is back, and its wait was over: it has the whole grace.
+    assert_eq!(l.look(NOW.plus(9 * DAY), GRACE, &RUNS), Step::Tell);
+    assert_eq!(looks(&mut l, 9 * DAY, 10 * DAY, &RUNS), Step::Stop);
+}
+
+#[test]
+fn no_value_is_in_the_purpose_whatever_its_option() {
+    for text in [
+        "--user -GE TOKEN=secret /bin/x",
+        "--user --set TOKEN=secret /bin/x",
+        "--user -GqpEnvironment=TOKEN=secret /bin/x",
+        "--user --property Environment=TOKEN=secret /bin/x",
+        "--user --setenv=TOKEN=secret -- /bin/x --token=secret",
+        "--user TOKEN=secret /bin/x",
+        "--user https://me:secret@there/?a=secret",
+    ] {
+        let (l, args) = lease(text, None).unwrap();
+        let said = format!("{l:?}{args:?}{}{}", l.notice(GRACE), l.receipt());
+        assert!(!said.contains("secret"), "{text}: {said}");
+    }
+    // What this cannot read has no lease, so it is not taken for another.
+    for text in ["--user --new-option secret x", "--user -Z secret x"] {
+        assert_eq!(lease(text, None), None, "{text}");
+    }
+    let (l, args) = lease("--user -Gubench --desc=Bench x", None).unwrap();
+    assert_eq!((&*l.unit, &*l.purpose), ("bench.service", "Bench"));
+    assert_eq!(args.len(), 1, "it keeps the name it has: {args:?}");
 }
 
 #[test]
@@ -143,13 +214,13 @@ fn no_time_counts_while_everything_is_paused() {
         paused: true,
         ..RUNS
     };
-    let at = |hours: u64| NOW.plus(DAY + hours * HOUR);
-    assert_eq!(l.look(at(1), GRACE, &paused), Step::Keep);
-    assert_eq!(l.look(at(50), GRACE, &paused), Step::Keep);
-    assert_eq!(l.look(at(51), GRACE, &RUNS), Step::Keep);
+    let hours = |h: u64| DAY + h * HOUR;
+    assert_eq!(looks(&mut l, hours(0), hours(1), &RUNS), Step::Keep);
+    assert_eq!(looks(&mut l, hours(1), hours(50), &paused), Step::Keep);
     // One hour of the day of grace went by before the pause.
-    assert_eq!(l.look(Timestamp(at(74).0 - 1), GRACE, &RUNS), Step::Leave);
-    assert_eq!(l.look(at(74), GRACE, &RUNS), Step::Stop);
+    let last = hours(73) - HOUR / 2;
+    assert_eq!(looks(&mut l, hours(50), last, &RUNS), Step::Keep);
+    assert_eq!(l.look(NOW.plus(hours(73)), GRACE, &RUNS), Step::Stop);
 }
 
 #[test]
@@ -159,7 +230,7 @@ fn another_entry_acts_only_when_the_owners_did_not() {
         mine: false,
         ..RUNS
     };
-    assert_eq!(l.look(NOW.plus(2 * DAY), GRACE, &other), Step::Leave);
+    assert_eq!(looks(&mut l, DAY, 2 * DAY, &other), Step::Keep);
     assert_eq!(
         l.look(NOW.plus(2 * DAY + MARGIN), GRACE, &other),
         Step::Stop
@@ -168,11 +239,13 @@ fn another_entry_acts_only_when_the_owners_did_not() {
         runs: false,
         ..other
     };
+    let at = 2 * DAY + MARGIN;
     assert_eq!(
-        l.look(NOW.plus(3 * DAY), GRACE, &gone),
+        l.look(NOW.plus(at + KEPT - 1), GRACE, &gone),
         Step::Leave,
         "its receipt waits"
     );
+    assert_eq!(l.look(NOW.plus(at + KEPT), GRACE, &gone), Step::Forget);
     let back = Seen { mine: true, ..gone };
     assert_eq!(l.look(NOW.plus(4 * DAY), GRACE, &back), Step::Receipt);
     assert!(l.receipt().contains("nobody could be asked"));

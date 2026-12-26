@@ -13,7 +13,8 @@
 //! serves the owner tells it once when a unit's time is over, and stops the
 //! unit a day later unless it was renewed. Another one does so only when the
 //! owner's did not, an hour after. Stopping is all: nothing is deleted, and the
-//! owner gets a receipt. A unit with no record is not looked at.
+//! owner gets a receipt. Only a unit that names its record is ever stopped:
+//! where that cannot be told, the daily report is what shows it.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -40,6 +41,11 @@ const LONGEST: u64 = 7 * DAY;
 const MARGIN: u64 = HOUR;
 /// A record whose unit is not there yet may be of one that is starting.
 const STARTING: u64 = 5 * MINUTE;
+/// The most of the grace that one look can find gone by: a time when no entry
+/// looked, or a clock that jumped, stops nothing by itself.
+const STEP: u64 = HOUR;
+/// How long a receipt waits for an owner that does not come back.
+const KEPT: u64 = 30 * DAY;
 
 /// Where the harness finds the wrapper, and where the records are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +118,16 @@ struct Lease {
     /// The last look during a pause of everything: its time does not count.
     #[serde(default)]
     paused_at: Option<Timestamp>,
+    /// The owner's entry saw an open wait for it: no other entry stops it,
+    /// which cannot see whether that wait is still open.
+    #[serde(default)]
+    waited: bool,
+    /// The last look since its time was over, and how much of the grace the
+    /// looks saw go by.
+    #[serde(default)]
+    looked_at: Option<Timestamp>,
+    #[serde(default)]
+    grace_used_ms: u64,
 }
 
 /// What a look at one lease leads to.
@@ -131,19 +147,21 @@ enum Step {
 }
 
 /// What a look sees besides the record.
+#[allow(clippy::struct_excessive_bools)]
 struct Seen {
     /// The unit runs and names this record.
     runs: bool,
     /// This entry serves the owner.
     mine: bool,
-    /// An open wait of a conversation here names the unit.
+    /// An open wait of a conversation here is for one of its units.
     waited: bool,
     /// Everything is paused: no time counts.
     paused: bool,
 }
 
 impl Lease {
-    /// Its units: what starts a service later, and the service.
+    /// The names its units may have: what starts a service later, and the
+    /// service. The service may be one that was there before.
     fn units(&self) -> Vec<String> {
         let mut units = vec![self.unit.clone()];
         if let Some((stem, "timer" | "path" | "socket")) = self.unit.rsplit_once('.') {
@@ -155,13 +173,16 @@ impl Lease {
     fn renew(&mut self, now: Timestamp, length_ms: u64) {
         self.expires_at = now.plus(length_ms);
         self.told_at = None;
+        self.looked_at = None;
+        self.grace_used_ms = 0;
     }
 
     fn look(&mut self, now: Timestamp, grace: u64, seen: &Seen) -> Step {
-        if self.stopped_at.is_some() {
+        if let Some(at) = self.stopped_at {
             return match (seen.runs, seen.mine) {
                 (true, _) => Step::Stop,
                 (false, true) => Step::Receipt,
+                (false, false) if now >= at.plus(KEPT) => Step::Forget,
                 (false, false) => Step::Leave,
             };
         }
@@ -169,23 +190,22 @@ impl Lease {
             let starting = now.0 < self.made_at.0 + STARTING;
             return if starting { Step::Leave } else { Step::Forget };
         }
+        let mut changed = Step::Leave;
+        if seen.mine && self.waited != seen.waited {
+            self.waited = seen.waited;
+            changed = Step::Keep;
+        }
         // The time since the last look of a pause goes back to it, and so does
         // the last part, up to the first look after the pause.
-        let since = self.paused_at.take();
-        if let Some(since) = since {
-            let lost = now.0.saturating_sub(since.0);
-            self.expires_at = self.expires_at.plus(lost);
-            self.told_at = self.told_at.map(|t| t.plus(lost));
+        if let Some(since) = self.paused_at.take() {
+            self.expires_at = self.expires_at.plus(now.0.saturating_sub(since.0));
+            self.looked_at = self.looked_at.map(|_| now);
+            changed = Step::Keep;
         }
         if seen.paused {
             self.paused_at = Some(now);
             return Step::Keep;
         }
-        let changed = if since.is_some() {
-            Step::Keep
-        } else {
-            Step::Leave
-        };
         if now < self.expires_at {
             return changed;
         }
@@ -193,13 +213,20 @@ impl Lease {
             self.renew(now, self.length_ms);
             return Step::Keep;
         }
+        if self.waited {
+            return changed;
+        }
         if seen.mine && self.told_at.is_none() {
             self.told_at = Some(now);
+            self.looked_at = Some(now);
+            self.grace_used_ms = 0;
             return Step::Tell;
         }
-        let margin = if seen.mine { 0 } else { MARGIN };
-        if now.0 < self.told_at.unwrap_or(self.expires_at).0 + grace + margin {
-            return changed;
+        if let Some(last) = self.looked_at.replace(now) {
+            self.grace_used_ms += now.0.saturating_sub(last.0).min(STEP);
+        }
+        if self.grace_used_ms < grace + if seen.mine { 0 } else { MARGIN } {
+            return Step::Keep;
         }
         self.stopped_at = Some(now);
         Step::Stop
@@ -261,7 +288,8 @@ fn length(text: &str) -> Option<u64> {
     (ms > 0).then_some(ms.min(LONGEST))
 }
 
-/// What this reads of the arguments of `systemd-run`.
+/// What this reads of the arguments of `systemd-run`: of their values, only
+/// the names and the description. Any other may be a secret.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Asked {
     unit: Option<String>,
@@ -272,74 +300,110 @@ struct Asked {
     program: Option<String>,
 }
 
-/// The options of `systemd-run` that have a value, which may be the next
-/// argument.
-const VALUED: &[&str] = &[
-    "--background",
-    "--description",
-    "--expand-environment",
-    "--gid",
-    "--nice",
-    "--on-active",
-    "--on-boot",
-    "--on-calendar",
-    "--on-startup",
-    "--on-unit-active",
-    "--on-unit-inactive",
-    "--path-property",
-    "--property",
-    "--service-type",
-    "--setenv",
-    "--slice",
-    "--socket-property",
-    "--timer-property",
-    "--uid",
-    "--unit",
-    "--working-directory",
-    "-E",
-    "-p",
-    "-u",
+/// The options of `systemd-run`, with their letter, and whether each has a
+/// value, which may be the next argument.
+const OPTIONS: &[(&str, char, bool)] = &[
+    ("background", ' ', true),
+    ("collect", 'G', false),
+    ("description", ' ', true),
+    ("expand-environment", ' ', true),
+    ("gid", ' ', true),
+    ("ignore-failure", ' ', false),
+    ("json", ' ', true),
+    ("nice", ' ', true),
+    ("no-ask-password", ' ', false),
+    ("no-block", ' ', false),
+    ("on-active", ' ', true),
+    ("on-boot", ' ', true),
+    ("on-calendar", ' ', true),
+    ("on-clock-change", ' ', false),
+    ("on-startup", ' ', true),
+    ("on-timezone-change", ' ', false),
+    ("on-unit-active", ' ', true),
+    ("on-unit-inactive", ' ', true),
+    ("path-property", ' ', true),
+    ("pipe", 'P', false),
+    ("property", 'p', true),
+    ("pty", 't', false),
+    ("quiet", 'q', false),
+    ("remain-after-exit", 'r', false),
+    ("same-dir", 'd', false),
+    ("scope", ' ', false),
+    ("send-sighup", ' ', false),
+    ("service-type", ' ', true),
+    ("setenv", 'E', true),
+    ("shell", 'S', false),
+    ("slice", ' ', true),
+    ("slice-inherit", ' ', false),
+    ("socket-property", ' ', true),
+    ("timer-property", ' ', true),
+    ("uid", ' ', true),
+    ("unit", 'u', true),
+    ("user", ' ', false),
+    ("wait", ' ', false),
+    ("working-directory", ' ', true),
 ];
 
+/// The options of one argument, as `-Gu` has two, each with whether it has a
+/// value; and the value that is there of the last.
+type Options<'a> = (Vec<(&'static str, bool)>, Option<&'a str>);
+
+/// None for one that is not in the list.
+fn options(arg: &str) -> Option<Options<'_>> {
+    if let Some(long) = arg.strip_prefix("--") {
+        let (name, value) = long
+            .split_once('=')
+            .map_or((long, None), |(n, v)| (n, Some(v)));
+        // As getopt: a part of a name is enough when it is of one alone.
+        let like = || OPTIONS.iter().filter(|(n, ..)| n.starts_with(name));
+        let exact = OPTIONS.iter().find(|(n, ..)| *n == name);
+        let only = like().next().filter(|_| like().count() == 1);
+        let &(name, _, valued) = exact.or(only)?;
+        return (valued || value.is_none()).then(|| (vec![(name, valued)], value));
+    }
+    let mut found = Vec::new();
+    let mut letters = arg.strip_prefix('-')?.chars();
+    while let Some(letter) = letters.next() {
+        let &(name, _, valued) = OPTIONS
+            .iter()
+            .find(|(_, l, _)| *l == letter && l.is_alphabetic())?;
+        found.push((name, valued));
+        if valued {
+            return Some((found, Some(letters.as_str()).filter(|v| !v.is_empty())));
+        }
+    }
+    Some((found, None))
+}
+
 /// None for what gets no lease: a unit that is not of the user's manager here,
-/// or a call that starts none.
+/// a call that starts none, or one that this cannot read whole.
 fn asked(args: &[String]) -> Option<Asked> {
     let (mut asked, mut user) = (Asked::default(), false);
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
-        let (name, mut value) = match arg.split_once('=') {
-            Some((name, value)) if name.starts_with("--") => (name, Some(value)),
-            _ if arg.starts_with('-') && !arg.starts_with("--") && arg.is_char_boundary(2) => {
-                let (name, value) = arg.split_at(2);
-                (name, Some(value).filter(|v| !v.is_empty()))
-            }
-            _ => (arg.as_str(), None),
-        };
-        if value.is_none() && VALUED.contains(&name) {
-            value = rest.next().map(String::as_str);
+        if arg == "--" || arg == "-" || !arg.starts_with('-') {
+            asked.program = if arg == "--" { rest.next() } else { Some(arg) }.cloned();
+            break;
         }
-        match name {
-            "--user" => user = true,
-            "--scope" => asked.scope = true,
-            "--help" | "-h" | "--version" | "--system" | "--machine" | "-M" | "--host" | "-H" => {
-                return None;
+        let (found, mut value) = options(arg)?;
+        for (name, valued) in found {
+            if valued && value.is_none() {
+                value = Some(rest.next()?);
             }
-            "--unit" | "-u" => asked.unit = value.map(Into::into),
-            "--description" => asked.description = value.map(Into::into),
-            "--property" | "-p" => {
-                let said = value.and_then(|v| v.strip_prefix("Description="));
-                asked.description = said.map(Into::into).or(asked.description);
-            }
-            "--path-property" => asked.trigger = Some("path"),
-            "--socket-property" => asked.trigger = Some("socket"),
-            _ if name.starts_with("--on-") || name == "--timer-property" => {
-                asked.trigger = Some("timer");
-            }
-            _ if name.starts_with('-') && name != "--" => {}
-            _ => {
-                let after = if name == "--" { rest.next() } else { Some(arg) };
-                asked.program = after.cloned();
-                break;
+            match name {
+                "user" => user = true,
+                "scope" => asked.scope = true,
+                "unit" => asked.unit = value.map(Into::into),
+                "description" => asked.description = value.map(Into::into),
+                "property" => {
+                    let said = value.and_then(|v| v.strip_prefix("Description="));
+                    asked.description = said.map(Into::into).or(asked.description);
+                }
+                "path-property" => asked.trigger = Some("path"),
+                "socket-property" => asked.trigger = Some("socket"),
+                "timer-property" => asked.trigger = Some("timer"),
+                _ if name.starts_with("on-") => asked.trigger = Some("timer"),
+                _ => {}
             }
         }
     }
@@ -378,13 +442,15 @@ fn made(
         .description
         .filter(|d| !d.trim().is_empty())
         .unwrap_or_else(|| {
-            // Never its arguments: they may hold a secret.
             let program = asked.program.unwrap_or_default();
-            let program = Path::new(&program)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            format!("runs {program}; no purpose was given")
+            let name = Path::new(&program).file_name().unwrap_or_default();
+            let name = name.to_string_lossy();
+            // `TOKEN=x` in the place of a program is none.
+            if name.is_empty() || !name.chars().all(plain) {
+                "no purpose was given".into()
+            } else {
+                format!("runs {name}; no purpose was given")
+            }
         });
     let length_ms = want.and_then(length).unwrap_or(USUAL);
     let record = format!("Documentation=file:{}", file.display());
@@ -406,6 +472,9 @@ fn made(
         told_at: None,
         stopped_at: None,
         paused_at: None,
+        waited: false,
+        looked_at: None,
+        grace_used_ms: 0,
     };
     Some((lease, args))
 }
@@ -426,8 +495,13 @@ pub(crate) fn lease_cli(args: &[String]) -> i32 {
         let want = env("DAIMON_LEASE");
         let (lease, mut out) = made(asked, &owner, want.as_deref(), &id, &file, Timestamp::now())?;
         // What the unit starts has the same owner. A scope has all of this
-        // from its caller; a service gets the manager's PATH, after ours.
+        // from its caller; a service gets the manager's PATH, after ours. As
+        // properties, which come before the caller's: those win.
         if !scope {
+            let mut give = |name: &str, value: &str| {
+                let value = value.replace('\\', "\\\\").replace('"', "\\\"");
+                out.push(format!("--property=Environment=\"{name}={value}\""));
+            };
             for name in [
                 "BASH_ENV",
                 "DAIMON_ENTRY",
@@ -435,14 +509,12 @@ pub(crate) fn lease_cli(args: &[String]) -> i32 {
                 "DAIMON_CONVERSATION",
             ] {
                 if let Some(value) = env(name) {
-                    out.push(format!("--setenv={name}={value}"));
+                    give(name, &value);
                 }
             }
             if let Some((shims, path)) = env("BASH_ENV").zip(manager_path()) {
-                out.push(format!(
-                    "--setenv=PATH={}:{path}",
-                    Path::new(&shims).parent()?.display()
-                ));
+                let shims = Path::new(&shims).parent()?.display();
+                give("PATH", &format!("{shims}:{path}"));
             }
         }
         if out.iter().any(|a| a.contains('\n')) {
@@ -497,7 +569,8 @@ fn renew(
     unit: &str,
     want: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    let _held = held(dir)?;
+    let _held = held(dir, Duration::from_secs(30))?
+        .ok_or("a unit is being stopped now: try again in a minute")?;
     let is = |l: &Lease| {
         l.unit == unit
             || l.unit
@@ -525,15 +598,14 @@ fn all(dir: &Path) -> Result<Vec<(PathBuf, Lease)>, String> {
         .flatten()
         .map(|f| f.path())
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
-        .filter_map(|p| {
-            Some((
-                p.clone(),
-                serde_json::from_slice(&std::fs::read(&p).ok()?).ok()?,
-            ))
-        })
+        .filter_map(|p| read(&p).map(|l| (p, l)))
         .collect();
     found.sort_by_key(|(_, l)| l.made_at);
     Ok(found)
+}
+
+fn read(file: &Path) -> Option<Lease> {
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 
 fn write(file: &Path, lease: &Lease) -> std::io::Result<()> {
@@ -544,11 +616,21 @@ fn write(file: &Path, lease: &Lease) -> std::io::Result<()> {
     std::fs::rename(&tmp, file)
 }
 
-/// One at a time changes a record that exists.
-fn held(dir: &Path) -> Result<std::fs::File, String> {
+/// One at a time changes a record that exists. None when another had it all
+/// this time.
+fn held(dir: &Path, limit: Duration) -> Result<Option<std::fs::File>, String> {
     let lock = std::fs::File::create(dir.join("lock")).map_err(|e| e.to_string())?;
-    flock(&lock, FlockOperation::LockExclusive).map_err(|e| e.to_string())?;
-    Ok(lock)
+    let end = Instant::now() + limit;
+    loop {
+        match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(Some(lock)),
+            Err(rustix::io::Errno::WOULDBLOCK) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 /// `systemctl --user ARGS`: its output, and whether it succeeded.
@@ -577,9 +659,10 @@ fn systemctl(args: &[&str], limit: Duration) -> Result<(String, bool), String> {
     ))
 }
 
-/// Whether one of the units runs and names this record.
-fn runs(lease: &Lease, file: &Path) -> Result<bool, String> {
+/// The units that run and name this record: the only ones it may stop.
+fn running(lease: &Lease, file: &Path) -> Result<Vec<String>, String> {
     let record = format!("file:{}", file.display());
+    let mut found = Vec::new();
     for unit in lease.units() {
         let ask = ["show", "--property=ActiveState,Documentation", "--", &unit];
         let (out, done) = systemctl(&ask, Duration::from_secs(10))?;
@@ -588,10 +671,10 @@ fn runs(lease: &Lease, file: &Path) -> Result<bool, String> {
         let state = state.ok_or_else(|| format!("no state of {unit}"))?;
         let named = of("Documentation=").is_some_and(|d| d.split(' ').any(|d| d == record));
         if named && !matches!(state, "inactive" | "failed") {
-            return Ok(true);
+            found.push(unit);
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// One look at every lease of the host.
@@ -600,28 +683,31 @@ pub(crate) fn sweep(handle: &HostHandle, config: &Config) {
         return;
     };
     let grace = config.unit_grace_ms;
-    let done = held(&dir).and_then(|_held| {
-        for (file, lease) in all(&dir)? {
-            if let Err(e) = one(handle, &file, lease, grace) {
-                eprintln!("daimon-entry: a unit's lease waits for the next look: {e}");
-            }
+    let files = match all(&dir) {
+        Ok(all) => all.into_iter().map(|(file, _)| file),
+        Err(e) => return eprintln!("daimon-entry: the leases of units were not looked at: {e}"),
+    };
+    for file in files {
+        // One that another holds, or that went meanwhile, is for the next look.
+        let done = held(&dir, Duration::ZERO).and_then(|held| match held.zip(read(&file)) {
+            Some((_held, lease)) => one(handle, &file, lease, grace),
+            None => Ok(()),
+        });
+        if let Err(e) = done {
+            eprintln!("daimon-entry: a unit's lease waits for the next look: {e}");
         }
-        Ok(())
-    });
-    if let Err(e) = done {
-        eprintln!("daimon-entry: the leases of units were not looked at: {e}");
     }
 }
 
 fn one(handle: &HostHandle, file: &Path, mut lease: Lease, grace: u64) -> Result<(), String> {
     let away = || "the core did not answer".to_owned();
-    let runs = runs(&lease, file)?;
-    let (owner, unit) = (lease.owner.clone(), lease.unit.clone());
+    let runs = !running(&lease, file)?.is_empty();
+    let (owner, units) = (lease.owner.clone(), lease.units());
     let (now, seen) = call(handle, move |core, now| {
         let seen = Seen {
             runs,
             mine: core.serves(&owner),
-            waited: core.waits_for_unit(&unit),
+            waited: units.iter().any(|u| core.waits_for_unit(u)),
             paused: false,
         };
         (now, seen)
@@ -656,11 +742,14 @@ fn one(handle: &HostHandle, file: &Path, mut lease: Lease, grace: u64) -> Result
         }
         Step::Stop => {
             save(&lease)?;
-            let units = lease.units();
-            let mut ask = vec!["stop", "--"];
-            ask.extend(units.iter().map(String::as_str));
-            systemctl(&ask, Duration::from_secs(120))?;
-            if self::runs(&lease, file)? {
+            // Asked again: the name may be another unit's by now.
+            let units = running(&lease, file)?;
+            if !units.is_empty() {
+                let mut ask = vec!["stop", "--"];
+                ask.extend(units.iter().map(String::as_str));
+                systemctl(&ask, Duration::from_secs(120))?;
+            }
+            if !running(&lease, file)?.is_empty() {
                 return Err(format!("{} still runs after its stop", lease.unit));
             }
             if seen.mine {

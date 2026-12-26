@@ -2,5 +2,6 @@
 # put another folder first. Either way systemd-run is still the one beside this.
 case "$PATH" in "${BASH_ENV%/*}":*) ;; *) PATH=${BASH_ENV%/*}:$PATH ;; esac
 systemd-run() {
-    if [ -x "${BASH_ENV%/*}/systemd-run" ]; then "${BASH_ENV%/*}/systemd-run" "$@"; else command systemd-run "$@"; fi
+    # Without BASH_ENV, which a command may unset, the one of PATH.
+    if [ -x "${BASH_ENV:+${BASH_ENV%/*}/systemd-run}" ]; then "${BASH_ENV%/*}/systemd-run" "$@"; else command systemd-run "$@"; fi
 }
