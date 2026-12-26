@@ -266,7 +266,7 @@ the scenarios across the bodies.
 - Core (35): `tg-stickers`, `tg-callback-buttons`, `cmd-fork`, `cmd-cd-pwd`, `cmd-codex-passthrough`, `cmd-history-sessions`, `cmd-retry-pending`, `cmd-stop-args`, `cmd-plan`, `cmd-default`, `cmd-login`, `cmd-never-used`, `cmd-icon`, `cmd-allow-deny`, `cmd-limits-lane-restart`, `orig-handoff-ack`, `route-semantic`, `route-private-projection`, `h-claude-native-renewal`, `h-native-account`, `c-conversation-requests`, `c-coordination-graph`, `c-dialogue`, `g-goal-recovery`, `hb-lane-session-progress`, `hb-readiness-resources`, `hb-sysops-window`, `al-alerts-repair`, `al-supervision-projection`, `ob-observer`, `ob-cards-activity`, `ob-presentation`, `ob-ascii`, `web-voice-live`, `adapter-home-kit`.
 - Ecosystem (31): `app-coordination-graph`, `app-heartbeat-view`, `app-traffic-meter`, `app-session-brief`, `app-school-mission`, `td-reactions`, `voice-live-openai`, `voice-native`, `voice-codex`, `voice-qwen-dialogue`, `voice-studio`, `voice-sonic`, `avatar-mission`, `companion`, `visual-reference`, `nexus-operator`, `client-android`, `client-ios`, `model-registry`, `parity-soak`, `matrix-operator-script`, `routing-eval`, `deploy-teledaimon`, `alerts-hosted-runtime`, `dmk-embedding-health`, `matrix-tribu-human`, `home-browser-desktop`, `bitacora-desk`, `cluster-codex-renewal`, `desktop-x11`, `integrators-activity`.
 
-Counts: keep 198, doubt 66, drop 33, transition 18, next-stage 1, out-of-scope 10; v1 122 rows, 106 shown on the production entry, 16 missing.
+Counts: keep 203, doubt 66, drop 33, transition 18, next-stage 1, out-of-scope 10; v1 127 rows, 125 shown on the production entry, 2 missing.
 
 ## A. DaimonGateway core
 
